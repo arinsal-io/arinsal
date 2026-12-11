@@ -155,8 +155,8 @@ pub extern "C" fn apply(
         return apply_error(p, reg, module, function, args, exc::EXC_BADARG);
     }
     let export = crate::export::export_entry_or_stub(&ErtsCodeMfa {
-        module: module.tagged_word(),
-        function: function.tagged_word(),
+        module,
+        function,
         arity,
     });
     apply_bif_error_adjustment(p, export, reg, arity, i, stack_offset);
@@ -190,8 +190,8 @@ pub extern "C" fn fixed_apply(
         return apply(c_p, reg, i, stack_offset);
     }
     let export = crate::export::export_entry_or_stub(&ErtsCodeMfa {
-        module: module.tagged_word(),
-        function: function.tagged_word(),
+        module,
+        function,
         arity,
     });
     apply_bif_error_adjustment(p, export, registers, arity, i, stack_offset);
@@ -229,27 +229,27 @@ fn raw(value: Term) -> u64 {
     crate::native_hooks::raw(value)
 }
 
-pub(crate) fn set_map_error(p: &mut crate::CP<'_>, error: MapError) -> u64 {
+pub(crate) fn set_map_error(p: &mut crate::CP<'_>, error: MapError) -> Term {
     match error {
         MapError::Badmap(map) => {
             p.heap_mut().abi.exc.freason = exc::EXC_BADMAP;
-            p.heap_mut().abi.exc.fvalue = raw(map);
+            p.heap_mut().abi.exc.fvalue = map;
         }
         MapError::Badkey(key) => {
             p.heap_mut().abi.exc.freason = exc::EXC_BADKEY;
-            p.heap_mut().abi.exc.fvalue = raw(key);
+            p.heap_mut().abi.exc.fvalue = key;
         }
         MapError::Badarg(value) => {
             p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
-            p.heap_mut().abi.exc.fvalue = raw(value);
+            p.heap_mut().abi.exc.fvalue = value;
         }
     }
-    Term::NON_VALUE.tagged_word()
+    Term::NON_VALUE
 }
 
 fn set_system_limit(p: &mut crate::CP<'_>) -> u64 {
     p.heap_mut().abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
-    p.heap_mut().abi.exc.fvalue = raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
+    p.heap_mut().abi.exc.fvalue = Term::atom(arinsal_term::atoms::SYSTEM_LIMIT);
     Term::NON_VALUE.tagged_word()
 }
 
@@ -265,7 +265,7 @@ pub extern "C" fn handle_error(
     bif_mfa: *const arinsal_term::ErtsCodeMfa,
 ) -> usize {
     let p = &mut crate::CP::bif_p(c_p);
-    let mut value = term(p.heap().abi.exc.fvalue);
+    let mut value = p.heap().abi.exc.fvalue;
     let mut args = Term::atom(atoms::TRUE);
     debug_assert_ne!(p.heap().abi.exc.freason, exc::TRAP);
 
@@ -285,7 +285,7 @@ pub extern "C" fn handle_error(
             2 => {}
             3 => {
                 debug_assert_ne!(p.heap().abi.exc.freason & exc::EXF_HAS_EXT_INFO, 0);
-                p.heap_mut().abi.exc.fvalue = raw(tuple.get(2).expect("error/3 information"));
+                p.heap_mut().abi.exc.fvalue = tuple.get(2).expect("error/3 information");
             }
             arity => unreachable!("EXF_ARGLIST tuple arity {arity}"),
         }
@@ -314,7 +314,7 @@ pub extern "C" fn handle_error(
     // stabilize the flags with PRIMARY_EXCEPTION, clear fvalue), OTP-29.1.1.
     value = crate::native_helpers::expand_error_value(p, p.heap().abi.exc.freason, value);
     p.heap_mut().abi.exc.freason = exc::primary_exception(p.heap().abi.exc.freason);
-    p.heap_mut().abi.exc.fvalue = Term::NIL.word();
+    p.heap_mut().abi.exc.fvalue = Term::NIL;
     if (p.heap().abi.catches > 0 || p.heap().abi.return_trace_frames > 0)
         && p.heap().abi.exc.freason & exc::EXF_PANIC == 0
     {
@@ -323,7 +323,7 @@ pub extern "C" fn handle_error(
         crate::raw::beam_common_ffi::write_error_registers(
             reg,
             value,
-            term(p.heap().abi.ftrace),
+            p.heap().abi.ftrace,
             p.heap().abi.exc.freason,
         );
         let handler = crate::native_bridge::next_catch(p, reg);
@@ -333,7 +333,7 @@ pub extern "C" fn handle_error(
                 p.heap_mut().abi.set_frame_pointer(saved_fp as *mut u64);
             }
             p.heap_mut().abi.stop = p.heap().abi.stop.wrapping_add(arinsal_term::erts_cp_size());
-            p.heap_mut().abi.ftrace = Term::NIL.word();
+            p.heap_mut().abi.ftrace = Term::NIL;
             return handler;
         }
         if p.heap().abi.catches > 0 {
@@ -353,9 +353,9 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::HandleErrorFn = handle_er
 fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
     let freason = p.heap().abi.exc.freason;
     if crate::native_helpers::get_exc_class(freason) == exc::Class::Error {
-        value = add_stacktrace_term(p, value, term(p.heap().abi.ftrace));
+        value = add_stacktrace_term(p, value, p.heap().abi.ftrace);
     }
-    p.heap_mut().abi.ftrace = Term::NIL.word();
+    p.heap_mut().abi.ftrace = Term::NIL;
 
     if freason & exc::EXF_LOG != 0 {
         let pid = p.process().self_pid().expect("terminate_proc has a pid");
@@ -449,8 +449,8 @@ pub(crate) fn erts_is_builtin(module: Term, function: Term, arity: i32) -> bool 
     }
 
     let mfa = ErtsCodeMfa {
-        module: module.tagged_word(),
-        function: function.tagged_word(),
+        module,
+        function,
         arity: arity as usize,
     };
     crate::export::find_export_entry(&mfa, arinsal_term::code_ix::erts_active_code_ix_nob())
@@ -525,9 +525,10 @@ mod tests {
             erts_gc_update_map_exact;
         let _: extern "C" fn(u64, u64) -> u64 = get_map_element;
         let _: extern "C" fn(u64, u64, u64) -> u64 = get_map_element_hash;
-        let _: extern "C" fn(u64, u64) -> *const u64 = erts_maps_get;
-        let _: extern "C" fn(*mut ProcessHeader, u64, u64, u64) -> u64 = erts_maps_put;
-        let _: extern "C" fn(*mut ProcessHeader, u64, u64, u64, *mut u64) -> i32 = erts_maps_update;
+        let _: extern "C" fn(Term, Term) -> *const Term = erts_maps_get;
+        let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term) -> Term = erts_maps_put;
+        let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term, *mut Term) -> i32 =
+            erts_maps_update;
         let _: extern "C" fn(
             *mut ProcessHeader,
             usize,
@@ -614,34 +615,25 @@ mod tests {
         );
         actual.push(own(get_map_element(map, raw(key_b))));
 
-        let map = erts_maps_put(process.native_header(), raw(key_a), raw(five), map);
-        actual.push(own(get_map_element(map, raw(key_a))));
-        let mut updated = 0;
+        let map = erts_maps_put(process.native_header(), key_a, five, term(map));
+        actual.push(own(get_map_element(raw(map), raw(key_a))));
+        let mut updated = Term::NON_VALUE;
         assert_eq!(
-            erts_maps_update(
-                process.native_header(),
-                raw(key_b),
-                raw(six),
-                map,
-                &mut updated,
-            ),
+            erts_maps_update(process.native_header(), key_b, six, map, &mut updated,),
             1
         );
-        actual.push(own(get_map_element(
-            crate::native_hooks::from_raw(updated).tagged_word(),
-            raw(key_b),
-        )));
+        actual.push(own(get_map_element(raw(updated), raw(key_b))));
         actual.push(own(get_map_element_hash(
-            updated,
+            raw(updated),
             raw(key_b),
             arinsal_term::internal_hash(key_b),
         )));
         let value_table = [raw(key_a), 3, arinsal_term::internal_hash(key_a)];
-        let mut stack = [0_u64; 8];
+        let mut stack = [Term::NON_VALUE; 8];
         assert_eq!(
             arinsal_maps::beam_jit_get_map_elements(
                 updated,
-                registers.x_reg_array.as_mut_ptr().cast(),
+                registers.x_reg_array.as_mut_ptr(),
                 stack.as_mut_ptr(),
                 1,
                 value_table.as_ptr().cast_mut(),
@@ -650,10 +642,8 @@ mod tests {
         );
         actual.push(own(registers.x_reg_array[0].tagged_word()));
         assert_eq!(
-            erts_maps_get(raw(key_b), updated),
-            arinsal_maps::get_ptr(crate::native_hooks::from_raw(updated), key_b)
-                .unwrap()
-                .unwrap()
+            erts_maps_get(key_b, updated),
+            arinsal_maps::get_ptr(updated, key_b).unwrap().unwrap()
         );
         let actual = arinsal_etf::OwnedTerm::List {
             elems: actual,
@@ -746,7 +736,7 @@ mod tests {
                 if result.is_non_value() {
                     assert!(*exact);
                     assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
-                    let key = term(process.heap.abi.exc.fvalue);
+                    let key = process.heap.abi.exc.fvalue;
                     assert_eq!(arinsal_maps::get(registers.x_reg_array[0], key), Ok(None));
                 } else {
                     registers.x_reg_array[0] = result;
@@ -825,8 +815,10 @@ mod tests {
         assert_eq!(process.heap.used_words(), words);
         assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
         let badkey = arinsal_etf::OwnedTerm::atom("badkey");
-        let missing =
-            arinsal_etf::OwnedTerm::tuple(vec![badkey.clone(), own(process.heap.abi.exc.fvalue)]);
+        let missing = arinsal_etf::OwnedTerm::tuple(vec![
+            badkey.clone(),
+            own(raw(process.heap.abi.exc.fvalue)),
+        ]);
 
         let empty = erts_gc_new_map(process.native_header(), reg, 0, 0, std::ptr::null());
         assert_eq!(process.heap.used_words(), words + 3);
@@ -845,7 +837,7 @@ mod tests {
         assert_eq!(process.heap.used_words(), words);
         assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
         let missing_empty =
-            arinsal_etf::OwnedTerm::tuple(vec![badkey, own(process.heap.abi.exc.fvalue)]);
+            arinsal_etf::OwnedTerm::tuple(vec![badkey, own(raw(process.heap.abi.exc.fvalue))]);
         assert_eq!(
             arinsal_etf::OwnedTerm::list(vec![own(updated), missing, missing_empty]),
             expected

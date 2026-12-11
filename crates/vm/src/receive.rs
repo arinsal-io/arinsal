@@ -29,6 +29,11 @@ pub(crate) const FS_PRIO_MQ_SAVE: u32 = 1 << 16;
 pub(crate) const FS_PRIO_MQ_END_MARK: u32 = 1 << 18;
 /// `FS_PRIO_MQ`: the prio queue is installed (priority items exist).
 pub(crate) const FS_PRIO_MQ: u32 = 1 << 17;
+/// `FS_HANDLING_SIGS`: the process's signals are being handled (erl_process.h:1663).
+pub(crate) const FS_HANDLING_SIGS: u32 = 1 << 4;
+/// `FS_WAIT_HANDLE_SIGS`: the process waits for a dirty signal handler to finish handling
+/// its signals (erl_process.h:1664).
+pub(crate) const FS_WAIT_HANDLE_SIGS: u32 = 1 << 5;
 /// `FS_FLUSHING_SIGS`: currently flushing signals (erl_process.h:1666).
 pub(crate) const FS_FLUSHING_SIGS: u32 = 1 << 7;
 /// `FS_FLUSHED_SIGS`: flushing of signals completed (erl_process.h:1667).

@@ -235,13 +235,8 @@ pub(crate) fn profile_runnable_proc(
             (Term::atom(module), Term::atom(function), arity as usize)
         })
     } else if i != 0 {
-        crate::beam_ranges::erts_find_function_from_pc(i).map(|mfa| {
-            (
-                Term::from_immed_word(mfa.module).expect("mfa module atom"),
-                Term::from_immed_word(mfa.function).expect("mfa function atom"),
-                mfa.arity,
-            )
-        })
+        crate::beam_ranges::erts_find_function_from_pc(i)
+            .map(|mfa| (mfa.module, mfa.function, mfa.arity))
     } else {
         None
     };

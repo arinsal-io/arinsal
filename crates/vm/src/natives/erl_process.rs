@@ -564,7 +564,9 @@ pub(crate) fn erts_send_local_spawn_reply(
                     message.message_words_mut().set_token(token);
                     child.with_process(|sender| {
                         crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
-                            crate::erts_queue_proc_message(esdp, sender, parent, locks, message);
+                            crate::erts_queue_proc_message(
+                                esdp, sender, parent, locks, message, None,
+                            );
                         })
                         .expect("spawn runs on a scheduler");
                     });
@@ -714,13 +716,13 @@ pub(crate) extern "C" fn resume_process_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
     let Some(me) = p.process().self_pid() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Some(target_pid) = Pid::from_term(target).filter(|pid| *pid != me) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(match crate::suspend::resume_remote(p, target_pid) {
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
         Some(()) => Term::atom(atoms::TRUE).word(),
     })
 }
@@ -736,7 +738,7 @@ pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let Some(pid) = Pid::from_term(pid) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let dirty = crate::erts_proc_sched_data(p, |_, esdp| {
         crate::erts_internal_is_process_executing_dirty_1(esdp, pid)

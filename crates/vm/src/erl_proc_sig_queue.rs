@@ -11,6 +11,7 @@ mod process_info_raw;
 pub(crate) mod queues;
 pub(crate) mod receive;
 mod requests;
+pub(crate) use requests::{erts_proc_sig_check_wait_dirty_handle_signals, wake_handle_signals};
 mod types;
 
 pub use enqueue::{
@@ -18,9 +19,7 @@ pub use enqueue::{
     erts_proc_sig_send_link, erts_proc_sig_send_monitor, erts_proc_sig_send_nif_select,
     erts_schedule_sched_sig_notify,
 };
-pub(crate) use enqueue::{
-    erts_proc_sig_send_pending, proc_queue_signal, send_pending_signal_to, with_pending_slot,
-};
+pub(crate) use enqueue::{erts_proc_sig_send_pending, proc_queue_signal, with_pending_slot};
 pub use process_info_raw::ProcessInfoRequest;
 pub(crate) use requests::*;
 pub use types::{

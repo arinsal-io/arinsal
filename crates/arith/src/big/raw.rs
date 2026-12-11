@@ -2360,7 +2360,7 @@ struct DcPowCache {
 /// with room for the sign and a terminating null.
 // Port of erts/emulator/beam/big.c:2589-2597 (big_integer_estimate, I_lg), OTP-29.1.1.
 pub(crate) fn big_integer_estimate(term: Term, base: usize) -> usize {
-    term.with_bignum_parts_mut(|digits, negative| {
+    with_bignum_digits(term, |digits, negative| {
         let mut top = *digits.last().expect("a bignum has digits");
         let mut top_bits = 0_usize;
         while top != 0 {
@@ -2419,8 +2419,9 @@ fn write_big(term: Term, base: usize, mut write_char: impl FnMut(u8)) -> Option<
     if !(2..=36).contains(&base) {
         return None;
     }
-    let (mut digits, negative) =
-        term.with_bignum_parts_mut(|digits, negative| (TmpBuf::from_slice(digits), negative))?;
+    let (mut digits, negative) = with_bignum_digits(term, |digits, negative| {
+        (TmpBuf::from_slice(digits), negative)
+    })?;
     let largest_power = super::LARGEST_POWER_OF_BASE[base - 2];
     let mut written = 0_usize;
 

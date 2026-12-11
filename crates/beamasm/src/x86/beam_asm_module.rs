@@ -238,8 +238,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
     ) -> usize {
         // `BeamModuleAssembler ba(bga, info->mfa.module, 3)`: the base constructor
         // `BeamAssembler(getAtom(mod))` logs to `<mod>.asm` under `+JDdump`; there is no file.
-        let module = arinsal_term::Term::from_immed_word(info.mfa.module)
-            .and_then(arinsal_term::Term::as_atom);
+        let module = info.mfa.module.as_atom();
         let logger_file = arinsal_beamops::ERTS_JIT_ASM_DUMP
             .load(core::sync::atomic::Ordering::Relaxed)
             .then(|| {
@@ -260,8 +259,8 @@ impl super::beam_asm_global::BeamGlobalAssembler {
         );
         ba.emit_i_func_info(
             ArgVal::word(1),
-            ArgVal::immed(info.mfa.module),
-            ArgVal::immed(info.mfa.function),
+            ArgVal::immed(info.mfa.module.tagged_word()),
+            ArgVal::immed(info.mfa.function.tagged_word()),
             ArgVal::word(info.mfa.arity as u64),
         );
         ba.emit_aligned_label(
@@ -1319,7 +1318,7 @@ impl BeamModuleAssembler {
         // `ArgVal::as<ArgAtom>()`: `ASSERT(isImmed())`.
         let atom = |arg: ArgVal| {
             debug_assert!(arg.ty == Type::Immediate, "atom operand");
-            arg.val
+            arinsal_term::raw::term_from_bits(arg.val)
         };
         let mfa = arinsal_term::ErtsCodeMfa {
             module: atom(module),
@@ -1342,8 +1341,8 @@ impl BeamModuleAssembler {
         debug_assert!(self.offset().is_multiple_of(8));
         // `info.gen_bp`, then `info.mfa`.
         self.asm.a.embed_u64(0);
-        self.asm.a.embed_u64(mfa.module);
-        self.asm.a.embed_u64(mfa.function);
+        self.asm.a.embed_u64(mfa.module.tagged_word());
+        self.asm.a.embed_u64(mfa.function.tagged_word());
         self.asm.a.embed_u64(mfa.arity as u64);
     }
 
@@ -1826,8 +1825,8 @@ mod tests {
             u: core::sync::atomic::AtomicUsize::new(0),
             gen_bp: core::sync::atomic::AtomicUsize::new(0),
             mfa: ErtsCodeMfa {
-                module: Term::atom(atoms::ERLANG).word(),
-                function: Term::atom(atoms::LOAD_NIF).word(),
+                module: Term::atom(atoms::ERLANG),
+                function: Term::atom(atoms::LOAD_NIF),
                 arity: 2,
             },
         };

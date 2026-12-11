@@ -1,7 +1,7 @@
 //! Loader and scheduled execution for the ARM instruction fixtures. OTP-29.1.1
 //! jit/asm_load.c publishes the module and jit/arm/process_main.cpp enters it.
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallResult, RefErl, child::CommandExt as _};
 use arinsal_etf::OwnedTerm::{self, Float, Int, Tuple};
 use arinsal_term::{VecHeap, from_owned};
 use similar_asserts::assert_eq;
@@ -217,6 +217,57 @@ fn jit_guard_select_and_binary_match_instructions_match_otp() {
         vm.eval_scheduled(module, "run", &[], 1).unwrap().term,
         expected
     );
+}
+
+#[test]
+fn boot_crash_dump_continuations_match_otp() {
+    let dir = super::listing::scratch_dir("arm-crash-dump");
+    let frames = ["erl_eval:do_apply/7", "init:start_it/1", "init:do_boot/3"];
+    let dump_offsets = |program: &Path| {
+        let dump = dir.join("erl_crash.dump");
+        let output = arinsal_difftest::child::timeout()
+            .arg("120")
+            .arg(program)
+            .args([
+                "+S",
+                "1",
+                "-noshell",
+                "-eval",
+                "erlang:halt(\"ARM continuation probe\").",
+            ])
+            .env("ERL_AFLAGS", "")
+            .env("ERL_FLAGS", "")
+            .env("ERL_ZFLAGS", "")
+            .env("ERL_CRASH_DUMP", &dump)
+            .env("ERL_CRASH_DUMP_SECONDS", "30")
+            .output_polled()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}: {}",
+            program.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let contents = std::fs::read(&dump).unwrap();
+        std::fs::remove_file(dump).unwrap();
+        let contents = String::from_utf8_lossy(&contents);
+        frames.map(|frame| {
+            contents
+                .lines()
+                .filter_map(|line| line.split_once("Return addr "))
+                .filter_map(|(_, address)| address.split_once(" ("))
+                .find_map(|(_, location)| {
+                    let (mfa, offset) = location.strip_suffix(')')?.split_once(" + ")?;
+                    (mfa == frame).then(|| offset.parse::<usize>().unwrap())
+                })
+                .unwrap_or_else(|| panic!("{} has no frame for {frame}", program.display()))
+        })
+    };
+    let reference = dump_offsets(&super::listing::erl());
+    let arinsal = dump_offsets(&super::listing::arinsal());
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(arinsal, reference, "{frames:?}");
 }
 
 #[test]

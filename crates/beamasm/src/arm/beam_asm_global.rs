@@ -96,6 +96,8 @@ global_labels! {
     GetSint64Shared = "get_sint64_shared",
     StoreUnaligned = "store_unaligned",
     BsGetTailShared = "bs_get_tail_shared",
+    BsGetUtf8Shared = "bs_get_utf8_shared",
+    BsGetUtf8ShortShared = "bs_get_utf8_short_shared",
     DoSchedule = "do_schedule",
     DispatchReturn = "dispatch_return",
     ITestYieldShared = "i_test_yield_shared",
@@ -131,8 +133,6 @@ global_labels! {
     BnotBodyShared = "i_bnot_body_shared",
     BnotGuardShared = "i_bnot_guard_shared",
     ILoopRecShared = "i_loop_rec_shared",
-    WaitUnlockedShared = "wait_unlocked_shared",
-    WaitLockedShared = "wait_locked_shared",
     ExportTrampoline = "export_trampoline",
     CallLightBifShared = "call_light_bif_shared",
     IBreakpointTrampolineShared = "i_breakpoint_trampoline_shared",
@@ -242,16 +242,18 @@ impl BeamGlobalAssembler {
             code_size: 0,
             ptrs: Vec::new(),
         };
-        ga.emit_garbage_collect()?;
-        ga.emit_bs_init_bits_shared()?;
-        ga.emit_bs_create_bin_error_shared()?;
-        ga.emit_construct_utf8_shared()?;
-        ga.emit_get_sint64_shared()?;
-        ga.emit_store_unaligned()?;
-        ga.emit_bs_get_tail_shared()?;
-        ga.emit_dispatch_return()?;
-        ga.emit_i_test_yield_shared()?;
-        ga.emit_raise_fragments()?;
+        ga.emit_garbage_collect();
+        ga.emit_bs_init_bits_shared();
+        ga.emit_bs_create_bin_error_shared();
+        ga.emit_construct_utf8_shared();
+        ga.emit_get_sint64_shared();
+        ga.emit_store_unaligned();
+        ga.emit_bs_get_tail_shared();
+        ga.emit_bs_get_utf8_shared();
+        ga.emit_bs_get_utf8_short_shared();
+        ga.emit_dispatch_return();
+        ga.emit_i_test_yield_shared();
+        ga.emit_raise_fragments();
         ga.emit_check_float_error();
         ga.emit_fconv_shared();
         ga.emit_is_in_range_shared();
@@ -259,12 +261,12 @@ impl BeamGlobalAssembler {
         ga.emit_is_eq_exact_shallow_boxed_shared();
         ga.emit_guard_size_fragments();
         ga.emit_guard_error_fragments();
-        ga.emit_catch_end_shared()?;
-        ga.emit_receive_fragments()?;
-        ga.emit_dispatch_fragments()?;
+        ga.emit_catch_end_shared();
+        ga.emit_i_loop_rec_shared();
+        ga.emit_dispatch_fragments();
         ga.emit_map_fragments();
-        ga.emit_process_main()?;
-        ga.emit_process_exit()?;
+        ga.emit_process_main();
+        ga.emit_process_exit();
         ga.codegen()?;
         Ok(ga)
     }
@@ -275,7 +277,7 @@ impl BeamGlobalAssembler {
     }
 
     /// Binds `labels[label]` at the current offset.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:35, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:43-48, OTP-29.1.1.
     pub(super) fn bind(&mut self, label: GlobalLabels) {
         let label = self.label(label);
         self.code.bind(label);
@@ -420,20 +422,10 @@ impl BeamGlobalAssembler {
         self.get(GlobalLabels::ILoopRecShared)
     }
 
-    /// `get_wait_unlocked_shared()`: x0 holds the resume address.
-    pub fn wait_unlocked_shared(&self) -> usize {
-        self.get(GlobalLabels::WaitUnlockedShared)
-    }
-
-    /// `get_wait_locked_shared()`: x0 holds the resume address.
-    pub fn wait_locked_shared(&self) -> usize {
-        self.get(GlobalLabels::WaitLockedShared)
-    }
-
     /// Emits the generated scheduler loop and its exported context-switch entries.
     // Port of erts/emulator/beam/jit/arm/process_main.cpp:44-328
     // (BeamGlobalAssembler::emit_process_main), OTP-29.1.1.
-    fn emit_process_main(&mut self) -> Result<(), ExecError> {
+    fn emit_process_main(&mut self) {
         const CACHE_LINE_SIZE: usize = 64;
         const ERTS_PSD_SAVED_CALLS_BUF: u16 = 1;
 
@@ -603,13 +595,12 @@ impl BeamGlobalAssembler {
             );
             code.b(local);
         }
-        Ok(())
     }
 
     /// Emits the generated process-exit entry.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:268-286
     // (BeamGlobalAssembler::emit_process_exit), OTP-29.1.1.
-    fn emit_process_exit(&mut self) -> Result<(), ExecError> {
+    fn emit_process_exit(&mut self) {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         self.bind(GlobalLabels::ProcessExit);
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
@@ -627,14 +618,13 @@ impl BeamGlobalAssembler {
             e.udf(0xdead);
             Ok(())
         });
-        Ok(())
     }
 
     /// Emits `garbage_collect`: ARG3 = HTOP + S_RESERVED + bytes needed, ARG4 = live X
     /// registers.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:99-134 (emit_garbage_collect),
     // OTP-29.1.1.
-    fn emit_garbage_collect(&mut self) -> Result<(), ExecError> {
+    fn emit_garbage_collect(&mut self) {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let state = self.offsets.state;
         self.bind(GlobalLabels::GarbageCollect);
@@ -672,29 +662,26 @@ impl BeamGlobalAssembler {
         });
         code.b_cond(Cond::Ne, do_schedule);
         code.emit(|e| e.ret(Gpr::x(30)));
-        Ok(())
     }
 
     /// Emits `bs_init_bits_shared`: size, extra words and live X count in x3-x5.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1389-1434 (`emit_bs_init_bits_shared`),
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1412-1440 (`emit_bs_init_bits_shared`),
     // OTP-29.1.1.
-    fn emit_bs_init_bits_shared(&mut self) -> Result<(), ExecError> {
+    fn emit_bs_init_bits_shared(&mut self) {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let state = self.offsets.state;
         self.bind(GlobalLabels::BsInitBitsShared);
         let code = &mut self.code;
+        crate::raise_frag::enter_runtime_frame(code);
         code.emit(|e| {
-            e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-            e.mov_reg(Gpr::x(29), Gpr::sp())?;
-            e.mov_reg(ARG1, C_P)?;
-            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
             e.add_imm(
-                Gpr::x(2),
+                ARG3,
                 SCHEDULER_REGS,
                 crate::arm::beam_asm::ERL_BITS_STATE_REF as u16,
                 false,
             )?;
-            e.str_uoff(Gpr::x(30), C_P, PROCESS_I)
+            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+            e.mov_reg(ARG1, C_P)
         });
         let update = Update::HEAP_ALLOC
             .union(Update::X_REGS)
@@ -702,9 +689,8 @@ impl BeamGlobalAssembler {
         emit_enter_runtime(code, 6, update);
         code.emit(|e| runtime_call(e, addr(crate::raw::beam_jit_bs_init_bits as *const ())));
         emit_leave_runtime(code, 6, update);
+        crate::raise_frag::leave_runtime_frame(code);
         code.emit(|e| {
-            e.mov_reg(Gpr::sp(), Gpr::x(29))?;
-            e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
             e.ldr_uoff(TMP1, C_P, state)?;
             e.tst_imm(
                 TMP1,
@@ -713,12 +699,11 @@ impl BeamGlobalAssembler {
         });
         code.b_cond(Cond::Ne, do_schedule);
         code.emit(|e| e.ret(Gpr::x(30)));
-        Ok(())
     }
 
     /// Emits `dispatch_return`: the caller's `x30` is the return address to resume at.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_dispatch_return), OTP-29.1.1.
-    fn emit_dispatch_return(&mut self) -> Result<(), ExecError> {
+    fn emit_dispatch_return(&mut self) {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         self.bind(GlobalLabels::DispatchReturn);
         self.code.emit(|e| {
@@ -729,13 +714,12 @@ impl BeamGlobalAssembler {
             e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
         });
         self.code.b(context_switch);
-        Ok(())
     }
 
     /// Emits `i_test_yield_shared`: x2 holds the function's entry address.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3086-3095 (emit_i_test_yield_shared),
     // OTP-29.1.1.
-    fn emit_i_test_yield_shared(&mut self) -> Result<(), ExecError> {
+    fn emit_i_test_yield_shared(&mut self) {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         self.bind(GlobalLabels::ITestYieldShared);
         self.code.emit(|e| {
@@ -746,7 +730,6 @@ impl BeamGlobalAssembler {
             e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
         });
         self.code.b(context_switch);
-        Ok(())
     }
 }
 
@@ -755,17 +738,17 @@ impl BeamGlobalAssembler {
     /// sub-bitstring in ARG1, built on the heap the caller's GC test reserved.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:407-437 (emit_bs_get_tail_shared),
     // OTP-29.1.1.
-    fn emit_bs_get_tail_shared(&mut self) -> Result<(), ExecError> {
+    fn emit_bs_get_tail_shared(&mut self) {
         const ERL_SUB_BITS_BASE_FLAGS: u32 = 8;
         const ERL_SUB_BITS_START: i16 = 16;
         const ERL_SUB_BITS_ORIG: u32 = 32;
         const ERL_SUB_BITS_FLAG_MASK: u64 = 3;
-        const TAG_PTR_MASK: u64 = 3;
+        const TAG_PTR_MASK: u64 = 7;
         let tmp1 = Gpr::x(8);
         let (arg4, arg5, arg6) = (Gpr::x(3), Gpr::x(4), Gpr::x(5));
         self.bind(GlobalLabels::BsGetTailShared);
         self.code.emit(|e| {
-            e.and_imm(tmp1, ARG1, !7)?;
+            e.and_imm(tmp1, ARG1, !TAG_PTR_MASK)?;
             e.ldr_uoff(arg4, tmp1, ERL_SUB_BITS_BASE_FLAGS)?;
             e.ldr_uoff(ARG2, tmp1, ERL_SUB_BITS_ORIG)?;
             e.and_imm(arg4, arg4, !ERL_SUB_BITS_FLAG_MASK)?;
@@ -786,13 +769,12 @@ impl BeamGlobalAssembler {
         emit_leave_runtime(&mut self.code, live, Update::HEAP);
         crate::raise_frag::leave_runtime_frame(&mut self.code);
         self.code.emit(|e| e.ret(Gpr::x(30)));
-        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1362-1401, OTP-29.1.1.
     // TMP1 addresses the current byte, ARG3 holds its occupied bit count, ARG4
     // holds the field width, and ARG8 holds the bytes in little-endian order.
-    fn emit_store_unaligned(&mut self) -> Result<(), ExecError> {
+    fn emit_store_unaligned(&mut self) {
         self.bind(GlobalLabels::StoreUnaligned);
         let write_next = self.code.new_label();
         let done = self.code.new_label();
@@ -842,10 +824,9 @@ impl BeamGlobalAssembler {
         self.code.b_cond(Cond::Gt, write_next);
         self.code.bind(done);
         self.code.emit(|e| e.ret(Gpr::x(30)));
-        Ok(())
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1002-1019, OTP-29.1.1.
-    fn emit_bs_create_bin_error_shared(&mut self) -> Result<(), ExecError> {
+    fn emit_bs_create_bin_error_shared(&mut self) {
         self.bind(GlobalLabels::BsCreateBinErrorShared);
         let raise = self.label(GlobalLabels::RaiseExceptionShared);
         self.code.emit(|e| e.mov_reg(Gpr::x(25), Gpr::x(30)));
@@ -865,11 +846,218 @@ impl BeamGlobalAssembler {
             e.mov_reg(ARG2, Gpr::x(25))
         });
         self.code.b(raise);
-        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:621, OTP-29.1.1.
+    fn emit_bs_get_utf8_short_shared(&mut self) {
+        self.code
+            .bind(self.label(GlobalLabels::BsGetUtf8ShortShared));
+        let decoder = self.label(GlobalLabels::BsGetUtf8Shared);
+        let bitdata = ARG2;
+        let bin_position = ARG3;
+        let bin_base = Gpr::x(3);
+        let tmp1 = Gpr::x(8);
+        let tmp3 = Gpr::x(10);
+        let tmp4 = Gpr::x(11);
+        let tmp5 = Gpr::x(12);
+        let two = self.code.new_label();
+        let three_or_more = self.code.new_label();
+        let four = self.code.new_label();
+        let read_done = self.code.new_label();
+        let ascii = self.code.new_label();
+        let error = self.code.new_label();
+
+        self.code.emit(|e| e.lsr_imm(bitdata, bitdata, 3));
+        self.code.cbz(bitdata, error);
+        self.code.emit(|e| {
+            e.sub_reg(tmp5, Gpr::xzr(), bitdata, Shift::Lsl, 3)?;
+            e.mov_const(tmp4, u64::MAX)?;
+            e.lsl_reg(tmp4, tmp4, tmp5)?;
+            e.ands_imm(tmp1, bin_position, 7)?;
+            e.cinc(bitdata, bitdata, Cond::Ne)?;
+            e.add_reg(TMP2, bin_base, bin_position, Shift::Lsr, 3)?;
+            e.cmp_imm(bitdata, 2, false)
+        });
+        self.code.b_cond(Cond::Eq, two);
+        self.code.b_cond(Cond::Hi, three_or_more);
+        self.code.emit(|e| e.ldrb_uoff(Gpr::w(1), TMP2, 0));
+        self.code.b(read_done);
+
+        self.code.bind(two);
+        self.code.emit(|e| e.ldrh_uoff(Gpr::w(1), TMP2, 0));
+        self.code.b(read_done);
+
+        self.code.bind(three_or_more);
+        self.code.emit(|e| e.cmp_imm(bitdata, 3, false));
+        self.code.b_cond(Cond::Ne, four);
+        self.code.emit(|e| {
+            e.ldrh_uoff(Gpr::w(1), TMP2, 0)?;
+            e.ldrb_uoff(Gpr::w(10), TMP2, 2)?;
+            e.orr_reg(
+                bitdata,
+                bitdata,
+                Shifted {
+                    reg: tmp3,
+                    shift: Shift::Lsl,
+                    amount: 16,
+                },
+            )
+        });
+        self.code.b(read_done);
+
+        self.code.bind(four);
+        self.code.emit(|e| e.ldr_uoff(Gpr::w(1), TMP2, 0));
+        self.code.bind(read_done);
+        self.code.emit(|e| {
+            e.rev64(bitdata, bitdata)?;
+            e.lsl_reg(bitdata, bitdata, tmp1)?;
+            e.and_reg(
+                bitdata,
+                bitdata,
+                Shifted {
+                    reg: tmp4,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )
+        });
+        self.code.tbz(bitdata, 63, ascii);
+        self.code.b(decoder);
+
+        self.code.bind(ascii);
+        self.code.emit(|e| {
+            e.add_imm(bin_position, bin_position, 8, false)?;
+            e.str_uoff(bin_position, ARG1, 16)?;
+            e.mov_const(ARG1, 0xf)?;
+            e.orr_reg(
+                ARG1,
+                ARG1,
+                Shifted {
+                    reg: bitdata,
+                    shift: Shift::Lsr,
+                    amount: 52,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
+        self.code.bind(error);
+        self.code.emit(|e| {
+            e.mov_const(ARG1, 0)?;
+            e.ret(Gpr::x(30))
+        });
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:712, OTP-29.1.1.
+    fn emit_bs_get_utf8_shared(&mut self) {
+        self.code.bind(self.label(GlobalLabels::BsGetUtf8Shared));
+        let bitdata = ARG2;
+        let bin_position = ARG3;
+        let byte_count = Gpr::x(3);
+        let tmp1 = Gpr::x(8);
+        let tmp3 = Gpr::x(10);
+        let shift = Gpr::x(11);
+        let control_mask = Gpr::x(12);
+        let error_mask = Gpr::x(13);
+        self.code.emit(|e| {
+            e.cls(byte_count, bitdata)?;
+            e.add_imm(byte_count, byte_count, 1, false)?;
+            e.lsl_reg(bitdata, bitdata, byte_count)?;
+            e.lsr_reg(bitdata, bitdata, byte_count)?;
+            e.mov_const(shift, 64)?;
+            e.sub_reg(shift, shift, byte_count, Shift::Lsl, 3)?;
+            e.lsr_reg(bitdata, bitdata, shift)?;
+            e.mov_const(error_mask, 0x0080_8080 << 32)?;
+            e.lsr_reg(error_mask, error_mask, shift)?;
+            e.orr_reg(
+                control_mask,
+                error_mask,
+                Shifted {
+                    reg: error_mask,
+                    shift: Shift::Lsr,
+                    amount: 1,
+                },
+            )?;
+            e.and_reg(
+                tmp3,
+                bitdata,
+                Shifted {
+                    reg: control_mask,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.cmp_reg(tmp3, error_mask, Shift::Lsl, 0)?;
+
+            e.ubfx(tmp1, bitdata, 8, 6)?;
+            e.ubfx(TMP2, bitdata, 16, 6)?;
+            e.ubfx(tmp3, bitdata, 24, 3)?;
+            e.ubfx(bitdata, bitdata, 0, 6)?;
+            e.orr_reg(
+                bitdata,
+                bitdata,
+                Shifted {
+                    reg: tmp1,
+                    shift: Shift::Lsl,
+                    amount: 6,
+                },
+            )?;
+            e.orr_reg(
+                bitdata,
+                bitdata,
+                Shifted {
+                    reg: TMP2,
+                    shift: Shift::Lsl,
+                    amount: 12,
+                },
+            )?;
+            e.orr_reg(
+                bitdata,
+                bitdata,
+                Shifted {
+                    reg: tmp3,
+                    shift: Shift::Lsl,
+                    amount: 18,
+                },
+            )?;
+            e.mov_const(tmp1, 0x10ffff)?;
+            e.ccmp_reg(bitdata, tmp1, 0b0010, Cond::Eq)?;
+            e.lsr_imm(tmp1, bitdata, 11)?;
+            const SURROGATE_PREFIX: u8 = (0xd800u16 >> 11) as u8;
+            e.ccmp_imm(tmp1, SURROGATE_PREFIX, 0b0100, Cond::Ls)?;
+            e.csel(byte_count, byte_count, Gpr::xzr(), Cond::Ne)?;
+
+            // In the reconstructed scalar, an overlong sequence has no bits above
+            // position 7, 11 or 16 for lengths of two, three or four, respectively.
+            e.lsl_imm(tmp1, byte_count, 2)?;
+            e.cmp_imm(byte_count, 4, false)?;
+            e.csetm(TMP2, Cond::Ne)?;
+            e.add_reg(tmp1, tmp1, TMP2, Shift::Lsl, 0)?;
+            e.mov_const(TMP2, 0xf)?;
+            e.lsr_reg(tmp1, bitdata, tmp1)?;
+            e.cmp_imm(tmp1, 0, false)?;
+            e.sub_imm(tmp1, byte_count, 2, false)?;
+            e.ccmp_imm(tmp1, 2, 0b0010, Cond::Ne)?;
+
+            // A failed decode leaves the cursor unchanged and clears the result tag.
+            e.csel(byte_count, byte_count, Gpr::xzr(), Cond::Ls)?;
+            e.csel(TMP2, TMP2, Gpr::xzr(), Cond::Ls)?;
+            e.add_reg(bin_position, bin_position, byte_count, Shift::Lsl, 3)?;
+            e.str_uoff(bin_position, ARG1, 16)?;
+            e.orr_reg(
+                ARG1,
+                TMP2,
+                Shifted {
+                    reg: bitdata,
+                    shift: Shift::Lsl,
+                    amount: 4,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1024-1058, OTP-29.1.1.
-    fn emit_get_sint64_shared(&mut self) -> Result<(), ExecError> {
+    fn emit_get_sint64_shared(&mut self) {
         self.bind(GlobalLabels::GetSint64Shared);
         let success = self.code.new_label();
         let not_bignum = self.code.new_label();
@@ -916,11 +1104,10 @@ impl BeamGlobalAssembler {
             )?;
             e.ret(Gpr::x(30))
         });
-        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1220-1263, OTP-29.1.1.
-    fn emit_construct_utf8_shared(&mut self) -> Result<(), ExecError> {
+    fn emit_construct_utf8_shared(&mut self) {
         self.bind(GlobalLabels::ConstructUtf8Shared);
         let more = self.code.new_label();
         let four = self.code.new_label();
@@ -1020,7 +1207,6 @@ impl BeamGlobalAssembler {
             )?;
             e.ret(Gpr::x(30))
         });
-        Ok(())
     }
 }
 
@@ -1049,8 +1235,8 @@ mod tests {
             ptrs: Vec::new(),
         };
 
-        assembler.emit_process_main().unwrap();
-        assembler.emit_process_exit().unwrap();
+        assembler.emit_process_main();
+        assembler.emit_process_exit();
         for label in [GlobalLabels::DispatchNif, GlobalLabels::DispatchBif] {
             assembler.bind(label);
             assembler.code.emit(|e| e.ret(Gpr::x(30)));

@@ -34,7 +34,7 @@ fn boolean_op(c_p: *mut ProcessHeader, reg: *mut Term, op: fn(bool, bool) -> boo
     let [a, b] = bif_args::<2>(reg);
     match (bool_arg(a), bool_arg(b)) {
         (Some(x), Some(y)) => boolean(op(x, y)),
-        _ => bif_badarg(c_p),
+        _ => bif_badarg(c_p).tagged_word(),
     }
 }
 
@@ -62,7 +62,7 @@ pub(crate) extern "C" fn not_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: Erts
     let [a] = bif_args::<1>(reg);
     crate::native_hooks::from_raw(match bool_arg(a) {
         Some(value) => boolean(!value),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -121,7 +121,7 @@ pub(crate) extern "C" fn is_function_2(
     let [function, arity] = bif_args::<2>(reg);
     crate::native_hooks::from_raw(match function_arity_matches(function, arity) {
         Some(value) => boolean(value),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -149,7 +149,7 @@ pub extern "C" fn erl_is_function(c_p: *mut ProcessHeader, function: u64, arity:
     let arity = crate::native_hooks::from_raw(arity);
     match function_arity_matches(function, arity) {
         Some(value) => boolean(value),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlIsFunctionFn = erl_is_function;
@@ -251,7 +251,7 @@ pub(crate) extern "C" fn is_record_2(
 ) -> Term {
     let [term, tag] = bif_args::<2>(reg);
     if tag.as_atom().is_none() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     if tagged_tuple_arity(term, tag).is_some() {
         return crate::native_hooks::from_raw(boolean(true));
@@ -272,7 +272,7 @@ pub(crate) extern "C" fn is_record_3(
 ) -> Term {
     let [term, tag, size] = bif_args::<3>(reg);
     if tag.as_atom().is_none() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     if size.as_atom().is_some() {
         // Port of erts/emulator/beam/erl_record.c (erl_is_native_record): the definition's
@@ -285,6 +285,6 @@ pub(crate) extern "C" fn is_record_3(
         Some(size) => boolean(
             tagged_tuple_arity(term, tag).is_some_and(|arity| i64::try_from(arity) == Ok(size)),
         ),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }

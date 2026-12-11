@@ -25,7 +25,7 @@ pub(crate) fn with_proc_sched_data<R>(
 /// Write the process's exception value under MAIN.
 pub(crate) fn set_process_fvalue(c_p: *mut Process, value: Term) {
     // SAFETY: MAIN covers the exception fields.
-    unsafe { (*c_p).heap.abi.exc.fvalue = crate::native_hooks::raw(value) };
+    unsafe { (*c_p).heap.abi.exc.fvalue = value };
 }
 
 /// Print the live process's stack with its minor locks held.
@@ -174,6 +174,27 @@ pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *
     // SAFETY: the published PSD allocation lives until Process drop; `data[ix]` is the slot
     // erts returns as `void *`.
     unsafe { (*psd).data[ix].load(Ordering::Acquire) }
+}
+
+/// `ERTS_PROC_SET_TS_EVENT(c_p, event)`: the thread event a process waiting in
+/// `erts_proc_sig_do_wait_dirty_handle_signals__` sleeps on; MAIN covers the slot.
+// Port of erts/emulator/beam/erl_process.h (ERTS_PROC_SET_TS_EVENT), OTP-29.1.1.
+pub(crate) fn erts_proc_set_ts_event(
+    process_psd: &AtomicPtr<ErtsPSD>,
+    event: Option<&'static arinsal_thr_progress::ethread::ErtsTse>,
+) {
+    let data = event.map_or(std::ptr::null_mut(), |event| {
+        std::ptr::from_ref(event).cast_mut().cast()
+    });
+    erts_psd_set_ptr(process_psd, crate::erl_process_psd::ERTS_PSD_TS_EVENT, data);
+}
+
+/// `ERTS_PROC_GET_TS_EVENT(c_p)`; MAIN covers the slot.
+// Port of erts/emulator/beam/erl_process.h (ERTS_PROC_GET_TS_EVENT), OTP-29.1.1.
+pub(crate) fn erts_proc_get_ts_event(
+    process_psd: &AtomicPtr<ErtsPSD>,
+) -> Option<&arinsal_thr_progress::ethread::ErtsTse> {
+    erts_psd_get(process_psd, crate::erl_process_psd::ERTS_PSD_TS_EVENT)
 }
 
 #[path = "system_monitor/raw.rs"]
@@ -422,7 +443,7 @@ pub(crate) unsafe fn delete_process(p: *mut Process) {
         );
         arinsal_term::raw::deallocate_process_heap(&raw mut (*p).heap);
         *crate::Process::dictionary_at(p) = None;
-        (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
+        (*p).heap.abi.exc.fvalue = Term::NIL;
         unblock_release_literal_area(block_rla_ref);
     }
 }
@@ -927,27 +948,42 @@ pub(crate) fn handle_incoming(
     local_only: bool,
 ) -> bool {
     use crate::psflg;
+    use crate::receive::{FS_HANDLING_SIGS, FS_WAIT_HANDLE_SIGS};
 
+    debug_assert_eq!(
+        signal_flags(c_p) & (FS_WAIT_HANDLE_SIGS | FS_HANDLING_SIGS),
+        0
+    );
     if !local_only
         && signal_flags(c_p) & crate::receive::FS_FLUSHING_SIGS == 0
         && *state & psflg::SIG_IN_Q != 0
     {
         fetch_signals(&mut crate::CP::bif_p(c_p.cast()));
     }
+    crate::CP::bif_p(c_p.cast()).heap_mut().abi.sig_qs.flags |= FS_HANDLING_SIGS;
     let limit = std::mem::replace(reds, 0);
     // SAFETY: MAIN covers sig_qs. No signal queue reference is kept across dispatch.
     if unsafe { crate::SigContRef::<crate::Event>::new(&(*c_p).heap.abi.sig_qs).is_empty() } {
+        crate::CP::bif_p(c_p.cast()).heap_mut().abi.sig_qs.flags &= !FS_HANDLING_SIGS;
         return true;
     }
     if *state & psflg::EXITING != 0 {
+        crate::CP::bif_p(c_p.cast()).heap_mut().abi.sig_qs.flags &= !FS_HANDLING_SIGS;
         return false;
     }
     // SAFETY: the caller holds MAIN and the prologue retains no borrows of its fields.
-    unsafe {
+    let res = unsafe {
         crate::erl_proc_sig_queue::handle::raw::handle_cont_signals(
             c_p, state, reds, limit, max_reds,
         )
+    };
+    let p = &mut crate::CP::bif_p(c_p.cast());
+    if p.heap().abi.sig_qs.flags & FS_WAIT_HANDLE_SIGS != 0 {
+        crate::erl_proc_sig_queue::wake_handle_signals(p);
+    } else {
+        p.heap_mut().abi.sig_qs.flags &= !FS_HANDLING_SIGS;
     }
+    res
 }
 
 /// Fetch the outer queue into the running process's private queues.
@@ -1297,7 +1333,7 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let saved = NonNull::<ExitCont>::new(process.termination_data().cast());
     // SAFETY: MAIN covers fvalue even on a resumed exit where GC may have moved the reason.
-    let reason = unsafe { crate::native_hooks::from_raw((*c_p).heap.abi.exc.fvalue) };
+    let reason = unsafe { (*c_p).heap.abi.exc.fvalue };
     // `static_state`: a plain stack value with no destructor; a finished exit leaves nothing in
     // it, and the first yield moves it into `p->u.terminate`.
     let mut static_state = None;

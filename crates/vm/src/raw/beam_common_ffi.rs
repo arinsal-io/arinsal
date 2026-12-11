@@ -124,6 +124,14 @@ pub(crate) fn write_word(output: *mut u64, value: u64) -> bool {
     true
 }
 
+/// Store an Eterm in the caller's result slot.
+// Port of erts/emulator/beam/erl_map.c (erts_maps_update) and erl_arith.c (erts_int_div_rem),
+// OTP-29.1.1.
+pub(crate) fn write_term(output: *mut Term, value: Term) {
+    // SAFETY: the C runtime callers supply writable Eterm slots for their results.
+    unsafe { output.write(value) };
+}
+
 /// Copies the saved NIF arguments into the live X-register array.
 // Port of erts/emulator/beam/erl_nfunc_sched.h (`erts_nfunc_restore_error`), OTP-29.1.1.
 pub(crate) fn copy_terms_to_registers(registers: *mut u64, values: &[Term]) {
@@ -187,8 +195,8 @@ pub(crate) fn export_mfa(address: usize) -> Option<(arinsal_term::Atom, arinsal_
     let export = unsafe { &*(address as *const arinsal_term::ExportEntry) };
     let mfa = &export.info.mfa;
     Some((
-        crate::native_hooks::from_raw(mfa.module).as_atom()?,
-        crate::native_hooks::from_raw(mfa.function).as_atom()?,
+        mfa.module.as_atom()?,
+        mfa.function.as_atom()?,
         mfa.arity as u32,
     ))
 }
@@ -209,14 +217,14 @@ pub(crate) fn code_mfa(info: u64) -> Option<(arinsal_term::Atom, arinsal_term::A
     let (module, function, arity) = unsafe {
         use std::sync::atomic::{AtomicU64, Ordering};
         (
-            AtomicU64::from_ptr(&raw mut (*mfa).module).load(Ordering::Relaxed),
+            AtomicU64::from_ptr((&raw mut (*mfa).module).cast()).load(Ordering::Relaxed),
             (*mfa).function,
             (*mfa).arity,
         )
     };
     Some((
-        crate::native_hooks::from_raw(module).as_atom()?,
-        crate::native_hooks::from_raw(function).as_atom()?,
+        arinsal_term::raw::term_from_bits(module).as_atom()?,
+        function.as_atom()?,
         arity as u32,
     ))
 }

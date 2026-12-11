@@ -2,6 +2,7 @@
 //!
 //! Mutexes are `ErlNifMutex*` (heap-allocated). The fields they protect sit next to them in
 //! the descriptor, as in prim_socket_int.h. Every `unsafe` for that layout lives here.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c, OTP-29.1.1.
 
 use super::esock_descriptor::{
     ESockDescriptor, ESockMeta, ESockMonitor, ESockRequestQueue, ESockRequestQueueElement,
@@ -193,9 +194,7 @@ pub(crate) fn write_usize(field: &UnsafeCell<usize>, value: usize) {
 
 pub(crate) fn monitor_init() -> ESockMonitor {
     ESockMonitor {
-        mon: ErlNifMonitor {
-            data: [0; size_of::<*mut c_void>() * 4],
-        },
+        mon: ErlNifMonitor::uninit(),
         is_active: 0,
     }
 }
@@ -248,29 +247,23 @@ pub(crate) fn write_term(field: &UnsafeCell<Term>, value: Term) {
     update(field, |v| *v = value);
 }
 
-pub(crate) fn store_monitor(slot: &UnsafeCell<ESockMonitor>, mon: Option<u64>) {
+pub(crate) fn store_monitor(slot: &UnsafeCell<ESockMonitor>, mon: Option<ErlNifMonitor>) {
     update(slot, |slot| set_monitor(slot, mon));
 }
 
-pub(crate) fn load_monitor(slot: &UnsafeCell<ESockMonitor>) -> Option<u64> {
+pub(crate) fn load_monitor(slot: &UnsafeCell<ESockMonitor>) -> Option<ErlNifMonitor> {
     view(slot, get_monitor)
 }
 
-fn set_monitor(slot: &mut ESockMonitor, mon: Option<u64>) {
-    let id = mon.unwrap_or(0).to_ne_bytes();
-    // `ErlNifMonitor` is 32 bytes of opaque storage; the first 8 hold the handle.
-    slot.mon.data[..id.len()].copy_from_slice(&id);
+fn set_monitor(slot: &mut ESockMonitor, mon: Option<ErlNifMonitor>) {
+    if let Some(mon) = mon {
+        slot.mon = mon;
+    }
     slot.is_active = i32::from(mon.is_some());
 }
 
-fn get_monitor(slot: &ESockMonitor) -> Option<u64> {
-    if slot.is_active == 0 {
-        return None;
-    }
-    let mut id = [0u8; 8];
-    id.copy_from_slice(&slot.mon.data[..8]);
-    let id = u64::from_ne_bytes(id);
-    (id != 0).then_some(id)
+fn get_monitor(slot: &ESockMonitor) -> Option<ErlNifMonitor> {
+    (slot.is_active != 0).then_some(slot.mon)
 }
 
 /// `setopt(otp, meta)`: `enif_clear_env(descP->meta.env)`, then
@@ -399,7 +392,10 @@ pub(crate) fn set_requestor_ref(requestor: &UnsafeCell<ESockRequestor>, referenc
     });
 }
 
-pub(crate) fn set_requestor_mon(requestor: &UnsafeCell<ESockRequestor>, mon: Option<u64>) {
+pub(crate) fn set_requestor_mon(
+    requestor: &UnsafeCell<ESockRequestor>,
+    mon: Option<ErlNifMonitor>,
+) {
     update(requestor, |slot| set_monitor(&mut slot.mon, mon));
 }
 
@@ -871,15 +867,9 @@ pub(crate) extern "C" fn esock_down(
     mon: *mut c_void,
 ) {
     // SAFETY: the resource API passes a live pid and an initialized monitor to `down`.
-    let (pid, id) = unsafe {
-        (
-            pid.cast::<Term>().read(),
-            mon.cast::<u64>().read_unaligned(),
-        )
-    };
-    let pid = super::ErlNifPid { pid };
+    let (pid, monitor) = unsafe { (&*pid.cast::<ErlNifPid>(), &*mon.cast::<ErlNifMonitor>()) };
     with_callback_socket(obj, |socket| {
-        super::lifecycle::essio_down(env, socket, &pid, id)
+        super::lifecycle::essio_down(env, socket, pid, monitor)
     });
 }
 

@@ -70,10 +70,21 @@ pub(crate) fn erts_bif_prep_trap(
 ) {
     let arity = args.len();
     debug_assert!(arity <= 4, "BIF_TRAP passes at most four arguments");
+    erts_bif_prep_trap_export(c_p, entry, arity as u8);
     reg[..arity].copy_from_slice(args);
+}
+
+/// Prepare the trap while retaining the arguments already in the X registers.
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_TRAP), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_bif_prep_trap_export(
+    c_p: &mut crate::CP<'_>,
+    entry: &'static arinsal_term::ExportEntry,
+    arity: u8,
+) {
     let abi = &mut c_p.heap_mut().abi;
     abi.i = crate::beam_jit_main::beam_bif_export_trap();
-    abi.arity = arity as u8;
+    abi.arity = arity;
     abi.exc.freason = arinsal_term::exc::TRAP;
     abi.current = std::ptr::from_ref(&entry.info.mfa).cast();
 }
@@ -109,26 +120,11 @@ pub(crate) fn erts_bif_yield_ret(
 
 /// `BIF_TRAP0..4(Trap, p, A0..)`: prepare the trap export and return `THE_NON_VALUE`.
 // Port of erts/emulator/beam/bif.h:392-434 (BIF_TRAP0..4), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_trap_export(
-    c_p: &mut crate::CP<'_>,
-    entry: &'static arinsal_term::ExportEntry,
-    args: &[Term],
-) -> u64 {
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(c_p.process());
-    erts_bif_prep_trap(c_p, reg, entry, args);
-    arinsal_term::THE_NON_VALUE
-}
+pub(crate) use erts_bif_prep_trap_ret as bif_trap_export;
 
 /// `ERTS_BIF_YIELD0..4` returning `THE_NON_VALUE` directly for `bif_table[].f` bodies.
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD0..4), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_yield(c_p: &mut crate::CP<'_>, bif_number: usize, args: &[Term]) -> u64 {
-    crate::bif_traps::vbump_all_reds(c_p);
-    bif_trap_export(c_p, crate::bif_table::trap_export(bif_number), args)
-}
+pub(crate) use erts_bif_yield_ret as bif_yield;
 
 /// `hibernate/3`.
 // Port of erts/emulator/beam/bif.c:1366-1428 (`hibernate_3`), OTP-29.1.1.
@@ -141,7 +137,7 @@ pub(crate) extern "C" fn hibernate_3(
     let registers = crate::proc_create::raw::registers_at(reg.cast());
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
     if module.as_atom().is_none() || function.as_atom().is_none() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // `MAX_ARG` (erl_vm.h): walk `is_list(args) && arity <= MAX_ARG`, then SYSTEM_LIMIT
     // when the remainder is still a list (`arity > MAX_ARG`), else BADARG if not NIL.
@@ -157,9 +153,9 @@ pub(crate) extern "C" fn hibernate_3(
     }
     if rest != Term::NIL {
         if arity > MAX_ARG {
-            return crate::native_hooks::from_raw(bif_system_limit(c_p));
+            return bif_system_limit(c_p);
         }
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
 
     // `BIF_P->stop = BIF_P->hend - CP_SIZE`; `return_trace_frames = 0`; `catches = 0`.
@@ -180,7 +176,7 @@ pub(crate) extern "C" fn hibernate_3(
     p.heap_mut().abi.arity = 3;
     p.heap_mut().abi.i = crate::beam_jit_main::beam_run_process();
     p.heap_mut().abi.exc.freason = arinsal_term::exc::TRAP;
-    crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE)
+    Term::NON_VALUE
 }
 
 /// `BIF_ERROR(c_p, freason)`: only `freason` (a cause is already in `fvalue`); `handle_error`
@@ -189,9 +185,9 @@ pub(crate) extern "C" fn hibernate_3(
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub(crate) fn bif_error(c_p: *mut ProcessHeader, freason: u64) -> u64 {
+pub(crate) fn bif_error(c_p: *mut ProcessHeader, freason: u64) -> Term {
     crate::raw::beam_common_ffi::exception_fields(c_p).freason = freason;
-    arinsal_term::THE_NON_VALUE
+    Term::NON_VALUE
 }
 
 /// Store the reason while preparing a BIF helper's `THE_NON_VALUE` return.
@@ -210,21 +206,21 @@ pub(crate) fn bif_error_trapped(
     bif: &'static arinsal_term::ExportEntry,
     args: &[Term],
     freason: u64,
-) -> u64 {
+) -> Term {
     let abi = &mut c_p.heap_mut().abi;
     abi.exc.freason = freason;
     abi.current = std::ptr::from_ref(&bif.info.mfa).cast();
     for (index, arg) in args.iter().copied().enumerate() {
         crate::bif_table::set_bif_arg(reg, index, arg);
     }
-    arinsal_term::THE_NON_VALUE
+    Term::NON_VALUE
 }
 
 /// `BIF_ERROR(c_p, BADARG)`.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub(crate) fn bif_badarg(c_p: *mut ProcessHeader) -> u64 {
+pub(crate) fn bif_badarg(c_p: *mut ProcessHeader) -> Term {
     bif_error(c_p, arinsal_term::exc::EXC_BADARG)
 }
 
@@ -232,18 +228,18 @@ pub(crate) fn bif_badarg(c_p: *mut ProcessHeader) -> u64 {
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub(crate) fn bif_badarg_with_cause(c_p: *mut ProcessHeader, cause: Term) -> u64 {
+pub(crate) fn bif_badarg_with_cause(c_p: *mut ProcessHeader, cause: Term) -> Term {
     let exc = crate::raw::beam_common_ffi::exception_fields(c_p);
-    exc.fvalue = crate::native_hooks::raw(cause);
+    exc.fvalue = cause;
     exc.freason = arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
-    arinsal_term::THE_NON_VALUE
+    Term::NON_VALUE
 }
 
 /// `BIF_ERROR(c_p, SYSTEM_LIMIT)`.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub(crate) fn bif_system_limit(c_p: *mut ProcessHeader) -> u64 {
+pub(crate) fn bif_system_limit(c_p: *mut ProcessHeader) -> Term {
     bif_error(c_p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
@@ -271,13 +267,13 @@ pub(crate) extern "C" fn bump_reductions_1(
 ) -> Term {
     let [reds] = bif_args::<1>(reg);
     let Some(reds) = reds.as_small().filter(|reds| *reds >= 0) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let p = &mut crate::CP::bif_p(c_p);
     // `reds > CONTEXT_REDS` is capped; BIF_RET2 bumps after the cap.
     let reds = reds.min(i64::from(crate::process::CONTEXT_REDS)) as i32;
     bump_reds(p, reds);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `monitor/2`.
@@ -289,7 +285,7 @@ pub(crate) extern "C" fn monitor_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(monitor(p, args[0], args[1], 0, None).word())
+    monitor(p, args[0], args[1], 0, None)
 }
 
 /// `monitor/3`.
@@ -302,9 +298,9 @@ pub(crate) extern "C" fn monitor_3(
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
     let Some((add_oflags, tag)) = erts_monitor_opts(args[2]) else {
-        return crate::native_hooks::from_raw(badarg_ext(p, Term::atom(atoms::BADOPT)).word());
+        return badarg_ext(p, Term::atom(atoms::BADOPT));
     };
-    crate::native_hooks::from_raw(monitor(p, args[0], args[1], add_oflags, tag).word())
+    monitor(p, args[0], args[1], add_oflags, tag)
 }
 
 /// `demonitor/1`.
@@ -316,11 +312,11 @@ pub(crate) extern "C" fn demonitor_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(match erts_demonitor(p, args[0]) {
-        Ok((Demonitor::False | Demonitor::True, _)) => Term::atom(atoms::TRUE).word(),
-        Ok((Demonitor::Yield, _)) => erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE)).word(),
-        Err(()) => erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word(),
-    })
+    match erts_demonitor(p, args[0]) {
+        Ok((Demonitor::False | Demonitor::True, _)) => Term::atom(atoms::TRUE),
+        Ok((Demonitor::Yield, _)) => erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE)),
+        Err(()) => erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG),
+    }
 }
 
 /// `demonitor/2`.
@@ -333,16 +329,12 @@ pub(crate) extern "C" fn demonitor_2(
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
     let Some((flush, info)) = crate::signals::demonitor_flags(args[1]) else {
-        return crate::native_hooks::from_raw(
-            erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word(),
-        );
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let (res, multi) = match erts_demonitor(p, args[0]) {
         Ok(state) => state,
         Err(()) => {
-            return crate::native_hooks::from_raw(
-                erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word(),
-            );
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
     };
     let result = Term::atom(if info && res == Demonitor::False {
@@ -350,22 +342,20 @@ pub(crate) extern "C" fn demonitor_2(
     } else {
         atoms::TRUE
     });
-    crate::native_hooks::from_raw(match res {
+    match res {
         Demonitor::False | Demonitor::True => {
             if flush && (res == Demonitor::False || multi) {
-                return crate::native_hooks::from_raw(
-                    crate::signals::flush_monitor_trap(p, args[0], multi, result).word(),
-                );
+                return crate::signals::flush_monitor_trap(p, args[0], multi, result);
             }
-            result.word()
+            result
         }
         // Return true after yield.
         Demonitor::Yield if flush => {
             crate::bif_traps::vbump_all_reds(p);
-            crate::signals::flush_monitor_trap(p, args[0], multi, result).word()
+            crate::signals::flush_monitor_trap(p, args[0], multi, result)
         }
-        Demonitor::Yield => erts_bif_prep_yield_return(p, result).word(),
-    })
+        Demonitor::Yield => erts_bif_prep_yield_return(p, result),
+    }
 }
 
 /// `monitor(Type, Item [, Opts])`: `erts_monitor_opts` for `monitor/3`, then the type arms.
@@ -644,7 +634,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(Demonitor, 
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 pub(crate) fn badarg_ext(p: &mut crate::CP<'_>, cause: Term) -> Term {
-    p.heap_mut().abi.exc.fvalue = cause.word();
+    p.heap_mut().abi.exc.fvalue = cause;
     p.heap_mut().abi.exc.freason =
         arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
     Term::NON_VALUE
@@ -661,27 +651,25 @@ pub(crate) extern "C" fn make_fun_3(
     let (Some(module), Some(function), Some(arity)) =
         (module.as_atom(), function.as_atom(), arity.as_small())
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     // `arity < 0 || arity > MAX_ARG`.
     let Ok(arity) = u32::try_from(arity) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if arity > u32::from(u8::MAX) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // erts_export_get_or_make_stub, then `BIF_RET(ep->lambda)`: the export's shared literal
     // fun, built at its first request.
-    crate::native_hooks::from_raw(crate::native_hooks::raw(arinsal_term::export_lambda(
-        module, function, arity,
-    )))
+    arinsal_term::export_lambda(module, function, arity)
 }
 
 /// `self/0`: `c_p->common.id`, already the tagged pid on the header.
 // Port of erts/emulator/beam/bif.c (self_0), OTP-29.1.1.
 pub(crate) extern "C" fn self_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
+    arinsal_term::raw::term_from_bits(
         p.heap()
             .abi
             .common
@@ -698,7 +686,7 @@ pub(crate) extern "C" fn group_leader_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(p.heap().abi.group_leader.word())
+    p.heap().abi.group_leader
 }
 
 /// `erts_internal:group_leader/2`: set a local leader or send a distribution signal.
@@ -710,7 +698,7 @@ pub(crate) extern "C" fn erts_internal_group_leader_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [leader, target] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(group_leader_2(p, leader, target).word())
+    group_leader_2(p, leader, target)
 }
 
 // Port of erts/emulator/beam/bif.c (erts_internal_group_leader_2), OTP-29.1.1.
@@ -810,7 +798,7 @@ pub(crate) extern "C" fn process_flag_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [flag, value] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(process_flag(p, flag, value).word())
+    process_flag(p, flag, value)
 }
 
 /// The arms of `process_flag_2`, then `process_flag_aux` (`save_calls`). The scheduling arms
@@ -990,7 +978,7 @@ pub(crate) extern "C" fn ebif_bang_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(erl_send(c_p, reg))
+    erl_send(c_p, reg)
 }
 
 /// `send/2`: `erl_send`. The `send` instruction calls it through the `send/2` export
@@ -998,7 +986,7 @@ pub(crate) extern "C" fn ebif_bang_2(
 // Port of erts/emulator/beam/bif.c (send_2) and jit/arm/instr_bif.cpp (emit_send), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn send_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(erl_send(c_p, reg))
+    erl_send(c_p, reg)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::Send2Fn = send_2;
 
@@ -1006,7 +994,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::Send2Fn = send_2;
 /// message as the value, or `ERTS_BIF_PREP_YIELD_RETURN` when that used up the slice.
 // Port of erts/emulator/beam/bif.c (erl_send), OTP-29.1.1.
 #[inline(always)]
-fn erl_send(c_p: *mut ProcessHeader, reg: *mut Term) -> u64 {
+fn erl_send(c_p: *mut ProcessHeader, reg: *mut Term) -> Term {
     let [to, msg] = crate::bif_table::bif_args::<2>(reg);
     let mut refp = Term::NIL;
     let mut ctxp = Term::NIL;
@@ -1021,20 +1009,20 @@ fn erl_send(c_p: *mut ProcessHeader, reg: *mut Term) -> u64 {
     );
     let p = &mut crate::CP::bif_p(c_p);
     if result >= 0 {
-        return send_return(p, msg).word();
+        return send_return(p, msg);
     }
     match result {
-        SEND_NOCONNECT => msg.word(),
+        SEND_NOCONNECT => msg,
         // The sender is suspended on the busy port; the send is redone through the send/2
         // export once it is resumed.
         SEND_YIELD => bif_yield(p, crate::bif_table::BIF_ERLANG_SEND_2, &[to, msg]),
-        SEND_YIELD_RETURN => erts_bif_prep_yield_return(p, msg).word(),
-        SEND_AWAIT_RESULT => send_await_result(p, refp, msg, msg).word(),
+        SEND_YIELD_RETURN => erts_bif_prep_yield_return(p, msg),
+        SEND_AWAIT_RESULT => send_await_result(p, refp, msg, msg),
         SEND_BADARG => bif_badarg(c_p),
         SEND_SYSTEM_LIMIT => bif_system_limit(c_p),
         SEND_USER_ERROR => bif_error(c_p, arinsal_term::exc::EXC_ERROR),
         SEND_INTERNAL_ERROR => bif_error(c_p, arinsal_term::exc::EXC_INTERNAL_ERROR),
-        SEND_YIELD_CONTINUE => send_yield_continue(p, ctxp).word(),
+        SEND_YIELD_CONTINUE => send_yield_continue(p, ctxp),
         _ => unreachable!("invalid send result code {result}"),
     }
 }
@@ -1071,21 +1059,21 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
         );
     let Some((result, return_term, no_suspend)) = outcome else {
         p.set_gc_enabled(true);
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(match result {
+    match result {
         crate::dist::DsigSendRes::Ok => {
             p.set_gc_enabled(true);
-            return_term.word()
+            return_term
         }
         crate::dist::DsigSendRes::Yield if no_suspend => {
             p.set_gc_enabled(true);
-            Term::atom(atoms::NOSUSPEND).word()
+            Term::atom(atoms::NOSUSPEND)
         }
         crate::dist::DsigSendRes::Yield => {
             // ERTS_BIF_YIELD_RETURN(BIF_P, ctx->return_term).
             p.set_gc_enabled(true);
-            erts_bif_prep_yield_return(p, return_term).word()
+            erts_bif_prep_yield_return(p, return_term)
         }
         crate::dist::DsigSendRes::TooLarge => {
             // ERTS_DSIG_SEND_TOO_LRG: erts_set_gc_state(BIF_P, 1); BIF_ERROR(SYSTEM_LIMIT).
@@ -1097,7 +1085,7 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
             bump_all_reds(p);
             bif_trap_export(p, crate::natives::bif::dsend_continue_export(), &[context])
         }
-    })
+    }
 }
 
 /// `result >= 0`: `ERTS_VBUMP_REDS(p, 4)`, then the value, or `ERTS_BIF_PREP_YIELD_RETURN`
@@ -1480,10 +1468,7 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: Ert
     let [to, msg, list] = crate::bif_table::bif_args::<3>(reg);
     let Some(opts) = send_options(list) else {
         // `BIF_P->fvalue = am_badopt; BADARG | EXF_HAS_EXT_INFO`.
-        return crate::native_hooks::from_raw(bif_badarg_with_cause(
-            c_p,
-            Term::atom(atoms::BADOPT),
-        ));
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     };
     let ok = Term::atom(atoms::OK);
     let mut refp = Term::NIL;
@@ -1491,27 +1476,26 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: Ert
     let code = do_send(c_p, to, msg, ok, opts, &mut refp, &mut ctxp);
     let p = &mut crate::CP::bif_p(c_p);
     if code >= 0 {
-        return crate::native_hooks::from_raw(send_return(p, ok).word());
+        return send_return(p, ok);
     }
-    crate::native_hooks::from_raw(match code {
+    match code {
         SEND_NOCONNECT => Term::atom(if opts.noconnect {
             atoms::NOCONNECT
         } else {
             atoms::OK
-        })
-        .word(),
-        SEND_YIELD if opts.nosuspend => Term::atom(atoms::NOSUSPEND).word(),
+        }),
+        SEND_YIELD if opts.nosuspend => Term::atom(atoms::NOSUSPEND),
         SEND_YIELD => bif_yield(p, crate::bif_table::BIF_ERLANG_SEND_3, &[to, msg, list]),
-        SEND_YIELD_RETURN if opts.nosuspend => Term::atom(atoms::NOSUSPEND).word(),
-        SEND_YIELD_RETURN => erts_bif_prep_yield_return(p, ok).word(),
-        SEND_AWAIT_RESULT => send_await_result(p, refp, Term::atom(atoms::NOSUSPEND), ok).word(),
+        SEND_YIELD_RETURN if opts.nosuspend => Term::atom(atoms::NOSUSPEND),
+        SEND_YIELD_RETURN => erts_bif_prep_yield_return(p, ok),
+        SEND_AWAIT_RESULT => send_await_result(p, refp, Term::atom(atoms::NOSUSPEND), ok),
         SEND_BADARG => bif_badarg(c_p),
         SEND_SYSTEM_LIMIT => bif_system_limit(c_p),
         SEND_USER_ERROR => bif_error(c_p, arinsal_term::exc::EXC_ERROR),
         SEND_INTERNAL_ERROR => bif_error(c_p, arinsal_term::exc::EXC_INTERNAL_ERROR),
-        SEND_YIELD_CONTINUE => send_yield_continue(p, ctxp).word(),
+        SEND_YIELD_CONTINUE => send_yield_continue(p, ctxp),
         _ => unreachable!("invalid send result code {code}"),
-    })
+    }
 }
 
 /// The options `send_3` reads.
@@ -1541,7 +1525,7 @@ fn send_options(list: Term) -> Option<SendOptions> {
 pub(crate) extern "C" fn link_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [other] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(link_opt(p, other, Term::NIL).word())
+    link_opt(p, other, Term::NIL)
 }
 
 /// `link/2`.
@@ -1549,7 +1533,7 @@ pub(crate) extern "C" fn link_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: Ert
 pub(crate) extern "C" fn link_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [other, opts] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(link_opt(p, other, opts).word())
+    link_opt(p, other, opts)
 }
 
 /// `erts_link_opts`: whether `priority` is in the proper option list, `None` for a bad list.
@@ -1799,21 +1783,21 @@ pub(crate) extern "C" fn unlink_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [other] = crate::bif_table::bif_args::<1>(reg);
     let Some(me) = p.process().self_pid() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     // `unlink_1` traces before testing the identifier type.
     if crate::trace::is_c_p_traced_fl(p.process(), crate::trace::PROCS) {
         trace_procs(p.process(), arinsal_term::atoms::UNLINK, other);
     }
     if let Some(pid) = Pid::from_term(other) {
-        return crate::native_hooks::from_raw(unlink_local_pid(p, pid));
+        return unlink_local_pid(p, pid);
     }
-    crate::native_hooks::from_raw(unlink(p, other, me).word())
+    unlink(p, other, me)
 }
 
 /// The arms of `unlink_1`.
 // Port of erts/emulator/beam/bif.c (unlink_1), OTP-29.1.1.
-fn unlink_local_pid(p: &mut crate::CP<'_>, pid: Pid) -> u64 {
+fn unlink_local_pid(p: &mut crate::CP<'_>, pid: Pid) -> Term {
     let probe = p.proc_ptr();
     let sender = probe.process();
     // `erts_link_tree_lookup`; keep its node until the send determines whether to
@@ -1842,7 +1826,7 @@ fn unlink_local_pid(p: &mut crate::CP<'_>, pid: Pid) -> u64 {
         }
         id == 0
     });
-    crate::native_hooks::raw(Term::atom(atoms::TRUE))
+    Term::atom(atoms::TRUE)
 }
 
 fn unlink(p: &mut crate::CP<'_>, other: Term, me: Pid) -> Term {
@@ -1868,13 +1852,13 @@ fn unlink(p: &mut crate::CP<'_>, other: Term, me: Pid) -> Term {
 /// `exit/2`.
 // Port of erts/emulator/beam/bif.c (exit_2), OTP-29.1.1.
 pub(crate) extern "C" fn exit_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(exit_signal_bif(c_p, reg, 2, true))
+    exit_signal_bif(c_p, reg, 2, true)
 }
 
 /// `exit/3`.
 // Port of erts/emulator/beam/bif.c (exit_3), OTP-29.1.1.
 pub(crate) extern "C" fn exit_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(exit_signal_bif(c_p, reg, 3, true))
+    exit_signal_bif(c_p, reg, 3, true)
 }
 
 /// `exit_signal/2`.
@@ -1884,7 +1868,7 @@ pub(crate) extern "C" fn exit_signal_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(exit_signal_bif(c_p, reg, 2, false))
+    exit_signal_bif(c_p, reg, 2, false)
 }
 
 /// `exit_signal/3`.
@@ -1894,11 +1878,11 @@ pub(crate) extern "C" fn exit_signal_3(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(exit_signal_bif(c_p, reg, 3, false))
+    exit_signal_bif(c_p, reg, 3, false)
 }
 
 #[inline(always)]
-fn exit_signal_bif(c_p: *mut ProcessHeader, reg: *mut Term, arity: usize, exit2: bool) -> u64 {
+fn exit_signal_bif(c_p: *mut ProcessHeader, reg: *mut Term, arity: usize, exit2: bool) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [id, reason] = crate::bif_table::bif_args::<2>(reg);
     let opts = if arity == 3 {
@@ -1906,7 +1890,7 @@ fn exit_signal_bif(c_p: *mut ProcessHeader, reg: *mut Term, arity: usize, exit2:
     } else {
         Term::NIL
     };
-    send_exit_signal_bif(p, id, reason, opts, exit2).word()
+    send_exit_signal_bif(p, id, reason, opts, exit2)
 }
 
 /// `send_exit_signal_bif(c_p, id, reason, opts, exit2)`.
@@ -1974,12 +1958,10 @@ pub(crate) extern "C" fn spawn_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: Er
     let p = &mut crate::CP::bif_p(c_p);
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
     let mut so = ErlSpawnOpts::new();
-    crate::native_hooks::from_raw(
-        match erl_create_process(p, module, function, args, &mut so) {
-            Ok(pid) => modified_timing_result(p, pid).word(),
-            Err(error) => bif_error(c_p, error.into_freason()),
-        },
-    )
+    match erl_create_process(p, module, function, args, &mut so) {
+        Ok(pid) => modified_timing_result(p, pid),
+        Err(error) => bif_error(c_p, error.into_freason()),
+    }
 }
 
 /// `spawn_link/3`: `spawn/3` with `SPO_LINK` and `link` in `so.opts`.
@@ -1998,12 +1980,10 @@ pub(crate) extern "C" fn spawn_link_3(
         let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
         so.opts = arinsal_term::TermBuilder::new(&mut heap).cons(Term::atom(atoms::LINK), so.opts);
     }
-    crate::native_hooks::from_raw(
-        match erl_create_process(p, module, function, args, &mut so) {
-            Ok(pid) => modified_timing_result(p, pid).word(),
-            Err(error) => bif_error(c_p, error.into_freason()),
-        },
-    )
+    match erl_create_process(p, module, function, args, &mut so) {
+        Ok(pid) => modified_timing_result(p, pid),
+        Err(error) => bif_error(c_p, error.into_freason()),
+    }
 }
 
 /// `spawn_opt/4`. Fail order: bad types, then bad options; a bad option list is
@@ -2016,7 +1996,7 @@ pub(crate) extern "C" fn spawn_opt_4(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module, function, args, opts] = crate::bif_table::bif_args::<4>(reg);
-    crate::native_hooks::from_raw(spawn_opt(p, module, function, args, opts).word())
+    spawn_opt(p, module, function, args, opts)
 }
 
 fn spawn_opt(p: &mut crate::CP<'_>, module: Term, function: Term, args: Term, opts: Term) -> Term {
@@ -2050,7 +2030,7 @@ pub(crate) extern "C" fn erts_internal_spawn_request_4(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module, function, args, opts] = crate::bif_table::bif_args::<4>(reg);
-    crate::native_hooks::from_raw(spawn_request(p, module, function, args, opts).word())
+    spawn_request(p, module, function, args, opts)
 }
 
 fn spawn_request(
@@ -2131,20 +2111,17 @@ pub(crate) extern "C" fn spawn_request_abandon_1(
         // is_not_internal_ref: `badarg` for a non-reference, otherwise not an outstanding
         // spawn_request of this process.
         if id.classify() != arinsal_term::TermKind::Ref {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
-        return crate::native_hooks::from_raw(Term::atom(atoms::FALSE).word());
+        return Term::atom(atoms::FALSE);
     }
     // A local request has completed when spawn_request returned; only a distributed one
     // has a spawn-pending monitor in the process monitor tree.
-    crate::native_hooks::from_raw(
-        Term::atom(if crate::dist::spawn_request_abandon(p, id) {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        })
-        .word(),
-    )
+    Term::atom(if crate::dist::spawn_request_abandon(p, id) {
+        atoms::TRUE
+    } else {
+        atoms::FALSE
+    })
 }
 
 /// `alias/1`.
@@ -2152,7 +2129,7 @@ pub(crate) extern "C" fn spawn_request_abandon_1(
 pub(crate) extern "C" fn alias_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [opts] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(alias(p, opts).word())
+    alias(p, opts)
 }
 
 fn alias(p: &mut crate::CP<'_>, opts: Term) -> Term {
@@ -2199,19 +2176,16 @@ pub(crate) extern "C" fn unalias_1(
     let [reference] = crate::bif_table::bif_args::<1>(reg);
     // erts_get_pid_of_ref: the pid of a pid reference, `undefined` for another reference.
     if reference.classify() != arinsal_term::TermKind::Ref {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let mine = reference
         .local_pid_ref_pid_data()
         .is_some_and(|pid| Some(pid) == p.process().self_pid().map(Pid::data));
-    crate::native_hooks::from_raw(
-        Term::atom(if mine && crate::signals::unalias_origin(p, reference) {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        })
-        .word(),
-    )
+    Term::atom(if mine && crate::signals::unalias_origin(p, reference) {
+        atoms::TRUE
+    } else {
+        atoms::FALSE
+    })
 }
 
 /// `hd/1`. The JIT has its own implementation (`get_hd` and the guard BIF); this is the body
@@ -2219,20 +2193,20 @@ pub(crate) extern "C" fn unalias_1(
 // Port of erts/emulator/beam/bif.c (hd_1), OTP-29.1.1.
 pub(crate) extern "C" fn hd_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [list] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(match arinsal_term::raw::Cons::try_from(list) {
-        Ok(cons) => crate::native_hooks::raw(cons.head()),
+    match arinsal_term::raw::Cons::try_from(list) {
+        Ok(cons) => cons.head(),
         Err(_) => bif_badarg(c_p),
-    })
+    }
 }
 
 /// `tl/1`.
 // Port of erts/emulator/beam/bif.c (tl_1), OTP-29.1.1.
 pub(crate) extern "C" fn tl_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [list] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(match arinsal_term::raw::Cons::try_from(list) {
-        Ok(cons) => crate::native_hooks::raw(cons.tail()),
+    match arinsal_term::raw::Cons::try_from(list) {
+        Ok(cons) => cons.tail(),
         Err(_) => bif_badarg(c_p),
-    })
+    }
 }
 
 /// `element/2`.
@@ -2248,10 +2222,10 @@ pub(crate) extern "C" fn element_2(
         .filter(|ix| *ix >= 1)
         .zip(arinsal_term::raw::Tuple::try_from(tuple).ok())
         .and_then(|(ix, tuple)| tuple.get(ix as usize - 1));
-    crate::native_hooks::from_raw(match element {
-        Some(value) => crate::native_hooks::raw(value),
+    match element {
+        Some(value) => value,
         None => bif_badarg(c_p),
-    })
+    }
 }
 
 /// `tuple_size/1`.
@@ -2262,11 +2236,11 @@ pub(crate) extern "C" fn tuple_size_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [term] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(match arinsal_term::raw::Tuple::try_from(term) {
+    match arinsal_term::raw::Tuple::try_from(term) {
         // A tuple's arity is below 2^24, a small integer.
-        Ok(tuple) => Term::small(tuple.arity() as i64).map_or(0, crate::native_hooks::raw),
+        Ok(tuple) => Term::make_small(tuple.arity() as i64),
         Err(_) => bif_badarg(c_p),
-    })
+    }
 }
 
 /// `setelement/3`: one `HAlloc` of `arity + 1` words, the copy of the tuple, then the replaced
@@ -2278,25 +2252,25 @@ pub(crate) extern "C" fn setelement_3(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(raw::setelement_body(p.heap_mut(), reg, || bif_badarg(c_p)))
+    raw::setelement_body(p.heap_mut(), reg, || bif_badarg(c_p))
 }
 
 /// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, freason)`.
 // Port of erts/emulator/beam/bif.c:1436-1440,1536-1541,4132-4136
 // (error_1, exit_1, throw_1), OTP-29.1.1.
 #[inline(always)]
-fn primary_exception(c_p: *mut ProcessHeader, reg: *mut Term, freason: u64) -> u64 {
+fn primary_exception(c_p: *mut ProcessHeader, reg: *mut Term, freason: u64) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [reason] = bif_args::<1>(reg);
-    p.heap_mut().abi.exc.fvalue = reason.word();
+    p.heap_mut().abi.exc.fvalue = reason;
     p.heap_mut().abi.exc.freason = freason;
-    arinsal_term::THE_NON_VALUE
+    Term::NON_VALUE
 }
 
 /// `error/1`.
 // Port of erts/emulator/beam/bif.c (error_1), OTP-29.1.1.
 pub(crate) extern "C" fn error_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(primary_exception(c_p, reg, arinsal_term::exc::EXC_ERROR))
+    primary_exception(c_p, reg, arinsal_term::exc::EXC_ERROR)
 }
 
 /// `erlang:error/2`: retain the explicit arguments in the BIF error value.
@@ -2304,11 +2278,11 @@ pub(crate) extern "C" fn error_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: Er
 pub(crate) extern "C" fn error_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [reason, arguments] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(error_with_value(
+    error_with_value(
         p,
         &[reason, arguments],
         arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
-    ))
+    )
 }
 
 /// `erlang:nif_error/1`: `error/1` for NIF stubs.
@@ -2318,7 +2292,7 @@ pub(crate) extern "C" fn nif_error_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(primary_exception(c_p, reg, arinsal_term::exc::EXC_ERROR))
+    primary_exception(c_p, reg, arinsal_term::exc::EXC_ERROR)
 }
 
 /// `erlang:nif_error/2`: `error/2` for NIF stubs.
@@ -2330,11 +2304,11 @@ pub(crate) extern "C" fn nif_error_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [reason, arguments] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(error_with_value(
+    error_with_value(
         p,
         &[reason, arguments],
         arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
-    ))
+    )
 }
 
 /// `erlang:error/3`: use the first valid error-info map, or the error/2 form.
@@ -2342,31 +2316,29 @@ pub(crate) extern "C" fn nif_error_2(
 pub(crate) extern "C" fn error_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [reason, arguments, options] = bif_args::<3>(reg);
-    crate::native_hooks::from_raw(
-        if let Some(info) = crate::exceptions::error_info_term(options) {
-            error_with_value(
-                p,
-                &[reason, arguments, info],
-                arinsal_term::exc::EXC_ERROR
-                    | arinsal_term::exc::EXF_ARGLIST
-                    | arinsal_term::exc::EXF_HAS_EXT_INFO,
-            )
-        } else {
-            error_with_value(
-                p,
-                &[reason, arguments],
-                arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
-            )
-        },
-    )
+    if let Some(info) = crate::exceptions::error_info_term(options) {
+        error_with_value(
+            p,
+            &[reason, arguments, info],
+            arinsal_term::exc::EXC_ERROR
+                | arinsal_term::exc::EXF_ARGLIST
+                | arinsal_term::exc::EXF_HAS_EXT_INFO,
+        )
+    } else {
+        error_with_value(
+            p,
+            &[reason, arguments],
+            arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
+        )
+    }
 }
 
-fn error_with_value(p: &mut crate::CP<'_>, values: &[Term], freason: u64) -> u64 {
+fn error_with_value(p: &mut crate::CP<'_>, values: &[Term], freason: u64) -> Term {
     let value = TermBuilder::new(p.heap_mut()).tuple(values);
     p.heap_mut().abi.exc.freason = freason;
-    p.heap_mut().abi.exc.fvalue = value.word();
-    p.heap_mut().abi.ftrace = 0;
-    arinsal_term::THE_NON_VALUE
+    p.heap_mut().abi.exc.fvalue = value;
+    p.heap_mut().abi.ftrace = Term::NIL;
+    Term::NON_VALUE
 }
 
 /// `atom_to_list/1`.
@@ -2379,7 +2351,7 @@ pub(crate) extern "C" fn atom_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = bif_args::<1>(reg);
     let Some(name) = term.as_atom().and_then(|atom| global_atoms().text(atom)) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let count = name.chars().count();
     let list = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
@@ -2388,9 +2360,7 @@ pub(crate) extern "C" fn atom_to_list_1(
         .chars()
         .rev()
         .map(|character| Term::small(i64::from(character as u32)).expect("Unicode point is small"));
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        list.prepend_exact_with_tail(values, Term::NIL),
-    ))
+    list.prepend_exact_with_tail(values, Term::NIL)
 }
 
 const MAX_ATOM_CHARACTERS: usize = 255;
@@ -2435,7 +2405,7 @@ pub(crate) extern "C" fn list_to_atom_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(atom_from_list(c_p, reg, false))
+    atom_from_list(c_p, reg, false)
 }
 
 /// `list_to_existing_atom/1`.
@@ -2445,10 +2415,10 @@ pub(crate) extern "C" fn list_to_existing_atom_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(atom_from_list(c_p, reg, true))
+    atom_from_list(c_p, reg, true)
 }
 
-fn atom_from_list(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> u64 {
+fn atom_from_list(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> Term {
     let [list] = bif_args::<1>(reg);
     let mut bytes = [0; MAX_ATOM_BYTES];
     let written = match unicode_list_bytes(list, &mut bytes) {
@@ -2459,13 +2429,10 @@ fn atom_from_list(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> u6
     if existing {
         return global_atoms()
             .existing(&bytes[..written], AtomEncoding::Utf8)
-            .map_or_else(
-                || bif_badarg(c_p),
-                |atom| crate::native_hooks::raw(Term::atom(atom)),
-            );
+            .map_or_else(|| bif_badarg(c_p), Term::atom);
     }
     match global_atoms().put(&bytes[..written], AtomEncoding::Utf8, false) {
-        Ok(atom) => crate::native_hooks::raw(Term::atom(atom)),
+        Ok(atom) => Term::atom(atom),
         Err(AtomError::TooLong | AtomError::SystemLimit) => bif_system_limit(c_p),
         Err(AtomError::BadEncoding) => bif_badarg(c_p),
     }
@@ -2479,10 +2446,10 @@ pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: Er
         0
     } else {
         let Some(range) = arinsal_arith::big::term_to_uint(range_term) else {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         };
         if range >> 32 != 0 || range == 0 {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         range as u32
     };
@@ -2493,16 +2460,16 @@ pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: Er
     } else {
         let value = hash.wrapping_add(1);
         if value == 0 {
-            return crate::native_hooks::from_raw(crate::erl_arith::erts_mixed_plus(
+            return crate::erl_arith::erts_mixed_plus(
                 c_p,
-                Term::make_small(i64::from(hash)).tagged_word(),
-                Term::make_small(1).tagged_word(),
-            ));
+                Term::make_small(i64::from(hash)),
+                Term::make_small(1),
+            );
         }
         value
     };
     // `erts_make_integer`: the 32-bit result fits the small tag on both supported targets.
-    crate::native_hooks::from_raw(Term::make_small(i64::from(final_hash)).tagged_word())
+    Term::make_small(i64::from(final_hash))
 }
 
 /// `erts_internal:cmp_term/2`.
@@ -2515,9 +2482,7 @@ pub(crate) extern "C" fn cmp_term_2(
     let [left, right] = bif_args::<2>(reg);
     // `erts_internal_cmp_term_2` maps the Sint to -1, 0 or 1.
     let value = cmp_exact(left, right).signum() as i64;
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        Term::small(value).expect("comparison result is small"),
-    ))
+    Term::small(value).expect("comparison result is small")
 }
 
 /// `erlang:is_builtin/3`.
@@ -2529,20 +2494,17 @@ pub(crate) extern "C" fn is_builtin_3(
 ) -> Term {
     let [module, function, arity] = bif_args::<3>(reg);
     let Some(arity) = arity.as_small() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if !module.is_atom() || !function.is_atom() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(
-        Term::atom(
-            if crate::beam_common::erts_is_builtin(module, function, arity as i32) {
-                atoms::TRUE
-            } else {
-                atoms::FALSE
-            },
-        )
-        .tagged_word(),
+    Term::atom(
+        if crate::beam_common::erts_is_builtin(module, function, arity as i32) {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        },
     )
 }
 
@@ -2607,7 +2569,7 @@ pub(crate) extern "C" fn float_to_list_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [value] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(float_to_list_output(c_p, value, Term::NIL))
+    float_to_list_output(c_p, value, Term::NIL)
 }
 
 /// `float_to_list/2`.
@@ -2618,7 +2580,7 @@ pub(crate) extern "C" fn float_to_list_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [value, options] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(float_to_list_output(c_p, value, options))
+    float_to_list_output(c_p, value, options)
 }
 
 /// `float_to_binary/1` and `/2`.
@@ -2629,7 +2591,7 @@ pub(crate) extern "C" fn float_to_binary_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [value] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(float_to_binary_output(c_p, value, Term::NIL))
+    float_to_binary_output(c_p, value, Term::NIL)
 }
 
 /// `float_to_binary/2`.
@@ -2640,30 +2602,29 @@ pub(crate) extern "C" fn float_to_binary_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [value, options] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(float_to_binary_output(c_p, value, options))
+    float_to_binary_output(c_p, value, options)
 }
 
 /// `do_float_to_list`.
 // Port of erts/emulator/beam/bif.c (do_float_to_list), OTP-29.1.1.
-fn float_to_list_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> u64 {
+fn float_to_list_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> Term {
     let mut buffer = arinsal_float::FloatBuffer::uninit();
     let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
         return bif_badarg(c_p);
     };
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::raw(TermBuilder::new(p.heap_mut()).bytes_to_list(bytes))
+    TermBuilder::new(p.heap_mut()).bytes_to_list(bytes)
 }
 
 /// `do_float_to_binary`.
 // Port of erts/emulator/beam/bif.c (do_float_to_binary), OTP-29.1.1.
-fn float_to_binary_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> u64 {
+fn float_to_binary_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> Term {
     let mut buffer = arinsal_float::FloatBuffer::uninit();
     let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
         return bif_badarg(c_p);
     };
     let p = &mut crate::CP::bif_p(c_p);
-    let result = TermBuilder::new(p.heap_mut()).new_binary_from_data(bytes);
-    crate::native_hooks::raw(result)
+    TermBuilder::new(p.heap_mut()).new_binary_from_data(bytes)
 }
 
 /// `list_to_float/1`.
@@ -2679,15 +2640,15 @@ pub(crate) extern "C" fn list_to_float(
     let mut tail = list;
     while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
         let Some(byte) = cons.head().as_small().and_then(|n| u8::try_from(n).ok()) else {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         };
         bytes.push(byte);
         tail = cons.tail();
     }
     if tail != Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(parse_float(c_p, p, &bytes))
+    parse_float(c_p, p, &bytes)
 }
 
 /// `string:list_to_float/1`.
@@ -2699,7 +2660,7 @@ pub(crate) extern "C" fn string_list_to_float_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [list] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::natives::misc::string_list_to_float(p, list).word())
+    crate::natives::misc::string_list_to_float(p, list)
 }
 
 /// `binary_to_float/1`.
@@ -2715,30 +2676,28 @@ pub(crate) extern "C" fn binary_to_float(
         .ok()
         .and_then(|binary| binary.bytes())
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(parse_float(c_p, p, bytes))
+    parse_float(c_p, p, bytes)
 }
 
-fn parse_float(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, bytes: &[u8]) -> u64 {
+fn parse_float(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
     let Ok(value) = arinsal_float::list_to_float(bytes) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::raw(
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).float(value),
-    )
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).float(value)
 }
 
 /// `exit/1`.
 // Port of erts/emulator/beam/bif.c (exit_1), OTP-29.1.1.
 pub(crate) extern "C" fn exit_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(primary_exception(c_p, reg, arinsal_term::exc::EXC_EXIT))
+    primary_exception(c_p, reg, arinsal_term::exc::EXC_EXIT)
 }
 
 /// `throw/1`.
 // Port of erts/emulator/beam/bif.c (throw_1), OTP-29.1.1.
 pub(crate) extern "C" fn throw_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(primary_exception(c_p, reg, arinsal_term::exc::EXC_THROWN))
+    primary_exception(c_p, reg, arinsal_term::exc::EXC_THROWN)
 }
 
 /// `erlang:raise/3` stores a sanitized `freason` and erts' internal ftrace tuple.
@@ -2748,23 +2707,23 @@ pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: Er
     let p = &mut crate::CP::bif_p(c_p);
     let [class, value, stacktrace] = bif_args::<3>(reg);
     let reason = if class == Term::atom(atoms::ERROR) {
-        p.heap_mut().abi.exc.fvalue = value.word();
+        p.heap_mut().abi.exc.fvalue = value;
         EXC_ERROR
     } else if class == Term::atom(atoms::EXIT) {
-        p.heap_mut().abi.exc.fvalue = value.word();
+        p.heap_mut().abi.exc.fvalue = value;
         EXC_EXIT
     } else if class == Term::atom(atoms::THROW) {
-        p.heap_mut().abi.exc.fvalue = value.word();
+        p.heap_mut().abi.exc.fvalue = value;
         EXC_THROWN
     } else {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
+        return Term::atom(atoms::BADARG);
     };
     let reason = reason & !EXF_SAVETRACE;
     if crate::raw::stacktrace::raise_3_store(p.heap_mut(), reason, stacktrace).is_none() {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
+        return Term::atom(atoms::BADARG);
     }
     p.heap_mut().abi.exc.freason = reason;
-    crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE)
+    Term::NON_VALUE
 }
 
 /// `ERTS_MAX_TUPLE_SIZE`.
@@ -2781,9 +2740,9 @@ pub(crate) extern "C" fn tuple_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = bif_args::<1>(reg);
     let Ok(tuple) = arinsal_term::raw::Tuple::try_from(term) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(tuple.to_list(p.heap_mut())))
+    tuple.to_list(p.heap_mut())
 }
 
 /// `list_to_tuple/1`.
@@ -2795,9 +2754,7 @@ pub(crate) extern "C" fn list_to_tuple_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [list] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(raw::list_to_tuple_body(p.heap_mut(), list, || {
-        bif_badarg(c_p)
-    }))
+    raw::list_to_tuple_body(p.heap_mut(), list, || bif_badarg(c_p))
 }
 
 /// The arity argument of `make_tuple/2,3`, `None` for `BADARG`.
@@ -2817,11 +2774,9 @@ pub(crate) extern "C" fn make_tuple_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [n, initial] = bif_args::<2>(reg);
     let Some(n) = make_tuple_arity(n) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        p.heap_mut().make_tuple(n, initial),
-    ))
+    p.heap_mut().make_tuple(n, initial)
 }
 
 /// `make_tuple/3`: the tuple of `BIF_ARG_2`, then each `{Index, Value}` of the list stored.
@@ -2834,7 +2789,7 @@ pub(crate) extern "C" fn make_tuple_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [n, initial, mut list] = bif_args::<3>(reg);
     let Some(limit) = make_tuple_arity(n) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let mut builder = TermBuilder::new(p.heap_mut());
     let mut tuple = builder.reserve_tuple(limit, initial);
@@ -2844,14 +2799,14 @@ pub(crate) extern "C" fn make_tuple_3(
             .ok()
             .filter(|entry| entry.arity() == 2)
         else {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         };
         let Some(index) = entry.get(0).and_then(Term::as_small) else {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         };
         let index = (index as usize).wrapping_sub(1);
         if index >= limit {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         tuple.set(
             index,
@@ -2859,9 +2814,9 @@ pub(crate) extern "C" fn make_tuple_3(
         );
     }
     if list != Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(tuple.finish().word())
+    tuple.finish()
 }
 
 /// `append_element/2`.
@@ -2877,11 +2832,9 @@ pub(crate) extern "C" fn append_element_2(
         .ok()
         .filter(|source| source.arity() < ERTS_MAX_TUPLE_SIZE)
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        p.heap_mut().append_element(source, value),
-    ))
+    p.heap_mut().append_element(source, value)
 }
 
 /// `delete_element/2`.
@@ -2894,17 +2847,15 @@ pub(crate) extern "C" fn delete_element_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [index, tuple] = bif_args::<2>(reg);
     let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Some(ix) = index
         .as_small()
         .filter(|ix| *ix >= 1 && *ix as usize <= source.arity())
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        p.heap_mut().delete_element(source, ix as usize),
-    ))
+    p.heap_mut().delete_element(source, ix as usize)
 }
 
 /// `insert_element/3`.
@@ -2917,19 +2868,15 @@ pub(crate) extern "C" fn insert_element_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [index, tuple, value] = bif_args::<3>(reg);
     let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Some(ix) = index
         .as_small()
         .filter(|ix| *ix >= 1 && *ix as usize <= source.arity() + 1)
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(p.heap_mut().insert_element(
-        source,
-        ix as usize,
-        value,
-    )))
+    p.heap_mut().insert_element(source, ix as usize, value)
 }
 
 /// `erlang:function_exported/3`: the export of the active code index, plus `apply/2,3` and
@@ -2942,23 +2889,21 @@ pub(crate) extern "C" fn function_exported_3(
 ) -> Term {
     let [module, function, arity] = bif_args::<3>(reg);
     if !module.is_atom() || !function.is_atom() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let Some(arity) = arity.as_small() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let arity = arity as i32;
     let mfa = arinsal_term::ErtsCodeMfa {
-        module: module.tagged_word(),
-        function: function.tagged_word(),
+        module,
+        function,
         arity: arity as u32 as usize,
     };
     let ix = arinsal_term::code_ix::erts_active_code_ix_nob();
     let exported = crate::export::find_function(&mfa, ix).is_some()
         || crate::beam_common::erts_is_builtin(module, function, arity);
-    crate::native_hooks::from_raw(
-        Term::atom(if exported { atoms::TRUE } else { atoms::FALSE }).tagged_word(),
-    )
+    Term::atom(if exported { atoms::TRUE } else { atoms::FALSE })
 }
 
 /// `erlang:pid_to_list/1`.
@@ -2971,9 +2916,9 @@ pub(crate) extern "C" fn pid_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [pid] = bif_args::<1>(reg);
     if pid.classify() != TermKind::Pid {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(crate::natives::proc::term2list_dsprintf(p, pid).word())
+    crate::natives::proc::term2list_dsprintf(p, pid)
 }
 
 /// `erlang:ref_to_list/1`.
@@ -2986,10 +2931,10 @@ pub(crate) extern "C" fn ref_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [reference] = bif_args::<1>(reg);
     if reference.classify() != TermKind::Ref {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     reference.save_magic_ref();
-    crate::native_hooks::from_raw(crate::natives::proc::term2list_dsprintf(p, reference).word())
+    crate::natives::proc::term2list_dsprintf(p, reference)
 }
 
 /// `erlang:port_to_list/1`.
@@ -3002,9 +2947,9 @@ pub(crate) extern "C" fn port_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [port] = bif_args::<1>(reg);
     if port.classify() != TermKind::Port {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(crate::natives::proc::term2list_dsprintf(p, port).word())
+    crate::natives::proc::term2list_dsprintf(p, port)
 }
 
 /// `erlang:fun_to_list/1`.
@@ -3017,9 +2962,9 @@ pub(crate) extern "C" fn fun_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [fun] = bif_args::<1>(reg);
     if fun.classify() != TermKind::Fun {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(crate::natives::proc::term2list_dsprintf(p, fun).word())
+    crate::natives::proc::term2list_dsprintf(p, fun)
 }
 
 /// `intlist_to_buf(list, buf, len)` followed by `buf[i] = '\0'`: the bytes of a list of bytes
@@ -3094,40 +3039,40 @@ pub(crate) extern "C" fn list_to_port_1(
     let [list] = bif_args::<1>(reg);
     // `char buf[6 /* #Port< */ + 11 /* Node. */ + 21 /* Num> */ + 1 /* \0 */]`.
     let Some(buf) = intlist_to_buf(list, 6 + 11 + 21) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if !buf.starts_with(b"#Port<") {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let mut cp = CStr { buf: &buf, at: 6 };
     if !cp.at_digit() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // `Uint32 node`: the digits wrap at 32 bits.
     let node = cp.uint() as u32;
     if !cp.eat(b'.') || !cp.at_digit() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let num = cp.uint();
     if !cp.eat(b'>') || cp.peek() != 0 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let Some(dep) = crate::node_tables::erts_channel_no_to_dist_entry(u64::from(node)) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if dep.is_this() {
-        return crate::native_hooks::from_raw(match Term::port(num) {
-            Some(port) => port.word(),
+        return match Term::port(num) {
+            Some(port) => port,
             None => bif_badarg(c_p),
-        });
+        };
     }
     if dep.cid() == Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let creation = dep.rlock().rest.creation;
     let node = arinsal_term::Node::new(dep.sysname, creation);
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(TermBuilder::new(&mut heap).external_port(node, num).word())
+    TermBuilder::new(&mut heap).external_port(node, num)
 }
 
 /// `erlang:list_to_ref/1`.
@@ -3150,10 +3095,10 @@ pub(crate) extern "C" fn list_to_ref_1(
     let [list] = bif_args::<1>(reg);
     // `char buf[5 /* #Ref< */ + (1 + ERTS_MAX_REF_NUMBERS)*(10 + 1) /* N.X.Y.Z> */ + 1]`.
     let Some(buf) = intlist_to_buf(list, 5 + (1 + ERTS_MAX_REF_NUMBERS) * 11) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if !buf.starts_with(b"#Ref<") {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let mut cp = CStr { buf: &buf, at: 5 };
     let mut ints = [0u64; 1 + ERTS_MAX_REF_NUMBERS];
@@ -3161,23 +3106,23 @@ pub(crate) extern "C" fn list_to_ref_1(
     let mut last = 0;
     for (i, slot) in ints.iter_mut().enumerate() {
         if !cp.at_digit() {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         *slot = cp.uint();
         parsed += 1;
         last = i;
         if *slot > u64::from(u32::MAX) {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         if cp.peek() == b'>' {
             break;
         }
         if !cp.eat(b'.') {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
     }
     if !cp.eat(b'>') || cp.peek() != 0 || parsed < 2 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // `refn[n++] = ints[i]` for i = last down to 1: the printed order is reversed.
     let mut refn = [0u32; ERTS_MAX_REF_NUMBERS];
@@ -3187,56 +3132,48 @@ pub(crate) extern "C" fn list_to_ref_1(
         n += 1;
     }
     let Some(dep) = crate::node_tables::erts_channel_no_to_dist_entry(ints[0]) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     if dep.is_this() {
         if refn[0] >= MAX_REFERENCE || (n != ERTS_REF_NUMBERS && n != ERTS_PID_REF_NUMBERS) {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         let numbers = [refn[0], refn[1], refn[2]];
         if crate::unique::erts_get_ref_numbers_thr_id(numbers)
             > crate::erl_process::erts_no_schedulers()
         {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         let ordinary = |heap: &mut arinsal_term::ProcessHeapHandle<'_>| {
             TermBuilder::new(heap).local_ref(numbers)
         };
         if numbers[1] & (REF1_MAGIC_MARKER_BIT | REF1_PID_MARKER_BIT) == 0 {
-            return crate::native_hooks::from_raw(ordinary(&mut heap).word());
+            return ordinary(&mut heap);
         }
         // `erts_pid_ref_lookup(refn, n)`: only five numbers with the pid marker carry a pid.
         if n == ERTS_PID_REF_NUMBERS && numbers[1] & REF1_PID_MARKER_BIT != 0 {
             let pid = Term::from_immed_word(u64::from(refn[3]) | (u64::from(refn[4]) << 32));
-            return crate::native_hooks::from_raw(
-                match pid.filter(|pid| pid.classify() == TermKind::Pid) {
-                    Some(pid) => TermBuilder::new(&mut heap)
-                        .local_pid_ref(numbers, pid)
-                        .word(),
-                    None => bif_badarg(c_p),
-                },
-            );
+            return match pid.filter(|pid| pid.classify() == TermKind::Pid) {
+                Some(pid) => TermBuilder::new(&mut heap).local_pid_ref(numbers, pid),
+                None => bif_badarg(c_p),
+            };
         }
         // `erts_magic_ref_lookup_bin(refn)`.
         let saved = (numbers[1] & REF1_MAGIC_MARKER_BIT != 0)
             .then(|| arinsal_term::MagicBin::lookup_saved_numbers(numbers))
             .flatten();
-        return crate::native_hooks::from_raw(match saved {
-            Some(owner) => TermBuilder::new(&mut heap).magic_ref(owner).word(),
-            None => ordinary(&mut heap).word(),
-        });
+        return match saved {
+            Some(owner) => TermBuilder::new(&mut heap).magic_ref(owner),
+            None => ordinary(&mut heap),
+        };
     }
     if dep.cid() == Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let creation = dep.rlock().rest.creation;
     let node = arinsal_term::Node::new(dep.sysname, creation);
-    crate::native_hooks::from_raw(
-        TermBuilder::new(&mut heap)
-            .external_ref(node, &refn[..n])
-            .word(),
-    )
+    TermBuilder::new(&mut heap).external_ref(node, &refn[..n])
 }
 
 /// `erts_internal:process_flag/3`.
@@ -3247,9 +3184,7 @@ pub(crate) extern "C" fn erts_internal_process_flag_3(
     _i: ErtsCodePtr,
 ) -> Term {
     let [target, name, value] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(
-        crate::natives::proc::process_flag_3(c_p.cast(), target, name, value).word(),
-    )
+    crate::natives::proc::process_flag_3(c_p.cast(), target, name, value)
 }
 
 /// `erts_internal:group_leader/3`.
@@ -3262,13 +3197,13 @@ pub(crate) extern "C" fn erts_internal_group_leader_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [leader, pid, reference] = bif_args::<3>(reg);
     if !crate::dist::ctl_is_pid(leader) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let Some(pid) = Pid::from_term(pid) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if !crate::dist::ctl_is_internal_ref(reference) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     crate::erts_proc_sched_data(p, |p, esdp| {
         crate::erl_proc_sig_queue::erts_proc_sig_send_group_leader(
@@ -3279,7 +3214,7 @@ pub(crate) extern "C" fn erts_internal_group_leader_3(
         );
     })
     .expect("group_leader runs on a scheduler");
-    crate::native_hooks::from_raw(Term::atom(atoms::OK).word())
+    Term::atom(atoms::OK)
 }
 
 /// `list_to_pid/1`.
@@ -3293,50 +3228,46 @@ pub(crate) extern "C" fn list_to_pid_1(
     let [list] = bif_args::<1>(reg);
     // Max 'Uint64' has 20 decimal digits: `<X.Y.Z>` is at most 64 characters.
     let Some(buf) = intlist_to_buf(list, 64) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let mut cp = CStr { buf: &buf, at: 0 };
     if !cp.eat(b'<') || !cp.at_digit() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let a = cp.uint();
     if !cp.eat(b'.') || !cp.at_digit() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let b = cp.uint();
     if !cp.eat(b'.') || !cp.at_digit() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let c = cp.uint();
     if !cp.eat(b'>') || cp.peek() != 0 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // <a.b.c>: a = node, b = process number, c = serial.
     let Some(dep) = crate::node_tables::erts_channel_no_to_dist_entry(a) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if dep.is_this() {
         // `c > ERTS_MAX_INTERNAL_PID_SERIAL || b > ERTS_MAX_INTERNAL_PID_NUMBER`.
-        return crate::native_hooks::from_raw(match (u32::try_from(b), u32::try_from(c)) {
+        return match (u32::try_from(b), u32::try_from(c)) {
             (Ok(number), Ok(serial)) => match Term::pid(number, serial) {
-                Some(pid) => pid.word(),
+                Some(pid) => pid,
                 None => bif_badarg(c_p),
             },
             _ => bif_badarg(c_p),
-        });
+        };
     }
     if dep.cid() == Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let creation = dep.rlock().rest.creation;
     let node = arinsal_term::Node::new(dep.sysname, creation);
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     // `etp->data.pid.num = b; etp->data.pid.ser = c`: 32-bit fields.
-    crate::native_hooks::from_raw(
-        TermBuilder::new(&mut heap)
-            .external_pid(node, b as u32, c as u32)
-            .word(),
-    )
+    TermBuilder::new(&mut heap).external_pid(node, b as u32, c as u32)
 }
 
 /// `erts_internal:garbage_collect/1`.
@@ -3351,7 +3282,7 @@ pub(crate) extern "C" fn erts_internal_garbage_collect_1(
     if arg == Term::atom(atoms::MAJOR) {
         p.heap_mut().request_full_sweep();
     } else if arg != Term::atom(atoms::MINOR) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // Port of bif.c:4084 (`erts_garbage_collect(BIF_P, 0, NULL, 0)`): the caller spilled
     // live X registers, so this BIF passes no register roots.
@@ -3360,9 +3291,9 @@ pub(crate) extern "C" fn erts_internal_garbage_collect_1(
     // Port of bif.c:4085-4088: max-heap collection already set EXITING; THE_NON_VALUE with
     // that state, no extra freason.
     if p.process().erts_c_p_state_exiting() {
-        return crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE);
+        return Term::NON_VALUE;
     }
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `erlang:dt_put_tag/1`.
@@ -3373,7 +3304,7 @@ pub(crate) extern "C" fn dt_put_tag_1(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::UNDEFINED)))
+    Term::atom(atoms::UNDEFINED)
 }
 
 /// `erlang:dt_get_tag/0`.
@@ -3384,7 +3315,7 @@ pub(crate) extern "C" fn dt_get_tag_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::UNDEFINED)))
+    Term::atom(atoms::UNDEFINED)
 }
 
 /// `erlang:dt_get_tag_data/0`.
@@ -3395,7 +3326,7 @@ pub(crate) extern "C" fn dt_get_tag_data_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::UNDEFINED)))
+    Term::atom(atoms::UNDEFINED)
 }
 
 /// `erlang:dt_prepend_vm_tag_data/1`.
@@ -3406,7 +3337,7 @@ pub(crate) extern "C" fn dt_prepend_vm_tag_data_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(bif_args::<1>(reg)[0]))
+    bif_args::<1>(reg)[0]
 }
 
 /// `erlang:dt_append_vm_tag_data/1`.
@@ -3417,7 +3348,7 @@ pub(crate) extern "C" fn dt_append_vm_tag_data_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(bif_args::<1>(reg)[0]))
+    bif_args::<1>(reg)[0]
 }
 
 /// `erlang:dt_spread_tag/1`.
@@ -3430,9 +3361,9 @@ pub(crate) extern "C" fn dt_spread_tag_1(
 ) -> Term {
     let [flag] = bif_args::<1>(reg);
     if flag != Term::atom(atoms::TRUE) && flag != Term::atom(atoms::FALSE) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `erlang:dt_restore_tag/1`.
@@ -3445,9 +3376,9 @@ pub(crate) extern "C" fn dt_restore_tag_1(
 ) -> Term {
     let [flag] = bif_args::<1>(reg);
     if flag != Term::atom(atoms::TRUE) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 // Scheduling of BIFs via ErtsNativeFunc.
@@ -3500,7 +3431,7 @@ pub(crate) extern "C" fn dirty_bif_result(
         .expect("dirty_bif_result with a wrapper");
     crate::erl_nfunc_sched::erts_nfunc_restore(&mut current, nep.get_mut());
     p.heap_mut().abi.current = current;
-    crate::native_hooks::from_raw(crate::native_hooks::raw(result))
+    result
 }
 
 /// `erts_internal:dirty_bif_trap/N`: a dirty BIF did an ordinary trap; continue at its `i`.
@@ -3522,7 +3453,7 @@ pub(crate) extern "C" fn dirty_bif_trap(
     p.heap_mut().abi.current = current;
     p.heap_mut().abi.i = arinsal_term::ErtsCodePtr::from_addr(func);
     p.heap_mut().abi.exc.freason = arinsal_term::exc::TRAP;
-    crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE)
+    Term::NON_VALUE
 }
 
 /// `erts_internal:dirty_bif_exception/2`: raise what a dirty BIF raised, with the original
@@ -3537,12 +3468,9 @@ pub(crate) extern "C" fn dirty_bif_exception(
     let freason = freason
         .as_small()
         .expect("dirty_bif_exception freason is a small") as u64;
-    crate::CP::bif_p(c_p).heap_mut().abi.exc.fvalue = crate::native_hooks::raw(fvalue);
+    crate::CP::bif_p(c_p).heap_mut().abi.exc.fvalue = fvalue;
     // Restore orig info for error and clear nif wrapper in handle_error().
-    crate::native_hooks::from_raw(bif_error(
-        c_p,
-        freason | arinsal_term::exc::EXF_RESTORE_NFUNC,
-    ))
+    bif_error(c_p, freason | arinsal_term::exc::EXF_RESTORE_NFUNC)
 }
 
 /// Port of erts/emulator/beam/bif.c:5650 (erts_schedule_bif), OTP-29.1.1: schedule `bif` as the
@@ -3561,7 +3489,7 @@ pub(crate) fn erts_schedule_bif(
     module: Term,
     func: Term,
     argc: i32,
-) -> u64 {
+) -> Term {
     use crate::{SchedulerType, psflg};
     let p = &mut crate::CP::bif_p(proc);
     // dbif - direct bif, ibif - indirect bif.
@@ -3572,11 +3500,7 @@ pub(crate) fn erts_schedule_bif(
     };
     let (module, func, argc) = if argc < 0 {
         // Reschedule original call.
-        (
-            crate::native_hooks::from_raw(mfa.module),
-            crate::native_hooks::from_raw(mfa.function),
-            mfa.arity,
-        )
+        (mfa.module, mfa.function, mfa.arity)
     } else {
         (module, func, argc as usize)
     };
@@ -3653,7 +3577,7 @@ pub(crate) fn erts_schedule_bif(
             argv,
         );
     }
-    arinsal_term::THE_NON_VALUE
+    Term::NON_VALUE
 }
 
 /// Port of erts/emulator/beam/bif.h:567 (erts_reschedule_bif), OTP-29.1.1: reschedule the
@@ -3665,7 +3589,7 @@ pub(crate) fn erts_reschedule_bif(
     mfa: &'static arinsal_term::ErtsCodeMfa,
     dbf: crate::bif_table::Bif,
     sched_type: crate::SchedulerType,
-) -> u64 {
+) -> Term {
     erts_schedule_bif(
         proc,
         argv,
@@ -3768,7 +3692,7 @@ pub(crate) fn erts_call_dirty_bif<'p>(
             } else if freason != arinsal_term::exc::TRAP {
                 let argv = [
                     Term::small(freason as i64).expect("freason <= MAX_SMALL"),
-                    crate::native_hooks::from_raw(abi.exc.fvalue),
+                    abi.exc.fvalue,
                 ];
                 schedule(
                     ep,

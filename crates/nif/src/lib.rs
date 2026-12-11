@@ -43,8 +43,9 @@ pub use thread::{
 };
 
 pub use extras::{
-    enif_alloc_env, enif_clear_env, enif_cpu_time, enif_free_env, enif_make_unique_integer,
-    enif_monotonic_time, enif_now_time, enif_term_to_binary,
+    enif_alloc_env, enif_clear_env, enif_compare_monitors, enif_cpu_time, enif_free_env,
+    enif_make_monitor_term, enif_make_unique_integer, enif_monotonic_time, enif_now_time,
+    enif_term_to_binary,
 };
 pub use ioq::{
     ERL_NIF_IOQ_NORMAL, ErlNifIOQueue, enif_ioq_create, enif_ioq_deq, enif_ioq_destroy,
@@ -62,16 +63,16 @@ pub use raw::{
     enif_self, erts_nif_execute_on_halt, with_callback_resource,
 };
 pub use res_monitor::{
-    ResourceMonitor, enif_demonitor_process, enif_monitor_process, erts_fire_nif_monitor,
-    erts_nif_demonitored, monitored_resource_ref, monitored_resource_type, remove_resource_monitor,
-    resource_monitor, resource_monitor_not_sent,
+    ErlNifMonitor, ResourceMonitor, enif_demonitor_process, enif_monitor_process,
+    erts_fire_nif_monitor, erts_nif_demonitored, monitored_resource_ref, monitored_resource_type,
+    resource_monitor,
 };
 pub use resources::{
     enif_alloc_resource, enif_get_resource, enif_init_resource_type, enif_keep_resource,
     enif_make_resource, enif_open_resource_type, enif_open_resource_type_x, enif_release_resource,
     enif_sizeof_resource, erts_nif_call_tab_lock, erts_nif_call_tab_lock_init,
-    resource_data_for_type, resource_down, resource_magic_orig_size, resource_stop,
-    resource_stop_data, resource_term, resource_type_atoms,
+    resource_data_for_type, resource_magic_orig_size, resource_stop, resource_stop_data,
+    resource_term, resource_type_atoms,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.

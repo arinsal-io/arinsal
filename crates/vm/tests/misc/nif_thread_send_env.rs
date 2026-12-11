@@ -99,6 +99,7 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
         "nif_rmon",
         r#"
         #include "erl_nif.h"
+        #include <string.h>
         typedef struct {
             ErlNifPid receiver;
             ErlNifMonitor monitor;
@@ -137,17 +138,63 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
             if (!enif_get_resource(env, argv[0], type, (void **)&r)) return enif_make_badarg(env);
             return enif_make_int(env, enif_demonitor_process(env, r, &r->monitor));
         }
+        static ERL_NIF_TERM monitor_handles(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid target;
+            if (!enif_get_local_pid(env, argv[0], &target)) return enif_make_badarg(env);
+            Resource *r = enif_alloc_resource(type, sizeof(*r));
+            enif_self(env, &r->receiver);
+            ErlNifMonitor first, second;
+            memset(&first, 0xA5, sizeof(first));
+            memset(&second, 0x5A, sizeof(second));
+            if (enif_monitor_process(env, r, &target, &first) ||
+                enif_monitor_process(env, r, &target, &second)) {
+                enif_release_resource(r);
+                return enif_make_atom(env, "monitor_failed");
+            }
+            const size_t ref_bytes = 3 * sizeof(ERL_NIF_TERM);
+            /* ERTS_REF_THING_HEADER from erl_term.h. */
+            ERL_NIF_TERM first_header, second_header;
+            memcpy(&first_header, first.data, sizeof(first_header));
+            memcpy(&second_header, second.data, sizeof(second_header));
+            int ordinary_refs = first_header == 0x90 && second_header == 0x90;
+            int tail_preserved = 1;
+            for (size_t i = ref_bytes; i < sizeof(first.data); ++i) {
+                tail_preserved &= first.data[i] == 0xA5 && second.data[i] == 0x5A;
+            }
+            ErlNifMonitor copy = first;
+            memset(copy.data + ref_bytes, 0x3C, sizeof(copy.data) - ref_bytes);
+            int self_equal = enif_compare_monitors(&first, &first) == 0;
+            int cmp = enif_compare_monitors(&first, &second);
+            int bytes_cmp = memcmp(first.data, second.data, ref_bytes);
+            int distinct = cmp != 0 && (cmp < 0) == (bytes_cmp < 0);
+            int copy_equal = enif_compare_monitors(&first, &copy) == 0;
+            ERL_NIF_TERM first_ref = enif_make_monitor_term(env, &first);
+            ERL_NIF_TERM copy_ref = enif_make_monitor_term(env, &copy);
+            ERL_NIF_TERM second_ref = enif_make_monitor_term(env, &second);
+            int removed = enif_demonitor_process(env, r, &copy);
+            int missing = enif_demonitor_process(env, r, &first);
+            int other_removed = enif_demonitor_process(env, r, &second);
+            enif_release_resource(r);
+            return enif_make_tuple(env, 11, enif_make_int(env, ordinary_refs),
+                enif_make_int(env, tail_preserved),
+                enif_make_int(env, self_equal), enif_make_int(env, distinct),
+                enif_make_int(env, copy_equal), first_ref, copy_ref, second_ref,
+                enif_make_int(env, removed), enif_make_int(env, missing),
+                enif_make_int(env, other_removed));
+        }
         static ErlNifFunc funcs[] = {
-            {"watch", 1, monitor, 0}, {"unwatch", 1, demonitor, 0}};
+            {"watch", 1, monitor, 0}, {"unwatch", 1, demonitor, 0},
+            {"monitor_handles", 1, monitor_handles, 0}};
         ERL_NIF_INIT(nif_rmon, funcs, load, NULL, NULL, NULL)
         "#,
     );
     let source = format!(
         r#"-module(nif_rmon).
-        -export([run/0, watch/1, unwatch/1]).
-        -nifs([watch/1, unwatch/1]).
+        -export([run/0, watch/1, unwatch/1, monitor_handles/1]).
+        -nifs([watch/1, unwatch/1, monitor_handles/1]).
         watch(_) -> erlang:nif_error(not_loaded).
         unwatch(_) -> erlang:nif_error(not_loaded).
+        monitor_handles(_) -> erlang:nif_error(not_loaded).
         worker() -> receive stop -> ok end.
         stopped(Pid, Mon) ->
             receive {{'DOWN', Mon, process, Pid, normal}} -> ok
@@ -212,12 +259,21 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
             1 = watch(Pid),
             0 = await_dtor(0),
             ok.
+        check_monitor_handles() ->
+            {{Pid, Mon}} = spawn_monitor(fun worker/0),
+            {{1, 1, 1, 1, 1, First, First, Second, 0, 1, 0}} = monitor_handles(Pid),
+            true = is_reference(First) andalso is_reference(Second) andalso First =/= Second,
+            Pid ! stop,
+            stopped(Pid, Mon),
+            0 = await_dtor(0),
+            ok.
         run() ->
             ok = erlang:load_nif("{}", 0),
             ok = check(exit_first),
             ok = check(remove_first),
             ok = release_first(),
             ok = dead_target(),
+            ok = check_monitor_handles(),
             lists:foreach(fun(_) -> check(race) end, lists:seq(1, 32)),
             ok."#,
         nif.display()

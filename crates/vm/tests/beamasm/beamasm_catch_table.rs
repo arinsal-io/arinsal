@@ -15,8 +15,8 @@ fn catch_handler_resolves_after_codegen() {
     assembler.emit_i_func_label(ArgVal::label(1).r#as());
     assembler.allocate(2, 0);
     assembler.init_yregs(0, 2);
-    assembler.emit_catch(ArgVal::yreg(0), ArgVal::catch(2));
-    assembler.emit_try_end(ArgVal::yreg(0));
+    assembler.emit_catch(ArgVal::yreg(0).r#as(), ArgVal::catch(2).r#as());
+    assembler.emit_try_end(ArgVal::yreg(0).r#as());
     assembler.deallocate_return(2);
     assembler.emit_i_func_label(ArgVal::label(2).r#as());
     assembler.deallocate_return(2);

@@ -210,8 +210,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => {
                             crate::erl_proc_sig_queue::handle::adj_msgq::handle_cla_exiting(
-                                &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
-                                process.pid(),
+                                &mut crate::CP::bif_p(c_p.cast()),
                                 signal,
                             )
                         }
@@ -437,20 +436,18 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
-unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
-    // SAFETY: the live target holds MAIN for the pending request.
-    let sender = unsafe {
-        (*c_p)
-            .heap
-            .abi
-            .common
-            .id
-            .load(std::sync::atomic::Ordering::Relaxed)
-    };
-    let (requester, reply) =
-        crate::suspend::sync_reply_node(node, crate::native_hooks::from_raw(sender), state);
-    let scheduler = crate::erl_process::erts_scheduler();
-    let _ = scheduler.send_node(requester, reply);
+fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
+    let c_p = crate::CP::bif_p(c_p.cast()).proc_ptr();
+    let (requester, reply) = crate::suspend::sync_reply_node(node, c_p.pid().into(), state);
+    // `rp = erts_proc_lookup(ssusp->requester)` (`erts_proc_lookup_inc_refc` on an unmanaged
+    // dirty scheduler: the lookup keeps thread progress delayed across the queue); without a
+    // receiver the reply is `erts_cleanup_messages`.
+    crate::erts_get_scheduler_data(|esdp| {
+        crate::erl_process::erts_proc_lookup(esdp, requester, |rp| {
+            crate::erts_queue_proc_message(esdp, c_p.process(), rp.proc_ref(), 0, reply, None);
+        });
+    })
+    .expect("signals are handled on a scheduler");
 }
 
 /// Dispatch the nonempty middle queue of a live process under MAIN.

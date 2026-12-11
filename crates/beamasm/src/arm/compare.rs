@@ -4,7 +4,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::{ArgLabel, Type};
+use crate::common::args::{ArgConstant, ArgImmed, ArgLabel, ArgRegister, ArgSource, Type};
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shift, Shifted},
@@ -101,7 +101,14 @@ impl BeamModuleAssembler {
     /// inline, the rest through `arith_compare_shared`; the result is selected by the flags.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:999-1065 (emit_bif_min_max),
     // OTP-29.1.1.
-    pub(crate) fn emit_bif_min_max(&mut self, cc: Cond, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub(crate) fn emit_bif_min_max(
+        &mut self,
+        cc: Cond,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
+    ) {
+        let (lhs, rhs, dst) = (lhs.into(), rhs.into(), dst.into());
         let (l, r) = self.load_two_sources(lhs, ARG1, rhs, ARG2);
         let out = self.pair_destination(dst, ARG1);
         let both_small = self.always_small(lhs) && self.always_small(rhs);
@@ -171,19 +178,25 @@ impl BeamModuleAssembler {
 
     /// Emits `is_eq` (`==`).
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_eq), OTP-29.1.1.
-    pub(crate) fn emit_is_eq_shared(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32) {
-        self.emit_loose_equality(lhs, rhs, fail, false)
+    pub(crate) fn emit_is_eq_shared(&mut self, fail: ArgLabel, lhs: ArgSource, rhs: ArgSource) {
+        self.emit_loose_equality(lhs.into(), rhs.into(), fail, false)
     }
 
     /// Emits `is_ne` (`/=`).
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ne), OTP-29.1.1.
-    pub(crate) fn emit_is_ne_shared(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32) {
-        self.emit_loose_equality(lhs, rhs, fail, true)
+    pub(crate) fn emit_is_ne_shared(&mut self, fail: ArgLabel, lhs: ArgSource, rhs: ArgSource) {
+        self.emit_loose_equality(lhs.into(), rhs.into(), fail, true)
     }
 
-    fn emit_loose_equality(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32, fail_on_equal: bool) {
+    fn emit_loose_equality(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        fail: ArgLabel,
+        fail_on_equal: bool,
+    ) {
         let next = self.code.new_label();
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+        let fail_label = self.resolve_beam_label(fail);
         let (x, y) = self.load_two_sources(lhs, ARG1, rhs, ARG2);
         self.cmp_regs(x, y);
         self.code
@@ -201,8 +214,9 @@ impl BeamModuleAssembler {
 
     /// Emits `is_lt`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_lt), OTP-29.1.1.
-    pub(crate) fn emit_is_lt_shared(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32) {
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+    pub(crate) fn emit_is_lt_shared(&mut self, fail: ArgLabel, lhs: ArgSource, rhs: ArgSource) {
+        let (lhs, rhs) = (lhs.into(), rhs.into());
+        let fail_label = self.resolve_beam_label(fail);
         let (l, r) = self.load_two_sources(lhs, ARG1, rhs, ARG2);
         let integer = type_id::INTEGER;
         let int_or_boxed = type_id::INTEGER | type_id::ALWAYS_BOXED;
@@ -320,8 +334,9 @@ impl BeamModuleAssembler {
 
     /// Emits `is_ge`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ge), OTP-29.1.1.
-    pub(crate) fn emit_is_ge_shared(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32) {
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+    pub(crate) fn emit_is_ge_shared(&mut self, fail: ArgLabel, lhs: ArgSource, rhs: ArgSource) {
+        let (lhs, rhs): (ArgVal, ArgVal) = (lhs.into(), rhs.into());
+        let fail_label = self.resolve_beam_label(fail);
         if self.always_small(lhs) && rhs.is_small() && rhs.is_immed() {
             let l = self.source_reg_into(lhs, ARG1);
             self.cmp_arg(l, rhs);
@@ -408,8 +423,15 @@ impl BeamModuleAssembler {
     /// Emits `is_int_ge`: fails unless the source is an integer not below `min`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_ge),
     // OTP-29.1.1.
-    pub(crate) fn emit_is_int_ge_shared(&mut self, src: ArgVal, min: ArgVal, fail: u32) {
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+    pub(crate) fn emit_is_int_ge_shared(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgRegister,
+        min: ArgConstant,
+    ) {
+        let src: ArgVal = src.into();
+        let min: ArgVal = min.into();
+        let fail_label = self.resolve_beam_label(fail);
         let source = self.source_reg_into(src, ARG1);
         let small = self.code.new_label();
         let next = self.code.new_label();
@@ -438,7 +460,7 @@ impl BeamModuleAssembler {
             this.code.b_cond(Cond::Ne, fail_label);
             this.code.b(next);
             this.code.bind(small);
-            this.cmp_arg(source, min);
+            this.cmp_signed(source, min.r#as::<ArgImmed>().get() as i64);
             this.code.b_cond(Cond::Lt, fail_label);
             this.code.bind(next);
         })
@@ -448,26 +470,15 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_in_range), OTP-29.1.1.
     pub(crate) fn emit_is_int_in_range_shared(
         &mut self,
-        src: ArgVal,
-        min: ArgVal,
-        max: ArgVal,
-        fail: u32,
+        fail: ArgLabel,
+        src: ArgRegister,
+        min: ArgConstant,
+        max: ArgConstant,
     ) {
-        let (
-            ArgVal {
-                ty: Type::Immediate,
-                val: min,
-            },
-            ArgVal {
-                ty: Type::Immediate,
-                val: max,
-            },
-        ) = (min, max)
-        else {
-            unreachable!("range bounds must be immediates")
-        };
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        let source = self.source_reg_into(src, ARG1);
+        let min = ArgVal::from(min).r#as::<ArgImmed>().get();
+        let max = ArgVal::from(max).r#as::<ArgImmed>().get();
+        let fail_label = self.resolve_beam_label(fail);
+        let source = self.source_reg_into(src.into(), ARG1);
         self.preserve_cache(&[TMP1], |this| {
             this.sub_signed(TMP1, source, min as i64);
             this.code.emit(|e| e.tst_imm(TMP1, TAG_IMMED1_MASK));
@@ -477,34 +488,26 @@ impl BeamModuleAssembler {
         })
     }
 
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (sub), OTP-29.1.1.
-    pub(super) fn sub_signed(&mut self, dst: Gpr, mut src: Gpr, value: i64) {
-        let magnitude = value.unsigned_abs();
-        if magnitude == 0 && dst != src {
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:738-758 (sub), OTP-29.1.1.
+    pub(super) fn sub_signed(&mut self, dst: Gpr, src: Gpr, value: i64) {
+        if value < 0 {
+            self.add(dst, src, value.unsigned_abs());
+        } else if value == 0 && dst != src {
             self.code.emit(|e| e.mov_reg(dst, src));
-        } else if magnitude < (1 << 24) {
-            let low = (magnitude & 0xfff) as u16;
-            let high = (magnitude >> 12) as u16;
-            let emit = if value < 0 {
-                arinsal_a64::enc::Emitter::add_imm
-            } else {
-                arinsal_a64::enc::Emitter::sub_imm
-            };
+        } else if value < (1 << 24) {
+            let mut src = src;
+            let (low, high) = ((value & 0xfff) as u16, (value >> 12) as u16);
             if low != 0 {
-                self.code.emit(|e| emit(e, dst, src, low, false));
+                self.code.emit(|e| e.sub_imm(dst, src, low, false));
                 src = dst;
             }
             if high != 0 {
-                self.code.emit(|e| emit(e, dst, src, high, true));
+                self.code.emit(|e| e.sub_imm(dst, src, high, true));
             }
         } else {
             self.code.emit(|e| {
-                e.mov_const(SUPER_TMP, magnitude)?;
-                if value < 0 {
-                    e.add_reg(dst, src, SUPER_TMP, Shift::Lsl, 0)
-                } else {
-                    e.sub_reg(dst, src, SUPER_TMP, Shift::Lsl, 0)
-                }
+                e.mov_const(SUPER_TMP, value as u64)?;
+                e.sub_reg(dst, src, SUPER_TMP, Shift::Lsl, 0)
             });
         }
     }
@@ -513,11 +516,13 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_element), OTP-29.1.1.
     pub(crate) fn emit_bif_element_shared(
         &mut self,
-        fail: u32,
-        pos: ArgVal,
-        tuple: ArgVal,
-        destination: ArgVal,
+        fail: ArgLabel,
+        pos: ArgSource,
+        tuple: ArgSource,
+        destination: ArgRegister,
     ) {
+        let (pos, tuple, destination): (ArgVal, ArgVal, ArgVal) =
+            (pos.into(), tuple.into(), destination.into());
         // Port of instr_guard_bifs.cpp:585-640: a lookup table in a literal tuple indexed by an
         // integer needs neither a tuple test nor, for a known range, a bounds test.
         if self.exact_type(pos, type_id::INTEGER)
@@ -554,8 +559,8 @@ impl BeamModuleAssembler {
             }
             self.code.bind(fail_label);
             if can_fail {
-                if fail != 0 {
-                    let target = self.resolve_beam_label(ArgLabel::new(fail));
+                if fail.get() != 0 {
+                    let target = self.resolve_beam_label(fail);
                     self.code.b(target);
                 } else {
                     self.mov_var(ARG1, p);
@@ -579,8 +584,8 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| e.ldur(TMP2, tuple_reg, -2));
                 self.cmp_signed(TMP2, (position << 6) as i64);
             } else {
-                if fail != 0 {
-                    let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+                if fail.get() != 0 {
+                    let fail_label = self.resolve_beam_label(fail);
                     self.emit_is_boxed_arg(fail_label, tuple, tuple_reg);
                 } else {
                     self.emit_is_boxed_arg(local_fail, tuple, tuple_reg);
@@ -592,8 +597,8 @@ impl BeamModuleAssembler {
                     e.ccmp_reg(TMP2, Gpr::x(10), 0, Cond::Eq)
                 });
             }
-            if fail != 0 {
-                let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+            if fail.get() != 0 {
+                let fail_label = self.resolve_beam_label(fail);
                 self.code.b_cond(Cond::Cc, fail_label);
                 self.code.bind(local_fail);
             } else {
@@ -616,7 +621,7 @@ impl BeamModuleAssembler {
             }
             return self.flush_var(output);
         }
-        if self.exact_type(tuple, type_id::TUPLE) && fail == 0 {
+        if self.exact_type(tuple, type_id::TUPLE) && fail.get() == 0 {
             let (p, t) = self.load_two_sources(pos, ARG1, tuple, ARG2);
             let output = self.pair_destination(destination, ARG1);
             let bad = self.code.new_label();
@@ -655,9 +660,9 @@ impl BeamModuleAssembler {
         // Too much code to inline: call a helper fragment.
         self.mov_arg_to_reg(ARG1, pos);
         self.mov_arg_to_reg(ARG2, tuple);
-        if fail != 0 {
+        if fail.get() != 0 {
             self.fragment_call(self.ga(GlobalLabels::BifElementGuardShared));
-            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+            let fail_label = self.resolve_beam_label(fail);
             self.code.cbz(ARG1, fail_label);
         } else {
             self.fragment_call(self.ga(GlobalLabels::BifElementBodyShared));

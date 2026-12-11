@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::exports::driver_output2;
 use crate::drv::termspec::{self, NIL};
-use crate::drv::{ErlDrvMonitor, ErlIOVec, SysIOVec, VecPart, layout, mem, port_of, threads};
+use crate::drv::{ErlDrvMonitor, ErlIOVec, Port, SysIOVec, VecPart, layout, mem, port_of, threads};
 use arinsal_drv::erl_drv_thread::{
     self, ErlDrvCond, ErlDrvMutex, ErlDrvRWLock, ErlDrvThreadFunc, ErlDrvThreadOpts, ErlDrvTid,
 };
@@ -289,7 +289,7 @@ export! {
 
     /// Port of io.c:7037 (driver_monitor_process).
     fn driver_monitor_process(port: *mut c_void, process: usize, monitor: *mut ErlDrvMonitor) -> c_int {
-        let (Some(port), Some(monitor)) = (port_of(port), mem::deref_mut(monitor)) else {
+        let (Some(port), Some(monitor)) = (Port::from_drv_port(port), mem::deref_mut(monitor)) else {
             return -1;
         };
         port.monitor_process(process, monitor)
@@ -297,7 +297,7 @@ export! {
 
     /// Port of io.c:7077 (driver_demonitor_process).
     fn driver_demonitor_process(port: *mut c_void, monitor: *const ErlDrvMonitor) -> c_int {
-        let (Some(port), Some(monitor)) = (port_of(port), mem::deref(monitor)) else {
+        let (Some(port), Some(monitor)) = (Port::from_drv_port(port), mem::deref(monitor)) else {
             return -1;
         };
         port.demonitor_process(monitor)
@@ -305,18 +305,15 @@ export! {
 
     /// Port of io.c:7115 (driver_get_monitored_process).
     fn driver_get_monitored_process(port: *mut c_void, monitor: *const ErlDrvMonitor) -> usize {
-        let (Some(port), Some(monitor)) = (port_of(port), mem::deref(monitor)) else {
+        let (Some(port), Some(monitor)) = (Port::from_drv_port(port), mem::deref(monitor)) else {
             return NIL;
         };
         port.monitored_word(monitor)
     }
 
     /// Port of io.c:7136 (driver_compare_monitors): a memcmp of the two monitors.
-    fn driver_compare_monitors(first: *const ErlDrvMonitor, second: *const ErlDrvMonitor) -> c_int {
-        match (mem::deref(first), mem::deref(second)) {
-            (Some(a), Some(b)) => a.bytes().cmp(b.bytes()) as c_int,
-            _ => 0,
-        }
+    fn driver_compare_monitors(first: &ErlDrvMonitor, second: &ErlDrvMonitor) -> c_int {
+        mem::driver_compare_monitors(first, second)
     }
 
     /// Port of io.c:5203 (set_busy_port).

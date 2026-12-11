@@ -760,7 +760,7 @@ pub(crate) fn notify_sys_task_executed(
                 TermBuilder::new(heap).tuple3(pending.reply_tag(), id, result)
             },
             |node, locks| {
-                crate::erts_queue_proc_message(esdp, &sender, receiver, locks, node);
+                crate::erts_queue_proc_message(esdp, &sender, receiver, locks, node, None);
             },
         );
     };

@@ -19,6 +19,7 @@ use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+#[allow(unsafe_code)]
 mod raw;
 pub use raw::GcRootRange;
 use raw::{offset_stack_slots, release_binary_ref, shrink_writable_binary};
@@ -2462,18 +2463,11 @@ fn setup_rootset<'a>(
         &mut abi.seq_trace_token,
         &mut abi.group_leader,
         &mut abi.parent,
+        &mut abi.exc.fvalue,
+        &mut abi.ftrace,
     ] {
         if term.is_pointer() {
             area(std::slice::from_mut(term));
-        }
-    }
-    // fvalue holds the EXIT reason of a terminating process; raise/3 stores the stacktrace in
-    // ftrace.
-    for word in [&mut abi.exc.fvalue, &mut abi.ftrace] {
-        let mut term = Term(*word);
-        if term.is_pointer() {
-            area(std::slice::from_mut(&mut term));
-            *word = term.0;
         }
     }
     if let Some(refs) = raw::recv_marker_refs(abi.sig_qs.recv_mrk_blk) {
@@ -2498,11 +2492,8 @@ fn offset_rootset_fields(abi: &mut crate::NativeAbi, mut offset: impl FnMut(&mut
     if let Some(dictionary) = abi.dictionary.get_mut() {
         dictionary.buckets_mut().iter_mut().for_each(&mut offset);
     }
-    for word in [&mut abi.exc.fvalue, &mut abi.ftrace] {
-        let mut term = Term(*word);
-        offset(&mut term);
-        *word = term.0;
-    }
+    offset(&mut abi.exc.fvalue);
+    offset(&mut abi.ftrace);
     offset(&mut abi.seq_trace_token);
     offset(&mut abi.group_leader);
     offset(&mut abi.parent);

@@ -43,10 +43,11 @@ pub(super) fn schedule_setup(threads: usize, proc: *mut ()) {
     }
 }
 
-/// Take back the reference retained by `erts_debug_wait_completed`.
-pub(super) fn take_proc(vproc: *mut ()) -> ProcRef {
-    // SAFETY: vproc is the Process reference given to the wait by ProcRef::into_raw.
-    // Only the last participating thread calls this, after the others finish with vproc.
+/// Take back the `erts_proc_inc_refc` reference a callback argument carries
+/// (`erts_debug_wait_completed`, the `erts_debug:set_internal_state` timer callbacks).
+pub(crate) fn take_proc(vproc: *mut ()) -> ProcRef {
+    // SAFETY: vproc is a Process reference given up by ProcRef::into_raw for one callback
+    // chain. Only its last callback calls this, after the others finish with vproc.
     unsafe { ProcRef::from_raw(vproc) }
 }
 

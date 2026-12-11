@@ -120,8 +120,8 @@ impl crate::CP<'_> {
     ) {
         let abi = &mut self.heap_mut().abi;
         abi.u.get_mut().initial = arinsal_term::ErtsCodeMfa {
-            module: Term::atom(module).tagged_word(),
-            function: Term::atom(function).tagged_word(),
+            module: Term::atom(module),
+            function: Term::atom(function),
             arity,
         };
         abi.current = abi.u.get().cast();

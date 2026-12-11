@@ -299,19 +299,13 @@ impl Segment {
     }
 }
 
-/// `erts_extracted_bitstring_size` (erl_bits.h:585-593) for fields the segments extract
-/// inline (at most 64 bits, always a heap bitstring).
-///
-/// Wider fields go through `TermBuilder::sub_binary`, which allocates a BinRef plus a
-/// SubBits (8 words) over a refc owner instead of erts' single SubBits, so the reservation
-/// uses that builder's bound until the binary owner layout is the erts one.
+/// A large extraction shares the match context's `BinRef` through a new `ErlSubBits`.
+// Port of erts/emulator/beam/erl_bits.h:585-593 (erts_extracted_bitstring_size), OTP-29.1.1.
 fn extracted_bitstring_size(bits: u64) -> u64 {
-    if bits <= 64 {
+    if bits <= ERL_ONHEAP_BITS_LIMIT {
         heap_bits_size(bits)
-    } else if bits <= ERL_ONHEAP_BITS_LIMIT {
-        heap_bits_size(bits).max(8)
     } else {
-        8.max(ERL_SUB_BITS_SIZE)
+        ERL_SUB_BITS_SIZE
     }
 }
 

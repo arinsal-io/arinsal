@@ -270,7 +270,7 @@ pub(crate) extern "C" fn has_prepared_code_on_load_1(
     let [prepared] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::from_raw(match has_prepared_code_on_load(prepared) {
         Some(value) => value.word(),
-        None => crate::natives::bif::bif_badarg(c_p),
+        None => crate::natives::bif::bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -332,7 +332,7 @@ pub(crate) extern "C" fn erts_internal_check_process_code_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(name) = module_name(module) else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let (heap, _, psd) = p.rootset_mut();
     let (references, reds) = check_process_code(heap, psd, &name);
@@ -509,12 +509,10 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 for i in 0..num_functions {
                     let mfa = crate::code_ix::raw::code_header_function_mfa(hdr, i);
                     // A function named `[]` is a stub for a BIF that is ignored.
-                    if let Some(function) =
-                        Term::from_immed_word(mfa.function).filter(|term| term.is_atom())
-                    {
+                    if mfa.function.is_atom() {
                         functions.push(make_tuple(
                             p,
-                            &[function, Term::small(mfa.arity as i64).unwrap()],
+                            &[mfa.function, Term::small(mfa.arity as i64).unwrap()],
                         ));
                     }
                 }
@@ -1425,7 +1423,7 @@ pub(crate) fn notify_release_literals(c_p: Option<&Process>) {
                 } else {
                     0
                 };
-                crate::erts_queue_proc_message(esdp, c_p, collector, locks, message);
+                crate::erts_queue_proc_message(esdp, c_p, collector, locks, message, None);
             })
             .expect("erts_queue_release_literals(c_p) runs on a scheduler");
         }

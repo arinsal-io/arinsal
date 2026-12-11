@@ -60,11 +60,7 @@ pub(crate) fn handle_cla(
         debug_assert!(false, "CLA signal without a literal area to copy");
         let node = p.sig_cont_mut().remove_nm_sig(node, None);
         destroy_adj_msgq_yield_markers(&mut p.msgq(), &mut progress);
-        send_cla_reply(
-            p.process().self_pid().expect("a running process has a pid"),
-            node,
-            Term::atom(arinsal_term::atoms::OK),
-        );
+        send_cla_reply(p.process(), node, Term::atom(arinsal_term::atoms::OK));
         return cnt;
     }
     while field != end {
@@ -127,11 +123,7 @@ pub(crate) fn handle_cla(
         return cnt;
     };
     destroy_adj_msgq_yield_markers(&mut p.msgq(), &mut progress);
-    send_cla_reply(
-        p.process().self_pid().expect("a running process has a pid"),
-        node,
-        Term::atom(result),
-    );
+    send_cla_reply(p.process(), node, Term::atom(result));
     cnt.min(REDS_FACTOR * crate::process::CONTEXT_REDS)
 }
 
@@ -293,7 +285,7 @@ pub(crate) fn erts_proc_sig_send_cla_request(sender: &crate::Process, to: Pid, r
         sigtag::OP_ADJ_MSGQ,
     ) {
         send_cla_reply(
-            requester,
+            sender,
             node.expect("rejected CLA request"),
             Term::atom(arinsal_term::atoms::OK),
         );
@@ -317,42 +309,48 @@ pub(crate) fn erts_proc_sig_send_move_msgq_off_heap(to: Pid) {
 
 /// The CLA signal becomes the reply `{copy_literals, ReqId, Result}` to its requester: the
 /// tuple is built in the room left in its heap fragment, and the node is the message.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (send_cla_reply), OTP-29.1.1.
-fn send_cla_reply(sender: Pid, mut node: MessageNode, result: Term) {
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:8083 (send_cla_reply), OTP-29.1.1.
+fn send_cla_reply(c_p: &crate::Process, mut node: MessageNode, result: Term) {
     debug_assert!(result.is_immed());
     node.clear_next();
     let Signal::LiteralAreaCopy(cla) = &node.payload else {
         unreachable!("CLA reply reuses the request node");
     };
-    let (requester, request_id) = (cla.requester, cla.request_id);
-    let reply = {
-        let mut hp = node.heap_fragment().expect("a combined CLA signal");
-        arinsal_term::TermBuilder::new(&mut hp).tuple3(
-            Term::atom(arinsal_term::atoms::COPY_LITERALS),
-            request_id,
-            result,
-        )
-    };
-    node.convert_to_message(arinsal_term::message::MessageWords {
-        data: Some(arinsal_term::message::MessageData::combined()),
-        term: reply,
-        token: Term::atom(arinsal_term::atoms::UNDEFINED),
-    });
-    node.set_from(sender.into());
-    let scheduler = crate::erl_process::erts_scheduler();
-    let _ = scheduler.send_node(requester, node);
+    let (to, request_id) = (cla.requester, cla.request_id);
+    crate::erts_get_scheduler_data(|esdp| {
+        // `rp = erts_proc_lookup(to)`; without a receiver the node is `erts_cleanup_messages`.
+        crate::erl_process::erts_proc_lookup(esdp, to, |rp| {
+            let reply = {
+                let mut hp = node.heap_fragment().expect("a combined CLA signal");
+                arinsal_term::TermBuilder::new(&mut hp).tuple3(
+                    Term::atom(arinsal_term::atoms::COPY_LITERALS),
+                    request_id,
+                    result,
+                )
+            };
+            node.convert_to_message(arinsal_term::message::MessageWords {
+                data: Some(arinsal_term::message::MessageData::combined()),
+                term: reply,
+                token: Term::atom(arinsal_term::atoms::UNDEFINED),
+            });
+            let rp = rp.proc_ref();
+            let rp_locks = if std::ptr::eq(c_p, &**rp) {
+                crate::ERTS_PROC_LOCK_MAIN
+            } else {
+                0
+            };
+            crate::erts_queue_proc_message(esdp, c_p, rp, rp_locks, node, None);
+        });
+    })
+    .expect("signals are handled on a scheduler");
 }
 
 /// Handle an already unlinked CLA while exiting.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla: exiting), OTP-29.1.1.
-pub(crate) fn handle_cla_exiting(
-    entries: &mut MessageQueue<'_>,
-    sender: Pid,
-    mut node: MessageNode,
-) {
+pub(crate) fn handle_cla_exiting(p: &mut crate::CP<'_>, mut node: MessageNode) {
     let Signal::LiteralAreaCopy(copy) = &mut node.payload else {
         unreachable!("CLA exit handling consumes the request");
     };
-    destroy_adj_msgq_yield_markers(entries, &mut copy.yield_data);
-    send_cla_reply(sender, node, Term::atom(arinsal_term::atoms::OK));
+    destroy_adj_msgq_yield_markers(&mut p.msgq(), &mut copy.yield_data);
+    send_cla_reply(p.process(), node, Term::atom(arinsal_term::atoms::OK));
 }

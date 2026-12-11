@@ -69,7 +69,7 @@ fn report(p: &mut crate::CP<'_>, failure: Failure) {
         }
     };
     p.heap_mut().abi.exc.freason = reason;
-    p.heap_mut().abi.exc.fvalue = native_hooks::raw(value);
+    p.heap_mut().abi.exc.fvalue = value;
 }
 
 /// Make the live X registers and the staged operands collector roots; the registers between

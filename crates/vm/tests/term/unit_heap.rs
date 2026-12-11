@@ -1,9 +1,10 @@
 //! Unit tests of `arinsal_term` process heaps and heap blocks (`crates/term/src/heap.rs`), on the
 //! runtime of the one VM image.
 
+use arinsal_difftest::RefErl;
 use arinsal_term::raw::heap_words::heap_realloc;
 use arinsal_term::{
-    HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap, pflags,
+    HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap, pflags, to_owned,
 };
 
 /// Read one heap word.
@@ -16,6 +17,49 @@ fn load(word: *const u64) -> u64 {
 fn store(word: *mut u64, value: u64) {
     // SAFETY: every caller writes a word of the live young heap it allocated.
     unsafe { word.write(value) }
+}
+
+#[test]
+fn typed_heap_constructors_match_erts_on_young_heap_and_fragments() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let otp = RefErl::start().expect("OTP 29.1.1 reference");
+    let expected = otp
+        .eval(
+            "[{1,2},{1,2,3},{1,2,3,4},#{1=>11},#{1=>11,2=>22},#{1=>11,2=>22,3=>33},\
+              [1|2],<<90:7>>,binary:decode_unsigned(<<1,0:64>>),1 bsl 64,-(1 bsl 64)]",
+        )
+        .expect("reference constructor values");
+
+    let mut heap = ProcessHeap::with_words(32);
+    let [a, b, c, d, x, y, z] = [1, 2, 3, 4, 11, 22, 33].map(Term::make_small);
+    assert!(heap.reserve_halloc(usize::MAX, 1).is_none());
+    assert!(heap.reserve_native_halloc(1, usize::MAX).is_none());
+    let tuple = heap
+        .reserve_halloc(3, 2)
+        .unwrap()
+        .allocate()
+        .tuple2_at(a, b);
+    similar_asserts::assert_eq!(heap.used_words(), 3);
+
+    let terms = [
+        tuple,
+        heap.reserve_native_halloc(4, 2)
+            .unwrap()
+            .allocate()
+            .tuple3_at(a, b, c),
+        heap.halloc(5).tuple4_at(a, b, c, d),
+        heap.halloc(6).map1_at(a, x),
+        heap.halloc(8).map2_at(a, x, b, y),
+        heap.halloc(10).map3_at([a, b, c], [x, y, z]),
+        heap.halloc(2).cons_at(a, b),
+        heap.halloc(3).write_heap_bitstring(&[0xda], 1, 7),
+        heap.halloc(3).make_pos_bignum_at(2, |digits| digits[1] = 1),
+        heap.halloc(3).pos_bignum_prefix_at(2, [0, 1]),
+        heap.halloc(3).neg_bignum_prefix_at(2, [0, 1]),
+    ];
+    assert!(heap.fragment_words() > 0);
+    let list = TermBuilder::new(&mut heap).list_from_slice(&terms);
+    similar_asserts::assert_eq!(to_owned(list).unwrap(), expected);
 }
 
 #[test]
@@ -32,7 +76,7 @@ fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
     heap.abi.flags = pflags::F_FORCE_GC;
     // SAFETY: the word is only stored and read back, never dereferenced.
     heap.abi.def_arg_reg[5] = unsafe { Term::from_raw_bits(4000) };
-    heap.abi.exc.fvalue = 0x3333;
+    heap.abi.exc.fvalue = Term::make_small(0x3333);
     heap.abi
         .state
         .store(0x4444, std::sync::atomic::Ordering::Relaxed);
@@ -49,7 +93,7 @@ fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
     similar_asserts::assert_eq!(heap.abi.current, 0x2222_usize as *const core::ffi::c_void);
     similar_asserts::assert_eq!(heap.abi.flags, pflags::F_FORCE_GC);
     similar_asserts::assert_eq!(heap.abi.def_arg_reg[5].tagged_word(), 4000);
-    similar_asserts::assert_eq!(heap.abi.exc.fvalue, 0x3333);
+    similar_asserts::assert_eq!(heap.abi.exc.fvalue, Term::make_small(0x3333));
     similar_asserts::assert_eq!(
         heap.abi.state.load(std::sync::atomic::Ordering::Relaxed),
         0x4444
@@ -84,9 +128,23 @@ fn positive_bignum_block_leaves_digits_for_incremental_fill() {
     }
     similar_asserts::assert_eq!(block.finish_at(0), term);
     similar_asserts::assert_eq!(
-        term.with_bignum_digits_mut(|digits| digits.to_vec()),
+        arinsal_term::raw::with_bignum_digits(term, |digits, _| digits.to_vec()),
         Some(vec![11, 22, 33])
     );
+}
+
+#[test]
+fn bignum_multiplication_can_read_the_same_operand_twice() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let otp = RefErl::start().expect("OTP 29.1.1 reference");
+    let expected = otp
+        .eval("X = (1 bsl 100) + 444, X * X")
+        .expect("reference bignum square");
+    let mut heap = VecHeap::new();
+    let mut builder = TermBuilder::new(&mut heap);
+    let operand = builder.int_from_i128((1i128 << 100) + 444);
+    let product = builder.bignum_times(operand, operand).unwrap();
+    similar_asserts::assert_eq!(to_owned(product).unwrap(), expected);
 }
 
 #[test]

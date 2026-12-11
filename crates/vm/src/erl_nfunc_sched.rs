@@ -102,8 +102,8 @@ pub(crate) fn erts_nfunc_schedule(
     }
     debug_assert!(argv.1 <= reg_len);
     crate::raw::nfunc_schedule::copy_argv(reg, argv.0, argv.1);
-    nep.trampoline.info.mfa.module = crate::native_hooks::raw(module);
-    nep.trampoline.info.mfa.function = crate::native_hooks::raw(func);
+    nep.trampoline.info.mfa.module = module;
+    nep.trampoline.info.mfa.function = func;
     nep.trampoline.info.mfa.arity = argv.1;
     nep.trampoline.dfunc = dfunc;
     nep.func = ifunc;
@@ -181,7 +181,7 @@ pub(crate) fn trampoline_mfa(
     }
     let mfa = &nfunc_trap_wrapper(psd)?.get().trampoline.info.mfa;
     let atoms = arinsal_term::global_atoms();
-    let module = atoms.text(crate::native_hooks::from_raw(mfa.module).as_atom()?)?;
-    let function = atoms.text(crate::native_hooks::from_raw(mfa.function).as_atom()?)?;
+    let module = atoms.text(mfa.module.as_atom()?)?;
+    let function = atoms.text(mfa.function.as_atom()?)?;
     Some((module, function, mfa.arity as u32))
 }

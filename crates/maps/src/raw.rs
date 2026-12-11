@@ -443,13 +443,12 @@ fn erts_hashmap_insert_up(
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:706-767 (beam_jit_get_map_elements), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_get_map_elements(
-    map: u64,
-    reg: *mut u64,
-    stack: *mut u64,
+    map: Term,
+    reg: *mut Term,
+    stack: *mut Term,
     mut n: u64,
     mut fs: *mut u64,
 ) -> u64 {
-    let map = term(map);
     if map.is_flatmap() {
         // SAFETY: the flatmap is live and no collection takes place in this operation.
         let mp = unsafe { map.raw_ptr() };
@@ -459,10 +458,10 @@ pub extern "C" fn beam_jit_get_map_elements(
         }
         // SAFETY: the validated map's key tuple stays live with it.
         let mut keys = unsafe { term(read_word(mp, 2)).raw_ptr() }.wrapping_add(1);
-        let mut values = mp.wrapping_add(FLATMAP_HEADER_WORDS);
+        let mut values = mp.wrapping_add(FLATMAP_HEADER_WORDS).cast::<Term>();
         while size != 0 {
             if exact_eq(term(read_word(fs, 0)), term(read_word(keys, 0))) {
-                put_term_reg(read_word(values, 0), read_word(fs, 1), reg, stack);
+                put_term_reg(read_get_ptr(values), read_word(fs, 1), reg, stack);
                 n -= 1;
                 fs = fs.wrapping_add(3);
                 if n == 0 {
@@ -484,7 +483,7 @@ pub extern "C" fn beam_jit_get_map_elements(
         let Some(value) = hashmap_get_ptr(map, key, hash) else {
             return 0;
         };
-        put_term_reg(read_word(value, 0), read_word(fs, 1), reg, stack);
+        put_term_reg(read_get_ptr(value), read_word(fs, 1), reg, stack);
         fs = fs.wrapping_add(3);
         n -= 1;
     }
@@ -499,7 +498,7 @@ fn read_word(words: *const u64, index: usize) -> u64 {
 
 // Port of erts/emulator/beam/beam_common.h:135-149 (PUT_TERM_REG), OTP-29.1.1.
 #[inline(always)]
-fn put_term_reg(value: u64, descriptor: u64, reg: *mut u64, stack: *mut u64) {
+fn put_term_reg(value: Term, descriptor: u64, reg: *mut Term, stack: *mut Term) {
     const LOADER_X_REG: u64 = 0x3;
     const LOADER_Y_REG: u64 = 0x7;
     let index = usize::try_from(descriptor >> 4).unwrap();
@@ -581,7 +580,7 @@ pub fn update<H: HeapAlloc + ?Sized>(
 /// Returns the address of a value in a live flatmap or HAMT.
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1: only the HAMT arm
 // hashes the key (`hashmap_make_hash`); the flatmap arm compares keys without hashing.
-pub(crate) fn get_ptr(map: Term, key: Term) -> Option<*const u64> {
+pub(crate) fn get_ptr(map: Term, key: Term) -> Option<*const Term> {
     // SAFETY: callers checked that `map` is a live map.
     let header = unsafe { map.raw_ptr().read() };
     if header & 0xc0 == 0 {
@@ -594,7 +593,7 @@ pub(crate) fn get_ptr(map: Term, key: Term) -> Option<*const u64> {
 /// The flatmap arm of `erts_maps_get`: a word compare for an immediate key, `EQ` otherwise.
 // Port of erts/emulator/beam/erl_map.c:189-217 (erts_maps_get), OTP-29.1.1.
 #[inline(never)]
-pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<*const u64> {
+pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<*const Term> {
     // SAFETY: callers checked that `map` is a live flatmap; its key tuple and value slots remain
     // allocated until the owning process performs a moving collection.
     unsafe {
@@ -604,7 +603,7 @@ pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<*const u64> {
             return None;
         }
         let keys = term(*ptr.add(2)).raw_ptr().add(1);
-        let values = ptr.add(3);
+        let values = ptr.add(3).cast::<Term>();
         if key.is_immed() {
             let key = key.raw_bits();
             for index in 0..n {
@@ -625,7 +624,7 @@ pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<*const u64> {
 
 /// The HAMT arm of `erts_maps_get` with the key's hash already computed.
 // Port of erts/emulator/beam/erl_map.c:2424-2474 (erts_hashmap_get), OTP-29.1.1.
-pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*const u64> {
+pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*const Term> {
     // SAFETY: callers checked that `map` is a live HAMT; its nodes remain allocated until the
     // owning process performs a moving collection.
     unsafe {
@@ -645,7 +644,7 @@ pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*co
             let child = term(*node_ptr.add(index + 1));
             if bits(child) & 3 == 1 {
                 let pair = child.raw_ptr();
-                return exact_eq(term(*pair), key).then_some(pair.add(1));
+                return exact_eq(term(*pair), key).then_some(pair.add(1).cast());
             }
 
             hash >>= 4;
@@ -656,7 +655,7 @@ pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*co
                 for index in 0..arity {
                     let pair = term(*node_ptr.add(index + 1)).raw_ptr();
                     if exact_eq(term(*pair), key) {
-                        return Some(pair.add(1));
+                        return Some(pair.add(1).cast());
                     }
                 }
                 return None;
@@ -666,9 +665,9 @@ pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*co
 }
 
 /// Copies the term at a pointer returned by [`get_ptr`].
-pub(crate) fn read_get_ptr(value: *const u64) -> Term {
+pub(crate) fn read_get_ptr(value: *const Term) -> Term {
     // SAFETY: `get_ptr` returns a value slot inside the still-live input map.
-    term(unsafe { value.read() })
+    unsafe { value.read() }
 }
 
 /// Cursor over HAMT child words, matching the advancing `Eterm*` cursors in
@@ -1135,7 +1134,7 @@ fn map_next_ordered<H: HeapAlloc + ?Sized>(
             };
             *hp = 3 << 6;
             *hp.add(1) = bits(key);
-            *hp.add(2) = *value;
+            *hp.add(2).cast::<Term>() = *value;
             *patch_ptr = res;
             patch_ptr = hp.add(3);
             hp = hp.add(4);

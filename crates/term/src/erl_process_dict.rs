@@ -5,6 +5,7 @@
 
 use crate::{Term, exact_eq};
 
+#[allow(unsafe_code)]
 pub mod raw;
 pub use raw::ProcDict;
 use raw::{cons, pair};

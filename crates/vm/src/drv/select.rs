@@ -266,7 +266,16 @@ pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
             drop(undelivered);
         }
     } else {
-        let _ = scheduler.send_node(pid, mp);
+        // `rp = erts_proc_lookup(e->pid)`; without a receiver the message is dropped
+        // (`clear_select_event`). `erts_queue_message(rp, 0, e->mp, .., am_system)`: the
+        // node was built with `am_system` as its sender.
+        scheduler.with_proc_lookup_raw(pid, |rp| {
+            if rp.proc_state().load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING
+                == 0
+            {
+                scheduler.erts_queue_message(rp, 0, mp);
+            }
+        });
     }
 }
 

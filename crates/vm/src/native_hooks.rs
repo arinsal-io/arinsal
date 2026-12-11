@@ -13,8 +13,7 @@ pub(crate) fn raw(term: Term) -> u64 {
 /// Atom order. The shared fragment only calls this when both operands are atoms.
 // Port of erts/emulator/beam/erl_utils.h:193 (erts_cmp_atoms), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_cmp_atoms(a: u64, b: u64) -> i32 {
-    let (a, b) = (from_raw(a), from_raw(b));
+pub extern "C" fn erts_cmp_atoms(a: Term, b: Term) -> i32 {
     global_atoms().cmp_atoms(
         a.as_atom().expect("erts_cmp_atoms operand is an atom"),
         b.as_atom().expect("erts_cmp_atoms operand is an atom"),
@@ -25,8 +24,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCmpAtomsFn = erts_cmp
 /// Arithmetic term order (`exact == 0`) or exact term order, with an equality-only mode.
 // Port of erts/emulator/beam/utils.c:1658 (erts_cmp_compound), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_cmp_compound(a: u64, b: u64, exact: i32, eq_only: i32) -> isize {
-    cmp_compound(from_raw(a), from_raw(b), exact != 0, eq_only != 0)
+pub extern "C" fn erts_cmp_compound(a: Term, b: Term, exact: i32, eq_only: i32) -> isize {
+    cmp_compound(a, b, exact != 0, eq_only != 0)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCmpCompoundFn = erts_cmp_compound;
 

@@ -69,7 +69,7 @@ pub fn call_terms_as(
         .unwrap_or_else(|| panic!("zlib:{name}/{}", terms.len()));
     let result = call_as_process(function, heap, terms, pid);
     if result.is_non_value() {
-        let reason = arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue);
+        let reason = heap.abi.exc.fvalue;
         heap.abi.exc.freason = 0;
         return Err(to_owned(reason).unwrap());
     }
@@ -116,7 +116,7 @@ fn call_terms_on(
         .unwrap_or_else(|| panic!("{}:{name}/{}", library.module_name(), terms.len()));
     let result = call_as_process(function, heap, terms, pid);
     if result.is_non_value() {
-        let reason = arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue);
+        let reason = heap.abi.exc.fvalue;
         heap.abi.exc.freason = 0;
         return Err(to_owned(reason).unwrap());
     }

@@ -3,6 +3,11 @@
 //! erl_port_task.c).
 // Port of erts/emulator/beam/io.c and erl_port_task.c, OTP-29.1.1.
 use super::*;
+use crate::drv::{ErlDrvMonitor, mem, termspec};
+use arinsal_erts_process::MsaccState;
+use arinsal_erts_process::msacc::{erts_msacc_push_state, erts_msacc_set_state};
+use arinsal_term::raw::{ERTS_REF_THING_SIZE, erts_make_ref_in_buffer};
+use std::mem::MaybeUninit;
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_execute), OTP-29.1.1.
 pub(crate) fn dist_command(port: &crate::drv::Port, initial_reds: i32) -> i32 {
@@ -325,15 +330,26 @@ pub(crate) fn release_port(port: &crate::drv::Port) {
 // only the port data lock.
 
 // Port of erts/emulator/beam/io.c:7006 (do_driver_monitor_process), OTP-29.1.1.
-pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -> bool {
+pub(crate) fn do_driver_monitor_process(
+    port: &crate::drv::Port,
+    process: usize,
+    monitor: &mut ErlDrvMonitor,
+) -> i32 {
+    if port.f_driver().callbacks.process_exit.is_none() {
+        return -1;
+    }
+    let Some(pid) = termspec::pid_data(process) else {
+        return 1;
+    };
     let target = Pid::from_data(pid);
-    let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    port.with_drv_monitors(|monitors| {
+    let mut buffer = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
+    let reference = erts_make_ref_in_buffer(&mut buffer);
+    port.drv_monitors(|monitors| {
         // erts_monitor_create(ERTS_MON_TYPE_PORT): the port keeps the origin half in
         // ERTS_P_MONITORS, the target process gets the other one in a monitor signal.
         let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
             crate::monitor_link::node_type::MONITOR_PORT,
-            reference.term(),
+            reference,
             port.id(),
             target.into(),
             arinsal_term::Term::NIL,
@@ -344,33 +360,46 @@ pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -
             crate::erts_proc_sig_send_monitor(None, port.id(), target, target_half)
         {
             crate::proc_create::ProcessMonitor::release_both(origin, target_half);
-            return false;
+            return 1;
         }
         monitors.insert(origin);
-        true
+        mem::erts_ref_to_driver_monitor(reference, monitor);
+        0
     })
 }
 
 // Port of erts/emulator/beam/io.c:7059 (do_driver_demonitor_process), OTP-29.1.1.
-pub(crate) fn demonitor_process(port: &crate::drv::Port, monitor: u64) -> bool {
-    let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    port.with_drv_monitors(|monitors| {
+pub(crate) fn do_driver_demonitor_process(port: &crate::drv::Port, monitor: &ErlDrvMonitor) -> i32 {
+    let mut heap = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
+    let reference = mem::erts_driver_monitor_to_ref(&mut heap, monitor);
+    port.drv_monitors(|monitors| {
         // erts_monitor_tree_lookup + erts_monitor_tree_delete, then
         // erts_proc_sig_send_demonitor: the origin half goes to the target, which drops its
         // half.
-        let Some(origin) = monitors.remove(reference.term()) else {
-            return false;
+        let Ok(Some(origin)) = monitors.remove_if(reference, |flags| {
+            flags & crate::monitor_link::node_flag::TARGET == 0
+        }) else {
+            return 1;
         };
         crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(None, port.id(), false, origin);
-        true
+        0
     })
 }
 
 // Port of erts/emulator/beam/io.c:7098 (do_driver_get_monitored_process), OTP-29.1.1:
 // `mon->other.item` of the origin half in ERTS_P_MONITORS.
-pub(crate) fn monitored_process(port: &crate::drv::Port, monitor: u64) -> Option<Term> {
-    let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    port.with_drv_monitors(|monitors| monitors.get(reference.term()).map(|origin| origin.other()))
+pub(crate) fn do_driver_get_monitored_process(
+    port: &crate::drv::Port,
+    monitor: &ErlDrvMonitor,
+) -> usize {
+    let mut heap = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
+    let reference = mem::erts_driver_monitor_to_ref(&mut heap, monitor);
+    port.drv_monitors(|monitors| {
+        let Some(origin) = monitors.get(reference).filter(|mon| !mon.is_target()) else {
+            return termspec::NIL;
+        };
+        termspec::mk_pid(Pid::from_internal(origin.other()).data())
+    })
 }
 
 /// The process behind `tmon`, which a driver port monitors, exited: the port runs its
@@ -381,21 +410,30 @@ pub(crate) fn erts_fire_port_monitor(
     prt: &crate::drv::Port,
     tmon: crate::proc_create::ProcessMonitor,
 ) {
+    let msacc = erts_msacc_push_state();
     debug_assert!(prt.lock().is_locked());
     debug_assert!(tmon.view().is_target());
-    let reference = tmon.view().reference_term();
-    // erts_monitor_is_in_table(&mdp->origin), under DRV_MONITOR_LOCK_PDL.
-    if !prt.with_drv_monitors(|_| tmon.down_origin().is_some()) {
+    let mut drv_monitor = ErlDrvMonitor::uninit();
+    let Some(callback) = prt.with_drv_monitor_pdl(|| {
+        tmon.down_origin()?;
+        let callback = prt
+            .f_driver()
+            .callbacks
+            .process_exit
+            .expect("a monitoring driver has process_exit");
+        mem::erts_ref_to_driver_monitor(tmon.view().reference_term(), &mut drv_monitor);
+        erts_msacc_set_state(MsaccState::Port);
+        Some(callback)
+    }) else {
+        // The target half is released on return.
         return;
-    }
-    let words = reference
-        .local_ref_numbers()
-        .expect("driver monitor reference");
-    prt.process_exit(crate::unique::ordinary_ref_key(words));
+    };
+    callback(prt.data(), &mut drv_monitor);
     // Remove the monitor *after* the callback.
-    let origin = prt
-        .with_drv_monitors(|monitors| monitors.remove(reference))
-        .expect("the origin half stays in ERTS_P_MONITORS during process_exit");
+    let origin = prt.with_drv_monitor_pdl(|| {
+        drop(msacc);
+        prt.drv_monitors(|monitors| monitors.remove_down_origin(&tmon))
+    });
     crate::proc_create::ProcessMonitor::release_both(origin, tmon);
 }
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::erl_code_staged::{StagedObject, StagedTable};
 use arinsal_term::{Atom, OP_CALL_ERROR_HANDLER, OP_I_GENERIC_BREAKPOINT, TRAMPOLINE_NONE};
-use arinsal_term::{ErtsCodeMfa, ExportEntry};
+use arinsal_term::{ErtsCodeMfa, ExportEntry, Term};
 
 use crate::code_ix::erts_active_code_ix;
 
@@ -38,7 +38,7 @@ impl StagedObject for Export {
 
     // Port of export.c (export_hash, export_cmp), OTP-29.1.1.
     fn hash(mfa: &Self::Template) -> u64 {
-        ((mfa.module >> 6) * (mfa.function >> 6)) ^ mfa.arity as u64
+        (mfa.module.atom_val() * mfa.function.atom_val()) ^ mfa.arity as u64
     }
 
     fn matches(mfa: &Self::Template, entry: &ExportEntry) -> bool {
@@ -50,8 +50,8 @@ impl StagedObject for Export {
     // Port of export.c (export_init), OTP-29.1.1.
     fn initialize(mfa: &Self::Template) -> ExportEntry {
         ExportEntry::with_addresses(
-            Atom((mfa.module >> 6) as u32),
-            Atom((mfa.function >> 6) as u32),
+            Atom(mfa.module.atom_val() as u32),
+            Atom(mfa.function.atom_val() as u32),
             mfa.arity as u32,
             export_trampoline(),
             crate::beam_jit_main::beam_save_calls_export(),
@@ -75,8 +75,8 @@ impl StagedObject for Export {
 // Port of export.c (erts_find_export_entry, erts_export_get_or_make_stub, erts_export_put).
 pub(crate) fn export_template((module, function, arity): Mfa) -> ErtsCodeMfa {
     ErtsCodeMfa {
-        module: arinsal_term::Term::atom(module).tagged_word(),
-        function: arinsal_term::Term::atom(function).tagged_word(),
+        module: Term::atom(module),
+        function: Term::atom(function),
         arity: arity as usize,
     }
 }

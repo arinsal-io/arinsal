@@ -370,18 +370,12 @@ impl Process {
     /// Drop `freason`, `fvalue` and `ftrace` when the saved stacktrace names `module`.
     // Port of erts/emulator/beam/beam_bif_load.c:1191-1213 (check_process_code), OTP-29.1.1.
     fn discard_ftrace_in_code(heap: &mut ProcessHeap, in_native: &impl Fn(usize) -> bool) {
-        let word = heap.abi.ftrace;
-        // erts compares with `NIL`. This ABI stores "no trace" as 0 (every other clear of
-        // the slot); `NIL` is `0x3b` and would pass the `!= 0` tests that stand in for `!= NIL`.
-        if word == 0 || word == Term::NIL.tagged_word() {
-            return;
-        }
-        let term = crate::native_hooks::from_raw(word);
-        if !crate::stacktrace::saved_trace_names_code(term, in_native) {
+        let trace = heap.abi.ftrace;
+        if trace == Term::NIL || !crate::stacktrace::saved_trace_names_code(trace, in_native) {
             return;
         }
         heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
-        heap.abi.exc.fvalue = 0;
-        heap.abi.ftrace = 0;
+        heap.abi.exc.fvalue = Term::NIL;
+        heap.abi.ftrace = Term::NIL;
     }
 }

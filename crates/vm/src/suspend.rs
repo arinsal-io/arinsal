@@ -177,7 +177,7 @@ pub(crate) fn erts_proc_sig_send_sync_suspend(
             },
         );
         p.proc_ptr()
-            .erts_queue_proc_message(crate::ERTS_PROC_LOCK_MAIN, from, reply, None);
+            .erts_queue_proc_message(crate::ERTS_PROC_LOCK_MAIN, from, reply, None, None);
     }
 }
 

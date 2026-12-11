@@ -120,7 +120,7 @@ fn append(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: u
         return if result == 0 {
             append_trap(c_p, i, p, &context, bif_number)
         } else if result < 0 {
-            bif_badarg(c_p)
+            bif_badarg(c_p).tagged_word()
         } else {
             crate::native_hooks::raw(context.result.get())
         };
@@ -146,7 +146,7 @@ fn append_resume(
         (result, originals, context.result.get())
     });
     let Some((result, (lhs_original, rhs_original), value)) = resumed else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     match result {
         1 => {
@@ -157,12 +157,13 @@ fn append_resume(
             p,
             crate::bif_table::trap_export(bif_number),
             &[lhs, Term::NIL],
-        ),
+        )
+        .tagged_word(),
         _ => {
             p.set_gc_enabled(true);
             crate::bif_table::set_bif_arg(reg, 0, lhs_original);
             crate::bif_table::set_bif_arg(reg, 1, rhs_original);
-            bif_badarg(c_p)
+            bif_badarg(c_p).tagged_word()
         }
     }
 }
@@ -185,6 +186,7 @@ fn append_trap(
         crate::bif_table::trap_export(bif_number),
         &[state_mref, Term::NIL],
     )
+    .tagged_word()
 }
 
 /// Copy `ErtsAppendContext` into the magic binary and rebase its self-referential result slot.
@@ -722,7 +724,7 @@ fn subtract(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number:
         }
         subtract_ctx_dtor(&context);
         if res < 0 {
-            return bif_badarg(c_p);
+            return bif_badarg(c_p).tagged_word();
         }
         return crate::native_hooks::raw(context.result.get());
     }
@@ -747,20 +749,21 @@ fn subtract_resume(
         (res, originals, context.result.get())
     });
     let Some((res, (lhs_original, rhs_original), value)) = resumed else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     if res == 0 {
         return bif_trap_export(
             p,
             crate::bif_table::trap_export(bif_number),
             &[lhs, Term::NIL],
-        );
+        )
+        .tagged_word();
     }
     p.set_gc_enabled(true);
     if res < 0 {
         crate::bif_table::set_bif_arg(reg, 0, lhs_original);
         crate::bif_table::set_bif_arg(reg, 1, rhs_original);
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     crate::native_hooks::raw(value)
 }
@@ -783,6 +786,7 @@ fn subtract_trap(
         crate::bif_table::trap_export(bif_number),
         &[state_mref, Term::NIL],
     )
+    .tagged_word()
 }
 
 /// `lists:member/2`.
@@ -798,7 +802,7 @@ pub(crate) extern "C" fn lists_member_2(
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
     if !is_list(list) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let reds_left = p.heap().abi.fcalls;
     let non_immed_key = !term.is_immed();
@@ -808,11 +812,11 @@ pub(crate) extern "C" fn lists_member_2(
         max_iter -= 1;
         if max_iter < 0 {
             bump_all_reds(p);
-            return crate::native_hooks::from_raw(bif_trap_export(
+            return bif_trap_export(
                 p,
                 crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_MEMBER_2),
                 &[term, list],
-            ));
+            );
         }
         let item = cell.head();
         if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
@@ -825,7 +829,7 @@ pub(crate) extern "C" fn lists_member_2(
     }
     bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
     if list != Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)))
 }
@@ -844,7 +848,7 @@ pub(crate) extern "C" fn lists_reverse_2(
         return crate::native_hooks::from_raw(crate::native_hooks::raw(tail));
     }
     if !is_list(list) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     // Build the reversal on the unused part of the heap if possible, falling back to
     // lists_reverse_alloc when it runs out. Compute `HEAP_LIMIT` once for both the
@@ -906,7 +910,7 @@ fn lists_reverse_onheap_rest(
     cells_left: usize,
 ) -> u64 {
     if !is_list(list) {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     if cells_left > REVERSE_ONHEAP_PER_RED {
         return lists_reverse_alloc(c_p, i, p, list, tail);
@@ -930,7 +934,7 @@ fn lists_reverse_alloc(
     let cells = max_cells - cells_left;
     bump_reds(p, (cells / REVERSE_ALLOC_PER_RED) as i32);
     if lookahead != Term::NIL && !is_list(lookahead) {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
@@ -952,6 +956,7 @@ fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: ErtsCodePtr, list: Term, tail
         crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_REVERSE_2),
         &[list, tail],
     )
+    .tagged_word()
 }
 
 /// `lists:keymember/3`.
@@ -1011,7 +1016,7 @@ fn keyfind(
     mut list: Term,
 ) -> Term {
     let Some(pos) = pos_term.as_small().filter(|pos| *pos >= 1) else {
-        bif_badarg(c_p);
+        bif_badarg(c_p).tagged_word();
         return Term::NON_VALUE;
     };
     let index = pos as usize - 1;
@@ -1065,7 +1070,7 @@ fn keyfind(
         }
     }
     if list != Term::NIL {
-        bif_badarg(c_p);
+        bif_badarg(c_p).tagged_word();
         return Term::NON_VALUE;
     }
     Term::atom(atoms::FALSE)

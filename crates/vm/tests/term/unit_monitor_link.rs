@@ -136,9 +136,9 @@ fn dist_halves_enter_and_leave_the_connection_list() {
             link.view().external_dist().map(|d| d.connection_id),
             Some(7)
         );
-        assert!(link.dist_delete_other());
-        assert!(!link.dist_delete_other());
-        link.release_external(true);
+        assert_eq!(link.dist_delete_other(), 1);
+        assert_eq!(link.dist_delete_other(), 0);
+        link.release_external(1);
         // Connection down: the remaining dist halves come out in insertion order, and a
         // later delete through a proc half finds the connection dead.
         let mut cleanup = mld.mark_dead();
@@ -170,8 +170,8 @@ fn dist_halves_enter_and_leave_the_connection_list() {
         let link = tree
             .remove_external(external(&mut heap, 1))
             .expect("present");
-        assert!(!link.dist_delete_other());
-        link.release_external(false);
+        assert_eq!(link.dist_delete_other(), 0);
+        link.release_external(0);
         let (_, dist) =
             tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), external(&mut heap, 9));
         assert!(dist.expect("created").dist_insert(mld).is_err());
@@ -201,7 +201,7 @@ fn unlinking_link_of_an_old_connection_is_replaced() {
             Link::create_external(node_type::LINK_DIST_PROC, pid(11), remote);
         let replaced = tree.remove_external(remote).expect("present");
         let deleted = replaced.dist_delete_other();
-        assert!(deleted);
+        assert_eq!(deleted, 1);
         replaced.release_external(deleted);
         tree.insert(proc_half);
         assert!(dist_half.dist_insert(new).is_ok());
@@ -242,8 +242,27 @@ fn unlinking_link_of_an_old_connection_is_replaced() {
         assert_eq!(view.external_local(), Some(pid(11)));
         drop(dist_half);
         let link = tree.remove_external(other).expect("present");
-        assert!(!link.dist_delete_other());
-        link.release_external(false);
+        assert_eq!(link.dist_delete_other(), 0);
+        link.release_external(0);
+    });
+}
+
+/// erl_monitor_link.h erts_link_dist_delete: a link that never got a dist record (bif.c
+/// link_opt to an old incarnation of this node, `elnk->dist == NULL`) answers -1, and the
+/// dist half's reference, which stayed with the link, is released with the proc half.
+#[test]
+fn link_without_dist_record_releases_both_halves() {
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let mut heap = arinsal_term::VecHeap::default();
+        let other = external(&mut heap, 8);
+        let mut tree = MonLnkTree::<Link>::default();
+        let (_, dist) = tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), other);
+        std::mem::forget(dist.expect("created"));
+        let link = tree.remove_external(other).expect("present");
+        assert!(link.view().external_dist().is_none());
+        let deleted = link.dist_delete_other();
+        assert_eq!(deleted, -1);
+        link.release_external(deleted);
     });
 }
 

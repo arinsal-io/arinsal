@@ -832,7 +832,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     };
     let (need, cost_of_utf8_need) = utf8_need(subject, latin1);
     if need < 0 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     if is_bitstring(subject)
         && aligned_binary_size(subject) == need
@@ -1091,7 +1091,8 @@ fn finalize_list_to_list(
                 p,
                 characters_to_list_trap_2_export(),
                 &[mref, rest, converted],
-            );
+            )
+            .tagged_word();
         }
         converted
     };
@@ -1185,7 +1186,8 @@ fn build_list_return(
             p,
             characters_to_list_trap_1_export(),
             &[mref, rest_term, latin1],
-        );
+        )
+        .tagged_word();
     }
     finalize_list_to_list(
         c_p,
@@ -1216,16 +1218,12 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        return crate::native_hooks::from_raw(bif_trap_export(
-            p,
-            characters_to_list_int_export(),
-            &[arg1, arg2],
-        ));
+        return bif_trap_export(p, characters_to_list_int_export(), &[arg1, arg2]);
     };
     if is_bitstring(arg1) && !latin1 {
         // Optimized behaviour for this case: `utf8_to_list`.
         if aligned_binary_size(arg1) < 0 {
-            return crate::native_hooks::from_raw(bif_badarg(c_p));
+            return bif_badarg(c_p);
         }
         return crate::native_hooks::from_raw(do_bif_utf8_to_list(
             c_p,
@@ -1241,7 +1239,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     }
     let (need, cost_of_utf8_need) = utf8_need(arg1, latin1);
     if need < 0 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let mut bytes = vec![0u8; need as usize];
     cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
@@ -1302,7 +1300,8 @@ fn do_bif_utf8_to_list(
                 p,
                 characters_to_list_trap_3_export(),
                 &[orig_bin, epos, enumchar],
-            );
+            )
+            .tagged_word();
         }
     }
     // Everything is analyzed: build.
@@ -1331,7 +1330,8 @@ fn do_bif_utf8_to_list(
                 list,
             ]);
             bump_all_reds(p);
-            return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple]);
+            return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple])
+                .tagged_word();
         }
         list
     };
@@ -1381,7 +1381,7 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
         ))
     });
     let Some(Some((mut bytes, pos, characters))) = taken else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let sleft = allowed_iterations(p.process());
     let mut state = BuildState::new(pos, characters, sleft);
@@ -1419,7 +1419,7 @@ pub(crate) extern "C" fn characters_to_list_trap_2(
         ))
     });
     let Some(Some((bytes, processed, to_process, chars, state))) = taken else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let left = allowed_iterations(p.process());
     crate::native_hooks::from_raw(finalize_list_to_list(
@@ -1440,7 +1440,7 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
         analyzed.as_small().and_then(|n| usize::try_from(n).ok()),
         chars.as_small().and_then(|n| usize::try_from(n).ok()),
     ) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(do_bif_utf8_to_list(
         c_p,
@@ -1481,7 +1481,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
         element(5),
     )
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(do_bif_utf8_to_list(
         c_p,
@@ -1620,12 +1620,12 @@ pub(crate) extern "C" fn prim_file_internal_name2native_1(
     let data = if is_bitstring(name) {
         match aligned_bytes(name) {
             Some(bytes) if !bytes.contains(&0) => bytes.into_owned(),
-            _ => return crate::native_hooks::from_raw(bif_badarg(c_p)),
+            _ => return bif_badarg(c_p),
         }
     } else {
         match filename_list_bytes(name, erts_get_native_filename_encoding()) {
             Some(bytes) => bytes,
-            None => return crate::native_hooks::from_raw(bif_badarg(c_p)),
+            None => return bif_badarg(c_p),
         }
     };
     let mut data = data;
@@ -1644,7 +1644,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if data.is_empty() {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
@@ -1688,10 +1688,10 @@ pub(crate) extern "C" fn prim_file_internal_normalize_utf8_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Ok(text) = std::str::from_utf8(&data) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let normalized = super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes());
     let list = codepoint_list(p, &normalized);
@@ -1707,7 +1707,7 @@ pub(crate) extern "C" fn prim_file_is_translatable_1(
 ) -> Term {
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let translatable = data.is_empty()
         || match erts_get_native_filename_encoding() {

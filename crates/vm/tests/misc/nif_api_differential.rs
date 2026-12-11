@@ -112,7 +112,7 @@ fn c_api_groups_match_otp() {
         // An exception is THE_NON_VALUE with the reason in the process' `fvalue`.
         let term = if result.is_non_value() {
             assert_eq!(heap.abi.exc.freason, arinsal_term::exc::EXC_ERROR, "{name}");
-            arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue)
+            heap.abi.exc.fvalue
         } else {
             result
         };

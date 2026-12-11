@@ -16,7 +16,7 @@ pub(crate) extern "C" fn call_on_load_function_1(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(bif_badarg(c_p))
+    bif_badarg(c_p)
 }
 
 /// `erlang:loaded/0`: every module with current or old code, consed in `module_code(i)` order.
@@ -103,7 +103,7 @@ pub(crate) extern "C" fn module_loaded_1(
 ) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(atom) = module.as_atom() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let loaded = crate::module::erts_get_module(&atom, erts_active_code_ix())
         .is_some_and(|module| module.curr().is_some());
@@ -121,7 +121,7 @@ pub(crate) extern "C" fn check_old_code_1(
 ) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(atom) = module.as_atom() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let code_ix = erts_active_code_ix();
     let old = crate::module::erts_get_module(&atom, code_ix).is_some_and(|module| {
@@ -147,11 +147,10 @@ pub(crate) fn check_copy_literal_area_gc_need(
     dictionary: Option<&crate::natives::erl_process_dict::ProcDict>,
     area: &arinsal_term::LiteralAreas,
 ) -> (bool, i32) {
-    let exception_value = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
-    if area.contains(exception_value) {
+    if area.contains(heap.abi.exc.fvalue) {
         heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
-        heap.abi.exc.fvalue = 0;
-        heap.abi.ftrace = 0;
+        heap.abi.exc.fvalue = Term::NIL;
+        heap.abi.ftrace = Term::NIL;
     }
     let mut scanned = 1_usize;
     let (found, words) = heap.copy_literal_stack_reference(|term| area.contains(term));

@@ -11,7 +11,6 @@ mod raw;
 mod send;
 pub use queue::{
     erts_proc_trylock_main, erts_queue_message, erts_queue_proc_message, erts_queue_system_message,
-    erts_send_message,
 };
 pub(crate) use raw::erts_alloc_message_heap_state;
 pub(crate) use raw::exit_signal_data;
@@ -49,22 +48,6 @@ pub(crate) fn copy_struct_own_heap<const N: usize>(
 pub(crate) use arinsal_term::message::{MessageData, MessageWords};
 
 impl Message {
-    /// `erts_alloc_message(0, NULL)` then `mp->data.heap_frag = new_message_buffer(sz)` and
-    /// `copy_struct` of `term` into it: the message node of a send whose receiver is not
-    /// known here.
-    pub fn copy_from(term: Term) -> MessageNode {
-        if !term.is_pointer() {
-            return crate::erts_alloc_message_term(term);
-        }
-        // Port of erts/emulator/beam/erl_message.c:824 (erts_send_message),
-        // OTP-29.1.1. Exact sizing keeps unused words out of long-lived
-        // message fragments.
-        // Literals outside the collector's purge area stay shared (copy_struct_litopt).
-        let literals = arinsal_term::copy_literal_areas();
-        let words = arinsal_term::size_object_litopt(term, &literals);
-        Self::copy_counted(term, words, &literals)
-    }
-
     /// The message of an `enif_send`: `erts_alloc_message(0, NULL)` whose `data.heap_frag` is
     /// the heap-fragment chain the process-independent NIF environment built the term in
     /// (the environment relinquishes the chain when `enif_send` succeeds).

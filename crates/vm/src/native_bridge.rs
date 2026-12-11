@@ -111,9 +111,8 @@ pub(crate) fn update_perf_map(code_hdr: usize, code_end: usize) {
         let start = ci + std::mem::size_of::<arinsal_term::ErtsCodeInfo>();
         let end = functions.get(index + 1).copied().unwrap_or(code_end);
         let mfa = crate::natives::raw::code_info(ci).mfa;
-        let text = |word: u64| {
-            crate::native_hooks::from_raw(word)
-                .as_atom()
+        let text = |term: Term| {
+            term.as_atom()
                 .and_then(|atom| atoms.text(atom))
                 .unwrap_or("?")
         };
@@ -235,27 +234,30 @@ pub(crate) fn unregister_native_module(code_hdr: usize) {
 ///
 /// # Safety
 /// `header` must point to the active process header for the current native frame.
-pub unsafe extern "C" fn arinsal_native_raise(header: *mut ProcessHeader, class: u64, reason: u64) {
+pub unsafe extern "C" fn arinsal_native_raise(
+    header: *mut ProcessHeader,
+    class: u64,
+    reason: Term,
+) {
     if !(1..=3).contains(&class) {
         return;
     }
-    // SAFETY: Native code passes the active ProcessHeader in x21 for this hook.
-    let header = unsafe { &mut *header };
+    let p = &mut crate::CP::bif_p(header);
+    let exc = &mut p.heap_mut().abi.exc;
     // The hook's class numbers are its own ABI; the process holds the erts exit code.
-    header.exc.freason = match class {
+    exc.freason = match class {
         1 => arinsal_beamasm::exc::EXC_ERROR,
         2 => arinsal_beamasm::exc::EXC_EXIT,
         _ => arinsal_beamasm::exc::EXC_THROWN,
     };
-    header.exc.fvalue = reason;
+    exc.fvalue = reason;
 }
 
 /// `module:function/arity` texts of an `ErtsCodeMfa`, for diagnostics.
 pub(crate) fn mfa_names(mfa: &arinsal_term::ErtsCodeMfa) -> (&'static str, &'static str, usize) {
     let atoms = arinsal_term::global_atoms();
-    let text = |word: u64| {
-        crate::native_hooks::from_raw(word)
-            .as_atom()
+    let text = |term: Term| {
+        term.as_atom()
             .and_then(|atom| atoms.text(atom))
             .unwrap_or("?")
     };

@@ -1,8 +1,16 @@
 //! Mutable sub-bitstring state and growable off-heap binary owners.
 //! Port of erts/emulator/beam/erl_bits.c and erl_binary.h, OTP-29.1.1.
-use crate::{BIN_REF, HAllocReservation, HeapAlloc, SUB_BITS, Term, TermBuilder, TermError};
+use crate::raw::BinRef;
+use crate::raw::erl_bits::prepare_private_append;
+use crate::{HeapAlloc, SUB_BITS, Term, TermBuilder, TermError};
 use arinsal_alloc::raw::BinaryView;
-use arinsal_alloc::typed::{BIN_FLAG_MAGIC, BinaryBlock, binary_allocation_bytes};
+use arinsal_alloc::typed::{BinaryBlock, binary_allocation_bytes};
+
+pub use crate::raw::erl_bits::{
+    BinarySpan, binary_span, is_writable_binary, set_match_position, writable_capacity,
+    writable_finalize,
+};
+pub(crate) use crate::raw::erl_bits::{binary_owner_is_writable, writable_bin_ref_address};
 
 /// The context cursor or active writer may modify this `SUB_BITS` object.
 pub const SUB_BITS_MUTABLE: u64 = 1;
@@ -20,44 +28,11 @@ pub fn binary_memory_bytes() -> u64 {
 // Port of erts/emulator/beam/erl_bits.c:72 (GROW_PROC_BIN_SIZE), OTP-29.1.1.
 // An oversize result is rejected by `erts_bin_nrml_alloc` (`IS_BINARY_SIZE_OK`), which ends
 // the node, so the arithmetic saturates and the allocation reports it.
-fn grow_proc_binary_size(size: usize) -> usize {
+pub(crate) fn grow_proc_binary_size(size: usize) -> usize {
     if size <= 1 << 24 {
         size.saturating_mul(2)
     } else {
         (1.2 * size as f64) as usize
-    }
-}
-
-#[inline(always)]
-fn append_unit_aligned(position: usize, unit: usize) -> bool {
-    if unit == 8 {
-        position & 7 == 0
-    } else {
-        position.is_multiple_of(unit)
-    }
-}
-
-fn resize_writable_binary(allocation: &mut BinaryBlock, new_len: usize) {
-    // Port of erts/emulator/beam/erl_binary.h:350 (erts_bin_realloc), OTP-29.1.1.
-    let old_capacity = allocation.size();
-    let new_capacity = if new_len > old_capacity {
-        grow_proc_binary_size(new_len)
-    } else {
-        old_capacity
-    };
-    if new_capacity != old_capacity {
-        allocation.realloc(new_capacity);
-    }
-    allocation.set_flag_bits(BINARY_FLAG_ACTIVE_WRITER);
-    allocation.set_apparent_size(new_len);
-}
-
-pub(crate) fn shrink_writable_binary(allocation: &mut BinaryBlock) {
-    // Port of erts/emulator/beam/erl_bits.c:2053 (erts_pin_writable_binary), OTP-29.1.1.
-    let new_capacity = allocation.apparent_size();
-    if allocation.size().saturating_sub(new_capacity) >= 8 {
-        allocation.realloc(new_capacity);
-        allocation.set_apparent_size(new_capacity);
     }
 }
 
@@ -182,8 +157,7 @@ fn new_writable_binary(
 #[inline(always)]
 pub fn sub_bits_flags(term: Term) -> u64 {
     if term.header().is_some_and(|h| h & 63 == SUB_BITS) {
-        // SAFETY: SUB_BITS has a base_flags word.
-        unsafe { *term.raw_ptr().add(1) & 3 }
+        crate::raw::boxed_word(term, 1) & 3
     } else {
         0
     }
@@ -191,71 +165,7 @@ pub fn sub_bits_flags(term: Term) -> u64 {
 
 /// Whether the term is a mutable match context.
 pub fn is_match_context(term: Term) -> bool {
-    term.header().is_some_and(|h| h & 63 == SUB_BITS) && sub_bits_flags(term) == SUB_BITS_MUTABLE
-}
-
-/// Whether the term is the active writable binary handle.
-pub fn is_writable_binary(term: Term) -> bool {
-    term.header().is_some_and(|h| h & 63 == SUB_BITS)
-        && sub_bits_flags(term) == SUB_BITS_MUTABLE | SUB_BITS_VOLATILE
-        && owner(term).is_some_and(|(_, b)| b.has_flags(BINARY_FLAG_WRITABLE))
-}
-
-/// Current capacity of a writable owner's backing allocation, in bytes.
-pub fn writable_capacity(term: Term) -> Option<usize> {
-    owner(term).and_then(|(_, binary)| binary.capacity())
-}
-
-/// Return the writable binary's heap `BinRef` address for young/old accounting.
-pub(crate) fn writable_bin_ref_address(term: Term) -> Option<usize> {
-    owner(term).map(|(bin_ref, _)| bin_ref as usize)
-}
-
-/// The original BinRef term of a `SUB_BITS` (word four).
-#[inline(always)]
-fn sub_bits_original(term: Term) -> Term {
-    // SAFETY: SUB_BITS word four is its original term, retained by a live heap.
-    Term(unsafe { *term.raw_ptr().add(4) })
-}
-
-#[inline(always)]
-fn owner(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
-    let (bin_ref, binary) = owner_any(term)?;
-    binary
-        .has_flags(BINARY_FLAG_WRITABLE)
-        .then_some((bin_ref, binary))
-}
-
-// Port of BinRef and SUB_BITS resolution in erts/emulator/beam/erl_bits.c:1928-2009, OTP-29.1.1.
-fn owner_any(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
-    let original = match term.header()? & 63 {
-        SUB_BITS => sub_bits_original(term),
-        BIN_REF => term,
-        _ => return None,
-    };
-    if original.header()? & 63 != BIN_REF {
-        return None;
-    }
-    // SAFETY: the heap owns a live BinRef and its `val` points to a retained Binary allocation.
-    unsafe {
-        let p = original.raw_ptr();
-        let header = *p.add(1) as *const u64;
-        if *header & BIN_FLAG_MAGIC != 0 {
-            return None;
-        }
-        Some((p, BinaryView::from_header(header)))
-    }
-}
-
-pub(crate) fn binary_owner_is_writable(term: Term) -> bool {
-    if term.header().is_none_or(|h| h & 63 != BIN_REF) {
-        return false;
-    }
-    // SAFETY: a live BinRef stores its Binary header, or a tagged resource owner, in word one.
-    unsafe {
-        let val = *term.raw_ptr().add(1);
-        *(val as *const u64) & BINARY_FLAG_WRITABLE != 0
-    }
+    sub_bits_flags(term) == SUB_BITS_MUTABLE
 }
 
 /// Return the current absolute bit offset of a match context.
@@ -263,45 +173,7 @@ pub fn match_position(term: Term) -> Option<usize> {
     if !is_match_context(term) {
         return None;
     }
-    // SAFETY: context word two is its mutable start offset.
-    Some(unsafe { *term.raw_ptr().add(2) as usize })
-}
-
-/// Set a context's absolute bit offset, preserving it on an invalid offset.
-pub fn set_match_position(term: Term, position: usize) -> bool {
-    if !is_match_context(term) {
-        return false;
-    }
-    // SAFETY: this process owns the mutable context and its end is word three.
-    unsafe {
-        let p = term.raw_ptr().cast_mut();
-        if position > *p.add(3) as usize {
-            return false;
-        }
-        *p.add(2) = position as u64;
-    }
-    true
-}
-
-/// End the unique writer's lifetime before sharing, matching, or sending a binary.
-pub fn writable_finalize(term: Term) {
-    if let Some((bin_ref, binary)) = owner(term)
-        && sub_bits_flags(term) & SUB_BITS_VOLATILE != 0
-    {
-        let capacity = binary.capacity().unwrap_or(0);
-        binary.clear_flags(BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER);
-        // Port of erts/emulator/beam/erl_bits.c:2053 (erts_pin_writable_binary), OTP-29.1.1.
-        // SAFETY: the process owns the writer and no binary view is retained.
-        unsafe {
-            let mut allocation = BinaryBlock::borrow_from_view(binary)
-                .expect("live writable Binary has allocator metadata");
-            if capacity.saturating_sub(binary.apparent_size().unwrap_or(0)) >= 8 {
-                shrink_writable_binary(&mut allocation);
-            }
-            *bin_ref.cast_mut().add(1) = allocation.header_ptr() as u64;
-            *term.raw_ptr().add(1).cast_mut() = allocation.header_ptr().wrapping_add(4) as u64;
-        }
-    }
+    Some(crate::raw::boxed_word(term, 2) as usize)
 }
 
 /// A retained reference to the owner of an off-heap binary (erts `Binary*` with its refc
@@ -313,59 +185,7 @@ pub type BinaryOwner = arinsal_alloc::raw::OwnedBinaryRef;
 /// binary, which has no owner (erts: `br == NULL`).
 // Port of erts/emulator/beam/erl_nif.c:4190-4197 (marshal_iovec_binary: `br->val`).
 pub fn binary_owner(term: Term) -> Option<BinaryOwner> {
-    if term.header()? & 63 != SUB_BITS {
-        return None;
-    }
-    let original = sub_bits_original(term);
-    if original.header()? & 63 != BIN_REF {
-        return None;
-    }
-    // SAFETY: a live BinRef owns the Binary it names; the clone is handed to the caller.
-    Some(unsafe { clone_binary_owner(original) }.3)
-}
-
-/// A retained `Binary*` (`br->val`) and the bytes of one byte-aligned bitstring it keeps
-/// alive, resolved from the term's base as `ERTS_GET_BITSTRING_REF` does. For a magic Binary
-/// (`enif_make_resource_binary`) the bytes are not inside the Binary, so they are never
-/// addressed through the Binary's own payload.
-pub struct BinarySpan {
-    owner: BinaryOwner,
-    base: usize,
-    len: usize,
-}
-
-impl BinarySpan {
-    /// The referenced bytes, valid while this span holds its count.
-    pub fn bytes(&self) -> &[u8] {
-        // SAFETY: `base..base + len` was read from a live bitstring whose Binary `owner`
-        // retains it (a plain Binary's payload or a resource's memory, kept until its
-        // destructor), and the Binary is not writable.
-        unsafe { std::slice::from_raw_parts(self.base as *const u8, self.len) }
-    }
-    /// The retained Binary.
-    pub fn owner(&self) -> &BinaryOwner {
-        &self.owner
-    }
-}
-
-/// The [`BinarySpan`] of a byte-aligned off-heap bitstring whose Binary is not writable.
-// Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF: `br->val`, `base`, `offset`,
-// `size`), OTP-29.1.1.
-pub fn binary_span(term: Term) -> Option<BinarySpan> {
-    let owner = binary_owner(term)?;
-    if owner.is_writable() {
-        return None;
-    }
-    // SAFETY: the term is live; the view is dropped before returning.
-    let view = unsafe { term.binary_ref() }?;
-    if !view.start_bit().is_multiple_of(8) || !view.bit_len().is_multiple_of(8) {
-        return None;
-    }
-    Some(BinarySpan {
-        owner,
-        base: view.bytes().as_ptr() as usize + view.start_bit() / 8,
-        len: view.bit_len() / 8,
-    })
+    BinRef::try_from(term).ok()?.retain_owner()
 }
 
 /// The magic Binary behind a bitstring's BinRef (`br->val` with `BIN_FLAG_MAGIC`), as
@@ -375,175 +195,18 @@ pub fn binary_span(term: Term) -> Option<BinarySpan> {
 // Port of erts/emulator/beam/erl_nif.c (enif_get_resource: ERTS_GET_BITSTRING_REF, then
 // `br->val->intern.flags & BIN_FLAG_MAGIC`), OTP-29.1.1.
 pub fn bitstring_magic_binary<'a>(term: Term) -> Option<&'a crate::MagicRef> {
-    if term.header()? & 63 != SUB_BITS {
-        return None;
-    }
-    let original = sub_bits_original(term);
-    if original.header()? & 63 != BIN_REF {
-        return None;
-    }
-    // SAFETY: a live BinRef names a live Binary header in word one; a magic one is laid out
-    // as `ErtsMagicBinary`, which `MagicRef` addresses.
-    unsafe {
-        let val = *original.raw_ptr().add(1) as *const u64;
-        if *val & BIN_FLAG_MAGIC == 0 {
-            return None;
-        }
-        Some(&*val.cast::<crate::MagicRef>())
-    }
-}
-
-/// Take one more count on the Binary behind a BinRef (`erts_refc_inc(&br->val->intern.refc, 2)`)
-/// and return its header, flags, `ERTS_BR_OVERHEAD` words and owner token.
-///
-/// # Safety
-/// The source BinRef and owner must remain live.
-// Port of erts/emulator/beam/copy.c (copy_struct_x, BIN_REF case), OTP-29.1.1.
-pub(crate) unsafe fn clone_binary_owner(
-    bin_ref: Term,
-) -> (u64, u64, u64, arinsal_alloc::raw::OwnedBinaryRef) {
-    // SAFETY: source is a live BinRef and its Binary is retained by the source heap.
-    unsafe {
-        let header = *bin_ref.raw_ptr().add(1) as *const u64;
-        let flags = *header;
-        let capacity = *header.add(3);
-        let owner = arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(header);
-        (header as u64, flags, capacity / 8, owner)
-    }
-}
-
-/// Transfer a cloned Binary reference into a heap's BinRef chain.
-///
-/// # Safety
-/// The binary pointer and token must come from `clone_binary_owner`.
-pub(crate) unsafe fn retain_cloned_binary_owner<H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    bin_ref: *mut u64,
-    ptr: u64,
-    flags: u64,
-    overhead_words: u64,
-    owner: arinsal_alloc::raw::OwnedBinaryRef,
-) {
-    // SAFETY: the caller reserved the BinRef's words; the count is the clone's.
-    unsafe { *bin_ref.add(1) = ptr };
-    let writable = flags & BINARY_FLAG_WRITABLE != 0;
-    heap.link_bin_ref(bin_ref, writable, overhead_words, Some(owner));
-}
-
-/// Return a mutable slice of reserved data; the caller must hold the unique
-/// writer and must not retain any binary views through the mutation.
-///
-/// # Safety
-/// No aliased read or write of the owner's bytes may be live.
-pub unsafe fn writable_bytes_mut<'a>(term: Term) -> Option<&'a mut [u8]> {
-    if !is_writable_binary(term) {
-        return None;
-    }
-    let (_, binary) = owner(term)?;
-    // SAFETY: the caller guarantees exclusive access to the active writer.
-    Some(
-        binary
-            .bytes_mut_unique(binary.apparent_size().unwrap_or(0))
-            .expect("unique writable Binary reference"),
-    )
-}
-
-/// A normal off-heap result that a BIF still holds privately while it fills the payload.
-///
-/// [`Self::with_bytes_mut`] resolves the term after a trap and checks the owner on every access.
-/// The caller must keep the original private, including its sub-binaries, and use the view
-/// without allocating on the process heap.
-// Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring) and erl_bif_binary.c
-// (binary_copy_trap: "This function cannot be traced, so it's safe to update the contents"),
-// OTP-29.1.1.
-pub struct UninitBitstring {
-    term: Term,
-}
-
-impl UninitBitstring {
-    /// Rebuild the handle of an off-heap result from a trap argument, `None` unless the
-    /// conditions above hold.
-    pub fn from_term(term: Term) -> Option<Self> {
-        let handle = Self { term };
-        handle.payload_len()?;
-        Some(handle)
-    }
-
-    /// The payload length when the conditions of the off-heap kind hold.
-    fn payload_len(&self) -> Option<usize> {
-        let (_, binary) = owner_any(self.term)?;
-        if binary.has_flags(BINARY_FLAG_WRITABLE) {
-            return None;
-        }
-        let view = crate::raw::BinRef::try_from(self.term).ok()?;
-        let len = binary.len()?;
-        (view.start_bit() == 0 && view.bit_len().div_ceil(8) == len).then_some(len)
-    }
-
-    /// Run `body` on the whole payload; `None` when the conditions of the kind do not hold.
-    /// `body` must not allocate on the heap.
-    pub fn with_bytes_mut<R>(&mut self, body: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
-        let len = self.payload_len()?;
-        let (_, binary) = owner_any(self.term)?;
-        Some(body(binary.bytes_mut_unique(len)?))
-    }
+    BinRef::try_from(term).ok()?.magic_binary()
 }
 
 /// Extend an active private writer's bit length and reserve space geometrically.
 pub fn writable_extend_private(term: Term, new_bits: usize) -> Result<bool, TermError> {
-    prepare_private_append(term, new_bits, true, false)
+    prepare_private_append(term, new_bits, false)
 }
 
 /// Set an active private writer's visible byte length, shrinking or extending it.
 // Port of erts/emulator/beam/erl_bits.c:2881-2904 (`erts_shrink_binary_term`), OTP-29.1.1.
 pub fn writable_resize_private(term: Term, new_bits: usize) -> Result<bool, TermError> {
-    prepare_private_append(term, new_bits, true, true)
-}
-
-/// `absolute` selects a new total length; otherwise `bits` is the number of bits to add.
-/// `true` when `term` was an active private writer; `false` when it is not.
-/// Growth goes through [`resize_writable_binary`], which applies `GROW_PROC_BIN_SIZE`.
-#[cold]
-#[inline(never)]
-fn prepare_private_append(
-    term: Term,
-    bits: usize,
-    absolute: bool,
-    allow_shrink: bool,
-) -> Result<bool, TermError> {
-    // SAFETY: `term` is a live heap term. This process is the binary's only writer when
-    // the flags match, the same precondition as `erts_bs_private_append_checked`.
-    unsafe {
-        let Some((bin_ref, binary)) = owner(term) else {
-            return Ok(false);
-        };
-        if sub_bits_flags(term) != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE
-            || !binary.has_flags(BINARY_FLAG_WRITABLE)
-        {
-            return Ok(false);
-        }
-        let adjustment = binary.bytes_ptr() as usize & 3;
-        let current = *term.raw_ptr().add(3) as usize - adjustment * 8;
-        let new_bits = if absolute {
-            bits
-        } else {
-            current.checked_add(bits).ok_or(TermError::SystemLimit)?
-        };
-        if (new_bits < current && !allow_shrink) || new_bits > isize::MAX as usize {
-            return Err(TermError::SystemLimit);
-        }
-        // Port of erts/emulator/beam/erl_binary.h:350 (erts_bin_realloc) and
-        // erl_bits.c:72 (GROW_PROC_BIN_SIZE), OTP-29.1.1.
-        let mut allocation = BinaryBlock::borrow_from_view(binary)
-            .expect("live writable Binary has allocator metadata");
-        resize_writable_binary(&mut allocation, new_bits.div_ceil(8));
-        *bin_ref.cast_mut().add(1) = allocation.header_ptr() as u64;
-        *term.raw_ptr().add(1).cast_mut() = (allocation.header_ptr().wrapping_add(4) as u64 & !3)
-            | SUB_BITS_MUTABLE
-            | SUB_BITS_VOLATILE;
-        *term.raw_ptr().add(3).cast_mut() = (new_bits + adjustment * 8) as u64;
-        Ok(true)
-    }
+    prepare_private_append(term, new_bits, true)
 }
 
 impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
@@ -740,48 +403,6 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             .0
     }
 
-    fn install_writable_binary(
-        &mut self,
-        binary: BinaryBlock,
-        bit_len: usize,
-        apparent_size_bits: usize,
-        fragment_only: bool,
-    ) -> (Term, usize) {
-        let data_address = binary.view().bytes_ptr() as usize;
-        let adjustment = data_address & 3;
-        // Port of the HAlloc reservation before build_writable_bitstring in
-        // erts/emulator/beam/external.c (erts_term_to_binary_int), OTP-29.1.1.
-        let p = if fragment_only {
-            self.heap
-                .alloc_fragment_only(8)
-                .unwrap_or_else(|| crate::heap::allocation_oom(8, 512))
-        } else {
-            self.heap.alloc_halloc(8)
-        };
-        let binary_owner = binary.into_reference();
-        let binary_header = binary_owner.header_ptr();
-        // Port of erts/emulator/beam/erl_bits.c:1675 (build_writable_bitstring), OTP-29.1.1.
-        // SAFETY: eight words hold a BinRef and SUB_BITS; the heap links the BinRef below.
-        unsafe {
-            let sub = p.add(3);
-            *p = (2 << 6) | BIN_REF;
-            *p.add(1) = binary_header as u64;
-            *sub = (4 << 6) | SUB_BITS;
-            *sub.add(1) = (data_address as u64 & !3) | SUB_BITS_MUTABLE | SUB_BITS_VOLATILE;
-            *sub.add(2) = (adjustment * 8) as u64;
-            *sub.add(3) = (bit_len + adjustment * 8) as u64;
-            *sub.add(4) = Term::from_ptr(p, 2).0;
-        }
-        self.heap.link_bin_ref(
-            p,
-            true,
-            (apparent_size_bits.div_ceil(8) / 8) as u64,
-            Some(binary_owner),
-        );
-        // SAFETY: p was allocated for the SUB_BITS directly after the BinRef.
-        (Term::from_ptr(unsafe { p.add(3) }, 2), data_address)
-    }
-
     /// Create the next writable handle after a public append. The prior handle
     /// becomes VOLATILE and retains its prior length.
     pub fn writable_successor(
@@ -813,158 +434,5 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         unit: usize,
     ) -> Result<Option<(Term, usize, usize, bool)>, TermError> {
         self.writable_successor_inner(source, None, extra_bits, unit)
-    }
-
-    /// Build the fresh writable binary for a source that failed the active-writer check.
-    // Port of erts/emulator/beam/erl_bits.c:1854-1917 (`erts_bs_append_checked`), OTP-29.1.1.
-    pub fn append_nonwritable(
-        reservation: HAllocReservation<'_>,
-        source: Term,
-        extra_bits: usize,
-        unit: usize,
-    ) -> Result<(Term, usize, usize), TermError> {
-        let source = crate::raw::BinRef::try_from(source).map_err(|_| TermError::BadArg)?;
-        let prefix_bits = source.bit_len();
-        if unit > 1 && !prefix_bits.is_multiple_of(unit) {
-            return Err(TermError::BadArg);
-        }
-        let total_bits = prefix_bits
-            .checked_add(extra_bits)
-            .ok_or(TermError::SystemLimit)?;
-        let total_bytes = total_bits.div_ceil(8);
-        let capacity = grow_proc_binary_size(total_bytes).max(256);
-        let mut allocation = BinaryBlock::new(
-            capacity,
-            BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
-            total_bytes,
-        );
-        let data = allocation.header_ptr().wrapping_add(BINARY_HEADER_WORDS) as usize;
-        let output = allocation.bytes_mut_unique().ok_or(TermError::BadArg)?;
-        let source_bytes = source.window();
-        let source_bit = source.start_bit();
-        let byte_offset = source_bit / 8;
-        let bit_offset = source_bit % 8;
-        let prefix_bytes = prefix_bits.div_ceil(8);
-        // Port of copy_binary_to_buffer in erts/emulator/beam/erl_bits.h:541-552,
-        // OTP-29.1.1.
-        if bit_offset == 0 && prefix_bits.is_multiple_of(8) {
-            output[..prefix_bytes]
-                .copy_from_slice(&source_bytes[byte_offset..byte_offset + prefix_bytes]);
-        } else {
-            for index in 0..prefix_bytes {
-                let current = source_bytes[byte_offset + index];
-                let next = source_bytes
-                    .get(byte_offset + index + 1)
-                    .copied()
-                    .unwrap_or(0);
-                output[index] = if bit_offset == 0 {
-                    current
-                } else {
-                    (current << bit_offset) | (next >> (8 - bit_offset))
-                };
-            }
-            if !prefix_bits.is_multiple_of(8) {
-                output[prefix_bytes - 1] &= 0xff << (8 - prefix_bits % 8);
-            }
-        }
-        // `erts_bs_append_checked` checked HAlloc before building the writable ProcBin.
-        let (p, heap) = reservation.allocate_with_heap();
-        let binary_owner = allocation.into_reference();
-        crate::raw::store(p as usize, (2 << 6) | BIN_REF);
-        crate::raw::store(p as usize + 8, binary_owner.header_ptr() as u64);
-        heap.link_writable_append_bin_ref(p, (total_bytes / 8) as u64, binary_owner);
-        let adjustment = data & 3;
-        let sub = p.wrapping_add(3);
-        crate::raw::store(sub as usize, (4 << 6) | SUB_BITS);
-        crate::raw::store(
-            sub as usize + 8,
-            (data as u64 & !3) | SUB_BITS_MUTABLE | SUB_BITS_VOLATILE,
-        );
-        crate::raw::store(sub as usize + 16, (adjustment * 8) as u64);
-        crate::raw::store(sub as usize + 24, (total_bits + adjustment * 8) as u64);
-        crate::raw::store(sub as usize + 32, Term::from_ptr(p, 2).bits());
-        let term = Term::from_ptr(sub, 2);
-        Ok((term, data, prefix_bits))
-    }
-
-    // Port of erts/emulator/beam/erl_bits.c:1725-1829, OTP-29.1.1.
-    #[inline]
-    fn writable_successor_inner(
-        &mut self,
-        source: Term,
-        requested_bits: Option<usize>,
-        extra_bits: usize,
-        unit: usize,
-    ) -> Result<Option<(Term, usize, usize, bool)>, TermError> {
-        let Some((bin_ref, binary)) = owner(source) else {
-            return Ok(None);
-        };
-        // Port of the release checks in `erts_bs_append_checked`; writability carries the
-        // uniqueness invariant, so this path does not perform a redundant refcount read.
-        if sub_bits_flags(source) != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE
-            || !binary.has_flags(BINARY_FLAG_WRITABLE)
-        {
-            return Ok(None);
-        }
-        // SAFETY: the live writable SUB_BITS stores its end in word three and its BinRef keeps
-        // the backing allocation alive for this operation.
-        let (adjustment, end, current_bin) = unsafe {
-            let adjustment = binary.bytes_ptr() as usize & 3;
-            let end = *source.raw_ptr().add(3) as usize - adjustment * 8;
-            let data = binary.bytes_ptr() as usize;
-            (adjustment, end, data)
-        };
-        if unit > 1 && !append_unit_aligned(end, unit) {
-            return Err(TermError::BadArg);
-        }
-        let new_bits = match requested_bits {
-            Some(bits) => bits,
-            None => end.checked_add(extra_bits).ok_or(TermError::SystemLimit)?,
-        };
-        if new_bits < end || new_bits > isize::MAX as usize {
-            return Err(TermError::SystemLimit);
-        }
-        if new_bits == end {
-            return Ok(Some((source, current_bin, end, false)));
-        }
-        let old_capacity = binary.capacity().ok_or(TermError::BadArg)?;
-        let p = self.heap.alloc_halloc(5);
-        // SAFETY: this process owns the active writer and no bytes are borrowed.
-        let (term, data_address, grew) = unsafe {
-            // Port of `erl_sub_bits_clear_writable` in `erts_bs_append_checked`: the previous
-            // handle stops being the active writer before the binary is extended.
-            let old = source.raw_ptr().cast_mut();
-            *old.add(1) &= !SUB_BITS_MUTABLE;
-            self.heap
-                .update_writable_binary_overhead_at(source, bin_ref as usize, end, new_bits);
-            let new_len = new_bits.div_ceil(8);
-            let (header, data, grew) = if new_len > old_capacity {
-                let mut allocation = BinaryBlock::borrow_from_view(binary)
-                    .expect("live writable Binary has allocator metadata");
-                resize_writable_binary(&mut allocation, new_len);
-                (
-                    allocation.header_ptr(),
-                    allocation.header_ptr().wrapping_add(4).cast::<u8>(),
-                    true,
-                )
-            } else {
-                binary.set_flags(BINARY_FLAG_ACTIVE_WRITER);
-                binary.set_apparent_size(new_len);
-                (binary.header_ptr(), binary.bytes_ptr(), false)
-            };
-            *bin_ref.cast_mut().add(1) = header as u64;
-            let old = source.raw_ptr().cast_mut();
-            let writable_flags = *old.add(1) & SUB_BITS_VOLATILE;
-            *old.add(1) = (data as u64 & !3) | writable_flags;
-            // Port of `erl_sub_bits_init` in erts_bs_append_checked: initialize the fresh
-            // SUB_BITS fields directly instead of copying the previous five-word term.
-            *p = (4 << 6) | SUB_BITS;
-            *p.add(2) = *old.add(2);
-            *p.add(3) = (new_bits + adjustment * 8) as u64;
-            *p.add(1) = (data as u64 & !3) | writable_flags | SUB_BITS_MUTABLE;
-            *p.add(4) = *old.add(4);
-            (Term::from_ptr(p, 2), data as usize, grew)
-        };
-        Ok(Some((term, data_address, end, grew)))
     }
 }

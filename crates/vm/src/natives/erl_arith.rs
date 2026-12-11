@@ -5,87 +5,129 @@
 
 use arinsal_arith::big;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::Cons;
 use arinsal_term::{ErtsCodePtr, Term, atoms};
 
-fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
-    match error {
-        arinsal_arith::ArithError::Badarith => arinsal_term::exc::EXC_BADARITH,
-        arinsal_arith::ArithError::Badarg => arinsal_term::exc::EXC_BADARG,
-        arinsal_arith::ArithError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
-    }
-}
-
-// Port of erts/emulator/beam/erl_arith.c (erts_mixed_plus and peer arithmetic helpers), OTP-29.1.1.
-fn run_arith(p: &mut crate::CP<'_>, operation: &'static str, args: &[Term]) -> Term {
-    let mut heap = ProcessHeapHandle(p.heap_mut());
-    let result = match operation {
-        "+" => arinsal_arith::add(args[0], args[1], &mut heap),
-        "-" if args.len() == 1 => arinsal_arith::neg(args[0], &mut heap),
-        "-" => arinsal_arith::sub(args[0], args[1], &mut heap),
-        "/" => arinsal_arith::fdiv(args[0], args[1], &mut heap),
-        "div" => arinsal_arith::int_div(args[0], args[1], &mut heap),
-        "rem" => arinsal_arith::rem(args[0], args[1], &mut heap),
-        "band" => arinsal_arith::band(args[0], args[1], &mut heap),
-        "bor" => arinsal_arith::bor(args[0], args[1], &mut heap),
-        "bxor" => arinsal_arith::bxor(args[0], args[1], &mut heap),
-        "bsl" => arinsal_arith::bsl(args[0], args[1], &mut heap),
-        "bsr" => arinsal_arith::bsr(args[0], args[1], &mut heap),
-        "bnot" => arinsal_arith::bnot(args[0], &mut heap),
-        "+1" => arinsal_arith::plus(args[0], &mut heap),
-        _ => unreachable!(),
-    };
-    let charge = arinsal_arith::reduction_charge(operation, args);
-    crate::natives::bif::bump_reds(p, i32::try_from(charge).unwrap_or(i32::MAX));
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            p.heap_mut().abi.exc.freason = arith_freason(error);
-            Term::NON_VALUE
-        }
-    }
-}
-
 macro_rules! arithmetic_bif {
-    ($name:ident, $function:literal, $arity:literal, $operation:literal, $source:literal) => {
-        #[doc = concat!("`erlang:", $function, "/", stringify!($arity), "`.")]
+    ($name:ident, $function:literal, $helper:ident, $source:literal) => {
+        #[doc = concat!("`erlang:", $function, "/2`.")]
         #[doc = concat!("Port of erts/emulator/beam/erl_arith.c (", $source, "), OTP-29.1.1.")]
         pub(crate) extern "C" fn $name(
             c_p: *mut ProcessHeader,
             reg: *mut Term,
             _i: arinsal_term::ErtsCodePtr,
         ) -> Term {
-            let p = &mut crate::CP::bif_p(c_p);
-            let args = crate::bif_table::bif_args::<$arity>(reg);
-            run_arith(p, $operation, &args)
+            let [left, right] = crate::bif_table::bif_args::<2>(reg);
+            crate::erl_arith::$helper(c_p, left, right)
         }
     };
 }
 
-arithmetic_bif!(add_2, "+", 2, "+", "splus_2");
-arithmetic_bif!(sub_2, "-", 2, "-", "sminus_2");
-arithmetic_bif!(fdiv_2, "/", 2, "/", "div_2");
-arithmetic_bif!(int_div_2, "div", 2, "div", "intdiv_2");
-arithmetic_bif!(rem_2, "rem", 2, "rem", "rem_2");
-arithmetic_bif!(band_2, "band", 2, "band", "band_2");
-arithmetic_bif!(bor_2, "bor", 2, "bor", "bor_2");
-arithmetic_bif!(bxor_2, "bxor", 2, "bxor", "bxor_2");
-arithmetic_bif!(bsl_2, "bsl", 2, "bsl", "bsl_2");
-arithmetic_bif!(bsr_2, "bsr", 2, "bsr", "bsr_2");
-arithmetic_bif!(bnot_1, "bnot", 1, "bnot", "bnot_1");
-arithmetic_bif!(neg_1, "-", 1, "-", "sminus_1");
-arithmetic_bif!(plus_1, "+", 1, "+1", "splus_1");
+arithmetic_bif!(add_2, "+", erts_mixed_plus, "splus_2");
+arithmetic_bif!(sub_2, "-", erts_mixed_minus, "sminus_2");
+arithmetic_bif!(mul_2, "*", erts_mixed_times, "stimes_2");
+arithmetic_bif!(fdiv_2, "/", erts_mixed_div, "div_2");
+arithmetic_bif!(bsl_2, "bsl", erts_bsl, "bsl_2");
+arithmetic_bif!(bsr_2, "bsr", erts_bsr, "bsr_2");
 
-/// `erlang:'*'/2`.
-// Port of erts/emulator/beam/erl_arith.c:117-120 (stimes_2), OTP-29.1.1.
-pub(crate) extern "C" fn mul_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    let [x, y] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(crate::erl_arith::erts_mixed_times(
-        c_p,
-        x.tagged_word(),
-        y.tagged_word(),
-    ))
+/// `erlang:'div'/2`.
+// Port of erts/emulator/beam/erl_arith.c (intdiv_2), OTP-29.1.1.
+pub(crate) extern "C" fn int_div_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    let [left, right] = crate::bif_table::bif_args::<2>(reg);
+    if right == Term::make_small(0) {
+        return super::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARITH);
+    }
+    if let (Some(a), Some(b)) = (left.as_small(), right.as_small())
+        && let Some(result) = Term::small(a / b)
+    {
+        return result;
+    }
+    let (mut quotient, mut remainder) = (Term::NON_VALUE, Term::NON_VALUE);
+    if crate::erl_arith::erts_int_div_rem(c_p, left, right, &mut quotient, &mut remainder) != 0 {
+        quotient
+    } else {
+        Term::NON_VALUE
+    }
+}
+
+/// `erlang:'rem'/2`.
+// Port of erts/emulator/beam/erl_arith.c (rem_2), OTP-29.1.1.
+pub(crate) extern "C" fn rem_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [left, right] = crate::bif_table::bif_args::<2>(reg);
+    if right == Term::make_small(0) {
+        return super::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARITH);
+    }
+    if let (Some(a), Some(b)) = (left.as_small(), right.as_small()) {
+        return Term::make_small(a % b);
+    }
+    let (mut quotient, mut remainder) = (Term::NON_VALUE, Term::NON_VALUE);
+    if crate::erl_arith::erts_int_div_rem(c_p, left, right, &mut quotient, &mut remainder) != 0 {
+        remainder
+    } else {
+        Term::NON_VALUE
+    }
+}
+
+/// `erlang:'band'/2`.
+// Port of erts/emulator/beam/erl_arith.c (band_2), OTP-29.1.1.
+pub(crate) extern "C" fn band_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [left, right] = crate::bif_table::bif_args::<2>(reg);
+    if let (Some(a), Some(b)) = (left.as_small(), right.as_small()) {
+        return Term::make_small(a & b);
+    }
+    crate::erl_arith::erts_band(c_p, left, right)
+}
+
+/// `erlang:'bor'/2`.
+// Port of erts/emulator/beam/erl_arith.c (bor_2), OTP-29.1.1.
+pub(crate) extern "C" fn bor_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [left, right] = crate::bif_table::bif_args::<2>(reg);
+    if let (Some(a), Some(b)) = (left.as_small(), right.as_small()) {
+        return Term::make_small(a | b);
+    }
+    crate::erl_arith::erts_bor(c_p, left, right)
+}
+
+/// `erlang:'bxor'/2`.
+// Port of erts/emulator/beam/erl_arith.c (bxor_2), OTP-29.1.1.
+pub(crate) extern "C" fn bxor_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [left, right] = crate::bif_table::bif_args::<2>(reg);
+    if let (Some(a), Some(b)) = (left.as_small(), right.as_small()) {
+        return Term::make_small(a ^ b);
+    }
+    crate::erl_arith::erts_bxor(c_p, left, right)
+}
+
+/// `erlang:'bnot'/1`.
+// Port of erts/emulator/beam/erl_arith.c (bnot_1), OTP-29.1.1.
+pub(crate) extern "C" fn bnot_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    if let Some(value) = arg.as_small() {
+        return Term::make_small(!value);
+    }
+    crate::erl_arith::erts_bnot(c_p, arg)
+}
+
+/// `erlang:'-'/1`.
+// Port of erts/emulator/beam/erl_arith.c (sminus_1), OTP-29.1.1.
+pub(crate) extern "C" fn neg_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    crate::erl_arith::erts_unary_minus(c_p, arg)
+}
+
+/// `erlang:'+'/1`.
+// Port of erts/emulator/beam/erl_arith.c (splus_1), OTP-29.1.1.
+pub(crate) extern "C" fn plus_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    if arg.classify() == arinsal_term::TermKind::Number {
+        arg
+    } else {
+        super::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARITH)
+    }
 }
 
 /// `is_integer(x)`: a small or a bignum.
@@ -109,13 +151,13 @@ fn integer_to_list<const N: usize>(
     base: usize,
     bif_number: usize,
     bif: crate::bif_table::Bif,
-) -> u64 {
+) -> Term {
     if let Some(value) = num.as_small() {
         let mut s = [std::mem::MaybeUninit::uninit(); 128];
         let digits = big::sint_to_buf(value, base as u32, &mut s);
         let need = 2 * digits.len();
         let mut hp = crate::CP::bif_p(c_p).heap_mut().alloc_halloc(need) as usize;
-        big::buf_to_intlist(&mut hp, digits, Term::NIL).word()
+        big::buf_to_intlist(&mut hp, digits, Term::NIL)
     } else {
         integer_to_list_big::<N>(c_p, reg, i, num, base, bif_number, bif)
     }
@@ -136,7 +178,7 @@ fn integer_to_list_big<const N: usize>(
     base: usize,
     bif_number: usize,
     bif: crate::bif_table::Bif,
-) -> u64 {
+) -> Term {
     const DIGITS_PER_RED: usize = 16;
     let p = &mut crate::CP::bif_p(c_p);
     let digits = big::big_integer_estimate(num, base);
@@ -171,7 +213,7 @@ fn integer_to_list_big<const N: usize>(
     let res = big::erts_big_to_list(num, base, &mut hp);
     p.heap_mut()
         .hrelease(start.wrapping_add(need), hp as *mut u64);
-    res.word()
+    res
 }
 
 /// `erlang:integer_to_list/1`.
@@ -183,9 +225,9 @@ pub(crate) extern "C" fn integer_to_list_1(
 ) -> Term {
     let [num] = crate::bif_table::bif_args::<1>(reg);
     if !is_integer(num) {
-        return crate::native_hooks::from_raw(super::bif::bif_badarg(c_p));
+        return super::bif::bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(integer_to_list::<1>(
+    integer_to_list::<1>(
         c_p,
         reg,
         i,
@@ -193,7 +235,7 @@ pub(crate) extern "C" fn integer_to_list_1(
         10,
         crate::bif_table::BIF_INTEGER_TO_LIST_1,
         integer_to_list_1,
-    ))
+    )
 }
 
 /// `erlang:integer_to_list/2`.
@@ -205,12 +247,12 @@ pub(crate) extern "C" fn integer_to_list_2(
 ) -> Term {
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let Some(base) = base.as_small().filter(|_| is_integer(num)) else {
-        return crate::native_hooks::from_raw(super::bif::bif_badarg(c_p));
+        return super::bif::bif_badarg(c_p);
     };
     if !(2..=36).contains(&base) {
-        return crate::native_hooks::from_raw(super::bif::bif_badarg(c_p));
+        return super::bif::bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(integer_to_list::<2>(
+    integer_to_list::<2>(
         c_p,
         reg,
         i,
@@ -218,7 +260,7 @@ pub(crate) extern "C" fn integer_to_list_2(
         base as usize,
         crate::bif_table::BIF_INTEGER_TO_LIST_2,
         integer_to_list_2,
-    ))
+    )
 }
 
 /// `erts_internal:list_to_integer/2`.
@@ -231,17 +273,17 @@ pub(crate) extern "C" fn list_to_integer_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [mut list, base] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
-        return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
+        return Term::atom(atoms::NO_INTEGER);
     }
     let Ok(first) = Cons::try_from(list) else {
-        return crate::native_hooks::from_raw(Term::atom(atoms::NOT_A_LIST).word());
+        return Term::atom(atoms::NOT_A_LIST);
     };
     let Some(base) = base.as_small() else {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
+        return Term::atom(atoms::BADARG);
     };
     let base = base as usize;
     if !(2..=36).contains(&base) {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
+        return Term::atom(atoms::BADARG);
     }
 
     let (head, tail) = first.pair();
@@ -260,11 +302,9 @@ pub(crate) extern "C" fn list_to_integer_2(
         if ch != b'0' {
             if !big::c2int_is_valid_char(ch, base) {
                 if zeros == 0 {
-                    return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
+                    return Term::atom(atoms::NO_INTEGER);
                 }
-                return crate::native_hooks::from_raw(
-                    p.heap_mut().halloc_tuple2(Term::make_small(0), list).word(),
-                );
+                return p.heap_mut().halloc_tuple2(Term::make_small(0), list);
             }
             break;
         }
@@ -273,11 +313,9 @@ pub(crate) extern "C" fn list_to_integer_2(
     }
     let Ok(mut cons) = Cons::try_from(list) else {
         if zeros == 0 {
-            return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
+            return Term::atom(atoms::NO_INTEGER);
         }
-        return crate::native_hooks::from_raw(
-            p.heap_mut().halloc_tuple2(Term::make_small(0), list).word(),
-        );
+        return p.heap_mut().halloc_tuple2(Term::make_small(0), list);
     };
 
     let limit = big::digits_per_small(base);
@@ -301,16 +339,16 @@ pub(crate) extern "C" fn list_to_integer_2(
         cons = next;
     }
     if digits == 0 {
-        return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
+        return Term::atom(atoms::NO_INTEGER);
     }
 
     if digits > limit {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BIG).word());
+        return Term::atom(atoms::BIG);
     }
 
     let value = value as i64;
     let integer = Term::make_small(if negative { -value } else { value });
-    crate::native_hooks::from_raw(p.heap_mut().halloc_tuple2(integer, list).word())
+    p.heap_mut().halloc_tuple2(integer, list)
 }
 
 /// `erts_internal:binary_to_integer/2`.
@@ -322,17 +360,12 @@ pub(crate) extern "C" fn binary_to_integer_2(
 ) -> Term {
     let [input, base] = crate::bif_table::bif_args::<2>(reg);
     let Some(base) = base.as_small() else {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
+        return Term::atom(atoms::BADARG);
     };
     let base = base as usize;
     if !(2..=36).contains(&base) {
-        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
+        return Term::atom(atoms::BADARG);
     }
-    crate::native_hooks::from_raw(
-        arinsal_term::erl_bits::with_aligned_bytes(input, |bytes| {
-            big::chars_to_integer(bytes, base)
-        })
+    arinsal_term::erl_bits::with_aligned_bytes(input, |bytes| big::chars_to_integer(bytes, base))
         .unwrap_or(Term::atom(atoms::BADARG))
-        .word(),
-    )
 }

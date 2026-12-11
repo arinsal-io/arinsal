@@ -8,6 +8,7 @@
 //! one process table and the one port table of this OS process is global, as
 //! `erts_proc` and `erts_port` are in erts.
 
+#[allow(unsafe_code)]
 mod raw;
 
 use arinsal_alloc::typed::ErtsAlcType;

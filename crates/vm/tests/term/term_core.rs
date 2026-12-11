@@ -1200,6 +1200,33 @@ fn pid_reference_keeps_its_creator_through_etf_copy() {
 }
 
 #[test]
+#[cfg(not(miri))]
+fn internal_hash_pid_reference_matches_erts() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let Some(reference) = erl_values_u64(
+        r#"R = alias(), true = unalias(R), B = term_to_binary(R),
+           <<131,90,5:16,_/binary>> = B,
+           <<FirstTwo:64,Third:32,Low:32,High:32>> = binary:part(B,byte_size(B)-20,20),
+           erts_debug:set_internal_state(available_internal_state,true),
+           H = erts_debug:get_internal_state({internal_hash,R}),
+           io:format("~B ~B ~B ~B~n",[FirstTwo,Third,Low bor (High bsl 32),H]), halt()."#,
+    ) else {
+        eprintln!("skipping: erl unavailable");
+        return;
+    };
+    let [first_two, third, creator, expected] = reference[..] else {
+        panic!("expected the packed reference and its hash: {reference:?}");
+    };
+    let mut heap = VecHeap::new();
+    let term = TermBuilder::new(&mut heap).local_pid_ref_from_words(
+        [(first_two >> 32) as u32, first_two as u32, third as u32],
+        creator as u32,
+        (creator >> 32) as u32,
+    );
+    similar_asserts::assert_eq!(internal_hash(term), expected);
+}
+
+#[test]
 fn to_owned_copies_aligned_unaligned_and_partial_byte_bitstrings() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let bytes: Vec<u8> = (0..=255).collect();

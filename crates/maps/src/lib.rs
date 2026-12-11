@@ -540,7 +540,7 @@ pub fn get(map: Term, key: Term) -> MapResult<Option<Term>> {
 
 /// Returns a pointer to the stored value while the owning process heap remains unmoved.
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1.
-pub fn get_ptr(map: Term, key: Term) -> MapResult<Option<*const u64>> {
+pub fn get_ptr(map: Term, key: Term) -> MapResult<Option<*const Term>> {
     checked_header(map)?;
     Ok(raw::get_ptr(map, key))
 }

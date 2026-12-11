@@ -129,7 +129,7 @@ pub(crate) extern "C" fn unique_integer_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let Some((positive, monotonic)) = option_flags(bif_args::<1>(reg)[0]) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(if monotonic {
         unique_monotonic_integer_bif(p, positive).word()

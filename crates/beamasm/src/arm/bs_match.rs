@@ -2,13 +2,16 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_jit_bs.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, is_register_backed, tmp_mem_ref};
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, tmp_mem_ref};
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::ArgLabel;
+use crate::common::args::{ArgBytePtr, ArgLabel, ArgRegister, ArgSmall, ArgSource, ArgWord};
+use crate::common::bs::SMALL_BITS;
 use crate::common::process;
+use crate::common::types::BeamModuleAssemblerCommon;
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::addr;
-use arinsal_a64::enc::{Cond, Gpr};
+use arinsal_a64::enc::{Cond, Gpr, Shift, Shifted};
+use arinsal_term::{Term, atoms};
 /// Words of a `SUB_BITS` object (erts/emulator/beam/erl_bits.h, ERL_SUB_BITS_SIZE).
 const ERL_SUB_BITS_SIZE: u32 = 5;
 /// Heap words for an extracted bitstring: a sub-bitstring, or an on-heap copy of at most
@@ -16,7 +19,6 @@ const ERL_SUB_BITS_SIZE: u32 = 5;
 const BUILD_SUB_BITSTRING_HEAP_NEED: u32 = 2 + 64 / 8;
 /// Words of a boxed float (erts/emulator/beam/erl_term.h, FLOAT_SIZE_OBJECT).
 const FLOAT_SIZE_OBJECT: u32 = 2;
-const CTX: Gpr = Gpr::x(11);
 const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
 const ARG3: Gpr = Gpr::x(2);
@@ -27,102 +29,23 @@ const TMP: Gpr = Gpr::x(9);
 const TMP3: Gpr = Gpr::x(10);
 const TMP4: Gpr = Gpr::x(11);
 const TMP5: Gpr = Gpr::x(12);
-/// Field size in bits; the context cursor loads may use `TMP` as scratch.
-const FIELD_BITS: Gpr = Gpr::x(12);
-
-/// Emits a direct `runtime_call<erts function>()` with the C ABI argument registers.
-// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:352-356 (runtime_call), OTP-29.1.1.
-pub(super) fn emit_bs_runtime_call(
-    asm: &mut BeamModuleAssembler,
-    target: usize,
-    live: usize,
-    update: crate::Update,
-    args: &[Gpr],
-) {
-    debug_assert!(args.len() <= 8, "too many bit-syntax runtime arguments");
-    crate::emit_enter_runtime(&mut asm.code, live, update);
-    asm.code.emit(|e| {
-        let mut copies = args
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, source)| (Gpr::x(index as u8), source))
-            .filter(|(destination, source)| destination != source)
-            .collect::<Vec<_>>();
-        while !copies.is_empty() {
-            if let Some(index) = copies.iter().position(|(destination, _)| {
-                !copies.iter().any(|(_, source)| source == destination)
-            }) {
-                let (destination, source) = copies.remove(index);
-                e.mov_reg(destination, source)?;
-            } else {
-                let saved = copies[0].0;
-                e.mov_reg(Gpr::x(16), saved)?;
-                for (_, source) in &mut copies {
-                    if *source == saved {
-                        *source = Gpr::x(16);
-                    }
-                }
-            }
-        }
-        e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
-        e.mov_const(TMP1, target as u64)?;
-        e.blr(TMP1)
-    });
-    crate::emit_leave_runtime(&mut asm.code, live, update);
-    asm.code
-        .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32));
-}
 
 impl BeamModuleAssembler {
-    /// Resolves a `bs_match` flags operand through the module's literal table.
-    // Port of erts/emulator/beam/jit/beam_jit_bs.cpp:255-285 (bs_get_flags), OTP-29.1.1.
-    pub fn bs_get_flags(&self, value: ArgVal) -> u64 {
-        crate::common::bs::beam_jit_bs_get_flags(value, &|index| self.beamfile_get_literal(index))
-    }
-
-    /// Tagged match-context pointer. Cached X registers are already stable; other operands
-    /// are copied to `CTX` so a later field read can address them with `ldur`/`stur`.
-    fn tagged_context(&mut self, ctx: ArgVal) -> Gpr {
-        let source = self.source_reg(ctx);
-        if is_register_backed(ctx) || source == CTX {
-            return source;
-        }
-        self.code.emit(|e| e.mov_reg(CTX, source));
-        CTX
-    }
-
-    fn fixed_integer_inline(&mut self, ctx: ArgVal, bits: u16, fail: u32, dst: ArgVal) {
-        let context = self.source_reg(ctx);
-        self.code.emit(|e| {
-            e.and_imm(CTX, context, !7)?;
-            e.mov_const(Gpr::x(10), u64::from(bits))?;
-            e.mov_const(Gpr::x(9), 0)
-        });
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_integer_2 as *const ()),
-            0,
-            crate::Update::NONE,
-            &[Gpr::x(21), Gpr::x(10), Gpr::x(9), CTX],
-        );
-        if fail != 0 {
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.cbz(Gpr::x(0), fail);
-        }
-        self.store_register(dst, Gpr::x(0))
-    }
-
     /// Creates or reuses a `SUB_BITS` match context.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_start_match3), OTP-29.1.1:
     // the reused and the fresh context meet in `ARG2`, stored once after the join.
-    pub fn emit_i_bs_start_match3(&mut self, src: ArgVal, live: ArgVal, fail: ArgVal, dst: ArgVal) {
-        let (live, fail) = (live.val as u32, fail.val as u32);
+    pub fn emit_i_bs_start_match3(
+        &mut self,
+        src: ArgRegister,
+        live: ArgWord,
+        fail: ArgLabel,
+        dst: ArgRegister,
+    ) {
         let next = self.code.new_label();
-        self.mov_arg_to_reg(ARG2, src);
-        if fail != 0 {
-            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-            self.emit_is_boxed_arg(fail_label, src, ARG2);
+        self.mov_arg_to_reg(ARG2, src.into());
+        if fail.get() != 0 {
+            let fail_label = self.resolve_beam_label(fail);
+            self.emit_is_boxed_arg(fail_label, src.into(), ARG2);
         }
         self.code.emit(|e| {
             e.and_imm(TMP1, ARG2, !7)?;
@@ -132,8 +55,8 @@ impl BeamModuleAssembler {
             e.cmp_imm(TMP, (4 << 6) | 0x24 | 1, false)
         });
         self.code.b_cond(Cond::Eq, next);
-        if fail != 0 {
-            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+        if fail.get() != 0 {
+            let fail_label = self.resolve_beam_label(fail);
             self.code.emit(|e| {
                 e.and_imm(TMP, TMP, 0x38)?;
                 e.cmp_imm(TMP, 0x20, false)
@@ -141,28 +64,27 @@ impl BeamModuleAssembler {
             self.code.b_cond(Cond::Ne, fail_label);
         }
         self.emit_gc_test_preserve(
-            crate::common::args::ArgWord::new(u64::from(ERL_SUB_BITS_SIZE)),
-            crate::common::args::ArgWord::new(u64::from(live)),
-            src.r#as(),
+            ArgWord::new(u64::from(ERL_SUB_BITS_SIZE)),
+            live,
+            src.into(),
             ARG2,
         );
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_start_match_3 as *const ()),
-            live as usize,
-            crate::Update::HEAP,
-            &[Gpr::x(21), ARG2],
-        );
+        let live = live.get() as usize;
+        crate::emit_enter_runtime(&mut self.code, live, crate::Update::HEAP);
+        self.code.emit(|e| e.mov_reg(ARG1, Gpr::x(21)));
+        let call = self.fragment_label(addr(crate::raw::erts_bs_start_match_3 as *const ()));
+        self.code.bl(call);
+        crate::emit_leave_runtime(&mut self.code, live, crate::Update::HEAP);
         self.code.emit(|e| e.add_imm(ARG2, ARG1, 2, false));
         self.code.bind(next);
-        self.mov_reg_to_arg(dst, ARG2);
+        self.mov_reg_to_arg(dst.into(), ARG2);
     }
 
     /// Reads the current bit position into a destination term.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:236-255, OTP-29.1.1.
-    pub fn emit_i_bs_get_position(&mut self, ctx: ArgVal, dst: ArgVal) {
-        let context = self.load_source_any(ctx, TMP1, &[]);
-        let position = self.pair_destination(dst, TMP);
+    pub fn emit_i_bs_get_position(&mut self, ctx: ArgRegister, dst: ArgRegister) {
+        let context = self.load_source_any(ctx.into(), TMP1, &[]);
+        let position = self.pair_destination(dst.into(), TMP);
         self.preserve_cache(&[position.reg], |this| {
             this.code.emit(|e| {
                 e.ldur(position.reg, context, 14)?;
@@ -173,24 +95,12 @@ impl BeamModuleAssembler {
         self.flush_var(position);
     }
 
-    /// Restores a saved match position.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:371-384, OTP-29.1.1.
-    pub fn emit_i_bs_set_position(&mut self, ctx: ArgVal, pos: ArgVal) {
-        let context = self.source_reg_into(ctx, TMP1);
-        let position = self.source_reg_into(pos, TMP);
-        self.code.emit(|e| {
-            e.lsr_imm(TMP, position, 4)?;
-            e.stur(TMP, context, 14)
-        });
-    }
-
     /// Tests that exactly `Offset` bits remain: `i_bs_match` with one `ensure_exactly`.
     /// Only found in unoptimized code and in code compiled for Erlang/OTP 25 and earlier.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_bs_test_tail2), OTP-29.1.1.
-    pub fn emit_bs_test_tail2(&mut self, fail: ArgVal, ctx: ArgVal, offset: ArgVal) {
-        let ensure_exactly =
-            ArgVal::immed(arinsal_term::Term::atom(arinsal_term::atoms::ENSURE_EXACTLY).word());
-        self.emit_i_bs_match(fail, ctx, &[ensure_exactly, offset])
+    pub fn emit_bs_test_tail2(&mut self, fail: ArgLabel, ctx: ArgRegister, offset: ArgWord) {
+        let ensure_exactly = ArgVal::immed(Term::atom(atoms::ENSURE_EXACTLY).word());
+        self.emit_i_bs_match(fail, ctx, &[ensure_exactly, offset.into()])
     }
 
     /// `emit_bs_get_binary` with the heap of both sub-bitstrings reserved, then the tail of
@@ -200,259 +110,265 @@ impl BeamModuleAssembler {
     #[allow(clippy::too_many_arguments)]
     pub fn emit_i_bs_get_bin_and_tail(
         &mut self,
-        ctx: ArgVal,
-        fail: ArgVal,
-        live: ArgVal,
-        size: ArgVal,
-        unit: ArgVal,
-        dst1: ArgVal,
-        dst2: ArgVal,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        live: ArgWord,
+        size: ArgRegister,
+        unit: ArgWord,
+        dst1: ArgRegister,
+        dst2: ArgRegister,
     ) {
         self.emit_bs_get_binary(
-            2 * BUILD_SUB_BITSTRING_HEAP_NEED,
+            ArgWord::new(u64::from(2 * BUILD_SUB_BITSTRING_HEAP_NEED)),
             ctx,
             fail,
             live,
-            size,
+            size.into(),
             unit,
             dst1,
         );
-        self.mov_arg_to_reg(ARG1, ctx);
+        self.mov_arg_to_reg(ARG1, ctx.into());
         self.fragment_call(self.ga(GlobalLabels::BsGetTailShared));
-        self.store_register(dst2, ARG1)
+        self.mov_reg_to_arg(dst2.into(), ARG1);
     }
 
-    /// Tests the remaining bit count against a unit.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:360-369, OTP-29.1.1.
-    pub fn emit_bs_test_unit(&mut self, ctx: ArgVal, unit: u32, fail: u32) {
-        let context = self.source_reg(ctx);
-        let label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.emit(|e| {
-            e.ldur(ARG3, context, 14)?;
-            e.ldur(ARG4, context, 22)?;
-            e.sub_reg(TMP5, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.mov_const(TMP4, u64::from(unit))?;
-            e.udiv(TMP3, TMP5, TMP4)?;
-            e.msub(TMP5, TMP3, TMP4, TMP5)?;
-            e.cmp_imm(TMP5, 0, false)
-        });
-        self.code.b_cond(Cond::Ne, label);
-    }
-
-    /// Advances the context by a fixed bit count, branching on underflow.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_skip_bits2), OTP-29.1.1.
-    pub fn emit_i_bs_skip_bits2(&mut self, ctx: ArgVal, bits: ArgVal, fail: ArgVal, unit: ArgVal) {
-        let (fail, unit) = (fail.val as u32, unit.val as u32);
-        let label = self.resolve_beam_label(ArgLabel::new(fail));
-        if !self.emit_bs_field_size(bits, unit, label) {
-            return;
-        }
-        // Port of instr_bs.cpp:466-472: add the bit count and store through the tagged pointer.
-        let tagged = self.tagged_context(ctx);
-        self.code.emit(|e| {
-            e.ldur(TMP, tagged, 14)?;
-            e.ldur(TMP3, tagged, 22)?;
-            e.add_reg(TMP, TMP, FIELD_BITS, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.cmp_reg(TMP, TMP3, arinsal_a64::enc::Shift::Lsl, 0)
-        });
-        self.code.b_cond(Cond::Hi, label);
-        self.code.emit(|e| e.stur(TMP, tagged, 14));
-    }
-
-    /// Computes `Size * Unit` bits into `FIELD_BITS`, branching to `fail` unless `Size` is a
-    /// non-negative small whose product cannot overflow. Returns false when the size is a
-    /// constant that always fails, after emitting the branch.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:38-115 (emit_bs_get_field_size),
-    // OTP-29.1.1.
-    fn emit_bs_field_size(
+    /// Advances the bit cursor by the size of the field.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:474, OTP-29.1.1.
+    pub fn emit_i_bs_skip_bits2(
         &mut self,
-        size: ArgVal,
-        unit: u32,
+        ctx: ArgRegister,
+        size: ArgSource,
+        fail: ArgLabel,
+        unit: ArgWord,
+    ) {
+        let label = self.resolve_beam_label(fail);
+        let size_arg = ArgVal::from(size);
+        let (min, max) = self.get_clamped_range(size_arg);
+        if self.always_small(size_arg)
+            && min >= 0
+            && max >> (SMALL_BITS - 8) == 0
+            && unit.get() == 1
+        {
+            let (context, size_reg) = self.load_two_sources(ctx.into(), TMP1, size.into(), TMP);
+            self.code.emit(|e| {
+                e.and_imm(TMP5, context, !7)?;
+                e.ldp(TMP3, TMP4, TMP5, 16)?;
+                e.add_reg(TMP3, TMP3, size_reg, Shift::Lsr, 4)?;
+                e.cmp_reg(TMP3, TMP4, Shift::Lsl, 0)
+            });
+            self.code.b_cond(Cond::Hi, label);
+            self.code.emit(|e| e.str_uoff(TMP3, TMP5, 16));
+        } else if self.emit_bs_get_field_size(size, unit.get(), label, ARG1) >= 0 {
+            self.emit_bs_skip_bits(fail, ctx);
+        }
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:457, OTP-29.1.1.
+    fn emit_bs_skip_bits(&mut self, fail: ArgLabel, ctx: ArgRegister) {
+        let context = self.source_reg_into(ctx.into(), TMP1);
+        self.code.emit(|e| {
+            e.ldur(TMP, context, 14)?;
+            e.ldur(TMP3, context, 22)?;
+            e.add_reg(TMP, TMP, ARG1, Shift::Lsl, 0)?;
+            e.cmp_reg(TMP, TMP3, Shift::Lsl, 0)
+        });
+        let label = self.resolve_beam_label(fail);
+        self.code.b_cond(Cond::Hi, label);
+        self.code.emit(|e| e.stur(TMP, context, 14));
+    }
+
+    /// Returns -1 for a statically invalid field, 0 for a proven size, or 1 for a checked size.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:38, OTP-29.1.1.
+    fn emit_bs_get_field_size(
+        &mut self,
+        size: ArgSource,
+        unit: u64,
         fail: arinsal_a64::buf::Label,
-    ) -> bool {
-        const MAX_SMALL: i64 = (1 << 59) - 1;
-        if let Some(word) = self.constant_word(size) {
-            let value = (word & 0xf == 0xf).then_some(word as i64 >> 4);
-            match value {
-                Some(value)
-                    if value >= 0 && (unit == 0 || value <= MAX_SMALL / i64::from(unit)) =>
-                {
-                    let bits = value as u64 * u64::from(unit);
-                    self.code.emit(|e| e.mov_const(FIELD_BITS, bits));
-                    true
-                }
-                _ => {
-                    self.code.b(fail);
-                    false
+        out: Gpr,
+    ) -> i32 {
+        const MAX_SMALL: i64 = (1 << (SMALL_BITS - 1)) - 1;
+        let size = ArgVal::from(size);
+        if size.is_immed() {
+            if size.is_small() {
+                let value = size.r#as::<ArgSmall>().get_signed();
+                if value >= 0 && value <= MAX_SMALL / unit as i64 {
+                    self.code.emit(|e| e.mov_const(out, value as u64 * unit));
+                    return 0;
                 }
             }
+            self.code.b(fail);
+            -1
         } else {
-            let source = self.source_reg(size);
+            let source = self.source_reg_into(size, TMP);
+            let can_fail = if self.always_small(size) {
+                let (min, max) = self.get_clamped_range(size);
+                min < 0 || max >> (SMALL_BITS - 8) != 0
+            } else {
+                true
+            };
+            debug_assert!(unit <= 1024);
             self.code.emit(|e| {
-                // Negating the tag bits guards against non-smalls, negative sizes and
-                // overflow with one test.
-                e.eor_imm(FIELD_BITS, source, 0xf)?;
-                e.tst_imm(FIELD_BITS, 0xfff0_0000_0000_000f)?;
+                if unit == 1 && !can_fail {
+                    e.lsr_imm(out, source, 4)?;
+                } else {
+                    e.eor_imm(out, source, 0xf)?;
+                }
+                if can_fail {
+                    e.tst_imm(out, 0xfff0_0000_0000_000f)?;
+                }
                 if unit == 0 {
-                    e.mov_const(FIELD_BITS, 0)?;
+                    e.mov_const(out, 0)?;
+                } else if unit == 1 && !can_fail {
+                    // Already untagged above.
                 } else if unit.is_power_of_two() {
                     let trailing = unit.trailing_zeros() as u8;
                     if trailing < 4 {
-                        e.lsr_imm(FIELD_BITS, FIELD_BITS, 4 - trailing)?;
+                        e.lsr_imm(out, out, 4 - trailing)?;
                     } else if trailing > 4 {
-                        e.lsl_imm(FIELD_BITS, FIELD_BITS, trailing - 4)?;
+                        e.lsl_imm(out, out, trailing - 4)?;
                     }
                 } else {
-                    e.lsr_imm(FIELD_BITS, FIELD_BITS, 4)?;
-                    e.mov_const(Gpr::x(10), u64::from(unit))?;
-                    e.mul(FIELD_BITS, FIELD_BITS, Gpr::x(10))?;
+                    e.lsr_imm(out, out, 4)?;
+                    e.mov_const(TMP1, unit)?;
+                    e.mul(out, out, TMP1)?;
                 }
                 Ok(())
             });
-            self.code.b_cond(Cond::Ne, fail);
-            true
+            if can_fail {
+                self.code.b_cond(Cond::Ne, fail);
+            }
+            i32::from(can_fail)
         }
-    }
-
-    /// Inline aligned 8-bit integer extraction fast path.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:257-311, OTP-29.1.1.
-    pub fn emit_i_bs_get_integer_8(&mut self, ctx: ArgVal, fail: u32, dst: ArgVal) {
-        self.fixed_integer_inline(ctx, 8, fail, dst)
-    }
-    /// Inline aligned 16-bit integer extraction fast path.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:257-311, OTP-29.1.1.
-    pub fn emit_i_bs_get_integer_16(&mut self, ctx: ArgVal, fail: u32, dst: ArgVal) {
-        self.fixed_integer_inline(ctx, 16, fail, dst)
-    }
-    /// Inline aligned 32-bit integer extraction fast path.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:257-311, OTP-29.1.1.
-    pub fn emit_i_bs_get_integer_32(&mut self, ctx: ArgVal, fail: u32, dst: ArgVal) {
-        self.fixed_integer_inline(ctx, 32, fail, dst)
-    }
-    /// Extracts a general sized integer field.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:312-359, OTP-29.1.1.
-    pub fn emit_i_bs_get_integer(
-        &mut self,
-        ctx: ArgVal,
-        fail: u32,
-        bits: ArgVal,
-        unit: u32,
-        dst: ArgVal,
-    ) {
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        if !self.emit_bs_field_size(bits, unit, fail_label) {
-            return;
-        }
-        let context = self.source_reg_into(ctx, Gpr::x(9));
-        self.code.emit(|e| e.and_imm(CTX, context, !7));
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_integer_2 as *const ()),
-            0,
-            crate::Update::HEAP,
-            &[Gpr::x(21), FIELD_BITS, Gpr::xzr(), CTX],
-        );
-        self.code.cbz(Gpr::x(0), fail_label);
-        self.store_register(dst, Gpr::x(0))
     }
 
     /// Emits `bs_get_integer2` with the same small and allocating calls as erts.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_bs_get_integer2), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:312, OTP-29.1.1.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_bs_get_integer2(
         &mut self,
-        fail: ArgVal,
-        ctx: ArgVal,
-        live: ArgVal,
-        size: ArgVal,
-        unit: ArgVal,
-        flags: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        ctx: ArgRegister,
+        live: ArgWord,
+        size: ArgSource,
+        unit: ArgWord,
+        flags: ArgWord,
+        dst: ArgRegister,
     ) {
-        let (fail, live, unit) = (fail.val as u32, live.val as u32, unit.val as u32);
-        let mut flags = self.bs_get_flags(flags);
+        let unit = unit.get();
+        let mut flags = flags.get();
         const BSF_NATIVE: u64 = 16;
         const BSF_LITTLE: u64 = 2;
         if flags & BSF_NATIVE != 0 {
             flags &= !BSF_NATIVE;
             flags |= BSF_LITTLE;
         }
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
-        if !self.emit_bs_field_size(size, unit, fail) {
-            return;
+        let size_arg = ArgVal::from(size);
+        if size_arg.is_small() {
+            let count = size_arg.r#as::<ArgSmall>().get_unsigned();
+            if count < 64 && count * unit < 64 {
+                let width = ArgVal::word(count * unit);
+                let commands = [
+                    ArgVal::immed(Term::atom(atoms::ENSURE_AT_LEAST).word()),
+                    width,
+                    ArgVal::word(1),
+                    ArgVal::immed(Term::atom(atoms::INTEGER).word()),
+                    live.into(),
+                    ArgVal::word(flags),
+                    width,
+                    ArgVal::word(1),
+                    dst.into(),
+                ];
+                self.emit_i_bs_match(fail, ctx, &commands);
+                return;
+            }
         }
-        let is_static_small = self
-            .constant_word(size)
-            .filter(|word| word & 0xf == 0xf)
-            .map(|word| (word as i64) >> 4)
-            .is_some_and(|size| {
-                (0..64).contains(&size) && (size as u64).saturating_mul(u64::from(unit)) < 64
-            });
-        if is_static_small {
-            let context = self.source_reg(ctx);
-            self.code.emit(|e| {
-                e.and_imm(CTX, context, !7)?;
-                e.mov_const(Gpr::x(10), flags)
-            });
-            emit_bs_runtime_call(
-                self,
-                addr(crate::raw::erts_bs_get_integer_2 as *const ()),
-                live as usize,
-                crate::Update::NONE,
-                &[Gpr::x(21), FIELD_BITS, Gpr::x(10), CTX],
-            );
-            self.code.cbz(Gpr::x(0), fail);
+
+        let fail = self.resolve_beam_label(fail);
+        let max = self.get_clamped_range(size_arg).1 as u64;
+        if max >= SMALL_BITS || max.wrapping_mul(unit) >= SMALL_BITS {
+            self.emit_bs_get_any_int(fail, ctx, live, size, unit, flags);
         } else {
-            let context = self.source_reg(ctx);
-            self.code.emit(|e| {
-                if context != Gpr::x(9) {
-                    e.mov_reg(Gpr::x(9), context)?;
-                }
-                crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(8))?;
-                e.mov_const(Gpr::x(10), flags)?;
-                e.mov_const(Gpr::x(11), u64::from(live))?;
-                Ok(())
-            });
-            emit_bs_runtime_call(
-                self,
-                addr(crate::raw::beam_jit_bs_get_integer as *const ()),
-                live as usize,
-                crate::Update::HEAP_ALLOC
-                    .union(crate::Update::X_REGS)
-                    .union(crate::Update::REDUCTIONS),
-                &[
-                    Gpr::x(21),
-                    Gpr::x(8),
-                    Gpr::x(9),
-                    Gpr::x(10),
-                    FIELD_BITS,
-                    Gpr::x(11),
-                ],
-            );
-            self.code.cbz(Gpr::x(0), fail);
-            // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:305-308 (emit_bs_get_any_int):
-            // test for max heap size exceeded. beam_jit_bs_get_integer returns the cons-tagged
-            // sentinel make_list(0) when gc_test killed the process; emit_is_not_cons branches
-            // on a clear bit 1 (`tbz`), i.e. on a cons.
-            let do_schedule = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
-            self.code.tbz(Gpr::x(0), 1, do_schedule);
+            self.emit_bs_get_small(fail, ctx, live, size, unit, flags);
         }
-        self.store_register(dst, Gpr::x(0))
+        self.mov_reg_to_arg(dst.into(), ARG1);
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:257, OTP-29.1.1.
+    fn emit_bs_get_small(
+        &mut self,
+        fail: arinsal_a64::buf::Label,
+        ctx: ArgRegister,
+        live: ArgWord,
+        size: ArgSource,
+        unit: u64,
+        flags: u64,
+    ) {
+        if self.emit_bs_get_field_size(size, unit, fail, ARG2) >= 0 {
+            let context = self.source_reg_into(ctx.into(), TMP1);
+            self.code.emit(|e| {
+                if cfg!(debug_assertions) {
+                    e.mov_const(ARG1, 0)?;
+                }
+                e.mov_const(ARG3, flags)?;
+                e.and_imm(ARG4, context, !7)
+            });
+            let live = live.get() as usize;
+            crate::emit_enter_runtime(&mut self.code, live, crate::Update::NONE);
+            let call = self.fragment_label(addr(crate::raw::erts_bs_get_integer_2 as *const ()));
+            self.code.bl(call);
+            crate::emit_leave_runtime(&mut self.code, live, crate::Update::NONE);
+            self.code.cbz(ARG1, fail);
+        }
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:285, OTP-29.1.1.
+    fn emit_bs_get_any_int(
+        &mut self,
+        fail: arinsal_a64::buf::Label,
+        ctx: ArgRegister,
+        live: ArgWord,
+        size: ArgSource,
+        unit: u64,
+        flags: u64,
+    ) {
+        if self.emit_bs_get_field_size(size, unit, fail, ARG5) >= 0 {
+            self.code.emit(|e| {
+                e.mov_reg(ARG1, Gpr::x(21))?;
+                crate::arm::beam_asm::load_x_reg_array(e, ARG2)
+            });
+            self.mov_arg_to_reg(ARG3, ctx.into());
+            self.code.emit(|e| e.mov_const(ARG4, flags));
+            self.mov_arg_to_reg(ARG6, live.into());
+
+            let update = crate::Update::HEAP_ALLOC
+                .union(crate::Update::X_REGS)
+                .union(crate::Update::REDUCTIONS);
+            let live = live.get() as usize;
+            crate::emit_enter_runtime(&mut self.code, live, update);
+            let call = self.fragment_label(addr(crate::raw::beam_jit_bs_get_integer as *const ()));
+            self.code.bl(call);
+            crate::emit_leave_runtime(&mut self.code, live, update);
+
+            self.code.cbz(ARG1, fail);
+            // A cons sentinel signals that the process exceeded its maximum heap size.
+            let do_schedule = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
+            self.code.tbz(ARG1, 1, do_schedule);
+        }
     }
     /// Extracts a bitstring sub-binary with a unit constraint.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:540-555 (emit_i_bs_get_binary2),
     // OTP-29.1.1.
     pub fn emit_i_bs_get_binary2(
         &mut self,
-        ctx: ArgVal,
-        fail: ArgVal,
-        live: ArgVal,
-        bits: ArgVal,
-        unit: ArgVal,
-        dst: ArgVal,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        live: ArgWord,
+        bits: ArgSource,
+        unit: ArgWord,
+        dst: ArgRegister,
     ) {
         self.emit_bs_get_binary(
-            BUILD_SUB_BITSTRING_HEAP_NEED,
+            ArgWord::new(u64::from(BUILD_SUB_BITSTRING_HEAP_NEED)),
             ctx,
             fail,
             live,
@@ -468,149 +384,108 @@ impl BeamModuleAssembler {
     #[allow(clippy::too_many_arguments)]
     fn emit_bs_get_binary(
         &mut self,
-        heap_need: u32,
-        ctx: ArgVal,
-        fail: ArgVal,
-        live: ArgVal,
-        bits: ArgVal,
-        unit: ArgVal,
-        dst: ArgVal,
+        heap_need: ArgWord,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        live: ArgWord,
+        bits: ArgSource,
+        unit: ArgWord,
+        dst: ArgRegister,
     ) {
-        let (fail, live, unit) = (fail.val as u32, live.val as u32, unit.val as u32);
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        if !self.emit_bs_field_size(bits, unit, fail_label) {
-            return;
+        let fail = self.resolve_beam_label(fail);
+        if self.emit_bs_get_field_size(bits, unit.get(), fail, ARG2) >= 0 {
+            let tmp_mem = tmp_mem_ref(0);
+            self.code.emit(|e| e.str_uoff(ARG2, Gpr::x(19), tmp_mem));
+            self.mov_arg_to_reg(ARG4, ctx.into());
+            self.emit_gc_test_preserve(heap_need, live, ctx.into(), ARG4);
+            self.code.emit(|e| e.and_imm(ARG3, ARG4, !7));
+            let live = live.get() as usize;
+            crate::emit_enter_runtime(&mut self.code, live, crate::Update::HEAP);
+            self.code.emit(|e| {
+                e.mov_reg(ARG1, Gpr::x(21))?;
+                e.ldr_uoff(ARG2, Gpr::x(19), tmp_mem)
+            });
+            let call = self.fragment_label(addr(crate::raw::erts_bs_get_binary_2 as *const ()));
+            self.code.bl(call);
+            crate::emit_leave_runtime(&mut self.code, live, crate::Update::HEAP);
+            self.code.cbz(ARG1, fail);
+            self.mov_reg_to_arg(dst.into(), ARG1);
         }
-        let tmp_mem = tmp_mem_ref(0);
-        self.code
-            .emit(|e| e.str_uoff(FIELD_BITS, Gpr::x(19), tmp_mem));
-        self.mov_arg_to_reg(ARG4, ctx);
-        self.emit_gc_test_preserve(
-            crate::common::args::ArgWord::new(u64::from(heap_need)),
-            crate::common::args::ArgWord::new(u64::from(live)),
-            ctx.r#as(),
-            ARG4,
-        );
-        self.code.emit(|e| {
-            e.and_imm(ARG3, ARG4, !7)?;
-            e.ldr_uoff(ARG2, Gpr::x(19), tmp_mem)
-        });
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_binary_2 as *const ()),
-            live as usize,
-            crate::Update::HEAP,
-            &[Gpr::x(21), ARG2, ARG3],
-        );
-        self.code.cbz(Gpr::x(0), fail_label);
-        self.store_register(dst, Gpr::x(0))
     }
     /// Extracts all remaining bits as a sub-binary.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_get_binary_all2), OTP-29.1.1.
     pub fn emit_i_bs_get_binary_all2(
         &mut self,
-        ctx: ArgVal,
-        fail: ArgVal,
-        live: ArgVal,
-        unit: ArgVal,
-        dst: ArgVal,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        live: ArgWord,
+        unit: ArgWord,
+        dst: ArgRegister,
     ) {
-        let (fail, live, unit) = (fail.val as u32, live.val as u32, unit.val as u32);
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        let context = self.source_reg(ctx);
-        self.code.emit(|e| {
-            e.and_imm(CTX, context, !7)?;
-            e.ldp(ARG3, ARG4, CTX, 16)?;
-            e.sub_reg(FIELD_BITS, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)
-        });
-        if unit != 1 {
-            self.code.emit(|e| {
-                e.mov_const(Gpr::x(10), u64::from(unit))?;
-                e.udiv(Gpr::x(9), FIELD_BITS, Gpr::x(10))?;
-                e.msub(Gpr::x(9), Gpr::x(9), Gpr::x(10), FIELD_BITS)?;
-                e.cmp_imm(Gpr::x(9), 0, false)
-            });
-            self.code.b_cond(Cond::Ne, fail_label);
-        }
-        self.mov_arg_to_reg(ARG1, ctx);
-        self.emit_gc_test_preserve(
-            crate::common::args::ArgWord::new(u64::from(BUILD_SUB_BITSTRING_HEAP_NEED)),
-            crate::common::args::ArgWord::new(u64::from(live)),
-            ctx.r#as(),
-            ARG1,
-        );
-        self.code.emit(|e| {
-            e.and_imm(CTX, ARG1, !7)?;
-            e.ldp(ARG3, ARG4, CTX, 16)?;
-            e.sub_reg(FIELD_BITS, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)
-        });
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_binary_2 as *const ()),
-            live as usize,
-            crate::Update::HEAP,
-            &[Gpr::x(21), FIELD_BITS, CTX],
-        );
-        self.code.cbz(Gpr::x(0), fail_label);
-        self.store_register(dst, Gpr::x(0))
+        let commands = [
+            ArgVal::immed(Term::atom(atoms::ENSURE_AT_LEAST).word()),
+            ArgVal::word(0),
+            unit.into(),
+            ArgVal::immed(Term::atom(atoms::GET_TAIL).word()),
+            live.into(),
+            unit.into(),
+            dst.into(),
+        ];
+        self.emit_i_bs_match(fail, ctx, &commands);
     }
     /// Compares fixed bits against a module string constant.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_match_string), OTP-29.1.1.
     pub fn emit_i_bs_match_string(
         &mut self,
-        ctx: ArgVal,
-        fail: ArgVal,
-        bits: ArgVal,
-        string: ArgVal,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        bits: ArgWord,
+        string: ArgBytePtr,
     ) {
-        let (fail, bits) = (fail.val as u32, bits.val);
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        let context = self.source_reg(ctx);
+        let bits = bits.get();
+        let fail = self.resolve_beam_label(fail);
+        let context = self.source_reg_into(ctx.into(), TMP1);
         self.code.emit(|e| {
             e.and_imm(TMP5, context, !7)?;
-            e.ldp(TMP, TMP3, TMP5, 16)?;
-            e.mov_const(TMP4, bits)?;
-            e.add_reg(TMP4, TMP, TMP4, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.cmp_reg(TMP4, TMP3, arinsal_a64::enc::Shift::Lsl, 0)
+            e.ldp(TMP, TMP3, TMP5, 16)
         });
-        self.code.b_cond(Cond::Hi, fail_label);
+        self.add(TMP4, TMP, bits);
+        self.code.emit(|e| e.cmp_reg(TMP4, TMP3, Shift::Lsl, 0));
+        self.code.b_cond(Cond::Hi, fail);
         self.code.emit(|e| {
             e.ldr_uoff(TMP1, TMP5, 8)?;
             e.and_imm(TMP1, TMP1, !3)?;
-            e.add_reg(ARG3, TMP1, TMP, arinsal_a64::enc::Shift::Lsr, 3)?;
+            e.add_reg(ARG3, TMP1, TMP, Shift::Lsr, 3)?;
             e.and_imm(ARG4, TMP, 7)
         });
-        self.mov_arg_to_reg(ARG1, string);
-        self.code.emit(|e| e.mov_const(ARG5, bits));
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_cmp_bits as *const ()),
-            NUM_REGISTER_BACKED_XREGS as usize,
-            crate::Update::NONE,
-            &[ARG1, Gpr::xzr(), ARG3, ARG4, ARG5],
-        );
-        self.code.cbnz(Gpr::x(0), fail_label);
-        let context = self.source_reg(ctx);
+        let live = NUM_REGISTER_BACKED_XREGS as usize;
+        crate::emit_enter_runtime(&mut self.code, live, crate::Update::NONE);
+        self.mov_arg_to_reg(ARG1, string.into());
         self.code.emit(|e| {
-            e.ldur(TMP, context, 14)?;
-            e.mov_const(TMP3, bits)?;
-            e.add_reg(TMP, TMP, TMP3, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.stur(TMP, context, 14)
+            e.mov_const(ARG2, 0)?;
+            e.mov_const(ARG5, bits)
         });
+        let call = self.fragment_label(addr(crate::raw::erts_cmp_bits as *const ()));
+        self.code.bl(call);
+        crate::emit_leave_runtime(&mut self.code, live, crate::Update::NONE);
+        self.code.cbnz(ARG1, fail);
+        let context = self.source_reg_into(ctx.into(), TMP1);
+        self.code.emit(|e| e.ldur(TMP, context, 14));
+        self.add(TMP, TMP, bits);
+        self.code.emit(|e| e.stur(TMP, context, 14));
     }
     /// Builds a sub-bitstring from the current cursor to the context end.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_bs_get_tail), OTP-29.1.1.
-    pub fn emit_bs_get_tail(&mut self, ctx: ArgVal, dst: ArgVal, live: ArgVal) {
-        let live = live.val as u32;
-        self.mov_arg_to_reg(ARG1, ctx);
+    pub fn emit_bs_get_tail(&mut self, ctx: ArgRegister, dst: ArgRegister, live: ArgWord) {
+        self.mov_arg_to_reg(ARG1, ctx.into());
         self.emit_gc_test_preserve(
-            crate::common::args::ArgWord::new(u64::from(BUILD_SUB_BITSTRING_HEAP_NEED)),
-            crate::common::args::ArgWord::new(u64::from(live)),
-            ctx.r#as(),
+            ArgWord::new(u64::from(BUILD_SUB_BITSTRING_HEAP_NEED)),
+            live,
+            ctx.into(),
             ARG1,
         );
         self.fragment_call(self.ga(GlobalLabels::BsGetTailShared));
-        self.store_register(dst, ARG1)
+        self.mov_reg_to_arg(dst.into(), ARG1);
     }
 
     /// `get_bitstring` of `i_bs_match`: a sub-bitstring of `size` bits at the cursor, which moves
@@ -619,8 +494,8 @@ impl BeamModuleAssembler {
     // GET_BITSTRING), OTP-29.1.1.
     pub(super) fn emit_bs_build_sub_bitstring(
         &mut self,
-        ctx: ArgVal,
-        dst: Option<ArgVal>,
+        ctx: ArgRegister,
+        dst: ArgRegister,
         live: u32,
         size: u64,
     ) {
@@ -629,9 +504,9 @@ impl BeamModuleAssembler {
         const BASE_OFFSET: i16 = 8 - 2;
         const START_OFFSET: i16 = 16 - 2;
         const ORIG_OFFSET: i16 = 32 - 2;
-        const TAG_PTR_MASK: u64 = 3;
+        const TAG_PTR_MASK: u64 = 7;
         const ERL_SUB_BITS_FLAG_MASK: u64 = 3;
-        let context = self.source_reg_into(ctx, TMP1);
+        let context = self.source_reg_into(ctx.into(), TMP1);
         self.code.emit(|e| {
             e.ldur(ARG5, context, START_OFFSET)?;
             // `lea(ARG1, a64::Mem(c_p, offsetof(Process, htop)))`: erts_build_sub_bitstring
@@ -655,149 +530,191 @@ impl BeamModuleAssembler {
         });
         let update = crate::Update::HEAP;
         crate::emit_enter_runtime(&mut self.code, live as usize, update);
-        let build = addr(crate::raw::erts_build_sub_bitstring as *const ());
-        self.code.emit(|e| {
-            e.mov_const(TMP1, build as u64)?;
-            e.blr(TMP1)
-        });
+        let build = self.fragment_label(addr(crate::raw::erts_build_sub_bitstring as *const ()));
+        self.code.bl(build);
         crate::emit_leave_runtime(&mut self.code, live as usize, update);
-        if let Some(dst) = dst {
-            self.store_register(dst, ARG1);
-        }
+        self.mov_reg_to_arg(dst.into(), ARG1);
     }
     /// Extracts and validates one UTF-8 scalar.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_get_utf8), OTP-29.1.1.
-    pub fn emit_i_bs_get_utf8(&mut self, ctx: ArgVal, fail: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
-        self.emit_bs_get_utf8(ctx, fail, Some(dst))
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:893, OTP-29.1.1.
+    pub fn emit_i_bs_get_utf8(&mut self, ctx: ArgRegister, fail: ArgLabel, dst: ArgRegister) {
+        self.emit_bs_get_utf8(ctx, fail);
+        self.mov_reg_to_arg(dst.into(), ARG1);
     }
     /// Skips one UTF-8 scalar, failing on malformed input.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_skip_utf8), OTP-29.1.1.
-    pub fn emit_i_bs_skip_utf8(&mut self, ctx: ArgVal, fail: ArgVal) {
-        let fail = fail.val as u32;
-        self.emit_bs_get_utf8(ctx, fail, None)
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:900, OTP-29.1.1.
+    pub fn emit_i_bs_skip_utf8(&mut self, ctx: ArgRegister, fail: ArgLabel) {
+        self.emit_bs_get_utf8(ctx, fail);
     }
     /// Skips one UTF-16 scalar, failing on malformed input.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_skip_utf16), OTP-29.1.1.
-    pub fn emit_i_bs_skip_utf16(&mut self, ctx: ArgVal, fail: ArgVal, flags: ArgVal) {
-        let fail = fail.val as u32;
-        self.emit_bs_get_utf16(ctx, fail, flags, None)
+    pub fn emit_i_bs_skip_utf16(&mut self, ctx: ArgRegister, fail: ArgLabel, flags: ArgWord) {
+        self.emit_bs_get_utf16(ctx, fail, flags)
     }
     /// Rejects a 32-bit value that is not a Unicode scalar and un-reads its 32 bits.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_validate_unicode_retract), OTP-29.1.1.
     // (emit_validate_unicode, emit_i_bs_validate_unicode_retract), OTP-29.1.1.
-    pub fn emit_i_bs_validate_unicode_retract(&mut self, fail: ArgVal, src: ArgVal, ctx: ArgVal) {
-        let fail = fail.val as u32;
+    pub fn emit_i_bs_validate_unicode_retract(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgSource,
+        ctx: ArgRegister,
+    ) {
         let next = self.code.new_label();
         let failing = self.code.new_label();
-        let value = self.source_reg_into(src, Gpr::x(10));
-        let small = |code_point: u64| (code_point << 4) | 0xf;
-        self.code.emit(|e| {
-            e.and_imm(Gpr::x(12), value, 0xf)?;
-            e.cmp_imm(Gpr::x(12), 0xf, false)
-        });
-        self.code.b_cond(Cond::Ne, failing);
-        self.code.emit(|e| e.mov_const(Gpr::x(12), small(0xD800)));
-        self.code
-            .emit(|e| e.cmp_reg(value, Gpr::x(12), arinsal_a64::enc::Shift::Lsl, 0));
-        self.code.b_cond(Cond::Cc, next);
-        self.code.emit(|e| e.mov_const(Gpr::x(12), small(0xDFFF)));
-        self.code
-            .emit(|e| e.cmp_reg(value, Gpr::x(12), arinsal_a64::enc::Shift::Lsl, 0));
-        self.code.b_cond(Cond::Ls, failing);
-        self.code.emit(|e| e.mov_const(Gpr::x(12), small(0x10FFFF)));
-        self.code
-            .emit(|e| e.cmp_reg(value, Gpr::x(12), arinsal_a64::enc::Shift::Lsl, 0));
-        self.code.b_cond(Cond::Hi, failing);
-        self.code.b(next);
+        let value = self.source_reg_into(src.into(), TMP1);
+        self.emit_validate_unicode(next, failing, value);
+
         self.code.bind(failing);
-        let ctx = self.source_reg_into(ctx, Gpr::x(10));
+        let ctx = self.source_reg_into(ctx.into(), TMP);
         self.code.emit(|e| {
-            e.and_imm(Gpr::x(10), ctx, !7)?;
-            e.ldr_uoff(Gpr::x(12), Gpr::x(10), 16)?;
-            e.sub_imm(Gpr::x(12), Gpr::x(12), 32, false)?;
-            e.str_uoff(Gpr::x(12), Gpr::x(10), 16)
+            e.ldur(TMP1, ctx, 14)?;
+            e.sub_imm(TMP1, TMP1, 32, false)?;
+            e.stur(TMP1, ctx, 14)
         });
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
+        debug_assert_ne!(fail.get(), 0);
+        let fail = self.resolve_beam_label(fail);
         self.code.b(fail);
         self.code.bind(next);
     }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:936, OTP-29.1.1.
+    fn emit_validate_unicode(
+        &mut self,
+        next: arinsal_a64::buf::Label,
+        fail: arinsal_a64::buf::Label,
+        value: Gpr,
+    ) {
+        debug_assert_ne!(value, TMP);
+        let small = |code_point: u64| (code_point << 4) | 0xf;
+        self.code.emit(|e| {
+            e.and_imm(TMP, value, 0xf)?;
+            e.cmp_imm(TMP, 0xf, false)
+        });
+        self.code.b_cond(Cond::Ne, fail);
+        self.code.emit(|e| {
+            e.mov_const(TMP, small(0xD800))?;
+            e.cmp_reg(value, TMP, Shift::Lsl, 0)
+        });
+        self.code.b_cond(Cond::Cc, next);
+        self.code.emit(|e| {
+            e.mov_const(TMP, small(0xDFFF))?;
+            e.cmp_reg(value, TMP, Shift::Lsl, 0)
+        });
+        self.code.b_cond(Cond::Ls, fail);
+        self.code.emit(|e| {
+            e.mov_const(TMP, small(0x10FFFF))?;
+            e.cmp_reg(value, TMP, Shift::Lsl, 0)
+        });
+        self.code.b_cond(Cond::Hi, fail);
+        self.code.b(next);
+    }
     /// Extracts and validates one UTF-16 scalar.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_get_utf16), OTP-29.1.1.
-    pub fn emit_i_bs_get_utf16(&mut self, ctx: ArgVal, fail: ArgVal, flags: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
-        self.emit_bs_get_utf16(ctx, fail, flags, Some(dst))
+    pub fn emit_i_bs_get_utf16(
+        &mut self,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        flags: ArgWord,
+        dst: ArgRegister,
+    ) {
+        self.emit_bs_get_utf16(ctx, fail, flags);
+        self.mov_reg_to_arg(dst.into(), ARG1);
     }
     /// Extracts an IEEE binary16, binary32, or binary64 value.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_get_float2), OTP-29.1.1.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_i_bs_get_float2(
         &mut self,
-        ctx: ArgVal,
-        fail: ArgVal,
-        live: ArgVal,
-        bits: ArgVal,
-        flags: ArgVal,
-        dst: ArgVal,
+        ctx: ArgRegister,
+        fail: ArgLabel,
+        live: ArgWord,
+        bits: ArgSource,
+        flags: ArgWord,
+        dst: ArgRegister,
     ) {
-        let (fail, live, flags) = (fail.val as u32, live.val as u32, flags.val as u32);
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.mov_arg_to_reg(ARG4, ctx);
+        let fail = self.resolve_beam_label(fail);
+        self.mov_arg_to_reg(ARG4, ctx.into());
         self.emit_gc_test_preserve(
-            crate::common::args::ArgWord::new(u64::from(FLOAT_SIZE_OBJECT)),
-            crate::common::args::ArgWord::new(u64::from(live)),
-            ctx.r#as(),
+            ArgWord::new(u64::from(FLOAT_SIZE_OBJECT)),
+            live,
+            ctx.into(),
             ARG4,
         );
-        if !self.emit_bs_field_size(bits, flags >> 3, fail_label) {
-            return;
-        }
-        self.code
-            .emit(|e| e.mov_const(Gpr::x(10), u64::from(flags)));
-        self.code.emit(|e| e.and_imm(ARG4, ARG4, !7));
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_float_2 as *const ()),
-            live as usize,
-            crate::Update::HEAP,
-            &[Gpr::x(21), FIELD_BITS, Gpr::x(10), ARG4],
-        );
-        self.code.cbz(Gpr::x(0), fail_label);
-        self.store_register(dst, Gpr::x(0))
-    }
-
-    fn emit_bs_get_utf8(&mut self, ctx: ArgVal, fail: u32, dst: Option<ArgVal>) {
-        let context = self.source_reg_into(ctx, Gpr::x(9));
-        self.code.emit(|e| e.and_imm(CTX, context, !7));
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_utf8 as *const ()),
-            NUM_REGISTER_BACKED_XREGS as usize,
-            crate::Update::NONE,
-            &[CTX],
-        );
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.cbz(Gpr::x(0), fail);
-        if let Some(dst) = dst {
-            self.store_register(dst, Gpr::x(0));
+        if self.emit_bs_get_field_size(bits, flags.get() >> 3, fail, ARG2) >= 0 {
+            self.code.emit(|e| e.and_imm(ARG4, ARG4, !7));
+            let live = live.get() as usize;
+            crate::emit_enter_runtime(&mut self.code, live, crate::Update::HEAP);
+            self.code.emit(|e| {
+                e.mov_reg(ARG1, Gpr::x(21))?;
+                e.mov_const(ARG3, flags.get())
+            });
+            let call = self.fragment_label(addr(crate::raw::erts_bs_get_float_2 as *const ()));
+            self.code.bl(call);
+            crate::emit_leave_runtime(&mut self.code, live, crate::Update::HEAP);
+            self.code.cbz(ARG1, fail);
+            self.mov_reg_to_arg(dst.into(), ARG1);
         }
     }
 
-    fn emit_bs_get_utf16(&mut self, ctx: ArgVal, fail: u32, flags: ArgVal, dst: Option<ArgVal>) {
-        let context = self.source_reg_into(ctx, Gpr::x(9));
-        let flags = self.source_reg_into(flags, Gpr::x(10));
-        self.code.emit(|e| e.and_imm(CTX, context, !7));
-        emit_bs_runtime_call(
-            self,
-            addr(crate::raw::erts_bs_get_utf16 as *const ()),
-            NUM_REGISTER_BACKED_XREGS as usize,
-            crate::Update::NONE,
-            &[CTX, flags],
-        );
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.cbz(Gpr::x(0), fail);
-        if let Some(dst) = dst {
-            self.store_register(dst, Gpr::x(0));
-        }
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:836, OTP-29.1.1.
+    fn emit_bs_get_utf8(&mut self, ctx: ArgRegister, fail: ArgLabel) {
+        let context = self.source_reg_into(ctx.into(), ARG6);
+        let non_ascii = self.code.new_label();
+        let short = self.code.new_label();
+        let check = self.code.new_label();
+        let done = self.code.new_label();
+
+        self.code.emit(|e| {
+            e.and_imm(ARG1, context, !7)?;
+            e.ldp(ARG3, ARG5, ARG1, 16)?;
+            e.ldr_uoff(ARG4, ARG1, 8)?;
+            e.and_imm(ARG4, ARG4, !3)?;
+            e.sub_reg(ARG2, ARG5, ARG3, Shift::Lsl, 0)?;
+            e.cmp_imm(ARG2, 32, false)
+        });
+        self.code.b_cond(Cond::Cc, short);
+
+        self.emit_read_bits(32, ARG4, ARG3, ARG2);
+        self.code.tbnz(ARG2, 63, non_ascii);
+        self.code.emit(|e| {
+            e.add_imm(ARG3, ARG3, 8, false)?;
+            e.str_uoff(ARG3, ARG1, 16)?;
+            e.mov_const(ARG1, 0xf)?;
+            e.orr_reg(
+                ARG1,
+                ARG1,
+                Shifted {
+                    reg: ARG2,
+                    shift: Shift::Lsr,
+                    amount: 52,
+                },
+            )
+        });
+        self.code.b(done);
+
+        self.code.bind(non_ascii);
+        self.fragment_call(self.ga(GlobalLabels::BsGetUtf8Shared));
+        self.code.b(check);
+        self.code.bind(short);
+        self.fragment_call(self.ga(GlobalLabels::BsGetUtf8ShortShared));
+        self.code.bind(check);
+        let fail = self.resolve_beam_label(fail);
+        self.code.tbz(ARG1, 0, fail);
+        self.code.bind(done);
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:905, OTP-29.1.1.
+    fn emit_bs_get_utf16(&mut self, ctx: ArgRegister, fail: ArgLabel, flags: ArgWord) {
+        let context = self.source_reg_into(ctx.into(), TMP1);
+        self.code.emit(|e| e.and_imm(ARG1, context, !7));
+        let live = NUM_REGISTER_BACKED_XREGS as usize;
+        crate::emit_enter_runtime(&mut self.code, live, crate::Update::NONE);
+        self.code.emit(|e| e.mov_const(ARG2, flags.get()));
+        let call = self.fragment_label(addr(crate::raw::erts_bs_get_utf16 as *const ()));
+        self.code.bl(call);
+        crate::emit_leave_runtime(&mut self.code, live, crate::Update::NONE);
+        let fail = self.resolve_beam_label(fail);
+        self.code.cbz(ARG1, fail);
     }
 }

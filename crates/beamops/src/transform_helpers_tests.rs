@@ -5,7 +5,8 @@ use crate::beam_op::*;
 use crate::erts_tables::*;
 use crate::loader_state::{LoaderState, RestArgs, am, bif_id};
 use crate::transform_helpers::{generators, predicates};
-use arinsal_term::{atoms, global_atoms};
+use arinsal_term::{Term, atoms, global_atoms};
+use arinsal_test_child::CommandExt as _;
 use similar_asserts::assert_eq;
 
 fn arg(ty: u8, val: u64) -> BeamOpArg {
@@ -15,13 +16,15 @@ fn arg(ty: u8, val: u64) -> BeamOpArg {
 /// The loader state of `lists` after `beam_load_prepare_emit`.
 fn lists_stp() -> Option<LoaderState> {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let output = std::process::Command::new("erl")
+    let output = arinsal_test_child::timeout()
         .args([
+            "30",
+            "erl",
             "-noshell",
             "-eval",
             "io:format(\"~s\", [code:which(lists)]), halt().",
         ])
-        .output()
+        .output_polled()
         .ok()?;
     let path = String::from_utf8(output.stdout).ok()?;
     let bytes = std::fs::read(path.trim()).ok()?;
@@ -107,6 +110,28 @@ fn select_val_sorts_the_values_and_splits_the_labels() {
             (TAG_F, 50),
             (TAG_F, 90)
         ]
+    );
+}
+
+#[test]
+fn select_val_sorts_literal_words_before_splitting_the_labels() {
+    let mut st = lists_stp().expect("OTP 29.1.1 is required for this test");
+    let atoms = global_atoms();
+    let low = Term::atom(atoms.intern("zz_select_literal").unwrap());
+    let high = Term::atom(atoms.intern("aa_select_literal").unwrap());
+    assert!(low.word() < high.word());
+
+    let low = arg(TAG_Q, st.add_literal(low, false) as u64);
+    let high = arg(TAG_Q, st.add_literal(high, false) as u64);
+    assert!(high.val < low.val);
+    let low_target = arg(TAG_F, 10);
+    let high_target = arg(TAG_F, 20);
+    let rest = op_with(&mut st, &[high, high_target, low, low_target]);
+    let select =
+        generators::select_val(&mut st, arg(TAG_X, 0), arg(TAG_F, 1), arg(TAG_U, 4), rest).unwrap();
+    assert_eq!(
+        &st.ops.op(select).args()[3..],
+        &[low, high, low_target, high_target]
     );
 }
 

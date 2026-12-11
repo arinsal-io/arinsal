@@ -16,7 +16,7 @@ pub(crate) extern "C" fn display_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(display(term).word())
+    display(term)
 }
 
 /// `erlang:display_string/2`: every failure is `BIF_ERROR(BIF_P, BADARG)`.
@@ -27,10 +27,10 @@ pub(crate) extern "C" fn display_string_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(match display_string(&args) {
-        Ok(()) => crate::native_hooks::raw(Term::atom(arinsal_term::atoms::TRUE)),
+    match display_string(&args) {
+        Ok(()) => Term::atom(arinsal_term::atoms::TRUE),
         Err(()) => crate::natives::bif::bif_badarg(c_p),
-    })
+    }
 }
 
 /// `erts_internal:term_to_string/2`.
@@ -50,14 +50,10 @@ pub(crate) extern "C" fn term_to_string_2(
     {
         limit as i32
     } else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let rendered = crate::erl_printf::printf_t(term, limit);
-    crate::native_hooks::from_raw(
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-            .bytes_to_list(&rendered)
-            .word(),
-    )
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).bytes_to_list(&rendered)
 }
 
 // Port of erts/emulator/beam/bif.c:4144 (display_1) and :4156

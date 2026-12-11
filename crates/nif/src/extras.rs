@@ -1,6 +1,9 @@
-//! Independent environments, time, and ETF.
+//! Independent environments, resource monitor terms, time, and ETF.
+// Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
+
 use crate::raw::{cstr, deref, deref_mut, slice};
-use crate::{ErlNifBinary, ErlNifEnv, put, terms};
+use crate::{ErlNifBinary, ErlNifEnv, ErlNifMonitor, put, terms};
+use arinsal_drv::io::driver_compare_monitors;
 use arinsal_external::external_dec_size::erts_decode_ext_size;
 use arinsal_external::external_dec_term::{ERTS_DIST_EXT_BTT_SAFE, erts_decode_ext};
 use arinsal_term::{DummyHeapFactory, HeapReservation, Term, TermBuilder};
@@ -20,25 +23,17 @@ pub extern "C" fn enif_free_env(e: *mut ErlNifEnv) {
 pub extern "C" fn enif_clear_env(e: *mut ErlNifEnv) {
     crate::raw::clear_message_env(e);
 }
+/// Compare the ordinary reference bytes in two NIF monitor handles.
+// Port of erts/emulator/beam/erl_nif.c (enif_compare_monitors), OTP-29.1.1.
 #[inline(never)]
-pub extern "C" fn enif_compare_monitors(a: *const [u8; 32], b: *const [u8; 32]) -> c_int {
-    if a.is_null() || b.is_null() {
-        return 0;
-    };
-    // SAFETY: The NIF caller or VM hook retains this storage for the callback.
-    unsafe { (*a).cmp(&*b) as c_int }
+pub extern "C" fn enif_compare_monitors(a: *const ErlNifMonitor, b: *const ErlNifMonitor) -> c_int {
+    driver_compare_monitors(deref(a), deref(b))
 }
+/// Copy the monitor's ordinary reference thing to the NIF heap.
+// Port of erts/emulator/beam/erl_nif.c (enif_make_monitor_term), OTP-29.1.1.
 #[inline(never)]
-pub extern "C" fn enif_make_monitor_term(e: *mut ErlNifEnv, m: *const [u8; 32]) -> Term {
-    if m.is_null() {
-        return terms::enif_make_badarg(e);
-    };
-    // SAFETY: The NIF caller or VM hook retains this storage for the callback.
-    let bytes = deref(m);
-    let id = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-    // SAFETY: The NIF caller or VM hook retains this storage for the callback.
-    let env = deref_mut(e);
-    TermBuilder::new(&mut env.heap).local_ref(arinsal_erts_process::unique::ordinary_ref_words(id))
+pub extern "C" fn enif_make_monitor_term(e: *mut ErlNifEnv, m: *const ErlNifMonitor) -> Term {
+    crate::raw::make_monitor_term(&mut deref_mut(e).heap, deref(m))
 }
 
 #[inline(never)]
@@ -223,11 +218,14 @@ mod dyn_export {
         super::enif_clear_env(a0)
     }
     #[unsafe(no_mangle)]
-    extern "C" fn enif_compare_monitors(a0: *const [u8; 32], a1: *const [u8; 32]) -> c_int {
+    extern "C" fn enif_compare_monitors(
+        a0: *const ErlNifMonitor,
+        a1: *const ErlNifMonitor,
+    ) -> c_int {
         super::enif_compare_monitors(a0, a1)
     }
     #[unsafe(no_mangle)]
-    extern "C" fn enif_make_monitor_term(a0: *mut ErlNifEnv, a1: *const [u8; 32]) -> Term {
+    extern "C" fn enif_make_monitor_term(a0: *mut ErlNifEnv, a1: *const ErlNifMonitor) -> Term {
         super::enif_make_monitor_term(a0, a1)
     }
     #[unsafe(no_mangle)]

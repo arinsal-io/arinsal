@@ -188,7 +188,7 @@ impl BeamModuleAssembler {
             self.code.b_cond(Cond::Ne, next);
             self.mov_arg_to_reg(Gpr::x(25), lhs);
             self.mov_arg_to_reg(Gpr::x(26), rhs);
-            self.branch_error_with_mfa(std::ptr::from_ref(&crate::bif::ERLANG_DIV_2_MFA) as usize);
+            self.branch_error_with_mfa(&crate::bif::ERLANG_DIV_2_MFA);
         }
         self.code.bind(next);
         self.store_result(dst.into(), ARG1)

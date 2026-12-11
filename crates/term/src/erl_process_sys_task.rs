@@ -9,6 +9,7 @@
 //! guarded by `ERTS_PROC_LOCK_STATUS`; `ERTS_PSD_DELAYED_GC_TASK_QS` holds a second set of
 //! the same type, guarded by the main lock.
 
+#[allow(unsafe_code)]
 mod raw;
 
 use raw::TaskLists;

@@ -10,7 +10,7 @@ use super::{
     schedule_generic_sys_task_inner,
 };
 use crate::sig_queue::ErtsSignalInQueue;
-use arinsal_term::Term;
+use arinsal_term::{Term, erl_proc_sig_queue::ErtsSignalRun};
 
 /// `F_SENSITIVE` in the all-trace-flags word.
 // Port of erts/emulator/beam/erl_process.h (F_TRACE_FLAG), OTP-29.1.1.
@@ -29,7 +29,7 @@ const TRACEE_FLAGS: u64 = ((1 << 25) - 1) & !((1 << 3) | (1 << 12) | (1 << 18) |
 pub use raw::TraceInfo;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:603-662 (sig_enqueue_trace), OTP-29.1.1.
-pub(crate) fn sig_enqueue_trace(sender: &Process, signals: &mut ErtsSignalInQueue) {
+pub(crate) fn sig_enqueue_trace(sender: &Process, signals: &mut ErtsSignalRun<crate::Event>) {
     sender.change_own_tracee(F_SENSITIVE, |refs| {
         for reference in refs.iter() {
             let flags = reference.flags() & TRACEE_FLAGS;
@@ -211,19 +211,13 @@ fn erts_queue_proc_messages<'a>(
     } else {
         esdp.and_then(|esdp| esdp.pending_signal.take_for(target.id()))
     };
-    let mut chain;
-    let messages = if let Some(pending) = pending {
-        chain = ErtsSignalInQueue::new_unbound();
-        chain.init();
-        chain.push_back_node(pending);
-        chain.append(messages);
-        &mut chain
-    } else {
-        messages
-    };
+    let mut messages = messages.take_run(num_msgs);
+    if let Some(pending) = pending {
+        messages.prepend_non_message(pending);
+    }
     let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
     // enif_send releases its MSGQ lock after queue_messages has notified the receiver.
-    target.queue_messages(from, messages, num_msgs, msgq.as_mut(), 0, esdp);
+    target.queue_messages(from, messages, msgq.as_mut(), 0, esdp);
     drop(msgq);
 }
 

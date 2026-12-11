@@ -505,7 +505,7 @@ fn gc_boxed_word_counts_cover_all_subtags() {
 }
 
 #[test]
-fn flatmap_and_hamt_with_identical_entries_compare_equal() {
+fn exact_equality_requires_matching_map_headers() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let pairs = [
@@ -517,7 +517,9 @@ fn flatmap_and_hamt_with_identical_entries_compare_equal() {
         .unwrap();
     let hamt = build_hamt_from_unique(&pairs, &mut heap);
     assert!(!flat.is_hashmap() && hamt.is_hashmap());
-    assert!(exact_eq(flat, hamt));
+    // utils.c (eq, MAP_SUBTAG) compares the headers before examining entries.
+    assert!(!exact_eq(flat, hamt));
+    assert!(!exact_eq(hamt, flat));
     #[cfg(not(miri))]
     similar_asserts::assert_eq!(make_hash2(flat), make_hash2(hamt));
     let mut copied_heap = VecHeap::new();
@@ -525,6 +527,77 @@ fn flatmap_and_hamt_with_identical_entries_compare_equal() {
     similar_asserts::assert_eq!(node_shapes(hamt), node_shapes(copied));
     similar_asserts::assert_eq!(to_owned(hamt).unwrap(), to_owned(copied).unwrap());
     similar_asserts::assert_eq!(size_object(hamt), copied_heap.used_words());
+}
+
+#[test]
+#[cfg(not(miri))]
+fn map_constructors_keep_the_otp_flatmap_limit() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let output = Command::new("timeout")
+        .args([
+            "30",
+            "erl",
+            "-noshell",
+            "-eval",
+            r#"Keys = lists:seq(1,32),
+               Pairs = [{K,K} || K <- Keys],
+               Flat = maps:from_list(Pairs),
+               Large = maps:put(33,33,Flat),
+               Shape = fun(M) ->
+                   case catch erts_internal:map_to_tuple_keys(M) of
+                       T when is_tuple(T), tuple_size(T) =:= map_size(M) -> flatmap;
+                       _ -> hashmap
+                   end
+               end,
+               lists:foreach(fun(M) -> io:format("~s~n",[Shape(M)]) end,
+                   [Flat, Large, maps:from_list(Pairs ++ [{33,33}]),
+                    maps:from_list(Pairs ++ [{1,33}]),
+                    maps:from_keys(Keys ++ [1],33), maps:remove(33,Large)]),
+               halt()."#,
+        ])
+        .output_polled()
+        .expect("OTP 29.1.1 erl must be on PATH");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let small = |n| Term::small(n).unwrap();
+    let mut keys: Vec<_> = (1..=32).map(small).collect();
+    let mut pairs: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+    let mut heap = VecHeap::new();
+    let flat = arinsal_maps::from_list(&pairs, &mut heap);
+    let large = arinsal_maps::put(flat, small(33), small(33), &mut heap).unwrap();
+    pairs.push((small(33), small(33)));
+    let from_list_large = arinsal_maps::from_list(&pairs, &mut heap);
+    pairs[32] = (small(1), small(33));
+    let from_list_duplicates = arinsal_maps::from_list(&pairs, &mut heap);
+    keys.push(small(1));
+    let from_keys_duplicates = arinsal_maps::from_keys(&keys, small(33), &mut heap);
+    let removed = arinsal_maps::remove(large, small(33), &mut heap).unwrap();
+    let maps = [
+        flat,
+        large,
+        from_list_large,
+        from_list_duplicates,
+        from_keys_duplicates,
+        removed,
+    ];
+    let actual = maps.map(|map| {
+        if map.is_hashmap() {
+            "hashmap"
+        } else {
+            "flatmap"
+        }
+    });
+    let expected = String::from_utf8(output.stdout).unwrap();
+    similar_asserts::assert_eq!(
+        actual.as_slice(),
+        expected.lines().collect::<Vec<_>>().as_slice()
+    );
+    assert!(exact_eq(large, from_list_large));
+    assert!(exact_eq(flat, removed));
 }
 
 /// The yielding constructor, run with a tiny budget so it yields inside every loop and sort,

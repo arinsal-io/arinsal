@@ -56,8 +56,8 @@ const RET_NIF_YIELD: i64 = 2;
 
 const fn mfa(function: arinsal_term::Atom, arity: usize) -> ErtsCodeMfa {
     ErtsCodeMfa {
-        module: Term::atom(atoms::ERLANG).word(),
-        function: Term::atom(function).word(),
+        module: Term::atom(atoms::ERLANG),
+        function: Term::atom(function),
         arity,
     }
 }

@@ -6,9 +6,11 @@ use arinsal_nif::{
     erts_fire_nif_monitor, monitored_resource_ref, resource_monitor, static_nif_image,
 };
 use arinsal_term::Term;
+use arinsal_term::raw::{ERTS_REF_THING_SIZE, erts_make_ref_in_buffer};
 use arinsal_vm::nif_test_support;
 use similar_asserts::assert_eq;
 use std::ffi::{c_int, c_void};
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{OnceLock, mpsc};
@@ -54,7 +56,9 @@ fn zero_binary_count_waits_for_the_resource_monitor_target() {
     assert_eq!(enif_sizeof_resource(data), 13);
     let reference = enif_make_resource(message.env(), data);
     let bin = reference.magic_owner().unwrap();
-    let monitor = resource_monitor(&bin, Term::pid(1, 0).unwrap(), 1);
+    let mut buffer = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
+    let reference = erts_make_ref_in_buffer(&mut buffer);
+    let monitor = resource_monitor(&bin, Term::pid(1, 0).unwrap(), reference);
     enif_release_resource(data);
     drop(bin);
     drop(message);

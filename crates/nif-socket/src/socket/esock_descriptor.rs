@@ -20,14 +20,7 @@ pub(crate) struct ErlNifPid {
     pub pid: Term,
 }
 
-/// `ErlDrvMonitor` / `ErlNifMonitor`: `sizeof(void *)*4`.
-#[repr(C)]
-pub(crate) struct ErlNifMonitor {
-    pub data: [u8; size_of::<*mut c_void>() * 4],
-}
-
-/// Public `ErlNifBinary`.
-pub(crate) use arinsal_nif::ErlNifBinary;
+pub(crate) use arinsal_nif::{ErlNifBinary, ErlNifMonitor};
 
 /// `BOOLEAN_T` in socket_int.h.
 pub(crate) type BooleanT = i32;
@@ -219,7 +212,7 @@ impl ESockDescriptor {
     pub(crate) fn open_ctrl_pid(&self) -> Option<ErlNifPid> {
         raw::load_pid(&self.ctrl_pid)
     }
-    pub(crate) fn open_set_ctrl_mon(&self, mon: Option<u64>) {
+    pub(crate) fn open_set_ctrl_mon(&self, mon: Option<ErlNifMonitor>) {
         raw::store_monitor(&self.ctrl_mon, mon);
     }
     /// The inherited fields `essio_accept_accepted` copies into the new, unpublished
@@ -416,14 +409,14 @@ impl DescLock<'_> {
         debug_assert!(self.has_both());
         raw::store_pid(&self.desc.ctrl_pid, pid);
     }
-    pub(crate) fn ctrl_mon(&self) -> Option<u64> {
+    pub(crate) fn ctrl_mon(&self) -> Option<ErlNifMonitor> {
         raw::load_monitor(&self.desc.ctrl_mon)
     }
-    pub(crate) fn set_ctrl_mon(&mut self, mon: Option<u64>) {
+    pub(crate) fn set_ctrl_mon(&mut self, mon: Option<ErlNifMonitor>) {
         debug_assert!(self.has_both());
         raw::store_monitor(&self.desc.ctrl_mon, mon);
     }
-    pub(crate) fn take_ctrl_mon(&mut self) -> Option<u64> {
+    pub(crate) fn take_ctrl_mon(&mut self) -> Option<ErlNifMonitor> {
         let mon = self.ctrl_mon();
         self.set_ctrl_mon(None);
         mon
@@ -436,14 +429,14 @@ impl DescLock<'_> {
         debug_assert!(self.has_both());
         raw::store_pid(&self.desc.closer_pid, pid);
     }
-    pub(crate) fn closer_mon(&self) -> Option<u64> {
+    pub(crate) fn closer_mon(&self) -> Option<ErlNifMonitor> {
         raw::load_monitor(&self.desc.closer_mon)
     }
-    pub(crate) fn set_closer_mon(&mut self, mon: Option<u64>) {
+    pub(crate) fn set_closer_mon(&mut self, mon: Option<ErlNifMonitor>) {
         debug_assert!(self.has_both());
         raw::store_monitor(&self.desc.closer_mon, mon);
     }
-    pub(crate) fn take_closer_mon(&mut self) -> Option<u64> {
+    pub(crate) fn take_closer_mon(&mut self) -> Option<ErlNifMonitor> {
         let mon = self.closer_mon();
         self.set_closer_mon(None);
         mon
@@ -518,7 +511,7 @@ impl DescLock<'_> {
         raw::set_requestor_ref(slot, reference);
     }
     /// `currentX.mon`.
-    pub(crate) fn set_current_mon(&mut self, kind: Kind, mon: Option<u64>) {
+    pub(crate) fn set_current_mon(&mut self, kind: Kind, mon: Option<ErlNifMonitor>) {
         let (slot, _) = self.requestor(kind);
         raw::set_requestor_mon(slot, mon);
     }

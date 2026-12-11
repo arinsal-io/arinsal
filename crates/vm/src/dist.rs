@@ -410,14 +410,7 @@ fn setup_connection_epiloge_rwunlock(
     }
     drop(entry);
     if let Some(handler) = notify_proc {
-        // Port of erts/emulator/beam/dist.c:3191 (notify_dist_data), OTP-29.1.1.
-        crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-            crate::erts_proc_lookup(esdp, handler, |rp| {
-                let message =
-                    crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::DIST_DATA));
-                crate::erts_queue_system_message(esdp, rp.proc_ref(), message);
-            });
-        });
+        notify_dist_data(Some(&crate::CP::bif_p(c_p.cast())), handler);
     }
     node_tables::inc_no_nodes();
     let node_type = Term::atom(if flags & node_tables::DFLAG_PUBLISHED != 0 {
@@ -534,10 +527,8 @@ fn notify_dist_ctrlr(net_kernel: crate::ProcRef, ctrlr: Term, node: Term, setup_
             )
         },
         |message, locks| {
-            let mut messages = crate::sig_queue::ErtsSignalInQueue::new_unbound();
-            messages.init();
-            messages.push_back_node(message);
-            net_kernel.queue_messages(from, &mut messages, 1, Some(&mut msgq), locks, None);
+            let message = arinsal_term::erl_proc_sig_queue::ErtsSignalRun::new(message, 1);
+            net_kernel.queue_messages(from, message, Some(&mut msgq), locks, None);
         },
     );
     true
@@ -1430,29 +1421,50 @@ fn erts_auto_connect(p: &mut crate::CP<'_>, dep: &node_tables::DistEntry) -> boo
     node_tables::erts_set_dist_entry_pending(dep, &mut entry);
     let conn_id = dep.connection_id();
     drop(entry);
-    let Some(net_kernel) = crate::register::whereis_proc_str("net_kernel") else {
+    let sender = p.process();
+    let esdp_queue = |esdp: &crate::ErtsSchedulerData| {
+        // `net_kernel = erts_whereis_process(proc, proc_locks, am_net_kernel, nk_locks, 0)`
+        // with `nk_locks = ERTS_PROC_LOCK_MSGQ`.
+        global_atoms().get("net_kernel").and_then(|name| {
+            crate::register::erts_whereis_process(name, |net_kernel| {
+                let mut msgq = net_kernel.erts_proc_lock_msgq();
+                // `if (proc == net_kernel) nk_locks |= ERTS_PROC_LOCK_MAIN`.
+                let current = std::ptr::eq(sender, &**net_kernel).then(|| p.as_ptr());
+                // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, MagicRef}
+                // handle, in `erts_alloc_message_heap(net_kernel, &nk_locks, ..)`.
+                Message::alloc_message_heap(
+                    net_kernel,
+                    current,
+                    sender.pid().into(),
+                    4 + node_tables::ERTS_DHANDLE_SIZE,
+                    |hp| {
+                        let dhandle = node_tables::erts_build_dhandle(hp, dep, conn_id);
+                        TermBuilder::new(hp).tuple3(
+                            crate::atom_cache::put("auto_connect"),
+                            Term::atom(dep.sysname),
+                            dhandle,
+                        )
+                    },
+                    |mp, locks| {
+                        crate::erts_queue_proc_message(
+                            esdp,
+                            sender,
+                            net_kernel,
+                            locks | crate::ERTS_PROC_LOCK_MSGQ,
+                            mp,
+                            Some(&mut msgq),
+                        );
+                    },
+                );
+            })
+        })
+    };
+    let queued = crate::erts_proc_sched_data_ref(sender, esdp_queue)
+        .expect("a distribution sender runs on a scheduler");
+    if queued.is_none() {
         abort_pending_connection_locally(dep, conn_id);
         return false;
-    };
-    // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, MagicRef} handle.
-    let mut heap =
-        arinsal_term::message::MessageHeapBlock::with_words(4 + node_tables::ERTS_DHANDLE_SIZE);
-    let dhandle = node_tables::erts_build_dhandle(&mut heap, dep, conn_id);
-    let msg = TermBuilder::new(&mut heap).tuple3(
-        crate::atom_cache::put("auto_connect"),
-        Term::atom(dep.sysname),
-        dhandle,
-    );
-    let sender = p
-        .process()
-        .self_pid()
-        .expect("a distribution sender has a pid");
-    let message = Message::from_heap_block(msg, heap);
-    // A net_kernel that exited since the lookup drops the message (erts_queue_message).
-    let _ = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-        crate::erts_send_message(esdp, sender, net_kernel, message)
-    })
-    .expect("a distribution sender runs on a scheduler");
+    }
     true
 }
 
@@ -2151,8 +2163,9 @@ fn dist_spawn_reply(
         &mut link,
         token,
     ) {
+        // `erts_proc_sig_send_link_exit_noconnection(&ldp->dist)` of the uninserted half.
         if let Some(dist_half) = uninserted {
-            elink::queue_link_exit_noconnection(&dist_half, &mld);
+            elink::send_link_exit_noconnection(dist_half);
         }
     } else {
         if remote_child.is_some() && flags & DIST_SPAWN_FLAG_MONITOR != 0 {
@@ -3278,16 +3291,29 @@ fn free_de_out_queues(dep: &node_tables::DistEntry, mut obuf: ErtsDistOutputQueu
     }
 }
 
-/// `notify_dist_data`: an empty `dist_data` message from the system to the controller.
+/// `notify_dist_data`: an empty `dist_data` message from the system to the controller `pid`;
+/// `c_p` is the sending process, if any, holding MAIN.
 // Port of erts/emulator/beam/dist.c:3191 (notify_dist_data), OTP-29.1.1.
-pub(crate) fn notify_dist_data(pid: Pid) {
-    let scheduler = crate::erl_process::erts_scheduler();
-    // The controller can exit between releasing the entry lock and looking up the pid.
-    let _ = scheduler.send(
-        Term::atom(arinsal_term::atoms::SYSTEM),
-        pid,
-        Message::copy_from(Term::atom(arinsal_term::atoms::DIST_DATA)),
-    );
+pub(crate) fn notify_dist_data(c_p: Option<&crate::CP<'_>>, pid: Pid) {
+    let queue = |esdp: &crate::ErtsSchedulerData, rp: &crate::ProcRef, rp_locks| {
+        let mut mp = crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::DIST_DATA));
+        mp.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
+        crate::erts_queue_message(esdp, rp, rp_locks, mp);
+    };
+    crate::erts_get_scheduler_data(|esdp| {
+        debug_assert!(esdp.as_normal().is_some());
+        match c_p {
+            Some(c_p) if c_p.process().pid() == pid => {
+                c_p.with_proc_ref(|rp| queue(esdp, rp, crate::ERTS_PROC_LOCK_MAIN));
+            }
+            _ => {
+                crate::erl_process::erts_proc_lookup(esdp, pid, |rp| {
+                    queue(esdp, rp.proc_ref(), 0);
+                });
+            }
+        }
+    })
+    .expect("notify_dist_data runs on a normal scheduler");
 }
 
 /// `erts_schedule_dist_command(prt, dep)`: the `ERTS_PORT_TASK_DIST_CMD` task of the
@@ -3629,7 +3655,7 @@ fn get_data_notification(p: &mut crate::CP<'_>, handle: Term) -> Term {
         }
     };
     if let Some(receiver) = receiver {
-        notify_dist_data(receiver);
+        notify_dist_data(Some(p), receiver);
     }
     Term::atom(arinsal_term::atoms::OK)
 }
@@ -3805,7 +3831,7 @@ pub(crate) extern "C" fn node_1(
     // term that is not a node container. `i_bif` calls this with no `c_p->current`.
     crate::native_hooks::from_raw(match crate::natives::node::node(term) {
         Some(name) => crate::native_hooks::raw(name),
-        None => crate::natives::bif::bif_badarg(c_p),
+        None => crate::natives::bif::bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -3914,10 +3940,10 @@ pub(crate) extern "C" fn net_kernel_dflag_unicode_io_1(
         return crate::native_hooks::from_raw(Term::atom(arinsal_term::atoms::TRUE).word());
     }
     if pid.classify() != TermKind::Pid {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let Some(dep) = node_tables::external_dist_entry(pid) else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     if dep.is_this() {
         return crate::native_hooks::from_raw(Term::atom(arinsal_term::atoms::TRUE).word());

@@ -3,9 +3,10 @@
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
 use crate::beam_asm_global::GlobalLabels;
+use crate::common::args::ArgWord;
 use arinsal_a64::enc::Gpr;
 
-use super::module::{ArgVal, BeamModuleAssembler};
+use super::module::BeamModuleAssembler;
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
 const C_P: Gpr = Gpr::x(21);
@@ -66,8 +67,7 @@ impl BeamModuleAssembler {
     pub(crate) fn emit_nyi(&mut self, msg: &'static core::ffi::CStr) {
         emit_enter_runtime(&mut self.code, 0, Update::NONE);
         self.code.emit(|e| e.mov_const(ARG1, msg.as_ptr() as u64));
-        self.fragment_call(crate::rt::addr(crate::raw::i_emit_nyi as *const ()))
-        // Never returns.
+        self.fragment_call(crate::rt::addr(crate::raw::i_emit_nyi as *const ()));
     }
 
     /// `i_debug_breakpoint`: only ever used as an address, never executed.
@@ -87,7 +87,7 @@ impl BeamModuleAssembler {
     /// `trace_jump`: only ever used as an address, never executed.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:642-644 (emit_trace_jump),
     // OTP-29.1.1.
-    pub fn emit_trace_jump(&mut self, _arg: ArgVal) {
+    pub fn emit_trace_jump(&mut self, _arg: ArgWord) {
         self.emit_nyi(c"trace_jump should never be called")
     }
 

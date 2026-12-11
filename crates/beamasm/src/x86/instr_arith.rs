@@ -32,8 +32,8 @@ const SMALL_ZERO: i64 = TAG_IMMED1_SMALL;
 
 const fn bif_mfa(function: arinsal_term::Atom, arity: usize) -> ErtsCodeMfa {
     ErtsCodeMfa {
-        module: Term::atom(atoms::ERLANG).word(),
-        function: Term::atom(function).word(),
+        module: Term::atom(atoms::ERLANG),
+        function: Term::atom(function),
         arity,
     }
 }

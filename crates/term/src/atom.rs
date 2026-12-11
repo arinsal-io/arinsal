@@ -14,6 +14,7 @@ use crate::index_table::{
 };
 use arinsal_alloc::typed::ErtsAlcType;
 
+#[allow(unsafe_code)]
 mod raw;
 
 /// Stable atom index. Its value matches the OTP preloaded atom order at startup.

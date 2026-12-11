@@ -1,5 +1,6 @@
 //! Driver-side port state used by the library API (`driver_enq`, process
 //! monitors, term output, busy flags, init acknowledgement).
+// Port of erts/emulator/beam/io.c, OTP-29.1.1.
 
 use std::ffi::c_int;
 use std::sync::atomic::Ordering;
@@ -12,33 +13,10 @@ use crate::drv::{
     SysIOVec, layout, threads,
 };
 use arinsal_drv::erl_io_queue::{ErtsIOQueue, ErtsIOVec};
+pub use arinsal_drv::io::ErlDrvMonitor;
 use std::pin::Pin;
 
-/// `ErlDrvMonitor`: here the first word is the monitor id, the rest zero, so
-/// `driver_compare_monitors` is a plain byte comparison as in erts.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ErlDrvMonitor {
-    data: [u8; 4 * size_of::<usize>()],
-}
-
 const _: () = assert!(size_of::<ErlDrvMonitor>() == layout::SIZE_ErlDrvMonitor);
-
-impl ErlDrvMonitor {
-    pub(crate) fn new(id: u64) -> Self {
-        let mut data = [0; 4 * size_of::<usize>()];
-        data[..8].copy_from_slice(&id.to_le_bytes());
-        Self { data }
-    }
-
-    pub(crate) fn id(&self) -> u64 {
-        u64::from_le_bytes(self.data[..8].try_into().expect("eight bytes"))
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.data
-    }
-}
 
 /// Reply of `erl_drv_init_ack` for a port opened with `ERL_DRV_FLAG_USE_INIT_ACK`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,24 +179,18 @@ impl Port {
         result
     }
 
-    /// Run `f` on `ERTS_P_MONITORS(prt)` between `DRV_MONITOR_LOCK_PDL` and
-    /// `DRV_MONITOR_UNLOCK_PDL`: the port data lock when the port has one (a driver thread
-    /// holds only that), else the port lock, which the caller holds.
-    // Port of erts/emulator/beam/io.c:6683-6703 (driver_monitor_lock_pdl,
-    // driver_monitor_unlock_pdl) and erl_port.h (erts_thr_drvport2port with lock_pdl),
-    // OTP-29.1.1.
-    pub(crate) fn with_drv_monitors<R>(
+    /// Access `ERTS_P_MONITORS(prt)` under the port data lock, or the port lock without a PDL.
+    // Port of erts/emulator/beam/erl_port.h (ERTS_P_MONITORS), OTP-29.1.1.
+    pub(crate) fn drv_monitors<R>(
         &self,
         f: impl FnOnce(&mut crate::proc_create::MonitorTree) -> R,
     ) -> R {
-        self.with_drv_monitor_pdl(|| {
-            let pdl = self.port_data_lock();
-            if pdl.is_null() {
-                self.monitors().with(*self, f)
-            } else {
-                self.monitors().with_lc(threads::pdl_is_locked(pdl), f)
-            }
-        })
+        let pdl = self.port_data_lock();
+        if pdl.is_null() {
+            self.monitors().with(*self, f)
+        } else {
+            self.monitors().with_lc(threads::pdl_is_locked(pdl), f)
+        }
     }
 
     /// Port of io.c:6711 (driver_pdl_create): the port's data lock, `None` when it has one.
@@ -370,57 +342,37 @@ impl Port {
         arinsal_thr_progress::is_managed_thread()
     }
 
-    /// Port of io.c:7006 (do_driver_monitor_process): `-1` without a
-    /// `process_exit` callback, `1` when the process does not exist (or is not
-    /// a pid), else `0` with the monitor in `monitor`.
+    /// `driver_monitor_process`: write the monitor on success.
+    // Port of erts/emulator/beam/io.c (driver_monitor_process), OTP-29.1.1.
     pub(crate) fn monitor_process(&self, process: usize, monitor: &mut ErlDrvMonitor) -> c_int {
-        if self.f_driver().callbacks.process_exit.is_none() {
-            return -1;
-        }
-        // erts_proc_sig_send_monitor fails for anything but an existing process.
-        let Some(pid) = termspec::pid_data(process) else {
-            return 1;
-        };
-        // Port of erts/emulator/beam/io.c:7017 (do_driver_monitor_process):
-        // erts_make_ref_in_buffer; erts_ref_to_driver_monitor copies its numbers.
-        let mut refn = [0; 3];
-        arinsal_erts_process::unique::erts_make_ref_in_array(&mut refn);
-        let id = arinsal_erts_process::unique::ordinary_ref_key(refn);
-        if !crate::port::io::monitor_process(self, pid, id) {
-            return 1;
-        }
-        *monitor = ErlDrvMonitor::new(id);
-        0
+        self.with_drv_monitor_pdl(|| {
+            if !self.is_valid() {
+                return -1;
+            }
+            crate::port::io::do_driver_monitor_process(self, process, monitor)
+        })
     }
 
-    /// Port of io.c:7059 (do_driver_demonitor_process): `1` for an unknown monitor.
+    /// `driver_demonitor_process`: `1` for an unknown monitor.
+    // Port of erts/emulator/beam/io.c (driver_demonitor_process), OTP-29.1.1.
     pub(crate) fn demonitor_process(&self, monitor: &ErlDrvMonitor) -> c_int {
-        if crate::port::io::demonitor_process(self, monitor.id()) {
-            0
-        } else {
-            1
-        }
+        self.with_drv_monitor_pdl(|| {
+            if !self.is_valid() {
+                return -1;
+            }
+            crate::port::io::do_driver_demonitor_process(self, monitor)
+        })
     }
 
-    /// Port of io.c:7098 (do_driver_get_monitored_process): the pid word or NIL.
+    /// `driver_get_monitored_process`: the pid word or NIL.
+    // Port of erts/emulator/beam/io.c (driver_get_monitored_process), OTP-29.1.1.
     pub(crate) fn monitored_word(&self, monitor: &ErlDrvMonitor) -> usize {
-        match crate::port::io::monitored_process(self, monitor.id()) {
-            Some(pid) => termspec::mk_pid(crate::Pid::from_internal(pid).data()),
-            None => termspec::NIL,
-        }
-    }
-
-    /// `(*prt->drv_ptr->process_exit)(prt->drv_data, &drv_monitor)`: the driver of a port
-    /// with a monitor has the callback (`driver_monitor_process` checked it).
-    // Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
-    pub(crate) fn process_exit(&self, monitor: u64) {
-        let callback = self
-            .f_driver()
-            .callbacks
-            .process_exit
-            .expect("a monitoring driver has process_exit");
-        let mut drv_monitor = ErlDrvMonitor::new(monitor);
-        callback(self.data(), &mut drv_monitor);
+        self.with_drv_monitor_pdl(|| {
+            if !self.is_valid() {
+                return termspec::NIL;
+            }
+            crate::port::io::do_driver_get_monitored_process(self, monitor)
+        })
     }
 
     /// Port of erl_port_task.c:772 (erl_drv_busy_msgq_limits). `low` and `high`

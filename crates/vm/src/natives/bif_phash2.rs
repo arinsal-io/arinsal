@@ -48,7 +48,7 @@ pub(crate) extern "C" fn phash2_2(
 ) -> Term {
     let [term, range_term] = crate::bif_table::bif_args::<2>(reg);
     let Some(range) = phash2_range_arg(range_term) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let p = &mut crate::CP::bif_p(c_p);
     let mut trap_state = Term::NON_VALUE;

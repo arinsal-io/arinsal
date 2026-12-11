@@ -8,11 +8,11 @@
 //! tests and bodies; each consume site is the generated `YCF_CONSUME_REDS(1)` plus yield check.
 
 use crate::hamt::{
-    HAMT_MAX_LEVEL, HEAD_ARRAY_HEADER, HxNode, cdepth, child_range, head_bitmap_header, leaf_key,
-    maskval, node_bitmap_header,
+    HAMT_MAX_LEVEL, HEAD_ARRAY_HEADER, HxNode, cdepth, head_bitmap_header, leaf_key, maskval,
+    node_bitmap_header,
 };
 use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
-use crate::raw::{Cons, boxed_word, boxed_words};
+use crate::raw::{Cons, HashMapNode, boxed_word};
 use crate::{HeapBlockBuilder, HeapFactory, ProcessHeap, Term, TermKind};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
@@ -77,7 +77,7 @@ fn node_cmp_key(a: *const HxNode, b: *const HxNode) -> i32 {
     let a_val = Term(crate::raw::load(a.cast::<u64>().wrapping_add(3) as usize));
     let b_val = Term(crate::raw::load(b.cast::<u64>().wrapping_add(3) as usize));
     // `c > 0 ? 1 : (c < 0 ? -1 : 0)`: the Sint result narrowed to the qsort comparator's int.
-    crate::heap::exact_flat_key_cmp(leaf_key(a_val), leaf_key(b_val), false).signum() as i32
+    crate::cmp_exact(leaf_key(a_val), leaf_key(b_val)).signum() as i32
 }
 
 /// One pending `erts_qsort_helper(base, n, seed)` call.
@@ -1537,21 +1537,13 @@ impl MapNodeChildren {
     /// Start iterating the children of a HAMT node or collision tuple.
     // Port of erts/emulator/beam/external.c:3411-3424 (ENC_HASHMAP_NODE), OTP-29.1.1.
     pub fn new(node: Term) -> Option<Self> {
-        let header = crate::Header::from_bits(node.header()?);
-        if !matches!(node.classify(), TermKind::Map | TermKind::Tuple) {
-            return None;
-        }
-        let front = if header.thing_subtag() == crate::MAP {
-            child_range(header, 0).start
-        } else {
-            1
-        };
-        let back = boxed_words(header, (node.bits() & !7) as usize);
+        let view = HashMapNode::try_from(node).ok()?;
+        let range = view.child_range();
         Some(Self {
             node,
-            front,
-            back,
-            head: header.is_hashmap_head(),
+            front: range.start,
+            back: range.end,
+            head: view.is_head(),
         })
     }
 

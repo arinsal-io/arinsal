@@ -307,10 +307,7 @@ impl crate::module::ModuleInstance {
     /// `hdr->functions[index]->mfa.{function,arity}`.
     pub(crate) fn coverage_function_mfa(&self, index: usize) -> Option<(arinsal_term::Atom, u8)> {
         let mfa = crate::natives::raw::code_info(self.function(index)?).mfa;
-        Some((
-            crate::native_hooks::from_raw(mfa.function).as_atom()?,
-            mfa.arity as u8,
-        ))
+        Some((mfa.function.as_atom()?, mfa.arity as u8))
     }
 
     /// `hdr->coverage` as a byte table.

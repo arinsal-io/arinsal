@@ -429,10 +429,13 @@ impl Port {
         f(unsafe { Pin::new_unchecked((*self.0.as_ptr()).queue.assume_init_mut()) })
     }
 
-    /// `ERTS_ErlDrvPort2Port(port)`: the `Port *` an `ErlDrvPort` is, `None` for NULL. The
-    /// driver passes the handle of a port it holds (its callback's lock or a PDL).
+    /// `ERTS_ErlDrvPort2Port(port)`: the live pointer protected by the callback lock or PDL.
+    /// A null or `ERTS_INVALID_ERL_DRV_PORT` handle has no port.
     // Port of erts/emulator/beam/erl_port.h (ERTS_ErlDrvPort2Port), OTP-29.1.1.
     pub(crate) fn from_drv_port(handle: crate::drv::DrvPortPtr) -> Option<Self> {
+        if handle.addr() == usize::MAX {
+            return None;
+        }
         NonNull::new(handle.cast::<PortStruct>()).map(Self)
     }
 }

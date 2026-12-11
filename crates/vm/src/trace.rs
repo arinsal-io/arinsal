@@ -723,7 +723,7 @@ pub(crate) fn handle_trace_clean_rpc(
     let pid = Term::from(p.pid());
     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
         let message = crate::erts_alloc_message_term(pid);
-        crate::erts_queue_proc_message(esdp, p.process(), cleaner, 0, message);
+        crate::erts_queue_proc_message(esdp, p.process(), cleaner, 0, message, None);
     });
     *reds.expect("trace-clean RPC counts reductions") = 0;
     Term::NIL
@@ -1454,8 +1454,8 @@ pub(crate) fn match_caller(c_p: &Process) -> Option<MatchCaller> {
         )
     });
     Some(MatchCaller {
-        module: crate::native_hooks::from_raw(mfa.module),
-        function: crate::native_hooks::from_raw(mfa.function),
+        module: mfa.module,
+        function: mfa.function,
         arity: Term::make_small(mfa.arity as i64),
         location,
     })
@@ -1845,11 +1845,7 @@ pub(crate) fn do_session_breakpoint(
 
 /// The module and function atoms of a code info's MFA.
 fn mfa_atoms(mfa: &arinsal_term::ErtsCodeMfa) -> (arinsal_term::Atom, arinsal_term::Atom) {
-    let atom = |word: u64| {
-        crate::native_hooks::from_raw(word)
-            .as_atom()
-            .expect("the MFA of a code info holds atoms")
-    };
+    let atom = |term: Term| term.as_atom().expect("the MFA of a code info holds atoms");
     (atom(mfa.module), atom(mfa.function))
 }
 
@@ -2174,12 +2170,7 @@ fn return_to_target(process: &Process, start: usize) -> Option<usize> {
 fn trace_return_to(p: &mut crate::CP<'_>, target: usize, reference: &TracerRef) {
     let mfa = if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(target) {
         let hp = p.heap_mut().alloc_halloc(4);
-        arinsal_term::tuple3_at(
-            hp,
-            crate::native_hooks::from_raw(mfa.module),
-            crate::native_hooks::from_raw(mfa.function),
-            trace_arity(mfa.arity as u32),
-        )
+        arinsal_term::tuple3_at(hp, mfa.module, mfa.function, trace_arity(mfa.arity as u32))
     } else {
         Term::atom(arinsal_term::atoms::UNDEFINED)
     };

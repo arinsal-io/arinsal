@@ -4,6 +4,7 @@ use std::io;
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
+use arinsal_nif::ErlNifMonitor;
 use arinsal_term::{MagicBin, Term};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -150,14 +151,14 @@ pub(crate) mod state_bits {
 pub(crate) struct Requestor {
     pub pid: ErlNifPid,
     /// Monitor of `pid` from `enif_monitor_process`, when the process was alive.
-    pub mon: Option<u64>,
+    pub mon: Option<ErlNifMonitor>,
     pub env: Env,
     pub r#ref: Term,
 }
 
 impl Requestor {
     /// `reqP->env = esock_alloc_env(..); reqP->ref = CP_TERM(reqP->env, ref)`.
-    pub(crate) fn new(pid: ErlNifPid, mon: Option<u64>, reference: Term) -> Self {
+    pub(crate) fn new(pid: ErlNifPid, mon: Option<ErlNifMonitor>, reference: Term) -> Self {
         let env = arinsal_nif::enif_alloc_env();
         let r#ref = arinsal_nif::enif_make_copy(env, reference);
         Self {
@@ -181,7 +182,7 @@ impl Drop for Requestor {
 #[derive(Clone, Copy)]
 pub(crate) struct ReqView {
     pub pid: ErlNifPid,
-    pub mon: Option<u64>,
+    pub mon: Option<ErlNifMonitor>,
     pub r#ref: Term,
 }
 
@@ -596,18 +597,22 @@ pub(crate) fn send_abort_msg(env: Env, sock_ref: Term, req: &mut Requestor, reas
     req.env = std::ptr::null_mut();
 }
 /// `MONP`: `enif_monitor_process(env, descP, pid, &mon)`.
-pub(crate) fn monitor_process(env: Env, h: &Handle, pid: &ErlNifPid) -> Option<u64> {
-    let mut mon = [0u8; 32];
-    (arinsal_nif::enif_monitor_process(env, h.data(), &pid.pid, &mut mon) == 0)
-        .then(|| u64::from_ne_bytes(mon[..8].try_into().unwrap()))
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_monitor), OTP-29.1.1.
+pub(crate) fn monitor_process(env: Env, h: &Handle, pid: &ErlNifPid) -> Option<ErlNifMonitor> {
+    let mut mon = ErlNifMonitor::uninit();
+    (arinsal_nif::enif_monitor_process(env, h.data(), &pid.pid, &mut mon) == 0).then_some(mon)
 }
 /// `DEMONP`: `enif_demonitor_process(env, descP, &mon)`.
-pub(crate) fn demonitor_process(env: Env, h: &Handle, monitor: Option<u64>) {
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_demonitor), OTP-29.1.1.
+pub(crate) fn demonitor_process(env: Env, h: &Handle, monitor: Option<ErlNifMonitor>) {
     if let Some(monitor) = monitor {
-        let mut mon = [0u8; 32];
-        mon[..8].copy_from_slice(&monitor.to_ne_bytes());
-        arinsal_nif::enif_demonitor_process(env, h.data(), &mon);
+        arinsal_nif::enif_demonitor_process(env, h.data(), &monitor);
     }
+}
+/// `MON_EQ` only compares an active monitor.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_monitor_eq), OTP-29.1.1.
+fn monitor_eq(active: Option<ErlNifMonitor>, monitor: &ErlNifMonitor) -> bool {
+    active.is_some_and(|active| arinsal_nif::enif_compare_monitors(&active, monitor) == 0)
 }
 /// `esock_requestor_release`.
 pub(crate) fn requestor_release(env: Env, h: &Handle, st: &mut State, kind: Kind) {

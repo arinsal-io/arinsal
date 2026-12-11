@@ -1,5 +1,7 @@
 //! OTP 29 tagged words and heap-backed runtime terms.
 //! Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
+#![deny(unsafe_code)]
+
 extern crate self as arinsal_term;
 
 mod atom;
@@ -43,6 +45,7 @@ mod ops;
 mod owned;
 mod process_heap;
 pub mod ptab;
+#[allow(unsafe_code)]
 pub mod raw;
 mod record;
 pub mod record_table;
@@ -61,8 +64,8 @@ pub use bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 pub use bits::{
     BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, binary_memory_bytes,
     binary_owner, binary_span, bitstring_magic_binary, is_match_context, is_writable_binary,
-    match_position, set_match_position, sub_bits_flags, writable_bytes_mut, writable_capacity,
-    writable_extend_private, writable_finalize, writable_resize_private,
+    match_position, set_match_position, sub_bits_flags, writable_capacity, writable_extend_private,
+    writable_finalize, writable_resize_private,
 };
 pub use copy::{
     ShCopy, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_shared_calculate,
@@ -124,6 +127,7 @@ pub use literal::{
     ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas, is_literal_address,
     literal_area,
 };
+pub use raw::writable_bytes_mut;
 pub use raw::write_heap_bitstring;
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
@@ -144,6 +148,7 @@ pub use ops::{
 #[cfg(any(test, feature = "test-support"))]
 pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
+pub use raw::ListIter;
 pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicBinPtr, MagicDestructor,
     MagicPayload, MagicRef, ZeroCountMagicBin,
@@ -158,7 +163,7 @@ pub use record_table::{
     put_record_definition,
 };
 pub use stack::{EStack, WStack};
-pub use views::{BigRef, FlatMapRef, FloatRef, ListIter};
+pub use views::{BigRef, FlatMapRef, FloatRef};
 
 use std::fmt;
 
@@ -482,10 +487,17 @@ impl Term {
     #[inline]
     pub const fn as_atom(self) -> Option<Atom> {
         if self.is_atom() {
-            Some(Atom((self.0 >> 6) as u32))
+            Some(Atom(self.atom_val() as u32))
         } else {
             None
         }
+    }
+
+    /// Extracts the index of a known atom term.
+    // Port of erts/emulator/beam/erl_term.h (atom_val), OTP-29.1.1.
+    #[inline]
+    pub const fn atom_val(self) -> u64 {
+        self.0 >> 6
     }
 
     /// Tests the immediate atom tag without decoding its index.

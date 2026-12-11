@@ -579,7 +579,7 @@ pub(crate) fn erts_exit_dump(text: &(impl AsRef<[u8]> + ?Sized)) -> ! {
 fn badopt(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/bif.c:4395 (halt_2): p->fvalue = am_badopt;
     // BIF_ERROR(p, BADARG | EXF_HAS_EXT_INFO).
-    p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::BADOPT));
+    p.heap_mut().abi.exc.fvalue = Term::atom(arinsal_term::atoms::BADOPT);
     erts_bif_prep_error(p, exc::EXC_BADARG | exc::EXF_HAS_EXT_INFO)
 }
 

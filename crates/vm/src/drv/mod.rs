@@ -262,7 +262,7 @@ pub(crate) struct Callbacks {
     pub(crate) ready_async: Option<DrvFn2>,
     pub(crate) flush: Option<DrvFn1>,
     pub(crate) stop_select: Option<DrvFn2>,
-    process_exit: Option<extern "C" fn(DrvData, *mut ErlDrvMonitor)>,
+    pub(crate) process_exit: Option<extern "C" fn(DrvData, *mut ErlDrvMonitor)>,
     emergency_close: Option<DrvFn1>,
 }
 
@@ -630,10 +630,7 @@ const CALLER_SET: u64 = 1 << 63;
 /// Live port for a driver-side handle (`erts_drvport2port`).
 pub(crate) fn port_of(handle: DrvPortPtr) -> Option<PortRef> {
     // erl_port.h (ERTS_ErlDrvPort2Port): the calling driver holds the port or a PDL
-    // while it uses this handle. -1 is ERTS_INVALID_ERL_DRV_PORT.
-    if handle as isize == -1 {
-        return None;
-    }
+    // while it uses this handle.
     let port = Port::from_drv_port(handle)?;
     port.is_valid().then(|| port.arc())
 }
@@ -839,7 +836,7 @@ impl Port {
         self.f_state().load(Ordering::Acquire) & SFLGS_INVALID_DRIVER_LOOKUP == 0
     }
 
-    fn data(&self) -> DrvData {
+    pub(crate) fn data(&self) -> DrvData {
         self.f_drv_data().load(Ordering::Acquire) as DrvData
     }
 

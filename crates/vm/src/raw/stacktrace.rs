@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/error.h:222-230 and beam_common.c:880-1055, OTP-29.1.1.
 
 use arinsal_term::{
-    ErtsCodeMfa, ProcessHeap, Term, atoms, map1_at, neg_bignum_prefix_at, tuple2_at,
+    ErtsCodeMfa, ProcessHeap, Term, atoms, map1_at, neg_bignum_prefix_at, tuple2_at, tuple3_at,
 };
 use std::ffi::c_void;
 
@@ -316,11 +316,11 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
     let cnt;
     if must_copy {
         cnt = depth;
-        heap.abi.ftrace = Term::NIL.word();
+        heap.abi.ftrace = Term::NIL;
     } else {
         // No need to copy the stacktrace.
         cnt = 0;
-        heap.abi.ftrace = stacktrace.word();
+        heap.abi.ftrace = stacktrace;
     }
     let mut tail_slot = std::ptr::addr_of_mut!(heap.abi.ftrace);
     let allocation_words = STACKTRACE_TRACE_OFFSET_WORDS + 4 + (2 + 6) * (cnt as usize + 1);
@@ -362,20 +362,16 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
 
             store_word(hp, 0, frame);
             store_word(hp, 1, Term::NIL.word());
-            store_tail(tail_slot, list_term(hp).word());
-            tail_slot = hp.wrapping_add(1);
+            store_tail(tail_slot, list_term(hp));
+            tail_slot = hp.wrapping_add(1).cast();
             hp = hp.wrapping_add(2);
             source = source_tail;
         }
     }
 
-    store_word(hp, 0, 3 << 6);
-    store_word(hp, 1, stack.word());
-    store_word(hp, 2, heap.abi.ftrace);
-    store_word(hp, 3, Term::NIL.word());
-    let ftrace = boxed_term(hp);
+    let ftrace = tuple3_at(hp, stack, heap.abi.ftrace, Term::NIL);
     hp = hp.wrapping_add(4);
-    heap.abi.ftrace = ftrace.word();
+    heap.abi.ftrace = ftrace;
     heap.hrelease(hp_end, hp);
     Some(ftrace)
 }
@@ -388,7 +384,7 @@ fn load_word(base: *const u64, index: usize) -> u64 {
 }
 
 #[inline(always)]
-fn store_tail(slot: *mut u64, value: u64) {
+fn store_tail(slot: *mut Term, value: Term) {
     // SAFETY: the slot is initially `ProcessHeap.abi.ftrace`, then a CDR word in an HAlloc cell.
     unsafe { slot.write(value) };
 }

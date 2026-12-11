@@ -30,13 +30,77 @@ pub(crate) fn dirty_process_handle_signals(
     if used > 0 {
         crate::natives::bif::bump_reds(p, used);
     }
-    Term::atom(match result {
-        crate::DirtySignals::NoProc => arinsal_term::atoms::NOPROC,
-        crate::DirtySignals::Normal => arinsal_term::atoms::NORMAL,
-        crate::DirtySignals::More => arinsal_term::atoms::MORE,
-        crate::DirtySignals::Idle | crate::DirtySignals::Handled => arinsal_term::atoms::OK,
-    })
+    result
 }
+
+/// Wait for a dirty signal handler that is handling `c_p`'s signals to finish; returns the
+/// state word, read again after a wait.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_check_wait_dirty_handle_signals),
+// OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_proc_sig_check_wait_dirty_handle_signals(
+    c_p: &mut crate::CP<'_>,
+    esdp: &ErtsSchedulerData,
+    state_in: u32,
+) -> u32 {
+    use crate::receive::FS_HANDLING_SIGS;
+    let mut state = state_in;
+    if c_p.heap().abi.sig_qs.flags & FS_HANDLING_SIGS != 0 {
+        erts_proc_sig_do_wait_dirty_handle_signals__(c_p, esdp);
+        state = c_p
+            .process()
+            .proc_state()
+            .load(std::sync::atomic::Ordering::SeqCst);
+    }
+    debug_assert_eq!(c_p.heap().abi.sig_qs.flags & FS_HANDLING_SIGS, 0);
+    state
+}
+
+/// A dirty signal handler that is handling `c_p`'s signals released `c_p`'s main lock, so the
+/// queue may be inconsistent: the scheduler sleeps on its event, with MAIN released, until
+/// [`wake_handle_signals`].
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:9627
+// (erts_proc_sig_do_wait_dirty_handle_signals__), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn erts_proc_sig_do_wait_dirty_handle_signals__(c_p: &mut crate::CP<'_>, esdp: &ErtsSchedulerData) {
+    use crate::receive::{FS_HANDLING_SIGS, FS_WAIT_HANDLE_SIGS};
+    use arinsal_thr_progress::ethread::{
+        erts_tse_reset, erts_tse_return, erts_tse_use, erts_tse_wait,
+    };
+    debug_assert_ne!(c_p.heap().abi.sig_qs.flags & FS_HANDLING_SIGS, 0);
+    debug_assert_eq!(c_p.heap().abi.sig_qs.flags & FS_WAIT_HANDLE_SIGS, 0);
+    let event = esdp.ssi.event();
+    raw::erts_proc_set_ts_event(c_p.psd_mut(), Some(event));
+    c_p.heap_mut().abi.sig_qs.flags |= FS_WAIT_HANDLE_SIGS;
+    erts_tse_use(event);
+    loop {
+        debug_assert_ne!(c_p.heap().abi.sig_qs.flags & FS_WAIT_HANDLE_SIGS, 0);
+        erts_tse_reset(event);
+        c_p.process().erts_proc_unlock_main();
+        erts_tse_wait(event);
+        c_p.process().erts_proc_lock_main();
+        if c_p.heap().abi.sig_qs.flags & FS_HANDLING_SIGS == 0 {
+            break;
+        }
+    }
+    erts_tse_return(event);
+    c_p.heap_mut().abi.sig_qs.flags &= !FS_WAIT_HANDLE_SIGS;
+    raw::erts_proc_set_ts_event(c_p.psd_mut(), None);
+}
+
+/// Wake the scheduler waiting in [`erts_proc_sig_check_wait_dirty_handle_signals`] for
+/// `proc_`; the dirty signal handler calling this holds `proc_`'s main lock.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:9686 (wake_handle_signals), OTP-29.1.1.
+pub(crate) fn wake_handle_signals(proc_: &mut crate::CP<'_>) {
+    use crate::receive::{FS_HANDLING_SIGS, FS_WAIT_HANDLE_SIGS};
+    debug_assert_ne!(proc_.heap().abi.sig_qs.flags & FS_WAIT_HANDLE_SIGS, 0);
+    proc_.heap_mut().abi.sig_qs.flags &= !FS_HANDLING_SIGS;
+    let event = raw::erts_proc_get_ts_event(proc_.psd_mut())
+        .expect("a process waiting for its signal handling published its event");
+    arinsal_thr_progress::ethread::erts_tse_set(event);
+}
+
 /// The alias transition of an origin monitor whose DOWN was delivered: an
 /// `ERTS_ML_STATE_ALIAS_UNALIAS` monitor leaves an alias of the same reference behind, which
 /// takes over the alias state and `ERTS_ML_FLG_PRIO_ALIAS`; the other states end the alias
@@ -235,7 +299,7 @@ pub(crate) fn reply_request_failure(
                 TermBuilder::new(heap).tuple2(reference, result)
             },
             |node, locks| {
-                crate::erts_queue_proc_message(esdp, c_p, rp.proc_ref(), locks, node);
+                crate::erts_queue_proc_message(esdp, c_p, rp.proc_ref(), locks, node, None);
             },
         );
     });

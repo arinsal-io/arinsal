@@ -6,7 +6,7 @@ pub(crate) use crate::db::TableReadGuard;
 use crate::db::{EtsError, Heir, TableWriteGuard};
 use crate::process::Message;
 use crate::{ERTS_PROC_LOCK_MAIN, ErtsSchedulerData, Pid};
-use arinsal_term::{ProcessHeap, Term, TermBuilder, copy_term};
+use arinsal_term::{ProcessHeap, Term, TermBuilder};
 
 static ETS_REVERSE_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
@@ -43,43 +43,64 @@ pub(crate) fn boolean_term(value: bool) -> Term {
     })
 }
 
+/// `ERTS_MAGIC_REF_THING_SIZE`: the words of an off-heap magic reference.
+// Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_REF_THING_SIZE), OTP-29.1.1.
+const ERTS_MAGIC_REF_THING_SIZE: usize = 3;
+
+/// Queue `{'ETS-TRANSFER', Tid, FromPid, HeirData}` on the new owner `proc`, whose `locks`
+/// (MAIN) the caller holds since the ownership transfer.
 // Port of erts/emulator/beam/erl_db.c (send_ets_transfer_message), OTP-29.1.1.
 pub(crate) fn send_ets_transfer_message(
     esdp: &ErtsSchedulerData,
-    recipient: &crate::Process,
-    table: &crate::db::DbTable,
-    caller: Term,
-    gift: Term,
-) -> Result<(), EtsError> {
-    let named = table.is_named();
-    let words = 5 + if named { 0 } else { 3 } + arinsal_term::size_object(gift);
-    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
-    let tid = if named {
-        Term::atom(table.name())
+    c_p: &crate::Process,
+    proc: &crate::ProcRef,
+    locks: crate::ErtsProcLocks,
+    tb: &crate::db::DbTable,
+    heir_data: Term,
+) {
+    debug_assert_ne!(locks & ERTS_PROC_LOCK_MAIN, 0);
+    let named = tb.is_named();
+    let hd_sz = if heir_data.is_immed() {
+        0
     } else {
-        table.tid().to_term(&mut heap)
+        arinsal_term::size_object(heir_data)
     };
-    let gift = copy_term(gift, &mut heap);
-    let message = TermBuilder::new(&mut heap).tuple(&[
-        Term::atom(arinsal_term::atoms::ETS_TRANSFER),
-        tid,
-        caller,
-        gift,
-    ]);
-    crate::erts_send_message(
-        esdp,
-        caller,
-        recipient.pid(),
-        Message::from_heap_block(message, heap),
-    )
-    .map_err(|_| EtsError::BadArg)
+    let hsz = 5 + if named { 0 } else { ERTS_MAGIC_REF_THING_SIZE } + hd_sz;
+    let sender = c_p_id(c_p);
+    // `mp = erts_alloc_message_heap(proc, locks, hsz, &hp, &ohp)`: MAIN is held, so the
+    // receiver's own heap is tried first.
+    Message::alloc_message_heap(
+        proc,
+        Some(proc.ptr().task_ptr()),
+        sender,
+        hsz,
+        |hp| {
+            let tid = if named {
+                Term::atom(tb.name())
+            } else {
+                tb.tid().to_term(hp)
+            };
+            let hd_copy = if hd_sz == 0 {
+                heir_data
+            } else {
+                arinsal_term::copy_struct(heir_data, hp, hd_sz)
+            };
+            TermBuilder::new(hp).tuple(&[
+                Term::atom(arinsal_term::atoms::ETS_TRANSFER),
+                tid,
+                sender,
+                hd_copy,
+            ])
+        },
+        |mp, _| crate::erts_queue_proc_message(esdp, c_p, proc, locks, mp, None),
+    );
 }
 
 /// `p->fvalue = EXI_*` of `db_get_table_aux` / `handle_lacking_permission`; the local
 /// `freason__` is `BADARG | EXF_HAS_EXT_INFO`, which `db_bif_fail` stores in `p->freason`.
 // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
 pub(crate) fn badarg_cause(heap: &mut ProcessHeap, cause: arinsal_term::Atom) -> u64 {
-    heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(cause));
+    heap.abi.exc.fvalue = Term::atom(cause);
     arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO
 }
 
@@ -98,7 +119,7 @@ pub(crate) fn c_p_id(process: &Process) -> Term {
 
 /// `p->fvalue == EXI_ID`: the lookup in `db_get_table_aux` found no table.
 pub(crate) fn fvalue_is_exi_id(heap: &ProcessHeap) -> bool {
-    heap.abi.exc.fvalue == crate::native_hooks::raw(Term::atom(arinsal_term::atoms::ID))
+    heap.abi.exc.fvalue == Term::atom(arinsal_term::atoms::ID)
 }
 
 pub(crate) fn list_next(term: Term) -> Option<(Term, Term)> {
@@ -238,7 +259,7 @@ pub(crate) fn give_away_to_heir<'a>(
         let heir = table
             .heir()
             .expect("table still names the heir whose pid was looked up");
-        let result = transfer_to_heir(esdp, &c_p, &recipient, shared, table, owner, heir);
+        let result = transfer_to_heir(esdp, &c_p, &recipient, shared, table, heir);
         recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
         return result;
     }
@@ -248,10 +269,9 @@ pub(crate) fn give_away_to_heir<'a>(
 fn transfer_to_heir<'a>(
     esdp: &ErtsSchedulerData,
     c_p: &crate::Process,
-    recipient: &crate::Process,
+    recipient: &crate::ProcRef,
     shared: &'a crate::db::DbTable,
     mut table: crate::db::TableWriteGuard<'a>,
-    owner: Term,
     heir: Heir,
 ) -> Option<crate::db::TableWriteGuard<'a>> {
     if recipient.started_interval() != heir.started_interval {
@@ -260,8 +280,7 @@ fn transfer_to_heir<'a>(
     transfer_owned_table_locked(c_p, recipient, shared, &mut table, heir.pid);
     drop(table);
     if heir.transfer {
-        send_ets_transfer_message(esdp, recipient, shared, owner, heir.data)
-            .expect("the live heir holds MAIN while receiving the table");
+        send_ets_transfer_message(esdp, c_p, recipient, ERTS_PROC_LOCK_MAIN, shared, heir.data);
     }
     None
 }

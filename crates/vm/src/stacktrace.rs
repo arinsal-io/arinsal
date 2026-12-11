@@ -5,6 +5,7 @@
 
 use crate::Process;
 use arinsal_term::exc::Class;
+use arinsal_term::raw::{set_stacktrace_freason, with_bignum_digits};
 use arinsal_term::{
     Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, TemporaryHeapFactory, Term, TermKind, atoms,
     cons_at, tuple2_at, tuple4_at,
@@ -97,24 +98,20 @@ fn is_function_clause(freason: u64) -> bool {
         == arinsal_term::exc::exc_index(arinsal_term::exc::EXC_FUNCTION_CLAUSE)
 }
 
-fn tagged_atom(atom: Atom) -> u64 {
-    Term::atom(atom).word()
-}
-
 fn is_non_bif_exception(mfa: &ErtsCodeMfa) -> bool {
-    if mfa.module != tagged_atom(arinsal_term::atoms::ERLANG) {
+    if mfa.module != Term::atom(atoms::ERLANG) {
         return false;
     }
     let function = mfa.function;
     let arity = mfa.arity;
-    (function == tagged_atom(arinsal_term::atoms::ERROR) && matches!(arity, 1..=3))
-        || (function == tagged_atom(arinsal_term::atoms::EXIT) && arity == 1)
-        || (function == tagged_atom(arinsal_term::atoms::THROW) && arity == 1)
+    (function == Term::atom(atoms::ERROR) && matches!(arity, 1..=3))
+        || (function == Term::atom(atoms::EXIT) && arity == 1)
+        || (function == Term::atom(atoms::THROW) && arity == 1)
 }
 
 // Port of erts/emulator/beam/beam_common.c:924-987 (save_stacktrace), OTP-29.1.1.
-fn format_module_for(module: u64) -> Option<Atom> {
-    match crate::native_hooks::from_raw(module).as_atom()? {
+fn format_module_for(module: Term) -> Option<Atom> {
+    match module.as_atom()? {
         atoms::ATOMICS
         | atoms::COUNTERS
         | atoms::ERLANG
@@ -159,8 +156,7 @@ pub(super) fn save_stacktrace(
         }
         saved_trace.set_pc(0);
         if let Some(format_module) = format_module_for(mfa.module) {
-            let cause = (freason & EXF_HAS_EXT_INFO != 0)
-                .then(|| crate::native_hooks::from_raw(p.heap().abi.exc.fvalue));
+            let cause = (freason & EXF_HAS_EXT_INFO != 0).then_some(p.heap().abi.exc.fvalue);
             error_info = crate::raw::stacktrace::format_error_info(
                 p.heap_mut(),
                 Term::atom(format_module),
@@ -170,7 +166,7 @@ pub(super) fn save_stacktrace(
         args = make_arglist(p, registers, mfa.arity);
     } else {
         if bif_mfa.is_null() && freason & EXF_HAS_EXT_INFO != 0 {
-            let value = crate::native_hooks::from_raw(p.heap().abi.exc.fvalue);
+            let value = p.heap().abi.exc.fvalue;
             if value.classify() == TermKind::Map {
                 error_info = value;
             }
@@ -190,13 +186,13 @@ pub(super) fn save_stacktrace(
         }
     }
     if freason == EXC_ERROR_3 {
-        error_info = crate::native_hooks::from_raw(p.heap().abi.exc.fvalue);
+        error_info = p.heap().abi.exc.fvalue;
     }
 
     let package_words = 4 + if error_info.is_non_value() { 0 } else { 5 };
     let mut hp = p.heap_mut().alloc_halloc(package_words);
     let ftrace = crate::raw::stacktrace::package(&mut hp, saved_trace.boxed(), args, error_info);
-    p.heap_mut().abi.ftrace = crate::native_hooks::raw(ftrace);
+    p.heap_mut().abi.ftrace = ftrace;
     gather_stacktrace(p.process(), saved_trace);
 }
 
@@ -223,9 +219,7 @@ pub(crate) fn saved_trace_names_code(term: Term, in_native: impl Fn(usize) -> bo
     if fields.len() != 3 {
         return false;
     }
-    fields[0]
-        .with_bignum_digits_mut(|digits| digits_in_area(digits, &in_native))
-        .unwrap_or(false)
+    with_bignum_digits(fields[0], |digits, _| digits_in_area(digits, &in_native)).unwrap_or(false)
 }
 
 fn digits_in_area(digits: &[u64], in_native: &impl Fn(usize) -> bool) -> bool {
@@ -264,27 +258,16 @@ fn ftrace_parts(term: Term) -> Option<(Term, Term, Term)> {
 /// Reads the saved exception word carried by the raw stacktrace in an exception tuple.
 pub(crate) fn raw_freason(term: Term) -> Option<u64> {
     let (stack, _, _) = ftrace_parts(term)?;
-    stack
-        .with_bignum_digits_mut(|digits| digits.first().copied())
-        .flatten()
+    with_bignum_digits(stack, |digits, _| digits.first().copied()).flatten()
 }
 
 /// Port of erts/emulator/beam/beam_common.c:1131-1178 (`get_freason_ptr_from_exc`,
 /// `raw_raise`), OTP-29.1.1: the class goes straight into `StackTrace.freason`.
-pub(super) fn set_raw_class(_p: &mut crate::CP<'_>, term: Term, class: Class) -> bool {
+pub(super) fn set_raw_class(_p: &mut crate::CP<'_>, term: Term, class: Class) {
     let code = class_to_freason(Some(class)) & !arinsal_beamasm::exc::EXF_SAVETRACE;
-    let Some((stack, _, _)) = ftrace_parts(term) else {
-        return false;
-    };
-    stack
-        .with_bignum_digits_mut(|digits| {
-            let Some(freason) = digits.first_mut() else {
-                return false;
-            };
-            *freason = code;
-            true
-        })
-        .unwrap_or(false)
+    if let Some((stack, _, _)) = ftrace_parts(term) {
+        set_stacktrace_freason(stack, code);
+    }
 }
 
 use crate::beam_ranges::{FunctionInfo, erts_lookup_function_info, erts_set_current_function};
@@ -318,13 +301,7 @@ pub(super) fn erts_build_mfa_item(
     } else {
         Term::small(mfa.arity as i64).expect("arity fits a small integer")
     };
-    *frame = tuple4_at(
-        hp,
-        crate::native_hooks::from_raw(mfa.module),
-        crate::native_hooks::from_raw(mfa.function),
-        arity_or_args,
-        location,
-    );
+    *frame = tuple4_at(hp, mfa.module, mfa.function, arity_or_args, location);
     hp.wrapping_add(5)
 }
 

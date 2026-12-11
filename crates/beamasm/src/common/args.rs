@@ -486,6 +486,11 @@ arg_view!(
     ArgFRegister, is_f_register, u32, arg => arg.val as u32 & REG_MASK
 );
 arg_view!(
+    /// An exception handler label in a catch operand.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:173-182, OTP-29.1.1.
+    ArgCatch, is_catch, u64, arg => arg.val
+);
+arg_view!(
     /// An index into the module's import table.
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:184-193, OTP-29.1.1.
     ArgExport, is_export, u64, arg => arg.val

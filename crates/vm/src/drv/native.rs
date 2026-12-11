@@ -113,19 +113,6 @@ impl Port {
         self.f_control_flags()
             .store(flags, std::sync::atomic::Ordering::Release);
     }
-
-    /// `driver_monitor_process` for the process with table data `pid`: the monitor id,
-    /// `None` when the process does not exist.
-    pub fn monitor(&self, pid: u64) -> Option<u64> {
-        let mut monitor = crate::drv::ErlDrvMonitor::new(0);
-        (self.monitor_process(crate::drv::termspec::mk_pid(pid), &mut monitor) == 0)
-            .then(|| monitor.id())
-    }
-
-    /// `driver_demonitor_process`.
-    pub fn demonitor(&self, monitor: u64) {
-        self.demonitor_process(&crate::drv::ErlDrvMonitor::new(monitor));
-    }
 }
 
 /// The driver API that drivers reach through `erl_driver.h`. Every

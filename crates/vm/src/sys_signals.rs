@@ -225,7 +225,7 @@ fn signal_notify_requested(signal: &str) {
                 crate::atom_cache::put(signal),
             )
         },
-        |message, locks| receiver.erts_queue_proc_message(locks, from, message, None),
+        |message, locks| receiver.erts_queue_proc_message(locks, from, message, None, None),
     );
 }
 

@@ -4,7 +4,7 @@ use crate::raw::{
     binary_view, cons, cstr, deref_mut, float_view, list_iter, slice, tuple_view,
     write_empty_iolist_binary, write_inspected_binary,
 };
-use crate::{ErlNifBinary, ErlNifEnv, bits, put, term};
+use crate::{ErlNifBinary, ErlNifEnv, bits, put};
 use arinsal_term::{
     Term, TermBuilder, TermKind, cmp, copy_term, exact_eq, global_atoms, internal_salted_hash,
     make_hash2, size_object,
@@ -651,7 +651,7 @@ pub extern "C" fn enif_raise_exception(e: *mut ErlNifEnv, reason: Term) -> Term 
     let env = env(e);
     env.exception_thrown = true;
     let exc = env.heap.exc_mut();
-    exc.fvalue = bits(reason);
+    exc.fvalue = reason;
     exc.freason = arinsal_term::exc::EXC_ERROR;
     Term::NON_VALUE
 }
@@ -660,7 +660,7 @@ pub extern "C" fn enif_raise_exception(e: *mut ErlNifEnv, reason: Term) -> Term 
 pub extern "C" fn enif_has_pending_exception(e: *mut ErlNifEnv, reason: *mut Term) -> c_int {
     let env = env(e);
     if env.exception_thrown && !reason.is_null() {
-        put(reason, term(env.heap.exc().fvalue));
+        put(reason, env.heap.exc().fvalue);
     }
     c_int::from(env.exception_thrown)
 }

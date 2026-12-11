@@ -307,7 +307,7 @@ pub(crate) fn beamasm_emit_call_nif(
     {
         let bga = crate::beamasm_integration::bga();
         arinsal_beamasm::module::beamasm_emit_call_nif(
-            (info.mfa.module, info.mfa.function, info.mfa.arity as u8),
+            info,
             normal_fptr as u64,
             lib as u64,
             dirty_fptr as u64,

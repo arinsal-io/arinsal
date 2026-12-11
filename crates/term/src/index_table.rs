@@ -23,6 +23,7 @@ use arinsal_alloc::typed::ErtsAlcType;
 
 use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
 
+#[allow(unsafe_code)]
 mod raw;
 pub(crate) use raw::alloc_entry;
 

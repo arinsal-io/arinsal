@@ -1170,6 +1170,7 @@ pub(crate) mod generators {
         Some(op)
     }
 
+    // Port of erts/emulator/beam/jit/arm/generators.tab:167-218 (gen.select_val), OTP-29.1.1.
     pub(crate) fn select_val(
         st: &mut LoaderState,
         src: BeamOpArg,
@@ -1179,6 +1180,21 @@ pub(crate) mod generators {
     ) -> Option<OpId> {
         let arity = size.val as usize + 3;
         let n = size.val as usize / 2;
+
+        // Sort by the words seen by the emitter. Here atoms carry indexes, smalls are
+        // untagged and literal indexes still need to survive for the loader's patches.
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let value = rest.get(st, 2 * i);
+            let label = rest.get(st, 2 * i + 1);
+            let word = if value.ty == TAG_V {
+                value.val
+            } else {
+                st.get_term(value)?.word()
+            };
+            pairs.push((word, value, label));
+        }
+        pairs.sort_unstable_by_key(|&(word, _, _)| word);
 
         let op = st.new_op(0, 0);
 
@@ -1202,22 +1218,10 @@ pub(crate) mod generators {
             o.set_a(2, arg(TAG_U, size.val));
         }
 
-        let mut tmp = vec![BeamOpArg::default(); size.val as usize];
-        for (i, slot) in tmp.iter_mut().enumerate() {
-            *slot = rest.get(st, i);
-        }
-
-        // Sort the values to make them useful for a binary or sentinel search.
-        sort_select_vals(&mut tmp, n);
-
-        let mut j = 3;
-        let mut i = 3;
-        while i < arity {
-            let o = st.ops.op_mut(op);
-            o.set_a(j, tmp[i - 3]);
-            o.set_a(j + n, tmp[i - 2]);
-            j += 1;
-            i += 2;
+        let o = st.ops.op_mut(op);
+        for (i, (_, value, label)) in pairs.into_iter().enumerate() {
+            o.set_a(3 + i, value);
+            o.set_a(3 + i + n, label);
         }
         Some(op)
     }

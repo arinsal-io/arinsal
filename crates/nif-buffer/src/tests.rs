@@ -32,7 +32,7 @@ fn call_terms(heap: &mut ProcessHeap, name: &str, args: &[Term]) -> Result<Term,
         .unwrap_or_else(|| panic!("prim_buffer:{name}/{}", args.len()));
     let result = function.call(heap, args);
     if result.is_non_value() {
-        Err(to_owned(arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue)).unwrap())
+        Err(to_owned(heap.abi.exc.fvalue).unwrap())
     } else {
         Ok(result)
     }

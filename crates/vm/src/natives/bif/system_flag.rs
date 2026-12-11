@@ -35,11 +35,8 @@ pub(crate) extern "C" fn system_flag_2(
 ) -> Term {
     let args = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| system_flag(p, esdp, &args))
-            .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-            .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| system_flag(p, esdp, &args))
+        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
 }
 
 /// `erts_internal:scheduler_wall_time/1`: any term other than `true` disables accounting;
@@ -54,22 +51,19 @@ pub(crate) extern "C" fn scheduler_wall_time_1(
     let p = &mut crate::CP::bif_p(c_p);
     let new = enable == Term::atom(atoms::TRUE);
     let old = SCHED_WALL_TIME.swap(i32::from(new), Ordering::Relaxed);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            let reference = crate::erts_sched_wall_time_request(p, esdp, true, new, false, false);
-            debug_assert!(!reference.is_non_value());
-            erts_bif_prep_trap_ret(
-                p,
-                await_sched_wall_time_modifications_export(),
-                &[
-                    reference,
-                    Term::atom(if old != 0 { atoms::TRUE } else { atoms::FALSE }),
-                ],
-            )
-        })
-        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-        .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        let reference = crate::erts_sched_wall_time_request(p, esdp, true, new, false, false);
+        debug_assert!(!reference.is_non_value());
+        erts_bif_prep_trap_ret(
+            p,
+            await_sched_wall_time_modifications_export(),
+            &[
+                reference,
+                Term::atom(if old != 0 { atoms::TRUE } else { atoms::FALSE }),
+            ],
+        )
+    })
+    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
 }
 
 fn system_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, args: &[Term]) -> Term {

@@ -2,21 +2,27 @@
 //!
 //! Each helper holds the one `unsafe` block for its pattern, with the contract of the NIF API
 //! as its safety argument, so call sites stay free of repeated blocks.
+// Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
+
 use crate::res_monitor::ResourceMonitor;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
 use crate::{
-    ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT, EnvOptions, ErlNifEnv, ErtsModuleNif,
-    ErtsNifOnHaltData, Library, NifError, NifFunction, NifImage, NifLibrary, NifMessageEnv,
+    ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT, EnvHeap, EnvOptions, ErlNifEnv,
+    ErlNifMonitor, ErtsModuleNif, ErtsNifOnHaltData, Library, NifError, NifFunction, NifImage,
+    NifLibrary, NifMessageEnv,
 };
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_drv::io::erts_driver_monitor_to_ref;
+use arinsal_term::raw::ERTS_REF_THING_SIZE;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
     BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
     TupleRef, ZeroCountMagicBin,
 };
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -518,24 +524,12 @@ pub(crate) fn call_resource_destructor(
     unsafe { dtor(env, data) };
 }
 
-/// Read the pid supplied to `enif_monitor_process` for the duration of the NIF call.
-// Port of erts/emulator/beam/erl_nif.c (enif_monitor_process), OTP-29.1.1.
-pub(crate) fn resource_monitor_pid(pid: *const Term) -> Option<Term> {
-    if pid.is_null() {
-        return None;
-    }
-    // SAFETY: `erl_nif.c` passes a readable `ErlNifPid` for the duration of this call.
-    Some(unsafe { *pid })
-}
-
-/// Copy the monitor supplied to `enif_demonitor_process` for the duration of the NIF call.
-// Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
-pub(crate) fn resource_monitor_id(monitor: *const [u8; 32]) -> Option<[u8; 32]> {
-    if monitor.is_null() {
-        return None;
-    }
-    // SAFETY: `erl_nif.c` passes a readable `ErlNifMonitor` for the duration of this call.
-    Some(unsafe { *monitor })
+// Port of erts/emulator/beam/erl_nif.c (enif_make_monitor_term), OTP-29.1.1.
+pub(crate) fn make_monitor_term(heap: &mut EnvHeap, monitor: &ErlNifMonitor) -> Term {
+    let hp = heap.alloc_heap(ERTS_REF_THING_SIZE);
+    // SAFETY: alloc_heap reserved these aligned words exclusively until the NIF heap is flushed.
+    let words = unsafe { &mut *hp.cast::<[MaybeUninit<u64>; ERTS_REF_THING_SIZE]>() };
+    erts_driver_monitor_to_ref(words, monitor)
 }
 
 /// A shared reference to the object behind a pointer the NIF API contract makes valid.

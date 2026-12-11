@@ -138,10 +138,20 @@ pub const fn exc_class(freason: u64) -> u64 {
 /// x86_64), not packed here.
 // Port of erts/emulator/beam/erl_process.h (`freason`, `fvalue`), OTP-29.1.1.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ExcFields {
     /// Exit code with class bits and `EXF_*` flags; zero is no exception.
     pub freason: u64,
     /// Exception value term.
-    pub fvalue: u64,
+    pub fvalue: crate::Term,
+}
+
+impl Default for ExcFields {
+    // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
+    fn default() -> Self {
+        Self {
+            freason: EXC_NULL,
+            fvalue: crate::Term::NIL,
+        }
+    }
 }

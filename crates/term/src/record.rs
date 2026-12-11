@@ -2,7 +2,9 @@
 use crate::raw::{Cons, Tuple, boxed_word, record_view};
 use crate::{ARITY, Atom, RECORD, Term, TermKind};
 
+#[allow(unsafe_code)]
 mod raw;
+pub(crate) use raw::record_from_header;
 
 /// Owned metadata copied from a live native record.
 #[derive(Clone, Debug)]

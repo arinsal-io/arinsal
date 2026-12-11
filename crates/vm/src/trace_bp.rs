@@ -136,8 +136,8 @@ pub(crate) fn get_bp_mfa(spec: Term) -> Option<(ErtsCodeMfa, usize)> {
     };
     Some((
         ErtsCodeMfa {
-            module: crate::native_hooks::raw(module),
-            function: crate::native_hooks::raw(function),
+            module,
+            function,
             arity,
         },
         specified,
@@ -157,7 +157,7 @@ pub(crate) fn erts_bp_match_functions(
         .collect::<Vec<_>>();
     let mut matching = Vec::with_capacity(modules.iter().map(|(_, infos)| infos.len()).sum());
     for (module, infos) in modules {
-        if specified > 0 && crate::native_hooks::raw(Term::atom(module.module)) != mfa.module {
+        if specified > 0 && Term::atom(module.module) != mfa.module {
             continue;
         }
         for &code_info in infos {
@@ -209,7 +209,7 @@ fn code_infos(instance: &crate::module::ModuleInstance) -> &[usize] {
 /// Find the local code info of an exact MFA in the current module.
 // Port of erts/emulator/beam/beam_bp.c:1885 (erts_find_local_func), OTP-29.1.1.
 pub(crate) fn erts_find_local_func(mfa: &ErtsCodeMfa) -> Option<usize> {
-    let module = crate::native_hooks::from_raw(mfa.module).as_atom()?;
+    let module = mfa.module.as_atom()?;
     let module = crate::module::erts_get_module(&module, crate::code_ix::erts_active_code_ix())?;
     code_infos(module.curr()?).iter().copied().find(|&ci| {
         let current = &crate::natives::raw::code_info(ci).mfa;

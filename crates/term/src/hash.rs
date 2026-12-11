@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
 use crate::erl_term::{TagValDef, tag_val_def};
 use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
-use crate::raw::{self, Cons, WStackDefault, WordStack};
+use crate::raw::{self, BinRef, Cons, HashMapNode, MapRef, Tuple, WStackDefault, WordStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Header, MAP,
     MagicBin, NEG_BIG, POS_BIG, ProcessHeap, RECORD, REF, SUB_BITS, Term, TermBuilder,
@@ -276,40 +276,10 @@ fn small_hash(n: i64) -> u32 {
 }
 
 #[inline(always)]
-fn aligned_binary<'a>(view: &'a crate::BinaryRef<'_>, size: usize, bitsize: usize) -> &'a [u8] {
+fn aligned_binary(view: BinRef<'_>, size: usize, bitsize: usize) -> &[u8] {
     let needed = size + usize::from(bitsize != 0);
     let start = view.start_bit() / 8;
-    &view.bytes()[start..start + needed]
-}
-
-/// Copies a forward bit range to a zero-offset buffer, matching `erts_copy_bits_fwd`.
-// Port of erts_copy_bits_fwd used by make_hash2_helper, OTP-29.1.1.
-fn copy_bit_range(source: &[u8], start_bit: usize, destination: &mut [u8], bit_len: usize) {
-    destination.fill(0);
-    let source_byte = start_bit / 8;
-    let bit_offset = start_bit % 8;
-    let whole_bytes = bit_len / 8;
-    if bit_offset == 0 {
-        destination[..whole_bytes].copy_from_slice(&source[source_byte..source_byte + whole_bytes]);
-    } else {
-        for (index, byte) in destination[..whole_bytes].iter_mut().enumerate() {
-            let current = source[source_byte + index];
-            let next = source.get(source_byte + index + 1).copied().unwrap_or(0);
-            *byte = (current << bit_offset) | (next >> (8 - bit_offset));
-        }
-    }
-    let tail_bits = bit_len % 8;
-    if tail_bits > 0 {
-        let bit = start_bit + whole_bytes * 8;
-        let first = source[bit / 8];
-        let value = if bit.is_multiple_of(8) {
-            first
-        } else {
-            let next = source.get(bit / 8 + 1).copied().unwrap_or(0);
-            (first << (bit % 8)) | (next >> (8 - bit % 8))
-        };
-        destination[whole_bytes] = value & (u8::MAX << (8 - tail_bits));
-    }
+    &view.window()[start..start + needed]
 }
 
 // Port of `block_hash_buffer` in erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
@@ -353,16 +323,14 @@ fn fun_of<'a>(term: Term) -> crate::FunRef<'a> {
 
 /// `ERTS_GET_BITSTRING` of a live bitstring.
 #[inline(always)]
-fn bitstring_of<'a>(term: Term) -> crate::BinaryRef<'a> {
-    raw::bif_arg_binary_ref(term).expect("a bitstring")
+fn bitstring_of<'h>(term: Term) -> BinRef<'h> {
+    BinRef::try_from(term).expect("a bitstring")
 }
 
 /// Push a flatmap or leaf pair behind its `HASH_MAP_PAIR` marker.
 #[inline(always)]
-fn push_map_pair(s: &mut ErtsEStack<'_, Term, 16>, pair: Term) {
-    let (key, value) = Cons::try_from(pair)
-        .expect("a hashmap leaf is a cons")
-        .pair();
+fn push_map_pair(s: &mut ErtsEStack<'_, Term, 16>, pair: Cons<'_>) {
+    let (key, value) = pair.pair();
     s.push(HASH_MAP_PAIR);
     s.push(value);
     s.push(key);
@@ -373,14 +341,18 @@ fn push_map_pair(s: &mut ErtsEStack<'_, Term, 16>, pair: Term) {
 // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
 #[inline(always)]
 fn push_map_child(s: &mut ErtsEStack<'_, Term, 16>, child: Term) {
-    if child.bits() & 3 == 1 {
-        push_map_pair(s, child);
-    } else if child.header().is_some_and(|header| header & 63 == ARITY) {
-        for leaf in crate::ops::children(child) {
-            push_map_pair(s, leaf);
-        }
+    if let Some(leaf) = HashMapNode::leaf(child) {
+        push_map_pair(s, leaf);
     } else {
-        s.push(child);
+        let header = Header::from_bits(raw::boxed_word(child, 0));
+        if header.thing_subtag() == ARITY {
+            let collision = HashMapNode::from_header(child, header);
+            for leaf in collision.children() {
+                push_map_pair(s, Cons::from_list(leaf));
+            }
+        } else {
+            s.push(child);
+        }
     }
 }
 
@@ -514,15 +486,15 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
         }};
     }
     macro_rules! tuple_elements {
-        ($term:expr, $i:expr) => {{
-            let elems = raw::hash_boxed_array($term);
+        ($tuple:expr, $i:expr) => {{
+            let tuple = $tuple;
             let mut i: usize = $i;
             while i > 1 {
                 i -= 1;
-                s.push(raw::hash_array_term(elems + (i * size_of::<u64>()) as u64));
+                s.push(tuple.element(i));
                 trap_location!(TrapLocation::Arityval { i });
             }
-            term = raw::hash_array_term(elems);
+            term = tuple.element(0);
         }};
     }
     macro_rules! elements {
@@ -551,8 +523,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
     }
     macro_rules! flatmap_pairs {
         ($map:expr, $i:expr) => {{
-            let map = raw::flatmap_view(&$map).expect("a flatmap");
-            let (keys, values) = map.arrays();
+            let (keys, values) = $map.arrays();
             let mut i: usize = $i.unwrap_or(keys.len());
             while i > 0 {
                 i -= 1;
@@ -563,11 +534,26 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
             }
         }};
     }
+    macro_rules! hash_map_head {
+        ($size:expr, $common:lifetime) => {{
+            let size = $size;
+            // UINT32_HASH mixes the map's Uint size modulo 2^32.
+            combine(&mut hash, size as u32, 0, H.wrapping_mul(16));
+            if size == 0 {
+                break $common;
+            }
+            s.push(Term(u64::from(hash_xor_pairs)));
+            s.push(Term(u64::from(hash)));
+            s.push(HASH_MAP_TAIL);
+            hash = 0;
+            hash_xor_pairs = 0;
+        }};
+    }
     macro_rules! map_children {
         ($node:expr, $i:expr) => {{
-            let node: Term = $node;
+            let node: HashMapNode<'_> = $node;
             let mut i: usize = $i;
-            for child in crate::ops::children(node).skip(i) {
+            for child in node.children().skip(i) {
                 push_map_child(&mut s, child);
                 i += 1;
                 trap_location!(TrapLocation::Map { i });
@@ -575,14 +561,12 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
         }};
     }
     macro_rules! big_digits {
-        ($big:expr, $i:expr) => {{
-            let big: Term = $big;
-            let header = big.header().unwrap();
-            let constant = H.wrapping_mul(if header & 63 == NEG_BIG { 10 } else { 11 });
-            let digits = Header::from_bits(header).arityval();
+        ($big:expr, $header:expr, $i:expr) => {{
+            let big = raw::bignum_from_header($big, $header);
+            let constant = H.wrapping_mul(if big.is_negative() { 10 } else { 11 });
+            let digits = big.digits();
             let mut i: usize = $i;
-            while i < digits {
-                let digit = raw::boxed_word(big, i + 1);
+            for &digit in digits.iter().skip(i) {
                 i += 1;
                 // OTP mixes each 64-bit digit as two 32-bit words, low half first.
                 combine(&mut hash, digit as u32, (digit >> 32) as u32, constant);
@@ -626,13 +610,13 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                 TrapLocation::Common3 => break 'resumed,
                 TrapLocation::Common => hash2_common!(),
                 TrapLocation::List { ptr, sh, c } => {
-                    list!(Cons::try_from(ptr).expect("ctx.ptr is a list"), sh, c);
+                    list!(Cons::from_list(ptr), sh, c);
                 }
                 TrapLocation::Record { i } => {
                     record_fields!(term, i);
                 }
                 TrapLocation::Arityval { i } => {
-                    tuple_elements!(term, i);
+                    tuple_elements!(Tuple::try_from(term).expect("a tuple"), i);
                 }
                 TrapLocation::Fun { num_free } => {
                     let crate::FunRef::Local { free_vars, .. } = fun_of(term) else {
@@ -641,19 +625,19 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                     elements!(free_vars, num_free, Fun::num_free);
                 }
                 TrapLocation::Flatmap { i } => {
-                    flatmap_pairs!(term, Some(i));
+                    flatmap_pairs!(MapRef::from_flatmap(term), Some(i));
                     hash2_common!();
                 }
                 TrapLocation::Map { i } => {
-                    map_children!(term, i);
+                    map_children!(HashMapNode::try_from(term).expect("a HAMT node"), i);
                     hash2_common!();
                 }
                 TrapLocation::Big { i } => {
-                    big_digits!(term, i);
+                    big_digits!(term, Header::from_bits(raw::boxed_word(term, 0)), i);
                     hash2_common!();
                 }
                 TrapLocation::Binary(job) => {
-                    binary_step!(trapping_binary(hash, term, Some(job), left));
+                    binary_step!(trapping_binary(hash, bitstring_of(term), Some(job), left));
                     hash2_common!();
                 }
             }
@@ -665,16 +649,17 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
             let word = term.word();
             let tag = word & 3;
             if tag == 2 {
-                let header = term.header().unwrap();
+                let header = raw::boxed_word(term, 0);
                 match header & 63 {
                     ARITY => {
-                        let arity = Header::from_bits(header).arityval();
+                        let tuple = Tuple::from_header(term, Header::from_bits(header));
+                        let arity = tuple.arity();
                         // UINT32_HASH consumes the tuple arity, bounded by MAX_ARITYVAL (24 bits).
                         combine(&mut hash, arity as u32, 0, H.wrapping_mul(9));
                         if arity == 0 {
                             break 'common;
                         }
-                        tuple_elements!(term, arity);
+                        tuple_elements!(tuple, arity);
                     }
                     RECORD => {
                         // RECORD_INST_FIELD_COUNT and RECORD_DEF_P in
@@ -698,7 +683,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         }
                         record_fields!(term, fields);
                     }
-                    FUN => match fun_of(term) {
+                    FUN => match crate::fun::fun_from_header(term, header) {
                         crate::FunRef::Local { entry, free_vars } => {
                             combine(
                                 &mut hash,
@@ -724,11 +709,11 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         }
                     },
                     POS_BIG | NEG_BIG => {
-                        big_digits!(term, 0);
+                        big_digits!(term, Header::from_bits(header), 0);
                         break 'common;
                     }
                     FLOAT => {
-                        let mut bits = crate::raw::float_value(term).unwrap().to_bits();
+                        let mut bits = raw::boxed_word(term, 1);
                         if f64::from_bits(bits) == 0.0 {
                             bits = 0;
                         }
@@ -743,7 +728,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                     REF => {
                         combine(
                             &mut hash,
-                            raw::internal_ref_number(term),
+                            raw::internal_ref_number(term, header),
                             0,
                             H.wrapping_mul(7),
                         );
@@ -770,26 +755,19 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         break 'common;
                     }
                     MAP => {
-                        let header = term.header().unwrap();
-                        let subtag = (header >> 6) & 3;
-                        // HAMT_SUBTAG_NODE_BITMAP has no size word.
-                        if subtag != 1 {
-                            let size = crate::hamt::len(term);
-                            // UINT32_HASH mixes the map's Uint size modulo 2^32.
-                            combine(&mut hash, size as u32, 0, H.wrapping_mul(16));
-                            if size == 0 {
-                                break 'common;
-                            }
-                            s.push(Term(u64::from(hash_xor_pairs)));
-                            s.push(Term(u64::from(hash)));
-                            s.push(HASH_MAP_TAIL);
-                            hash = 0;
-                            hash_xor_pairs = 0;
-                        }
-                        if subtag == 0 {
-                            flatmap_pairs!(term, None);
+                        // erl_term_hashing.c (make_hash2_helper, MAP_SUBTAG) uses hdr for
+                        // dispatch and reads the size word only for map heads.
+                        let header = Header::from_bits(header);
+                        if header.map_kind() == crate::MAP_HEADER_TAG_FLATMAP_HEAD {
+                            let map = MapRef::from_flatmap(term);
+                            hash_map_head!(map.len(), 'common);
+                            flatmap_pairs!(map, None);
                         } else {
-                            map_children!(term, 0);
+                            let node = HashMapNode::from_header(term, header);
+                            if let Some(size) = node.map_size() {
+                                hash_map_head!(size, 'common);
+                            }
+                            map_children!(node, 0);
                         }
                         break 'common;
                     }
@@ -798,44 +776,43 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                             Done(u32, i64),
                             Trap,
                         }
-                        let res =
-                            raw::with_bitstring_hash_bytes(term, move |bytes, bitoffs, bit_len| {
-                                // OTP truncates the byte length for compatibility with 32-bit hashes.
-                                let size = (bit_len / 8) & 0xFFFF_FFFF;
-                                let bitsize = bit_len % 8;
-                                let iters_for_bin =
-                                    ((size / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
-                                let con = H.wrapping_mul(13).wrapping_add(hash);
-                                let mut next_left = left;
-                                if size == 0 && bitsize == 0 {
-                                    BitstringFast::Done(con, next_left)
-                                } else if bitoffs == 0
-                                    && (!CAN_TRAP || next_left - iters_for_bin > 0)
-                                {
-                                    if CAN_TRAP {
-                                        next_left -= iters_for_bin;
-                                    }
-                                    let mut h = block_hash(&bytes[..size], con);
-                                    if bitsize > 0 {
-                                        h = binary_tail_byte(h, bytes[size], bitsize);
-                                    }
-                                    BitstringFast::Done(h, next_left)
-                                } else if !CAN_TRAP || next_left - iters_for_bin > 0 {
-                                    if CAN_TRAP {
-                                        next_left -= iters_for_bin;
-                                    }
-                                    let h = copied_binary_hash(bytes, bitoffs, size, bitsize, con);
-                                    BitstringFast::Done(h, next_left)
-                                } else {
-                                    BitstringFast::Trap
+                        let view = BinRef::from_header(term, header);
+                        let res = {
+                            let (bytes, bitoffs) = view.byte_window();
+                            let bit_len = view.bit_len();
+                            // OTP truncates the byte length for compatibility with 32-bit hashes.
+                            let size = (bit_len / 8) & 0xFFFF_FFFF;
+                            let bitsize = bit_len % 8;
+                            let iters_for_bin = ((size / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
+                            let con = H.wrapping_mul(13).wrapping_add(hash);
+                            let mut next_left = left;
+                            if size == 0 && bitsize == 0 {
+                                BitstringFast::Done(con, next_left)
+                            } else if bitoffs == 0 && (!CAN_TRAP || next_left - iters_for_bin > 0) {
+                                if CAN_TRAP {
+                                    next_left -= iters_for_bin;
                                 }
-                            });
+                                let mut h = block_hash(&bytes[..size], con);
+                                if bitsize > 0 {
+                                    h = binary_tail_byte(h, bytes[size], bitsize);
+                                }
+                                BitstringFast::Done(h, next_left)
+                            } else if !CAN_TRAP || next_left - iters_for_bin > 0 {
+                                if CAN_TRAP {
+                                    next_left -= iters_for_bin;
+                                }
+                                let h = copied_binary_hash(bytes, bitoffs, size, bitsize, con);
+                                BitstringFast::Done(h, next_left)
+                            } else {
+                                BitstringFast::Trap
+                            }
+                        };
                         match res {
                             BitstringFast::Done(h, l) => {
                                 hash = h;
                                 left = l;
                             }
-                            BitstringFast::Trap => match trapping_binary(hash, term, None, left) {
+                            BitstringFast::Trap => match trapping_binary(hash, view, None, left) {
                                 BinaryStep::Done { hash: h, left: l } => {
                                     hash = h;
                                     left = l;
@@ -876,16 +853,12 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                     invalid_tag_exit("immediate", word);
                 }
                 break 'common;
-            } else if let Some(cell) = Cons::list_val(term) {
-                if word & 1 == 0 {
-                    std::hint::cold_path();
-                    invalid_tag_exit("primary", word);
-                }
-                list!(cell, 0, 0);
+            } else if tag == 1 {
+                list!(Cons::from_list(term), 0, 0);
                 trap_location!(TrapLocation::Common3);
                 continue 'walk;
             } else {
-                unreachable!("word & 3 == 2 handled above");
+                invalid_tag_exit("primary", word);
             }
             // A compound case: its first part is the next term.
             trap_location!(TrapLocation::Common3);
@@ -902,28 +875,32 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
 #[cold]
 #[inline(never)]
 fn copied_binary_hash(bytes: &[u8], bitoffs: usize, size: usize, bitsize: usize, con: u32) -> u32 {
-    let mut scratch = vec![0; size + usize::from(bitsize != 0)];
-    copy_bit_range(bytes, bitoffs, &mut scratch, size * 8 + bitsize);
-    let hash = block_hash(&scratch[..size], con);
-    if bitsize > 0 {
-        binary_tail_byte(hash, scratch[size], bitsize)
-    } else {
-        hash
-    }
+    raw::with_unaligned_binary_bytes(bytes, bitoffs, size * 8 + bitsize, |scratch| {
+        let hash = block_hash(&scratch[..size], con);
+        if bitsize > 0 {
+            binary_tail_byte(hash, scratch[size], bitsize)
+        } else {
+            hash
+        }
+    })
 }
 
 /// The binary branches that trap while hashing, from their start or from a trap.
 // Port of the second and fourth binary branches of make_hash2_helper,
 // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
 #[inline(never)]
-fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: i64) -> BinaryStep {
-    let view = bitstring_of(term);
+fn trapping_binary(
+    hash: u32,
+    view: BinRef<'_>,
+    resumed: Option<BinaryJob>,
+    mut left: i64,
+) -> BinaryStep {
     let bit_len = view.bit_len();
     let size = (bit_len / 8) & 0xFFFF_FFFF;
     let bitsize = bit_len % 8;
     let con = H.wrapping_mul(13).wrapping_add(hash);
     if view.start_bit().is_multiple_of(8) {
-        let data = aligned_binary(&view, size, bitsize);
+        let data = aligned_binary(view, size, bitsize);
         let (mut processed, mut state) = match &resumed {
             Some(job) => (job.processed, job.state),
             None => (0, (H, H, con)),
@@ -980,10 +957,11 @@ fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: 
         let bits_left = nr_bits - processed * 8;
         let bits_to_copy = bits_left.min(BINARY_BUFFER_SIZE * 8);
         done = bits_left == bits_to_copy;
-        copy_bit_range(
-            view.bytes(),
-            view.start_bit() + processed * 8,
+        raw::copy_bits_fwd(
             buffer,
+            0,
+            view.window(),
+            view.start_bit() + processed * 8,
             bits_to_copy,
         );
         block_hash_buffer(&mut state, &buffer[..to_process]);
@@ -1074,9 +1052,8 @@ fn step(hash: &mut u32, value: u32, factor: u32) {
 // Port of erts/emulator/beam/erl_term_hashing.c (hash_binary_bytes), OTP-29.1.1.
 fn hash_binary_bytes(term: Term, mut hash: u32) -> u32 {
     let view = bitstring_of(term);
-    let bytes = &view.bytes()[view.start_bit() / 8..];
+    let (bytes, bitoffs) = view.byte_window();
     let bytesize = view.bit_len() / 8;
-    let bitoffs = view.start_bit() % 8;
     let bitsize = view.bit_len() % 8;
     if bitoffs == 0 {
         for &byte in &bytes[..bytesize] {
@@ -1209,7 +1186,7 @@ pub fn make_hash(mut term: Term) -> u32 {
             }
             Ok(Ref | ExternalRef) => {
                 let number = if op == Ok(Ref) {
-                    raw::internal_ref_number(term)
+                    raw::internal_ref_number(term, raw::boxed_word(term, 0))
                 } else {
                     raw::external_ref_number(term)
                 };

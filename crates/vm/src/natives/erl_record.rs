@@ -23,8 +23,8 @@ enum Fail {
 impl Fail {
     fn into_non_value(self, c_p: *mut ProcessHeader) -> u64 {
         match self {
-            Self::Badarg => bif_badarg(c_p),
-            Self::SystemLimit => bif_system_limit(c_p),
+            Self::Badarg => bif_badarg(c_p).tagged_word(),
+            Self::SystemLimit => bif_system_limit(c_p).tagged_word(),
             Self::Tagged(freason, value) => bif_error_value(c_p, freason, value),
         }
     }
@@ -35,7 +35,7 @@ impl Fail {
 fn bif_error_value(c_p: *mut ProcessHeader, freason: u64, fvalue: Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     p.heap_mut().abi.exc.freason = freason;
-    p.heap_mut().abi.exc.fvalue = fvalue.word();
+    p.heap_mut().abi.exc.fvalue = fvalue;
     arinsal_term::THE_NON_VALUE
 }
 
@@ -190,10 +190,10 @@ pub(crate) extern "C" fn records_get_2(
 ) -> Term {
     let [key, record] = crate::bif_table::bif_args::<2>(reg);
     let Some(key_atom) = key.as_atom() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Some(record) = record.record_snapshot() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let sorted_index = record
         .fields
@@ -203,7 +203,7 @@ pub(crate) extern "C" fn records_get_2(
     crate::native_hooks::from_raw(if record.fields.contains(&key_atom) {
         crate::native_hooks::raw(record.values[sorted_index])
     } else {
-        bif_badarg(c_p)
+        bif_badarg(c_p).tagged_word()
     })
 }
 
@@ -217,7 +217,7 @@ pub(crate) extern "C" fn records_get_module_1(
     let [record] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::from_raw(match record.record_snapshot() {
         Some(record) => crate::native_hooks::raw(Term::atom(record.module)),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -231,7 +231,7 @@ pub(crate) extern "C" fn records_get_name_1(
     let [record] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::from_raw(match record.record_snapshot() {
         Some(record) => crate::native_hooks::raw(Term::atom(record.name)),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -293,7 +293,7 @@ pub(crate) extern "C" fn records_get_definition_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [module, name] = crate::bif_table::bif_args::<2>(reg);
     let (Some(module), Some(name)) = (module.as_atom(), name.as_atom()) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(ret(c_p, definition(p, module, name)))
 }

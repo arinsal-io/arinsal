@@ -1,10 +1,11 @@
 //! Miscellaneous BeamAsm instructions for messaging, apply, and match positions.
+// Port of erts/emulator/beam/jit/arm/{instr_call,instr_bif,instr_bs,instr_fun}.cpp, OTP-29.1.1.
 
 use arinsal_a64::enc::Gpr;
 
 use super::beam_asm::{SUPER_TMP, TMP1};
-use crate::common::args::ArgWord;
-use crate::module::{ArgVal, BeamModuleAssembler};
+use crate::common::args::{ArgRegister, ArgWord};
+use crate::module::BeamModuleAssembler;
 use crate::rt::{addr, apply, fixed_apply};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
@@ -23,14 +24,15 @@ impl BeamModuleAssembler {
     /// Restores the saved bit offset (`ErlSubBits.start`) of a match context.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:371-384 (emit_bs_set_position),
     // OTP-29.1.1.
-    pub fn emit_bs_set_position(&mut self, ctx: ArgVal, pos: ArgVal) {
+    pub fn emit_bs_set_position(&mut self, ctx: ArgRegister, pos: ArgRegister) {
         const TMP2: Gpr = Gpr::x(9);
-        let ctx = self.source_reg_into(ctx, TMP1);
-        let pos = self.source_reg_into(pos, TMP2);
-        self.code.emit(|e| {
-            // `_TAG_IMMED1_SIZE`; `emit_boxed_val(ctx, offsetof(ErlSubBits, start))`.
-            e.lsr_imm(TMP2, pos, 4)?;
-            e.stur(TMP2, ctx, 14)
+        let (ctx, pos) = self.load_two_sources(ctx.into(), TMP1, pos.into(), TMP2);
+        self.preserve_cache(&[TMP2], |this| {
+            this.code.emit(|e| {
+                // `_TAG_IMMED1_SIZE`; `emit_boxed_val(ctx, offsetof(ErlSubBits, start))`.
+                e.lsr_imm(TMP2, pos, 4)?;
+                e.stur(TMP2, ctx, 14)
+            });
         });
     }
 }
@@ -38,8 +40,8 @@ impl BeamModuleAssembler {
 /// `apply3_mfa`: the MFA an `apply` that cannot resolve its target raises with.
 // Port of erts/emulator/beam/jit/arm/instr_call.cpp:210 (apply3_mfa), OTP-29.1.1.
 static APPLY3_MFA: crate::bif::ErtsCodeMfa = crate::bif::ErtsCodeMfa {
-    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-    function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY),
     arity: 3,
 };
 
@@ -66,23 +68,23 @@ impl BeamModuleAssembler {
 
     /// `i_apply_last Deallocate`.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:251-254 (emit_i_apply_last), OTP-29.1.1.
-    pub fn emit_i_apply_last(&mut self, deallocate: ArgVal) {
-        self.deallocate(deallocate.val as u32);
+    pub fn emit_i_apply_last(&mut self, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate);
         self.emit_i_apply_only()
     }
 
     /// `apply Arity`: arguments in X0.., module and function in `x[Arity]`, `x[Arity+1]`.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:302-305 (emit_apply), OTP-29.1.1.
-    pub fn emit_apply(&mut self, arity: ArgVal) {
-        self.emit_fixed_apply(arity.val as u32, false);
+    pub fn emit_apply(&mut self, arity: ArgWord) {
+        self.emit_fixed_apply(arity, false);
         self.emit_dispatch_call()
     }
 
     /// `apply_last Arity Deallocate`.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:307-316 (emit_apply_last), OTP-29.1.1.
-    pub fn emit_apply_last(&mut self, arity: ArgVal, deallocate: ArgVal) {
-        self.deallocate(deallocate.val as u32);
-        self.emit_fixed_apply(arity.val as u32, true);
+    pub fn emit_apply_last(&mut self, arity: ArgWord, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate);
+        self.emit_fixed_apply(arity, true);
         self.emit_dispatch_branch()
     }
 
@@ -130,7 +132,7 @@ impl BeamModuleAssembler {
         } else {
             self.code.emit(|e| e.mov_const(Gpr::x(2), 0));
         }
-        self.code.emit(|e| e.mov_const(Gpr::x(3), 0));
+        self.code.emit(|e| e.mov_reg(Gpr::x(3), Gpr::xzr()));
         self.fragment_call(addr(apply as *const ()));
         // Any number of X registers can be live at this point.
         emit_leave_runtime(&mut self.code, 6, APPLY_UPDATE);
@@ -144,12 +146,13 @@ impl BeamModuleAssembler {
     /// [`Self::emit_variable_apply`].
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:264-300 (emit_fixed_apply),
     // OTP-29.1.1.
-    fn emit_fixed_apply(&mut self, arity: u32, include_i: bool) {
+    fn emit_fixed_apply(&mut self, arity: ArgWord, include_i: bool) {
         let dispatch = self.code.new_label();
         let entry = self.code.new_label();
         self.code.bind(entry);
-        self.code.emit(|e| e.mov_const(Gpr::x(2), u64::from(arity)));
-        emit_enter_runtime(&mut self.code, arity as usize + 2, APPLY_UPDATE);
+        self.mov_arg_to_reg(Gpr::x(2), arity.into());
+        let live = usize::try_from(arity.get() + 2).expect("live register count fits usize");
+        emit_enter_runtime(&mut self.code, live, APPLY_UPDATE);
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(0), C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(1))
@@ -159,7 +162,7 @@ impl BeamModuleAssembler {
         } else {
             self.code.emit(|e| e.mov_const(Gpr::x(3), 0));
         }
-        self.code.emit(|e| e.mov_const(Gpr::x(4), 0));
+        self.code.emit(|e| e.mov_reg(Gpr::x(4), Gpr::xzr()));
         self.fragment_call(addr(fixed_apply as *const ()));
         // All X registers are reloaded in case there has been an error.
         emit_leave_runtime(&mut self.code, 6, APPLY_UPDATE);

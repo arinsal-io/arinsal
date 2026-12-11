@@ -271,11 +271,7 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     }
 
     crate::bif_traps::vbump_all_reds(p);
-    crate::native_hooks::from_raw(bif_trap_export(
-        p,
-        ptab_list_continue_export(),
-        &[accumulator, magic_ref],
-    ))
+    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
 }
 
 fn ptab_list(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, processes: bool) -> u64 {
@@ -309,7 +305,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, processes
         TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::clone(&state));
     crate::bif_traps::vbump_all_reds(p);
     set_bif_arg(reg, 0, accumulator);
-    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
+    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref]).tagged_word()
 }
 
 fn run_state(
@@ -443,7 +439,7 @@ fn build_ptab_result(
 #[inline(never)]
 fn fail(c_p: *mut ProcessHeader, error: TermError) -> u64 {
     match error {
-        TermError::SystemLimit => bif_system_limit(c_p),
-        _ => bif_badarg(c_p),
+        TermError::SystemLimit => bif_system_limit(c_p).tagged_word(),
+        _ => bif_badarg(c_p).tagged_word(),
     }
 }

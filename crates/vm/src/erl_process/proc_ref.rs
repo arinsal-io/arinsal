@@ -173,7 +173,7 @@ impl ProcPtr {
     }
 
     /// Take the reference returned with `ERTS_P2P_FLG_INC_REFC`.
-    pub(super) fn adopt_pid2proc_refc(self) -> ProcRef {
+    pub(crate) fn adopt_pid2proc_refc(self) -> ProcRef {
         ProcRef {
             process: self.process,
         }

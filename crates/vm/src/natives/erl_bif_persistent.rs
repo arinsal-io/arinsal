@@ -173,11 +173,7 @@ pub(crate) extern "C" fn persistent_term_get_0(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
-        return crate::native_hooks::from_raw(bif::bif_yield(
-            p,
-            crate::bif_table::BIF_PERSISTENT_TERM_GET_0,
-            &[],
-        ));
+        return bif::bif_yield(p, crate::bif_table::BIF_PERSISTENT_TERM_GET_0, &[]);
     }
     let state = TrapData::new(true);
     let mref = magic_state(p, state, TRAP_DATA_SIZE);
@@ -254,7 +250,7 @@ pub(crate) extern "C" fn persistent_term_get_1(
     let p = &mut crate::CP::bif_p(c_p);
     crate::native_hooks::from_raw(match p.process().persistent_terms().get(key) {
         Some(value) => crate::native_hooks::raw(value),
-        None => bif::bif_badarg(c_p),
+        None => bif::bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -281,11 +277,7 @@ pub(crate) extern "C" fn persistent_term_info_0(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
-        return crate::native_hooks::from_raw(bif::bif_yield(
-            p,
-            crate::bif_table::BIF_PERSISTENT_TERM_INFO_0,
-            &[],
-        ));
+        return bif::bif_yield(p, crate::bif_table::BIF_PERSISTENT_TERM_INFO_0, &[]);
     }
     // Unlike get/0, OTP leaves got_update_permission clear in info/0.
     let state = TrapData::new(false);
@@ -549,11 +541,11 @@ pub(crate) extern "C" fn erase_persistent_terms_0(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
-        return crate::native_hooks::from_raw(bif::bif_yield(
+        return bif::bif_yield(
             p,
             crate::bif_table::BIF_ERTS_INTERNAL_ERASE_PERSISTENT_TERMS_0,
             &[],
-        ));
+        );
     }
     let update = raw::clear_context();
     crate::native_hooks::from_raw(publish(p, update, 0, Term::atom(atoms::TRUE)).word())

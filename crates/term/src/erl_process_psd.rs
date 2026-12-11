@@ -6,6 +6,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
 
+#[allow(unsafe_code)]
 mod raw;
 
 pub use raw::{erts_psd_get, erts_psd_get_mut};

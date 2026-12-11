@@ -2,7 +2,7 @@
 
 use crate::erl_proc_sig_queue::with_pending_slot;
 use crate::*;
-use arinsal_term::{ErtsSignalPrivQueues as SigQs, Term};
+use arinsal_term::{ErtsSignalPrivQueues as SigQs, Term, erl_proc_sig_queue::ErtsSignalRun};
 use std::sync::atomic::Ordering;
 
 impl ProcRef {
@@ -10,47 +10,22 @@ impl ProcRef {
     /// Local process messages can carry the sender scheduler's pending monitor ahead of them.
     // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_message,
     // prepend_pending_sig_maybe, queue_messages), OTP-29.1.1.
-    pub(crate) fn erts_queue_proc_message(
-        &self,
+    /// `msgq` is the MSGQ lock the caller holds (`receiver_locks & ERTS_PROC_LOCK_MSGQ`).
+    pub(crate) fn erts_queue_proc_message<'p>(
+        &'p self,
         locks: ErtsProcLocks,
         from: arinsal_term::Term,
         mut signal: OwnedSignal<Event>,
         pending: Option<OwnedSignal<Event>>,
+        msgq: Option<&mut MsgqLock<'p>>,
     ) {
         debug_assert_eq!(from, signal.from());
-        // erl_message.c:463 (prepend_pending_sig_maybe): the monitor and message share one
-        // append. An altact message is a non-message signal on this queue.
-        let num_msgs = usize::from(!mailbox::non_message_signal(&signal));
-        let (first, last) = match pending {
-            Some(held) => (held, Some(signal)),
-            None => (signal, None),
-        };
-        let nonmsg = num_msgs == 0 || last.is_some();
-        match self.push_routed_chain(
-            self.proc_state(),
-            || signal_buffer_slot(from),
-            first,
-            last,
-            num_msgs,
-            false,
-        ) {
-            Ok(state) => {
-                if nonmsg {
-                    let enable = if num_msgs != 0 { psflg::ACTIVE } else { 0 };
-                    self.erts_proc_notify_new_sig(state, enable);
-                } else {
-                    self.erts_proc_notify_new_message(locks);
-                }
-            }
-            Err((mut first, Some(message))) => {
-                // erl_message.c:420-427: restore the pending signal, then clean up the message.
-                first.clear_next();
-                self.restore_pending_message_signal(None, first);
-                drop(message);
-            }
-            // OwnedSignal drops the attached data and message node (erts_cleanup_messages).
-            Err((message, None)) => drop(message),
+        debug_assert!(signal.is_message());
+        let mut messages = ErtsSignalRun::new(signal, 1);
+        if let Some(held) = pending {
+            messages.prepend_non_message(held);
         }
+        self.queue_messages(from, messages, msgq, locks, None);
     }
 
     // Port of erts/emulator/beam/erl_message.c:420-427 (queue_messages), OTP-29.1.1.
@@ -65,71 +40,58 @@ impl ProcRef {
     }
 }
 
-/// `erts_send_message` / `erts_queue_message` by receiver pid: the receiver is found
-/// without a reference count (`erts_proc_lookup_raw`) and the message node is queued by
-/// the queue function. `Err(NoProcess)` means the pid lookup failed.
-// Port of erts/emulator/beam/erl_message.c (erts_send_message, erts_queue_message),
-// OTP-29.1.1: a normal scheduler (`esdp` is Some: `!ERTS_SCHEDULER_IS_DIRTY(esdp)`, as in
-// do_send) looks up without a delay; any other caller takes
-// `erts_thr_progress_unmanaged_delay()`, which is a no-op on a managed thread.
-fn erts_queue_message_pid(
-    to: Pid,
-    signal: OwnedSignal<Event>,
-    esdp: Option<&ErtsSchedulerData>,
-) -> Result<(), Error> {
-    let mut signal = Some(signal);
-    let queue = |process: &ProcRef| {
-        let mut signal = signal.take().expect("message is queued once");
-        let from = signal.from();
-        if from.word() == process.id() {
-            process.set_maybe_self_sigs();
-        }
-        let pending = esdp.and_then(|esdp| esdp.pending_signal.take_for(process.id()));
-        process.erts_queue_proc_message(0, from, signal, pending);
-    };
-    let queued = if esdp.is_some() {
-        erts_proc().erts_proc_lookup_raw(to, queue)
-    } else {
-        let _dhndl = erts_thr_progress_unmanaged_delay();
-        erts_proc().erts_proc_lookup_raw(to, queue)
-    };
-    queued.ok_or(Error::NoProcess)
-}
-
 impl ProcRef {
     /// Append one linked run of messages, possibly preceded by the sender's pending monitor.
     // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_messages, queue_messages),
     // OTP-29.1.1.
+    #[inline]
     pub(crate) fn queue_messages<'p>(
         &'p self,
         from: Term,
-        messages: &mut ErtsSignalInQueue,
-        num_msgs: usize,
+        mut messages: ErtsSignalRun<Event>,
         msgq: Option<&mut MsgqLock<'p>>,
         receiver_locks: ErtsProcLocks,
         esdp: Option<&ErtsSchedulerData>,
     ) {
-        let pending = messages.has_non_messages();
         let locks = receiver_locks
             | if msgq.is_some() {
                 ERTS_PROC_LOCK_MSGQ
             } else {
                 0
             };
-        match self.enqueue_signal_run(self.proc_state(), from, messages, num_msgs, msgq) {
-            Some((state, buffered)) if pending || (!buffered && num_msgs > 1) => {
-                self.erts_proc_notify_new_sig(state, psflg::ACTIVE);
-            }
-            Some(_) => self.erts_proc_notify_new_message(locks),
+        if self.erts_proc_sig_queue_try_enqueue_to_buffer(from, locks, &mut messages) {
+            return;
+        }
+
+        let mut locked_msgq = None;
+        let msgq = match msgq {
+            Some(held) => held,
             None => {
-                if pending {
-                    let signal = messages
-                        .pop_front_signal()
-                        .expect("prepended pending signal");
-                    self.restore_pending_message_signal(esdp, signal);
-                }
-                messages.erts_cleanup_messages::<Event>();
+                debug_assert_eq!(receiver_locks & ERTS_PROC_LOCK_MSGQ, 0);
+                locked_msgq.insert(self.lock_msgq())
             }
+        };
+        let p_state = self.proc_state();
+        let state = p_state.load(Ordering::Relaxed);
+        if state & psflg::EXITING != 0 {
+            drop(locked_msgq);
+            if messages.has_non_messages() {
+                let signal = messages.pop_front().expect("prepended pending signal");
+                self.restore_pending_message_signal(esdp, signal);
+            }
+            return;
+        }
+
+        self.maybe_install_buffers_locked(state);
+        let queue = self.sig_inq(msgq);
+        if messages.is_single() {
+            self.link_message(queue, &mut messages, state);
+            drop(locked_msgq);
+            self.erts_proc_notify_new_message(locks);
+        } else {
+            let state = self.enqueue_signals(p_state, queue, &mut messages, state);
+            drop(locked_msgq);
+            self.erts_proc_notify_new_sig(state, psflg::ACTIVE);
         }
     }
 }
@@ -141,7 +103,7 @@ pub fn erts_queue_message(
     receiver_locks: ErtsProcLocks,
     mut message: OwnedSignal<Event>,
 ) {
-    receiver.erts_queue_proc_message(receiver_locks, message.from(), message, None);
+    receiver.erts_queue_proc_message(receiver_locks, message.from(), message, None, None);
 }
 
 /// Queue a system message on a process already retained by the auxiliary request.
@@ -157,12 +119,13 @@ pub fn erts_queue_system_message(
 
 /// Queue a local process message on the receiver the caller found.
 // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_message), OTP-29.1.1.
-pub fn erts_queue_proc_message(
+pub fn erts_queue_proc_message<'p>(
     _esdp: &ErtsSchedulerData,
     sender: &Process,
-    receiver: &ProcRef,
+    receiver: &'p ProcRef,
     receiver_locks: ErtsProcLocks,
     mut message: MessageNode,
+    msgq: Option<&mut MsgqLock<'p>>,
 ) {
     if std::ptr::eq(sender, &**receiver) {
         sender.set_maybe_self_sigs();
@@ -174,7 +137,7 @@ pub fn erts_queue_proc_message(
         esdp.pending_signal.take_for(receiver.id())
     })
     .flatten();
-    receiver.erts_queue_proc_message(receiver_locks, from, message, pending);
+    receiver.erts_queue_proc_message(receiver_locks, from, message, pending, msgq);
 }
 
 /// Attempt `ERTS_PROC_LOCK_MAIN` on a retained process and read its state under the lock.
@@ -186,37 +149,6 @@ pub fn erts_proc_trylock_main<R>(
     let mut cell = process.try_lock_main()?;
     let state = process.proc_state().load(Ordering::Relaxed);
     Some(body(&mut CP::new(process, &mut cell), state))
-}
-/// `erts_send_message` of `msg` from `from` to `to` by a thread with scheduler data `esdp`.
-// Port of erts/emulator/beam/erl_message.c (erts_send_message -> erts_queue_proc_message),
-// OTP-29.1.1.
-pub fn erts_send_message(
-    esdp: &ErtsSchedulerData,
-    from: impl Into<arinsal_term::Term>,
-    to: Pid,
-    mut msg: MessageNode,
-) -> Result<(), Error> {
-    msg.set_from(from.into());
-    erts_queue_message_pid(to, msg, esdp.as_normal())
-}
-
-impl Process {
-    /// Send a message directly to this process's own outer queue.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
-    pub fn send_self(&self, mut msg: MessageNode) -> Result<(), Error> {
-        msg.set_from(self.pid().into());
-        self.send_self_node(msg)
-    }
-
-    /// Send an already allocated message node to this process's own outer queue.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_message), OTP-29.1.1.
-    pub fn send_self_node(&self, signal: OwnedSignal<Event>) -> Result<(), Error> {
-        let pid = self.pid();
-        self.set_maybe_self_sigs();
-        self.push_routed_node(self.proc_state(), || signal_buffer_slot(pid.into()), signal)
-            .map_err(|_| Error::NoProcess)?;
-        Ok(())
-    }
 }
 impl crate::CP<'_> {
     /// Remove sender buffers and publish the private on-heap mode with MSGQ held.
@@ -286,28 +218,12 @@ impl crate::CP<'_> {
 }
 
 impl Scheduler {
-    /// Queue a message from one logical sender.
-    pub fn send(
-        &self,
-        from: impl Into<arinsal_term::Term>,
-        to: Pid,
-        mut msg: MessageNode,
-    ) -> Result<(), Error> {
-        msg.set_from(from.into());
-        erts_queue_message_pid(to, msg, None)
-    }
-
     /// Queue a system reply to a process retained by a scheduler or an auxiliary thread.
     // Port of erts/emulator/beam/erl_message.c (erts_queue_message), OTP-29.1.1.
     pub fn erts_queue_system_message(&self, process: &ProcRef, mut message: MessageNode) {
         let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
         message.set_from(from);
-        process.erts_queue_proc_message(0, from, message, None);
-    }
-
-    /// [`Self::send`] of a message node the sender allocated.
-    pub fn send_node(&self, to: Pid, signal: OwnedSignal<Event>) -> Result<(), Error> {
-        erts_queue_message_pid(to, signal, None)
+        process.erts_queue_proc_message(0, from, message, None, None);
     }
 
     /// Queue a message from a port or system sender on the process its lookup found.
@@ -318,7 +234,7 @@ impl Scheduler {
         receiver_locks: ErtsProcLocks,
         mut message: OwnedSignal<Event>,
     ) {
-        receiver.erts_queue_proc_message(receiver_locks, message.from(), message, None);
+        receiver.erts_queue_proc_message(receiver_locks, message.from(), message, None, None);
     }
 
     /// Queue an external message. The ordering term is valid only during the enqueue.
@@ -329,11 +245,23 @@ impl Scheduler {
         from: arinsal_term::Term,
         message: OwnedSignal<Event>,
     ) {
-        if process
-            .push_dist_message(process.proc_state(), from, message)
-            .is_some()
+        let mut messages = ErtsSignalRun::new(message, 1);
+        if !from.is_pid()
+            && from.classify() == arinsal_term::TermKind::Pid
+            && process.erts_proc_sig_queue_try_enqueue_to_buffer(from, 0, &mut messages)
         {
-            process.erts_proc_notify_new_message(0);
+            return;
         }
+        let mut msgq = process.lock_msgq();
+        let state = process.proc_state().load(Ordering::Acquire);
+        if state & psflg::EXITING != 0 {
+            drop(msgq);
+            return;
+        }
+
+        process.maybe_install_buffers_locked(state);
+        process.link_message(process.sig_inq(&mut msgq), &mut messages, state);
+        drop(msgq);
+        process.erts_proc_notify_new_message(0);
     }
 }

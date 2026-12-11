@@ -16,7 +16,6 @@
 typedef struct {
     ErlDrvPort port;
     ErlDrvTermData stash;
-    ErlDrvMonitor monitor;
     int exits;
 } State;
 
@@ -316,17 +315,41 @@ static void op_terms(ErlDrvPort port, State *st) {
 static void op_monitor(ErlDrvPort port, State *st, int mode) {
     ErlDrvTermData caller = driver_caller(port);
     if (mode == 1) {
+        /* ErtsORefThing on the supported 64-bit targets. */
+        const size_t ref_bytes = 3 * sizeof(ErlDrvUInt64);
         ErlDrvMonitor m, m2;
+        ErlDrvMonitor before, before2;
+        memset(&before, 0x55, sizeof(before));
+        memset(&before2, 0xaa, sizeof(before2));
+        m = before;
+        m2 = before2;
         int rc = driver_monitor_process(port, caller, &m);
         int rc2 = driver_monitor_process(port, caller, &m2);
-        say("monitor=%d,%d;same_process=%d;", rc, rc2,
-            driver_get_monitored_process(port, &m) == caller);
-        say("cmp_self=%d;cmp_other=%d;", driver_compare_monitors(&m, &m),
-            driver_compare_monitors(&m, &m2) != 0);
-        say("nil_unknown=%d;",
-            driver_get_monitored_process(port, &(ErlDrvMonitor){{0}}) == driver_mk_term_nil());
-        st->monitor = m2;
-        say("demonitor_second=%d;", driver_demonitor_process(port, &m2));
+        say("monitor=%d,%d;", rc, rc2);
+        if (rc != 0 || rc2 != 0) {
+            say("unchanged=%d,%d;", memcmp(&m, &before, sizeof(m)) == 0,
+                memcmp(&m2, &before2, sizeof(m2)) == 0);
+            return;
+        }
+
+        ErlDrvUInt64 header;
+        memcpy(&header, m.data, sizeof(header));
+        say("ref_header=%d;tails_untouched=%d,%d;", header == 0x90,
+            memcmp(m.data + ref_bytes, before.data + ref_bytes, sizeof(m) - ref_bytes) == 0,
+            memcmp(m2.data + ref_bytes, before2.data + ref_bytes, sizeof(m2) - ref_bytes) == 0);
+        ErlDrvMonitor copy = m;
+        copy.data[ref_bytes] ^= 0xff;
+        say("same_process=%d,%d;", driver_get_monitored_process(port, &copy) == caller,
+            driver_get_monitored_process(port, &m2) == caller);
+        int cmp = driver_compare_monitors(&m, &m2);
+        int bytes_cmp = memcmp(m.data, m2.data, ref_bytes);
+        say("cmp_self=%d;cmp_copy=%d;cmp_other=%d;cmp_ref_bytes=%d;",
+            driver_compare_monitors(&m, &m), driver_compare_monitors(&m, &copy),
+            cmp != 0, (cmp > 0) - (cmp < 0) == (bytes_cmp > 0) - (bytes_cmp < 0));
+        copy = m2;
+        copy.data[ref_bytes] ^= 0xff;
+        say("demonitor_second=%d;", driver_demonitor_process(port, &copy));
+        say("nil_unknown=%d;", driver_get_monitored_process(port, &m2) == driver_mk_term_nil());
         say("demonitor_again=%d;", driver_demonitor_process(port, &m2));
     } else if (mode == 2) {
         ErlDrvMonitor m;

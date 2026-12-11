@@ -13,14 +13,21 @@ fn call_nif_stub_layout() {
         BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_ASM_NFUNC_SIZE, FUNC_INFO_BYTES, NIF_STUB_CODE_BYTES,
     };
     use arinsal_beamasm::module::beamasm_emit_call_nif;
-    use arinsal_term::{Term, atoms};
-    let mfa = (
-        Term::atom(atoms::ERLANG).word(),
-        Term::atom(atoms::APPLY).word(),
-        3,
-    );
+    use arinsal_term::{ErtsCodeInfo, ErtsCodeMfa, Term, atoms};
+    use std::sync::atomic::AtomicUsize;
+
+    let mfa = ErtsCodeMfa {
+        module: Term::atom(atoms::ERLANG),
+        function: Term::atom(atoms::APPLY),
+        arity: 3,
+    };
+    let info = ErtsCodeInfo {
+        u: AtomicUsize::new(0),
+        gen_bp: AtomicUsize::new(0),
+        mfa,
+    };
     let mut buf = [0u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES];
-    beamasm_emit_call_nif(mfa, 0xaaaa_0000, 0xbbbb_0000, 0xcccc_0000, ga(), &mut buf);
+    beamasm_emit_call_nif(&info, 0xaaaa_0000, 0xbbbb_0000, 0xcccc_0000, ga(), &mut buf);
     let word = |offset: usize| u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
     let insn = |offset: usize| u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
     // ErtsCodeInfo: flag word clear, MFA at 16/24/32.
@@ -28,7 +35,11 @@ fn call_nif_stub_layout() {
     assert_eq!(insn(4), 0);
     assert_eq!(
         (word(16), word(24), word(32)),
-        (mfa.0, mfa.1, u64::from(mfa.2))
+        (
+            mfa.module.tagged_word(),
+            mfa.function.tagged_word(),
+            mfa.arity as u64
+        )
     );
     let code = FUNC_INFO_BYTES;
     // Trampoline: `str x30, [x20, #-8]!`, `b next`, `udf #0xB1F`.

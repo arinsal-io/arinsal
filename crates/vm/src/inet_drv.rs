@@ -472,9 +472,8 @@ mod entry {
     pub(super) extern "C" fn tcp_inet_process_exit(data: DrvData, monitor: *mut ErlDrvMonitor) {
         let sock = sock_of(data);
         let port = sock.inet.port();
-        let monitor = crate::drv::mem::deref(monitor.cast_const())
-            .expect("process_exit passes its monitor")
-            .id();
+        let monitor =
+            crate::drv::mem::deref(monitor.cast_const()).expect("process_exit passes its monitor");
         super::tcp_inet_process_exit(port, sock, monitor);
     }
 }
@@ -1211,9 +1210,12 @@ fn accept_socket(
     let timeout = u32::from_be_bytes(data[0..4].try_into().unwrap());
     match state {
         INET_STATE_ACCEPTING => {
-            let Some(monitor) = handle.monitor(caller.data()) else {
+            let mut monitor = ErlDrvMonitor::uninit();
+            if handle.monitor_process(crate::drv::termspec::mk_pid(caller.data()), &mut monitor)
+                != 0
+            {
                 return ctl_xerror("noproc", rbuf, rsize);
-            };
+            }
             // deq_async_w_tmo + enq_old_multi_op: the single acceptor heads the queue with
             // the time its driver timer has left as its multi-timer.
             if let Some(mut old) = deq_async(&mut inner.inet) {
@@ -1248,9 +1250,12 @@ fn accept_socket(
             ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
         }
         INET_STATE_MULTI_ACCEPTING => {
-            let Some(monitor) = handle.monitor(caller.data()) else {
+            let mut monitor = ErlDrvMonitor::uninit();
+            if handle.monitor_process(crate::drv::termspec::mk_pid(caller.data()), &mut monitor)
+                != 0
+            {
                 return ctl_xerror("noproc", rbuf, rsize);
-            };
+            }
             let mut mtd = ptr::null_mut();
             if timeout != INFINITY {
                 mtd = add_multi_timer(
@@ -1266,9 +1271,12 @@ fn accept_socket(
         }
         _ => match sock_accept(inner) {
             Err(err) if err == libc::EAGAIN || err == libc::EWOULDBLOCK => {
-                let Some(monitor) = handle.monitor(caller.data()) else {
+                let mut monitor = ErlDrvMonitor::uninit();
+                if handle.monitor_process(crate::drv::termspec::mk_pid(caller.data()), &mut monitor)
+                    != 0
+                {
                     return ctl_xerror("noproc", rbuf, rsize);
-                };
+                }
                 // A listening socket has no queued op: the queue is never full here.
                 let id = enq_async_w_tmo(
                     handle,
@@ -1298,18 +1306,14 @@ fn accept_socket(
     }
 }
 
-/// `driver_get_monitored_process`: the process a fired driver monitor watched.
-fn monitored_process(handle: Port, monitor: u64) -> Option<Pid> {
-    crate::port::io::monitored_process(&handle, monitor).map(Pid::from_internal)
-}
-
 /// A monitored acceptor exited: a multi-acceptor leaves the queue (the listener returns to
 /// `INET_STATE_LISTENING` once it is empty); the single acceptor's op and timer go.
 // Port of erts/emulator/drivers/common/inet_drv.c:12732 (tcp_inet_process_exit), OTP-29.1.1.
-fn tcp_inet_process_exit(handle: Port, inner: &mut TcpDescriptor, monitor: u64) {
+fn tcp_inet_process_exit(handle: Port, inner: &mut TcpDescriptor, monitor: &ErlDrvMonitor) {
+    let who = handle.monitored_word(monitor);
     let state = inner.inet.state;
     if state & INET_STATE_MULTI_ACCEPTING == INET_STATE_MULTI_ACCEPTING {
-        let Some(who) = monitored_process(handle, monitor) else {
+        let Some(who) = crate::drv::termspec::pid_data(who).map(Pid::from_data) else {
             return;
         };
         let Some(op) = remove_multi_op(inner, who) else {
@@ -2806,7 +2810,7 @@ pub(crate) fn enq_async_w_tmo(
     desc: &mut InetDescriptor,
     req: i32,
     timeout: u32,
-    monitor: Option<u64>,
+    monitor: Option<ErlDrvMonitor>,
 ) -> Option<u16> {
     let id = new_async_id(desc);
     if !desc.oph.is_null() {
@@ -2818,7 +2822,7 @@ pub(crate) fn enq_async_w_tmo(
         caller: Pid::from_data(port.caller()),
         req,
         tmo: InetAsyncTmo { value: timeout },
-        monitor: ErlDrvMonitor::new(monitor.unwrap_or(0)),
+        monitor: monitor.unwrap_or_else(ErlDrvMonitor::uninit),
     });
     let slot = ptr::from_mut(slot);
     desc.oph = slot;
@@ -2906,7 +2910,7 @@ fn enq_multi_op(
     inner: &mut TcpDescriptor,
     caller: Pid,
     timeout: *mut MultiTimerData,
-    monitor: u64,
+    monitor: ErlDrvMonitor,
 ) -> u16 {
     let id = new_async_id(&mut inner.inet);
     enq_old_multi_op(
@@ -2916,7 +2920,7 @@ fn enq_multi_op(
             caller,
             req: REQ_ACCEPT as i32,
             tmo: InetAsyncTmo { mtd: timeout },
-            monitor: ErlDrvMonitor::new(monitor),
+            monitor,
         },
     );
     id as u16
@@ -2964,7 +2968,7 @@ fn remove_multi_op(inner: &mut TcpDescriptor, caller: Pid) -> Option<InetAsyncOp
 /// `driver_demonitor_process` of an op's monitor.
 fn demonitor_op(port: Port, op: &InetAsyncOp) {
     debug_assert_eq!(op.req, REQ_ACCEPT as i32);
-    port.demonitor(op.monitor.id());
+    port.demonitor_process(&op.monitor);
 }
 
 /// Append the caller tag, then send to `desc->caller`, which is then forgotten

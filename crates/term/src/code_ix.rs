@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[allow(unsafe_code)]
 mod raw;
 
 /// `the_active_code_index` (code_ix.c); BeamAsm embeds its address in generated code.

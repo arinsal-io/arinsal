@@ -1,6 +1,7 @@
 //! The generated export, fun and record tables of erts/emulator/beam/erl_code_staged.h.
 //! Port of OTP-29.1.1.
 
+#[allow(unsafe_code)]
 mod raw;
 
 use arinsal_alloc::typed::ErtsAlcType;

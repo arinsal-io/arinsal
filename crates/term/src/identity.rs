@@ -76,10 +76,15 @@ impl Term {
     // Port of erts/emulator/beam/erl_term.h (internal_ref_numbers), OTP-29.1.1.
     #[inline]
     pub(crate) fn internal_ref_numbers(self) -> [u32; 3] {
-        let header = self.header().unwrap();
+        self.internal_ref_numbers_from_header(self.header().unwrap())
+    }
+
+    // Port of erts/emulator/beam/erl_term.h (internal_ref_numbers), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn internal_ref_numbers_from_header(self, header: u64) -> [u32; 3] {
         let one = boxed_word(self, 1);
         if crate::is_magic_ref_thing_with_hdr(header, one) {
-            return self.magic_ref_numbers().unwrap();
+            return crate::raw::magic_bin::thing_block(one).ref_numbers();
         }
         let two = boxed_word(self, 2);
         [(one >> 32) as u32, two as u32, (two >> 32) as u32]

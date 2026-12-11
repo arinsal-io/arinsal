@@ -950,7 +950,7 @@ fn handle_rpc(
                         }
                         msg
                     });
-                crate::erts_queue_proc_message(esdp, &sender, rp.proc_ref(), 0, msg);
+                crate::erts_queue_proc_message(esdp, &sender, rp.proc_ref(), 0, msg, None);
             });
         });
     }

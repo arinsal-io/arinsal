@@ -14,40 +14,40 @@ pub use arinsal_term::ErtsCodeMfa;
 /// `erlang:load_nif/2`, passed to `raise_exception_shared` when the loader returns an error.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:1033-1060, OTP-29.1.1.
 pub(crate) static LOAD_NIF_MFA: ErtsCodeMfa = ErtsCodeMfa {
-    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-    function: arinsal_term::Term::atom(arinsal_term::atoms::LOAD_NIF).word(),
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::LOAD_NIF),
     arity: 2,
 };
 
 /// `erlang:call_on_load_function/1`, raised when the module has no on_load code.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:1013 (emit_i_call_on_load_function), OTP-29.1.1.
 pub(crate) static CALL_ON_LOAD_MFA: ErtsCodeMfa = ErtsCodeMfa {
-    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-    function: arinsal_term::Term::atom(arinsal_term::atoms::CALL_ON_LOAD_FUNCTION).word(),
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::CALL_ON_LOAD_FUNCTION),
     arity: 1,
 };
 
 /// Static BIF descriptor stored by `emit_int_div_rem_body_shared` before calling its helper.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:740-875, OTP-29.1.1.
 pub static ERLANG_DIV_MFA: ErtsCodeMfa = ErtsCodeMfa {
-    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-    function: arinsal_term::Term::atom(arinsal_term::atoms::DIV).word(),
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::DIV),
     arity: 2,
 };
 
 /// Static BIF descriptor for the remainder instructions.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:740-875, OTP-29.1.1.
 pub static ERLANG_REM_MFA: ErtsCodeMfa = ErtsCodeMfa {
-    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-    function: arinsal_term::Term::atom(arinsal_term::atoms::REM).word(),
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::REM),
     arity: 2,
 };
 
 macro_rules! erlang_mfa {
     ($vis:vis $name:ident, $function:ident, $arity:literal) => {
         $vis static $name: ErtsCodeMfa = ErtsCodeMfa {
-            module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-            function: arinsal_term::Term::atom(arinsal_term::atoms::$function).word(),
+            module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+            function: arinsal_term::Term::atom(arinsal_term::atoms::$function),
             arity: $arity,
         };
     };
@@ -114,10 +114,9 @@ pub fn static_bif_mfa(info: u64) -> Option<(arinsal_term::Atom, arinsal_term::At
     // SAFETY: the JIT passes only live ErtsCodeMfa addresses from export, arithmetic, and
     // guard callsites, matching handle_error's bif_mfa pointer contract.
     let mfa = unsafe { (info as *const ErtsCodeMfa).read() };
-    let atom = |word: u64| (word & 0x3f == 0x0b).then_some(arinsal_term::Atom((word >> 6) as u32));
     Some((
-        atom(mfa.module)?,
-        atom(mfa.function)?,
+        mfa.module.as_atom()?,
+        mfa.function.as_atom()?,
         u8::try_from(mfa.arity).ok()?,
     ))
 }
@@ -190,7 +189,7 @@ impl BeamModuleAssembler {
         });
         emit_leave_runtime(&mut self.code, 1, Update::NONE);
         self.code.cbnz(Gpr::x(0), next);
-        self.branch_error_with_mfa(std::ptr::from_ref(&CALL_ON_LOAD_MFA) as usize);
+        self.branch_error_with_mfa(&CALL_ON_LOAD_MFA);
         self.code.bind(next);
         // erlang_call(ARG1).
         self.code.emit(|e| e.blr(Gpr::x(0)));
@@ -206,7 +205,7 @@ impl BeamModuleAssembler {
     ) {
         self.code.adr(Gpr::x(1), instruction);
         self.code
-            .emit(|e| e.mov_const(Gpr::x(3), mfa as *const ErtsCodeMfa as u64));
+            .ldr_literal(Gpr::x(3), std::ptr::from_ref(mfa) as u64);
         self.fragment_branch(self.ga(GlobalLabels::RaiseExceptionShared))
     }
 

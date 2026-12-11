@@ -1159,31 +1159,31 @@ impl BeamModuleAssembler {
     /// Emits a loose equality guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_eq), OTP-29.1.1.
     pub fn emit_is_eq(&mut self, fail: ArgLabel, x: ArgSource, y: ArgSource) {
-        self.emit_is_eq_shared(x.into(), y.into(), fail.get())
+        self.emit_is_eq_shared(fail, x, y)
     }
 
     /// Emits a loose inequality guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ne), OTP-29.1.1.
     pub fn emit_is_ne(&mut self, fail: ArgLabel, x: ArgSource, y: ArgSource) {
-        self.emit_is_ne_shared(x.into(), y.into(), fail.get())
+        self.emit_is_ne_shared(fail, x, y)
     }
 
     /// Emits a less-than guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_lt), OTP-29.1.1.
     pub fn emit_is_lt(&mut self, fail: ArgLabel, lhs: ArgSource, rhs: ArgSource) {
-        self.emit_is_lt_shared(lhs.into(), rhs.into(), fail.get())
+        self.emit_is_lt_shared(fail, lhs, rhs)
     }
 
     /// Emits a greater-or-equal guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ge), OTP-29.1.1.
     pub fn emit_is_ge(&mut self, fail: ArgLabel, lhs: ArgSource, rhs: ArgSource) {
-        self.emit_is_ge_shared(lhs.into(), rhs.into(), fail.get())
+        self.emit_is_ge_shared(fail, lhs, rhs)
     }
 
     /// Emits `is_int_ge`: fails unless the source is an integer not below `min`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_ge), OTP-29.1.1.
     pub fn emit_is_int_ge(&mut self, fail: ArgLabel, src: ArgRegister, min: ArgConstant) {
-        self.emit_is_int_ge_shared(src.into(), min.into(), fail.get())
+        self.emit_is_int_ge_shared(fail, src, min)
     }
 
     /// Emits `is_int_in_range`: fails unless the source is a small integer in `min..=max`.
@@ -1195,7 +1195,7 @@ impl BeamModuleAssembler {
         min: ArgConstant,
         max: ArgConstant,
     ) {
-        self.emit_is_int_in_range_shared(src.into(), min.into(), max.into(), fail.get())
+        self.emit_is_int_in_range_shared(fail, src, min, max)
     }
 
     /// Emits the inclusive range guard, with distinct exits below and above the bounds.
@@ -1295,26 +1295,25 @@ impl BeamModuleAssembler {
         self.mov_arg_to_reg(ARG3, b.into());
         let fail1 = self.resolve_beam_label(fail1);
         let fail2 = self.resolve_beam_label(fail2);
-        self.code.emit(|e| {
-            e.and_imm(TMP1, source, TAG_IMMED1_MASK)?;
-            e.cmp_imm(TMP1, TAG_IMMED1_MASK as u16, false)
-        });
-        self.code.b_cond(Cond::Ne, generic);
-        self.code.emit(|e| e.cmp_reg(source, ARG2, Shift::Lsl, 0));
-        self.code.b_cond(Cond::Lt, fail1);
-        self.code.emit(|e| e.cmp_reg(ARG3, source, Shift::Lsl, 0));
-        self.code.b_cond(Cond::Ge, fail2);
-        self.code.b(next);
+        self.preserve_cache(&[TMP1], |this| {
+            this.code.emit(|e| {
+                e.and_imm(TMP1, source, TAG_IMMED1_MASK)?;
+                e.cmp_imm(TMP1, TAG_IMMED1_MASK as u16, false)
+            });
+            this.code.b_cond(Cond::Ne, generic);
+            this.code.emit(|e| e.cmp_reg(source, ARG2, Shift::Lsl, 0));
+            this.code.b_cond(Cond::Lt, fail1);
+            this.code.emit(|e| e.cmp_reg(ARG3, source, Shift::Lsl, 0));
+            this.code.b_cond(Cond::Ge, fail2);
+            this.code.b(next);
 
-        self.code.bind(generic);
-        if source != ARG1 {
-            self.code.emit(|e| e.mov_reg(ARG1, source));
-        }
-        self.fragment_call(self.ga(GlobalLabels::IsGeLtShared));
-        self.code.b_cond(Cond::Lt, fail1);
-        self.code.b_cond(Cond::Gt, fail2);
-        // The compound comparison may clobber cached values in argument registers.
-        self.code.bind(next);
+            this.code.bind(generic);
+            this.mov_var(ARG1, source);
+            this.fragment_call(this.ga(GlobalLabels::IsGeLtShared));
+            this.code.b_cond(Cond::Lt, fail1);
+            this.code.b_cond(Cond::Gt, fail2);
+            this.code.bind(next);
+        });
     }
 
     /// Emits `is_ge_ge`: `Src >= A` or fail to `fail1`, then `Src >= B` or fail to `fail2`.
@@ -1329,8 +1328,8 @@ impl BeamModuleAssembler {
         b: ArgConstant,
     ) {
         if !self.always_small(src.into()) {
-            self.emit_is_ge_shared(src.into(), a.into(), fail1.get());
-            self.emit_is_ge_shared(src.into(), b.into(), fail2.get());
+            self.emit_is_ge(fail1, src.into(), a.into());
+            self.emit_is_ge(fail2, src.into(), b.into());
             return;
         }
         let source = self.source_reg_into(src.into(), ARG1);
@@ -1521,7 +1520,7 @@ impl BeamModuleAssembler {
         tuple: ArgSource,
         destination: ArgRegister,
     ) {
-        self.emit_bif_element_shared(fail.get(), pos.into(), tuple.into(), destination.into())
+        self.emit_bif_element_shared(fail, pos, tuple, destination)
     }
 
     /// Emits `hd/1`.
@@ -1894,8 +1893,7 @@ impl BeamModuleAssembler {
         } else {
             let dst3 = self.pair_destination(ArgXRegister::new(live + 2).into(), src);
             self.mov_var(dst3.reg, src);
-            self.flush_vars(dst1, dst2);
-            self.flush_var(dst3);
+            self.flush_three_vars(dst1, dst2, dst3);
         }
     }
 
@@ -1931,13 +1929,13 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1073-1077 (emit_bif_min),
     // OTP-29.1.1.
     pub fn emit_bif_min(&mut self, lhs: ArgSource, rhs: ArgSource, destination: ArgRegister) {
-        self.emit_bif_min_max(Cond::Gt, lhs.into(), rhs.into(), destination.into())
+        self.emit_bif_min_max(Cond::Gt, lhs, rhs, destination)
     }
 
     /// Emits `max/2`.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1067-1071 (emit_bif_max),
     // OTP-29.1.1.
     pub fn emit_bif_max(&mut self, lhs: ArgSource, rhs: ArgSource, destination: ArgRegister) {
-        self.emit_bif_min_max(Cond::Lt, lhs.into(), rhs.into(), destination.into())
+        self.emit_bif_min_max(Cond::Lt, lhs, rhs, destination)
     }
 }

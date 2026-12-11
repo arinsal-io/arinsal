@@ -341,10 +341,10 @@ pub(crate) fn print_process_info(
     }
 
     // "Display the initial function name"
-    let print_mfa = |to: &mut dyn Write, module: u64, function: u64, arity: usize| {
-        print_t(to, crate::native_hooks::from_raw(module));
+    let print_mfa = |to: &mut dyn Write, module, function, arity| {
+        print_t(to, module);
         erts_printf_buf(to, b":");
-        print_t(to, crate::native_hooks::from_raw(function));
+        print_t(to, function);
         erts_println!(to, "/{arity}");
     };
     let initial = process.initial_mfa();

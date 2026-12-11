@@ -24,7 +24,7 @@ pub(crate) extern "C" fn erts_internal_spawn_system_process_3(
     crate::native_hooks::from_raw(
         match erl_create_process(p, module, function, args, &mut so) {
             Ok(pid) => pid.word(),
-            Err(error) => bif_error(c_p, CreateError::into_freason(error)),
+            Err(error) => bif_error(c_p, CreateError::into_freason(error)).tagged_word(),
         },
     )
 }

@@ -386,9 +386,7 @@ fn schedule_locked(
         reg,
         (instr, direct_fp, indirect_fp),
         (
-            module.unwrap_or_else(|| {
-                crate::native_hooks::from_raw(crate::natives::raw::code_mfa(mfa as usize).module)
-            }),
+            module.unwrap_or_else(|| crate::natives::raw::code_mfa(mfa as usize).module),
             func_name,
         ),
         argv,
@@ -495,8 +493,8 @@ fn static_schedule_dirty_nif(
         env,
         fp,
         0,
-        Some(crate::native_hooks::from_raw(mfa.module)),
-        crate::native_hooks::from_raw(mfa.function),
+        Some(mfa.module),
+        mfa.function,
         (argv, argc.max(0) as usize),
         Some(dirty_psflg),
     )
@@ -668,7 +666,7 @@ pub(crate) fn erts_call_dirty_nif<'p>(
             Some((
                 dirty_nif_exception as *const () as usize,
                 arinsal_term::atoms::DIRTY_NIF_EXCEPTION,
-                crate::native_hooks::from_raw(abi.exc.fvalue),
+                abi.exc.fvalue,
             ))
         } else if !result.is_non_value() {
             Some((
@@ -882,7 +880,7 @@ pub(crate) fn get_func_ix(
     function: arinsal_term::Atom,
     arity: u8,
 ) -> Option<usize> {
-    let function = Term::atom(function).tagged_word();
+    let function = Term::atom(function);
     let functions = crate::code_ix::raw::code_header_functions(code_hdr);
     functions[..functions.len() - 1].iter().position(|&ci| {
         let mfa = crate::natives::raw::code_info(ci).mfa;
@@ -1201,7 +1199,7 @@ pub(crate) fn erts_load_nif(process: *mut Process, i: usize, path: Term, info: T
     let entry = crate::module::erts_get_module(function_module, ix)
         .expect("load_nif caller is in the active code index");
     let caller = function_module.to_owned();
-    let mod_atom = crate::native_hooks::from_raw(function.module);
+    let mod_atom = function.module;
     let old = entry.old();
     if old.is_some_and(|old| old.contains_code(pc)) {
         return load_nif_error(

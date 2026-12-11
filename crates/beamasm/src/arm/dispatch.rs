@@ -8,7 +8,6 @@
 use arinsal_a64::{
     buf::{CodeBuffer, Label},
     enc::{Cond, Gpr, Shift, Shifted, VecReg},
-    exec::ExecError,
 };
 
 use super::beam_asm::SUPER_TMP;
@@ -35,7 +34,7 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp (the emit_* list of
     // BeamGlobalAssembler::BeamGlobalAssembler) and erts/emulator/beam/jit/arm/instr_bif.cpp:
     // 378-471, OTP-29.1.1.
-    pub(super) fn emit_dispatch_fragments(&mut self) -> Result<(), ExecError> {
+    pub(super) fn emit_dispatch_fragments(&mut self) {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let garbage_collect = self.label(GlobalLabels::GarbageCollect);
@@ -97,7 +96,6 @@ impl BeamGlobalAssembler {
         emit_handle_element_error_shared(&mut self.code, raise_exception);
         self.bind(GlobalLabels::BifExportTrap);
         emit_bif_export_trap(&mut self.code);
-        Ok(())
     }
 
     /// `beam_bif_export_trap`: where `ERTS_BIF_PREP_TRAP` leaves `c_p->i`. Entered on
@@ -496,8 +494,8 @@ fn emit_apply_fun_fragment(code: &mut CodeBuffer, raise_exception: Label) {
     const ARG4: Gpr = Gpr::x(3);
     const ARG5: Gpr = Gpr::x(4);
     static APPLY_MFA: ErtsCodeMfa = ErtsCodeMfa {
-        module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-        function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
+        module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG),
+        function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY),
         arity: 2,
     };
 

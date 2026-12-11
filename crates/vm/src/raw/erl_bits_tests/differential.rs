@@ -557,6 +557,33 @@ fn unsigned_widths_bignums_and_errors() {
 }
 
 #[test]
+fn matching_short_fields_of_refc_bitstrings_copies_to_the_heap() {
+    let reference = RefErl::shared().expect("OTP 29.1.1 reference");
+    let expected = reference
+        .eval(
+            "B = binary:copy(<<171>>, 128), <<_:1011, M:13/bitstring>> = B, \
+             {M, erts_debug:flat_size(M)}",
+        )
+        .expect("reference short bitstring and heap size");
+    let mut process = process_with_heap(16_384);
+    let mut heap = VecHeap::new();
+    let source = TermBuilder::new(&mut heap).binary(&[0xab; 128]);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
+    assert!(context.skip(1011));
+    for field in [
+        context.get_tail(&mut heap).unwrap(),
+        context.get_binary(13, &mut heap).unwrap().unwrap(),
+    ] {
+        let value = arinsal_term::to_owned(field).unwrap();
+        let words = arinsal_term::size_object(field) as i64;
+        similar_asserts::assert_eq!(
+            OwnedTerm::Tuple(vec![value, OwnedTerm::Int(words)]),
+            expected
+        );
+    }
+}
+
+#[test]
 fn matching_binary_tail_utf_and_float_rounding() {
     let Ok(reference) = RefErl::shared() else {
         eprintln!("skipping: erl is unavailable");

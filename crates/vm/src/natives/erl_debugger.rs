@@ -19,7 +19,7 @@ mod raw;
 pub(crate) use raw::erts_init_debugger;
 
 fn undef_without_debugger(c_p: *mut ProcessHeader) -> Option<u64> {
-    (!crate::trace_bp::debugger_supported()).then(|| bif_error(c_p, exc::EXC_UNDEF))
+    (!crate::trace_bp::debugger_supported()).then(|| bif_error(c_p, exc::EXC_UNDEF).tagged_word())
 }
 
 /// `erl_debugger:supported/0` reads the debugger build capability.
@@ -541,7 +541,10 @@ fn breakpoints(p: &mut crate::CP<'_>, module_term: Term, function: Option<(Term,
     let num_functions = crate::code_ix::raw::code_header_num_functions(code_hdr);
     let function_of = |fun_idx: usize| {
         let mfa = crate::code_ix::raw::code_header_function_mfa(code_hdr, fun_idx);
-        (Term::from_immed_word(mfa.function), mfa.arity as i64)
+        (
+            mfa.function.is_immed().then_some(mfa.function),
+            mfa.arity as i64,
+        )
     };
     if let Some((func_term, _, arity_term, arity)) = function {
         let Some(fun_idx) =
@@ -891,8 +894,8 @@ fn fun_info_term(p: &mut crate::CP<'_>, fi: &crate::beam_ranges::FunctionInfo) -
         return crate::atom_cache::put("unknown function");
     }
     let mfa = fi.mfa();
-    let module = Term::from_immed_word(mfa.module).expect("mfa module atom");
-    let function = Term::from_immed_word(mfa.function).expect("mfa function atom");
+    let module = mfa.module;
+    let function = mfa.function;
     let arity = Term::make_small(mfa.arity as i64);
     let line = if fi.loc() == crate::beam_ranges::LINE_INVALID_LOCATION {
         Term::atom(atoms::UNDEFINED)

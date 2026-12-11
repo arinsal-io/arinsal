@@ -51,7 +51,7 @@ pub(crate) extern "C" fn db_set_trace_control_word_1(
     let [new] = bif_args::<1>(reg);
     crate::native_hooks::from_raw(match db_set_trace_control_word(new) {
         Some(old) => crate::native_hooks::raw(old),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -66,7 +66,7 @@ pub(crate) extern "C" fn db_set_trace_control_word_fake_1(
     crate::native_hooks::from_raw(
         match arinsal_arith::big::term_to_uint(new).and_then(|value| u32::try_from(value).ok()) {
             Some(_) => crate::native_hooks::raw(db_get_trace_control_word()),
-            None => bif_badarg(c_p),
+            None => bif_badarg(c_p).tagged_word(),
         },
     )
 }
@@ -85,7 +85,7 @@ pub(crate) extern "C" fn db_length_1(
         list = cons.tail();
     }
     if list != Term::NIL {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     crate::native_hooks::from_raw(crate::native_hooks::raw(
         Term::small(count).expect("a list length is a small"),

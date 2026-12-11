@@ -30,26 +30,24 @@ pub(crate) fn error_info_term(options: Term) -> Option<Term> {
 // Port of erts/emulator/beam/beam_common.c:1148-1178 (`raw_raise`), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn raw_raise(
-    trace_raw: u64,
-    class_raw: u64,
-    value_raw: u64,
+    trace: Term,
+    class: Term,
+    value: Term,
     header: *mut arinsal_beamasm::ProcessHeader,
 ) -> i32 {
     let p = &mut crate::CP::bif_p(header);
-    let class_term = crate::native_hooks::from_raw(class_raw);
-    let class = match class_term.as_atom() {
+    let class = match class.as_atom() {
         Some(atom) if atom == arinsal_term::atoms::ERROR => arinsal_term::exc::Class::Error,
         Some(atom) if atom == arinsal_term::atoms::EXIT => arinsal_term::exc::Class::Exit,
         Some(atom) if atom == arinsal_term::atoms::THROW => arinsal_term::exc::Class::Throw,
         _ => return 1,
     };
-    let trace = crate::native_hooks::from_raw(trace_raw);
     // `get_freason_ptr_from_exc` updates saved traces and tolerates NIL through its dummy word.
     crate::stacktrace::set_raw_class(p, trace, class);
     p.heap_mut().abi.exc.freason =
         crate::stacktrace::class_to_freason(Some(class)) & !arinsal_beamasm::exc::EXF_SAVETRACE;
-    p.heap_mut().abi.exc.fvalue = value_raw;
-    p.heap_mut().abi.ftrace = trace_raw;
+    p.heap_mut().abi.exc.fvalue = value;
+    p.heap_mut().abi.ftrace = trace;
     0
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::RawRaiseFn = raw_raise;
@@ -59,11 +57,10 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::RawRaiseFn = raw_raise;
 #[unsafe(no_mangle)]
 pub extern "C" fn build_stacktrace(
     header: *mut arinsal_beamasm::ProcessHeader,
-    trace_raw: u64,
-) -> u64 {
+    trace: Term,
+) -> Term {
     let p = &mut crate::CP::bif_p(header);
-    let trace = crate::native_hooks::from_raw(trace_raw);
-    crate::native_hooks::raw(stacktrace::build_stacktrace(p, trace))
+    stacktrace::build_stacktrace(p, trace)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BuildStacktraceFn = build_stacktrace;
 

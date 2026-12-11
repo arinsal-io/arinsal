@@ -1,9 +1,9 @@
 //! Read-only HAMT traversal and the shared term-level bulk constructor.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 use crate::raw::{
-    Cons, boxed_word, flatmap_view, hashmap_iterator_init, hashmap_iterator_next, produce_heap,
+    Cons, HashMapNode, Tuple, boxed_header, boxed_word, flatmap_view, hashmap_iterator_init,
+    hashmap_iterator_next, produce_heap,
 };
-pub(crate) use crate::raw::{boxed_object_words, boxed_term_range};
 use crate::stack::WStack;
 use crate::{
     Header, HeapAlloc, MAP_HEADER_TAG_HAMT_HEAD_ARRAY, MAP_HEADER_TAG_HAMT_HEAD_BITMAP,
@@ -57,7 +57,8 @@ pub(crate) fn with_flatmap_arrays<R>(
     body: impl for<'a> FnOnce(&'a [u64], &'a [u64]) -> R,
 ) -> Option<R> {
     let view = flatmap_view(&map)?;
-    Some(view.with_arrays(body))
+    let (keys, values) = view.arrays();
+    Some(body(keys, values))
 }
 
 impl Iterator for PairIter {
@@ -101,23 +102,20 @@ pub(crate) fn pairs(map: Term) -> Vec<(Term, Term)> {
     result
 }
 
-/// Return the direct child terms of an OTP-layout hashmap node in storage order.
+/// Return the direct children of a hashmap node or tuple in storage order.
 ///
 /// Flatmaps have no HAMT children and return `None`.
 pub fn hashmap_node_children(node: Term) -> Option<Vec<Term>> {
-    let is_map_node = node.is_hashmap();
-    let is_collision = node
-        .header()
-        .is_some_and(|header| header & 63 == crate::ARITY);
-    if !is_map_node && !is_collision {
-        return None;
+    let header = Header::from_bits(boxed_header(node)?);
+    match header.thing_subtag() {
+        // Port of erts/emulator/beam/copy.c (size_object_x, ARITYVAL_SUBTAG), OTP-29.1.1.
+        crate::ARITY => Some(Tuple::from_header(node, header).elements().collect()),
+        // Port of erts/emulator/beam/erl_map.c (erts_internal_map_hashmap_children_1), OTP-29.1.1.
+        crate::MAP if header.map_kind() != crate::MAP_HEADER_TAG_FLATMAP_HEAD => {
+            Some(HashMapNode::from_header(node, header).children().collect())
+        }
+        _ => None,
     }
-    Some(
-        crate::MapNodeChildren::new(node)
-            .expect("validated HAMT node or collision tuple")
-            .rev()
-            .collect(),
-    )
 }
 
 /// Return the stored flatmap keys in their tuple order.
@@ -547,11 +545,11 @@ pub fn hashmap_from_ks_and_vs_extra_with_random<H: HeapAlloc + ?Sized>(
     random: &mut impl FnMut() -> u32,
 ) -> Option<Term> {
     debug_assert_eq!(ks.len(), vs.len());
+    let size = ks.len() + usize::from(extra.is_some());
+    // erl_map.c (erts_hashmap_from_ks_and_vs_extra) receives only large inputs.
+    debug_assert!(size > 32);
     let pairs = ks.iter().copied().zip(vs.iter().copied()).chain(extra);
-    let mut hxns = hashmap_leaves(
-        ExactPairs(pairs, ks.len() + usize::from(extra.is_some())),
-        heap,
-    );
+    let mut hxns = hashmap_leaves(ExactPairs(pairs, size), heap);
     hashmap_from_unsorted_array_with_random(&mut hxns, reject_dupkeys, heap, random)
 }
 
@@ -591,8 +589,8 @@ impl<I: Iterator<Item = (Term, Term)>> Iterator for ExactPairs<I> {
 }
 impl<I: Iterator<Item = (Term, Term)>> ExactSizeIterator for ExactPairs<I> {}
 
-/// Construct an OTP-layout HAMT from distinct pairs; callers handle duplicate keys.
-/// This is the shared bulk-construction entry point for `arinsal_maps`.
+/// Construct an OTP-layout HAMT from nonempty distinct pairs.
+/// Like `hashmap_from_unsorted_array`, this builds a trie even below the flatmap limit.
 pub fn build_hamt_from_unique<H: HeapAlloc + ?Sized>(
     entries: &[(Term, Term)],
     heap: &mut H,

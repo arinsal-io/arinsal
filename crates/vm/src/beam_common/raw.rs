@@ -331,7 +331,7 @@ pub extern "C" fn erts_gc_update_map_exact(
     let mut map = registers.x_reg_array[live];
     if !map.is_flatmap() {
         if !map.is_hashmap_head() {
-            return set_map_error(p, MapError::Badmap(map));
+            return set_map_error(p, MapError::Badmap(map)).tagged_word();
         }
         let stack = p.heap().abi.stop;
         let mut heap = ProcessHeapHandle(p.heap_mut());
@@ -341,7 +341,7 @@ pub extern "C" fn erts_gc_update_map_exact(
             // SAFETY: we checked the HAMT head tag, and a successful update preserves it.
             match unsafe { erts_hashmap_insert(map, key, value, true, &mut heap) } {
                 Ok(updated) => map = updated,
-                Err(error) => return set_map_error(p, error),
+                Err(error) => return set_map_error(p, error).tagged_word(),
             }
         }
         return raw(map);
@@ -351,7 +351,7 @@ pub extern "C" fn erts_gc_update_map_exact(
     let num_old = unsafe { map.raw_ptr().add(1).read() as usize };
     if num_old == 0 {
         let key = term(get_term(data, 0, reg, p.heap().abi.stop));
-        return set_map_error(p, MapError::Badkey(key));
+        return set_map_error(p, MapError::Badkey(key)).tagged_word();
     }
     let need = num_old + MAP_HEADER_FLATMAP_SZ;
     if p.heap().words_left() < need {
@@ -400,7 +400,7 @@ pub extern "C" fn erts_gc_update_map_exact(
                 new_key = term(get_term(data, next, reg, stack));
             }
         }
-        set_map_error(p, MapError::Badkey(new_key))
+        set_map_error(p, MapError::Badkey(new_key)).tagged_word()
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =

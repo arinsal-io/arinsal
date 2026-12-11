@@ -5,7 +5,6 @@
 use arinsal_a64::{
     buf::CodeBuffer,
     enc::{Cond, Gpr},
-    exec::ExecError,
 };
 
 use crate::{
@@ -39,7 +38,7 @@ const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
 impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3044 (emit_raise_shared) and
     // beam_asm_global.cpp:300-329 (emit_raise_exception, emit_raise_exception_shared), OTP-29.1.1.
-    pub(super) fn emit_raise_fragments(&mut self) -> Result<(), ExecError> {
+    pub(super) fn emit_raise_fragments(&mut self) {
         let raise = self.label(GlobalLabels::Raise);
         let raise_exception = self.label(GlobalLabels::RaiseException);
         let raise_exception_null_exp = self.label(GlobalLabels::RaiseExceptionNullExp);
@@ -183,11 +182,10 @@ impl BeamGlobalAssembler {
         code.bind(i_bif_body);
         emit_i_bif_body_shared(code, raise_exception);
         emit_arith_fragments(code, raise_exception, &arith_labels);
-        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2864-2935, OTP-29.1.1.
-    pub(super) fn emit_catch_end_shared(&mut self) -> Result<(), ExecError> {
+    pub(super) fn emit_catch_end_shared(&mut self) {
         use arinsal_term::{Term, atoms};
 
         self.bind(GlobalLabels::CatchEndShared);
@@ -253,7 +251,6 @@ impl BeamGlobalAssembler {
         });
         leave_runtime_frame(code);
         code.emit(|e| e.ret(lr));
-        Ok(())
     }
 }
 

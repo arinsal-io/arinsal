@@ -588,7 +588,9 @@ pub(crate) extern "C" fn decode_packet_3(
     let mut heap = ProcessHeapHandle(p.heap_mut());
     crate::native_hooks::from_raw(match decode_packet_on(&mut heap, ty, data, opts) {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(DecodePacketError::Badopt) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
-        Err(DecodePacketError::Badarg) => bif_badarg(c_p),
+        Err(DecodePacketError::Badopt) => {
+            bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word()
+        }
+        Err(DecodePacketError::Badarg) => bif_badarg(c_p).tagged_word(),
     })
 }

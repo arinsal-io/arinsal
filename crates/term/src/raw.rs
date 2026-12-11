@@ -18,14 +18,26 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
-mod erl_bits;
+pub(crate) mod erl_bits;
 mod erl_map;
-pub use erl_bits::copy_binary_to_buffer;
-pub(crate) use erl_bits::{copy_bits_fwd, erts_get_aligned_binary_bytes};
+pub use erl_bits::{UninitBitstring, copy_binary_to_buffer, writable_bytes_mut};
+pub(crate) use erl_bits::{
+    copy_bits_fwd, erts_cmp_bits, erts_get_aligned_binary_bytes, with_unaligned_binary_bytes,
+};
 pub use erl_map::boxed_object_words;
-pub use erl_map::{HxNodeArray, hashmap_from_array};
+pub use erl_map::{HashMapNode, HxNodeArray, hashmap_from_array};
 pub(crate) use erl_map::{boxed_term_range, produce_heap};
 pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
+
+// SAFETY: The pointers address the process's own blocks and immutable code. Scheduler ownership
+// transfers the process as a whole, with concurrent field access governed by the process locks.
+unsafe impl Send for crate::NativeAbi {}
+// SAFETY: Shared references expose only copies of the pointer words.
+unsafe impl Sync for crate::NativeAbi {}
+
+// SAFETY: The heap is address-stable, and its shared readers only access immutable allocations.
+// The heap's mutation methods require an exclusive borrow.
+unsafe impl Sync for crate::VecHeap {}
 
 /// `ErtsCodePtr`: an instruction or continuation pointer into BEAM/BeamAsm code (`const void *`).
 // Port of erts/emulator/beam/sys.h:465 (`typedef const void *ErtsCodePtr`),
@@ -156,6 +168,103 @@ pub(crate) fn heap_limit_addr(htop: *mut u64, stop: *mut u64) -> usize {
     let top = htop as usize;
     let red = (stop as usize).wrapping_sub(crate::heap::s_redzone_bytes());
     top.max(red)
+}
+
+/// A heap pointer tied to the exclusive borrow of the allocation's owner.
+// Port of the `Eterm *` returned by HAlloc/HeapOnlyAlloc, erl_vm.h, OTP-29.1.1.
+#[repr(transparent)]
+struct Hp<'h>(NonNull<u64>, PhantomData<&'h mut [MaybeUninit<u64>]>);
+
+/// Reserved heap words that can be consumed by an in-place term constructor.
+/// The heap remains borrowed until initialization consumes the reservation.
+// Port of HAlloc/HeapOnlyAlloc in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
+#[must_use]
+pub struct Uninit<'h> {
+    hp: Hp<'h>,
+    words: usize,
+}
+
+impl<'h> Uninit<'h> {
+    /// Tie an existing allocation to its owner. `hp` must name `words` newly reserved words
+    /// belonging to that owner, including a non-null cursor for an empty reservation.
+    #[inline(always)]
+    pub(crate) fn from_allocation(_owner: &'h mut impl ?Sized, hp: *mut u64, words: usize) -> Self {
+        // SAFETY: the allocator supplies a non-null cursor even for a zero-word reservation.
+        let hp = unsafe { NonNull::new_unchecked(hp) };
+        Self {
+            hp: Hp(hp, PhantomData),
+            words,
+        }
+    }
+
+    /// Consume the reservation for the writer of all `words` words.
+    #[inline(always)]
+    pub(crate) fn into_ptr(self, words: usize) -> *mut u64 {
+        assert_eq!(
+            words, self.words,
+            "term size differs from its heap reservation"
+        );
+        self.hp.0.as_ptr()
+    }
+
+    /// Write `CONS(hp, car, cdr)` into this reservation.
+    // Port of erts/emulator/beam/erl_term.h (CONS), OTP-29.1.1.
+    #[inline(always)]
+    pub fn cons_at(self, car: Term, cdr: Term) -> Term {
+        cons_at(self.into_ptr(2), car, cdr)
+    }
+
+    // Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record), OTP-29.1.1.
+    pub(crate) fn record_instance(self, definition: Term, values: &[Term]) -> Term {
+        let hp = self.into_ptr(2 + values.len());
+        store_at(hp, ((1 + values.len()) as u64) << 6 | crate::RECORD);
+        store_at(hp.wrapping_add(1), definition.bits());
+        for (index, value) in values.iter().enumerate() {
+            store_at(hp.wrapping_add(2 + index), value.bits());
+        }
+        Term::from_ptr(hp, 2)
+    }
+
+    // Port of erts/emulator/beam/erl_term.h (MAKE_FUN_HEADER) and external.c
+    // (dec_term, NEW_FUN_EXT), OTP-29.1.1.
+    pub(crate) fn local_fun(self, entry: &crate::FunEntry, free: &[Term]) -> Term {
+        let hp = self.into_ptr(2 + free.len());
+        store_at(
+            hp,
+            crate::fun::local_fun_header(entry.arity, free.len() as u8),
+        );
+        store_at(hp.wrapping_add(1), std::ptr::from_ref(entry) as u64);
+        for (index, value) in free.iter().enumerate() {
+            store_at(hp.wrapping_add(2 + index), value.bits());
+        }
+        Term::from_ptr(hp, 2)
+    }
+
+    // Port of erts_make_list_from_utf8_buf in erts/emulator/beam/erl_unicode.c, OTP-29.1.1.
+    pub(crate) fn prepend_reverse_iter(
+        self,
+        mut values: impl DoubleEndedIterator<Item = Term>,
+    ) -> Term {
+        let cells = self.words / 2;
+        let mut hp = self.hp.0.as_ptr();
+        let mut tail = Term::NIL;
+        for _ in 0..cells {
+            let value = values
+                .next_back()
+                .expect("iterator matches the reservation");
+            tail = cons_at(hp, value, tail);
+            hp = hp.wrapping_add(2);
+        }
+        debug_assert!(values.next_back().is_none());
+        tail
+    }
+}
+
+// Port of HAlloc in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn halloc_uninit(heap: &mut (impl HeapAlloc + ?Sized), words: usize) -> Uninit<'_> {
+    let hp = heap.alloc_halloc(words);
+    Uninit::from_allocation(heap, hp, words)
 }
 
 /// Allocate `words` from HTOP, or from the process's fragment list when its heap is full.
@@ -690,10 +799,8 @@ pub fn copy_shallow_x<H: HeapAlloc + ?Sized>(
                         // Binary its owner list retains; the token goes straight to `dst`.
                         unsafe {
                             let (ptr, flags, overhead, owner) =
-                                crate::bits::clone_binary_owner(Term::from_ptr(tp.cast_mut(), 2));
-                            crate::bits::retain_cloned_binary_owner(
-                                dst, hp, ptr, flags, overhead, owner,
-                            );
+                                copy::clone_binary_owner(Term::from_ptr(tp.cast_mut(), 2));
+                            copy::retain_cloned_binary_owner(dst, hp, ptr, flags, overhead, owner);
                         }
                     }
                     crate::EXTERNAL_PID | crate::EXTERNAL_PORT | crate::EXTERNAL_REF => {
@@ -801,6 +908,18 @@ fn write_local_ref(ptr: *mut u64, ids: [u32; 3]) -> Term {
     Term::from_ptr(ptr, 2)
 }
 
+/// Words in an `ErtsORefThing` on the supported 64-bit targets.
+// Port of erts/emulator/beam/erl_term.h (ERTS_REF_THING_SIZE), OTP-29.1.1.
+pub const ERTS_REF_THING_SIZE: usize = 3;
+
+/// Create an ordinary reference in the caller's stack buffer.
+// Port of erts/emulator/beam/erl_bif_unique.c (erts_make_ref_in_buffer), OTP-29.1.1.
+pub fn erts_make_ref_in_buffer(buffer: &mut [MaybeUninit<u64>; ERTS_REF_THING_SIZE]) -> Term {
+    let mut numbers = [0; 3];
+    arinsal_erts_process::unique::erts_make_ref_in_array(&mut numbers);
+    write_local_ref(buffer.as_mut_ptr().cast(), numbers)
+}
+
 /// Reads a term from its stored tagged word, such as a process's `common.id`.
 ///
 /// # Safety contract
@@ -819,8 +938,7 @@ pub fn term_from_bits(bits: u64) -> Term {
 // Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
 #[inline(always)]
 pub fn bif_arg_binary_ref<'a>(term: Term) -> Option<crate::BinaryRef<'a>> {
-    // SAFETY: the contract above.
-    unsafe { term.binary_ref() }
+    binary_ref(term)
 }
 
 /// `union { Eterm elements[N]; struct {..} rhs_set; } u` of a list BIF context.
@@ -909,8 +1027,13 @@ impl<const N: usize, S> Default for SubtractUnion<N, S> {
 /// heap fragment or reserved destination that the caller owns or may read immutably.
 #[inline(always)]
 pub(crate) fn load(address: usize) -> u64 {
+    load_at(address as *const u64)
+}
+
+#[inline(always)]
+pub(crate) fn load_at(address: *const u64) -> u64 {
     // SAFETY: the contract above; the collector has exclusive access to the process heap.
-    unsafe { *(address as *const u64) }
+    unsafe { *address }
 }
 
 /// Writes `value` to the word at `address`.
@@ -920,8 +1043,13 @@ pub(crate) fn load(address: usize) -> u64 {
 /// to the word.
 #[inline(always)]
 pub(crate) fn store(address: usize, value: u64) {
+    store_at(address as *mut u64, value);
+}
+
+#[inline(always)]
+pub(crate) fn store_at(address: *mut u64, value: u64) {
     // SAFETY: the contract above.
-    unsafe { *(address as *mut u64) = value }
+    unsafe { *address = value }
 }
 
 /// Write `CONS(hp, car, cdr)` to two words reserved by the caller.
@@ -1448,6 +1576,37 @@ fn write_tagged(word: u64, offset: i64, value: u64) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WrongShape;
 
+/// Sequential view of a possibly improper list.
+// Port of erts/emulator/beam/erl_term.h (is_list, list_val, CAR, CDR), OTP-29.1.1.
+pub struct ListIter {
+    next: Term,
+}
+
+impl ListIter {
+    /// Start at the given list term.
+    ///
+    /// # Safety
+    /// Keep the source heap live and unmoved until iteration ends.
+    pub unsafe fn new(term: Term) -> Self {
+        Self { next: term }
+    }
+
+    /// Return the current tail.
+    pub fn tail(&self) -> Term {
+        self.next
+    }
+}
+
+impl Iterator for ListIter {
+    type Item = Term;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (head, tail) = Cons::list_val(self.next)?.pair();
+        self.next = tail;
+        Some(head)
+    }
+}
+
 /// A list cell: a pointer to two adjacent words, head then tail.
 ///
 /// Port of erts/emulator/beam/erl_term.h (`is_list`, `list_val`, `CAR`, `CDR`), OTP-29.1.1.
@@ -1475,6 +1634,17 @@ impl TryFrom<Term> for Cons<'_> {
 }
 
 impl Cons<'_> {
+    /// `list_val(term)` after the caller has tested the primary tag.
+    // Port of erts/emulator/beam/erl_term.h (list_val), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn from_list(term: Term) -> Self {
+        debug_assert_eq!(term.0 & 3, 1);
+        Self {
+            word: term.0,
+            heap: PhantomData,
+        }
+    }
+
     /// `is_list(term)` then `list_val(term)`, with erts' one-bit test: a term is never a header
     /// word, so `is_not_list` is `x & (_TAG_PRIMARY_MASK - TAG_PRIMARY_LIST)`.
     ///
@@ -1583,15 +1753,37 @@ impl TryFrom<Term> for Tuple<'_> {
         if header & 63 != ARITY {
             return Err(WrongShape);
         }
-        Ok(Tuple {
-            word: term.0,
-            arity: (header >> 6) as usize,
-            heap: PhantomData,
-        })
+        Ok(Tuple::from_header(term, Header::from_bits(header)))
     }
 }
 
 impl Tuple<'_> {
+    /// `tuple_val(term)` with the header already read by the caller.
+    // Port of erts/emulator/beam/erl_term.h (tuple_val, arityval), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn from_header(term: Term, header: Header) -> Self {
+        debug_assert_eq!(term.0 & 3, 2);
+        debug_assert_eq!(header.thing_subtag(), ARITY);
+        Self {
+            word: term.0,
+            arity: header.arityval(),
+            heap: PhantomData,
+        }
+    }
+
+    /// The element array following the arity word.
+    #[inline(always)]
+    pub(crate) fn words(&self) -> &[u64] {
+        boxed_words_at(self.term(), 1, self.arity)
+    }
+
+    /// Element at an index already bounded by the arity.
+    #[inline(always)]
+    pub(crate) fn element(self, index: usize) -> Term {
+        debug_assert!(index < self.arity);
+        Term(boxed_word(self.term(), index + 1))
+    }
+
     /// `arityval(*tuple_val(term))`.
     #[inline(always)]
     pub fn arity(self) -> usize {
@@ -1609,7 +1801,7 @@ impl Tuple<'_> {
     #[inline(always)]
     pub fn to_list(self, heap: &mut ProcessHeap) -> Term {
         let mut n = self.arity;
-        let mut hp = heap.alloc_halloc(2 * n);
+        let mut hp = heap.halloc(2 * n).into_ptr(2 * n);
         let tupleptr = self.word.wrapping_add(6) as *const u64;
         let mut list = Term::NIL;
 
@@ -1772,16 +1964,20 @@ impl Iterator for TupleElements {
     }
 }
 
+const HEADER_SUB_BITS: u64 = (4 << 6) | SUB_BITS;
+const HEADER_BIN_REF: u64 = (2 << 6) | BIN_REF;
+
 /// A bit string (heap binary, refc binary reference or sub-binary) with its byte window.
 ///
 /// Port of erts/emulator/beam/erl_bits.h (`ERTS_GET_BITSTRING_REF`), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub struct BinRef<'h> {
-    bytes: &'h [u8],
+    base: usize,
     start_bit: usize,
     bit_len: usize,
-    /// `br->val->orig_size` when an off-heap binary owns the bytes (`br != NULL`).
-    orig_size: Option<usize>,
+    /// `ErlSubBits.orig`, or `THE_NON_VALUE` for HeapBits.
+    original: Term,
+    heap: PhantomData<&'h [u8]>,
 }
 
 impl TryFrom<Term> for BinRef<'_> {
@@ -1790,19 +1986,73 @@ impl TryFrom<Term> for BinRef<'_> {
     /// `is_bitstring(term)`.
     #[inline(always)]
     fn try_from(term: Term) -> Result<Self, WrongShape> {
-        // SAFETY: the view contract of this section: the binary and its owner stay live and
-        // no writable append runs while the view is used.
-        let view = unsafe { term.binary_ref() }.ok_or(WrongShape)?;
-        Ok(BinRef {
-            bytes: view.bytes(),
-            start_bit: view.start_bit(),
-            bit_len: view.bit_len(),
-            orig_size: view.is_off_heap().then(|| view.referenced_size()),
-        })
+        let header = boxed_header(term).ok_or(WrongShape)?;
+        if !matches!(header & 63, HEAP_BITS | SUB_BITS) {
+            return Err(WrongShape);
+        }
+        Ok(BinRef::from_header(term, header))
     }
 }
 
 impl<'h> BinRef<'h> {
+    /// `ERTS_GET_BITSTRING_REF` after the caller has dispatched on the bitstring header.
+    // Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn from_header(term: Term, header: u64) -> Self {
+        debug_assert_eq!(term.0 & 3, 2);
+        debug_assert!(matches!(header & 63, HEAP_BITS | SUB_BITS));
+        if header == HEADER_SUB_BITS {
+            let original = Term(boxed_word(term, 4));
+            let flags = boxed_word(term, 1);
+            let base = if flags & crate::bits::SUB_BITS_VOLATILE == 0 {
+                flags & !3
+            } else {
+                std::hint::cold_path();
+                debug_assert_eq!(boxed_word(original, 0), HEADER_BIN_REF);
+                let binary = boxed_word(original, 1);
+                let base = binary + (crate::bits::BINARY_HEADER_WORDS * size_of::<u64>()) as u64;
+                if read_tagged(binary, 0) & crate::bits::BINARY_FLAG_WRITABLE == 0 {
+                    write_tagged(term.0, 8 - 2, base);
+                }
+                base
+            };
+            let start_bit = boxed_word(term, 2) as usize;
+            let end = boxed_word(term, 3) as usize;
+            Self {
+                base: base as usize,
+                start_bit,
+                bit_len: end - start_bit,
+                original,
+                heap: PhantomData,
+            }
+        } else {
+            Self {
+                base: term.0.wrapping_add(2 * size_of::<u64>() as u64 - 2) as usize,
+                start_bit: 0,
+                bit_len: boxed_word(term, 1) as usize,
+                original: Term::NON_VALUE,
+                heap: PhantomData,
+            }
+        }
+    }
+
+    /// Resolve `Ref` only for callers of `ERTS_GET_BITSTRING_REF` that use it.
+    #[inline(always)]
+    fn bin_ref(self) -> *const u64 {
+        if self.original.is_non_value() || boxed_word(self.original, 0) != HEADER_BIN_REF {
+            std::ptr::null()
+        } else {
+            self.original.0.wrapping_sub(2) as *const u64
+        }
+    }
+
+    /// The boxed `BinRef` named by `ErlSubBits.orig`, retaining its pointer tags.
+    // Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn original_bin_ref(self) -> Option<Term> {
+        (!self.bin_ref().is_null()).then_some(self.original)
+    }
+
     /// Size in bits.
     #[inline(always)]
     pub fn bit_len(self) -> usize {
@@ -1812,7 +2062,41 @@ impl<'h> BinRef<'h> {
     /// The size `binary:referenced_byte_size/1` reports: the owner's `orig_size` for an off-heap
     /// binary, else `BYTE_SIZE` (floor) of the bit size.
     pub fn referenced_byte_size(self) -> usize {
-        self.orig_size.unwrap_or(self.bit_len / 8)
+        let br = self.bin_ref();
+        if br.is_null() {
+            self.bit_len / 8
+        } else {
+            erts_bin_ref_orig_size(br)
+        }
+    }
+
+    /// Retain the `Binary` named by `br->val` for the caller.
+    // Port of erts/emulator/beam/erl_nif.c (marshal_iovec_binary), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn retain_owner(self) -> Option<crate::bits::BinaryOwner> {
+        let br = self.bin_ref();
+        if br.is_null() {
+            return None;
+        }
+        let binary = read_tagged(br as u64, 8) as *const u64;
+        // SAFETY: the source heap owns this BinRef and keeps its Binary live while taking a count.
+        Some(unsafe { arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(binary) })
+    }
+
+    /// Borrow the magic Binary addressed by `br->val`, when it represents a NIF resource.
+    // Port of erts/emulator/beam/erl_nif.c (enif_get_resource), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn magic_binary(self) -> Option<&'h crate::MagicRef> {
+        let br = self.bin_ref();
+        if br.is_null() {
+            return None;
+        }
+        let binary = read_tagged(br as u64, 8);
+        if read_tagged(binary, 0) & arinsal_alloc::typed::BIN_FLAG_MAGIC == 0 {
+            return None;
+        }
+        // SAFETY: the source heap owns the BinRef; the Binary's flag identifies its magic layout.
+        Some(unsafe { &*(binary as *const crate::MagicRef) })
     }
 
     /// Offset of the first bit inside the backing bytes.
@@ -1824,7 +2108,25 @@ impl<'h> BinRef<'h> {
     /// The whole backing byte window of the binary.
     #[inline(always)]
     pub fn window(self) -> &'h [u8] {
-        self.bytes
+        // SAFETY: the live Binary or HeapBits owns every byte through the end bit. The
+        // view keeps its live-storage contract and excludes append while borrowing bytes.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.base as *const u8,
+                (self.start_bit + self.bit_len).div_ceil(8),
+            )
+        }
+    }
+
+    /// Byte window starting at `BYTE_OFFSET(start)` and the residual `BIT_OFFSET(start)`.
+    #[inline(always)]
+    pub(crate) fn byte_window(self) -> (&'h [u8], usize) {
+        let bit_offset = self.start_bit % 8;
+        let base = self.base.wrapping_add(self.start_bit / 8) as *const u8;
+        // SAFETY: BYTE_OFFSET advances within the live storage through the bitstring end.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(base, (bit_offset + self.bit_len).div_ceil(8)) };
+        (bytes, bit_offset)
     }
 
     /// The payload bytes when the binary is byte aligned and a whole number of bytes.
@@ -1833,8 +2135,7 @@ impl<'h> BinRef<'h> {
         if !self.start_bit.is_multiple_of(8) || !self.bit_len.is_multiple_of(8) {
             return None;
         }
-        let from = self.start_bit / 8;
-        self.bytes.get(from..from + self.bit_len / 8)
+        Some(self.byte_window().0)
     }
 }
 
@@ -1903,7 +2204,9 @@ pub fn erts_bin_bytes_to_list(
     previous
 }
 
-/// A flatmap: size, keys tuple and value array. Hash-array-mapped nodes are not viewed here.
+/// A flatmap's key tuple and parallel value array.
+// Port of erts/emulator/beam/erl_map.h (flatmap_t, flatmap_get_keys, flatmap_get_values),
+// OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub struct MapRef<'h> {
     keys: &'h [u64],
@@ -1916,14 +2219,34 @@ impl TryFrom<Term> for MapRef<'_> {
     /// `is_flatmap(term)`.
     #[inline(always)]
     fn try_from(term: Term) -> Result<Self, WrongShape> {
-        // SAFETY: the view contract of this section.
-        let flat = unsafe { term.flatmap_ref() }.ok_or(WrongShape)?;
-        let (keys, values) = flat.arrays();
-        Ok(MapRef { keys, values })
+        let header = boxed_header(term).ok_or(WrongShape)?;
+        if header != crate::MAP_HEADER_FLATMAP {
+            return Err(WrongShape);
+        }
+        Ok(MapRef::from_flatmap(term))
     }
 }
 
-impl MapRef<'_> {
+impl<'h> MapRef<'h> {
+    /// `flatmap_val(term)` after dispatch has selected a flatmap.
+    #[inline(always)]
+    pub(crate) fn from_flatmap(term: Term) -> Self {
+        debug_assert_eq!(boxed_header(term), Some(crate::MAP_HEADER_FLATMAP));
+        let len = boxed_word(term, 1) as usize;
+        let keys = Term(boxed_word(term, 2));
+        debug_assert_eq!(boxed_header(keys), Some((len as u64) << 6 | ARITY));
+        Self {
+            keys: boxed_words_at(keys, 1, len),
+            values: boxed_words_at(term, 3, len),
+        }
+    }
+
+    /// The key and value arrays.
+    #[inline(always)]
+    pub(crate) fn arrays(&self) -> (&'h [u64], &'h [u64]) {
+        (self.keys, self.values)
+    }
+
     /// `MAP_SZ`.
     #[inline(always)]
     pub fn len(self) -> usize {
@@ -1940,6 +2263,37 @@ impl MapRef<'_> {
     #[inline(always)]
     pub fn pair(self, index: usize) -> Option<(Term, Term)> {
         Some((Term(*self.keys.get(index)?), Term(*self.values.get(index)?)))
+    }
+
+    /// Find a value by exact Erlang key equality.
+    // Port of erts/emulator/beam/erl_map.c:186-218 (erts_maps_get), OTP-29.1.1.
+    #[inline]
+    pub fn get(&self, key: Term) -> Option<Term> {
+        let i = if key.is_immed() {
+            self.keys.iter().position(|&k| k == key.0)
+        } else {
+            self.keys
+                .iter()
+                .position(|&k| crate::exact_eq(Term(k), key))
+        }?;
+        Some(Term(self.values[i]))
+    }
+
+    /// Iterate entries in stored key order.
+    pub fn iter(&self) -> impl Iterator<Item = (Term, Term)> + '_ {
+        self.keys
+            .iter()
+            .zip(self.values)
+            .map(|(&key, &value)| (Term(key), Term(value)))
+    }
+
+    /// Iterate entries in reverse stored key order.
+    pub fn iter_rev(&self) -> impl Iterator<Item = (Term, Term)> + '_ {
+        self.keys
+            .iter()
+            .rev()
+            .zip(self.values.iter().rev())
+            .map(|(&key, &value)| (Term(key), Term(value)))
     }
 }
 
@@ -1959,6 +2313,38 @@ pub fn boxed_header(term: Term) -> Option<u64> {
 #[inline(always)]
 pub(crate) fn boxed_word(term: Term, word_index: usize) -> u64 {
     read_tagged(term.0, (word_index * size_of::<u64>()) as i64 - 2)
+}
+
+/// Words in a live boxed object. The layout determines the initialized range.
+#[inline(always)]
+pub(crate) fn boxed_words_at<'h>(term: Term, first: usize, len: usize) -> &'h [u64] {
+    let address = term.0.wrapping_add((first * size_of::<u64>()) as u64) - 2;
+    // SAFETY: callers derive the range from the live object's layout and keep its heap stable.
+    unsafe { std::slice::from_raw_parts(address as *const u64, len) }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (prio_queue_check_recv_marks), OTP-29.1.1.
+pub(crate) fn heap_children(term: &Term) -> &[u64] {
+    if let Ok(cell) = Cons::try_from(*term) {
+        let address = cell.term().bits() - 1;
+        // SAFETY: a live cons has exactly two initialized words kept live by the caller.
+        return unsafe { std::slice::from_raw_parts(address as *const u64, 2) };
+    }
+    let Some(header) = boxed_header(*term).map(Header::from_bits) else {
+        return &[];
+    };
+    if header.thing_subtag() == ARITY {
+        return boxed_words_at(*term, 1, header.arityval());
+    }
+    let range = if header.thing_subtag() == crate::MAP
+        && header.map_kind() != crate::MAP_HEADER_TAG_FLATMAP_HEAD
+    {
+        HashMapNode::from_header(*term, header).child_range()
+    } else {
+        // SAFETY: the boxed header determines the initialized layout of this live object.
+        unsafe { boxed_term_range(header, term.raw_ptr()) }
+    };
+    boxed_words_at(*term, range.start, range.len())
 }
 
 impl Term {
@@ -2014,6 +2400,45 @@ impl Term {
     #[inline]
     pub unsafe fn cons_ref(self) -> Option<(Term, Term)> {
         Cons::try_from(self).ok().map(Cons::pair)
+    }
+
+    /// Borrow a flatmap's keys and values.
+    ///
+    /// # Safety
+    /// The owning heap must remain live and unmoved while the view exists.
+    #[inline(always)]
+    pub unsafe fn flatmap_ref<'a>(self) -> Option<crate::FlatMapRef<'a>> {
+        MapRef::try_from(self).ok()
+    }
+
+    /// Borrow a boxed float.
+    ///
+    /// # Safety
+    /// The owning heap must remain live and unmoved while the view exists.
+    #[inline]
+    pub unsafe fn float_ref<'a>(self) -> Option<crate::FloatRef<'a>> {
+        (boxed_header(self)? == (1 << 6) | crate::FLOAT).then(|| crate::FloatRef {
+            word: &boxed_words_at(self, 1, 1)[0],
+        })
+    }
+
+    /// Borrow bignum magnitude digits.
+    ///
+    /// # Safety
+    /// The owning heap must remain live and unmoved while the view exists.
+    pub unsafe fn big_ref<'a>(self) -> Option<crate::BigRef<'a>> {
+        let header = Header::from_bits(boxed_header(self)?);
+        matches!(header.thing_subtag(), crate::POS_BIG | crate::NEG_BIG)
+            .then(|| bignum_from_header(self, header))
+    }
+
+    /// Borrow a binary's underlying bytes.
+    ///
+    /// # Safety
+    /// Keep the owning heap and binary owner live, with no writable append during the borrow.
+    #[inline(always)]
+    pub unsafe fn binary_ref<'a>(self) -> Option<crate::BinaryRef<'a>> {
+        binary_ref(self)
     }
 }
 
@@ -2116,7 +2541,8 @@ pub fn bitstring_extent(term: Term) -> Option<(usize, usize)> {
 // (ERTS_GET_BITSTRING: ERTS_GET_BITSTRING_REF with unused ref outputs), OTP-29.1.1.
 #[inline(always)]
 pub fn erts_get_bitstring(term: Term) -> Option<(*const u8, usize, usize)> {
-    erts_get_bitstring_ref(term).map(|b| (b.base, b.offset, b.size))
+    let view = BinRef::try_from(term).ok()?;
+    Some((view.base as *const u8, view.start_bit(), view.bit_len()))
 }
 
 /// The outputs of `ERTS_GET_BITSTRING_REF(Bin, RefFlags, Ref, Base, Offset, Size)`.
@@ -2142,59 +2568,38 @@ pub struct BitstringRef {
 // (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
 #[inline(always)]
 pub fn erts_get_bitstring_ref(term: Term) -> Option<BitstringRef> {
-    if term.0 & 1 != 0 {
-        return None;
-    }
-    let header = read_tagged(term.0, -2);
-    const BITSTRING_TAG_MASK: u64 = 63 & !4;
-    const HEADER_SUB_BITS: u64 = (4 << 6) | crate::SUB_BITS;
-    const HEADER_BIN_REF: u64 = (2 << 6) | crate::BIN_REF;
-    if header & BITSTRING_TAG_MASK != crate::HEAP_BITS {
-        return None;
-    }
-    if header == HEADER_SUB_BITS {
-        let orig = read_tagged(term.0, 32 - 2);
-        // Match contexts may refer to on-heap bitstrings.
-        let br = if read_tagged(orig, -2) == HEADER_BIN_REF {
-            (orig - 2) as *const u64
-        } else {
-            std::ptr::null()
-        };
-        let flags = read_tagged(term.0, 8 - 2);
-        let base = if flags & crate::bits::SUB_BITS_VOLATILE == 0 {
-            flags & !3
-        } else {
-            // `ERTS_LIKELY(!erl_sub_bits_was_writable(_sb))`: this arm is the cold one.
-            std::hint::cold_path();
-            let binary = read_tagged(orig, 8 - 2);
-            let base = binary + (crate::bits::BINARY_HEADER_WORDS * size_of::<u64>()) as u64;
-            if read_tagged(binary, 0) & crate::bits::BINARY_FLAG_WRITABLE == 0 {
-                write_tagged(term.0, 8 - 2, base);
-            }
-            base
-        };
-        let start = usize::try_from(read_tagged(term.0, 16 - 2)).unwrap();
-        let end = usize::try_from(read_tagged(term.0, 24 - 2)).unwrap();
-        Some(BitstringRef {
-            br_flags: orig & 3,
-            br,
-            base: base as *const u8,
-            offset: start,
-            size: end - start,
-        })
-    } else {
-        // `&ErlHeapBits.data[0]`: word 2 of the boxed object.
-        let base = term.0 + (2 * size_of::<u64>() as u64 - 2);
-        Some(BitstringRef {
-            br_flags: 0,
-            br: std::ptr::null(),
-            base: base as *const u8,
-            offset: 0,
-            size: usize::try_from(read_tagged(term.0, 8 - 2)).unwrap(),
-        })
-    }
+    let view = BinRef::try_from(term).ok()?;
+    Some(BitstringRef {
+        br_flags: view.original.0 & 3,
+        br: view.bin_ref(),
+        base: view.base as *const u8,
+        offset: view.start_bit(),
+        size: view.bit_len(),
+    })
 }
 
+// Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
+#[inline(always)]
+fn binary_ref<'h>(term: Term) -> Option<crate::BinaryRef<'h>> {
+    let view = BinRef::try_from(term).ok()?;
+    let br = view.bin_ref();
+    let off_heap = !br.is_null();
+    let referenced_size = if off_heap {
+        erts_bin_ref_orig_size(br)
+    } else if !view.original.is_non_value() {
+        (boxed_word(view.original, 1) as usize).div_ceil(8)
+    } else {
+        view.bit_len().div_ceil(8)
+    };
+    Some(crate::BinaryRef {
+        bytes: view.window(),
+        start: view.start_bit(),
+        bits: view.bit_len(),
+        referenced_size,
+        off_heap,
+        refc: off_heap,
+    })
+}
 /// `(br->val)->orig_size`: the allocated size of the `Binary` a `BinRef` from
 /// [`erts_get_bitstring_ref`] refers to.
 ///
@@ -2206,21 +2611,81 @@ pub fn erts_bin_ref_orig_size(br: *const u64) -> usize {
     usize::try_from(load(val + 3 * size_of::<u64>())).unwrap()
 }
 
-/// `*bigp = make_pos_bignum_header(num_parts); make_big(bigp)` on `1 + num_parts` words the
-/// caller reserved with `HAlloc(p, BIG_NEED_SIZE(num_parts))`, with every digit zeroed before
-/// `fill` stores the magnitude.
-///
-/// Contract: `hp` is the address of `1 + num_parts` words of the running process's heap.
-// Port of erts/emulator/beam/big.h (make_pos_bignum_header, BIG_DIGIT), OTP-29.1.1.
-pub fn make_pos_bignum_at(hp: *mut u64, num_parts: usize, fill: impl FnOnce(&mut [u64])) -> Term {
-    store(hp as usize, ((num_parts as u64) << 6) | crate::POS_BIG);
-    for index in 1..=num_parts {
-        store(hp as usize + index * size_of::<u64>(), 0);
+impl Uninit<'_> {
+    /// Write a positive bignum and fill its zero-initialized magnitude digits.
+    // Port of erts/emulator/beam/erl_bif_binary.c (do_decode_unsigned), OTP-29.1.1.
+    pub fn make_pos_bignum_at(self, num_parts: usize, fill: impl FnOnce(&mut [u64])) -> Term {
+        let words = num_parts.checked_add(1).expect("bignum header and digits");
+        let hp = self.into_ptr(words);
+        store_at(hp, ((num_parts as u64) << 6) | crate::POS_BIG);
+        // SAFETY: the HAlloc block is private and covers the header and num_parts digits.
+        // Initialize the digits before lending the callback a mutable slice.
+        unsafe {
+            let digits = hp.add(1);
+            digits.write_bytes(0, num_parts);
+            fill(std::slice::from_raw_parts_mut(digits, num_parts));
+        }
+        Term::from_ptr(hp, 2)
     }
-    let term = Term::from_ptr(hp, 2);
-    term.with_bignum_digits_mut(fill)
-        .expect("a fresh positive bignum");
-    term
+
+    /// Write `HEAP_BITSTRING(hp, src, offset, size)` into this reservation.
+    // Port of erts/emulator/beam/erl_bits.h (HEAP_BITSTRING), OTP-29.1.1.
+    pub fn write_heap_bitstring(self, src: &[u8], offset: usize, size: usize) -> Term {
+        assert!(size <= 64 * 8);
+        assert!(
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end.div_ceil(8) <= src.len())
+        );
+        let hp = self.into_ptr(crate::heap_bits_size(size));
+        // SAFETY: the reservation covers header and payload; the source is a disjoint live slice.
+        unsafe { write_heap_bitstring(hp, src, offset, size) }
+    }
+
+    // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc, erts_shrink_binary_term),
+    // OTP-29.1.1. HAlloc's original size stays in the header when the payload is shortened.
+    pub(crate) fn fill_heap_bits(
+        self,
+        size: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<usize, TermError>,
+    ) -> Result<Term, TermError> {
+        let hp = self.into_ptr(crate::heap_bits_size(size));
+        init_heap_bits(hp, size);
+        let count = size.div_ceil(8);
+        // SAFETY: HAlloc reserved both header words and the payload. Initialize the bytes
+        // before lending the callback a mutable slice of the private allocation.
+        let destination = unsafe {
+            let payload = hp.add(2).cast::<u8>();
+            payload.write_bytes(0, count);
+            std::slice::from_raw_parts_mut(payload, count)
+        };
+        let written = fill(destination)?;
+        if written > size {
+            return Err(TermError::BadArg);
+        }
+        store_at(hp.wrapping_add(1), written as u64);
+        if !written.is_multiple_of(8) {
+            destination[written / 8] &= 0xff << (8 - written % 8);
+        }
+        Ok(Term::from_ptr(hp, 2))
+    }
+
+    // Port of erts/emulator/beam/erl_bits.c (erts_build_sub_bitstring), OTP-29.1.1.
+    pub(crate) fn build_refc_sub_bitstring(
+        self,
+        bin_ref: Term,
+        base: *const u8,
+        offset: usize,
+        size: usize,
+    ) -> Term {
+        let hp = self.into_ptr(5);
+        let flags = if crate::bits::binary_owner_is_writable(bin_ref) {
+            crate::bits::SUB_BITS_VOLATILE
+        } else {
+            0
+        };
+        erl_sub_bits_init(hp, flags, bin_ref, base as usize, offset, size)
+    }
 }
 
 // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
@@ -2275,55 +2740,6 @@ pub unsafe fn get_bitstring(term: Term, start_bit: &mut usize, bit_size: &mut us
     *start_bit = start;
     *bit_size = size;
     true
-}
-
-/// Pass `(bytes_from_byte_offset, bit_offset, bit_len)` of a live bitstring term to `f`
-/// without reading `original` header metadata (`ERTS_GET_BITSTRING`).
-// Port of erts/emulator/beam/erl_bits.h (`ERTS_GET_BITSTRING`), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn with_bitstring_hash_bytes<R>(
-    term: Term,
-    f: impl FnOnce(&[u8], usize, usize) -> R,
-) -> R {
-    let header = read_tagged(term.0, -2);
-    let (bytes, bitoffs, bit_len) = if header & 63 == crate::HEAP_BITS {
-        let bits = usize::try_from(read_tagged(term.0, 8 - 2)).unwrap();
-        // SAFETY: `term` is a live HeapBits whose data starts at word 2 and spans `bits.div_ceil(8)` bytes.
-        let bytes = unsafe {
-            let base = ((term.0 & !7) as *const u64).add(2).cast::<u8>();
-            std::slice::from_raw_parts(base, bits.div_ceil(8))
-        };
-        (bytes, 0, bits)
-    } else {
-        let flags = read_tagged(term.0, 8 - 2);
-        let start = usize::try_from(read_tagged(term.0, 16 - 2)).unwrap();
-        let end = usize::try_from(read_tagged(term.0, 24 - 2)).unwrap();
-        let base = if flags & crate::bits::SUB_BITS_VOLATILE == 0 {
-            (flags & !3) as *const u8
-        } else {
-            std::hint::cold_path();
-            let orig = read_tagged(term.0, 32 - 2);
-            let binary = read_tagged(orig, 8 - 2);
-            // SAFETY: volatile SUB_BITS refers to a live BinRef whose `val` is a plain Binary header.
-            unsafe {
-                let base = (binary as *const u64)
-                    .add(crate::bits::BINARY_HEADER_WORDS)
-                    .cast::<u8>();
-                if *(binary as *const u64) & crate::bits::BINARY_FLAG_WRITABLE == 0 {
-                    write_tagged(term.0, 8 - 2, base as u64);
-                }
-                base
-            }
-        };
-        let start_byte = start / 8;
-        let bit_offset = start % 8;
-        let bit_len = end - start;
-        let byte_len = (bit_offset + bit_len).div_ceil(8);
-        // SAFETY: the underlying Binary/HeapBits keeps `[start_byte .. start_byte + byte_len]` live.
-        let bytes = unsafe { std::slice::from_raw_parts(base.add(start_byte), byte_len) };
-        (bytes, bit_offset, bit_len)
-    };
-    f(bytes, bitoffs, bit_len)
 }
 
 /// `is_byte(x)`: a small integer from zero through 255, tested in the tagged word.
@@ -2403,17 +2819,47 @@ pub fn validate_and_sort_flatmap(map: Term) -> bool {
 /// the other accessors of this section: the term's heap stays live.
 #[inline(always)]
 pub fn float_value(term: Term) -> Option<f64> {
-    // SAFETY: the view contract of this section.
-    unsafe { term.float_ref() }.map(|float| float.get())
+    (boxed_header(term)? == (1 << 6) | crate::FLOAT).then(|| f64::from_bits(boxed_word(term, 1)))
+}
+
+/// `BIG_SIGN` and `BIG_DIGIT` of an already-dispatched bignum.
+// Port of erts/emulator/beam/erl_term.h (big_val, BIG_ARITY, BIG_SIGN), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn bignum_from_header<'h>(term: Term, header: Header) -> crate::BigRef<'h> {
+    debug_assert!(matches!(
+        header.thing_subtag(),
+        crate::POS_BIG | crate::NEG_BIG
+    ));
+    crate::BigRef {
+        digits: boxed_words_at(term, 1, header.arityval()),
+        negative: header.thing_subtag() == crate::NEG_BIG,
+    }
 }
 
 /// Run `f` on a live bignum's little-endian digits and sign.
 // Port of erts/emulator/beam/erl_term.h (big_val / big_v), OTP-29.1.1.
 #[inline(always)]
 pub fn with_bignum_digits<R>(term: Term, f: impl FnOnce(&[u64], bool) -> R) -> Option<R> {
-    // SAFETY: callers pass a term whose owning heap remains live and stable for this call.
-    let big = unsafe { term.big_ref() }?;
+    let header = Header::from_bits(boxed_header(term)?);
+    if !matches!(header.thing_subtag(), crate::POS_BIG | crate::NEG_BIG) {
+        return None;
+    }
+    let big = bignum_from_header(term, header);
     Some(f(big.digits(), big.is_negative()))
+}
+
+/// Update the freason word of the running process's saved stack trace.
+// Port of erts/emulator/beam/beam_common.c (get_freason_ptr_from_exc, raw_raise), OTP-29.1.1.
+pub fn set_stacktrace_freason(stack: Term, freason: u64) {
+    if boxed_header(stack)
+        .map(Header::from_bits)
+        .is_some_and(|header| {
+            matches!(header.thing_subtag(), crate::POS_BIG | crate::NEG_BIG)
+                && header.arityval() > 0
+        })
+    {
+        write_tagged(stack.0, 8 - 2, freason);
+    }
 }
 
 /// Convert a boxed bignum to signed 128-bit form when it fits.
@@ -2442,23 +2888,40 @@ pub fn bignum_to_i128(term: Term) -> Option<i128> {
 /// Borrowed fun entry of a fun term (`fun_val`, `is_local_fun`).
 #[inline(always)]
 pub fn fun_view<'h>(term: Term) -> Option<crate::FunRef<'h>> {
-    // SAFETY: the view contract of this section; fun and export entries are permanent.
-    unsafe { term.fun_ref() }
+    let header = boxed_header(term)?;
+    (header & 63 == crate::FUN).then(|| crate::fun::fun_from_header(term, header))
 }
 
 /// Flatmap keys and values for a borrow of a term on the live source heap.
 // Port of erts/emulator/beam/erl_map.h (flatmap_get_keys, flatmap_get_values), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn flatmap_view(term: &Term) -> Option<crate::FlatMapRef<'_>> {
-    // SAFETY: the source heap remains live and unmoved during the borrow.
-    unsafe { term.flatmap_ref() }
+pub(crate) fn flatmap_view(term: &Term) -> Option<MapRef<'_>> {
+    MapRef::try_from(*term).ok()
+}
+
+impl Term {
+    /// Return the key tuple of a flatmap, preserving its identity.
+    // Port of erts/emulator/beam/erl_map.c (erts_internal_map_to_tuple_keys_1), OTP-29.1.1.
+    pub fn flatmap_keys_tuple(self) -> Option<Term> {
+        (boxed_header(self)? == crate::MAP_HEADER_FLATMAP).then(|| Term(boxed_word(self, 2)))
+    }
+
+    /// Adopt an equal literal key tuple for a process-owned flatmap during merge.
+    // Port of erts/emulator/beam/erl_map.c (flatmap_merge), OTP-29.1.1.
+    pub fn flatmap_replace_keys(self, keys: Term) {
+        debug_assert!(
+            self.flatmap_keys_tuple()
+                .is_some_and(|old| crate::exact_eq(old, keys))
+        );
+        write_tagged(self.0, 16 - 2, keys.bits());
+    }
 }
 
 /// Borrowed native record instance with its definition (`RECORD_INST_P`, `RECORD_DEF_P`).
 #[inline(always)]
 pub fn record_view<'h>(term: Term) -> Option<crate::RecordRef<'h>> {
-    // SAFETY: the view contract of this section; the definition outlives its instances.
-    unsafe { term.record_ref() }
+    let header = boxed_header(term)?;
+    (header & 63 == crate::RECORD).then(|| crate::record::record_from_header(term, header))
 }
 
 /// The node table entry at `addr`: an `ExternalThing`'s node word or an address
@@ -2512,13 +2975,8 @@ pub(crate) fn external_ref_number(term: Term) -> u32 {
 /// First number of a live internal reference.
 // Port of erts/emulator/beam/erl_node_container_utils.h (internal_ref_numbers), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn internal_ref_number(term: Term) -> u32 {
-    let word = read_tagged(term.0, size_of::<u64>() as i64 - 2);
-    if crate::is_magic_ref_thing_with_hdr(boxed_header(term).unwrap(), word) {
-        term.magic_ref_numbers().unwrap()[0]
-    } else {
-        (word >> 32) as u32
-    }
+pub(crate) fn internal_ref_number(term: Term, header: u64) -> u32 {
+    term.internal_ref_numbers_from_header(header)[0]
 }
 
 /// The distribution entry referenced by a boxed PID, port or reference.
@@ -2654,27 +3112,22 @@ pub(crate) fn external_ref_identity(term: Term) -> Option<(usize, [u32; 5], usiz
     if header & 63 != crate::EXTERNAL_REF {
         return None;
     }
-    // SAFETY: a live external ref's header identifies its initialized payload.
-    let ptr = unsafe { term.raw_ptr() };
+    Some(external_ref_from_header(term))
+}
+
+// Port of erts/emulator/beam/erl_term.h (external_thing_ref_numbers), OTP-29.1.1.
+#[inline]
+pub(crate) fn external_ref_from_header(term: Term) -> (usize, [u32; 5], usize) {
+    debug_assert!(boxed_header(term).is_some_and(|header| header & 63 == crate::EXTERNAL_REF));
     let mut ids = [0; 5];
-    // SAFETY: the external ref header bounds its count and packed id words.
-    let len = unsafe {
-        // The count is the first Uint32 in ExternalThing.data, before the packed IDs.
-        let count = (*ptr.add(3) & u64::from(u32::MAX)) as usize;
-        for (i, id) in ids.iter_mut().enumerate().take(count) {
-            let index = i + 1;
-            let word = *ptr.add(3 + index / 2);
-            *id = if index % 2 == 0 {
-                // The even ID is the low Uint32 of this data word.
-                word as u32
-            } else {
-                (word >> 32) as u32
-            };
-        }
-        count
-    };
-    // SAFETY: `ptr` is a live ExternalThing and its second word is `ErlNode *`.
-    Some((unsafe { usize::try_from(*ptr.add(1)).unwrap() }, ids, len))
+    // The count is the first Uint32 in ExternalThing.data, before the packed IDs.
+    let len = external_thing_data(term) as u32 as usize;
+    for (i, id) in ids[..len].iter_mut().enumerate() {
+        let index = i + 1;
+        let word = boxed_word(term, 3 + index / 2);
+        *id = (word >> (32 * (index % 2))) as u32;
+    }
+    (boxed_word(term, 1) as usize, ids, len)
 }
 
 /// `DEF_WSTACK_SIZE` (global.h): the `DECLARE_WSTACK` default array length.
@@ -2693,49 +3146,34 @@ pub(crate) fn eq_array_words<'a>(left: u64, right: u64, count: usize) -> (&'a [u
     }
 }
 
-/// Payload word slices `[1..=len]` of two live boxed objects (tuple elements or bignum digits).
-// Port of erts/emulator/beam/utils.c (eq, ARITYVAL_SUBTAG and BIG_SUBTAG), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn eq_boxed_payload_words<'a>(
-    left: Term,
-    right: Term,
-    len: usize,
-) -> (&'a [u64], &'a [u64]) {
-    eq_array_words(left.0.wrapping_add(6), right.0.wrapping_add(6), len)
-}
-
 /// Selects the term array of two map objects after matching their headers and sizes.
 // Port of erts/emulator/beam/utils.c:1446-1486 (eq, MAP_SUBTAG), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn eq_map_arrays<'a>(left: Term, right: Term) -> Option<(&'a [u64], &'a [u64])> {
-    let header = left.header()?;
-    if right.header() != Some(header) {
-        return None;
-    }
-    // SAFETY: the headers and size fields describe initialized words of live map objects.
-    unsafe {
-        let left = left.raw_ptr();
-        let right = right.raw_ptr();
-        let header = Header::from_bits(header);
-        let layout = header.map_kind();
-        let (offset, words) = if layout == 1 {
-            (1, header.hamt_bitmap().count_ones() as usize)
-        } else {
-            let size = left.add(1).read();
-            if size != right.add(1).read() {
-                return None;
-            }
-            let words = match layout {
-                0 if size == 0 => 0,
-                0 => usize::try_from(size).unwrap() + 1,
-                2 => 16,
-                _ => header.hamt_bitmap().count_ones() as usize,
-            };
-            (2, words)
-        };
+pub(crate) fn eq_map_arrays<'h>(
+    left: Term,
+    right: Term,
+    header: Header,
+) -> Option<(&'h [u64], &'h [u64])> {
+    if header.map_kind() == crate::MAP_HEADER_TAG_FLATMAP_HEAD {
+        let size = boxed_word(left, 1);
+        if size != boxed_word(right, 1) {
+            return None;
+        }
+        let count = if size == 0 { 0 } else { size as usize + 1 };
         Some((
-            std::slice::from_raw_parts(left.add(offset), words),
-            std::slice::from_raw_parts(right.add(offset), words),
+            boxed_words_at(left, 2, count),
+            boxed_words_at(right, 2, count),
+        ))
+    } else {
+        let a = HashMapNode::from_header(left, header);
+        let b = HashMapNode::from_header(right, header);
+        if a.map_size() != b.map_size() {
+            return None;
+        }
+        let range = a.child_range();
+        Some((
+            boxed_words_at(left, range.start, range.len()),
+            boxed_words_at(right, range.start, range.len()),
         ))
     }
 }
@@ -3159,36 +3597,180 @@ pub fn wrap_refc_bitstring_at(
     offset: usize,
     size: usize,
 ) -> Term {
-    crate::heap::store(hp, (2 << 6) | BIN_REF);
-    crate::heap::store(hp.wrapping_add(1), binary.header_ptr() as u64);
-    crate::heap::store(hp.wrapping_add(2), 0);
-    let sub = hp.wrapping_add(3);
-    let result = init_refc_sub_bits(sub, Term::from_ptr(hp, 2), base as usize, offset, size);
-    if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
-        crate::heap::store(
-            sub.wrapping_add(1),
-            (base as u64 & !3) | crate::bits::SUB_BITS_VOLATILE,
-        );
-    }
-    result
+    store_at(hp, HEADER_BIN_REF);
+    store_at(hp.wrapping_add(1), binary.header_ptr() as u64);
+    store_at(hp.wrapping_add(2), 0);
+    let flags = if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
+        crate::bits::SUB_BITS_VOLATILE
+    } else {
+        0
+    };
+    erl_sub_bits_init(
+        hp.wrapping_add(3),
+        flags,
+        Term::from_ptr(hp, 2),
+        base as usize,
+        offset,
+        size,
+    )
 }
 
 // Port of erts/emulator/beam/erl_bits.h (erl_sub_bits_init), OTP-29.1.1.
 #[inline]
-pub(crate) fn init_refc_sub_bits(
+fn erl_sub_bits_init(
     hp: *mut u64,
+    flags: u64,
     bin_ref: Term,
     base: usize,
     offset: usize,
     size: usize,
 ) -> Term {
     let start = (base & 3) * 8 + offset;
-    crate::heap::store(hp, (4 << 6) | SUB_BITS);
-    crate::heap::store(hp.wrapping_add(1), (base & !3) as u64);
-    crate::heap::store(hp.wrapping_add(2), start as u64);
-    crate::heap::store(hp.wrapping_add(3), (start + size) as u64);
-    crate::heap::store(hp.wrapping_add(4), bin_ref.bits());
+    store_at(hp, HEADER_SUB_BITS);
+    store_at(hp.wrapping_add(2), start as u64);
+    store_at(hp.wrapping_add(3), (start + size) as u64);
+    store_at(hp.wrapping_add(1), (base & !3) as u64 | flags);
+    store_at(hp.wrapping_add(4), bin_ref.bits());
     Term::from_ptr(hp, 2)
+}
+
+impl<H: HeapAlloc + ?Sized> crate::TermBuilder<'_, H> {
+    /// Build the `term_to_iovec` result list from the used slots in reverse order.
+    ///
+    /// The encoder supplies at most `count` slots and retains the source bitstrings.
+    // Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal), OTP-29.1.1.
+    pub fn iovec_list(
+        &mut self,
+        result_bin: crate::RefcBinary,
+        segments: impl Iterator<Item = crate::IovecSegment>,
+        count: usize,
+    ) -> Term {
+        const BIN_REF_SIZE: usize = 3;
+        const SUB_BITS_SIZE: usize = 5;
+        let words = (2 + SUB_BITS_SIZE) * count + BIN_REF_SIZE;
+        let result_ref = self.heap.alloc_halloc(words);
+        let hp_end = result_ref.wrapping_add(words);
+        let base = result_bin.as_ptr() as usize;
+        let overhead = (result_bin.len() / 8) as u64;
+        let result_bin = result_bin.into_reference();
+
+        // Link the speculative BinRef only if the list needs a slice of this Binary.
+        store_at(result_ref, HEADER_BIN_REF);
+        store_at(result_ref.wrapping_add(1), result_bin.header_ptr() as u64);
+        let mut hp = result_ref.wrapping_add(BIN_REF_SIZE);
+        let mut result = Term::NIL;
+        let mut referenced_cbin = false;
+        for segment in segments {
+            let segment = match segment {
+                crate::IovecSegment::Term { term, len } => {
+                    debug_assert_eq!(boxed_header(term), Some(HEADER_SUB_BITS));
+                    let start = boxed_word(term, 2);
+                    let end = boxed_word(term, 3);
+                    if (len * 8) as u64 != end - start {
+                        // SAFETY: the encoder supplies a live ErlSubBits and each slot has
+                        // room for its ErlSubBits copy and cons in the disjoint HAlloc block.
+                        unsafe { std::ptr::copy_nonoverlapping(term.raw_ptr(), hp, SUB_BITS_SIZE) };
+                        store_at(hp.wrapping_add(3), start + (len * 8) as u64);
+                        let term = Term::from_ptr(hp, 2);
+                        hp = hp.wrapping_add(SUB_BITS_SIZE);
+                        term
+                    } else {
+                        term
+                    }
+                }
+                crate::IovecSegment::Own { offset, len } => {
+                    let term = erl_sub_bits_init(
+                        hp,
+                        0,
+                        Term::from_ptr(result_ref, 2),
+                        base,
+                        offset * 8,
+                        len * 8,
+                    );
+                    hp = hp.wrapping_add(SUB_BITS_SIZE);
+                    referenced_cbin = true;
+                    term
+                }
+            };
+            result = cons_at(hp, segment, result);
+            hp = hp.wrapping_add(2);
+        }
+        assert!(hp <= hp_end);
+        self.heap.hrelease(hp_end, hp);
+        if referenced_cbin {
+            self.heap
+                .link_bin_ref(result_ref, false, overhead, Some(result_bin));
+        }
+        result
+    }
+
+    /// Retain the Binary through the next collection and return any trailing reserved words.
+    // Port of erts/emulator/beam/erl_nif.c (enif_make_binary, fill_iovec_with_slice), OTP-29.1.1.
+    pub fn dummy_bin_ref(&mut self, owner: crate::OwnedBinaryRef, extra_words: usize) -> *mut u64 {
+        let overhead = (owner.capacity().expect("live Binary") / 8) as u64;
+        let hp = self.heap.alloc_halloc(3 + extra_words);
+        store_at(hp, HEADER_BIN_REF);
+        store_at(hp.wrapping_add(1), owner.header_ptr() as u64);
+        self.heap.link_bin_ref(hp, false, overhead, Some(owner));
+        hp.wrapping_add(3)
+    }
+
+    /// Copy a small NIF binary to the heap and retain its original storage in a dummy BinRef.
+    // Port of erts/emulator/beam/erl_nif.c (enif_make_binary), OTP-29.1.1.
+    pub fn heap_bits_with_dummy_bin_ref(
+        &mut self,
+        owner: crate::OwnedBinaryRef,
+        bytes: &[u8],
+    ) -> Term {
+        let size = bytes.len() * 8;
+        let hp = self.dummy_bin_ref(owner, crate::heap_bits_size(size));
+        // SAFETY: the allocation reserves the HeapBits after the BinRef, disjoint from bytes.
+        unsafe { write_heap_bitstring(hp, bytes, 0, size) }
+    }
+
+    /// Construct an external pid and transfer its node reference to the off-heap chain.
+    // Port of erts/emulator/beam/external.c (dec_pid), OTP-29.1.1.
+    pub fn external_pid(&mut self, node: crate::Node, index: u32, serial: u32) -> Term {
+        let hp = self.heap.alloc_halloc(4);
+        store_at(hp, (3 << 6) | crate::EXTERNAL_PID);
+        store_at(
+            hp.wrapping_add(3),
+            u64::from(index) | (u64::from(serial) << 32),
+        );
+        self.heap.link_node(hp, node);
+        Term::from_ptr(hp, 2)
+    }
+
+    /// Construct an external port and transfer its node reference to the off-heap chain.
+    // Port of erts/emulator/beam/external.c (dec_term, V4_PORT_EXT), OTP-29.1.1.
+    pub fn external_port(&mut self, node: crate::Node, id: u64) -> Term {
+        let hp = self.heap.alloc_halloc(4);
+        store_at(hp, (3 << 6) | crate::EXTERNAL_PORT);
+        store_at(hp.wrapping_add(3), id);
+        self.heap.link_node(hp, node);
+        Term::from_ptr(hp, 2)
+    }
+
+    /// Construct an external reference with a 32-bit count followed by its reference numbers.
+    // Port of erts/emulator/beam/external.c (dec_term, NEWER_REFERENCE_EXT), OTP-29.1.1.
+    pub fn external_ref(&mut self, node: crate::Node, ids: &[u32]) -> Term {
+        debug_assert!((1..=5).contains(&ids.len()));
+        let words = 4 + ids.len() / 2;
+        let hp = self.heap.alloc_halloc(words);
+        store_at(hp, (((words - 1) as u64) << 6) | crate::EXTERNAL_REF);
+        self.heap.link_node(hp, node);
+        // SAFETY: the word-aligned payload has space for the count, all ids and any padding.
+        unsafe {
+            let numbers = hp.add(3).cast::<u32>();
+            numbers.write(ids.len() as u32);
+            let numbers = numbers.add(1);
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), numbers, ids.len());
+            if ids.len().is_multiple_of(2) {
+                numbers.add(ids.len()).write(0);
+            }
+        }
+        Term::from_ptr(hp, 2)
+    }
 }
 
 /// Reconstruct an ETS bitstring with an aligned SubBits and BinRef in the destination heap.
@@ -3219,7 +3801,14 @@ pub unsafe fn decode_ets_binary<H: crate::HeapAlloc + ?Sized>(
         crate::heap::store(hp.wrapping_add(4), br_term.bits());
         Term::from_ptr(hp, 2)
     } else {
-        init_refc_sub_bits(hp, br_term, owner.payload_ptr() as usize, 0, capacity * 8)
+        erl_sub_bits_init(
+            hp,
+            0,
+            br_term,
+            owner.payload_ptr() as usize,
+            0,
+            capacity * 8,
+        )
     };
     heap.link_bin_ref(br, false, (capacity / 8) as u64, Some(owner));
     result
@@ -3255,7 +3844,7 @@ pub unsafe fn iolist_iovec_sub_bits(
     offset: usize,
     size: usize,
 ) -> Term {
-    init_refc_sub_bits(heap.alloc_halloc(5), bin_ref, base, offset, size)
+    erl_sub_bits_init(heap.alloc_halloc(5), 0, bin_ref, base, offset, size)
 }
 
 /// Publish the initialized prefix of a binary built by a BIF.
@@ -3328,7 +3917,7 @@ pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
                 let view = arinsal_alloc::raw::BinaryView::from_header(binary);
                 let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
                     .expect("live writable Binary has allocator metadata");
-                crate::bits::shrink_writable_binary(&mut allocation);
+                allocation.realloc(apparent_size);
                 pinned_header = allocation.header_ptr();
                 *bin_ref.add(1) = pinned_header as u64;
             }
@@ -3369,8 +3958,6 @@ pub fn with_iolist_binary_output<R>(term: Term, f: impl FnOnce(&mut [u8]) -> R) 
     let output = unsafe { crate::writable_bytes_mut(term) }?;
     Some(f(output))
 }
-
-pub use crate::bits::UninitBitstring;
 
 /// A newly allocated bitstring whose payload stays borrowed at the returned allocation address.
 ///

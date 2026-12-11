@@ -363,13 +363,13 @@ pub(crate) extern "C" fn adler32_2(
 fn combine(c_p: *mut ProcessHeader, reg: *mut Term, adler: bool) -> u64 {
     let [a, b, length] = crate::bif_table::bif_args::<3>(reg);
     let Some(a) = term_to_u32(a) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     let Some(b) = term_to_u32(b) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     let Some(length) = term_to_u32(length) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     sum_term(combine_sum(adler, a, b, length)).word()
 }
@@ -447,7 +447,7 @@ pub(crate) extern "C" fn md5_trap_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
     let Some(state) = md5_state_arg(context) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(md5_run(p, state, data).word())
 }
@@ -517,7 +517,7 @@ pub(crate) extern "C" fn md5_final_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [context] = crate::bif_table::bif_args::<1>(reg);
     let Some(state) = md5_state_arg(context) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(binary(p, &state.final_digest()).word())
 }

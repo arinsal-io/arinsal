@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::{
     Cons, DEF_WSTACK_SIZE, PinnedBitstring, SavedWordStack, Tuple, WStackDefault, WordStack,
-    erts_pin_bitstring, term_at_pointer, term_from_bits,
+    erts_pin_bitstring, term_at_pointer, term_from_bits, with_bignum_digits,
 };
 pub use external_dec_term::ErtsActiveExportEntryFn;
 use raw::Ep;
@@ -547,7 +547,7 @@ fn big_size(digits: usize) -> usize {
 }
 
 fn bignum_size(term: Term) -> Result<usize, EncodeError> {
-    term.with_bignum_digits_mut(|digits| {
+    with_bignum_digits(term, |digits, _| {
         let Some(last) = digits.last() else {
             return 0;
         };

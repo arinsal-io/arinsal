@@ -1,13 +1,112 @@
 //! Port of erts/emulator/beam/erl_map.c (hxnode_t bulk construction arrays), OTP-29.1.1.
 
+use super::{Cons, WrongShape, boxed_header, boxed_word, boxed_words_at};
 use crate::stack::WStack;
 use crate::{
-    Header, HeapAlloc, HxNode, MAP, MAP_HEADER_TAG_FLATMAP_HEAD, Term,
+    ARITY, Header, HeapAlloc, HxNode, MAP, MAP_HEADER_TAG_FLATMAP_HEAD,
+    MAP_HEADER_TAG_HAMT_HEAD_ARRAY, MAP_HEADER_TAG_HAMT_NODE_BITMAP, Term,
     hashmap_from_unsorted_array_with_random, hashmap_key_hash,
 };
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
+use std::{marker::PhantomData, mem::MaybeUninit};
+
+/// A boxed HAMT node. Heads carry the map size, bitmap nodes pack their occupied slots,
+/// and collision tuples have only leaf slots. Each leaf is a `Cons` with key and value.
+// Port of erts/emulator/beam/erl_map.h (HAMT_SUBTAG_*, MAP_HEADER_VAL), OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub struct HashMapNode<'h> {
+    term: Term,
+    first: usize,
+    len: usize,
+    heap: PhantomData<&'h ()>,
+}
+
+impl TryFrom<Term> for HashMapNode<'_> {
+    type Error = WrongShape;
+
+    #[inline(always)]
+    fn try_from(term: Term) -> Result<Self, WrongShape> {
+        let header = Header::from_bits(boxed_header(term).ok_or(WrongShape)?);
+        match header.thing_subtag() {
+            MAP if header.map_kind() != MAP_HEADER_TAG_FLATMAP_HEAD => {}
+            ARITY if header.arityval() >= 2 => {}
+            _ => return Err(WrongShape),
+        }
+        Ok(Self::from_header(term, header))
+    }
+}
+
+impl<'h> HashMapNode<'h> {
+    /// Interpret a header already selected as a HAMT head, bitmap node or collision tuple.
+    #[inline(always)]
+    pub(crate) fn from_header(term: Term, header: Header) -> Self {
+        debug_assert_eq!(term.bits() & 3, 2);
+        let (first, len) = if header.thing_subtag() == ARITY {
+            (1, header.arityval())
+        } else {
+            debug_assert_eq!(header.thing_subtag(), MAP);
+            debug_assert_ne!(header.map_kind(), MAP_HEADER_TAG_FLATMAP_HEAD);
+            let first = if header.map_kind() == MAP_HEADER_TAG_HAMT_NODE_BITMAP {
+                1
+            } else {
+                2
+            };
+            (first, hashmap_child_count(header))
+        };
+        Self {
+            term,
+            first,
+            len,
+            heap: PhantomData,
+        }
+    }
+
+    /// Whether this node stores a map size.
+    #[inline(always)]
+    pub fn is_head(&self) -> bool {
+        self.first == 2
+    }
+
+    /// The map size from a head node (`hashmap_size`).
+    #[inline(always)]
+    pub fn map_size(&self) -> Option<usize> {
+        self.is_head().then(|| boxed_word(self.term, 1) as usize)
+    }
+
+    /// Interpret a HAMT child if it is a leaf (`is_list` then `list_val`).
+    #[inline(always)]
+    pub fn leaf(term: Term) -> Option<Cons<'h>> {
+        Cons::list_val(term)
+    }
+
+    /// Terms in the packed child slots, in heap order.
+    #[inline(always)]
+    pub fn children(&self) -> impl DoubleEndedIterator<Item = Term> + ExactSizeIterator + '_ {
+        self.words().iter().copied().map(Term)
+    }
+
+    #[inline(always)]
+    pub(super) fn words(&self) -> &[u64] {
+        boxed_words_at(self.term, self.first, self.len)
+    }
+
+    #[inline(always)]
+    pub(crate) fn child_range(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.len
+    }
+}
+
+// Port of erts/emulator/beam/erl_map.c (hashmap_iterator_next) and erl_map.h
+// (HAMT_HEAD_ARRAY_SZ, hashmap_bitcount), OTP-29.1.1.
+#[inline(always)]
+fn hashmap_child_count(header: Header) -> usize {
+    if header.map_kind() == MAP_HEADER_TAG_HAMT_HEAD_ARRAY {
+        16
+    } else {
+        header.hamt_bitmap().count_ones() as usize
+    }
+}
 
 /// Total words of a live boxed object, including its header.
 ///
@@ -23,7 +122,7 @@ pub unsafe fn boxed_object_words(header: Header, ptr: *const u64) -> usize {
                 // SAFETY: a live flatmap has its size in word 1.
                 payload += unsafe { *ptr.add(1) } as usize + 1;
             } else {
-                payload += header.hamt_bitmap().count_ones() as usize;
+                payload += hashmap_child_count(header);
             }
         }
         crate::FUN => payload += header.fun_num_free(),
@@ -87,29 +186,19 @@ pub(crate) fn hashmap_iterator_next(stack: &mut WStack<u64, 16>) -> Term {
         }
         let mut index = stack.pop().expect("hashmap iterator index") as usize;
         loop {
-            // SAFETY: the stack and child descent hold live HAMT nodes. Each header
-            // determines its child range, and index is tested before a child is loaded.
-            unsafe {
-                let base = node.raw_ptr();
-                let header = crate::Header::from_bits(base.read());
-                let start = if header.thing_subtag() == crate::MAP {
-                    crate::hamt::child_range(header, 0).start
-                } else {
-                    1
-                };
-                let end = boxed_object_words(header, base);
-                if index + start == end {
-                    break;
-                }
-                let child = Term(base.add(index + start).read());
-                index += 1;
-                stack.push_words([index as u64, node.bits()]);
-                if child.bits() & 3 == 1 {
-                    return child;
-                }
-                node = child;
-                index = 0;
+            let header = Header::from_bits(boxed_word(node, 0));
+            let view = HashMapNode::from_header(node, header);
+            let Some(&child) = view.words().get(index) else {
+                break;
+            };
+            let child = Term(child);
+            index += 1;
+            stack.push_words([index as u64, node.bits()]);
+            if child.bits() & 3 == 1 {
+                return child;
             }
+            node = child;
+            index = 0;
         }
     }
 }

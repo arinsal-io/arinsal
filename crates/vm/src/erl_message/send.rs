@@ -96,6 +96,7 @@ impl crate::CP<'_> {
                     receiver.proc_ref(),
                     receiver_locks | ERTS_PROC_LOCK_MAIN,
                     node,
+                    None,
                 );
                 // bif.c (do_send): erts_proc_unlock(rp, rp_locks) after erts_send_message.
                 self.bump_send_reds(words);
@@ -133,7 +134,14 @@ impl crate::CP<'_> {
             };
             (node, words)
         };
-        crate::erts_queue_proc_message(esdp, me, receiver.proc_ref(), receiver_locks, envelope);
+        crate::erts_queue_proc_message(
+            esdp,
+            me,
+            receiver.proc_ref(),
+            receiver_locks,
+            envelope,
+            None,
+        );
         self.bump_send_reds(words);
     }
 

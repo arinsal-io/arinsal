@@ -8,14 +8,14 @@ use arinsal_term::{ProcessHeap, Term};
 pub(super) fn list_to_tuple_body(
     heap: &mut ProcessHeap,
     list: Term,
-    on_badarg: impl FnOnce() -> u64,
-) -> u64 {
+    on_badarg: impl FnOnce() -> Term,
+) -> Term {
     let len = arinsal_term::raw::proper_list_len(list);
     if !(0..=super::ERTS_MAX_TUPLE_SIZE as isize).contains(&len) {
         return on_badarg();
     }
     // SAFETY: the count proves the arity and the BIF keeps the list's heap stable.
-    unsafe { arinsal_term::raw::list_to_tuple(list, len as usize, heap).word() }
+    unsafe { arinsal_term::raw::list_to_tuple(list, len as usize, heap) }
 }
 
 /// Validate `BIF_ARG_1..2`, reserve `arity + 1` words with `HAlloc`, copy the tuple with
@@ -27,14 +27,15 @@ pub(super) fn list_to_tuple_body(
 #[inline(always)]
 pub(super) fn setelement_body(
     heap: &mut ProcessHeap,
-    reg: *const arinsal_term::Term,
-    on_badarg: impl FnOnce() -> u64,
-) -> u64 {
+    reg: *const Term,
+    on_badarg: impl FnOnce() -> Term,
+) -> Term {
     let reg = reg.cast::<u64>();
     // SAFETY: `reg` points to the 3 live BIF argument words (`BIF_ALIST_3`), which are valid
     // Erlang terms (never header words, so `word & 1 == 0` iff boxed per `erl_term.h:203`).
     // When boxed with an arityval header (`header & 63 == 0`), `ptr = tuple - 2` points to
     // `size = arity + 1` live words disjoint from `HAlloc`'s fresh `hp`, and `1 <= ix < size`.
+    // The full copy followed by the slot write leaves a valid tuple at `hp`.
     unsafe {
         let index = reg.read();
         if index & 15 != 15 {
@@ -57,7 +58,7 @@ pub(super) fn setelement_body(
         let hp = heap.alloc_halloc(size);
         std::ptr::copy_nonoverlapping(ptr, hp, size);
         hp.add(ix).write(reg.add(2).read());
-        hp as u64 + 2
+        Term::from_raw_bits(hp as u64 + 2)
     }
 }
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD), OTP-29.1.1.

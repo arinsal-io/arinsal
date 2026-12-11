@@ -3874,25 +3874,6 @@ zero_large() -> <<0:1024>>.
 
     const WARM: ArgVal = ArgVal::xreg(63);
 
-    /// A block extracting a bitstring of more than 64 bits whose heap need
-    /// `common::bs::extracted_bitstring_size` does not take from erts'
-    /// `erts_extracted_bitstring_size` (erl_bits.h): its test_heap differs from erts'.
-    fn heap_need_deviates(block: &[String]) -> bool {
-        block.iter().any(|l| {
-            l.strip_prefix("# get binary ")
-                .and_then(|n| n.parse::<u64>().ok())
-                .is_some_and(|bits| {
-                    // erts_extracted_bitstring_size and common::bs's version of it.
-                    let (erts, ours) = if bits <= ERL_ONHEAP_BITS_LIMIT {
-                        (heap_bits_size(bits), heap_bits_size(bits).max(8))
-                    } else {
-                        (ERL_SUB_BITS_SIZE, 8)
-                    };
-                    bits > 64 && erts != ours
-                })
-        })
-    }
-
     fn fragment_addresses() -> Vec<Option<usize>> {
         (0..GLOBAL_LABELS.len())
             .map(|i| Some(0x7000_0000 + 64 * i))
@@ -3959,7 +3940,6 @@ zero_large() -> <<0:1024>>.
             return;
         }
         let mut compared = 0;
-        let mut deviating = 0;
         let mut matched = 0;
         let mut failed: Vec<&Vec<String>> = Vec::new();
         for block in &blocks {
@@ -3972,10 +3952,6 @@ zero_large() -> <<0:1024>>.
                     .any(|l| l.ends_with("fetching of BEAM register"))
                     && warm.is_none())
             {
-                continue;
-            }
-            if heap_need_deviates(block) {
-                deviating += 1;
                 continue;
             }
             let Some(expected) = expected(block) else {
@@ -4008,10 +3984,7 @@ zero_large() -> <<0:1024>>.
                 failed.push(block);
             }
         }
-        eprintln!(
-            "{op}: {matched}/{compared} blocks byte-identical; {deviating} skipped for the \
-             common::bs heap-need deviation"
-        );
+        eprintln!("{op}: {matched}/{compared} blocks byte-identical");
         assert!(
             matched >= min && matched == compared,
             "{op}: {matched}/{compared} matched; first mismatch: {:#?}",

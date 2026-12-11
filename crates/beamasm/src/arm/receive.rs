@@ -4,194 +4,202 @@
 //! called by address (`runtime_call`), the shared fragments through the global assembler.
 
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::ArgLabel;
+use crate::common::args::{ArgLabel, ArgRegister, ArgSource};
 use arinsal_a64::enc::{Cond, Gpr};
 
 use crate::arm::rt::{self, addr};
-use crate::module::{ArgVal, BeamModuleAssembler};
+use crate::module::BeamModuleAssembler;
+use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
+const ARG1: Gpr = Gpr::x(0);
+const ARG2: Gpr = Gpr::x(1);
+const ARG3: Gpr = Gpr::x(2);
+const ARG4: Gpr = Gpr::x(3);
+const ARG5: Gpr = Gpr::x(4);
+const C_P: Gpr = Gpr::x(21);
 const FCALLS: Gpr = Gpr::w(22);
+const HTOP: Gpr = Gpr::x(23);
+const E: Gpr = Gpr::x(20);
+const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
+const NUM_XREGS: usize = super::beam_asm::NUM_REGISTER_BACKED_XREGS as usize;
 
 impl BeamModuleAssembler {
     /// Reserves a receive marker and writes its reference term to the destination.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:25-34, OTP-29.1.1
-    pub fn emit_recv_marker_reserve(&mut self, dst: ArgVal) {
-        self.emit_runtime_hook(
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:35-44, OTP-29.1.1.
+    pub fn emit_recv_marker_reserve(&mut self, dst: ArgRegister) {
+        self.emit_receive_runtime_call(
             addr(rt::erts_msgq_recv_marker_insert as *const ()),
-            &[],
-            6,
-            crate::Update::HEAP_ALLOC,
+            NUM_XREGS,
+            Update::HEAP_ALLOC,
         );
-        self.store_operand(dst, Gpr::x(0))
+        self.store_operand(dst.into(), ARG1);
     }
 
     /// Binds a receive marker to a reference.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:36-49, OTP-29.1.1
-    pub fn emit_recv_marker_bind(&mut self, marker: ArgVal, reference: ArgVal) {
-        let marker = self.source_reg(marker);
-        self.code.emit(|e| e.mov_reg(Gpr::x(12), marker));
-        let reference = self.source_reg_into(reference, Gpr::x(17));
-        self.code.emit(|e| e.mov_reg(Gpr::x(10), reference));
-        self.emit_runtime_hook(
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:46-60, OTP-29.1.1.
+    pub fn emit_recv_marker_bind(&mut self, marker: ArgRegister, reference: ArgRegister) {
+        let (marker, reference) =
+            self.load_two_sources(marker.into(), ARG2, reference.into(), ARG3);
+        if marker != ARG2 {
+            self.code.emit(|e| e.mov_reg(ARG2, marker));
+        }
+        if reference != ARG3 {
+            self.code.emit(|e| e.mov_reg(ARG3, reference));
+        }
+        self.emit_receive_runtime_call(
             addr(rt::erts_msgq_recv_marker_bind as *const ()),
-            &[Gpr::x(12), Gpr::x(10)],
-            6,
-            crate::Update::NONE,
-        )
+            NUM_XREGS,
+            Update::NONE,
+        );
     }
 
     /// Clears the receive marker associated with a reference.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:51-60, OTP-29.1.1
-    pub fn emit_recv_marker_clear(&mut self, reference: ArgVal) {
-        let reference = self.source_reg(reference);
-        self.emit_runtime_hook(
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:62-71, OTP-29.1.1.
+    pub fn emit_recv_marker_clear(&mut self, reference: ArgRegister) {
+        self.mov_arg_to_reg(ARG2, reference.into());
+        self.emit_receive_runtime_call(
             addr(rt::erts_msgq_recv_marker_clear as *const ()),
-            &[reference],
-            6,
-            crate::Update::NONE,
-        )
+            NUM_XREGS,
+            Update::NONE,
+        );
     }
 
     /// Restores the saved receive position associated with a reference.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:62-71, OTP-29.1.1
-    pub fn emit_recv_marker_use(&mut self, reference: ArgVal) {
-        let reference = self.source_reg(reference);
-        self.emit_runtime_hook(
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:73-82, OTP-29.1.1.
+    pub fn emit_recv_marker_use(&mut self, reference: ArgRegister) {
+        self.mov_arg_to_reg(ARG2, reference.into());
+        self.emit_receive_runtime_call(
             addr(rt::erts_msgq_recv_marker_set_save as *const ()),
-            &[reference],
-            6,
-            crate::Update::NONE,
-        )
+            NUM_XREGS,
+            Update::NONE,
+        );
     }
 
     /// Peeks the next message and branches to the wait label when the queue is empty.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:106-238 (emit_i_loop_rec_shared,
-    // emit_i_loop_rec), OTP-29.1.1. The reduction test, the receive helper, the four-reduction
-    // charge per fetch and the schedule-out live in the process-wide fragment.
-    pub fn emit_i_loop_rec(&mut self, wait: ArgVal) {
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:232-240, OTP-29.1.1.
+    pub fn emit_i_loop_rec(&mut self, wait: ArgLabel) {
         let entry = self.code.new_label();
         self.code.bind(entry);
-        self.code.adr(Gpr::x(0), entry);
-        let wait = self.resolve_beam_label(wait.r#as());
-        self.code.adr(Gpr::x(1), wait);
-        self.fragment_call(self.ga(GlobalLabels::ILoopRecShared))
+        self.code.adr(ARG1, entry);
+        self.mov_arg_to_reg(ARG2, wait.into());
+        self.fragment_call(self.ga(GlobalLabels::ILoopRecShared));
     }
 
     /// Removes the current message and updates the reduction count.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:135-149, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:242-256, OTP-29.1.1.
     pub fn emit_remove_message(&mut self) {
-        self.emit_runtime_hook(
-            addr(rt::beam_jit_remove_message as *const ()),
-            // `beam_jit_remove_message(c_p, FCALLS, HTOP, E, active_code_ix)`
-            &[Gpr::x(22), Gpr::x(23), Gpr::x(20), Gpr::x(24)],
-            6,
-            // erts passes HTOP/E by value; the hook runs process-heap code (message
-            // accounting, seq_trace), so the cursors are published and reloaded around it.
-            crate::Update::HEAP_ALLOC,
-        );
+        self.code.emit(|e| {
+            e.mov_reg(ARG3, HTOP)?;
+            e.mov_reg(ARG4, E)
+        });
+        emit_enter_runtime(&mut self.code, NUM_XREGS, Update::NONE);
+        self.code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            e.mov_reg(Gpr::w(1), FCALLS)?;
+            e.mov_reg(ARG5, ACTIVE_CODE_IX)
+        });
+        self.fragment_call(addr(rt::beam_jit_remove_message as *const ()));
         self.code.emit(|e| e.mov_reg(FCALLS, Gpr::w(0)));
+        emit_leave_runtime(&mut self.code, NUM_XREGS, Update::NONE);
     }
 
     /// Advances the saved position and branches to the next receive loop pass.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:151-164, OTP-29.1.1
-    pub fn emit_loop_rec_end(&mut self, dest: ArgVal) {
-        self.emit_runtime_hook(
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:258-269, OTP-29.1.1.
+    pub fn emit_loop_rec_end(&mut self, dest: ArgLabel) {
+        self.emit_receive_runtime_call(
             addr(rt::erts_msgq_set_save_next as *const ()),
-            &[],
             0,
-            crate::Update::NONE,
+            Update::NONE,
         );
         self.code.emit(|e| e.sub_imm(FCALLS, FCALLS, 1, false));
-        let dest = self.resolve_beam_label(dest.r#as());
+        let dest = self.resolve_beam_label(dest);
         self.code.b(dest);
         self.code.mark_unreachable();
     }
 
     /// Waits with the queue unlocked, then returns to the scheduler.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:166-180, OTP-29.1.1
-    pub fn emit_wait_unlocked(&mut self, dest: ArgVal) {
-        self.emit_wait(self.ga(GlobalLabels::WaitUnlockedShared), dest.val as u32);
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:271-282, OTP-29.1.1.
+    pub fn emit_wait_unlocked(&mut self, dest: ArgLabel) {
+        self.emit_wait(addr(rt::beam_jit_wait_unlocked as *const ()), dest);
         self.code.mark_unreachable();
     }
 
     /// Waits with the queue lock held, then returns to the scheduler.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:182-198, OTP-29.1.1
-    pub fn emit_wait_locked(&mut self, dest: ArgVal) {
-        self.emit_wait(self.ga(GlobalLabels::WaitLockedShared), dest.val as u32);
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:284-298, OTP-29.1.1.
+    pub fn emit_wait_locked(&mut self, dest: ArgLabel) {
+        self.emit_wait(addr(rt::beam_jit_wait_locked as *const ()), dest);
         // Must check stubs here because this branch is followed by a label when part of
         // `wait_timeout_locked`.
         self.mark_unreachable_check_pending_stubs()
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:166-198 (emit_wait_unlocked,
-    // emit_wait_locked), OTP-29.1.1.
-    // The process-wide fragment records the wait for the scheduler; the process then leaves
-    // native code as a yield that resumes at `dest` (the `loop_rec` label of the receive).
-    fn emit_wait(&mut self, shared: usize, dest: u32) {
-        let dest = self.resolve_beam_label(ArgLabel::new(dest));
-        self.code.adr(Gpr::x(0), dest);
-        self.fragment_call(shared)
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:271-298, OTP-29.1.1.
+    fn emit_wait(&mut self, helper: usize, dest: ArgLabel) {
+        emit_enter_runtime(&mut self.code, 0, Update::NONE);
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.mov_arg_to_reg(ARG2, dest.into());
+        self.fragment_call(helper);
+        emit_leave_runtime(&mut self.code, 0, Update::NONE);
+        self.fragment_branch(self.ga(GlobalLabels::DoSchedule));
     }
 
     /// Takes the receive lock, then uses the locked timeout wait path.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:200-210, OTP-29.1.1
-    pub fn emit_wait_timeout_unlocked(&mut self, src: ArgVal, dest: ArgVal) {
-        self.emit_receive_runtime_call(addr(rt::beam_jit_take_receive_lock as *const ()), &[]);
-        self.emit_wait_timeout_at(src, dest.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:300-310, OTP-29.1.1.
+    pub fn emit_wait_timeout_unlocked(&mut self, src: ArgSource, dest: ArgLabel) {
+        self.emit_receive_runtime_call(
+            addr(rt::beam_jit_take_receive_lock as *const ()),
+            0,
+            Update::NONE,
+        );
+        self.emit_wait_timeout_locked(src, dest);
     }
 
     /// Waits for a message or timeout while holding the receive lock.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:212-243, OTP-29.1.1
-    pub fn emit_wait_timeout_locked(&mut self, src: ArgVal, dest: ArgVal) {
-        self.emit_wait_timeout_at(src, dest.val as u32)
-    }
-
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:312-334, OTP-29.1.1.
-    fn emit_wait_timeout_at(&mut self, timeout: ArgVal, dest: u32) {
-        let timeout = self.source_reg(timeout);
-        self.code.emit(|e| e.mov_reg(Gpr::x(9), timeout));
-        let next = self.code.new_label();
-        self.code.adr(Gpr::x(10), next);
-        self.emit_receive_runtime_call(
-            addr(rt::beam_jit_wait_timeout as *const ()),
-            &[Gpr::x(9), Gpr::x(10)],
-        );
+    pub fn emit_wait_timeout_locked(&mut self, timeout: ArgSource, dest: ArgLabel) {
         let wait = self.code.new_label();
-        self.code.emit(|e| e.cmp_imm(Gpr::x(0), 1, false));
+        let next = self.code.new_label();
+        self.mov_arg_to_reg(ARG2, timeout.into());
+        emit_enter_runtime(&mut self.code, 0, Update::NONE);
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.code.adr(ARG3, next);
+        self.fragment_call(addr(rt::beam_jit_wait_timeout as *const ()));
+        emit_leave_runtime(&mut self.code, 0, Update::NONE);
+        self.code.emit(|e| e.cmp_imm(ARG1, 1, false));
         self.code.b_cond(Cond::Eq, wait);
         // RET_next < RET_wait < RET_badarg, so one compare distinguishes all three.
         self.code.b_cond(Cond::Lt, next);
-        self.branch_error();
+        let instruction = self
+            .current_label
+            .expect("wait_timeout outside a BEAM label");
+        self.code.adr(ARG2, instruction);
+        self.fragment_branch(self.ga(GlobalLabels::RaiseExceptionNullExp));
         self.code.bind(wait);
-        self.emit_wait_locked(ArgVal::label(dest));
+        self.emit_wait_locked(dest);
         self.code.bind(next);
     }
 
     /// Clears a timeout while the receive lock is held.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:245-254, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:336-344, OTP-29.1.1.
     pub fn emit_timeout_locked(&mut self) {
-        self.emit_receive_runtime_call(addr(rt::beam_jit_timeout_locked as *const ()), &[])
+        self.emit_receive_runtime_call(
+            addr(rt::beam_jit_timeout_locked as *const ()),
+            0,
+            Update::NONE,
+        )
     }
 
     /// Clears a receive timeout.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:256-265, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:346-354, OTP-29.1.1.
     pub fn emit_timeout(&mut self) {
-        self.emit_receive_runtime_call(addr(rt::beam_jit_timeout as *const ()), &[])
+        self.emit_receive_runtime_call(addr(rt::beam_jit_timeout as *const ()), 0, Update::NONE)
     }
 
-    /// Calls a receive helper with the same runtime frame as the direct JIT calls: no
-    /// post-call process error check is needed because the opcode interprets its return value.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:200-265, OTP-29.1.1.
-    fn emit_receive_runtime_call(&mut self, helper: usize, args: &[Gpr]) {
-        crate::emit_enter_runtime(&mut self.code, 0, crate::Update::NONE);
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), Gpr::x(21))?;
-            for (index, arg) in args.iter().copied().enumerate() {
-                e.mov_reg(Gpr::x(index as u8 + 1), arg)?;
-            }
-            Ok(())
-        });
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:35-81,258-269,336-354, OTP-29.1.1.
+    fn emit_receive_runtime_call(&mut self, helper: usize, live: usize, update: Update) {
+        emit_enter_runtime(&mut self.code, live, update);
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
         self.fragment_call(helper);
-        crate::emit_leave_runtime(&mut self.code, 0, crate::Update::NONE);
+        emit_leave_runtime(&mut self.code, live, update);
     }
 }

@@ -1485,11 +1485,7 @@ fn process_info_item_initial_call(
     let initial = src.read(p.process()).initial_mfa();
     let arity = Term::small(initial.arity as i64).expect("a small integer");
     info_produce(factory, p, reserve, 4, |block| {
-        block.tuple3(
-            crate::native_hooks::from_raw(initial.module),
-            crate::native_hooks::from_raw(initial.function),
-            arity,
-        )
+        block.tuple3(initial.module, initial.function, arity)
     })
 }
 
@@ -1591,21 +1587,13 @@ fn current_function(
         let mfa_ref = crate::natives::raw::code_mfa(current as usize);
         let arity = Term::small(mfa_ref.arity as i64).expect("a small integer");
         info_produce(factory, p, *reserve, 4, |block| {
-            block.tuple3(
-                crate::native_hooks::from_raw(mfa_ref.module),
-                crate::native_hooks::from_raw(mfa_ref.function),
-                arity,
-            )
+            block.tuple3(mfa_ref.module, mfa_ref.function, arity)
         })
     } else {
         let mfa = fi.mfa();
         let arity = Term::small(mfa.arity as i64).expect("a small integer");
         info_produce(factory, p, *reserve, 4, |block| {
-            block.tuple3(
-                crate::native_hooks::from_raw(mfa.module),
-                crate::native_hooks::from_raw(mfa.function),
-                arity,
-            )
+            block.tuple3(mfa.module, mfa.function, arity)
         })
     }
 }
@@ -1868,17 +1856,9 @@ fn dictionary_lookup(selector: Term) -> Option<(Term, Term)> {
 pub(crate) fn print_function_from_pc(text: &mut impl std::io::Write, pc: usize) {
     if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(pc) {
         let mut buf = Vec::new();
-        arinsal_arith::printf_term::erts_printf_t(
-            &mut buf,
-            crate::native_hooks::from_raw(mfa.module),
-            -1,
-        );
+        arinsal_arith::printf_term::erts_printf_t(&mut buf, mfa.module, -1);
         buf.push(b':');
-        arinsal_arith::printf_term::erts_printf_t(
-            &mut buf,
-            crate::native_hooks::from_raw(mfa.function),
-            -1,
-        );
+        arinsal_arith::printf_term::erts_printf_t(&mut buf, mfa.function, -1);
         let offset = pc as isize - std::ptr::from_ref(mfa) as isize;
         erts_printf_buf(text, &buf);
         erts_print!(text, "/{} + {offset}", mfa.arity);
@@ -2204,7 +2184,7 @@ pub(crate) fn handle_process_info(
         let message = node.message_words_mut();
         message.term = reply;
         message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
-        crate::erts_queue_proc_message(esdp, p.process(), recipient.proc_ref(), 0, node);
+        crate::erts_queue_proc_message(esdp, p.process(), recipient.proc_ref(), 0, node, None);
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }

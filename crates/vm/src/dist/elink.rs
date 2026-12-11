@@ -444,11 +444,12 @@ pub(super) fn link_external(
                     None
                 }
             };
-            if let Some(dist_half) = inserting
-                && let Err(dist_half) = dist_half.dist_insert(mld)
-            {
-                // The connection went down after the prepare.
-                send_link_exit_noconnection(dist_half);
+            if let Some(dist_half) = inserting {
+                // `ASSERT(inserted)`: the read-locked entry keeps its connection alive.
+                dist_half
+                    .dist_insert(mld)
+                    .ok()
+                    .expect("a read-locked connected entry accepts the link");
             }
             drop(entry);
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
@@ -470,7 +471,11 @@ pub(super) fn link_external(
 /// connection (`erts_link_release_both`), else alone (`erts_link_release`).
 fn replace_proc_half(p: &mut crate::CP<'_>, remote: Term, proc_half: Link, delete_dist: bool) {
     if let Some(old) = p.links_mut().remove_external(remote) {
-        let deleted = delete_dist && old.dist_delete_other();
+        let deleted = if delete_dist {
+            old.dist_delete_other()
+        } else {
+            0
+        };
         old.release_external(deleted);
     }
     p.links_mut().insert(proc_half);

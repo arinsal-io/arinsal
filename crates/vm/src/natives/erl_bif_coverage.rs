@@ -229,7 +229,7 @@ pub(crate) extern "C" fn code_set_coverage_mode_1(
 ) -> Term {
     let [mode] = crate::bif_table::bif_args::<1>(reg);
     let Some(next) = coverage_mode_from(mode) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let previous = crate::erl_init::erts_coverage_mode();
     crate::erl_init::set_erts_coverage_mode(next);
@@ -257,7 +257,7 @@ pub(crate) extern "C" fn code_get_coverage_mode_1(
 ) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(hdr) = coverage_version(module) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(
         coverage_mode_atom(coverage_mode_from_hdr(hdr.coverage_mode())).word(),
@@ -274,7 +274,7 @@ pub(crate) extern "C" fn code_get_coverage_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [kind, module] = crate::bif_table::bif_args::<2>(reg);
     let (Some(kind), Some(hdr)) = (kind.as_atom(), coverage_version(module)) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let result = if kind == atoms::FUNCTION {
         get_function_coverage(p, hdr)
@@ -283,7 +283,7 @@ pub(crate) extern "C" fn code_get_coverage_2(
     } else if global_atoms().text(kind) == Some("cover_id_line") {
         get_cover_id_line(p, hdr)
     } else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(result.word())
 }
@@ -297,10 +297,10 @@ pub(crate) extern "C" fn code_reset_coverage_1(
 ) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(hdr) = coverage_version(module) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if !hdr.reset_coverage() {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     crate::native_hooks::from_raw(Term::atom(atoms::OK).word())
 }

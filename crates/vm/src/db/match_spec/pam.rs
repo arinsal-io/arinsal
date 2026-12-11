@@ -280,7 +280,7 @@ fn run_program(
                     match arinsal_maps::get_ptr(map, key).expect("matchMap validated the map") {
                         Some(value) => {
                             push_sp!(ep);
-                            ep = value;
+                            ep = value.cast();
                         }
                         None => fail!(),
                     }

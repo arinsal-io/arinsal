@@ -2,8 +2,11 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_records.cpp, OTP-29.1.1.
 
-use crate::common::args::{ArgLabel, Type};
-use arinsal_a64::enc::{Cond, Gpr};
+use crate::arm::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, load_x_reg_array};
+use crate::common::args::{
+    ArgAtom, ArgConstant, ArgLabel, ArgLiteral, ArgRegister, ArgSource, ArgWord,
+};
+use arinsal_a64::enc::{Cond, Gpr, Shift};
 
 use crate::rt::addr;
 use crate::{
@@ -12,16 +15,6 @@ use crate::{
 };
 
 const C_P: Gpr = Gpr::x(21);
-const E: Gpr = Gpr::x(20);
-const X: [Gpr; 6] = [
-    Gpr::x(25),
-    Gpr::x(26),
-    Gpr::x(27),
-    Gpr::x(28),
-    logical_xreg(15),
-    logical_xreg(16),
-];
-const SCHEDULER_REGS: Gpr = Gpr::x(19);
 // erts' ARG1..ARG6 (arm/beam_asm.hpp).
 const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
@@ -29,36 +22,37 @@ const ARG3: Gpr = Gpr::x(2);
 const ARG4: Gpr = Gpr::x(3);
 const ARG5: Gpr = Gpr::x(4);
 const ARG6: Gpr = Gpr::x(5);
-const TMP: Gpr = Gpr::x(8);
 const TMP2: Gpr = Gpr::x(9);
 const TMP3: Gpr = Gpr::x(10);
-const TAG_BOXED: u16 = 2;
+const TAG_BOXED: i16 = 2;
 const HEADER_MASK: u16 = 0x3f;
 const HEADER_RECORD: u16 = 0x1c;
 
-// These entries map logical XREG4/5 to their caller-saved hardware registers.
-const fn logical_xreg(index: u8) -> Gpr {
-    Gpr::x(index)
-}
+const NUM_XREGS: usize = NUM_REGISTER_BACKED_XREGS as usize;
+const RECORD_DEF_MODULE: i16 = 24;
+const RECORD_DEF_IS_EXPORTED: i16 = 40;
+const RECORD_INSTANCE_DEFINITION: i16 = 8;
+const RECORD_UPDATE: Update = Update::HEAP_ALLOC
+    .union(Update::X_REGS)
+    .union(Update::REDUCTIONS);
 
 impl BeamModuleAssembler {
     /// Tests whether a boxed term has OTP's native record header.
     // Port of erts/emulator/beam/jit/arm/instr_records.cpp:29-45 (emit_is_any_native_record),
     // OTP-29.1.1.
-    pub fn emit_is_any_native_record(&mut self, fail: ArgVal, src: ArgVal) {
-        let source = self.source_reg(src);
-        let fail = self.resolve_beam_label(fail.r#as());
-        self.code.emit(|e| {
-            e.and_imm(TMP, source, 7)?;
-            e.cmp_imm(TMP, TAG_BOXED, false)
+    pub fn emit_is_any_native_record(&mut self, fail: ArgLabel, src: ArgRegister) {
+        let src: ArgVal = src.into();
+        let source = self.source_reg_into(src, ARG3);
+        let fail = self.resolve_beam_label(fail);
+        self.emit_is_boxed_arg(fail, src, source);
+        self.preserve_cache(&[TMP3], |this| {
+            this.code.emit(|e| {
+                e.ldur(TMP3, source, -TAG_BOXED)?;
+                e.and_imm(TMP3, TMP3, u64::from(HEADER_MASK))?;
+                e.cmp_imm(TMP3, HEADER_RECORD, false)
+            });
+            this.code.b_cond(Cond::Ne, fail);
         });
-        self.code.b_cond(Cond::Ne, fail);
-        self.code.emit(|e| e.and_imm(TMP, source, !7));
-        self.code.emit(|e| e.ldr_uoff(TMP, TMP, 0));
-        self.code
-            .emit(|e| e.and_imm(TMP, TMP, u64::from(HEADER_MASK)));
-        self.code.emit(|e| e.cmp_imm(TMP, HEADER_RECORD, false));
-        self.code.b_cond(Cond::Ne, fail);
     }
 
     /// Tests a native record's module and name atoms.
@@ -66,58 +60,52 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_is_native_record(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        module: ArgVal,
-        name: ArgVal,
+        fail: ArgLabel,
+        src: ArgRegister,
+        module: ArgAtom,
+        name: ArgAtom,
     ) {
-        let source = self.source_reg(src);
-        self.code.emit(|e| e.and_imm(TMP, source, !7));
-        self.code.emit(|e| e.ldr_uoff(TMP, TMP, 8));
-        self.code.emit(|e| e.and_imm(TMP, TMP, !7));
-        self.code.emit(|e| e.ldp(TMP2, TMP3, TMP, 24));
-        let module = self.source_reg(module);
-        self.code
-            .emit(|e| e.cmp_reg(TMP2, module, arinsal_a64::enc::Shift::Lsl, 0));
-        let fail = self.resolve_beam_label(fail.r#as());
-        self.code.b_cond(Cond::Ne, fail);
-        let name = self.source_reg(name);
-        self.code
-            .emit(|e| e.cmp_reg(TMP3, name, arinsal_a64::enc::Shift::Lsl, 0));
-        self.code.b_cond(Cond::Ne, fail);
+        let source = self.source_reg_into(src.into(), ARG3);
+        let fail = self.resolve_beam_label(fail);
+        self.preserve_cache(&[TMP1, TMP2, TMP3], |this| {
+            this.code.emit(|e| {
+                e.ldur(TMP1, source, RECORD_INSTANCE_DEFINITION - TAG_BOXED)?;
+                e.add_imm(TMP1, TMP1, (RECORD_DEF_MODULE - TAG_BOXED) as u16, false)?;
+                e.ldp(TMP2, TMP3, TMP1, 0)?;
+                e.mov_const(TMP1, module.get())?;
+                e.cmp_reg(TMP2, TMP1, Shift::Lsl, 0)?;
+                e.mov_const(TMP1, name.get())?;
+                e.ccmp_reg(TMP3, TMP1, 0, Cond::Eq)
+            });
+            this.code.b_cond(Cond::Ne, fail);
+        });
     }
 
     /// Tests whether a record is accessible from an external or local operation.
     // Port of erts/emulator/beam/jit/arm/instr_records.cpp:73-115 (emit_is_record_accessible),
     // OTP-29.1.1.
-    pub fn emit_is_record_accessible(&mut self, fail: ArgVal, src: ArgVal, scope: ArgVal) {
-        // `Scope.as<ArgAtom>().get() == am_external`.
-        let external = scope.val == arinsal_term::Term::atom(arinsal_term::atoms::EXTERNAL).word();
-        let current_module = ArgVal::immed(arinsal_term::Term::atom(self.module_atom()).word());
-        let fail = fail.val as u32;
-        let source = self.source_reg(src);
-        self.code.emit(|e| e.and_imm(TMP, source, !7));
-        self.code.emit(|e| e.ldr_uoff(TMP, TMP, 8));
-        self.code.emit(|e| e.and_imm(TMP, TMP, !7));
-        self.code.emit(|e| e.mov_reg(TMP3, TMP));
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
-        if external {
-            // The true atom has bit 6 set, as in OTP's am_false/am_true assertion.
-            self.code.emit(|e| e.ldr_uoff(TMP2, TMP3, 40));
-            self.code.tbz(TMP2, 6, fail);
-        } else {
-            // Accessible when exported or defined by the current module: the module
-            // comparison only counts when the record is not exported.
-            let module = self.source_reg_into(current_module, TMP);
-            let accessible = self.code.new_label();
-            self.code.emit(|e| e.ldr_uoff(TMP2, TMP3, 40));
-            self.code.tbnz(TMP2, 6, accessible);
-            self.code.emit(|e| e.ldr_uoff(TMP2, TMP3, 24));
-            self.code
-                .emit(|e| e.cmp_reg(TMP2, module, arinsal_a64::enc::Shift::Lsl, 0));
-            self.code.b_cond(Cond::Ne, fail);
-            self.code.bind(accessible);
-        }
+    pub fn emit_is_record_accessible(&mut self, fail: ArgLabel, src: ArgRegister, scope: ArgAtom) {
+        use arinsal_term::{Term, atoms};
+        let source = self.source_reg_into(src.into(), ARG3);
+        let fail = self.resolve_beam_label(fail);
+        let module = Term::atom(self.module_atom()).word();
+        self.preserve_cache(&[TMP1, TMP2], |this| {
+            this.code.emit(|e| {
+                e.ldur(TMP1, source, RECORD_INSTANCE_DEFINITION - TAG_BOXED)?;
+                e.ldur(TMP2, TMP1, RECORD_DEF_IS_EXPORTED - TAG_BOXED)
+            });
+            if scope.get() == Term::atom(atoms::EXTERNAL).word() {
+                this.code.tbz(TMP2, 6, fail);
+            } else {
+                this.code.emit(|e| {
+                    e.cmp_imm(TMP2, Term::atom(atoms::TRUE).word() as u16, false)?;
+                    e.ldur(TMP2, TMP1, RECORD_DEF_MODULE - TAG_BOXED)?;
+                    e.mov_const(TMP1, module)?;
+                    e.ccmp_reg(TMP2, TMP1, 4, Cond::Ne)
+                });
+                this.code.b_cond(Cond::Ne, fail);
+            }
+        });
     }
 
     /// `get_record_field`: `erl_get_local_record_field` for an immediate ID, otherwise
@@ -126,40 +114,30 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_get_record_field(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        id: ArgVal,
-        name: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        src: ArgRegister,
+        id: ArgConstant,
+        name: ArgAtom,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.mov_arg(ARG2, src);
-        self.mov_arg(ARG3, id);
-        self.mov_arg(ARG4, name);
-        let local = match id {
-            ArgVal {
-                ty: Type::Immediate,
-                ..
-            } => true,
-            ArgVal {
-                ty: Type::Literal,
-                val: index,
-            } => !matches!(self.beamfile_get_literal(index as i64) & 7, 1 | 2),
-            _ => false,
-        };
-        let target = if local {
+        let id: ArgVal = id.into();
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.mov_arg_to_reg(ARG2, src.into());
+        self.mov_arg_to_reg(ARG3, id);
+        self.mov_arg_to_reg(ARG4, name.into());
+        let target = if id.is_immed() {
             addr(crate::rt::erl_get_local_record_field as *const ())
         } else {
             addr(crate::rt::erl_get_record_field as *const ())
         };
-        self.emit_record_call(target, 6, Update::HEAP_ALLOC, Update::HEAP_ALLOC);
-        if fail != 0 {
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+        self.emit_record_call(target, NUM_XREGS, Update::HEAP_ALLOC, Update::HEAP_ALLOC);
+        if fail.get() != 0 {
+            let fail = self.resolve_beam_label(fail);
             self.code.cbz(ARG1, fail);
         } else {
             self.emit_raise_if_not_value();
         }
-        self.store_record_result(dst)
+        self.store_operand(dst.into(), ARG1);
     }
 
     /// `i_create_local_native_record`.
@@ -167,16 +145,15 @@ impl BeamModuleAssembler {
     // (emit_i_create_local_native_record), OTP-29.1.1.
     pub fn emit_i_create_local_native_record(
         &mut self,
-        def: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        _size: ArgVal,
+        def: ArgLiteral,
+        dst: ArgRegister,
+        live: ArgWord,
+        _size: ArgWord,
         args: &[ArgVal],
     ) {
-        let (definition, live) = (def, live.val as u32);
         self.emit_create(
             addr(crate::rt::erl_create_local_native_record as *const ()),
-            definition,
+            def.into(),
             dst,
             live,
             args,
@@ -188,16 +165,15 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_i_create_native_record(
         &mut self,
-        id: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        _size: ArgVal,
+        id: ArgConstant,
+        dst: ArgRegister,
+        live: ArgWord,
+        _size: ArgWord,
         args: &[ArgVal],
     ) {
-        let live = live.val as u32;
         self.emit_create(
             addr(crate::rt::erl_create_native_record as *const ()),
-            id,
+            id.into(),
             dst,
             live,
             args,
@@ -209,26 +185,25 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_i_get_record_elements(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        _size: ArgVal,
+        fail: ArgLabel,
+        src: ArgRegister,
+        _size: ArgWord,
         args: &[ArgVal],
     ) {
-        let fail = fail.val as u32;
-        self.mov_arg(ARG3, src);
+        self.mov_arg_to_reg(ARG3, src.into());
         self.code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
-            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+            load_x_reg_array(e, ARG2)?;
             e.mov_const(ARG4, args.len() as u64)
         });
         self.embed_vararg_rodata(args, ARG5);
         self.emit_record_call(
             addr(crate::rt::erl_get_record_elements as *const ()),
-            6,
+            NUM_XREGS,
             Update::STACK.union(Update::X_REGS),
             Update::X_REGS,
         );
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
+        let fail = self.resolve_beam_label(fail);
         self.code.tbz(Gpr::w(0), 0, fail);
     }
 
@@ -237,110 +212,70 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_i_update_native_record(
         &mut self,
-        src: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        _size: ArgVal,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        _size: ArgWord,
         args: &[ArgVal],
     ) {
-        let live = live.val as u32;
-        self.mov_arg(ARG3, src);
+        self.mov_arg_to_reg(ARG3, src.into());
+        self.code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            load_x_reg_array(e, ARG2)
+        });
         self.emit_vector_args(live, args);
-        let update = Update::HEAP_ALLOC
-            .union(Update::X_REGS)
-            .union(Update::REDUCTIONS);
         self.emit_record_call(
             addr(crate::rt::erl_update_native_record as *const ()),
-            6,
-            update,
-            update,
+            NUM_XREGS,
+            RECORD_UPDATE,
+            RECORD_UPDATE,
         );
         self.emit_raise_if_not_value();
-        self.store_record_result(dst)
+        self.store_operand(dst.into(), ARG1);
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_records.cpp:145-207
     // (emit_i_create_local_native_record, emit_i_create_native_record), OTP-29.1.1.
-    fn emit_create(&mut self, target: usize, id: ArgVal, dst: ArgVal, live: u32, args: &[ArgVal]) {
-        self.mov_arg(ARG3, id);
-        self.emit_vector_args(live, args);
-        let update = Update::HEAP_ALLOC
-            .union(Update::X_REGS)
-            .union(Update::REDUCTIONS);
-        let live = live as usize;
-        self.emit_record_call(target, live, update, update);
-        self.emit_raise_if_not_value();
-        self.store_record_result(dst)
-    }
-
-    /// `a.mov(ARG1, c_p); load_x_reg_array(ARG2); mov_arg(ARG4, Live);
-    /// mov_imm(ARG5, args.size()); embed_vararg_rodata(args, ARG6)`.
-    fn emit_vector_args(&mut self, live: u32, args: &[ArgVal]) {
+    fn emit_create(
+        &mut self,
+        target: usize,
+        id: ArgVal,
+        dst: ArgRegister,
+        live: ArgWord,
+        args: &[ArgVal],
+    ) {
         self.code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
-            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-            e.mov_const(ARG4, u64::from(live))?;
-            e.mov_const(ARG5, args.len() as u64)
+            load_x_reg_array(e, ARG2)
         });
-        self.embed_vararg_rodata(args, ARG6)
+        self.mov_arg_to_reg(ARG3, id);
+        self.emit_vector_args(live, args);
+        let live = usize::try_from(live.get()).expect("live register count fits usize");
+        self.emit_record_call(target, live, RECORD_UPDATE, RECORD_UPDATE);
+        self.emit_raise_if_not_value();
+        self.store_operand(dst.into(), ARG1);
     }
 
-    /// `mov_arg(reg, src)`.
-    fn mov_arg(&mut self, reg: Gpr, src: ArgVal) {
-        let value = self.source_reg_into(src, reg);
-        if value != reg {
-            self.code.emit(|e| e.mov_reg(reg, value));
-        }
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:155-157,219-221, OTP-29.1.1.
+    fn emit_vector_args(&mut self, live: ArgWord, args: &[ArgVal]) {
+        self.mov_arg_to_reg(ARG4, live.into());
+        self.code.emit(|e| e.mov_const(ARG5, args.len() as u64));
+        self.embed_vararg_rodata(args, ARG6);
     }
 
     /// `emit_enter_runtime<enter>(live); runtime_call<target>(); emit_leave_runtime<leave>(live)`
-    /// with `c_p` in ARG1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:136-140,159-169, OTP-29.1.1.
     fn emit_record_call(&mut self, target: usize, live: usize, enter: Update, leave: Update) {
         emit_enter_runtime(&mut self.code, live, enter);
-        self.code.emit(|e| e.mov_reg(ARG1, C_P));
         self.fragment_call(target);
         emit_leave_runtime(&mut self.code, live, leave);
     }
 
-    /// `emit_branch_if_value(ARG1, next); emit_raise_exception(); next:`.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:171-174, OTP-29.1.1.
     fn emit_raise_if_not_value(&mut self) {
         let next = self.code.new_label();
         self.code.cbnz(ARG1, next);
         self.branch_error();
         self.code.bind(next);
-    }
-
-    /// `mov_arg(Dst, ARG1)`.
-    fn store_record_result(&mut self, dst: ArgVal) {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: index,
-            } if index < 6 => {
-                self.code.emit(|e| e.mov_reg(X[index as usize], Gpr::x(0)));
-            }
-            ArgVal {
-                ty: Type::XReg,
-                val: index,
-            } if index < 1024 => {
-                self.code.emit(|e| {
-                    e.str_uoff(
-                        Gpr::x(0),
-                        SCHEDULER_REGS,
-                        crate::arm::beam_asm::x_ref(index as u32),
-                    )
-                });
-            }
-            ArgVal {
-                ty: Type::YReg,
-                val: index,
-            } => {
-                let offset = index
-                    .checked_mul(8)
-                    .expect("record destination offset overflow");
-                self.code.emit(|e| e.str_uoff(Gpr::x(0), E, offset as u32));
-            }
-            _ => unreachable!("record destination must be X or Y"),
-        }
     }
 }

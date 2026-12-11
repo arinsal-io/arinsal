@@ -184,6 +184,7 @@ fn integer_to_binary_schedule<const N: usize>(
         entry.name,
         N as i32,
     )
+    .tagged_word()
 }
 
 /// `erlang:integer_to_binary/1`.
@@ -195,7 +196,7 @@ pub(crate) extern "C" fn integer_to_binary_1(
 ) -> Term {
     let [num] = crate::bif_table::bif_args::<1>(reg);
     if !is_integer(num) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let res = integer_to_binary(c_p, num, 10);
     if res.is_non_value() {
@@ -219,10 +220,10 @@ pub(crate) extern "C" fn integer_to_binary_2(
 ) -> Term {
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let Some(base) = base.as_small().filter(|_| is_integer(num)) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if !(2..=36).contains(&base) {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let res = integer_to_binary(c_p, num, base as u32);
     if res.is_non_value() {
@@ -247,24 +248,20 @@ pub(crate) extern "C" fn binary_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some((base, offset, bits)) = arinsal_term::raw::erts_get_bitstring(bin) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if bits == 0 {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     if bits % 8 != 0 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let base = base.wrapping_add(offset / 8);
     let bitoffs = offset % 8;
     let size = bits / 8;
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, size);
     if yield_now {
-        return crate::native_hooks::from_raw(bif_yield(
-            p,
-            crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1,
-            &[bin],
-        ));
+        return bif_yield(p, crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1, &[bin]);
     }
     let hp = halloc(p, 2 * size);
     crate::native_hooks::from_raw(binary_to_list(
@@ -291,28 +288,28 @@ pub(crate) extern "C" fn binary_to_list_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, start_arg, stop_arg] = crate::bif_table::bif_args::<3>(reg);
     let Some((base, offset, bits)) = arinsal_term::raw::erts_get_bitstring(bin) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let (Some(start), Some(stop)) = (term_to_uint(start_arg), term_to_uint(stop_arg)) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if bits % 8 != 0 {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     let size = bits / 8;
     if start < 1 || start > size || stop < 1 || stop > size || stop < start {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     }
     if size == 0 {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, size);
     if yield_now {
-        return crate::native_hooks::from_raw(bif_yield(
+        return bif_yield(
             p,
             crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_3,
             &[bin, start_arg, stop_arg],
-        ));
+        );
     }
     let extracted = stop - start + 1;
     let base = base.wrapping_add(offset / 8).wrapping_add(start - 1);
@@ -341,7 +338,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some((bytes, offset, size)) = arinsal_term::raw::erts_get_bitstring(bin) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     if size == 0 {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
@@ -350,11 +347,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
     let cells = size.div_ceil(8);
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, cells);
     if yield_now {
-        return crate::native_hooks::from_raw(bif_yield(
-            p,
-            crate::bif_table::BIF_ERLANG_BITSTRING_TO_LIST_1,
-            &[bin],
-        ));
+        return bif_yield(p, crate::bif_table::BIF_ERLANG_BITSTRING_TO_LIST_1, &[bin]);
     }
     let last_size = size % 8;
     let (hp, tail) = if last_size == 0 {
@@ -428,7 +421,7 @@ pub(crate) extern "C" fn split_binary_2(
         );
         return crate::native_hooks::from_raw(crate::native_hooks::raw(tuple));
     }
-    crate::native_hooks::from_raw(bif_badarg(c_p))
+    bif_badarg(c_p)
 }
 
 /// `binary_to_list`: the whole list in one chunk, or the first chunk of a trapped fill.
@@ -523,7 +516,7 @@ fn binary_to_list_chunk(
             if !gc_disabled {
                 p.set_gc_enabled(false);
             }
-            bif_trap_export(p, binary_to_list_continue_export(), &[mref])
+            bif_trap_export(p, binary_to_list_continue_export(), &[mref]).tagged_word()
         }
         Some(true) => {
             let value = mref
@@ -536,11 +529,12 @@ fn binary_to_list_chunk(
                     p,
                     crate::natives::bif::bif_return_trap_export(),
                     &[value, undefined],
-                );
+                )
+                .tagged_word();
             }
             crate::native_hooks::raw(value)
         }
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     }
 }
 

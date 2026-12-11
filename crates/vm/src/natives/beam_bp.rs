@@ -34,8 +34,8 @@ pub(crate) fn prepare_call(
         *slot = registers.x_reg_array[index].tagged_word();
     }
     let args = [
-        crate::native_hooks::from_raw(function.module),
-        crate::native_hooks::from_raw(function.function),
+        function.module,
+        function.function,
         Term::small(function.arity as i64).expect("arity is a small integer"),
         Term::small(i64::from(line)).expect("debug line is a small integer"),
     ];

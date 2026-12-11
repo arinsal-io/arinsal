@@ -1596,23 +1596,23 @@ impl Cursor<'_> {
         bits: usize,
         heap: &mut H,
     ) -> Result<Option<Term>, BitsError> {
-        // Port of erts/emulator/beam/erl_bits.c:306 (erts_bs_get_binary_2), OTP-29.1.1.
+        // Port of erts/emulator/beam/erl_bits.c (erts_bs_get_binary_2), OTP-29.1.1.
         if bits > self.remaining() {
             return Ok(None);
         }
         let relative = self.position - self.start;
         let term = TermBuilder::new(heap)
-            .sub_binary(self.source, relative, bits)
+            .extracted_sub_binary(self.source, relative, bits)
             .map_err(|e| term_error(e, 0))?;
         self.position += bits;
         Ok(Some(term))
     }
     /// Return the remaining bitstring without advancing (`bs_get_tail`).
     pub fn get_tail<H: HeapAlloc>(&self, heap: &mut H) -> Result<Term, BitsError> {
-        // Port of erts/emulator/beam/erl_bits.c:349 (erts_bs_get_binary_all_2), OTP-29.1.1.
+        // Port of erts/emulator/beam/erl_bits.c (erts_bs_get_binary_all_2), OTP-29.1.1.
         let bits = self.remaining();
         TermBuilder::new(heap)
-            .sub_binary(self.source, self.position - self.start, bits)
+            .extracted_sub_binary(self.source, self.position - self.start, bits)
             .map_err(|e| term_error(e, 0))
     }
     /// `bs_match` `get_tail` command, including its unit constraint.

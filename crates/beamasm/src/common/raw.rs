@@ -1,8 +1,6 @@
 //! `BeamModuleAssembler::beam`, the file it is currently emitting.
 //! Port of erts/emulator/beam/jit/{arm,x86}/beam_asm_module.cpp, OTP-29.1.1.
 
-#[cfg(all(test, target_arch = "aarch64"))]
-use crate::arm::module::BeamModuleAssembler;
 use crate::common::types::ArgType;
 #[cfg(all(test, target_arch = "x86_64"))]
 use crate::x86::beam_asm_module::BeamModuleAssembler;
@@ -124,7 +122,7 @@ pub(crate) fn send_2_trap() -> (usize, usize) {
 }
 
 /// Test support: points `beam` at `file` for the rest of the assembler's life.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn set_test_beam_file(assembler: &mut BeamModuleAssembler, file: &BeamFile) {
     // SAFETY: the tests keep `file` alive and in place while they emit with `assembler`.
     assembler.beam_file = unsafe { BeamFileRef::new(file) };

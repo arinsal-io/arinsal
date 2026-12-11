@@ -12,11 +12,10 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use arinsal_nif::{ErlNifBinary, ErlNifEnv, ErlNifIOVec, SysIOVec, enif_inspect_iovec};
+use arinsal_nif::{
+    ErlNifBinary, ErlNifEnv, ErlNifIOVec, ErlNifMonitor, SysIOVec, enif_inspect_iovec,
+};
 use arinsal_term::Term;
-
-/// `ErlNifMonitor`.
-pub(crate) type ErlNifMonitor = [u8; 32];
 
 /// `efile_data_t`.
 // Port of erts/emulator/nifs/common/prim_file_nif.h (efile_data_t), OTP-29.1.1. `posix_errno`
@@ -67,7 +66,7 @@ pub(crate) fn alloc_efile(nif_type: *mut c_void, fd: c_int, modes: u32) -> Efile
                 state: AtomicU32::new(crate::prim_file_nif::EFILE_STATE_IDLE),
                 posix_errno: AtomicI32::new(0),
                 modes,
-                monitor: UnsafeCell::new([0; 32]),
+                monitor: UnsafeCell::new(ErlNifMonitor::uninit()),
             },
             fd: AtomicI32::new(fd),
         })

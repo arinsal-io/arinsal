@@ -74,32 +74,33 @@ pub fn copy_binary_to_buffer(
     bit_count: usize,
 ) -> Result<(), BadRange> {
     let destination_bits = destination.len().checked_mul(8).ok_or(BadRange)?;
-    let destination_end = destination_start
+    destination_start
         .checked_add(bit_count)
         .filter(|&end| end <= destination_bits)
         .ok_or(BadRange)?;
     if bit_count == 0 {
         return Ok(());
     }
+    source_start
+        .checked_add(bit_count)
+        .filter(|&end| end.div_ceil(8) <= source.len())
+        .ok_or(BadRange)?;
     if (destination_start | source_start | bit_count).is_multiple_of(8) {
         let byte_count = bit_count / 8;
         let source_byte = source_start / 8;
         let destination_byte = destination_start / 8;
-        destination[destination_byte..destination_byte + byte_count].copy_from_slice(
-            source
-                .get(source_byte..source_byte + byte_count)
-                .ok_or(BadRange)?,
+        destination[destination_byte..destination_byte + byte_count]
+            .copy_from_slice(&source[source_byte..source_byte + byte_count]);
+    } else {
+        raw::copy_bits_fwd(
+            destination,
+            destination_start,
+            source,
+            source_start,
+            bit_count,
         );
-        return Ok(());
     }
-    raw::copy_bits_fwd(
-        destination,
-        destination_start,
-        destination_end,
-        source,
-        source_start,
-        bit_count,
-    )
+    Ok(())
 }
 
 /// The bytes of a byte-sized binary, copied to an aligned buffer when the binary starts

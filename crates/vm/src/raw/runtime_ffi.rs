@@ -53,15 +53,6 @@ pub(crate) fn resolve_operands(
         .collect()
 }
 
-/// Uses a mutable Eterm array within this raw module only.
-pub(crate) fn with_runtime_terms<R>(
-    terms: *mut u64,
-    len: usize,
-    body: impl FnOnce(&mut [Term]) -> R,
-) -> Option<R> {
-    crate::raw::beam_common_ffi::with_mut_terms(terms, len, body)
-}
-
 /// Resolves one erts `GetSource` descriptor through X registers or the Erlang stack.
 pub(crate) fn get_source(descriptor: u64, x: &[Term], process: &crate::Process) -> Option<Term> {
     const LOADER_TAG_MASK: u64 = 0x0f;

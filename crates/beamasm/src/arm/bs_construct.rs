@@ -1,10 +1,9 @@
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp, OTP-29.1.1.
 
 use super::beam_asm::{ERL_BITS_STATE_REF, TMP1, load_x_reg_array, tmp_mem_ref};
-use super::bs_match::emit_bs_runtime_call;
 use crate::Update;
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::ArgLabel;
+use crate::common::args::{ArgLabel, ArgRegister, ArgWord};
 use crate::common::bs::{
     BscAction, BscInfo, BscReason, BscSegment, BscValue, ERL_ONHEAP_BITS_LIMIT, SMALL_BITS,
     beam_jit_bsc_combine_segments, beam_jit_bsc_init, update_bsc_reason_info,
@@ -78,13 +77,10 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_reg(ARG1, C_P));
         self.mov_arg_to_reg(ARG2, ArgVal::xreg(0));
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
-        emit_bs_runtime_call(
-            self,
-            addr(raw::erts_bs_init_writable as *const ()),
-            0,
-            update,
-            &[],
-        );
+        crate::emit_enter_runtime(&mut self.code, 0, update);
+        let call = self.fragment_label(addr(raw::erts_bs_init_writable as *const ()));
+        self.code.bl(call);
+        crate::emit_leave_runtime(&mut self.code, 0, update);
         self.code.emit(|e| e.mov_reg(Gpr::x(25), ARG1));
     }
 
@@ -114,16 +110,16 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_const(ARG4, packed));
     }
     /// Sizes and allocates a bitstring, then builds its segments in order.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_create_bin), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1442, OTP-29.1.1.
     pub fn emit_i_bs_create_bin(
         &mut self,
-        fail: ArgVal,
-        alloc: ArgVal,
-        live0: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        alloc: ArgWord,
+        live0: ArgWord,
+        dst: ArgRegister,
         args: &[ArgVal],
     ) {
-        let (fail, alloc, live) = (fail.val as u32, alloc.val as u32, live0.val as u32);
+        let (alloc, live) = (alloc.get() as u32, live0.get() as u32);
         let mut segments = beam_jit_bsc_init(args);
         let mut num_bits = 0u64;
         let mut estimated_num_bits = 0u64;
@@ -172,8 +168,8 @@ impl BeamModuleAssembler {
 
         let error = if !need_error_handler {
             None
-        } else if fail != 0 {
-            Some(self.resolve_beam_label(ArgLabel::new(fail)))
+        } else if fail.get() != 0 {
+            Some(self.resolve_beam_label(fail))
         } else {
             let error = self.code.new_label();
             let past_error = self.code.new_label();
@@ -184,6 +180,7 @@ impl BeamModuleAssembler {
             self.code.bind(past_error);
             Some(error)
         };
+        let fail = fail.get();
 
         if let Some(size_reg) = size_reg {
             self.code.emit(|e| e.mov_const(size_reg, num_bits));
@@ -256,7 +253,7 @@ impl BeamModuleAssembler {
 
         self.code
             .emit(|e| e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1));
-        self.store_register(dst, ARG1)
+        self.mov_reg_to_arg(dst.into(), ARG1)
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1576-1808, OTP-29.1.1.
     fn emit_bsc_size(&mut self, seg: BscSegment, fail: u32, error: Label, size_reg: Gpr) {
@@ -464,13 +461,11 @@ impl BeamModuleAssembler {
                 e.mov_reg(ARG1, C_P)?;
                 load_x_reg_array(e, ARG2)
             });
-            emit_bs_runtime_call(
-                self,
-                addr(raw::erts_bs_append_checked as *const ()),
-                (live + 1) as usize,
-                update,
-                &[],
-            );
+            let runtime_live = (live + 1) as usize;
+            crate::emit_enter_runtime(&mut self.code, runtime_live, update);
+            let call = self.fragment_label(addr(raw::erts_bs_append_checked as *const ()));
+            self.code.bl(call);
+            crate::emit_leave_runtime(&mut self.code, runtime_live, update);
             if self.bsc_compatible_unit(seg) {
                 let schedule = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
                 self.code.cbz(ARG1, schedule);
@@ -503,13 +498,11 @@ impl BeamModuleAssembler {
             });
             self.mov_arg_to_reg(ARG3, seg.src);
             self.emit_bsc_total_size(ARG4, size_reg, num_bits);
-            emit_bs_runtime_call(
-                self,
-                addr(raw::erts_bs_private_append_checked as *const ()),
-                live as usize,
-                Update::NONE,
-                &[],
-            );
+            let live = live as usize;
+            crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
+            let call = self.fragment_label(addr(raw::erts_bs_private_append_checked as *const ()));
+            self.code.bl(call);
+            crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
         } else if estimated_num_bits <= ERL_ONHEAP_BITS_LIMIT {
             if let Some(size_reg) = size_reg {
                 let after_gc_check = self.code.new_label();
@@ -720,6 +713,7 @@ impl BeamModuleAssembler {
         live: u32,
         is_byte_aligned: bool,
     ) {
+        let live = live as usize;
         match seg.type_ {
             BINARY => {
                 let is_all = seg.effective_size < 0 && seg.size == ALL;
@@ -744,7 +738,10 @@ impl BeamModuleAssembler {
                     }
                     (raw::erts_bs_put_binary as *const (), BscInfo::Depends)
                 };
-                emit_bs_runtime_call(self, addr(target), live as usize, Update::REDUCTIONS, &[]);
+                crate::emit_enter_runtime(&mut self.code, live, Update::REDUCTIONS);
+                let call = self.fragment_label(addr(target));
+                self.code.bl(call);
+                crate::emit_leave_runtime(&mut self.code, live, Update::REDUCTIONS);
                 if can_fail {
                     if fail == 0 {
                         self.emit_bsc_error_info(seg, BscReason::Badarg, info, BscValue::Fvalue);
@@ -762,13 +759,10 @@ impl BeamModuleAssembler {
                 }
                 self.emit_bsc_binary_arguments(seg.src);
                 self.code.emit(|e| e.mov_const(ARG5, seg.flags));
-                emit_bs_runtime_call(
-                    self,
-                    addr(raw::erts_bs_put_float as *const ()),
-                    live as usize,
-                    Update::NONE,
-                    &[],
-                );
+                crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
+                let call = self.fragment_label(addr(raw::erts_bs_put_float as *const ()));
+                self.code.bl(call);
+                crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
                 if fail == 0 {
                     self.emit_bsc_error_info(
                         seg,
@@ -804,13 +798,10 @@ impl BeamModuleAssembler {
                 } else {
                     self.code.emit(|e| load_erl_bits_state(e, ARG1));
                     self.mov_arg_to_reg(ARG2, seg.src);
-                    emit_bs_runtime_call(
-                        self,
-                        bsc_put_integer(seg.flags),
-                        live as usize,
-                        Update::NONE,
-                        &[],
-                    );
+                    crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
+                    let call = self.fragment_label(bsc_put_integer(seg.flags));
+                    self.code.bl(call);
+                    crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
                     if !self.exact_type(seg.src, type_id::INTEGER) {
                         self.emit_bsc_put_failure(
                             seg,
@@ -828,13 +819,10 @@ impl BeamModuleAssembler {
                 );
                 self.code
                     .emit(|e| e.mov_const(ARG3, seg.effective_size as u64 / 8));
-                emit_bs_runtime_call(
-                    self,
-                    addr(raw::erts_bs_put_string as *const ()),
-                    live as usize,
-                    Update::NONE,
-                    &[],
-                );
+                crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
+                let call = self.fragment_label(addr(raw::erts_bs_put_string as *const ()));
+                self.code.bl(call);
+                crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
             }
             UTF16 => {
                 self.mov_arg_to_reg(ARG2, seg.src);
@@ -842,26 +830,20 @@ impl BeamModuleAssembler {
                     e.mov_const(ARG3, seg.flags)?;
                     load_erl_bits_state(e, ARG1)
                 });
-                emit_bs_runtime_call(
-                    self,
-                    addr(raw::erts_bs_put_utf16 as *const ()),
-                    live as usize,
-                    Update::NONE,
-                    &[],
-                );
+                crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
+                let call = self.fragment_label(addr(raw::erts_bs_put_utf16 as *const ()));
+                self.code.bl(call);
+                crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
                 self.emit_bsc_put_failure(seg, fail, error.expect("UTF-16 segment write error"));
             }
             UTF32 => {
                 self.code.emit(|e| load_erl_bits_state(e, ARG1));
                 self.mov_arg_to_reg(ARG2, seg.src);
                 self.code.emit(|e| e.mov_const(ARG3, 32));
-                emit_bs_runtime_call(
-                    self,
-                    bsc_put_integer(seg.flags),
-                    live as usize,
-                    Update::NONE,
-                    &[],
-                );
+                crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
+                let call = self.fragment_label(bsc_put_integer(seg.flags));
+                self.code.bl(call);
+                crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
                 self.emit_bsc_put_failure(seg, fail, error.expect("UTF-32 segment write error"));
             }
             _ => {

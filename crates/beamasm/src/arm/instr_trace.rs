@@ -46,8 +46,9 @@ impl BeamModuleAssembler {
         crate::emit_enter_runtime(&mut self.code, 1, crate::Update::HEAP_ALLOC);
         // erts calls the static `return_trace` wrapper, whose main-lock unrequire/require
         // compile to nothing without ERTS_ENABLE_LOCK_CHECK: it is `erts_trace_return`.
-        let target = crate::rt::addr(crate::raw::erts_trace_return as *const ()) as u64;
-        self.runtime_call(target);
+        let target = crate::rt::addr(crate::raw::erts_trace_return as *const ());
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.fragment_call(target);
         crate::emit_leave_runtime(&mut self.code, 1, crate::Update::HEAP_ALLOC);
         self.deallocate(BEAM_RETURN_TRACE_FRAME_SZ);
         // Set `c_p->i` so no `BeamIsReturnTrace(c_p->i)` assumes the frame is still there.
@@ -69,8 +70,9 @@ impl BeamModuleAssembler {
             e.ldr_uoff(ARG4, E, y_ref(2))
         });
         crate::emit_enter_runtime(&mut self.code, 1, crate::Update::HEAP_ALLOC);
-        let target = crate::rt::addr(crate::raw::erts_call_trace_return as *const ()) as u64;
-        self.runtime_call(target);
+        let target = crate::rt::addr(crate::raw::erts_call_trace_return as *const ());
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.fragment_call(target);
         crate::emit_leave_runtime(&mut self.code, 1, crate::Update::HEAP_ALLOC);
         self.deallocate(BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
         self.emit_return_do(true)
@@ -86,19 +88,11 @@ impl BeamModuleAssembler {
             e.add_imm(ARG3, E, (BEAM_RETURN_TO_TRACE_FRAME_SZ * 8) as u16, false)
         });
         crate::emit_enter_runtime(&mut self.code, 1, crate::Update::HEAP_ALLOC);
-        let target = crate::rt::addr(crate::raw::beam_jit_return_to_trace as *const ()) as u64;
-        self.runtime_call(target);
+        let target = crate::rt::addr(crate::raw::beam_jit_return_to_trace as *const ());
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.fragment_call(target);
         crate::emit_leave_runtime(&mut self.code, 1, crate::Update::HEAP_ALLOC);
         self.deallocate(BEAM_RETURN_TO_TRACE_FRAME_SZ);
         self.emit_return_do(true)
-    }
-
-    /// `runtime_call<..., target>()` with `ARG1..` already set: `ARG1 = c_p` then the call.
-    fn runtime_call(&mut self, target: u64) {
-        self.code.emit(|e| {
-            e.mov_reg(ARG1, C_P)?;
-            e.mov_const(Gpr::x(17), target)?;
-            e.blr(Gpr::x(17))
-        });
     }
 }

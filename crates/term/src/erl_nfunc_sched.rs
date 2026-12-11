@@ -5,6 +5,7 @@
 //! Port of erts/emulator/beam/erl_nfunc_sched.h (ErtsNativeFunc, erts_setup_nfunc_rootset) and
 //! the jit/beam_asm.h sizes its trampoline uses, OTP-29.1.1.
 
+#[allow(unsafe_code)]
 mod raw;
 
 use crate::{ErtsCodeInfo, ErtsCodeMfa, ErtsCodePtr, Term};

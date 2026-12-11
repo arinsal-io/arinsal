@@ -106,19 +106,15 @@ fn integer_segment(value: u64, bits: u64, little: bool) -> Segment<'static> {
     }
 }
 
-fn binary_segment(value: u64, size: SegSize) -> Segment<'static> {
+fn binary_segment(value: Term, size: SegSize) -> Segment<'static> {
     Segment {
         ty: SegType::Binary,
         index: 1,
         unit: 1,
         flags: SegFlags::default(),
-        value: SegmentValue::Term(crate::native_hooks::from_raw(value)),
+        value: SegmentValue::Term(value),
         size,
     }
-}
-
-fn set_fvalue(p: &mut crate::CP<'_>, value: u64) {
-    p.heap_mut().abi.exc.fvalue = value;
 }
 
 fn charge_binary_reductions(p: &mut crate::CP<'_>, bits: usize) {
@@ -207,7 +203,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutUtf16Fn = erts_b
 pub extern "C" fn erts_bs_put_binary(
     ebs: *mut u64,
     c_p: *mut ProcessHeader,
-    value: u64,
+    value: Term,
     num_bits: u64,
 ) -> i32 {
     let p = &mut crate::CP::bif_p(c_p);
@@ -221,7 +217,7 @@ pub extern "C" fn erts_bs_put_binary(
             1
         }
         Err(_) => {
-            set_fvalue(p, value);
+            p.heap_mut().abi.exc.fvalue = value;
             0
         }
     }
@@ -234,17 +230,17 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutBinaryFn = erts_
 pub extern "C" fn erts_bs_put_binary_all(
     ebs: *mut u64,
     c_p: *mut ProcessHeader,
-    value: u64,
+    value: Term,
     unit: u64,
 ) -> i32 {
     let p = &mut crate::CP::bif_p(c_p);
     let segment = binary_segment(value, SegSize::All);
     let Ok(size) = arinsal_bits::create_bin_size(std::slice::from_ref(&segment)) else {
-        set_fvalue(p, value);
+        p.heap_mut().abi.exc.fvalue = value;
         return 0;
     };
     if unit != 1 && !(size.bits as u64).is_multiple_of(unit) {
-        set_fvalue(p, value);
+        p.heap_mut().abi.exc.fvalue = value;
         return 0;
     }
     let Some(result) = with_state(ebs, |state| write_segment(state, &segment)) else {
@@ -256,7 +252,7 @@ pub extern "C" fn erts_bs_put_binary_all(
             1
         }
         Err(_) => {
-            set_fvalue(p, value);
+            p.heap_mut().abi.exc.fvalue = value;
             0
         }
     }
@@ -267,7 +263,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutBinaryAllFn =
 /// The common full-bitstring copy used by the C and BeamAsm helpers.
 // Port of erts/emulator/beam/erl_bits.c:1311-1332 and jit/beam_jit_common.cpp:1043-1057,
 // OTP-29.1.1.
-fn put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: u64) {
+fn put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: Term) {
     let p = &mut crate::CP::bif_p(c_p);
     let segment = binary_segment(value, SegSize::All);
     if let Some(Ok(bits)) = with_state(ebs, |state| write_segment(state, &segment)) {
@@ -279,7 +275,7 @@ fn put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: u64) {
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1043-1057 (beam_jit_bs_put_binary_all),
 // OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_bs_put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: u64) {
+pub extern "C" fn beam_jit_bs_put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: Term) {
     put_binary_all(ebs, c_p, value);
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsPutBinaryAllFn =
@@ -291,10 +287,10 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsPutBinaryAllFn =
 pub extern "C" fn erts_bs_put_float(
     ebs: *mut u64,
     c_p: *mut ProcessHeader,
-    value: u64,
+    value: Term,
     num_bits: u64,
     flags: i32,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let segment = Segment {
         ty: SegType::Float,
@@ -305,29 +301,25 @@ pub extern "C" fn erts_bs_put_float(
             native: flags & 16 != 0,
             ..SegFlags::default()
         },
-        value: SegmentValue::Term(crate::native_hooks::from_raw(value)),
+        value: SegmentValue::Term(value),
         size: SegSize::Units(num_bits),
     };
     let Some(result) = with_state(ebs, |state| write_segment(state, &segment)) else {
         return value;
     };
     match result {
-        Ok(_) => 0,
+        Ok(_) => Term::NON_VALUE,
         Err(arinsal_bits::BitsError::Detailed { field, .. }) => {
-            set_fvalue(p, crate::atom_cache::put(field).tagged_word());
+            p.heap_mut().abi.exc.fvalue = crate::atom_cache::put(field);
             if field == "invalid" {
-                Term::small(i64::try_from(num_bits).unwrap_or(0))
-                    .map(Term::tagged_word)
-                    .unwrap_or(0)
+                Term::small(i64::try_from(num_bits).unwrap_or(0)).unwrap_or(Term::NON_VALUE)
             } else {
                 value
             }
         }
         Err(_) => {
-            set_fvalue(p, crate::atom_cache::put("invalid").tagged_word());
-            Term::small(i64::try_from(num_bits).unwrap_or(0))
-                .map(Term::tagged_word)
-                .unwrap_or(0)
+            p.heap_mut().abi.exc.fvalue = crate::atom_cache::put("invalid");
+            Term::small(i64::try_from(num_bits).unwrap_or(0)).unwrap_or(Term::NON_VALUE)
         }
     }
 }
@@ -448,7 +440,7 @@ fn set_bs_append_error(p: &mut crate::CP<'_>, detail: &str, reason: &str) {
         "system_limit" => arinsal_beamasm::exc::EXC_SYSTEM_LIMIT,
         _ => arinsal_beamasm::exc::EXC_BADARG,
     };
-    p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(crate::atom_cache::put(detail));
+    p.heap_mut().abi.exc.fvalue = crate::atom_cache::put(detail);
 }
 
 /// `erts_bs_append_checked` uses the scheduler bit state associated with `reg`.
@@ -590,7 +582,7 @@ pub extern "C" fn erts_bs_append_checked(
             };
             let owner = x[live];
             let term = {
-                let p = reservation.allocate();
+                let (p, _) = reservation.allocate_with_heap();
                 let adjustment = data_address & 3;
                 let flags = ERTS_SUB_BITS_FLAG_MUTABLE | ERTS_SUB_BITS_FLAG_VOLATILE;
                 // SAFETY: `reservation` covers five words; the payload belongs to the rooted
@@ -884,6 +876,26 @@ pub extern "C" fn beam_jit_bs_field_size_argument_error(c_p: *mut ProcessHeader,
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsFieldSizeArgumentErrorFn =
     beam_jit_bs_field_size_argument_error;
 
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:769 (test_bin_vheap), OTP-29.1.1.
+fn test_bin_vheap(p: &mut crate::CP<'_>, roots: &mut [Term], binary_words: u64, need: usize) {
+    let heap = p.heap();
+    if heap.free_words() < need + arinsal_term::S_RESERVED
+        || heap.bin_vheap_used() + binary_words >= heap.bin_vheap_block_size()
+    {
+        let cost = p.garbage_collect_nobump(roots, need, heap.abi.fcalls);
+        p.heap_mut().abi.fcalls -= cost;
+    }
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:783 (gc_test), OTP-29.1.1.
+fn gc_test(p: &mut crate::CP<'_>, roots: &mut [Term], need: usize) {
+    let heap = p.heap();
+    if heap.free_words() < need + arinsal_term::S_RESERVED {
+        let cost = p.garbage_collect_nobump(roots, need, heap.abi.fcalls);
+        p.heap_mut().abi.fcalls -= cost;
+    }
+}
+
 /// Initializes `ErlBitsState` for the binary construction emitted by BeamAsm.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:816-858 (beam_jit_bs_init_bits), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -896,27 +908,26 @@ pub extern "C" fn beam_jit_bs_init_bits(
     live: u32,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    let (Ok(bits), Ok(alloc)) = (usize::try_from(num_bits), usize::try_from(alloc)) else {
-        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-        return 0;
-    };
-    let heap_words = if bits <= 64 * 8 {
-        2 + bits.div_ceil(8).div_ceil(8)
+    let bits = usize::try_from(num_bits).expect("bit count fits a machine word");
+    let alloc = usize::try_from(alloc).expect("allocation fits a machine word");
+    let heap_words = if bits <= ERTS_ON_HEAP_BITS_LIMIT {
+        arinsal_term::heap_bits_size(bits)
     } else {
-        8
+        crate::dist::ERL_REFC_BITS_SIZE
     };
-    let Some(roots) = registers.x_reg_array.get_mut(..live as usize) else {
-        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-        return 0;
-    };
-    p.ensure_native_roots(heap_words.saturating_add(alloc), roots);
+    let need = alloc + heap_words;
+    with_state(ebs, |state| state[1] = 0).expect("BeamAsm supplies the scheduler's ErlBitsState");
+    let registers = crate::proc_create::raw::registers_at(reg);
+    let roots = &mut registers.x_reg_array[..live as usize];
+    if bits <= ERTS_ON_HEAP_BITS_LIMIT {
+        gc_test(p, roots, need);
+    } else {
+        test_bin_vheap(p, roots, nbytes(num_bits) / 8, need);
+    }
     let mut heap = crate::ProcessHeapHandle(p.heap_mut());
     let (term, address) = TermBuilder::new(&mut heap).bitstring_with_address(bits);
-    let Some(()) = with_state(ebs, |state| *state = [address as u64, 0]) else {
-        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-        return 0;
-    };
+    with_state(ebs, |state| state[0] = address as u64)
+        .expect("BeamAsm supplies the scheduler's ErlBitsState");
     crate::native_hooks::raw(term)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsInitBitsFn = beam_jit_bs_init_bits;
@@ -938,8 +949,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsBitSizeFn = beam
 pub extern "C" fn beam_jit_bs_construct_fail_info(
     c_p: *mut ProcessHeader,
     packed: u64,
-    arg3: u64,
-    arg1: u64,
+    arg3: Term,
+    arg1: Term,
 ) {
     use arinsal_term::atoms;
     let p = &mut crate::CP::bif_p(c_p);
@@ -953,9 +964,9 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
         _ => atoms::BINARY,
     };
     let value = match (packed >> 2) & 3 {
-        0 => crate::native_hooks::from_raw(arg1),
-        1 => crate::native_hooks::from_raw(arg3),
-        _ => crate::native_hooks::from_raw(p.heap().abi.exc.fvalue),
+        0 => arg1,
+        1 => arg3,
+        _ => p.heap().abi.exc.fvalue,
     };
     let reason = match packed & 3 {
         1 => arinsal_beamasm::exc::EXC_SYSTEM_LIMIT,
@@ -971,7 +982,7 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
         _ => arinsal_beamasm::exc::EXC_BADARG,
     };
     let info = match (packed >> 4) & 7 {
-        0 => crate::native_hooks::from_raw(p.heap().abi.exc.fvalue),
+        0 => p.heap().abi.exc.fvalue,
         1 => Term::atom(atoms::TYPE),
         2 => Term::atom(atoms::SIZE),
         3 => Term::atom(atoms::UNIT),
@@ -1003,7 +1014,7 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
             Term::atom(atoms::ERL_ERTS_ERRORS),
         ],
     );
-    p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(error_info);
+    p.heap_mut().abi.exc.fvalue = error_info;
     p.heap_mut().abi.exc.freason = reason | arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsConstructFailInfoFn =

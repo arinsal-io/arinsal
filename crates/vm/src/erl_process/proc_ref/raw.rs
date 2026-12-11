@@ -38,7 +38,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:13485 (set_self_exiting), OTP-29.1.1.
     pub(crate) fn set_exit_reason(&self, reason: arinsal_term::Term) {
         // SAFETY: set_self_exiting holds all process locks and owns this exception field.
-        unsafe { (*self.native_abi_ptr().cast_mut()).exc.fvalue = reason.tagged_word() };
+        unsafe { (*self.native_abi_ptr().cast_mut()).exc.fvalue = reason };
     }
 
     /// `c_p->common.timer`: the receive timer word.

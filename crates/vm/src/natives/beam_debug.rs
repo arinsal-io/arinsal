@@ -14,7 +14,7 @@ use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms};
 
 /// `BIF_ERROR(c_p, BADARG)`.
 fn badarg(c_p: *mut ProcessHeader) -> u64 {
-    bif_badarg(c_p)
+    bif_badarg(c_p).tagged_word()
 }
 
 /// `erts_debug:copy_shared/2`.
@@ -89,7 +89,7 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
     let binary = builder.binary(&target);
     crate::native_hooks::from_raw(match builder.sub_binary(binary, offset, source_size) {
         Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p),
+        Err(_) => bif_system_limit(c_p).tagged_word(),
     })
 }
 

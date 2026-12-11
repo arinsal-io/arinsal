@@ -40,7 +40,8 @@ pub type BeamCatchesConsFn = extern "C" fn(usize, u32, *mut *mut usize) -> u32;
 /// `Sint beam_jit_bs_bit_size(Eterm)`.
 pub type BeamJitBsBitSizeFn = extern "C" fn(u64) -> i64;
 /// `void beam_jit_bs_construct_fail_info(Process *, Uint, Eterm, Eterm)`.
-pub type BeamJitBsConstructFailInfoFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64, u64);
+pub type BeamJitBsConstructFailInfoFn =
+    extern "C" fn(*mut crate::ProcessHeader, u64, arinsal_term::Term, arinsal_term::Term);
 /// `void beam_jit_bs_field_size_argument_error(Process *c_p, Eterm size)`.
 pub type BeamJitBsFieldSizeArgumentErrorFn = extern "C" fn(*mut crate::ProcessHeader, u64);
 /// `Eterm beam_jit_bs_get_integer(Process *, Eterm *, Eterm, Uint, Uint, Uint)`.
@@ -50,7 +51,8 @@ pub type BeamJitBsGetIntegerFn =
 pub type BeamJitBsInitBitsFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut u64, *mut u64, u64, u64, u32) -> u64;
 /// `void beam_jit_bs_put_binary_all(ErlBitsState *, Process *, Eterm)`.
-pub type BeamJitBsPutBinaryAllFn = extern "C" fn(*mut u64, *mut crate::ProcessHeader, u64);
+pub type BeamJitBsPutBinaryAllFn =
+    extern "C" fn(*mut u64, *mut crate::ProcessHeader, arinsal_term::Term);
 /// `Eterm beam_jit_build_argument_list(Process *c_p, const Eterm *regs, int arity)`.
 pub type BeamJitBuildArgumentListFn =
     extern "C" fn(*mut crate::ProcessHeader, *const u64, i32) -> u64;
@@ -69,7 +71,13 @@ pub type BeamJitCallNifFn =
 pub type BeamJitDecodeDistFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut crate::ErtsMessage) -> *mut crate::ErtsMessage;
 /// `Uint beam_jit_get_map_elements(Eterm, Eterm *, Eterm *, Uint, Eterm *)`.
-pub type BeamJitGetMapElementsFn = extern "C" fn(u64, *mut u64, *mut u64, u64, *mut u64) -> u64;
+pub type BeamJitGetMapElementsFn = extern "C" fn(
+    arinsal_term::Term,
+    *mut arinsal_term::Term,
+    *mut arinsal_term::Term,
+    u64,
+    *mut u64,
+) -> u64;
 /// `const Export *beam_jit_handle_unloaded_fun(Process *c_p, Eterm *reg, int arity, Eterm fun_thing, ErtsCodeIndex code_ix)`.
 pub type BeamJitHandleUnloadedFunFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut u64, i32, u64, u32) -> usize;
@@ -100,7 +108,8 @@ pub type BeamJitWaitUnlockedFn =
 /// `int big_to_double(Eterm x, double *resp)`.
 pub type BigToDoubleFn = extern "C" fn(u64, *mut f64) -> i32;
 /// `Eterm build_stacktrace(Process *c_p, Eterm exc)`.
-pub type BuildStacktraceFn = extern "C" fn(*mut crate::ProcessHeader, u64) -> u64;
+pub type BuildStacktraceFn =
+    extern "C" fn(*mut crate::ProcessHeader, arinsal_term::Term) -> arinsal_term::Term;
 /// `const Export *call_error_handler(Process *p, const ErtsCodeMFA *mfa, Eterm *reg, Eterm func)`.
 pub type CallErrorHandlerFn = extern "C" fn(
     *mut crate::ProcessHeader,
@@ -135,11 +144,20 @@ pub type ErlIsFunctionFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) ->
 pub type ErlUpdateNativeRecordFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut u64, u64, u64, usize, *const u64) -> u64;
 /// `Eterm erts_band(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsBandFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsBandFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_bnot(Process *p, Eterm arg)`.
-pub type ErtsBnotFn = extern "C" fn(*mut crate::ProcessHeader, u64) -> u64;
+pub type ErtsBnotFn =
+    extern "C" fn(*mut crate::ProcessHeader, arinsal_term::Term) -> arinsal_term::Term;
 /// `Eterm erts_bor(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsBorFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsBorFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_bs_append_checked(Process *, Eterm *, Uint, Uint, Uint, Uint)`.
 pub type ErtsBsAppendCheckedFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut u64, u64, u64, u64, u64) -> u64;
@@ -159,12 +177,19 @@ pub type ErtsBsInitWritableFn = extern "C" fn(*mut crate::ProcessHeader, u64) ->
 pub type ErtsBsPrivateAppendCheckedFn =
     extern "C" fn(*mut u64, *mut crate::ProcessHeader, u64, u64) -> u64;
 /// `int erts_bs_put_binary(ErlBitsState *, Process *, Eterm, Uint)`.
-pub type ErtsBsPutBinaryFn = extern "C" fn(*mut u64, *mut crate::ProcessHeader, u64, u64) -> i32;
+pub type ErtsBsPutBinaryFn =
+    extern "C" fn(*mut u64, *mut crate::ProcessHeader, arinsal_term::Term, u64) -> i32;
 /// `int erts_bs_put_binary_all(ErlBitsState *, Process *, Eterm, Uint)`.
-pub type ErtsBsPutBinaryAllFn = extern "C" fn(*mut u64, *mut crate::ProcessHeader, u64, u64) -> i32;
+pub type ErtsBsPutBinaryAllFn =
+    extern "C" fn(*mut u64, *mut crate::ProcessHeader, arinsal_term::Term, u64) -> i32;
 /// `Eterm erts_bs_put_float(ErlBitsState *, Process *, Eterm, Uint, int)`.
-pub type ErtsBsPutFloatFn =
-    extern "C" fn(*mut u64, *mut crate::ProcessHeader, u64, u64, i32) -> u64;
+pub type ErtsBsPutFloatFn = extern "C" fn(
+    *mut u64,
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    u64,
+    i32,
+) -> arinsal_term::Term;
 /// `int erts_bs_put_integer_be(ErlBitsState *, Eterm, Uint)`.
 pub type ErtsBsPutIntegerBeFn = extern "C" fn(*mut u64, u64, u64) -> i32;
 /// `int erts_bs_put_integer_le(ErlBitsState *, Eterm, Uint)`.
@@ -176,14 +201,26 @@ pub type ErtsBsPutUtf16Fn = extern "C" fn(*mut u64, u64, u64) -> i32;
 /// `ErlSubBits *erts_bs_start_match_3(Process *, Eterm)`.
 pub type ErtsBsStartMatch3Fn = extern "C" fn(*mut crate::ProcessHeader, u64) -> *mut u64;
 /// `Eterm erts_bsl(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsBslFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsBslFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_bsr(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsBsrFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsBsrFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_build_sub_bitstring(Eterm **, Eterm, const BinRef *, const byte *, Uint, Uint)`.
 pub type ErtsBuildSubBitstringFn =
     extern "C" fn(*mut *mut u64, u64, *const u64, *const u8, u64, u64) -> u64;
 /// `Eterm erts_bxor(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsBxorFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsBxorFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `ErtsCodePtr erts_call_nif_early(Process *c_p, const ErtsCodeInfo *ci)`.
 pub type ErtsCallNifEarlyFn = extern "C" fn(
     *mut crate::ProcessHeader,
@@ -193,11 +230,12 @@ pub type ErtsCallNifEarlyFn = extern "C" fn(
 pub type ErtsCallTraceReturnFn =
     extern "C" fn(*mut crate::ProcessHeader, *const core::ffi::c_void, u64, u64);
 /// `int erts_cmp_atoms(Eterm, Eterm)`.
-pub type ErtsCmpAtomsFn = extern "C" fn(u64, u64) -> i32;
+pub type ErtsCmpAtomsFn = extern "C" fn(arinsal_term::Term, arinsal_term::Term) -> i32;
 /// `int erts_cmp_bits(const byte *, Uint, const byte *, Uint, Uint)`.
 pub type ErtsCmpBitsFn = extern "C" fn(*const u8, u64, *const u8, u64, u64) -> i32;
 /// `Sint erts_cmp_compound(Eterm, Eterm, int exact, int eq_only)`.
-pub type ErtsCmpCompoundFn = extern "C" fn(u64, u64, i32, i32) -> isize;
+pub type ErtsCmpCompoundFn =
+    extern "C" fn(arinsal_term::Term, arinsal_term::Term, i32, i32) -> isize;
 /// `void erts_continue_exit_process(Process *p)`.
 pub type ErtsContinueExitProcessFn = extern "C" fn(*mut crate::ProcessHeader);
 /// `void erts_do_exit_process(Process *p, Eterm reason)`.
@@ -228,26 +266,57 @@ pub type ErtsGenericBreakpointFn =
 /// `void erts_hibernate(Process *c_p, Eterm *reg, int arity)`.
 pub type ErtsHibernateFn = extern "C" fn(*mut crate::ProcessHeader, *mut u64, i32);
 /// `int erts_int_div_rem(Process *p, Eterm arg1, Eterm arg2, Eterm *q, Eterm *r)`.
-pub type ErtsIntDivRemFn =
-    extern "C" fn(*mut crate::ProcessHeader, u64, u64, *mut u64, *mut u64) -> i32;
+pub type ErtsIntDivRemFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    *mut arinsal_term::Term,
+    *mut arinsal_term::Term,
+) -> i32;
 /// `Uint erts_line_breakpoint_hit__cleanup(Eterm *regs, UWord *stk)`.
 pub type ErtsLineBreakpointHitCleanupFn = unsafe extern "C" fn(*mut u64, *mut u64) -> u64;
 /// `const Export *erts_line_breakpoint_hit__prepare_call(Process *c_p, ErtsCodePtr pc, Uint live, Eterm *regs, UWord *stk)`.
 pub type ErtsLineBreakpointHitPrepareCallFn =
     unsafe extern "C" fn(*mut crate::ProcessHeader, u64, u64, *mut u64, *mut u64) -> u64;
 /// `Eterm erts_maps_put(Process *, Eterm, Eterm, Eterm)`.
-pub type ErtsMapsPutFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64, u64) -> u64;
+pub type ErtsMapsPutFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `int erts_maps_update(Process *, Eterm, Eterm, Eterm, Eterm *)`.
-pub type ErtsMapsUpdateFn =
-    extern "C" fn(*mut crate::ProcessHeader, u64, u64, u64, *mut u64) -> i32;
+pub type ErtsMapsUpdateFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    *mut arinsal_term::Term,
+) -> i32;
 /// `Eterm erts_mixed_div(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsMixedDivFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsMixedDivFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_mixed_minus(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsMixedMinusFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsMixedMinusFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_mixed_plus(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsMixedPlusFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsMixedPlusFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_mixed_times(Process *p, Eterm arg1, Eterm arg2)`.
-pub type ErtsMixedTimesFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64) -> u64;
+pub type ErtsMixedTimesFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `void erts_msgq_recv_marker_bind(Process *c_p, Eterm insert_id, Eterm bind_id)`.
 pub type ErtsMsgqRecvMarkerBindFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64);
 /// `void erts_msgq_recv_marker_clear(Process *c_p, Eterm id)`.
@@ -259,7 +328,13 @@ pub type ErtsMsgqRecvMarkerSetSaveFn = extern "C" fn(*mut crate::ProcessHeader, 
 /// `void erts_msgq_set_save_next(Process *c_p)`.
 pub type ErtsMsgqSetSaveNextFn = extern "C" fn(*mut crate::ProcessHeader);
 /// `Eterm erts_mul_add(Process *p, Eterm arg1, Eterm arg2, Eterm arg3, Eterm *pp)`.
-pub type ErtsMulAddFn = extern "C" fn(*mut crate::ProcessHeader, u64, u64, u64, *mut u64) -> u64;
+pub type ErtsMulAddFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    *mut arinsal_term::Term,
+) -> arinsal_term::Term;
 /// `Eterm erts_pd_hash_get(Process *p, Eterm id)`.
 pub type ErtsPdHashGetFn = extern "C" fn(*mut crate::ProcessHeader, u64) -> u64;
 /// `Eterm erts_pd_hash_get_with_hx(Process *p, erts_ihash_t hx, Eterm id)`.
@@ -286,9 +361,11 @@ pub type ErtsTimestampMillisFn = extern "C" fn() -> u64;
 pub type ErtsTraceReturnFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut arinsal_term::ErtsCodeMfa, u64, u64, u64);
 /// `Eterm erts_trapping_length_1(Process *p, Eterm *args)`.
-pub type ErtsTrappingLength1Fn = extern "C" fn(*mut crate::ProcessHeader, *mut u64) -> u64;
+pub type ErtsTrappingLength1Fn =
+    extern "C" fn(*mut crate::ProcessHeader, *mut arinsal_term::Term) -> arinsal_term::Term;
 /// `Eterm erts_unary_minus(Process *p, Eterm arg1)`.
-pub type ErtsUnaryMinusFn = extern "C" fn(*mut crate::ProcessHeader, u64) -> u64;
+pub type ErtsUnaryMinusFn =
+    extern "C" fn(*mut crate::ProcessHeader, arinsal_term::Term) -> arinsal_term::Term;
 /// `const Export *fixed_apply(Process *p, Eterm *reg, Uint arity, ErtsCodePtr I, Uint flags)`.
 pub type FixedApplyFn = extern "C" fn(
     *mut crate::ProcessHeader,
@@ -313,7 +390,12 @@ pub type HandleErrorFn = extern "C" fn(
 /// `static void i_emit_nyi(char *msg)`.
 pub type IEmitNyiFn = extern "C" fn(*const core::ffi::c_char);
 /// `int raw_raise(Eterm stacktrace, Eterm exc_class, Eterm value, Process *c_p)`.
-pub type RawRaiseFn = extern "C" fn(u64, u64, u64, *mut crate::ProcessHeader) -> i32;
+pub type RawRaiseFn = extern "C" fn(
+    arinsal_term::Term,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    *mut crate::ProcessHeader,
+) -> i32;
 /// `void save_calls(Process *p, const Export *)`.
 pub type SaveCallsFn = extern "C" fn(*mut crate::ProcessHeader, usize);
 /// `Eterm send_2(Process *, Eterm *, ErtsCodePtr)` (bif.h, the `send/2` BIF entry).

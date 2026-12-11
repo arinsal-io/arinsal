@@ -5,7 +5,7 @@
 //! branches to it with `(c_p, reg, I)`. `invoke_dispatch_bif` is not that pointer.
 
 mod raw;
-pub(crate) use raw::{BIF_TABLE, bif_arg_vec, bif_args, bif_at, set_bif_arg};
+pub(crate) use raw::{BIF_TABLE, bif_args, bif_at, set_bif_arg};
 
 pub(crate) use arinsal_spec::erl_bif_table::*;
 use arinsal_term::{Atom, ExportEntry, Term};

@@ -781,7 +781,7 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let Some((tag, bin)) = do_binary_match_compile(arg) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let ret = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(bin);
     let hp = p.heap_mut().alloc_halloc(3);
@@ -1165,7 +1165,7 @@ fn binary_find_start(
 ) -> u64 {
     let mut pat_bin = 0;
     if maybe_binary_match_compile(ctx, arg2, &mut pat_bin) != BFReturn::Ok {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let [not_found, single, global] = results;
     bf_context_init(ctx, not_found, single, global, pat_bin);
@@ -1183,9 +1183,9 @@ fn binary_find_start(
                 result == Term::NON_VALUE && ctx.trap_term != result && ctx.pat_term != result
             );
             let args = [arg1, ctx.trap_term, ctx.pat_term];
-            bif_trap_export(p, binary_find_trap_export(), &args)
+            bif_trap_export(p, binary_find_trap_export(), &args).tagged_word()
         }
-        _ => bif_badarg(c_p),
+        _ => bif_badarg(c_p).tagged_word(),
     }
 }
 
@@ -1194,13 +1194,13 @@ fn binary_find_start(
 fn binary_match(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term, flags: u32) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     if arinsal_term::raw::erts_get_bitstring(arg1).is_none() {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let mut c_buff = BinaryFindContext::c_buff();
     let ctx = &mut c_buff;
     ctx.flags = flags;
     if parse_match_opts_list(arg3, arg1, &mut ctx.hsstart, &mut ctx.hsend) {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     binary_find_start(
         c_p,
@@ -1271,12 +1271,12 @@ pub(crate) extern "C" fn binary_matches_3(
 fn binary_split(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     if arinsal_term::raw::erts_get_bitstring(arg1).is_none() {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let mut c_buff = BinaryFindContext::c_buff();
     let ctx = &mut c_buff;
     if parse_split_opts_list(arg3, arg1, &mut ctx.hsstart, &mut ctx.hsend, &mut ctx.flags) {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     binary_find_start(
         c_p,
@@ -1663,7 +1663,7 @@ pub(crate) extern "C" fn binary_find_trap(
         crate::native_hooks::raw(result)
     } else {
         debug_assert!(result == Term::NON_VALUE);
-        bif_trap_export(p, binary_find_trap_export(), &[arg1, arg2, arg3])
+        bif_trap_export(p, binary_find_trap_export(), &[arg1, arg2, arg3]).tagged_word()
     })
 }
 
@@ -1733,7 +1733,7 @@ pub(crate) extern "C" fn binary_first_1(
             i64::from(first_byte[0]),
         )));
     }
-    crate::native_hooks::from_raw(bif_badarg(c_p))
+    bif_badarg(c_p)
 }
 
 /// `binary:last/1`.
@@ -1754,7 +1754,7 @@ pub(crate) extern "C" fn binary_last_1(
             i64::from(last_byte[0]),
         )));
     }
-    crate::native_hooks::from_raw(bif_badarg(c_p))
+    bif_badarg(c_p)
 }
 
 /// `binary:at/2`.
@@ -1778,7 +1778,7 @@ pub(crate) extern "C" fn binary_at_2(
             )));
         }
     }
-    crate::native_hooks::from_raw(bif_badarg(c_p))
+    bif_badarg(c_p)
 }
 
 /// `binary:referenced_byte_size/1`.
@@ -1791,7 +1791,7 @@ pub(crate) extern "C" fn binary_referenced_byte_size_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some(b) = arinsal_term::raw::erts_get_bitstring_ref(bin) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let size = if !b.br.is_null() {
         arinsal_term::raw::erts_bin_ref_orig_size(b.br)
@@ -1862,7 +1862,7 @@ fn continue_longest_common(
             let smallest = erts_make_integer(smallest_size, p);
             let pos = erts_make_integer(position, p);
             let index = Term::make_small(binary_index as i64);
-            return bif_trap_export(p, export, &[binaries, index, smallest, pos]);
+            return bif_trap_export(p, export, &[binaries, index, smallest, pos]).tagged_word();
         }
         debug_assert!(position < smallest_size);
         let mut stride = (smallest_size - position).min(ERTS_CACHE_LINE_SIZE * 8);
@@ -1927,18 +1927,18 @@ fn start_longest_common(c_p: *mut ProcessHeader, list: Term, suffix: bool) -> u6
         let (binary, tail) = cell.pair();
         l = tail;
         let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(binary) else {
-            return bif_badarg(c_p);
+            return bif_badarg(c_p).tagged_word();
         };
         if size % 8 != 0 {
-            return bif_badarg(c_p);
+            return bif_badarg(c_p).tagged_word();
         }
         smallest_size = smallest_size.min(size);
         binary_count += 1;
     }
     if binary_count >= arinsal_term::MAX_ARITYVAL {
-        return bif_system_limit(c_p);
+        return bif_system_limit(c_p).tagged_word();
     } else if l != Term::NIL || binary_count == 0 {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     // Weed out trivial cases as they complicate the main loop.
     if smallest_size == 0 || binary_count == 1 {
@@ -2035,12 +2035,12 @@ fn erts_new_binary(p: &mut crate::CP<'_>, n: usize) -> (Term, &'static mut [u8])
 fn do_encode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     if !is_endianess(endianess) {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let big = endianess == Term::atom(arinsal_term::atoms::BIG);
     if let Some(x) = uns.as_small() {
         if x < 0 {
-            return bif_badarg(c_p);
+            return bif_badarg(c_p).tagged_word();
         }
         let mut u = x as u64;
         let n = get_need(u);
@@ -2085,7 +2085,7 @@ fn do_encode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> u6
     });
     match res {
         Some(Some(res)) => crate::native_hooks::raw(res),
-        _ => bif_badarg(c_p),
+        _ => bif_badarg(c_p).tagged_word(),
     }
 }
 
@@ -2094,10 +2094,10 @@ fn do_encode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> u6
 fn do_decode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let Some((base, offset, size)) = arinsal_term::raw::erts_get_bitstring(uns) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     if !is_endianess(endianess) || size % 8 != 0 {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let big = endianess == Term::atom(arinsal_term::atoms::BIG);
     let bitoffs = offset % 8;
@@ -2143,8 +2143,8 @@ fn do_decode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> u6
     }
     // Assume big, as we stripped away all zeroes from the MSB part of the binary.
     let num_parts = size.div_ceil(size_of::<u64>());
-    let bigp = p.heap_mut().alloc_halloc(1 + num_parts);
-    let res = arinsal_term::raw::make_pos_bignum_at(bigp, num_parts, |digits| {
+    let bigp = p.heap_mut().halloc(1 + num_parts);
+    let res = bigp.make_pos_bignum_at(num_parts, |digits| {
         let mut j = size;
         let mut d = num_parts - 1;
         let mut roll = |i: usize| {
@@ -2260,17 +2260,17 @@ fn do_binary_copy(c_p: *mut ProcessHeader, bin: Term, en: Term) -> u64 {
     let (Some((source_bytes, source_offset, source_size)), Some(duplicate_count)) =
         (arinsal_term::raw::erts_get_bitstring(bin), term_to_uint(en))
     else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     if source_size % 8 != 0 {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     if duplicate_count == 0 || source_size == 0 {
         let empty = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).binary(&[]);
         return crate::native_hooks::raw(empty);
     }
     if duplicate_count >= usize::MAX / source_size {
-        return bif_system_limit(c_p);
+        return bif_system_limit(c_p).tagged_word();
     }
     let max_copy_bits = get_reds(p, BITSTRING_COPY_LOOP_FACTOR);
     let target_size = source_size * duplicate_count;
@@ -2289,7 +2289,7 @@ fn do_binary_copy(c_p: *mut ProcessHeader, bin: Term, en: Term) -> u64 {
         // ERTS_BIF_YIELD3: ERTS_VBUMP_ALL_REDS, then BIF_TRAP3.
         crate::bif_traps::vbump_all_reds(p);
         let copied = erts_make_integer(cbs.copied_bits, p);
-        return bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied]);
+        return bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied]).tagged_word();
     }
     bump_reds(p, (cbs.target_size / BITSTRING_COPY_LOOP_FACTOR) as i32);
     crate::native_hooks::raw(result)
@@ -2357,11 +2357,7 @@ pub(crate) extern "C" fn binary_copy_trap(
     }
     crate::bif_traps::vbump_all_reds(p);
     let copied = erts_make_integer(cbs.copied_bits, p);
-    crate::native_hooks::from_raw(bif_trap_export(
-        p,
-        binary_copy_trap_export(),
-        &[bin, result, copied],
-    ))
+    bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied])
 }
 
 /// `erts_binary_part`.
@@ -2378,27 +2374,27 @@ pub(crate) fn erts_binary_part(
         term_to_uint(epos),
         arinsal_arith::big::to_i64(elen),
     ) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     if len < 0 {
         let lentmp = (len as u64).wrapping_neg();
         // overflow
         if (lentmp as i64) < 0 {
-            return bif_badarg(c_p);
+            return bif_badarg(c_p).tagged_word();
         }
         len = lentmp as i64;
         if len as usize > pos {
-            return bif_badarg(c_p);
+            return bif_badarg(c_p).tagged_word();
         }
         pos -= len as usize;
     }
     let len = len as usize;
     // overflow
     if pos.wrapping_add(len) < pos || (len > 0 && pos.wrapping_add(len) == pos) {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     if b.size % 8 != 0 || b.size / 8 < pos + len {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let mut hp = HeapAlloc::alloc_fragment_only(p.heap_mut(), BUILD_SUB_BITSTRING_HEAP_NEED)
         .expect("HeapFragOnlyAlloc");
@@ -2436,7 +2432,7 @@ pub(crate) extern "C" fn binary_part_2(
     let [bin, range] = crate::bif_table::bif_args::<2>(reg);
     crate::native_hooks::from_raw(match arinsal_term::erl_term::tuple_pair(range) {
         Some((pos, len)) => erts_binary_part(c_p, bin, pos, len),
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 

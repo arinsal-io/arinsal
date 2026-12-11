@@ -1,14 +1,20 @@
 //! Port of erts/emulator/beam/erl_nif.c (NIF resource process monitors), OTP-29.1.1.
 
 use crate::ErlNifEnv;
+use crate::raw::{deref, deref_mut};
 use crate::resources::{self, Resource};
 use arinsal_alloc::ethread::ErtsMtx;
-use arinsal_term::monitor_link::{
-    InlineReference, MonLnkTree, Monitor, MonitorInfo, MonitorRef, OriginMonitor,
-};
+use arinsal_drv::io::{ErlDrvMonitor, erts_driver_monitor_to_ref, erts_ref_to_driver_monitor};
+use arinsal_term::monitor_link::{MonLnkTree, Monitor, MonitorInfo, MonitorRef, OriginMonitor};
+use arinsal_term::raw::{ERTS_REF_THING_SIZE, erts_make_ref_in_buffer};
 use arinsal_term::{MagicBin, Term, atoms};
 use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
+use std::mem::MaybeUninit;
+
+/// Opaque C monitor storage shared with the driver API.
+// Port of erts/emulator/beam/erl_nif.h (ErlNifMonitor), OTP-29.1.1.
+pub type ErlNifMonitor = ErlDrvMonitor;
 
 /// Either of the two halves in the shared `ERTS_MON_TYPE_RESOURCE` allocation.
 pub type ResourceMonitor = Monitor<MonitorInfo, OriginMonitor>;
@@ -75,12 +81,6 @@ impl ResourceMonitors {
     }
 }
 
-fn handle(id: u64) -> [u8; 32] {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&id.to_ne_bytes());
-    bytes
-}
-
 fn monitors(resource: &Resource) -> &ResourceMonitors {
     crate::raw::resource_monitors(resource).expect("a resource with monitors")
 }
@@ -111,11 +111,9 @@ pub fn erts_fire_nif_monitor(target: ResourceMonitor) {
     });
     if let Some((origin, counted)) = active {
         if let Some(counted) = counted {
-            resources::call_down(
-                &counted,
-                origin.view().other(),
-                &handle(origin.view().reference()),
-            );
+            let mut monitor = ErlNifMonitor::uninit();
+            erts_ref_to_driver_monitor(origin.view().reference_term(), &mut monitor);
+            resources::call_down(&counted, origin.view().other(), &mut monitor);
         }
         ResourceMonitor::release_both(origin, target);
     } else if free_me {
@@ -137,7 +135,7 @@ pub fn erts_nif_demonitored(origin: ResourceMonitor, target: ResourceMonitor) {
 
 /// Destroy an undelivered pair while its allocating caller owns a binary reference.
 // Port of erts/emulator/beam/erl_nif.c (enif_monitor_process failure), OTP-29.1.1.
-pub fn resource_monitor_not_sent(target: ResourceMonitor) {
+fn resource_monitor_not_sent(target: ResourceMonitor) {
     let bin = crate::raw::resource_monitor_binary(target.view().resource());
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
     let origin = monitors(resource).locked(|state| {
@@ -151,27 +149,15 @@ pub fn resource_monitor_not_sent(target: ResourceMonitor) {
 
 /// Allocate the monitor pair, link its origin into the resource, and return its target to send.
 // Port of erts/emulator/beam/erl_nif.c (enif_monitor_process), OTP-29.1.1.
-pub fn resource_monitor(bin: &MagicBin, target: Term, id: u64) -> ResourceMonitor {
+pub fn resource_monitor(bin: &MagicBin, target: Term, reference: Term) -> ResourceMonitor {
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
-    let reference = InlineReference::ordinary(id);
-    let (origin, target) = crate::raw::create_resource_monitor(bin, reference.term(), target);
+    let (origin, target) = crate::raw::create_resource_monitor(bin, reference, target);
     monitors(resource).locked(|state| {
         debug_assert!(!state.is_dying());
         state.root.insert(origin);
         state.refc += 1;
     });
     target
-}
-
-/// Remove the origin half under the resource lock, before sending it as a demonitor signal.
-// Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
-pub fn remove_resource_monitor(bin: &MagicBin, id: u64) -> Option<ResourceMonitor> {
-    let resource = bin.downcast_ref::<Resource>()?;
-    let reference = InlineReference::ordinary(id);
-    crate::raw::resource_monitors(resource)?.locked(|state| {
-        debug_assert!(!state.is_dying());
-        state.root.remove(reference.term())
-    })
 }
 
 /// `enif_monitor_process`: 0 on success, 1 when the process is gone, -1 without `down`.
@@ -181,31 +167,30 @@ pub extern "C" fn enif_monitor_process(
     _: *mut ErlNifEnv,
     obj: *mut c_void,
     pid: *const Term,
-    monitor: *mut [u8; 32],
+    monitor: *mut ErlNifMonitor,
 ) -> c_int {
-    let Some(target) = crate::raw::resource_monitor_pid(pid) else {
-        return -1;
-    };
     crate::raw::with_resource(obj, |bin| {
         let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
         if crate::raw::resource_monitors(resource).is_none() {
             return -1;
         }
+        let target = *deref(pid);
         if target == Term::atom(atoms::UNDEFINED) {
             return 1;
         }
-        let id = arinsal_erts_process::unique::next_ref_id();
-        let target_half = resource_monitor(bin, target, id);
+        let mut buffer = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
+        let reference = erts_make_ref_in_buffer(&mut buffer);
+        let target_half = resource_monitor(bin, target, reference);
         if let Err(target_half) = crate::raw::send_resource_monitor(target, target_half) {
             resource_monitor_not_sent(target_half);
             return 1;
         }
         if !monitor.is_null() {
-            *crate::raw::deref_mut(monitor) = handle(id);
+            erts_ref_to_driver_monitor(reference, deref_mut(monitor));
         }
         0
     })
-    .unwrap_or(-1)
+    .expect("a resource with a live C reference")
 }
 
 /// `enif_demonitor_process`: 0 when the monitor was removed, 1 when it was not found.
@@ -214,20 +199,23 @@ pub extern "C" fn enif_monitor_process(
 pub extern "C" fn enif_demonitor_process(
     _: *mut ErlNifEnv,
     obj: *mut c_void,
-    monitor: *const [u8; 32],
+    monitor: *const ErlNifMonitor,
 ) -> c_int {
-    let Some(bytes) = crate::raw::resource_monitor_id(monitor) else {
-        return -1;
-    };
     crate::raw::with_resource(obj, |bin| {
-        let id = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-        let Some(origin) = remove_resource_monitor(bin, id) else {
+        let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
+        let mut buffer = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
+        let reference = erts_driver_monitor_to_ref(&mut buffer, deref(monitor));
+        let origin = monitors(resource).locked(|state| {
+            debug_assert!(!state.is_dying());
+            state.root.remove(reference)
+        });
+        let Some(origin) = origin else {
             return 1;
         };
         crate::raw::send_resource_demonitor(origin);
         0
     })
-    .unwrap_or(1)
+    .expect("a resource with a live C reference")
 }
 
 /// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
@@ -240,7 +228,7 @@ mod dyn_export {
         a0: *mut ErlNifEnv,
         a1: *mut c_void,
         a2: *const Term,
-        a3: *mut [u8; 32],
+        a3: *mut ErlNifMonitor,
     ) -> c_int {
         super::enif_monitor_process(a0, a1, a2, a3)
     }
@@ -248,7 +236,7 @@ mod dyn_export {
     extern "C" fn enif_demonitor_process(
         a0: *mut ErlNifEnv,
         a1: *mut c_void,
-        a2: *const [u8; 32],
+        a2: *const ErlNifMonitor,
     ) -> c_int {
         super::enif_demonitor_process(a0, a1, a2)
     }

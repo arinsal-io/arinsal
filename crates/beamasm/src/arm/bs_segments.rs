@@ -6,8 +6,7 @@
 
 use super::beam_asm::SUPER_TMP;
 use crate::beam_asm_global::GlobalLabels;
-use crate::bs_match::emit_bs_runtime_call;
-use crate::common::args::ArgLabel;
+use crate::common::args::{ArgLabel, ArgRegister, ArgWord};
 use crate::common::bs::{Action, SMALL_BITS, beam_jit_bsm_init, heap_bits_size, opt_bsm_segments};
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::addr;
@@ -48,8 +47,8 @@ const HTOP: Gpr = Gpr::x(23);
 
 impl BeamModuleAssembler {
     /// `ctx_reg = load_source(Ctx, scratch)`.
-    fn bsm_load_ctx(&mut self, ctx: ArgVal, scratch: Gpr) -> Gpr {
-        self.source_reg_into(ctx, scratch)
+    fn bsm_load_ctx(&mut self, ctx: ArgRegister, scratch: Gpr) -> Gpr {
+        self.source_reg_into(ctx.into(), scratch)
     }
 
     /// `cmp(reg, value)` with `SUPER_TMP` for constants that need materialising.
@@ -106,8 +105,8 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// Port of instr_bs.cpp:2496-2748 (emit_read_bits).
-    fn bsm_read_bits(&mut self, bits: u64) {
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2496, OTP-29.1.1.
+    pub(super) fn emit_read_bits(&mut self, bits: u64, base: Gpr, offset: Gpr, bitdata: Gpr) {
         let handle_partial = self.code.new_label();
         let rev64 = self.code.new_label();
         let shift = self.code.new_label();
@@ -119,15 +118,15 @@ impl BeamModuleAssembler {
         let ptr = TMP2;
         let bit_offset = TMP4;
         let tmp_w = Gpr::w(12);
-        let bitdata_w = Gpr::w(7);
+        let bitdata_w = Gpr::w(bitdata.number);
         let num_partial = (bits % 8) as u16;
         debug_assert!((1..=64).contains(&bits));
 
         self.code
-            .emit(|e| e.add_reg(ptr, BIN_BASE, BIN_POSITION, Shift::Lsr, 3));
+            .emit(|e| e.add_reg(ptr, base, offset, Shift::Lsr, 3));
 
         if bits <= 8 {
-            self.code.emit(|e| e.ands_imm(bit_offset, BIN_POSITION, 7));
+            self.code.emit(|e| e.ands_imm(bit_offset, offset, 7));
             if num_partial == 0 {
                 self.code.b_cond(Cond::Ne, handle_partial);
             } else if num_partial > 1 {
@@ -137,7 +136,7 @@ impl BeamModuleAssembler {
             }
             self.code.emit(|e| e.ldrb_uoff(bitdata_w, ptr, 0));
             if num_partial == 0 {
-                self.code.emit(|e| e.rev64(BITDATA, BITDATA));
+                self.code.emit(|e| e.rev64(bitdata, bitdata));
                 self.code.b(read_done);
             } else if num_partial > 1 {
                 self.code.b(rev64);
@@ -149,9 +148,9 @@ impl BeamModuleAssembler {
             need_rev64 = true;
         } else if bits <= 16 {
             self.code.emit(|e| {
-                e.ands_imm(bit_offset, BIN_POSITION, 7)?;
+                e.ands_imm(bit_offset, offset, 7)?;
                 e.ldrh_uoff(bitdata_w, ptr, 0)?;
-                e.rev64(BITDATA, BITDATA)
+                e.rev64(bitdata, bitdata)
             });
             self.code.b_cond(Cond::Eq, read_done);
             self.code.bind(handle_partial);
@@ -164,8 +163,8 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| {
                     e.ldrb_uoff(tmp_w, ptr, 2)?;
                     e.orr_reg(
-                        BITDATA,
-                        BITDATA,
+                        bitdata,
+                        bitdata,
                         Shifted {
                             reg: TMP5,
                             shift: Shift::Lsl,
@@ -175,7 +174,7 @@ impl BeamModuleAssembler {
                 });
             }
         } else if bits <= 24 {
-            self.code.emit(|e| e.ands_imm(bit_offset, BIN_POSITION, 7));
+            self.code.emit(|e| e.ands_imm(bit_offset, offset, 7));
             if num_partial == 0 {
                 self.code.b_cond(Cond::Ne, handle_partial);
             } else if num_partial > 1 {
@@ -187,8 +186,8 @@ impl BeamModuleAssembler {
                 e.ldrh_uoff(bitdata_w, ptr, 0)?;
                 e.ldrb_uoff(tmp_w, ptr, 2)?;
                 e.orr_reg(
-                    BITDATA,
-                    BITDATA,
+                    bitdata,
+                    bitdata,
                     Shifted {
                         reg: TMP5,
                         shift: Shift::Lsl,
@@ -197,7 +196,7 @@ impl BeamModuleAssembler {
                 )
             });
             if num_partial == 0 {
-                self.code.emit(|e| e.rev64(BITDATA, BITDATA));
+                self.code.emit(|e| e.rev64(bitdata, bitdata));
                 self.code.b(read_done);
             } else if num_partial > 1 {
                 self.code.b(rev64);
@@ -209,9 +208,9 @@ impl BeamModuleAssembler {
             need_rev64 = true;
         } else if bits <= 32 {
             self.code.emit(|e| {
-                e.ands_imm(bit_offset, BIN_POSITION, 7)?;
+                e.ands_imm(bit_offset, offset, 7)?;
                 e.ldr_uoff(bitdata_w, ptr, 0)?;
-                e.rev64(BITDATA, BITDATA)
+                e.rev64(bitdata, bitdata)
             });
             self.code.b_cond(Cond::Eq, read_done);
             self.code.bind(handle_partial);
@@ -224,8 +223,8 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| {
                     e.ldrb_uoff(tmp_w, ptr, 4)?;
                     e.orr_reg(
-                        BITDATA,
-                        BITDATA,
+                        bitdata,
+                        bitdata,
                         Shifted {
                             reg: TMP5,
                             shift: Shift::Lsl,
@@ -236,9 +235,9 @@ impl BeamModuleAssembler {
             }
         } else if bits <= 40 {
             self.code.emit(|e| {
-                e.ands_imm(bit_offset, BIN_POSITION, 7)?;
+                e.ands_imm(bit_offset, offset, 7)?;
                 e.ldr_uoff(bitdata_w, ptr, 0)?;
-                e.rev64(BITDATA, BITDATA)
+                e.rev64(bitdata, bitdata)
             });
             if num_partial == 0 {
                 self.code.b_cond(Cond::Ne, handle_partial);
@@ -250,8 +249,8 @@ impl BeamModuleAssembler {
             self.code.emit(|e| {
                 e.ldrb_uoff(tmp_w, ptr, 4)?;
                 e.orr_reg(
-                    BITDATA,
-                    BITDATA,
+                    bitdata,
+                    bitdata,
                     Shifted {
                         reg: TMP5,
                         shift: Shift::Lsl,
@@ -270,8 +269,8 @@ impl BeamModuleAssembler {
                     e.ldrh_uoff(tmp_w, ptr, 4)?;
                     e.rev16(tmp_w, tmp_w)?;
                     e.orr_reg(
-                        BITDATA,
-                        BITDATA,
+                        bitdata,
+                        bitdata,
                         Shifted {
                             reg: TMP5,
                             shift: Shift::Lsl,
@@ -282,19 +281,19 @@ impl BeamModuleAssembler {
             }
         } else if bits <= 48 {
             self.code.emit(|e| {
-                e.ands_imm(bit_offset, BIN_POSITION, 7)?;
+                e.ands_imm(bit_offset, offset, 7)?;
                 e.ldr_uoff(bitdata_w, ptr, 0)?;
                 e.ldrh_uoff(tmp_w, ptr, 4)?;
                 e.orr_reg(
-                    BITDATA,
-                    BITDATA,
+                    bitdata,
+                    bitdata,
                     Shifted {
                         reg: TMP5,
                         shift: Shift::Lsl,
                         amount: 32,
                     },
                 )?;
-                e.rev64(BITDATA, BITDATA)
+                e.rev64(bitdata, bitdata)
             });
             self.code.b_cond(Cond::Eq, read_done);
             self.code.bind(handle_partial);
@@ -307,8 +306,8 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| {
                     e.ldrb_uoff(tmp_w, ptr, 6)?;
                     e.orr_reg(
-                        BITDATA,
-                        BITDATA,
+                        bitdata,
+                        bitdata,
                         Shifted {
                             reg: TMP5,
                             shift: Shift::Lsl,
@@ -318,7 +317,7 @@ impl BeamModuleAssembler {
                 });
             }
         } else if bits <= 56 {
-            self.code.emit(|e| e.ands_imm(bit_offset, BIN_POSITION, 7));
+            self.code.emit(|e| e.ands_imm(bit_offset, offset, 7));
             if num_partial == 0 {
                 self.code.b_cond(Cond::Ne, handle_partial);
             } else if num_partial > 1 {
@@ -327,20 +326,20 @@ impl BeamModuleAssembler {
                 self.code.b_cond(Cond::Gt, handle_partial);
             }
             self.code.emit(|e| {
-                e.ldur(BITDATA, ptr, -1)?;
-                e.lsr_imm(BITDATA, BITDATA, 8)
+                e.ldur(bitdata, ptr, -1)?;
+                e.lsr_imm(bitdata, bitdata, 8)
             });
             self.code.b(rev64);
             self.code.bind(handle_partial);
             if num_partial != 1 {
-                self.code.emit(|e| e.ldr_uoff(BITDATA, ptr, 0));
+                self.code.emit(|e| e.ldr_uoff(bitdata, ptr, 0));
             }
             need_rev64 = true;
         } else {
             self.code.emit(|e| {
-                e.ands_imm(bit_offset, BIN_POSITION, 7)?;
-                e.ldr_uoff(BITDATA, ptr, 0)?;
-                e.rev64(BITDATA, BITDATA)
+                e.ands_imm(bit_offset, offset, 7)?;
+                e.ldr_uoff(bitdata, ptr, 0)?;
+                e.rev64(bitdata, bitdata)
             });
             if num_partial == 0 {
                 self.code.b_cond(Cond::Eq, read_done);
@@ -355,11 +354,11 @@ impl BeamModuleAssembler {
             if num_partial != 1 {
                 self.code.emit(|e| {
                     e.ldrb_uoff(tmp_w, ptr, 8)?;
-                    e.lsl_reg(BITDATA, BITDATA, bit_offset)?;
+                    e.lsl_reg(bitdata, bitdata, bit_offset)?;
                     e.lsl_reg(TMP5, TMP5, bit_offset)?;
                     e.orr_reg(
-                        BITDATA,
-                        BITDATA,
+                        bitdata,
+                        bitdata,
                         Shifted {
                             reg: TMP5,
                             shift: Shift::Lsr,
@@ -379,19 +378,28 @@ impl BeamModuleAssembler {
 
         self.code.bind(rev64);
         if need_rev64 {
-            self.code.emit(|e| e.rev64(BITDATA, BITDATA));
+            self.code.emit(|e| e.rev64(bitdata, bitdata));
         }
         // Shift the read data into the most significant bits of the word.
         self.code.bind(shift);
         if need_shift {
-            self.code.emit(|e| e.lsl_reg(BITDATA, BITDATA, bit_offset));
+            self.code.emit(|e| e.lsl_reg(bitdata, bitdata, bit_offset));
         }
         self.code.bind(read_done);
     }
 
-    /// Port of instr_bs.cpp:2750-2879 (emit_extract_integer).
-    fn bsm_extract_integer(&mut self, flags: u64, position: u64, bits: u64, dst: ArgVal) {
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2750, OTP-29.1.1.
+    fn emit_extract_integer(
+        &mut self,
+        bitdata: Gpr,
+        small_tag: Gpr,
+        flags: u64,
+        position: u64,
+        bits: u64,
+        dst: ArgRegister,
+    ) {
         let mut flags = flags;
+        let dst = ArgVal::from(dst);
         let dst_reg = self.init_destination(dst, TMP1);
 
         if bits <= 8 {
@@ -409,9 +417,9 @@ impl BeamModuleAssembler {
             self.code.emit(|e| {
                 e.orr_reg(
                     dst_reg,
-                    SMALL_TAG,
+                    small_tag,
                     Shifted {
-                        reg: BITDATA,
+                        reg: bitdata,
                         shift: Shift::Lsr,
                         amount,
                     },
@@ -427,15 +435,15 @@ impl BeamModuleAssembler {
 
         let mut data_reg = match bits {
             0 => Gpr::xzr(),
-            64 => BITDATA,
+            64 => bitdata,
             _ => {
                 match flags & (BSF_SIGNED | BSF_LITTLE) {
                     BSF_SIGNED => self
                         .code
-                        .emit(|e| e.sbfx(TMP2, BITDATA, position as u8, bits as u8)),
+                        .emit(|e| e.sbfx(TMP2, bitdata, position as u8, bits as u8)),
                     _ => self
                         .code
-                        .emit(|e| e.ubfx(TMP2, BITDATA, position as u8, bits as u8)),
+                        .emit(|e| e.ubfx(TMP2, bitdata, position as u8, bits as u8)),
                 }
                 TMP2
             }
@@ -503,7 +511,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| {
             e.orr_reg(
                 dst_reg,
-                SMALL_TAG,
+                small_tag,
                 Shifted {
                     reg: data_reg,
                     shift: Shift::Lsl,
@@ -542,13 +550,14 @@ impl BeamModuleAssembler {
         self.store_register(dst, dst_reg)
     }
 
-    /// Port of instr_bs.cpp:2881-2908 (emit_extract_bitstring).
-    fn bsm_extract_bitstring(&mut self, position: u64, bits: u64, dst: ArgVal) {
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2881, OTP-29.1.1.
+    fn emit_extract_bitstring(&mut self, bitdata: Gpr, position: u64, bits: u64, dst: ArgRegister) {
+        let dst = ArgVal::from(dst);
         let dst_reg = self.init_destination(dst, TMP1);
         match position {
             0 => self.code.emit(|e| e.mov_const(TMP4, 0)),
-            64 => self.code.emit(|e| e.mov_reg(TMP4, BITDATA)),
-            _ => self.code.emit(|e| e.ror_imm(TMP4, BITDATA, position as u8)),
+            64 => self.code.emit(|e| e.mov_reg(TMP4, bitdata)),
+            _ => self.code.emit(|e| e.ror_imm(TMP4, bitdata, position as u8)),
         }
         let header = ((heap_bits_size(bits) - 1) << 6) | HEAP_BITS_SUBTAG;
         self.code.emit(|e| {
@@ -568,8 +577,8 @@ impl BeamModuleAssembler {
 
     /// `i_bs_match Fail Ctx {commands}`: `i_bs_match_test_heap` without a heap test.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_match), OTP-29.1.1.
-    pub fn emit_i_bs_match(&mut self, fail: ArgVal, ctx: ArgVal, list: &[ArgVal]) {
-        self.emit_i_bs_match_test_heap(fail, ctx, ArgVal::word(0), ArgVal::word(0), list)
+    pub fn emit_i_bs_match(&mut self, fail: ArgLabel, ctx: ArgRegister, list: &[ArgVal]) {
+        self.emit_i_bs_match_test_heap(fail, ctx, ArgWord::new(0), ArgWord::new(0), list)
     }
 
     /// `i_bs_match_test_heap Fail Ctx Need Live {commands}`: the segments of a binary match,
@@ -577,21 +586,20 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_match_test_heap), OTP-29.1.1.
     pub fn emit_i_bs_match_test_heap(
         &mut self,
-        fail: ArgVal,
-        ctx: ArgVal,
-        need: ArgVal,
-        live: ArgVal,
+        fail: ArgLabel,
+        ctx: ArgRegister,
+        need: ArgWord,
+        live: ArgWord,
         list: &[ArgVal],
     ) {
-        let (fail, need, live) = (fail.val as u32, need.val, live.val as u32);
         let segments = beam_jit_bsm_init(list, |index| self.beamfile_get_literal(index));
 
-        let segments = opt_bsm_segments(&segments, need, live);
+        let segments = opt_bsm_segments(&segments, need.get(), live.get() as u32);
 
         let mut position_is_valid = false;
         let mut small_tag_valid = false;
         let mut offset_in_bitdata: u64 = 0;
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
+        let fail_label = self.resolve_beam_label(fail);
 
         for seg in segments {
             match seg.action {
@@ -683,10 +691,11 @@ impl BeamModuleAssembler {
                 }
                 Action::ExtractBitstring => {
                     let bits = seg.size;
-                    self.bsm_extract_bitstring(
+                    self.emit_extract_bitstring(
+                        BITDATA,
                         offset_in_bitdata,
                         bits,
-                        seg.dst.expect("extract has a destination"),
+                        seg.dst.expect("extract has a destination").r#as(),
                     );
                     offset_in_bitdata -= bits;
                 }
@@ -696,11 +705,13 @@ impl BeamModuleAssembler {
                         self.code.emit(|e| e.mov_const(SMALL_TAG, TAG_IMMED1_SMALL));
                     }
                     offset_in_bitdata -= seg.size;
-                    self.bsm_extract_integer(
+                    self.emit_extract_integer(
+                        BITDATA,
+                        SMALL_TAG,
                         seg.flags,
                         offset_in_bitdata,
                         seg.size,
-                        seg.dst.expect("extract has a destination"),
+                        seg.dst.expect("extract has a destination").r#as(),
                     );
                 }
                 Action::ReadInteger => {
@@ -710,49 +721,53 @@ impl BeamModuleAssembler {
                     }
                     offset_in_bitdata = 64 - seg.size;
                     self.code.emit(|e| e.mov_const(SMALL_TAG, TAG_IMMED1_SMALL));
-                    self.bsm_extract_integer(
+                    self.emit_extract_integer(
+                        BITDATA,
+                        SMALL_TAG,
                         seg.flags,
                         offset_in_bitdata,
                         seg.size,
-                        seg.dst.expect("read integer has a destination"),
+                        seg.dst.expect("read integer has a destination").r#as(),
                     );
                 }
-                Action::GetInteger | Action::GetBitstring => {
-                    // Integers wider than 64 bits and bitstrings that are not extracted
-                    // inline run through the runtime (erts_bs_get_integer_2,
-                    // erts_build_sub_bitstring).
-                    let live = seg.live.unwrap_or(0);
-                    if seg.action == Action::GetInteger {
-                        let context = self.source_reg(ctx);
-                        self.code.emit(|e| {
-                            e.and_imm(TMP4, context, !7)?;
-                            e.mov_const(TMP3, seg.size)?;
-                            e.mov_const(TMP2, seg.flags)
-                        });
-                        emit_bs_runtime_call(
-                            self,
-                            addr(crate::rt::erts_bs_get_integer_2 as *const ()),
-                            live as usize,
-                            crate::Update::HEAP,
-                            &[Gpr::x(21), TMP3, TMP2, TMP4],
-                        );
-                        self.code.cbz(Gpr::x(0), fail_label);
-                        self.store_register(
-                            seg.dst.expect("read integer has no destination"),
-                            Gpr::x(0),
-                        );
-                    } else {
-                        self.emit_bs_build_sub_bitstring(ctx, seg.dst, live, seg.size);
-                    }
+                Action::GetInteger => {
+                    let live = seg.live.expect("wide integer extraction has liveness") as usize;
+                    let context = self.bsm_load_ctx(ctx, TMP1);
+                    self.code.emit(|e| {
+                        e.mov_reg(ARG1, Gpr::x(21))?;
+                        e.mov_const(Gpr::x(1), seg.size)?;
+                        e.mov_const(Gpr::x(2), seg.flags)?;
+                        e.and_imm(Gpr::x(3), context, !7)
+                    });
+                    crate::emit_enter_runtime(&mut self.code, live, crate::Update::HEAP);
+                    let call =
+                        self.fragment_label(addr(crate::raw::erts_bs_get_integer_2 as *const ()));
+                    self.code.bl(call);
+                    crate::emit_leave_runtime(&mut self.code, live, crate::Update::HEAP);
+                    self.mov_reg_to_arg(
+                        seg.dst.expect("wide integer extraction has a destination"),
+                        ARG1,
+                    );
+                    position_is_valid = false;
+                    small_tag_valid = false;
+                }
+                Action::GetBitstring => {
+                    debug_assert!(seg.size > 64);
+                    self.emit_bs_build_sub_bitstring(
+                        ctx,
+                        seg.dst
+                            .expect("bitstring extraction has a destination")
+                            .r#as(),
+                        seg.live.expect("bitstring extraction has liveness"),
+                        seg.size,
+                    );
                     position_is_valid = false;
                     small_tag_valid = false;
                 }
                 Action::GetTail => {
-                    self.mov_arg_to_reg(ARG1, ctx);
+                    self.mov_arg_to_reg(ARG1, ctx.into());
                     self.fragment_call(self.ga(GlobalLabels::BsGetTailShared));
-                    if let Some(dst) = seg.dst {
-                        self.store_register(dst, ARG1);
-                    }
+                    self.mov_reg_to_arg(seg.dst.expect("tail extraction has a destination"), ARG1);
                     position_is_valid = false;
                     small_tag_valid = false;
                 }
@@ -785,7 +800,7 @@ impl BeamModuleAssembler {
             e.ldur(BIN_BASE, ctx_reg, BASE_FLAGS_OFFSET as i16 - BOXED_TAG)?;
             e.and_imm(BIN_BASE, BIN_BASE, !SUB_BITS_FLAG_MASK)
         });
-        self.bsm_read_bits(bits);
+        self.emit_read_bits(bits, BIN_BASE, BIN_POSITION, BITDATA);
         self.bsm_add_sub(BIN_POSITION, BIN_POSITION, bits, false);
         self.code
             .emit(|e| e.stur(BIN_POSITION, ctx_reg, START_OFFSET - BOXED_TAG));

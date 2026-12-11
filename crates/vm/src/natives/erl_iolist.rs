@@ -249,7 +249,7 @@ fn iolist_size_dispatch(
     let bif = crate::bif_table::trap_export(
         const { crate::bif_table::bif_index("erlang", "iolist_size", 1) },
     );
-    bif_error_trapped(p, reg, bif, &[state.arg], error)
+    bif_error_trapped(p, reg, bif, &[state.arg], error).tagged_word()
 }
 
 // ---- list_to_bitstring family ------------------------------------------------------------
@@ -334,7 +334,7 @@ fn list_to_bitstring_bif(
         return if size % 8 == 0 {
             crate::native_hooks::raw(arg)
         } else {
-            crate::natives::bif::bif_badarg(c_p)
+            crate::natives::bif::bif_badarg(c_p).tagged_word()
         };
     }
     let mut reds_left = p.heap().abi.fcalls;
@@ -354,7 +354,7 @@ fn list_to_bitstring_bif(
         return crate::native_hooks::raw(TermBuilder::new(&mut heap).bitstring(&[], 0));
     }
     let Ok(cons) = Cons::try_from(arg) else {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::natives::bif::bif_badarg(c_p).tagged_word();
     };
     // Check for the `[bitstring()]` case.
     let (head, tail) = cons.pair();
@@ -398,7 +398,7 @@ pub(crate) extern "C" fn list_to_bitstring_continue_1(
             holder.copy.iolist.set_reds_left(p);
             list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref))
         })
-        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p)),
+        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p).tagged_word()),
     )
 }
 
@@ -489,7 +489,7 @@ fn list_to_bitstring_dispatch(
             if gc_disabled && gc_enable(p) {
                 crate::bif_traps::vbump_all_reds(p);
             }
-            bif_error_trapped(p, reg, state.bif, &[state.arg], error)
+            bif_error_trapped(p, reg, state.bif, &[state.arg], error).tagged_word()
         }
     }
 }
@@ -505,7 +505,7 @@ pub(crate) extern "C" fn iolist_to_iovec_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
-    let badarg = || crate::natives::bif::bif_badarg(c_p);
+    let badarg = || crate::natives::bif::bif_badarg(c_p).tagged_word();
     if arg == Term::NIL {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
@@ -556,7 +556,7 @@ pub(crate) extern "C" fn iolist_to_iovec_continue_1(
             holder.copy.iolist.set_reds_left(p);
             iolist_to_iovec_dispatch(p, reg, &mut holder.0, Some(mref))
         })
-        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p)),
+        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p).tagged_word()),
     )
 }
 
@@ -641,6 +641,7 @@ fn iolist_to_iovec_dispatch(
                 &[state.arg],
                 error,
             )
+            .tagged_word()
         }
     }
 }

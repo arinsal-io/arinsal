@@ -235,14 +235,14 @@ fn gather_histograms_helper(
         ],
     )) = crate::natives::raw::tuple_prefix::<6>(arg_tuple)
     else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     let Some(&allocator) = alloc_term
         .as_atom()
         .and_then(|atom| global_atoms().text(atom))
         .and_then(|name| ALL_ALLOCATORS.iter().find(|&&candidate| candidate == name))
     else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     let (Some(aux_id), Some(width), Some(start), Some(flags)) = (
         arinsal_arith::big::to_i64(aux_term),
@@ -250,15 +250,15 @@ fn gather_histograms_helper(
         arinsal_arith::big::to_i64(start_term),
         arinsal_arith::big::to_i64(flags_term),
     ) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     let no_aux = i64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
     let min_width = if allow_zero_width { 0 } else { 1 };
     if aux_id < 0 || aux_id >= no_aux || !(min_width..=32).contains(&width) || start < 1 {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     }
     let Some(iref) = crate::natives::erl_alloc::alloc_info::ErtsIRefStorage::save(reference) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     let msg_count = gather(
         allocator,
@@ -443,7 +443,7 @@ pub(crate) extern "C" fn is_process_alive_1(
     if is_this_node_external_pid(arg) {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
-    crate::native_hooks::from_raw(bif_badarg(c_p))
+    bif_badarg(c_p)
 }
 
 /// `is_external_pid(term) && external_pid_dist_entry(term) == erts_this_dist_entry`:
@@ -463,7 +463,7 @@ fn is_this_node_external_pid(term: Term) -> bool {
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_trap), OTP-29.1.1.
 fn alive_trap_return(p: &mut crate::CP<'_>, pid: Term) -> u64 {
-    bif_trap_export(p, is_process_alive_trap_export(), &[pid])
+    bif_trap_export(p, is_process_alive_trap_export(), &[pid]).tagged_word()
 }
 
 #[cold]
@@ -496,7 +496,7 @@ pub(crate) extern "C" fn fun_info_2(
 ) -> Term {
     let [fun, what] = crate::bif_table::bif_args::<2>(reg);
     if crate::natives::raw::is_not_any_fun(fun) {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let funp = crate::natives::raw::fun_val(fun);
     let p = &mut crate::CP::bif_p(c_p);
@@ -529,7 +529,7 @@ pub(crate) extern "C" fn fun_info_2(
         KEY_PID => undefined,
         // An unloaded local fun still retains its module in its fun entry.
         KEY_MODULE => match mfa {
-            Some(mfa) => crate::native_hooks::from_raw(mfa.module),
+            Some(mfa) => mfa.module,
             None => Term::atom(entry.expect("unloaded local fun entry").module),
         },
         KEY_NEW_INDEX => entry.map_or(undefined, |entry| Term::make_small(i64::from(entry.index))),
@@ -569,10 +569,10 @@ pub(crate) extern "C" fn fun_info_2(
         }
         KEY_ARITY => Term::make_small(i64::from(crate::natives::raw::fun_arity_from(funp))),
         KEY_NAME => match mfa {
-            Some(mfa) => crate::native_hooks::from_raw(mfa.function),
+            Some(mfa) => mfa.function,
             None => Term::NIL,
         },
-        _ => return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p)),
+        _ => return crate::natives::bif::bif_badarg(c_p),
     };
     crate::native_hooks::from_raw(p.heap_mut().halloc_tuple2(what, value).tagged_word())
 }
@@ -586,7 +586,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(
 ) -> Term {
     let [fun] = crate::bif_table::bif_args::<1>(reg);
     if crate::natives::raw::is_not_any_fun(fun) {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let funp = crate::natives::raw::fun_val(fun);
     let p = &mut crate::CP::bif_p(c_p);
@@ -595,18 +595,12 @@ pub(crate) extern "C" fn fun_info_mfa_1(
         let entry = crate::natives::raw::local_fun_entry(funp);
         match crate::erl_fun::erts_get_fun_mfa(entry, crate::code_ix::erts_active_code_ix()) {
             // An unloaded fun reports its module and `[]` as its name.
-            Some(mfa) => (
-                crate::native_hooks::from_raw(mfa.module),
-                crate::native_hooks::from_raw(mfa.function),
-            ),
+            Some(mfa) => (mfa.module, mfa.function),
             None => (Term::atom(entry.module), Term::NIL),
         }
     } else {
         let mfa = &crate::natives::raw::export_fun_entry(funp).info.mfa;
-        (
-            crate::native_hooks::from_raw(mfa.module),
-            crate::native_hooks::from_raw(mfa.function),
-        )
+        (mfa.module, mfa.function)
     };
     let arity = Term::small(i64::from(crate::natives::raw::fun_arity_from(funp))).unwrap();
     crate::native_hooks::from_raw(crate::native_hooks::raw(arinsal_term::tuple3_at(
@@ -636,7 +630,7 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [pid, reference] = crate::bif_table::bif_args::<2>(reg);
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     crate::native_hooks::from_raw(
         crate::erts_proc_sched_data(p, |p, esdp| {
@@ -692,7 +686,7 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
     if is_this_node_external_pid(target) {
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
-    crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p))
+    crate::natives::bif::bif_badarg(c_p)
 }
 
 /// `erts_internal:process_display/2`.
@@ -718,7 +712,7 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     if selector != crate::atom_cache::put("schedulers") {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     crate::native_hooks::from_raw(erts_system_check_request(p).word())
 }
@@ -774,7 +768,7 @@ pub(crate) extern "C" fn erts_debug_lcnt_control_1(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p))
+    crate::natives::bif::bif_badarg(c_p)
 }
 
 /// `erts_debug:lcnt_control/2` without `ERTS_ENABLE_LOCK_COUNT`.
@@ -784,7 +778,7 @@ pub(crate) extern "C" fn erts_debug_lcnt_control_2(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p))
+    crate::natives::bif::bif_badarg(c_p)
 }
 
 /// `error_logger:warning_map/0`.

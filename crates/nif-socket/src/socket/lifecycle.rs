@@ -210,13 +210,14 @@ pub(super) fn down_ctrl(env: Env, h: &Handle, st: &mut State) {
 }
 
 /// `essio_down`.
-pub(super) fn essio_down(env: Env, h: &Handle, pid: &ErlNifPid, monitor: u64) {
+pub(super) fn essio_down(env: Env, h: &Handle, pid: &ErlNifPid, monitor: &ErlNifMonitor) {
     let mut st = h.lock_both();
     if st.closer() == Some(*pid) {
         st.set_closer(None);
-        if st.closer_mon() == Some(monitor) {
+        if monitor_eq(st.closer_mon(), monitor) {
             st.set_closer_mon(None);
         } else {
+            debug_assert!(monitor_eq(st.ctrl_mon(), monitor));
             st.set_ctrl_mon(None);
             st.set_ctrl_pid(None);
         }
@@ -231,7 +232,7 @@ pub(super) fn essio_down(env: Env, h: &Handle, pid: &ErlNifPid, monitor: u64) {
             raw::esock_free_env(close_env);
             st.forget_close_env();
         }
-    } else if st.ctrl_mon() == Some(monitor) {
+    } else if monitor_eq(st.ctrl_mon(), monitor) {
         st.set_ctrl_mon(None);
         st.set_ctrl_pid(None);
         if state_bits::is_open(st.read_state()) {
@@ -239,7 +240,7 @@ pub(super) fn essio_down(env: Env, h: &Handle, pid: &ErlNifPid, monitor: u64) {
             st.or_read_state(state_bits::CLOSING);
             st.or_write_state(state_bits::CLOSING);
         }
-    } else if st.connector().and_then(|c| c.mon) == Some(monitor) {
+    } else if monitor_eq(st.connector().and_then(|c| c.mon), monitor) {
         st.set_connector(None);
         st.and_write_state(!state_bits::CONNECTING);
     } else {
@@ -265,9 +266,9 @@ fn down_requestor(
     sock_ref: Term,
     kind: Kind,
     pid: &ErlNifPid,
-    monitor: u64,
+    monitor: &ErlNifMonitor,
 ) {
-    let is_current = st.current(kind).and_then(|req| req.mon) == Some(monitor);
+    let is_current = monitor_eq(st.current(kind).and_then(|req| req.mon), monitor);
     if is_current {
         st.set_current_mon(kind, None);
         let activated = fd.is_some_and(|fd| activate_next(env, h, st, fd, kind, sock_ref));

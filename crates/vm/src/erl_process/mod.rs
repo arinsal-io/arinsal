@@ -40,6 +40,7 @@ mod aux_work_raw;
 pub use aux_work_raw::erts_schedule_thr_prgr_later_cleanup_op;
 pub(crate) mod balance;
 mod debug_wait_raw;
+pub(crate) use debug_wait_raw::take_proc as erts_proc_take_callback_refc;
 pub mod erl_process_psd;
 pub mod erl_time_sup;
 pub(crate) mod erl_trace;
@@ -60,7 +61,7 @@ pub use process_lock::{
     ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE, ERTS_PROC_LOCKS_ALL,
     ErtsProcLocks,
 };
-pub(crate) use process_lock::{erts_pid2proc, erts_pid2proc_opt};
+pub(crate) use process_lock::{ERTS_P2P_FLG_INC_REFC, erts_pid2proc, erts_pid2proc_opt};
 pub(crate) mod proc_list;
 pub mod raw;
 pub(crate) mod run_queue;
@@ -93,13 +94,14 @@ pub use arinsal_erts_process::{MSACC_STATE_COUNT, MsaccState, sys_time, unique};
 pub use crate::drv::{AsyncReadyClean, erts_msacc_init_thread, sched_stat};
 pub use crate::erl_message::{
     MessageNode, erts_alloc_message, erts_alloc_message_term, erts_proc_trylock_main,
-    erts_queue_message, erts_queue_proc_message, erts_queue_system_message, erts_send_message,
+    erts_queue_message, erts_queue_proc_message, erts_queue_system_message,
 };
 pub use arinsal_term::NativeAbi;
 pub use arinsal_term::erl_process_sys_task::{
     DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, ErtsProcSysTaskQs, HIGH_BIT,
     LOW_BIT, MAX_BIT, NORMAL_BIT, SysTask, SysTaskQsRef,
 };
+use erl_proc_sig_queue::erts_proc_sig_send_pending;
 pub use erl_proc_sig_queue::handle::raw::ProcSigRpc;
 pub(crate) use erl_proc_sig_queue::proc_queue_signal;
 pub use erl_proc_sig_queue::{
@@ -109,7 +111,6 @@ pub use erl_proc_sig_queue::{
     erts_schedule_sched_sig_notify, plain_event_node, plain_event_node_with_fragment,
     signal_event_node_with_fragment,
 };
-use erl_proc_sig_queue::{erts_proc_sig_send_pending, send_pending_signal_to};
 pub(crate) use mailbox::signal_buffer_slot;
 pub use mailbox::{InSignal, SigNotify, psflg, pxsflg};
 pub use msacc::{
@@ -1310,23 +1311,6 @@ impl PendingSlot {
         let sig = self.sig.replace(sig)?;
         Some((Pid::from_pixdata(previous >> 4), sig))
     }
-}
-
-/// Outcome of [`erts_internal_dirty_process_handle_signals_1`], mirroring the results of
-/// `erts_internal:dirty_process_handle_signals/1`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DirtySignals {
-    /// The pid identifies no live process.
-    NoProc,
-    /// The process is not in a dirty state; it handles its own signals.
-    Normal,
-    /// Nothing was queued.
-    Idle,
-    /// Another thread holds the main process lock while the process is still dirty, or the
-    /// callback ran out of reductions before handling every signal.
-    More,
-    /// The callback handled the queued signals.
-    Handled,
 }
 
 /// Configuration of the scheduler threads.
@@ -3002,10 +2986,8 @@ impl ProcRef {
         let from = Term::atom(atoms::SYSTEM);
         let mut message = new_message();
         message.set_from(from);
-        let mut chain = ErtsSignalInQueue::new_unbound();
-        chain.init();
-        chain.push_back_node(message);
-        self.queue_messages(from, &mut chain, 1, Some(&mut msgq), 0, None);
+        let message = arinsal_term::erl_proc_sig_queue::ErtsSignalRun::new(message, 1);
+        self.queue_messages(from, message, Some(&mut msgq), 0, None);
         drop(msgq);
         true
     }
@@ -6134,7 +6116,7 @@ pub(super) fn send_msacc_reply(snapshot: Option<&MsAccSnapshot>, request: &ErtsM
         let queue = |mut node: MessageNode, locks: ErtsProcLocks| {
             request
                 .proc
-                .erts_queue_proc_message(locks, node.from(), node, None);
+                .erts_queue_proc_message(locks, node.from(), node, None, None);
         };
         if let Some(snapshot) = snapshot {
             let counter_values: [i64; 7] = snapshot
@@ -6896,49 +6878,6 @@ impl Scheduler {
         self.schedule_spawned(spawned);
         Some(pid)
     }
-    /// Queue an ordered block of messages from one logical sender and notify the receiver
-    /// after the block is published.
-    ///
-    /// Port of erts/emulator/beam/erl_port_task.c (`erts_port_task_execute` runs port
-    /// tasks to a scheduling boundary) and erl_proc_sig_queue.h
-    /// (`erts_proc_notify_new_message`), OTP-29.1.1.
-    pub fn send_block(
-        &self,
-        from: impl Into<arinsal_term::Term>,
-        to: Pid,
-        mut messages: Vec<MessageNode>,
-    ) -> Result<(), Error> {
-        if messages.is_empty() {
-            return Ok(());
-        }
-        let from = from.into();
-        for message in &mut messages {
-            message.set_from(from);
-        }
-        self.send_node_block(to, messages)
-    }
-    /// [`Self::send_block`] of message nodes the sender allocated.
-    pub fn send_node_block(&self, to: Pid, events: Vec<OwnedSignal<Event>>) -> Result<(), Error> {
-        let mut events = events.into_iter();
-        let Some(mut first) = events.next() else {
-            return Ok(());
-        };
-        send_pending_signal_to(to.word());
-        let process = erts_proc().lookup(to).ok_or(Error::NoProcess)?;
-        let mut messages = ErtsSignalInQueue::new_unbound();
-        messages.init();
-        let from = first.from();
-        let num_msgs = events.len() + 1;
-        debug_assert!(!mailbox::non_message_signal(&first));
-        messages.push_back_node(first);
-        for mut message in events {
-            debug_assert_eq!(from, message.from());
-            debug_assert!(!mailbox::non_message_signal(&message));
-            messages.push_back_node(message);
-        }
-        process.queue_messages(from, &mut messages, num_msgs, None, 0, None);
-        Ok(())
-    }
     /// User priority of a live process.
     pub fn process_priority(&self, pid: Pid) -> Option<Priority> {
         erts_proc().erts_proc_lookup_raw(pid, |process| process.user_priority())
@@ -7230,34 +7169,34 @@ mod in_signal_tests {
 
         scheduler.erts_queue_message(&receiver, 0, single);
         similar_asserts::assert_eq!(witness.ref_count(), Some(3));
-        scheduler.send_node_block(receiver.pid(), run).unwrap();
+        let mut messages = ErtsSignalInQueue::new_unbound();
+        messages.init();
+        let num_msgs = run.len();
+        for message in run {
+            messages.push_back_node(message);
+        }
+        receiver.queue_messages(from, messages.take_run(num_msgs), None, 0, None);
         similar_asserts::assert_eq!(witness.ref_count(), Some(1));
         assert!(receiver.sig_inq(&mut receiver.lock_msgq()).is_empty());
     }
 
     #[test]
     fn non_message_signal_sets_sig_in_q() {
-        // A process struct exists only once erl_start loaded the emulator.
-        let input = crate::boot::test_empty_process();
-        let state = AtomicU32::new(0);
-        assert!(
-            input
-                .push_routed_chain(
-                    &state,
-                    || 0,
-                    erts_alloc_message_term(arinsal_term::Term::NIL),
-                    None,
-                    1,
-                    true,
-                )
-                .is_ok()
-        );
+        let scheduler = crate::boot::test_scheduler_unstarted(1);
+        let spawned = scheduler
+            .spawn_unscheduled_handle(Priority::Normal)
+            .unwrap();
+        let pid = spawned.pid();
+        drop(spawned);
+        let input = scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let state = input.proc_state();
+        scheduler.erts_queue_system_message(&input, erts_alloc_message_term(Term::NIL));
         assert_eq!(
             state.load(Ordering::SeqCst) & psflg::SIG_IN_Q,
             psflg::MSG_SIG_IN_Q
         );
         input.push(
-            &state,
+            state,
             Event {
                 payload: Signal::Flush,
             }
@@ -8070,8 +8009,28 @@ fn schedule_in(
         if c_p.process().erts_trace_flags() & !crate::trace::F_SENSITIVE != 0 {
             crate::process::schedule::trace_schedule_in(&c_p, state);
         }
-        can_execute
-            && crate::process::schedule::schedule_in(&mut c_p, esdp, state, context_reds, calls)
+        can_execute && {
+            // Port of erts/emulator/beam/erl_process.c:10295-10318 (erts_schedule): wait for
+            // a dirty signal handler that is handling this process's signals. A dirty
+            // scheduler touches the signal queue only in ERTS_PSFLG_DIRTY_RUNNING_SYS.
+            let mut state = state;
+            let mut run = true;
+            if esdp.sched_type.is_dirty() {
+                if state & psflg::DIRTY_RUNNING_SYS != 0 {
+                    state =
+                        crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
+                            &mut c_p, esdp, state,
+                        );
+                    // `goto sched_out_proc`.
+                    run = state & psflg::EXITING == 0;
+                }
+            } else {
+                state = crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
+                    &mut c_p, esdp, state,
+                );
+            }
+            run && crate::process::schedule::schedule_in(&mut c_p, esdp, state, context_reds, calls)
+        }
     };
     (cell.keep_locked(), execute)
 }

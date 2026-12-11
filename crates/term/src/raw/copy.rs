@@ -10,6 +10,43 @@ use crate::{
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 
+/// Take a count on the Binary behind a BinRef and return its header, flags and overhead.
+///
+/// # Safety
+/// The source BinRef and its Binary must be live.
+// Port of erts/emulator/beam/copy.c (copy_struct_x, BIN_REF case), OTP-29.1.1.
+pub(super) unsafe fn clone_binary_owner(
+    bin_ref: Term,
+) -> (u64, u64, u64, arinsal_alloc::raw::OwnedBinaryRef) {
+    // SAFETY: the source BinRef keeps the Binary live while taking its count.
+    unsafe {
+        let header = *bin_ref.raw_ptr().add(1) as *const u64;
+        let flags = *header;
+        let capacity = *header.add(3);
+        let owner = arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(header);
+        (header as u64, flags, capacity / 8, owner)
+    }
+}
+
+/// Transfer the copied Binary's count to the destination BinRef chain.
+///
+/// # Safety
+/// The caller must own the reserved BinRef and supply the pointer and count of the same Binary.
+// Port of erts/emulator/beam/copy.c (copy_struct_x, BIN_REF case), OTP-29.1.1.
+pub(super) unsafe fn retain_cloned_binary_owner<H: HeapAlloc + ?Sized>(
+    heap: &mut H,
+    bin_ref: *mut u64,
+    ptr: u64,
+    flags: u64,
+    overhead_words: u64,
+    owner: arinsal_alloc::raw::OwnedBinaryRef,
+) {
+    // SAFETY: the destination has room for the BinRef and is exclusively owned by the copy.
+    unsafe { *bin_ref.add(1) = ptr };
+    let writable = flags & crate::bits::BINARY_FLAG_WRITABLE != 0;
+    heap.link_bin_ref(bin_ref, writable, overhead_words, Some(owner));
+}
+
 /// The destination heap cursor and off-heap list of a caller-reserved copy.
 pub struct BlockHeap<'h> {
     top: *mut u64,
@@ -458,9 +495,8 @@ pub fn copy_shallow<H: HeapAlloc + ?Sized>(root: Term, block: &[u64], dst: &mut 
 // Port of erts/emulator/beam/copy.c (copy_struct_x, the const-tuple case: a tuple with only
 // immediate elements needs no scan), OTP-29.1.1.
 pub fn copy_flat_tuple<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Option<Term> {
-    // SAFETY: the caller holds `root`'s heap live for this call, like every `Term` accessor.
-    let tuple = unsafe { root.tuple_ref() }?;
-    let elements = tuple.elements;
+    let tuple = crate::raw::Tuple::try_from(root).ok()?;
+    let elements = tuple.words();
     if elements.is_empty() || elements.iter().any(|&word| word & 3 != 3) {
         return None;
     }
@@ -752,7 +788,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                             htop = htop.add(words);
                         }
                         SUB_BITS => {
-                            hbot = copy_sub_bits(obj, objp, argp, hbot, dst);
+                            hbot = copy_sub_bits(objp, argp, hbot, dst);
                         }
                         FUN => {
                             let nfree = ((hdr >> 16) & 255) as usize;
@@ -890,7 +926,6 @@ fn copy_off_heap_thing<H: HeapAlloc + ?Sized>(
 #[cold]
 #[inline(never)]
 fn copy_sub_bits<H: HeapAlloc + ?Sized>(
-    obj: Term,
     objp: *const u64,
     argp: *mut u64,
     mut hbot: *mut u64,
@@ -898,7 +933,7 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
 ) -> *mut u64 {
     // Port of copy.c:812-864. A BinRef is copied with its sub-bits; a match
     // context over a heap bitstring becomes a heap bitstring of that window.
-    // SAFETY: `obj` is a live sub-bits. Word 4 is its original boxed term. The
+    // SAFETY: `objp` points to a live sub-bits. Word 4 is its original boxed term. The
     // destination tail has the words `size_object_x` reserved for this object,
     // and those words do not overlap the source.
     unsafe {
@@ -906,7 +941,7 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
         let underlying = orig.raw_ptr();
         let uhdr = *underlying;
         if uhdr & 63 == BIN_REF {
-            crate::bits::writable_finalize(obj);
+            super::erts_pin_writable_binary(objp.cast_mut(), underlying.cast_mut());
             let to_br = hbot.sub(3);
             let to_sb = to_br.sub(5);
             hbot = to_sb;
@@ -914,9 +949,8 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
             std::ptr::copy_nonoverlapping(objp, to_sb, 5);
             *to_sb.add(4) = Term::from_ptr(to_br, 2).0;
             *argp = Term::from_ptr(to_sb, 2).0;
-            let (ptr, flags, overhead, owner) =
-                crate::bits::clone_binary_owner(Term::from_ptr(underlying.cast_mut(), 2));
-            crate::bits::retain_cloned_binary_owner(dst, to_br, ptr, flags, overhead, owner);
+            let (ptr, flags, overhead, owner) = clone_binary_owner(orig);
+            retain_cloned_binary_owner(dst, to_br, ptr, flags, overhead, owner);
             return hbot;
         }
         copy_match_context_bits(objp, argp, hbot)
@@ -965,12 +999,7 @@ pub(crate) fn copy_binary_to_buffer(dst: &mut [u8], src: &[u8], src_offset: usiz
         dst[..nbytes].copy_from_slice(&src[start..start + nbytes]);
         return;
     }
-    for i in 0..size {
-        let src_bit = src_offset + i;
-        let byte = src[src_bit / 8];
-        let bit = (byte >> (7 - src_bit % 8)) & 1;
-        dst[i / 8] |= bit << (7 - i % 8);
-    }
+    crate::raw::copy_bits_fwd(dst, 0, src, src_offset, size);
 }
 
 #[inline]
@@ -1202,16 +1231,10 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                             }
                         } else {
                             if hdr & 63 == SUB_BITS {
-                                // erts_pin_writable_binary (copy.c:1288-1289) for a sub-bits
-                                // over a BinRef, with the original's header unmarked for the
-                                // call.
                                 let underlying = (*ptr.add(4) - 2) as *mut u64;
-                                let marked = *underlying;
-                                let orig_hdr = unmarked_header!(marked, shtable.start());
+                                let orig_hdr = unmarked_header!(*underlying, shtable.start());
                                 if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
-                                    *underlying = orig_hdr;
-                                    crate::bits::writable_finalize(Term(obj));
-                                    *underlying = marked;
+                                    super::erts_pin_writable_binary(ptr, underlying);
                                 }
                             }
                             *ptr = (hdr - (hdr & 3)) + BOXED_VISITED;
@@ -1490,10 +1513,8 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 *to = hdr;
                                 // The binary was pinned by copy_shared_calculate.
                                 let (binary, flags, overhead, owner) =
-                                    crate::bits::clone_binary_owner(Term(obj));
-                                crate::bits::retain_cloned_binary_owner(
-                                    dst, to, binary, flags, overhead, owner,
-                                );
+                                    clone_binary_owner(Term(obj));
+                                retain_cloned_binary_owner(dst, to, binary, flags, overhead, owner);
                                 *resp = (to as u64) | 2;
                                 hp = hp.add(words);
                             }

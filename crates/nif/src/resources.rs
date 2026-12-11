@@ -1,8 +1,10 @@
 //! C resource headers and magic reference ownership.
+// Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
+
 use crate::raw::{deref, deref_mut};
 use crate::{
-    DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifResourceTypeInit, ErtsModuleNif, NifMessageEnv,
-    StopFn, put, terms,
+    DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifMonitor, ErlNifResourceTypeInit, ErtsModuleNif,
+    NifMessageEnv, StopFn, put, terms,
 };
 use arinsal_alloc::ethread::{
     ErtsMtx, ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions,
@@ -357,13 +359,6 @@ fn from_reference(reference: Term) -> Option<MagicBin> {
         .magic_owner()
         .filter(|bin| bin.downcast_ref::<Resource>().is_some())
 }
-/// Deliver a monitored process exit to a live resource's down callback.
-pub fn resource_down(reference: Term, pid: Term, monitor: &[u8; 32]) -> bool {
-    let Some(bin) = from_reference(reference) else {
-        return false;
-    };
-    call_down(&bin, pid, monitor)
-}
 /// Deliver a reactor stop event to a live resource's stop callback.
 pub fn resource_stop(reference: Term, event: i32, direct: bool) -> bool {
     let Some(bin) = from_reference(reference) else {
@@ -683,27 +678,23 @@ pub(crate) fn retain_exports() {
     black_box(exports);
 }
 
-/// Run the `down` callback of the resource in `bin` for the exit of monitored process `pid`;
-/// `false` when its type has none.
+/// Run the `down` callback of the resource in `bin` for the exit of monitored process `pid`.
 // Port of erts/emulator/beam/erl_nif.c (erts_fire_nif_monitor: the `fn.down` call), OTP-29.1.1.
-pub(crate) fn call_down(bin: &MagicBin, pid: Term, monitor: &[u8; 32]) -> bool {
+pub(crate) fn call_down(bin: &MagicBin, mut pid: Term, monitor: &mut ErlNifMonitor) {
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
     let kind = &resource.kind;
-    let Some(callback) = kind.fn_.down() else {
-        return false;
-    };
+    let callback = kind
+        .fn_
+        .down()
+        .expect("a monitored resource has a down callback");
     let mut message = kind.env();
-    let mut pid = pid;
-    // SAFETY: the NIF callback sees live environment, resource, pid, and monitor storage.
-    unsafe {
-        callback(
-            message.env(),
-            resource_data(bin).cast(),
-            (&mut pid as *mut Term).cast(),
-            monitor.as_ptr().cast_mut().cast(),
-        )
-    };
-    true
+    crate::raw::call_down(
+        callback,
+        message.env(),
+        resource_data(bin).cast(),
+        ptr::from_mut(&mut pid).cast(),
+        ptr::from_mut(monitor).cast(),
+    );
 }
 
 #[cfg(test)]

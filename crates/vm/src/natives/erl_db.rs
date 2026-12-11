@@ -104,8 +104,8 @@ fn ets_info_binary_export() -> &'static arinsal_term::ExportEntry {
 // Port of erts/emulator/beam/erl_db.c (db_bif_fail), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn db_bif_fail(c_p: *mut ProcessHeader, reg: *mut Term, freason: u64, bif_ix: usize) -> Term {
-    db_bif_fail_exp(c_p, reg, freason, || crate::bif_table::trap_export(bif_ix))
+fn db_bif_fail(c_p: *mut ProcessHeader, freason: u64, bif_ix: usize) -> Term {
+    db_bif_fail_exp(c_p, freason, || crate::bif_table::trap_export(bif_ix))
 }
 
 /// `db_bif_fail(p, freason__, bif_ix, exp)` with the `exp` of a hidden trap export
@@ -115,35 +115,15 @@ fn db_bif_fail(c_p: *mut ProcessHeader, reg: *mut Term, freason: u64, bif_ix: us
 #[inline(never)]
 fn db_bif_fail_exp(
     c_p: *mut ProcessHeader,
-    reg: *mut Term,
     freason: u64,
     exp: impl FnOnce() -> &'static arinsal_term::ExportEntry,
 ) -> Term {
     if freason == arinsal_term::exc::TRAP {
-        return db_bif_fail_trap(c_p, reg, exp());
+        let export = exp();
+        let p = &mut crate::CP::bif_p(c_p);
+        crate::natives::bif::erts_bif_prep_trap_export(p, export, export.arity() as u8);
     }
-    crate::native_hooks::from_raw(crate::natives::bif::bif_error(c_p, freason))
-}
-
-/// `db_bif_fail` with `freason == TRAP`: `ERTS_BIF_PREP_TRAP(BIF_TRAP_EXPORT(bix), p, arity)`.
-/// The BIF retries itself with the arguments it was called with, still in `reg`.
-// Port of erts/emulator/beam/erl_db.c:102-115 (db_bif_fail), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-fn db_bif_fail_trap(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    export: &'static arinsal_term::ExportEntry,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    // BIF_TRAP_EXPORT(bix) takes the BIF's own `arity` argument registers.
-    crate::native_hooks::from_raw(match export.arity() {
-        1 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<1>(reg)),
-        2 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<2>(reg)),
-        3 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<3>(reg)),
-        4 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<4>(reg)),
-        arity => unreachable!("ETS BIF of arity {arity}"),
-    })
+    crate::natives::bif::bif_error(c_p, freason)
 }
 
 /// `db_lock_kind_t` of erl_db.c (`LCK_READ`, `LCK_WRITE`, `LCK_WRITE_REC`).
@@ -247,11 +227,11 @@ fn handle_lacking_permission<'a>(
 /// the calling BIF when `db_get_table` returns NULL.
 // Port of erts/emulator/beam/erl_db.c (DB_BIF_GET_TABLE, DB_GET_TABLE), OTP-29.1.1.
 macro_rules! db_bif_get_table {
-    ($c_p:expr, $reg:expr, $p:expr, $tid:expr, $what:expr, $kind:expr, $bif_ix:expr) => {{
+    ($c_p:expr, $p:expr, $tid:expr, $what:expr, $kind:expr, $bif_ix:expr) => {{
         let mut freason__: u64 = 0;
         match db_get_table($p, $tid, $what, $kind, &mut freason__) {
             Some(tb) => tb,
-            None => return db_bif_fail($c_p, $reg, freason__, $bif_ix),
+            None => return db_bif_fail($c_p, freason__, $bif_ix),
         }
     }};
 }
@@ -260,11 +240,11 @@ macro_rules! db_bif_get_table {
 /// BIF when `db_get_table` returns NULL.
 // Port of erts/emulator/beam/erl_db.c (DB_TRAP_GET_TABLE), OTP-29.1.1.
 macro_rules! db_trap_get_table {
-    ($c_p:expr, $reg:expr, $p:expr, $tid:expr, $what:expr, $kind:expr, $exp:expr) => {{
+    ($c_p:expr, $p:expr, $tid:expr, $what:expr, $kind:expr, $exp:expr) => {{
         let mut freason__: u64 = 0;
         match db_get_table($p, $tid, $what, $kind, &mut freason__) {
             Some(tb) => tb,
-            None => return db_bif_fail_exp($c_p, $reg, freason__, $exp),
+            None => return db_bif_fail_exp($c_p, freason__, $exp),
         }
     }};
 }
@@ -272,37 +252,25 @@ macro_rules! db_trap_get_table {
 // Port of erts/emulator/beam/erl_db.c (ITERATIONS_PER_RED), OTP-29.1.1.
 const ITERATIONS_PER_RED: isize = 8;
 
-/// `BIF_RET(ret)`.
-#[inline(always)]
-fn bif_ret(ret: Term) -> u64 {
-    crate::native_hooks::raw(ret)
-}
-
 /// `switch (cret)` of an erl_db.c BIF: `DB_ERROR_NONE` returns `ret`, otherwise the typed
 /// `DB_ERROR_*` is the `freason__` of `db_bif_fail`.
 #[inline(always)]
-fn db_switch_cret(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    cret: Result<Term, EtsError>,
-    bif_ix: usize,
-) -> u64 {
-    db_switch_cret_exp(c_p, reg, cret, || crate::bif_table::trap_export(bif_ix))
+fn db_switch_cret(c_p: *mut ProcessHeader, cret: Result<Term, EtsError>, bif_ix: usize) -> Term {
+    db_switch_cret_exp(c_p, cret, || crate::bif_table::trap_export(bif_ix))
 }
 
 /// `switch (cret)` of a BIF that traps to a hidden export.
 #[inline(always)]
 fn db_switch_cret_exp(
     c_p: *mut ProcessHeader,
-    reg: *mut Term,
     cret: Result<Term, EtsError>,
     exp: impl FnOnce() -> &'static arinsal_term::ExportEntry,
-) -> u64 {
+) -> Term {
     match cret {
-        Ok(ret) => bif_ret(ret),
+        Ok(ret) => ret,
         Err(error) => {
             let freason = ets::db_error_freason(crate::CP::bif_p(c_p).heap_mut(), error);
-            db_bif_fail_exp(c_p, reg, freason, exp).tagged_word()
+            db_bif_fail_exp(c_p, freason, exp)
         }
     }
 }
@@ -625,7 +593,7 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     reg: *mut Term,
     p: &mut crate::CP<'_>,
     x: [Term; 2],
-) -> u64 {
+) -> Term {
     let [tid, list] = x;
     let state = list.magic_bin();
     let objects = if list.is_magic_ref() {
@@ -643,12 +611,12 @@ fn ets_insert_2_list_driver<const NEW: bool>(
         list
     };
     match insert_list(p, NEW, tid, objects, state.as_ref()) {
-        Ok(ListInsert::Value(value)) => crate::native_hooks::raw(value),
+        Ok(ListInsert::Value(value)) => value,
         Ok(ListInsert::Trap(owner)) => trap_list(p, NEW, tid, owner, state.map(|_| list)),
         Err(error) => {
             // `ERTS_BIF_ERROR_TRAPPED2(p, freason, BIF_TRAP_EXPORT(bix), ctx->tid, ctx->list)`.
             crate::bif_table::set_bif_arg(reg, 1, objects);
-            db_switch_cret_exp(c_p, reg, Err(error), || {
+            db_switch_cret_exp(c_p, Err(error), || {
                 crate::bif_table::trap_export(insert_bif_number(NEW))
             })
         }
@@ -665,7 +633,7 @@ fn trap_list(
     tid: Term,
     owner: MagicBin,
     state_mref: Option<Term>,
-) -> u64 {
+) -> Term {
     let state_mref = state_mref.unwrap_or_else(|| {
         let mut heap = ProcessHeapHandle(p.heap_mut());
         TermBuilder::new(&mut heap).magic_ref(owner)
@@ -700,31 +668,21 @@ pub(crate) extern "C" fn ets_insert_2(
     let [tid, objects] = bif_args::<2>(reg);
     if objects == Term::NIL {
         // Check that the table exists.
-        let tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+        let tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
         db_unlock(tb);
-        return crate::native_hooks::from_raw(bif_ret(Term::atom(atoms::TRUE)));
+        return Term::atom(atoms::TRUE);
     }
     let cons = ets::list_next(objects);
     if cons.is_some_and(|(_, tail)| tail != Term::NIL) || objects.is_magic_ref() {
-        return crate::native_hooks::from_raw(ets_insert_2_list_driver::<false>(
-            c_p,
-            reg,
-            p,
-            [tid, objects],
-        ));
+        return ets_insert_2_list_driver::<false>(c_p, reg, p, [tid, objects]);
     }
     let insert_term = cons.map_or(objects, |(head, _)| head);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let mut consumed_reds = 0;
     let cret = (tb.common().meth.db_put)(&mut tb, insert_term, false, &mut consumed_reds);
     db_unlock(tb);
     crate::natives::bif::bump_reds(p, (consumed_reds / ITERATIONS_PER_RED) as i32);
-    crate::native_hooks::from_raw(db_switch_cret(
-        c_p,
-        reg,
-        cret.map(|_| Term::atom(atoms::TRUE)),
-        BIF_IX,
-    ))
+    db_switch_cret(c_p, cret.map(|_| Term::atom(atoms::TRUE)), BIF_IX)
 }
 
 /// `ets:insert_new/2`.
@@ -741,7 +699,6 @@ pub(crate) extern "C" fn ets_insert_new_2(
         // Check that the table exists; erts traps through `BIF_ets_insert_2` here.
         let tb = db_bif_get_table!(
             c_p,
-            reg,
             p,
             tid,
             DB_WRITE,
@@ -749,29 +706,19 @@ pub(crate) extern "C" fn ets_insert_new_2(
             crate::bif_table::BIF_ETS_INSERT_2
         );
         db_unlock(tb);
-        return crate::native_hooks::from_raw(bif_ret(Term::atom(atoms::TRUE)));
+        return Term::atom(atoms::TRUE);
     }
     let cons = ets::list_next(objects);
     if cons.is_some_and(|(_, tail)| tail != Term::NIL) || objects.is_magic_ref() {
-        return crate::native_hooks::from_raw(ets_insert_2_list_driver::<true>(
-            c_p,
-            reg,
-            p,
-            [tid, objects],
-        ));
+        return ets_insert_2_list_driver::<true>(c_p, reg, p, [tid, objects]);
     }
     let obj = cons.map_or(objects, |(head, _)| head);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let mut consumed_reds = 0;
     let cret = (tb.common().meth.db_put)(&mut tb, obj, true, &mut consumed_reds);
     db_unlock(tb);
     crate::natives::bif::bump_reds(p, (consumed_reds / ITERATIONS_PER_RED) as i32);
-    crate::native_hooks::from_raw(db_switch_cret(
-        c_p,
-        reg,
-        cret.map(ets::boolean_term),
-        BIF_IX,
-    ))
+    db_switch_cret(c_p, cret.map(ets::boolean_term), BIF_IX)
 }
 
 /// `ets:lookup/2`.
@@ -784,11 +731,11 @@ pub(crate) extern "C" fn ets_lookup_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_get)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:member/2`.
@@ -801,10 +748,10 @@ pub(crate) extern "C" fn ets_member_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_MEMBER_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let ret = ets::boolean_term((tb.common().meth.db_member)(&tb, key));
     db_unlock(tb);
-    crate::native_hooks::from_raw(bif_ret(ret))
+    ret
 }
 
 /// `ets:lookup_element/3`.
@@ -817,10 +764,10 @@ pub(crate) extern "C" fn ets_lookup_element_3(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_ELEMENT_3;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, pos] = bif_args::<3>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(index) = pos.as_small().filter(|&index| index >= 1) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let cret = (tb.common().meth.db_get_element)(
         &tb,
@@ -829,7 +776,7 @@ pub(crate) extern "C" fn ets_lookup_element_3(
         &mut ProcessHeapHandle(p.heap_mut()),
     );
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:lookup_element/4`.
@@ -842,10 +789,10 @@ pub(crate) extern "C" fn ets_lookup_element_4(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_ELEMENT_4;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, pos, default] = bif_args::<4>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(index) = pos.as_small().filter(|&index| index >= 1) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let cret = (tb.common().meth.db_get_element)(
         &tb,
@@ -854,11 +801,11 @@ pub(crate) extern "C" fn ets_lookup_element_4(
         &mut ProcessHeapHandle(p.heap_mut()),
     );
     db_unlock(tb);
-    crate::native_hooks::from_raw(match cret {
+    match cret {
         // DB_ERROR_BADKEY
-        Err(EtsError::BadArgCause(atoms::BADKEY)) => bif_ret(default),
-        cret => db_switch_cret(c_p, reg, cret, BIF_IX),
-    })
+        Err(EtsError::BadArgCause(atoms::BADKEY)) => default,
+        cret => db_switch_cret(c_p, cret, BIF_IX),
+    }
 }
 
 /// `ets:delete/2`.
@@ -871,10 +818,10 @@ pub(crate) extern "C" fn ets_delete_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_DELETE_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     (tb.common().meth.db_erase)(&mut tb, key);
     db_unlock(tb);
-    crate::native_hooks::from_raw(bif_ret(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `ets:delete_object/2`.
@@ -887,15 +834,10 @@ pub(crate) extern "C" fn ets_delete_object_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_DELETE_OBJECT_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, object] = bif_args::<2>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let cret = (tb.common().meth.db_erase_object)(&mut tb, object);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
-        c_p,
-        reg,
-        cret.map(|()| Term::atom(atoms::TRUE)),
-        BIF_IX,
-    ))
+    db_switch_cret(c_p, cret.map(|()| Term::atom(atoms::TRUE)), BIF_IX)
 }
 
 /// `ets:take/2`.
@@ -908,11 +850,11 @@ pub(crate) extern "C" fn ets_take_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_TAKE_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_take)(&mut tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `erts_internal:ets_lookup_binary_info/2`.
@@ -925,11 +867,11 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
     const BIF_IX: usize = crate::bif_table::BIF_ERTS_INTERNAL_ETS_LOOKUP_BINARY_INFO_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_get_binary_info)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `erts_internal:ets_raw_first/1`.
@@ -942,16 +884,15 @@ pub(crate) extern "C" fn ets_raw_first_1(
     const BIF_IX: usize = crate::bif_table::BIF_ERTS_INTERNAL_ETS_RAW_FIRST_1;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid] = bif_args::<1>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_raw_first)(&tb, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|first| first.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `erts_internal:ets_raw_next/2`.
@@ -964,16 +905,15 @@ pub(crate) extern "C" fn ets_raw_next_2(
     const BIF_IX: usize = crate::bif_table::BIF_ERTS_INTERNAL_ETS_RAW_NEXT_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_raw_next)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|next| next.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `ets:whereis/1`.
@@ -987,18 +927,18 @@ pub(crate) extern "C" fn ets_whereis_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [name] = bif_args::<1>(reg);
     if name.as_atom().is_none() {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let mut freason: u64 = 0;
     let Some(tb) = db_get_table(p, name, DB_INFO, DbLockKind::Read, &mut freason) else {
         if ets::fvalue_is_exi_id(p.heap()) {
-            return crate::native_hooks::from_raw(bif_ret(Term::atom(atoms::UNDEFINED)));
+            return Term::atom(atoms::UNDEFINED);
         }
-        return db_bif_fail(c_p, reg, freason, BIF_IX);
+        return db_bif_fail(c_p, freason, BIF_IX);
     };
     let res = tb.common().tid_term(&mut ProcessHeapHandle(p.heap_mut()));
     db_unlock(tb);
-    crate::native_hooks::from_raw(bif_ret(res))
+    res
 }
 
 /// `ets:slot/2`.
@@ -1011,20 +951,19 @@ pub(crate) extern "C" fn ets_slot_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_SLOT_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, slot] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(slot) = slot.as_small().and_then(|slot| usize::try_from(slot).ok()) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_slot)(&tb, slot, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|found| found.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `ets:first/1`.
@@ -1037,16 +976,15 @@ pub(crate) extern "C" fn ets_first_1(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_FIRST_1;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid] = bif_args::<1>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_first)(&tb, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|first| first.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `ets:last/1`.
@@ -1059,16 +997,15 @@ pub(crate) extern "C" fn ets_last_1(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LAST_1;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid] = bif_args::<1>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_last)(&tb, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|last| last.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `ets:next/2`.
@@ -1081,20 +1018,19 @@ pub(crate) extern "C" fn ets_next_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_NEXT_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     if ets::end_of_table(key) {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_next)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|next| next.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `ets:prev/2`.
@@ -1107,20 +1043,19 @@ pub(crate) extern "C" fn ets_prev_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_PREV_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     if ets::end_of_table(key) {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_prev)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
+    db_switch_cret(
         c_p,
-        reg,
         cret.map(|prev| prev.unwrap_or(Term::atom(atoms::EOT))),
         BIF_IX,
-    ))
+    )
 }
 
 /// `ets:first_lookup/1`.
@@ -1133,11 +1068,11 @@ pub(crate) extern "C" fn ets_first_lookup_1(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_FIRST_LOOKUP_1;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid] = bif_args::<1>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_first_lookup)(&tb, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:last_lookup/1`.
@@ -1150,11 +1085,11 @@ pub(crate) extern "C" fn ets_last_lookup_1(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LAST_LOOKUP_1;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid] = bif_args::<1>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_last_lookup)(&tb, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:next_lookup/2`.
@@ -1167,15 +1102,15 @@ pub(crate) extern "C" fn ets_next_lookup_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_NEXT_LOOKUP_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     if ets::end_of_table(key) {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_next_lookup)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:prev_lookup/2`.
@@ -1188,15 +1123,15 @@ pub(crate) extern "C" fn ets_prev_lookup_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_PREV_LOOKUP_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     if ets::end_of_table(key) {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_prev_lookup)(&tb, key, &mut heap);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `erts_internal:ets_super_user/1`.
@@ -1211,11 +1146,11 @@ pub(crate) extern "C" fn ets_super_user_1(
     let enabled = match flag.as_atom() {
         Some(atoms::TRUE) => true,
         Some(atoms::FALSE) => false,
-        _ => return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p)),
+        _ => return crate::natives::bif::bif_badarg(c_p),
     };
     p.heap_mut()
         .set_flag(arinsal_term::pflags::F_ETS_SUPER_USER, enabled);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::OK)))
+    Term::atom(atoms::OK)
 }
 
 /// `ets:new/2`.
@@ -1251,177 +1186,171 @@ pub(crate) extern "C" fn ets_new_2(
             }
         };
     }
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            let cret: Result<Term, EtsError> = 'new: {
-                let owner = ets::c_p_id(p.process());
-                let mut opts = TableOptions {
-                    name: some!('new, name.as_atom()),
-                    named_table: false,
-                    table_type: TableType::Set,
-                    keypos: 1,
-                    protection: Protection::Protected,
-                    owner,
-                    heir: None,
-                    read_concurrency: false,
-                    write_concurrency: WriteConcurrency::Disabled,
-                    decentralized_counters: false,
-                    compressed: crate::db::ERTS_ETS_ALWAYS_COMPRESS
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                };
-                let mut decentralized_counters = None;
-                let mut heir = None;
-                while let Some((option, tail)) = ets::list_next(options) {
-                    match option.as_atom() {
-                        Some(atoms::NAMED_TABLE) => opts.named_table = true,
-                        Some(atoms::SET | atoms::PROTECTED) => {}
-                        Some(atoms::ORDERED_SET) => {
-                            opts.table_type = TableType::OrderedSet;
-                            opts.decentralized_counters = true;
-                        }
-                        Some(atoms::BAG) => opts.table_type = TableType::Bag,
-                        Some(atoms::DUPLICATE_BAG) => opts.table_type = TableType::DuplicateBag,
-                        Some(atoms::PRIVATE) => opts.protection = Protection::Private,
-                        Some(atoms::PUBLIC) => opts.protection = Protection::Public,
-                        Some(atoms::COMPRESSED) => opts.compressed = true,
-                        _ => {
-                            let pair = some!('new, ets::tuple_items(option));
-                            match pair.as_slice() {
-                                [key, value] if key.as_atom() == Some(atoms::KEYPOS) => {
-                                    let position = some!('new, value.as_small());
-                                    if position < 1 {
-                                        badarg!('new);
-                                    }
-                                    opts.keypos = position as usize;
-                                }
-                                [key, value] if key.as_atom() == Some(atoms::READ_CONCURRENCY) => {
-                                    opts.read_concurrency = boolean!('new, value);
-                                }
-                                [key, value] if key.as_atom() == Some(atoms::WRITE_CONCURRENCY) => {
-                                    opts.write_concurrency = match value.as_atom() {
-                                        Some(atoms::TRUE) => {
-                                            if opts.table_type != TableType::OrderedSet {
-                                                opts.decentralized_counters = false;
-                                            }
-                                            WriteConcurrency::Enabled
-                                        }
-                                        Some(atoms::FALSE) => WriteConcurrency::Disabled,
-                                        Some(atoms::AUTO) => {
-                                            opts.decentralized_counters = true;
-                                            WriteConcurrency::Auto
-                                        }
-                                        _ => {
-                                            let fixed = some!('new, ets::tuple_items(*value));
-                                            let [option, count] = fixed.as_slice() else {
-                                                badarg!('new);
-                                            };
-                                            if option.as_atom()
-                                                != Some(atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS)
-                                            {
-                                                badarg!('new);
-                                            }
-                                            let count = some!(
-                                                'new,
-                                                count
-                                                    .as_small()
-                                                    .filter(|count| (1..=32_768).contains(count))
-                                            )
-                                                as usize;
-                                            opts.decentralized_counters = true;
-                                            // erl_db_hash.c rounds the lock array down to a power
-                                            // of two.
-                                            WriteConcurrency::Fixed(
-                                                1 << (usize::BITS - 1 - count.leading_zeros()),
-                                            )
-                                        }
-                                    };
-                                }
-                                [key, value] if key.as_atom() == Some(atoms::HEIR) => {
-                                    heir = if *value == Term::atom(atoms::NONE) {
-                                        None
-                                    } else {
-                                        Some((
-                                            some!('new, crate::Pid::from_term(*value)),
-                                            *value,
-                                            None,
-                                        ))
-                                    };
-                                }
-                                [key, value, gift] if key.as_atom() == Some(atoms::HEIR) => {
-                                    heir = Some((
-                                        some!('new, crate::Pid::from_term(*value)),
-                                        *value,
-                                        Some(*gift),
-                                    ));
-                                }
-                                [key, value]
-                                    if key.as_atom() == Some(atoms::DECENTRALIZED_COUNTERS) =>
-                                {
-                                    decentralized_counters = Some(boolean!('new, value));
-                                }
-                                _ => badarg!('new),
-                            }
-                        }
-                    }
-                    options = tail;
-                }
-                if options != Term::NIL {
-                    badarg!('new);
-                }
-                if let Some(enabled) = decentralized_counters {
-                    opts.decentralized_counters = enabled;
-                }
-                if let Some((heir_pid, pid, gift)) = heir
-                    && let Some(started_interval) =
-                        crate::erl_process::erts_scheduler().heir_started_interval(heir_pid)
-                {
-                    opts.heir = Some(Heir {
-                        started_interval,
-                        pid,
-                        data: gift.unwrap_or(Term::atom(atoms::UNDEFINED)),
-                        transfer: gift.is_some(),
-                    });
-                }
-
-                let data = crate::erts_sched_registers(esdp);
-                let mut state = data.ets_all.borrow_mut();
-                let mut refn = [0; 3];
-                esdp.erts_sched_make_magic_ref_in_array(&mut refn);
-                let owner = p.process();
-                let created = crate::raw::ets::db_create_table(
-                    &data.ets_tables,
-                    &mut state.tab,
-                    opts,
-                    refn,
-                    |table, save| {
-                        ets::with_owned_tables(owner, |first| {
-                            if save {
-                                crate::db::Db::save_owned_table(first, table)
-                            } else {
-                                crate::db::Db::delete_owned_table(first, table)
-                            }
-                        })
-                    },
-                );
-                let tid = match created {
-                    Ok(tid) => tid,
-                    Err(EtsError::NameTaken) => {
-                        break 'new Err(EtsError::BadArgCause(atoms::ALREADY_EXISTS));
-                    }
-                    Err(error) => break 'new Err(error),
-                };
-                p.heap_mut()
-                    .set_flag(arinsal_term::pflags::F_USING_DB, true);
-                if opts.named_table {
-                    Ok(name)
-                } else {
-                    Ok(tid.to_term(&mut ProcessHeapHandle(p.heap_mut())))
-                }
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        let cret: Result<Term, EtsError> = 'new: {
+            let owner = ets::c_p_id(p.process());
+            let mut opts = TableOptions {
+                name: some!('new, name.as_atom()),
+                named_table: false,
+                table_type: TableType::Set,
+                keypos: 1,
+                protection: Protection::Protected,
+                owner,
+                heir: None,
+                read_concurrency: false,
+                write_concurrency: WriteConcurrency::Disabled,
+                decentralized_counters: false,
+                compressed: crate::db::ERTS_ETS_ALWAYS_COMPRESS
+                    .load(std::sync::atomic::Ordering::Relaxed),
             };
-            db_switch_cret(c_p, reg, cret, BIF_IX)
-        })
-        .expect("ets:new runs on a normal scheduler"),
-    )
+            let mut decentralized_counters = None;
+            let mut heir = None;
+            while let Some((option, tail)) = ets::list_next(options) {
+                match option.as_atom() {
+                    Some(atoms::NAMED_TABLE) => opts.named_table = true,
+                    Some(atoms::SET | atoms::PROTECTED) => {}
+                    Some(atoms::ORDERED_SET) => {
+                        opts.table_type = TableType::OrderedSet;
+                        opts.decentralized_counters = true;
+                    }
+                    Some(atoms::BAG) => opts.table_type = TableType::Bag,
+                    Some(atoms::DUPLICATE_BAG) => opts.table_type = TableType::DuplicateBag,
+                    Some(atoms::PRIVATE) => opts.protection = Protection::Private,
+                    Some(atoms::PUBLIC) => opts.protection = Protection::Public,
+                    Some(atoms::COMPRESSED) => opts.compressed = true,
+                    _ => {
+                        let pair = some!('new, ets::tuple_items(option));
+                        match pair.as_slice() {
+                            [key, value] if key.as_atom() == Some(atoms::KEYPOS) => {
+                                let position = some!('new, value.as_small());
+                                if position < 1 {
+                                    badarg!('new);
+                                }
+                                opts.keypos = position as usize;
+                            }
+                            [key, value] if key.as_atom() == Some(atoms::READ_CONCURRENCY) => {
+                                opts.read_concurrency = boolean!('new, value);
+                            }
+                            [key, value] if key.as_atom() == Some(atoms::WRITE_CONCURRENCY) => {
+                                opts.write_concurrency = match value.as_atom() {
+                                    Some(atoms::TRUE) => {
+                                        if opts.table_type != TableType::OrderedSet {
+                                            opts.decentralized_counters = false;
+                                        }
+                                        WriteConcurrency::Enabled
+                                    }
+                                    Some(atoms::FALSE) => WriteConcurrency::Disabled,
+                                    Some(atoms::AUTO) => {
+                                        opts.decentralized_counters = true;
+                                        WriteConcurrency::Auto
+                                    }
+                                    _ => {
+                                        let fixed = some!('new, ets::tuple_items(*value));
+                                        let [option, count] = fixed.as_slice() else {
+                                            badarg!('new);
+                                        };
+                                        if option.as_atom()
+                                            != Some(atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS)
+                                        {
+                                            badarg!('new);
+                                        }
+                                        let count = some!(
+                                            'new,
+                                            count
+                                                .as_small()
+                                                .filter(|count| (1..=32_768).contains(count))
+                                        )
+                                            as usize;
+                                        opts.decentralized_counters = true;
+                                        // erl_db_hash.c rounds the lock array down to a power
+                                        // of two.
+                                        WriteConcurrency::Fixed(
+                                            1 << (usize::BITS - 1 - count.leading_zeros()),
+                                        )
+                                    }
+                                };
+                            }
+                            [key, value] if key.as_atom() == Some(atoms::HEIR) => {
+                                heir = if *value == Term::atom(atoms::NONE) {
+                                    None
+                                } else {
+                                    Some((some!('new, crate::Pid::from_term(*value)), *value, None))
+                                };
+                            }
+                            [key, value, gift] if key.as_atom() == Some(atoms::HEIR) => {
+                                heir = Some((
+                                    some!('new, crate::Pid::from_term(*value)),
+                                    *value,
+                                    Some(*gift),
+                                ));
+                            }
+                            [key, value]
+                                if key.as_atom() == Some(atoms::DECENTRALIZED_COUNTERS) =>
+                            {
+                                decentralized_counters = Some(boolean!('new, value));
+                            }
+                            _ => badarg!('new),
+                        }
+                    }
+                }
+                options = tail;
+            }
+            if options != Term::NIL {
+                badarg!('new);
+            }
+            if let Some(enabled) = decentralized_counters {
+                opts.decentralized_counters = enabled;
+            }
+            if let Some((heir_pid, pid, gift)) = heir
+                && let Some(started_interval) =
+                    crate::erl_process::erts_scheduler().heir_started_interval(heir_pid)
+            {
+                opts.heir = Some(Heir {
+                    started_interval,
+                    pid,
+                    data: gift.unwrap_or(Term::atom(atoms::UNDEFINED)),
+                    transfer: gift.is_some(),
+                });
+            }
+
+            let data = crate::erts_sched_registers(esdp);
+            let mut state = data.ets_all.borrow_mut();
+            let mut refn = [0; 3];
+            esdp.erts_sched_make_magic_ref_in_array(&mut refn);
+            let owner = p.process();
+            let created = crate::raw::ets::db_create_table(
+                &data.ets_tables,
+                &mut state.tab,
+                opts,
+                refn,
+                |table, save| {
+                    ets::with_owned_tables(owner, |first| {
+                        if save {
+                            crate::db::Db::save_owned_table(first, table)
+                        } else {
+                            crate::db::Db::delete_owned_table(first, table)
+                        }
+                    })
+                },
+            );
+            let tid = match created {
+                Ok(tid) => tid,
+                Err(EtsError::NameTaken) => {
+                    break 'new Err(EtsError::BadArgCause(atoms::ALREADY_EXISTS));
+                }
+                Err(error) => break 'new Err(error),
+            };
+            p.heap_mut()
+                .set_flag(arinsal_term::pflags::F_USING_DB, true);
+            if opts.named_table {
+                Ok(name)
+            } else {
+                Ok(tid.to_term(&mut ProcessHeapHandle(p.heap_mut())))
+            }
+        };
+        db_switch_cret(c_p, cret, BIF_IX)
+    })
+    .expect("ets:new runs on a normal scheduler")
 }
 
 /// `ets:delete/1`.
@@ -1439,7 +1368,7 @@ pub(crate) extern "C" fn ets_delete_1(
         let caller_pid = p.process().pid();
         let initial = p.heap().abi.fcalls.max(0) as isize;
         let mut reds = initial;
-        let tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
+        let tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
         let shared = tb.db_table();
         let mut table = tb.into_write();
         table.mark_deleted();
@@ -1495,7 +1424,7 @@ pub(crate) extern "C" fn ets_internal_delete_all_2(
     let [tid, count] = bif_args::<2>(reg);
     let initial = p.heap().abi.fcalls.max(0) as isize;
     let mut reds = initial;
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
     let mut table = tb.into_write();
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let (holder, continued_tid) = 'cret: {
@@ -1527,22 +1456,19 @@ pub(crate) extern "C" fn ets_internal_delete_all_2(
     let holder = match holder {
         Ok(holder) => holder,
         Err(error) => {
-            return crate::native_hooks::from_raw(db_switch_cret(c_p, reg, Err(error), BIF_IX));
+            return db_switch_cret(c_p, Err(error), BIF_IX);
         }
     };
     if let Some(tid) = continued_tid {
         crate::natives::bif::bump_all_reds(p);
-        return crate::native_hooks::from_raw(
-            crate::natives::bif::erts_bif_prep_trap_ret(
-                p,
-                crate::bif_table::trap_export(BIF_IX),
-                &[tid, holder],
-            )
-            .word(),
+        return crate::natives::bif::erts_bif_prep_trap_ret(
+            p,
+            crate::bif_table::trap_export(BIF_IX),
+            &[tid, holder],
         );
     }
     crate::natives::bif::bump_reds(p, (initial - reds).clamp(0, i32::MAX as isize) as i32);
-    crate::native_hooks::from_raw(bif_ret(holder))
+    holder
 }
 
 /// `do_update_element`: the `Default` object of `update_element/4` must hold the key.
@@ -1580,10 +1506,10 @@ pub(crate) extern "C" fn ets_update_element_3(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_UPDATE_ELEMENT_3;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, ops] = bif_args::<3>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let cret = do_update_element(p, &mut tb, key, ops, None);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:update_element/4`.
@@ -1596,10 +1522,10 @@ pub(crate) extern "C" fn ets_update_element_4(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_UPDATE_ELEMENT_4;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, ops, default] = bif_args::<4>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let cret = do_update_element(p, &mut tb, key, ops, Some(default));
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `do_update_counter`: verify and apply counter operations through the write-record lock.
@@ -1650,10 +1576,10 @@ pub(crate) extern "C" fn ets_update_counter_3(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_UPDATE_COUNTER_3;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, incr] = bif_args::<3>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let cret = do_update_counter(p, &mut tb, key, incr, None);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:update_counter/4`.
@@ -1666,10 +1592,10 @@ pub(crate) extern "C" fn ets_update_counter_4(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_UPDATE_COUNTER_4;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, incr, default] = bif_args::<4>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let cret = do_update_counter(p, &mut tb, key, incr, Some(default));
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// Do a fast fixation of a hash table. Must be matched by a local unfix before releasing the
@@ -1856,7 +1782,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
     } else {
         DbLockKind::WriteRec
     };
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, kind, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_READ, kind, BIF_IX);
     if how == Term::atom(atoms::TRUE) {
         fix_table_locked(p, &tb);
     } else if how == Term::atom(atoms::FALSE) {
@@ -1865,10 +1791,10 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
         }
     } else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     db_unlock(tb);
-    crate::native_hooks::from_raw(bif_ret(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `ets:rename/2`.
@@ -1883,9 +1809,9 @@ pub(crate) extern "C" fn ets_rename_2(
     let [tid, new_name_term] = bif_args::<2>(reg);
     let Some(new_name) = new_name_term.as_atom() else {
         // Do lookup to report bad table identifier or table name.
-        let tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::Read, BIF_IX);
+        let tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::Read, BIF_IX);
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     loop {
         // retry:
@@ -1899,14 +1825,14 @@ pub(crate) extern "C" fn ets_rename_2(
                 }
                 Err(error) => {
                     let freason = ets::db_error_freason(p.heap_mut(), error);
-                    return db_bif_fail(c_p, reg, freason, BIF_IX);
+                    return db_bif_fail(c_p, freason, BIF_IX);
                 }
             }
         };
         let names = crate::raw::ets::lock_rename_names(old_name, new_name);
         let mut freason: u64 = 0;
         let Some(mut tb) = db_get_table(p, tid, DB_WRITE, DbLockKind::Write, &mut freason) else {
-            return db_bif_fail(c_p, reg, freason, BIF_IX);
+            return db_bif_fail(c_p, freason, BIF_IX);
         };
         let table = tb.db_table();
         let cret = table.rename_locked(tb.write_guard(), old_name, new_name, &names);
@@ -1915,15 +1841,11 @@ pub(crate) extern "C" fn ets_rename_2(
             // Racing rename op: unlock all and retry.
             Ok(None) => continue,
             Ok(Some(named)) => {
-                return crate::native_hooks::from_raw(bif_ret(if named {
-                    new_name_term
-                } else {
-                    tid
-                }));
+                return if named { new_name_term } else { tid };
             }
             Err(error) => {
                 let freason = ets::db_error_freason(p.heap_mut(), error);
-                return db_bif_fail(c_p, reg, freason, BIF_IX);
+                return db_bif_fail(c_p, freason, BIF_IX);
             }
         }
     }
@@ -1939,7 +1861,7 @@ pub(crate) extern "C" fn ets_setopts_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_SETOPTS_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, options] = bif_args::<2>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
     let mut fakelist = [0_u64; 2];
     let mut tail = if options.classify() == TermKind::Tuple {
         arinsal_term::cons_at(fakelist.as_mut_ptr(), options, Term::NIL)
@@ -1998,12 +1920,7 @@ pub(crate) extern "C" fn ets_setopts_2(
         Ok(())
     };
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(
-        c_p,
-        reg,
-        cret.map(|()| Term::atom(atoms::TRUE)),
-        BIF_IX,
-    ))
+    db_switch_cret(c_p, cret.map(|()| Term::atom(atoms::TRUE)), BIF_IX)
 }
 
 /// The `ErtsFlxCtrSnapshotResult` of `erts_flxctr_snapshot(&tb->common.counters, ..)`: the
@@ -2052,61 +1969,57 @@ pub(crate) extern "C" fn ets_info_1(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_INFO_1;
     let p = &mut crate::CP::bif_p(c_p);
     let [arg1] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            // After the trap of a decentralized table the argument is `{SnapshotResult, Table}`.
-            // SAFETY: the argument is in the caller's live process heap.
-            let (table, snapshot) = match unsafe { arg1.tuple_ref() } {
-                Some(pair) if pair.len() == 2 => {
-                    match crate::raw::ets::snapshot_result_of(pair.get(0).unwrap()) {
-                        Some(counters) => (pair.get(1).unwrap(), Some(counters)),
-                        None => (arg1, None),
-                    }
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        // After the trap of a decentralized table the argument is `{SnapshotResult, Table}`.
+        // SAFETY: the argument is in the caller's live process heap.
+        let (table, snapshot) = match unsafe { arg1.tuple_ref() } {
+            Some(pair) if pair.len() == 2 => {
+                match crate::raw::ets::snapshot_result_of(pair.get(0).unwrap()) {
+                    Some(counters) => (pair.get(1).unwrap(), Some(counters)),
+                    None => (arg1, None),
                 }
-                _ => (arg1, None),
-            };
-            let mut freason: u64 = 0;
-            let Some(tb) = db_get_table(p, table, DB_INFO, DbLockKind::Read, &mut freason) else {
-                if ets::fvalue_is_exi_id(p.heap()) {
-                    // The table no longer exists.
-                    return bif_ret(Term::atom(atoms::UNDEFINED));
+            }
+            _ => (arg1, None),
+        };
+        let mut freason: u64 = 0;
+        let Some(tb) = db_get_table(p, table, DB_INFO, DbLockKind::Read, &mut freason) else {
+            if ets::fvalue_is_exi_id(p.heap()) {
+                // The table no longer exists.
+                return Term::atom(atoms::UNDEFINED);
+            }
+            // TRAP or invalid table identifier (not atom or magic reference).
+            return db_bif_fail(c_p, freason, BIF_IX);
+        };
+        let counters = match snapshot {
+            Some(counters) => counters,
+            None => match flxctr_snapshot(p, esdp, &tb) {
+                FlxctrSnapshot::Done(counters) => counters,
+                FlxctrSnapshot::GetResultAfterTrap(state) => {
+                    db_unlock(tb);
+                    let mut heap = ProcessHeapHandle(p.heap_mut());
+                    let arg = TermBuilder::new(&mut heap).tuple2(state, table);
+                    return crate::natives::bif::erts_bif_prep_trap_ret(
+                        p,
+                        crate::bif_table::trap_export(BIF_IX),
+                        &[arg],
+                    );
                 }
-                // TRAP or invalid table identifier (not atom or magic reference).
-                return db_bif_fail(c_p, reg, freason, BIF_IX).tagged_word();
-            };
-            let counters = match snapshot {
-                Some(counters) => counters,
-                None => match flxctr_snapshot(p, esdp, &tb) {
-                    FlxctrSnapshot::Done(counters) => counters,
-                    FlxctrSnapshot::GetResultAfterTrap(state) => {
-                        db_unlock(tb);
-                        let mut heap = ProcessHeapHandle(p.heap_mut());
-                        let arg = TermBuilder::new(&mut heap).tuple2(state, table);
-                        return crate::natives::bif::erts_bif_prep_trap_ret(
-                            p,
-                            crate::bif_table::trap_export(BIF_IX),
-                            &[arg],
-                        )
-                        .word();
-                    }
-                    FlxctrSnapshot::TryAgainAfterTrap => {
-                        db_unlock(tb);
-                        return crate::natives::bif::erts_bif_prep_trap_ret(
-                            p,
-                            crate::bif_table::trap_export(BIF_IX),
-                            &[table],
-                        )
-                        .word();
-                    }
-                },
-            };
-            let mut heap = ProcessHeapHandle(p.heap_mut());
-            let cret = tb.info_list_with_counters(tb.common(), &mut heap, Some(counters));
-            db_unlock(tb);
-            db_switch_cret(c_p, reg, cret, BIF_IX)
-        })
-        .expect("native code runs inside an executor slice, which publishes its scheduler data"),
-    )
+                FlxctrSnapshot::TryAgainAfterTrap => {
+                    db_unlock(tb);
+                    return crate::natives::bif::erts_bif_prep_trap_ret(
+                        p,
+                        crate::bif_table::trap_export(BIF_IX),
+                        &[table],
+                    );
+                }
+            },
+        };
+        let mut heap = ProcessHeapHandle(p.heap_mut());
+        let cret = tb.info_list_with_counters(tb.common(), &mut heap, Some(counters));
+        db_unlock(tb);
+        db_switch_cret(c_p, cret, BIF_IX)
+    })
+    .expect("native code runs inside an executor slice, which publishes its scheduler data")
 }
 
 /// `ets:info/2`.
@@ -2127,66 +2040,56 @@ pub(crate) extern "C" fn ets_info_2(
         };
         // Port of erts/emulator/beam/big.c (erts_make_integer), OTP-29.1.1.
         let mut heap = ProcessHeapHandle(p.heap_mut());
-        return crate::native_hooks::from_raw(bif_ret(
-            TermBuilder::new(&mut heap).int_from_i128(value),
-        ));
+        return TermBuilder::new(&mut heap).int_from_i128(value);
     }
     if item == Term::atom(atoms::BINARY) {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_trap_export(
-            p,
-            ets_info_binary_export(),
-            &[arg1],
-        ));
+        return crate::natives::bif::bif_trap_export(p, ets_info_binary_export(), &[arg1]);
     }
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            let mut freason: u64 = 0;
-            let Some(tb) = db_get_table(p, arg1, DB_INFO, DbLockKind::Read, &mut freason) else {
-                if ets::fvalue_is_exi_id(p.heap()) {
-                    return bif_ret(Term::atom(atoms::UNDEFINED));
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        let mut freason: u64 = 0;
+        let Some(tb) = db_get_table(p, arg1, DB_INFO, DbLockKind::Read, &mut freason) else {
+            if ets::fvalue_is_exi_id(p.heap()) {
+                return Term::atom(atoms::UNDEFINED);
+            }
+            return db_bif_fail(c_p, freason, BIF_IX);
+        };
+        let cret = if item == Term::atom(atoms::SIZE) || item == Term::atom(atoms::MEMORY) {
+            match flxctr_snapshot(p, esdp, &tb) {
+                FlxctrSnapshot::Done(counters) => {
+                    let mut heap = ProcessHeapHandle(p.heap_mut());
+                    let key = item.as_atom().expect("size or memory");
+                    tb.info_item_with_counters(tb.common(), key, &mut heap, Some(counters))
                 }
-                return db_bif_fail(c_p, reg, freason, BIF_IX).tagged_word();
-            };
-            let cret = if item == Term::atom(atoms::SIZE) || item == Term::atom(atoms::MEMORY) {
-                match flxctr_snapshot(p, esdp, &tb) {
-                    FlxctrSnapshot::Done(counters) => {
-                        let mut heap = ProcessHeapHandle(p.heap_mut());
-                        let key = item.as_atom().expect("size or memory");
-                        tb.info_item_with_counters(tb.common(), key, &mut heap, Some(counters))
-                    }
-                    FlxctrSnapshot::GetResultAfterTrap(state) => {
-                        db_unlock(tb);
-                        return crate::natives::bif::erts_bif_prep_trap_ret(
-                            p,
-                            crate::bif_table::trap_export(BIF_IX),
-                            &[state, item],
-                        )
-                        .word();
-                    }
-                    FlxctrSnapshot::TryAgainAfterTrap => {
-                        db_unlock(tb);
-                        return crate::natives::bif::erts_bif_prep_trap_ret(
-                            p,
-                            crate::bif_table::trap_export(BIF_IX),
-                            &[arg1, item],
-                        )
-                        .word();
-                    }
+                FlxctrSnapshot::GetResultAfterTrap(state) => {
+                    db_unlock(tb);
+                    return crate::natives::bif::erts_bif_prep_trap_ret(
+                        p,
+                        crate::bif_table::trap_export(BIF_IX),
+                        &[state, item],
+                    );
                 }
-            } else {
-                match item.as_atom() {
-                    Some(key) => {
-                        let mut heap = ProcessHeapHandle(p.heap_mut());
-                        tb.info_item(tb.common(), key, &mut heap)
-                    }
-                    None => Err(EtsError::BadArg),
+                FlxctrSnapshot::TryAgainAfterTrap => {
+                    db_unlock(tb);
+                    return crate::natives::bif::erts_bif_prep_trap_ret(
+                        p,
+                        crate::bif_table::trap_export(BIF_IX),
+                        &[arg1, item],
+                    );
                 }
-            };
-            db_unlock(tb);
-            db_switch_cret(c_p, reg, cret, BIF_IX)
-        })
-        .expect("native code runs inside an executor slice, which publishes its scheduler data"),
-    )
+            }
+        } else {
+            match item.as_atom() {
+                Some(key) => {
+                    let mut heap = ProcessHeapHandle(p.heap_mut());
+                    tb.info_item(tb.common(), key, &mut heap)
+                }
+                None => Err(EtsError::BadArg),
+            }
+        };
+        db_unlock(tb);
+        db_switch_cret(c_p, cret, BIF_IX)
+    })
+    .expect("native code runs inside an executor slice, which publishes its scheduler data")
 }
 
 /// `ets:give_away/3`.
@@ -2199,44 +2102,34 @@ pub(crate) extern "C" fn ets_give_away_3(
     let p = &mut crate::CP::bif_p(c_p);
     let esdp = p.process().scheduler_data().addr();
     let [tid, to_pid, gift] = bif_args::<3>(reg);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data_addr(esdp, |esdp| {
-            // The lock of the process must be taken before the lock of the table.
-            let current = p.proc_ptr();
-            let to_proc = crate::Pid::from_term(to_pid).and_then(|to| {
-                crate::erts_pid2proc(Some(current), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN)
-            });
-            let result = ets_give_away_3_locked(
-                c_p,
-                reg,
-                p,
-                esdp,
-                [tid, to_pid, gift],
-                to_proc.as_deref().map(|proc| &**proc),
-            );
-            if let Some(to_proc) = to_proc.filter(|&to_proc| to_proc != current) {
-                to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-            }
-            result
-        })
-        .expect("ets:give_away runs on a normal scheduler"),
-    )
+    crate::erts_proc_sched_data_addr(esdp, |esdp| {
+        // The lock of the process must be taken before the lock of the table.
+        let current = p.proc_ptr();
+        let to_proc = crate::Pid::from_term(to_pid).and_then(|to| {
+            crate::erts_pid2proc(Some(current), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN)
+        });
+        let result = ets_give_away_3_locked(c_p, p, esdp, [tid, to_pid, gift], to_proc.as_deref());
+        if let Some(to_proc) = to_proc.filter(|&to_proc| to_proc != current) {
+            to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+        }
+        result
+    })
+    .expect("ets:give_away runs on a normal scheduler")
 }
 
 /// The body of `ets_give_away_3` after `erts_pid2proc(BIF_P, MAIN, to_pid, MAIN)`.
 // Port of erts/emulator/beam/erl_db.c (ets_give_away_3), OTP-29.1.1.
 fn ets_give_away_3_locked(
     c_p: *mut ProcessHeader,
-    reg: *mut Term,
     p: &mut crate::CP<'_>,
     esdp: &crate::ErtsSchedulerData,
     [tid, to_pid, gift]: [Term; 3],
-    to_proc: Option<&crate::Process>,
-) -> u64 {
+    to_proc: Option<&crate::ProcRef>,
+) -> Term {
     const BIF_IX: usize = crate::bif_table::BIF_ETS_GIVE_AWAY_3;
     let mut freason: u64 = 0;
     let Some(tb) = db_get_table(p, tid, DB_WRITE, DbLockKind::Write, &mut freason) else {
-        return db_bif_fail(c_p, reg, freason, BIF_IX).tagged_word();
+        return db_bif_fail(c_p, freason, BIF_IX);
     };
     let Some(to_proc) = to_proc else {
         db_unlock(tb);
@@ -2247,21 +2140,26 @@ fn ets_give_away_3_locked(
     if from_pid != caller {
         let freason = ets::badarg_cause(p.heap_mut(), atoms::NOT_OWNER);
         db_unlock(tb);
-        return db_bif_fail(c_p, reg, freason, BIF_IX).tagged_word();
+        return db_bif_fail(c_p, freason, BIF_IX);
     }
     if to_pid == from_pid {
         let freason = ets::badarg_cause(p.heap_mut(), atoms::OWNER);
         db_unlock(tb);
-        return db_bif_fail(c_p, reg, freason, BIF_IX).tagged_word();
+        return db_bif_fail(c_p, freason, BIF_IX);
     }
     let shared = tb.db_table();
     let mut table = tb.into_write();
     ets::transfer_owned_table_locked(p.process(), to_proc, shared, &mut table, to_pid);
     table.unlock();
-    match ets::send_ets_transfer_message(esdp, to_proc, shared, caller, gift) {
-        Ok(()) => bif_ret(Term::atom(atoms::TRUE)),
-        Err(error) => db_switch_cret(c_p, reg, Err(error), BIF_IX),
-    }
+    ets::send_ets_transfer_message(
+        esdp,
+        p.process(),
+        to_proc,
+        ERTS_PROC_LOCK_MAIN,
+        shared,
+        gift,
+    );
+    Term::atom(atoms::TRUE)
 }
 
 /// `Sint chunk_size` of `ets_select_3`, `ets_match_3` and friends: a small integer strictly
@@ -2340,21 +2238,21 @@ fn ets_select3(
 /// `ets_select1(p, bif_ix, arg1)`: select/1, select_reverse/1, match/1 and match_object/1 with
 /// a page continuation.
 // Port of erts/emulator/beam/erl_db.c (ets_select1), OTP-29.1.1.
-fn ets_select1(c_p: *mut ProcessHeader, reg: *mut Term, bif_ix: usize, arg1: Term) -> Term {
+fn ets_select1(c_p: *mut ProcessHeader, bif_ix: usize, arg1: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     if ets::end_of_table(arg1) {
         return Term::atom(atoms::EOT);
     }
     let Some(tid) = ets::select_continuation_tid(arg1) else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, bif_ix).into_read();
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, bif_ix).into_read();
     let cret = ets_select_fixed(p, &tb, |p, tb, safety| {
         let mut safety_copy = safety;
         (tb.common().meth.db_select_continue)(p, tb, arg1, &mut safety_copy)
     });
     tb.unlock();
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, bif_ix))
+    db_switch_cret(c_p, cret, bif_ix)
 }
 
 /// `ets_select_trap_1` and `ets_select_count_1`: resume a trapped select, and release the
@@ -2369,9 +2267,9 @@ fn ets_select_trap(
     let p = &mut crate::CP::bif_p(c_p);
     let [a1] = bif_args::<1>(reg);
     let Some(tid) = ets::select_continuation_tid(a1) else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
-    let mut tb = db_trap_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, exp);
+    let mut tb = db_trap_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, exp);
     let mut safety = IterSafety::Safe;
     let cret = (select_continue(tb.common().meth))(p, &tb, a1, &mut safety);
     if !did_trap(p, &cret) && safety != IterSafety::Safe {
@@ -2379,7 +2277,7 @@ fn ets_select_trap(
         tb = unfix_table_locked(p, tb);
     }
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret_exp(c_p, reg, cret, exp))
+    db_switch_cret_exp(c_p, cret, exp)
 }
 
 /// `ets:select/1`.
@@ -2391,7 +2289,7 @@ pub(crate) extern "C" fn ets_select_1(
 ) -> Term {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select1(c_p, reg, BIF_IX, arg1)
+    ets_select1(c_p, BIF_IX, arg1)
 }
 
 /// `ets:select/2`.
@@ -2404,9 +2302,9 @@ pub(crate) extern "C" fn ets_select_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let cret = ets_select2(p, tb.into_read(), tid, spec, false);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:select/3`.
@@ -2419,13 +2317,13 @@ pub(crate) extern "C" fn ets_select_3(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select", 3);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec, limit] = bif_args::<3>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(chunk) = chunk_size(limit) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let cret = ets_select3(p, tb.into_read(), tid, spec, chunk, false);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:select_reverse/1`.
@@ -2437,7 +2335,7 @@ pub(crate) extern "C" fn ets_select_reverse_1(
 ) -> Term {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_reverse", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select1(c_p, reg, BIF_IX, arg1)
+    ets_select1(c_p, BIF_IX, arg1)
 }
 
 /// `ets:select_reverse/2`.
@@ -2450,9 +2348,9 @@ pub(crate) extern "C" fn ets_select_reverse_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_reverse", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let cret = ets_select2(p, tb.into_read(), tid, spec, true);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:select_reverse/3`.
@@ -2465,13 +2363,13 @@ pub(crate) extern "C" fn ets_select_reverse_3(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_reverse", 3);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec, limit] = bif_args::<3>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(chunk) = chunk_size(limit) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let cret = ets_select3(p, tb.into_read(), tid, spec, chunk, true);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `[{Pattern, [], [Result]}]` in the BIF's temporary heap: the match specification of
@@ -2493,7 +2391,7 @@ pub(crate) extern "C" fn ets_match_1(
 ) -> Term {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select1(c_p, reg, BIF_IX, arg1)
+    ets_select1(c_p, BIF_IX, arg1)
 }
 
 /// `ets:match/2`.
@@ -2506,11 +2404,11 @@ pub(crate) extern "C" fn ets_match_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, pattern] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut buff = [0; 8];
     let ms = match_ms(&mut buff, pattern, atoms::DOLLARDOLLAR);
     let cret = ets_select2(p, tb.into_read(), tid, ms, false);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:match/3`.
@@ -2523,15 +2421,15 @@ pub(crate) extern "C" fn ets_match_3(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match", 3);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, pattern, limit] = bif_args::<3>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(chunk) = chunk_size(limit) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let mut buff = [0; 8];
     let ms = match_ms(&mut buff, pattern, atoms::DOLLARDOLLAR);
     let cret = ets_select3(p, tb.into_read(), tid, ms, chunk, false);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:match_object/1`.
@@ -2543,7 +2441,7 @@ pub(crate) extern "C" fn ets_match_object_1(
 ) -> Term {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match_object", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select1(c_p, reg, BIF_IX, arg1)
+    ets_select1(c_p, BIF_IX, arg1)
 }
 
 /// `ets:match_object/2`.
@@ -2556,11 +2454,11 @@ pub(crate) extern "C" fn ets_match_object_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match_object", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, pattern] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let mut buff = [0; 8];
     let ms = match_ms(&mut buff, pattern, atoms::DOLLARUNDERSCORE);
     let cret = ets_select2(p, tb.into_read(), tid, ms, false);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:match_object/3`.
@@ -2573,15 +2471,15 @@ pub(crate) extern "C" fn ets_match_object_3(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match_object", 3);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, pattern, limit] = bif_args::<3>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
     let Some(chunk) = chunk_size(limit) else {
         db_unlock(tb);
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let mut buff = [0; 8];
     let ms = match_ms(&mut buff, pattern, atoms::DOLLARUNDERSCORE);
     let cret = ets_select3(p, tb.into_read(), tid, ms, chunk, false);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `erlang:match_spec_test/3`.
@@ -2597,10 +2495,10 @@ pub(crate) extern "C" fn match_spec_test_3(
     let dialect = match dialect.as_atom() {
         Some(atoms::TABLE) => MatchDialect::Table,
         Some(atoms::TRACE) => MatchDialect::Trace,
-        _ => return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p)),
+        _ => return crate::natives::bif::bif_badarg(c_p),
     };
     let cret = crate::db::match_spec::match_spec_test(p, against, specification, dialect);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:match_spec_compile/1`.
@@ -2615,7 +2513,7 @@ pub(crate) extern "C" fn ets_match_spec_compile_1(
     let [spec] = bif_args::<1>(reg);
     let cret = MatchProgram::compile(spec)
         .map(|program| program.reference(&mut ProcessHeapHandle(p.heap_mut())));
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:match_spec_run_r/3`: run a compiled program, consing each match onto the accumulator
@@ -2630,22 +2528,19 @@ pub(crate) extern "C" fn ets_match_spec_run_r_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [mut lst, compiled, mut ret] = bif_args::<3>(reg);
     if lst != Term::NIL && lst.classify() != TermKind::List {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     let Some(mp) = MatchProgram::from_reference(compiled) else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let mut i: isize = 0;
     while let Some((object, tail)) = ets::list_next(lst) {
         if i == crate::process::CONTEXT_REDS as isize {
             crate::natives::bif::bump_all_reds(p);
-            return crate::native_hooks::from_raw(
-                crate::natives::bif::erts_bif_prep_trap_ret(
-                    p,
-                    crate::bif_table::trap_export(BIF_IX),
-                    &[lst, compiled, ret],
-                )
-                .word(),
+            return crate::natives::bif::erts_bif_prep_trap_ret(
+                p,
+                crate::bif_table::trap_export(BIF_IX),
+                &[lst, compiled, ret],
             );
         }
         match mp.run(p, object) {
@@ -2654,17 +2549,17 @@ pub(crate) extern "C" fn ets_match_spec_run_r_3(
             }
             Ok(None) => {}
             Err(error) => {
-                return crate::native_hooks::from_raw(db_switch_cret(c_p, reg, Err(error), BIF_IX));
+                return db_switch_cret(c_p, Err(error), BIF_IX);
             }
         }
         lst = tail;
         i += 1;
     }
     if lst != Term::NIL {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     crate::natives::bif::bump_reds(p, i.clamp(0, i32::MAX as isize) as i32);
-    crate::native_hooks::from_raw(bif_ret(ret))
+    ret
 }
 
 /// `ets:is_compiled_ms/1`.
@@ -2675,9 +2570,7 @@ pub(crate) extern "C" fn ets_is_compiled_ms_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [reference] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(bif_ret(ets::boolean_term(
-        MatchProgram::from_reference(reference).is_some(),
-    )))
+    ets::boolean_term(MatchProgram::from_reference(reference).is_some())
 }
 
 /// Scheduler-owned continuation state for `ets:all/0`.
@@ -2785,7 +2678,7 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let reference = crate::erts_proc_sched_data(p, |p, esdp| {
+    crate::erts_proc_sched_data(p, |p, esdp| {
         // Port of erts/emulator/beam/erl_db.c:3716 (ets_internal_request_all_0), OTP-29.1.1.
         let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
         let refn = reference
@@ -2802,8 +2695,7 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
         handle_ets_all_request(esdp, request);
         reference
     })
-    .expect("ETS all request BIF runs on a normal scheduler");
-    crate::native_hooks::from_raw(crate::native_hooks::raw(reference))
+    .expect("ETS all request BIF runs on a normal scheduler")
 }
 
 // Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
@@ -2841,12 +2733,12 @@ pub(crate) extern "C" fn ets_select_count_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_count", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX).into_read();
+    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX).into_read();
     let cret = ets_select_fixed(p, &tb, |p, tb, safety| {
         (tb.common().meth.db_select_count)(p, tb, tid, spec, safety)
     });
     tb.unlock();
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// The frame of `ets_internal_select_delete_2` and `ets_select_replace_2`: as
@@ -2885,11 +2777,11 @@ pub(crate) extern "C" fn ets_internal_select_delete_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "internal_select_delete", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let select = tb.common().meth.db_select_delete;
     let cret = ets_select_modify_fixed(p, &mut tb, tid, spec, select);
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets:select_replace/2`.
@@ -2902,7 +2794,7 @@ pub(crate) extern "C" fn ets_select_replace_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_replace", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
-    let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
     let cret = if tb.table_type() == crate::db::TableType::Bag {
         Err(EtsError::BadArgCause(atoms::TABLE_TYPE))
     } else {
@@ -2910,7 +2802,7 @@ pub(crate) extern "C" fn ets_select_replace_2(
         ets_select_modify_fixed(p, &mut tb, tid, spec, select)
     };
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret(c_p, reg, cret, BIF_IX))
+    db_switch_cret(c_p, cret, BIF_IX)
 }
 
 /// `ets_select_delete_trap_1` and `ets_select_replace_1`: resume a trapped
@@ -2926,9 +2818,9 @@ fn ets_select_modify_trap(
     let p = &mut crate::CP::bif_p(c_p);
     let [a1] = bif_args::<1>(reg);
     let Some(tid) = ets::select_continuation_tid(a1) else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
-    let mut tb = db_trap_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, exp);
+    let mut tb = db_trap_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, exp);
     let mut safety = IterSafety::Safe;
     let cret = (select_continue(tb.common().meth))(p, &mut tb, a1, &mut safety);
     if !did_trap(p, &cret) && safety != IterSafety::Safe {
@@ -2936,7 +2828,7 @@ fn ets_select_modify_trap(
         tb = unfix_table_locked(p, tb);
     }
     db_unlock(tb);
-    crate::native_hooks::from_raw(db_switch_cret_exp(c_p, reg, cret, exp))
+    db_switch_cret_exp(c_p, cret, exp)
 }
 
 /// Continue a trapped `ets:select_delete/2`.
@@ -2979,13 +2871,13 @@ pub(crate) extern "C" fn ets_delete_trap_1(
     let mut reds = initial;
     let deleting = crate::raw::ets::delete_trap_table(state);
     ets::free_table_continue(p.process(), &deleting, &mut reds);
-    crate::native_hooks::from_raw(if reds < 0 {
+    if reds < 0 {
         crate::natives::bif::bump_all_reds(p);
         crate::natives::bif::bif_trap_export(p, ets_delete_trap_export(), &[state])
     } else {
         crate::natives::bif::bump_reds(p, (initial - reds).clamp(0, i32::MAX as isize) as i32);
-        crate::native_hooks::raw(Term::atom(atoms::TRUE))
-    })
+        Term::atom(atoms::TRUE)
+    }
 }
 
 /// Continue a trapped hash `ets:select`.
@@ -3028,7 +2920,7 @@ pub(crate) extern "C" fn ets_reverse_3(
     let [a1, a2, a3] = bif_args::<3>(reg);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     if a1 == Term::NIL {
-        return crate::native_hooks::from_raw(TermBuilder::new(&mut heap).tuple2(a2, a3).word());
+        return TermBuilder::new(&mut heap).tuple2(a2, a3);
     }
     let mut max_iter = REVERSE_CELLS;
     let mut list = a1;
@@ -3038,22 +2930,22 @@ pub(crate) extern "C" fn ets_reverse_3(
         max_iter -= 1;
         if max_iter == 0 {
             crate::natives::bif::bump_all_reds(p);
-            return crate::native_hooks::from_raw(crate::natives::bif::bif_trap_export(
+            return crate::natives::bif::bif_trap_export(
                 p,
                 crate::natives::ets::ets_reverse_export(),
                 &[list, result, a3],
-            ));
+            );
         }
         result = TermBuilder::new(&mut heap).cons(head, result);
         list = tail;
     }
     if list != Term::NIL {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     crate::natives::bif::bump_reds(
         p,
         (CONTEXT_REDS - max_iter / 10).clamp(0, i64::from(i32::MAX)) as i32,
     );
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(TermBuilder::new(&mut heap).tuple2(result, a3).word())
+    TermBuilder::new(&mut heap).tuple2(result, a3)
 }

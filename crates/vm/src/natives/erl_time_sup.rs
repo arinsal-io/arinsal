@@ -557,7 +557,7 @@ fn universal_calendar(seconds: i64) -> Option<Calendar> {
 pub(crate) extern "C" fn time_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let Some(value) = local_calendar(now_seconds()) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(tuple3_i64(p, value.hour, value.minute, value.second).word())
 }
@@ -567,7 +567,7 @@ pub(crate) extern "C" fn time_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: Er
 pub(crate) extern "C" fn date_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let Some(value) = local_calendar(now_seconds()) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(tuple3_i64(p, value.year, value.month, value.day).word())
 }
@@ -581,7 +581,7 @@ pub(crate) extern "C" fn localtime_0(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let Some(value) = local_calendar(now_seconds()) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(datetime(p, value).word())
 }
@@ -595,7 +595,7 @@ pub(crate) extern "C" fn universaltime_0(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let Some(value) = universal_calendar(now_seconds()) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(datetime(p, value).word())
 }
@@ -740,7 +740,7 @@ pub(crate) extern "C" fn localtime_to_universaltime_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [localtime, dst] = bif_args::<2>(reg);
     let Some(value) = parse_datetime(localtime) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let is_dst = if dst == Term::atom(atoms::TRUE) {
         1
@@ -749,10 +749,10 @@ pub(crate) extern "C" fn localtime_to_universaltime_2(
     } else if dst == Term::atom(atoms::UNDEFINED) {
         -1
     } else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Some(universal) = local_to_universal(value, is_dst) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(datetime(p, universal).word())
 }
@@ -767,7 +767,7 @@ pub(crate) extern "C" fn universaltime_to_localtime_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [calendar] = bif_args::<1>(reg);
     let Some(local) = parse_datetime(calendar).and_then(universal_to_local) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(datetime(p, local).word())
 }
@@ -782,7 +782,7 @@ pub(crate) extern "C" fn universaltime_to_posixtime_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [calendar] = bif_args::<1>(reg);
     let Some(seconds) = parse_datetime(calendar).and_then(univ_to_seconds) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(integer(p, i128::from(seconds)).word())
 }
@@ -802,7 +802,7 @@ pub(crate) extern "C" fn posixtime_to_universaltime_1(
         .or_else(|| arinsal_arith::big::to_i128(seconds))
         .and_then(|v| i64::try_from(v).ok())
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(datetime(p, seconds_to_univ(value)).word())
 }

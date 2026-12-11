@@ -1,11 +1,11 @@
-use super::{Message, Process, ProcessHeap, Term, TermBuilder};
+use super::{Message, Process, Term, TermBuilder};
 use arinsal_test_child::CommandExt as _;
 use similar_asserts::assert_eq;
 
 fn envelope() -> super::MessageNode {
-    let mut source = ProcessHeap::with_words(8);
-    let term = TermBuilder::new(&mut source).tuple(&[Term::small(17).unwrap()]);
-    Message::copy_from(term)
+    let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(2);
+    let term = TermBuilder::new(&mut frag.fragment_mut()).tuple(&[Term::small(17).unwrap()]);
+    Message::from_message_buffer(term, frag)
 }
 
 #[test]
@@ -252,8 +252,8 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
         let stack = TermBuilder::new(p.heap_mut()).pos_bignum_from_digits(&digits);
         let ftrace = TermBuilder::new(p.heap_mut()).tuple3(stack, Term::NIL, Term::NIL);
         p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-        p.heap_mut().abi.exc.fvalue = Term::small(1).unwrap().tagged_word();
-        p.heap_mut().abi.ftrace = ftrace.tagged_word();
+        p.heap_mut().abi.exc.fvalue = Term::small(1).unwrap();
+        p.heap_mut().abi.ftrace = ftrace;
     }
 
     let mut process = crate::boot::test_empty_process();
@@ -263,22 +263,22 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
         |address| address == 0x4500
     ));
     assert_eq!(process.heap.abi.exc.freason, 0);
-    assert_eq!(process.heap.abi.exc.fvalue, 0);
-    assert_eq!(process.heap.abi.ftrace, 0);
+    assert_eq!(process.heap.abi.exc.fvalue, Term::NIL);
+    assert_eq!(process.heap.abi.ftrace, Term::NIL);
 
     install(&mut process.c_p(), 0, 0x4600, &[]);
     assert!(!Process::check_code_roots(
         &mut process.heap,
         |address| address == 0x4600
     ));
-    assert_eq!(process.heap.abi.ftrace, 0);
+    assert_eq!(process.heap.abi.ftrace, Term::NIL);
 
     install(&mut process.c_p(), 0, 0, &[0x4700]);
     assert!(!Process::check_code_roots(
         &mut process.heap,
         |address| address == 0x4700
     ));
-    assert_eq!(process.heap.abi.ftrace, 0);
+    assert_eq!(process.heap.abi.ftrace, Term::NIL);
 
     // A BIF `ErtsCodeMFA*` in `current` lives in the export table, not the purged module.
     install(&mut process.c_p(), 0x4500, 0x100, &[0x4501]);
@@ -304,7 +304,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     assert_eq!(process.heap.abi.ftrace, live);
 
     process.heap.abi.i = arinsal_term::ErtsCodePtr::NULL;
-    process.heap.abi.ftrace = 0;
+    process.heap.abi.ftrace = Term::NIL;
     process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
     assert!(!Process::check_code_roots(&mut process.heap, |_| false));
     assert_eq!(

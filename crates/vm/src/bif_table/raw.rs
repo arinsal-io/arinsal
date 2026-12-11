@@ -56,19 +56,3 @@ pub(crate) fn set_bif_arg(reg: *mut Term, index: usize, term: Term) {
     // other thread reads or writes while it runs.
     unsafe { reg.add(index).write(term) }
 }
-
-/// `reg[0..arity]` as a vector, for a BIF that names a run-time arity (a trap or an error that
-/// carries the arguments of the export it stands for).
-///
-/// `reg` must be the register array of the running BIF's `(c_p, reg, I)` holding at least
-/// `arity` initialized terms.
-// Port of erts/emulator/beam/bif.h (`BIF__ARGS`), OTP-29.1.1.
-pub(crate) fn bif_arg_vec(reg: *const Term, arity: usize) -> Vec<Term> {
-    debug_assert!(!reg.is_null() || arity == 0);
-    if arity == 0 {
-        return Vec::new();
-    }
-    // SAFETY: per the contract above, `reg[0..arity]` are initialized argument words of the
-    // running BIF, which no other thread writes while it runs.
-    unsafe { std::slice::from_raw_parts(reg, arity) }.to_vec()
-}

@@ -19,8 +19,7 @@ use crate::{Pid, SchedulerType};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::{
-    ErtsCodePtr, HeapReservation, ProcessHeap, ProcessHeapHandle, Term, TermBuilder, atoms,
-    copy_term,
+    ErtsCodePtr, HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms, copy_term,
     exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
     global_atoms,
 };
@@ -426,7 +425,6 @@ fn ms_wait(milliseconds: i64, busy: bool) {
 /// dirty job, like erts runs it on a shadow process.
 struct DirtyTestEnv {
     pid: Pid,
-    scheduler: Option<&'static crate::Scheduler>,
     /// `real_c_p`: the process `ERTS_PROC_IS_EXITING` reads; the shadow's `next` on a dirty
     /// scheduler, `c_p` itself on a normal one.
     real_c_p: *const Process,
@@ -441,23 +439,45 @@ impl DirtyTestEnv {
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1431 (dirty_send_message), OTP-29.1.1.
-fn dirty_send_message(env: &DirtyTestEnv, to: Term, tag: Term) {
-    let (Some(to), Some(scheduler), Some(me)) = (
-        Pid::from_term(to),
-        env.scheduler.as_ref(),
-        env.pid.to_term(),
-    ) else {
+fn dirty_send_message(c_p: &Process, env: &DirtyTestEnv, to: Term, tag: Term) {
+    use crate::erl_process::{ERTS_P2P_FLG_INC_REFC, ProcPtr, erts_pid2proc_opt};
+    debug_assert!(tag.is_immed());
+    let c_p_locks = if std::ptr::eq(env.real_c_p, c_p) {
+        crate::ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
+    let Some(to) = Pid::from_term(to) else {
         return;
     };
-    let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(3);
-    let message = TermBuilder::new(&mut frag.fragment_mut()).tuple2(tag, me);
-    let _ = scheduler.send(env.pid, to, Message::from_message_buffer(message, frag));
+    let real_c_p = ProcPtr::from_ptr(env.real_c_p.cast_mut());
+    let Some(rp) = erts_pid2proc_opt(real_c_p, c_p_locks, to, 0, ERTS_P2P_FLG_INC_REFC) else {
+        return;
+    };
+    // `erts_proc_dec_refc(rp)` when the reference drops.
+    let rp = rp.adopt_pid2proc_refc();
+    let me = env.pid.into();
+    // `rp_locks = 0`: `erts_alloc_message_heap` trylocks MAIN, which `on_heap` releases
+    // after the queue (`erts_proc_unlock(rp, rp_locks)`).
+    Message::alloc_message_heap(
+        &rp,
+        None,
+        me,
+        3,
+        |hp| TermBuilder::new(hp).tuple2(tag, me),
+        |mp, rp_locks| {
+            crate::erts_get_scheduler_data(|esdp| {
+                crate::erts_queue_proc_message(esdp, c_p, &rp, rp_locks, mp, None)
+            })
+            .expect("dirty_test runs on a scheduler");
+        },
+    );
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1230-1427 (dirty_test), OTP-29.1.1.
 fn dirty_test_body(
     env: &DirtyTestEnv,
-    heap: &mut ProcessHeap,
+    p: &mut crate::CP<'_>,
     busy: bool,
     operation: Term,
     value: Term,
@@ -478,7 +498,7 @@ fn dirty_test_body(
         // copy `value` 1000 times, allocating each copy and cons cell directly via HAlloc.
         Some("copy") => {
             let mut res = Term::NIL;
-            let mut alloc = ProcessHeapHandle(heap);
+            let mut alloc = ProcessHeapHandle(p.heap_mut());
             for _ in 0..1000 {
                 let cpy = copy_term(value, &mut alloc);
                 res = TermBuilder::new(&mut alloc).cons(cpy, res);
@@ -486,7 +506,7 @@ fn dirty_test_body(
             Ok(res)
         }
         Some("send") => {
-            dirty_send_message(env, value, Term::atom(atoms::OK));
+            dirty_send_message(p.process(), env, value, Term::atom(atoms::OK));
             Ok(Term::atom(atoms::OK))
         }
         Some("wait") => {
@@ -495,9 +515,9 @@ fn dirty_test_body(
             Ok(Term::atom(atoms::OK))
         }
         Some("ready_wait6_done") => {
-            dirty_send_message(env, value, crate::atom_cache::put("ready"));
+            dirty_send_message(p.process(), env, value, crate::atom_cache::put("ready"));
             ms_wait(6_000, false);
-            dirty_send_message(env, value, crate::atom_cache::put("done"));
+            dirty_send_message(p.process(), env, value, crate::atom_cache::put("done"));
             Ok(Term::atom(atoms::OK))
         }
         Some(op @ ("alive_waitexiting" | "alive_waitexitingonly")) => {
@@ -505,7 +525,7 @@ fn dirty_test_body(
             if env.real_proc_is_exiting() {
                 return Err("badarg");
             }
-            dirty_send_message(env, value, Term::atom(atoms::ALIVE));
+            dirty_send_message(p.process(), env, value, Term::atom(atoms::ALIVE));
             // Wait until dead.
             while !env.real_proc_is_exiting() {
                 if dirty_io {
@@ -521,7 +541,7 @@ fn dirty_test_body(
             // Port of erts/emulator/beam/beam_debug.c:1412-1420 (dirty_test, alive_waitexiting),
             // OTP-29.1.1: HAlloc a 10_000-word bignum (1 header + 9_999 digits of 4711) and a
             // 3-word {ok, Big} tuple directly on the process heap/fragment.
-            let mut alloc = ProcessHeapHandle(heap);
+            let mut alloc = ProcessHeapHandle(p.heap_mut());
             let mut builder = TermBuilder::new(&mut alloc);
             let big = builder.pos_bignum_fill(9_999, |_| 4711);
             Ok(builder.tuple2(Term::atom(atoms::OK), big))
@@ -541,7 +561,7 @@ fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
         "system_limit" => exc::EXC_SYSTEM_LIMIT,
         _ => exc::EXC_BADARG,
     };
-    crate::natives::bif::bif_error(c_p, freason)
+    crate::natives::bif::bif_error(c_p, freason).tagged_word()
 }
 
 /// erts_debug:dirty/3 executes on a normal scheduler.
@@ -559,10 +579,10 @@ pub(crate) extern "C" fn erts_debug_dirty_3(
         }
         Some("dirty_cpu") => (SchedulerType::DirtyCpu, erts_debug_dirty_cpu_2, "dirty_cpu"),
         Some("dirty_io") => (SchedulerType::DirtyIo, erts_debug_dirty_io_2, "dirty_io"),
-        _ => return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p)),
+        _ => return crate::natives::bif::bif_badarg(c_p),
     };
     let argv = [arg1, arg2];
-    crate::native_hooks::from_raw(crate::natives::bif::erts_schedule_bif(
+    crate::natives::bif::erts_schedule_bif(
         c_p,
         argv.as_ptr(),
         i,
@@ -572,7 +592,7 @@ pub(crate) extern "C" fn erts_debug_dirty_3(
         crate::atom_cache::put("erts_debug"),
         crate::atom_cache::put(function),
         2,
-    ))
+    )
 }
 
 /// `erts_debug:dirty_cpu/2`.
@@ -612,7 +632,7 @@ fn dirty_test(
         // dirty scheduler types when 'n' is evenly divided by 4. If the initial value wasn't
         // evenly dividable by 2, throw badarg exception.
         let Some(n) = arinsal_arith::big::to_i64(arg2).filter(|n| *n >= 0) else {
-            return crate::natives::bif::bif_badarg(c_p);
+            return crate::natives::bif::bif_badarg(c_p).tagged_word();
         };
         if n == 0 {
             return crate::native_hooks::raw(Term::atom(atoms::OK));
@@ -661,24 +681,20 @@ fn dirty_test(
             bif.module,
             bif.name,
             argc,
-        );
+        )
+        .tagged_word();
     }
-    let scheduler = crate::erl_process::erts_scheduler_if_started();
     // `sproc->next` is the real process (`erts_debug_dirty` calls execution_state).
     let real = crate::erl_nfunc_sched::shadow_next(p.process());
     let pid = real
         .and_then(crate::raw::dirty_shadow::ProcessLink::pid)
         .or_else(|| p.process().self_pid());
     let Some(pid) = pid else {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::natives::bif::bif_badarg(c_p).tagged_word();
     };
     let real_c_p = real.map_or(std::ptr::from_ref(p.process()), |link| link.as_ptr());
-    let env = DirtyTestEnv {
-        pid,
-        scheduler,
-        real_c_p,
-    };
-    match dirty_test_body(&env, p.heap_mut(), kind == "dirty_cpu", arg1, arg2) {
+    let env = DirtyTestEnv { pid, real_c_p };
+    match dirty_test_body(&env, p, kind == "dirty_cpu", arg1, arg2) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(reason) => dirty_test_error(c_p, reason),
     }
@@ -784,8 +800,8 @@ const GATHER_AHIST_FLAG_PER_MFA: i64 = 1 << 2;
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum HistOrigin {
     Atom(u32),
-    Immed(u64),
-    Mfa(u64, u64, usize),
+    Immed(Term),
+    Mfa(Term, Term, usize),
 }
 
 struct GatherAhistFinishState {
@@ -1036,7 +1052,7 @@ fn gather_ahist_update(
             if (immed.is_pid() && (flags & GATHER_AHIST_FLAG_PER_PID) != 0)
                 || (immed.is_port() && (flags & GATHER_AHIST_FLAG_PER_PORT) != 0)
             {
-                HistOrigin::Immed(tag.term)
+                HistOrigin::Immed(immed)
             } else {
                 HistOrigin::Atom(tag.id_atom_index())
             }
@@ -1085,12 +1101,10 @@ fn gather_ahist_append_result(
     let hist_tuple = builder.tuple(slot_terms);
     let identity = match origin {
         HistOrigin::Atom(idx) => Term::atom(arinsal_term::Atom(idx)),
-        HistOrigin::Immed(word) => Term::from_immed_word(word).expect("immediate origin term"),
-        HistOrigin::Mfa(module, function, arity) => builder.tuple3(
-            Term::from_immed_word(module).expect("mfa module atom"),
-            Term::from_immed_word(function).expect("mfa function atom"),
-            Term::make_small(arity as i64),
-        ),
+        HistOrigin::Immed(term) => term,
+        HistOrigin::Mfa(module, function, arity) => {
+            builder.tuple3(module, function, Term::make_small(arity as i64))
+        }
     };
     let tag_tuple = builder.tuple3(identity, type_atom, hist_tuple);
     finish.result_list = builder.cons(tag_tuple, finish.result_list);
@@ -2151,8 +2165,7 @@ pub(crate) fn internal_state_set(
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5413
         // (multizero_timeout_in_timeout), OTP-29.1.1: a timer callback that starts a zero timer
-        // callback from within a timer callback. erts passes the refc'd `Process *`; the pid
-        // reaches the same process or none.
+        // callback from within a timer callback, carrying `erts_proc_inc_refc(BIF_P)`.
         Some("multizero_timeout_in_timeout") => {
             let Some(timeout) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
@@ -2160,7 +2173,7 @@ pub(crate) fn internal_state_set(
             crate::erl_process::timer::erts_start_timer_callback(
                 timeout.max(0) as u64,
                 test_multizero_timeout_in_timeout,
-                p.process().pid().data() as usize,
+                p.proc_ptr().inc_refc().into_raw() as usize,
             );
             return Term::atom(atoms::OK);
         }
@@ -2627,11 +2640,13 @@ fn test_multizero_timeout_in_timeout2(vproc: usize) {
 }
 
 fn test_multizero_timeout_in_timeout3(vproc: usize) {
-    let pid = crate::Pid::from_data(vproc as u64);
-    let done = Message::copy_from(crate::atom_cache::put("multizero_timeout_in_timeout_done"));
+    let proc = crate::erl_process::erts_proc_take_callback_refc(vproc as *mut ());
+    let mut mp =
+        crate::erts_alloc_message_term(crate::atom_cache::put("multizero_timeout_in_timeout_done"));
+    mp.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
     // erts_queue_message(proc, 0, mp, AM_multizero_timeout_in_timeout_done, am_system): the
     // timer callback runs on the scheduler whose wheel fired it.
-    let _ = crate::erts_get_scheduler_data(|esdp| {
-        crate::erts_send_message(esdp, Term::atom(arinsal_term::atoms::SYSTEM), pid, done)
-    });
+    crate::erts_get_scheduler_data(|esdp| crate::erts_queue_message(esdp, &proc, 0, mp))
+        .expect("a timer callback runs on a scheduler");
+    // erts_proc_dec_refc(proc) when `proc` drops.
 }

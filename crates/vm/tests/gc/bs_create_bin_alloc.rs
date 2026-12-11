@@ -13,9 +13,16 @@ const CHILD: &str = "ARINSAL_BS_CREATE_BIN_ALLOC_CHILD";
 const MODULE: &str = "bs_create_bin_alloc";
 const SOURCE: &str = r#"
 -module(bs_create_bin_alloc).
--export([run/0]).
+-export([run/0, allocation/1, build_width/2]).
 id(X) -> X.
 run() -> [{K, run(K)} || K <- lists:seq(1, 21)] ++ [{{two, K}, run2(K)} || K <- lists:seq(1, 8)].
+allocation(Width) ->
+    {garbage_collection, Before} = process_info(self(), garbage_collection),
+    B = build_width(42, Width),
+    {garbage_collection, After} = process_info(self(), garbage_collection),
+    {bit_size(B), proplists:get_value(minor_gcs, Before),
+     proplists:get_value(minor_gcs, After)}.
+build_width(Value, Width) -> <<Value:Width>>.
 run(K) -> go(K, 3000, [], 0).
 go(_K, 0, L, Acc) -> {Acc, length(L)};
 go(K, N, L, Acc) ->
@@ -110,5 +117,22 @@ fn bs_create_bin_helpers_reserve_the_alloc_words() {
         .lines()
         .find_map(|line| line.strip_prefix("RESULT:"))
         .expect("child prints the result");
+    similar_asserts::assert_eq!(actual, expected);
+}
+
+#[test]
+fn bs_create_bin_checks_incoming_binary_vheap_words() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    let expr = r#"
+        begin
+            Parent = self(),
+            spawn_opt(fun() -> Parent ! {result, bs_create_bin_alloc:allocation(4194304)} end,
+                      [{min_heap_size, 5000}, {min_bin_vheap_size, 1}]),
+            receive {result, Value} -> Value end
+        end
+    "#;
+    let expected = crate::common::erl_once(MODULE, SOURCE, expr).expect("OTP allocation result");
+    let actual = crate::common::arinsal_once(MODULE, &beam, expr);
     similar_asserts::assert_eq!(actual, expected);
 }

@@ -4,13 +4,12 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::Event;
-use crate::Process;
 use crate::proc_ref::raw::MsgqLock;
 use crate::process_lock::ERTS_PROC_LOCK_MSGQ;
 use crate::sig_queue::OwnedSignal;
 use crate::thr_progress::raw as thr_progress_raw;
-use arinsal_term::erl_proc_sig_queue::ErtsSignalInQueue;
+use crate::{ErtsProcLocks, Event, ProcRef, Process};
+use arinsal_term::erl_proc_sig_queue::{ErtsSignalInQueue, ErtsSignalRun};
 
 mod msgq_lock;
 use arinsal_term::erl_proc_sig_queue::{
@@ -59,6 +58,37 @@ pub(crate) struct Fetched {
     pub(crate) notify: SigNotify,
 }
 
+impl ProcRef {
+    /// Publish a linked run in the sender's buffer and notify the receiver.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10261
+    // (erts_proc_sig_queue_try_enqueue_to_buffer), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn erts_proc_sig_queue_try_enqueue_to_buffer(
+        &self,
+        from: arinsal_term::Term,
+        locks: ErtsProcLocks,
+        run: &mut ErtsSignalRun<Event>,
+    ) -> bool {
+        if locks & ERTS_PROC_LOCK_MSGQ != 0 {
+            return false;
+        }
+        self.try_enqueue_buffer(
+            self.proc_state(),
+            || crate::signal_buffer_slot(from),
+            run,
+            |state, nonmsg, msgs| {
+                if nonmsg {
+                    let enable = if msgs { psflg::ACTIVE } else { 0 };
+                    self.erts_proc_notify_new_sig(state, enable);
+                } else {
+                    self.erts_proc_notify_new_message(locks);
+                }
+            },
+        )
+        .is_some()
+    }
+}
+
 impl Process {
     /// Set `ERTS_PSFLG_SIG_Q` while the receiver's middle signal queue holds unhandled
     /// signals, and clear it once that queue is empty.
@@ -77,6 +107,7 @@ impl Process {
 
 impl Process {
     /// The in-queue state bits for `count` signals, `nmsgs` of them non-message.
+    #[cfg(test)]
     fn in_queue_flags(count: usize, nmsgs: usize) -> u32 {
         let mut set = 0;
         if count > nmsgs {
@@ -86,29 +117,6 @@ impl Process {
             set |= psflg::NMSG_SIG_IN_Q;
         }
         set
-    }
-
-    /// Set the in-queue bits for `count` signals appended to the msgq queue, `nmsgs` of them
-    /// non-message; the caller holds the msgq lock. Returns the state word with the bits set.
-    ///
-    /// Like erts, the sender writes the state word only when a bit is missing: `state` is
-    /// read under the msgq lock and the bor runs only `if ((state & set_flags) != set_flags)`.
-    /// The in-queue bits are cleared only by a fetch under the msgq lock, so bits seen set here
-    /// belong to signals that fetch has not taken yet, and it takes this signal too. The
-    /// receiver clears ERTS_PSFLG_ACTIVE to wait under the same lock, after a fetch that found
-    /// nothing (beam_jit_wait_locked), and the sender notifies from the word it reads after
-    /// releasing the lock (erts_proc_notify_new_message): either the fetch takes this signal or
-    /// the sender sees the receiver inactive and schedules it.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:936-937 (enqueue_signals: conditional
-    // erts_atomic32_read_bor_nob) and erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message
-    // works from the state read), OTP-29.1.1.
-    fn enqueued_locked(p_state: &AtomicU32, count: usize, nmsgs: usize) -> u32 {
-        Self::enqueued_set_locked(p_state, Self::in_queue_flags(count, nmsgs))
-    }
-
-    /// [`Self::enqueued_locked`] with the in-queue bits `set` of the enqueued chain.
-    fn enqueued_set_locked(p_state: &AtomicU32, set: u32) -> u32 {
-        Self::set_enqueued_flags(p_state, p_state.load(Ordering::Relaxed), set)
     }
 
     // Port of erl_proc_sig_queue.c:936-937 (enqueue_signals).
@@ -265,155 +273,45 @@ impl Process {
             self.flush_buffers_locked(queue);
         }
         queue.push_back_node(signal);
-        Self::enqueued_locked(p_state, 1, nmsg);
+        Self::set_enqueued_flags(
+            p_state,
+            p_state.load(Ordering::Relaxed),
+            Self::in_queue_flags(1, nmsg),
+        );
     }
 
-    /// Publish a distribution message in its sender's buffer or directly after flushing.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
-    pub(crate) fn push_dist_message(
-        &self,
-        p_state: &AtomicU32,
-        from: arinsal_term::Term,
-        signal: OwnedSignal<Event>,
-    ) -> Option<u32> {
-        let signal = if !from.is_pid() && from.classify() == arinsal_term::TermKind::Pid {
-            match self.try_push_buffer(
-                p_state,
-                || crate::signal_buffer_slot(from),
-                signal,
-                None,
-                crate::sig_queue::InqField::NULL,
-                1,
-            ) {
-                Ok(state) => return Some(state),
-                Err((signal, None)) => signal,
-                Err((_, Some(_))) => unreachable!("one distribution message"),
-            }
-        } else {
-            signal
-        };
-        let mut msgq = self.lock_msgq();
-        let queue = self.sig_inq(&mut msgq);
-        let state = p_state.load(Ordering::Acquire);
-        if state & (psflg::EXITING | psflg::FREE) != 0 {
-            return None;
-        }
-        if state & psflg::OFF_HEAP_MSGQ != 0 {
-            self.maybe_install_buffers_locked(state);
-            self.flush_buffers_locked(queue);
-        }
-        queue.push_back_node(signal);
-        Some(Self::enqueued_locked(p_state, 1, 0))
-    }
-
-    /// Publish a signal node the sender allocated through its sender's parallel buffer when
-    /// buffering is enabled (erts enqueues the `ErtsMessage` the sender built). Gives the node
-    /// back once the receiver closed its queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10261 (erts_proc_sig_queue_try_enqueue_to_buffer)
-    // and :712 (enqueue_signals), OTP-29.1.1. The sender's buffer slot is hashed only when
-    // buffers are installed (erl_proc_sig_queue.c:10271-10288).
+    #[cfg(test)]
     pub(crate) fn push_routed_node(
         &self,
         p_state: &AtomicU32,
         slot: impl FnOnce() -> usize,
         signal: OwnedSignal<Event>,
     ) -> Result<u32, OwnedSignal<Event>> {
-        let num_msgs = usize::from(!non_message_signal(&signal));
-        self.push_routed_chain(p_state, slot, signal, None, num_msgs, false)
-            .map_err(|(signal, _)| signal)
-    }
-
-    /// Enqueue the run `first`, `last` of one sender: into its sender buffer when the buffers
-    /// are installed, else into the msgq queue under its lock. `proc_queue_signal` makes the run
-    /// of the signal it held for the receiver (`pending_signal`) and the new one, which one
-    /// enqueue keeps together. Gives the run back, in order, once the receiver closed its queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal: `first..last`,
-    // erts_proc_sig_queue_try_enqueue_to_buffer, erts_proc_sig_queue_lock,
-    // erts_proc_sig_queue_maybe_install_buffers, enqueue_signals), OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)] // The process state and the Erlang signal run stay separate.
-    pub(crate) fn push_routed_chain(
-        &self,
-        p_state: &AtomicU32,
-        slot: impl FnOnce() -> usize,
-        mut first: OwnedSignal<Event>,
-        mut last: Option<OwnedSignal<Event>>,
-        num_msgs: usize,
-        force_flush: bool,
-    ) -> Result<u32, (OwnedSignal<Event>, Option<OwnedSignal<Event>>)> {
-        let last_next = ErtsSignalInQueue::prepare_signal_run(&mut first, last.as_mut(), num_msgs);
-        let (first, last) = if force_flush {
-            (first, last)
-        } else {
-            match self.try_push_buffer(p_state, slot, first, last, last_next, num_msgs) {
-                Ok(state) => return Ok(state),
-                Err(chain) => chain,
-            }
-        };
+        let num_msgs = usize::from(signal.is_message());
+        let mut run = ErtsSignalRun::new(signal, num_msgs);
+        if let Some(state) = self.try_enqueue_buffer(p_state, slot, &mut run, |_, _, _| {}) {
+            return Ok(state);
+        }
         let mut msgq = self.lock_msgq();
-        let queue = self.sig_inq(&mut msgq);
         let state = p_state.load(Ordering::Relaxed);
-        // erl_message.c:414 (queue_messages) drops ordinary message runs for an
-        // exiting receiver. proc_queue_signal accepts control signals until FREE.
-        if num_msgs != 0 && state & psflg::EXITING != 0 {
-            return Err((first, last));
-        }
-        if !force_flush {
-            self.maybe_install_buffers_locked(state);
-        }
-        // erl_proc_sig_queue.c:896 (enqueue_signals) and erl_message.c:439
-        // (queue_messages): flush under MSGQ before appending to the main in-queue.
-        let free = state & psflg::FREE != 0;
-        if force_flush || (!free && state & psflg::OFF_HEAP_MSGQ != 0) {
-            self.flush_buffers_locked(queue);
-        }
-        let result = if free {
-            Err((first, last))
-        } else {
-            let set = if num_msgs == 1 && last.is_none() {
-                queue.link_message(first);
-                psflg::MSG_SIG_IN_Q
-            } else {
-                queue.enqueue_signals(first, last, last_next, num_msgs)
-            };
-            Ok(Self::set_enqueued_flags(p_state, state, set))
-        };
-        drop(msgq);
-        result
-    }
-
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10261 (erts_proc_sig_queue_try_enqueue_to_buffer),
-    // OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)] // The buffered enqueue takes the same signal run as MSGQ.
-    fn try_push_buffer(
-        &self,
-        p_state: &AtomicU32,
-        slot: impl FnOnce() -> usize,
-        first: OwnedSignal<Event>,
-        last: Option<OwnedSignal<Event>>,
-        last_next: crate::sig_queue::InqField,
-        num_msgs: usize,
-    ) -> Result<u32, (OwnedSignal<Event>, Option<OwnedSignal<Event>>)> {
-        let nonmsg = non_message_signal(&first);
-        let mut chain = Some((first, last));
-        self.try_enqueue_buffer(p_state, slot, num_msgs != 0, nonmsg, |queue| {
-            let (first, last) = chain.take().expect("chain is published once");
-            queue.enqueue_signals(first, last, last_next, num_msgs)
-        })
-        .ok_or_else(|| chain.expect("an unqueued chain is still owned"))
+        self.maybe_install_buffers_locked(state);
+        Ok(self.enqueue_signals(p_state, self.sig_inq(&mut msgq), &mut run, state))
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10261 (erts_proc_sig_queue_try_enqueue_to_buffer),
     // OTP-29.1.1. Callers with MSGQ held enqueue directly to the outer signal queue.
+    #[inline]
     fn try_enqueue_buffer(
         &self,
         p_state: &AtomicU32,
         slot: impl FnOnce() -> usize,
-        msgs: bool,
-        nonmsg: bool,
-        append: impl FnOnce(&mut ErtsSignalInQueue) -> u32,
+        run: &mut ErtsSignalRun<Event>,
+        notify: impl FnOnce(u32, bool, bool),
     ) -> Option<u32> {
         self.sig_inq_buffers()
             .with_reader(|buffers| {
+                let nonmsg = run.has_non_messages();
+                let msgs = run.num_msgs() != 0;
                 let slot = slot() % SIGNAL_BUFFER_COUNT;
                 let mut buffer = buffers.slots[slot].buffer.lock();
                 if buffer.alive == 0 {
@@ -455,7 +353,7 @@ impl Process {
                     break;
                 }
                 let state = p_state.load(Ordering::Relaxed);
-                let set = append(&mut buffer.queue);
+                let set = buffer.queue.enqueue_signals(run);
                 let state = Self::set_enqueued_flags(p_state, state, set);
                 buffer.enqueues += 1;
                 // proc_sig_queue_unlock_buffer.
@@ -468,62 +366,43 @@ impl Process {
                         ERTS_PROC_LOCK_MSGQ,
                     );
                 }
+                notify(state, nonmsg, msgs);
                 Some(state)
             })
             .flatten()
     }
 
-    /// Publish an already linked run. `msgq` is the MSGQ lock the caller holds
-    /// (`receiver_locks & ERTS_PROC_LOCK_MSGQ`): it stays held, as erts unlocks only a lock
-    /// it took itself (`locked_msgq`), so the caller notifies the receiver before it unlocks.
-    /// On success, return the process state and whether the run was buffered.
-    // Port of erts/emulator/beam/erl_message.c:372 (queue_messages) and
-    // erl_proc_sig_queue.c:1192-1240 (proc_queue_signal), OTP-29.1.1.
-    pub(crate) fn enqueue_signal_run<'p>(
-        &'p self,
+    /// Append to the outer queue with MSGQ held, after preserving sender order.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:826 (enqueue_signals), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn enqueue_signals(
+        &self,
         p_state: &AtomicU32,
-        from: arinsal_term::Term,
-        messages: &mut ErtsSignalInQueue,
-        num_msgs: usize,
-        msgq: Option<&mut MsgqLock<'p>>,
-    ) -> Option<(u32, bool)> {
-        let nonmsg = messages.has_non_messages();
-        let nmsgs = usize::from(nonmsg);
-        let set = Self::in_queue_flags(num_msgs + nmsgs, nmsgs);
-        if msgq.is_none()
-            && let Some(state) = self.try_enqueue_buffer(
-                p_state,
-                || crate::signal_buffer_slot(from),
-                num_msgs != 0,
-                nonmsg,
-                |queue| {
-                    queue.append(messages);
-                    set
-                },
-            )
-        {
-            return Some((state, true));
-        }
-        // `if (!(receiver_locks & ERTS_PROC_LOCK_MSGQ)) { erts_proc_sig_queue_lock(receiver);
-        // locked_msgq = 1; }`: only a lock taken here is released here.
-        let mut locked_msgq = None;
-        let msgq = match msgq {
-            Some(held) => held,
-            None => locked_msgq.insert(self.lock_msgq()),
-        };
-        let queue = self.sig_inq(msgq);
-        let state = p_state.load(Ordering::Relaxed);
-        if state & psflg::FREE != 0 || (num_msgs != 0 && state & psflg::EXITING != 0) {
-            return None;
-        }
-        self.maybe_install_buffers_locked(state);
+        queue: &mut ErtsSignalInQueue,
+        messages: &mut ErtsSignalRun<Event>,
+        state: u32,
+    ) -> u32 {
         if state & psflg::OFF_HEAP_MSGQ != 0 {
             self.flush_buffers_locked(queue);
         }
-        queue.append(messages);
-        let state = Self::set_enqueued_flags(p_state, state, set);
-        drop(locked_msgq);
-        Some((state, false))
+        let set = queue.enqueue_signals(messages);
+        Self::set_enqueued_flags(p_state, state, set)
+    }
+
+    /// Append one ordinary message to the outer queue with MSGQ held.
+    // Port of erts/emulator/beam/erl_message.h (LINK_MESSAGE), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn link_message(
+        &self,
+        queue: &mut ErtsSignalInQueue,
+        message: &mut ErtsSignalRun<Event>,
+        state: u32,
+    ) {
+        if state & psflg::OFF_HEAP_MSGQ != 0 {
+            self.flush_buffers_locked(queue);
+        }
+        queue.link_message(message);
+        Self::set_enqueued_flags(self.proc_state(), state, psflg::MSG_SIG_IN_Q);
     }
 
     /// Flush the per sender buffers into the queue and remove them, as a process whose message
@@ -562,7 +441,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10658 (erts_proc_sig_queue_maybe_install_buffers),
     // OTP-29.1.1: `state & ERTS_PSFLG_OFF_HEAP_MSGQ`; the counter limit is checked right after
     // the lock is taken, before the signal is enqueued.
-    fn maybe_install_buffers_locked(&self, state: u32) {
+    pub(crate) fn maybe_install_buffers_locked(&self, state: u32) {
         if state & psflg::OFF_HEAP_MSGQ != 0
             && !self.sig_inq_buffers().is_occupied()
             && self.sig_inq_contention_counter().load(Ordering::Relaxed)
@@ -647,7 +526,7 @@ impl Process {
             self.flush_buffers_locked(queue);
         }
         queue.append(&mut block);
-        Self::enqueued_set_locked(p_state, set);
+        Self::set_enqueued_flags(p_state, p_state.load(Ordering::Relaxed), set);
     }
 
     /// Keep MSGQ held for the BEAM wait instruction after a receive finds no work.

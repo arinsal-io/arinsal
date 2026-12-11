@@ -115,8 +115,10 @@ fn run(
         let options = if restart.is_none() {
             match arinsal_re::parse_options_term(args.get(2).copied().unwrap_or(Term::NIL)) {
                 Ok(options) => Some(options),
-                Err(TermError::SystemLimit) => return bif_system_limit(c_p),
-                Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
+                Err(TermError::SystemLimit) => return bif_system_limit(c_p).tagged_word(),
+                Err(_) => {
+                    return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word();
+                }
             }
         } else {
             None
@@ -140,6 +142,7 @@ fn run(
                 arinsal_re::Progress::Yield(restart) => {
                     crate::bif_traps::vbump_all_reds(p);
                     bif_trap_export(p, re_run_trap_export(), &[args[0], args[1], restart])
+                        .tagged_word()
                 }
             }
         }
@@ -150,9 +153,10 @@ fn run(
             p,
             re_urun_export(),
             &[args[0], args[1], args.get(2).copied().unwrap_or(Term::NIL)],
-        ),
+        )
+        .tagged_word(),
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Trap { pattern, options }) => {
-            bif_trap_export(p, re_grun_export(), &[args[0], pattern, options])
+            bif_trap_export(p, re_grun_export(), &[args[0], pattern, options]).tagged_word()
         }
     }
 }
@@ -161,8 +165,8 @@ fn run(
 #[inline(never)]
 fn term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
     match error {
-        TermError::SystemLimit => bif_system_limit(c_p),
-        _ => bif_badarg(c_p),
+        TermError::SystemLimit => bif_system_limit(c_p).tagged_word(),
+        _ => bif_badarg(c_p).tagged_word(),
     }
 }
 
@@ -239,11 +243,11 @@ fn compile(c_p: *mut ProcessHeader, _i: ErtsCodePtr, pattern: Term, options: Ter
     let p = &mut crate::CP::bif_p(c_p);
     let parsed_options = match arinsal_re::parse_options_term(options) {
         Ok(parsed_options) => parsed_options,
-        Err(TermError::SystemLimit) => return bif_system_limit(c_p),
-        Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
+        Err(TermError::SystemLimit) => return bif_system_limit(c_p).tagged_word(),
+        Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word(),
     };
     match arinsal_re::compile_traps_to_ucompile(pattern, &parsed_options) {
-        Ok(true) => bif_trap_export(p, re_ucompile_export(), &[pattern, options]),
+        Ok(true) => bif_trap_export(p, re_ucompile_export(), &[pattern, options]).tagged_word(),
         Ok(false) => {
             let mut heap = ProcessHeapHandle(p.heap_mut());
             match arinsal_re::compile(&mut heap, &[pattern, options], parsed_options) {
@@ -251,6 +255,6 @@ fn compile(c_p: *mut ProcessHeader, _i: ErtsCodePtr, pattern: Term, options: Ter
                 Err(error) => term_error(c_p, error),
             }
         }
-        Err(_) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
+        Err(_) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word(),
     }
 }

@@ -68,7 +68,7 @@ pub(crate) extern "C" fn getenv_1(
     let Some(key) =
         crate::erl_osenv::convert_to_native(crate::bif_table::bif_args::<1>(reg)[0], true)
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(match env.get(&key) {
         Some(value) => {
@@ -91,7 +91,7 @@ pub(crate) extern "C" fn putenv_2(
         crate::erl_osenv::convert_to_native(key, true),
         crate::erl_osenv::convert_to_native(value, false),
     ) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     env.put(&key, &value);
     crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
@@ -108,7 +108,7 @@ pub(crate) extern "C" fn unsetenv_1(
     let Some(key) =
         crate::erl_osenv::convert_to_native(crate::bif_table::bif_args::<1>(reg)[0], true)
     else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     env.unset(&key);
     crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
@@ -126,15 +126,12 @@ pub(crate) extern "C" fn set_signal_2(
         && action != Term::atom(atoms::DEFAULT)
         && action != Term::atom(atoms::HANDLE)
     {
-        return crate::native_hooks::from_raw(bif_badarg_with_cause(
-            c_p,
-            Term::atom(atoms::BADOPT),
-        ));
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     }
     crate::native_hooks::from_raw(if crate::sys_signals::erts_set_signal(signal, action) {
         Term::atom(atoms::OK).word()
     } else {
-        bif_badarg(c_p)
+        bif_badarg(c_p).tagged_word()
     })
 }
 

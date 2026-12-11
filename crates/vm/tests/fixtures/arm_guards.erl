@@ -1,7 +1,7 @@
 %% OTP-29.1.1 jit/arm/instr_common.cpp, instr_map.cpp and instr_select.cpp.
 -module(arm_guards).
 -export([run/0, types/1, map_fields/2, map_size_guard/1, sizes/1, tuple_guard/1,
-         shape/1, selects/1, guards/2, arithmetic/2, boolean/2]).
+         shape/1, selects/1, guards/2, arithmetic/2, boolean/2, live_length/5]).
 
 number(X) when is_number(X) -> yes;
 number(_) -> no.
@@ -36,6 +36,13 @@ sparse_select(aa) -> two;
 sparse_select(yy) -> three;
 sparse_select(bb) -> four;
 sparse_select(cc) -> five;
+sparse_select(xx) -> nine;
+sparse_select(dd) -> ten;
+sparse_select(ww) -> eleven;
+sparse_select(ee) -> twelve;
+sparse_select(vv) -> thirteen;
+sparse_select(ff) -> fourteen;
+sparse_select(uu) -> fifteen;
 sparse_select(-100) -> six;
 sparse_select(-2) -> seven;
 sparse_select(9999) -> eight;
@@ -92,6 +99,7 @@ guard_arith(A,B) when A+B > 5, A-B > 0, A*B > 0, A div B > 0,
                       A bxor B >= 0, A bsl B > 0, A bsr B >= 0 -> pass;
 guard_arith(_,_) -> fail.
 live_plus(A,B,C,D,E,F) -> {A+B,A,B,C,D,E,F}.
+live_length(A,B,C,D,E) -> {length(A),A,B,C,D,E}.
 bad_guard_bifs(X) ->
     [error_result(F) || F <- [fun() -> hd(X) end, fun() -> tl(X) end,
                              fun() -> node(X) end, fun() -> tuple_size(X) end,
@@ -112,7 +120,7 @@ run() ->
     Large = maps:merge(maps:from_list([{I,I} || I <- lists:seq(8,80)]), Small),
     {Types, [tuple_guard(E) || E <- [{tag,3},{other,4},{a,b,c},<<>>]],
      [shape(E) || E <- [{c,3},{c,3.0},[1,c],[1,c|a],<<>>,<<0>>,#{},#{a=>b},1,1.0,alpha]],
-     [selects(E) || E <- [a,b,c,zz,aa,yy,bb,cc,0,-2,-100,9999,7,13,14,0.0]],
+     [selects(E) || E <- [a,b,c,zz,aa,yy,bb,cc,xx,dd,ww,ee,vv,ff,uu,0,-2,-100,9999,7,13,14,0.0]],
      {map_fields(7,Small), map_fields(80,Large), map_fields(8,Small), map_fields(7,#{}),
       map_size_guard(Small), map_size_guard(42), sizes(<<1:7>>)},
      [boolean(A,B) || A <- [true,false], B <- [true,false]],
@@ -125,5 +133,7 @@ run() ->
                              (1 bsl 80) + 1,#{},<<>>,atom]],
      [guard_arith(A,B) || {A,B} <- [{7,3}, {1 bsl 80,3}, {7,0}, {7,bad}, {bad,3}]],
      live_plus(1 bsl 80, 5, third, fourth, fifth, sixth),
+     live_length([1,2,3], second, third, fourth, fifth),
+     error_result(fun() -> live_length([1|2], second, third, fourth, fifth) end),
      arithmetic(1 bsl 80, 7), bad_guard_bifs(bad),
      [cursor(E) || E <- [<<1:3,0:1,2:2>>, <<1:3,1:1,5:4>>, <<0:1>>]]}.

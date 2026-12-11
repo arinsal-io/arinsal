@@ -5,13 +5,13 @@ use crate::bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 use crate::raw::estack::{ErtsEStack, read_size_word};
 use crate::raw::with_bignum_digits;
 use crate::raw::{
-    Cons, WStackDefault, WordStack, boxed_header, boxed_word, eq_array_words,
-    eq_boxed_payload_words, eq_map_arrays, fun_view, hashmap_iterator_init, hashmap_iterator_next,
+    BinRef, Cons, Tuple, WStackDefault, WordStack, boxed_header, boxed_word, eq_array_words,
+    eq_map_arrays, fun_view, hashmap_iterator_init, hashmap_iterator_next, heap_children,
     record_view,
 };
 use crate::stack::{EStack, WStack};
 use crate::{
-    ARITY, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Identity, MAP,
+    ARITY, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Header, Identity, MAP,
     NEG_BIG, POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
 };
 use std::mem::MaybeUninit;
@@ -216,108 +216,23 @@ fn big_float_cmp(big: Term, f: f64) -> isize {
 // OTP-29.1.1, as the length-then-bits order of erts_cmp_compound's bitstring case. The offsets
 // belong to the compared bitstrings, including SUB_BITS views over a byte-aligned literal or
 // reference binary.
-fn bits_cmp(a: Term, b: Term, eq_only: bool) -> isize {
-    // SAFETY: comparison requires both owning heaps to remain live.
-    let a = unsafe { a.binary_ref().unwrap() };
-    // SAFETY: comparison requires both owning heaps to remain live.
-    let b = unsafe { b.binary_ref().unwrap() };
+fn bits_cmp(a: BinRef<'_>, b: BinRef<'_>, eq_only: bool) -> isize {
     let length_order = sign3(a.bit_len(), b.bit_len());
     if eq_only && length_order != 0 {
         return length_order;
     }
     let common_bits = a.bit_len().min(b.bit_len());
-    let (a_start, b_start) = (a.start_bit(), b.start_bit());
-    if (a_start | b_start | common_bits).is_multiple_of(8) {
-        let a_bytes = &a.bytes()[a_start / 8..][..common_bits / 8];
-        let b_bytes = &b.bytes()[b_start / 8..][..common_bits / 8];
-        // The slice order is `sys_memcmp`: its Ordering is the memcmp sign (-1/0/1).
-        let order = a_bytes.cmp(b_bytes);
-        if order.is_ne() {
-            return order as isize;
-        }
-    } else {
-        for i in 0..common_bits {
-            let a_bit = (a.bytes()[(a_start + i) / 8] >> (7 - (a_start + i) % 8)) & 1;
-            let b_bit = (b.bytes()[(b_start + i) / 8] >> (7 - (b_start + i) % 8)) & 1;
-            if a_bit != b_bit {
-                return sign3(a_bit, b_bit);
-            }
-        }
+    let order = crate::raw::erts_cmp_bits(a, b, common_bits);
+    if order != 0 {
+        return order;
     }
     length_order
 }
 /// Bitstring equality: the sizes first, then the bits.
 // Port of erts/emulator/beam/utils.c (eq: HEAP_BITS_SUBTAG / SUB_BITS_SUBTAG, `a_size == b_size`
 // before `erts_cmp_bits`) and erl_bits.h (erts_cmp_bits), OTP-29.1.1.
-fn bits_eq(a: Term, b: Term) -> bool {
-    // SAFETY: comparison requires both owning heaps to remain live.
-    let (a_ref, b_ref) = unsafe { (a.binary_ref().unwrap(), b.binary_ref().unwrap()) };
-    let size = a_ref.bit_len();
-    if size != b_ref.bit_len() {
-        return false;
-    }
-    let (a_start, b_start) = (a_ref.start_bit(), b_ref.start_bit());
-    if (a_start | b_start | size).is_multiple_of(8) {
-        return a_ref.bytes()[a_start / 8..][..size / 8]
-            == b_ref.bytes()[b_start / 8..][..size / 8];
-    }
-    bits_cmp(a, b, true) == 0
-}
-pub(crate) struct Children {
-    ptr: *const u64,
-    next: usize,
-    end: usize,
-}
-impl Iterator for Children {
-    type Item = Term;
-    #[inline]
-    fn next(&mut self) -> Option<Term> {
-        if self.next == self.end {
-            return None;
-        }
-        // SAFETY: children() derives this range from a live, initialized term.
-        let child = unsafe { Term(*self.ptr.add(self.next)) };
-        self.next += 1;
-        Some(child)
-    }
-}
-pub(crate) fn children(term: Term) -> Children {
-    if term.bits() & 3 == 1 {
-        return Children {
-            // SAFETY: the caller keeps the cons cell live.
-            ptr: unsafe { term.raw_ptr() },
-            next: 0,
-            end: 2,
-        };
-    }
-    if let Some(header) = term.header() {
-        let header = crate::Header::from_bits(header);
-        // SAFETY: the caller keeps the boxed object live and initialized.
-        let ptr = unsafe { term.raw_ptr() };
-        if header.thing_subtag() == crate::MAP {
-            // Port of erts/emulator/beam/copy.c:88 (`size_object_x`), OTP-29.1.1.
-            // Map children are laid out directly after the raw node header fields.
-            // SAFETY: `ptr` points to a live, initialized map object.
-            let end = unsafe { crate::hamt::boxed_object_words(header, ptr) };
-            return Children {
-                ptr,
-                next: crate::hamt::child_range(header, end).start,
-                end,
-            };
-        }
-        // SAFETY: the header determines initialized term-bearing slots.
-        let range = unsafe { crate::hamt::boxed_term_range(header, ptr) };
-        return Children {
-            ptr,
-            next: range.start,
-            end: range.end,
-        };
-    }
-    Children {
-        ptr: std::ptr::null(),
-        next: 0,
-        end: 0,
-    }
+fn bits_eq(a: BinRef<'_>, b: BinRef<'_>) -> bool {
+    a.bit_len() == b.bit_len() && crate::raw::erts_cmp_bits(a, b, a.bit_len()) == 0
 }
 
 /// Whether `needle` occurs anywhere in the heap terms reachable from `root`.
@@ -333,7 +248,7 @@ pub fn term_contains(root: Term, needle: Term) -> bool {
         if term.classify() == crate::TermKind::Ref && exact_eq(term, needle) {
             return true;
         }
-        work.extend(children(term));
+        work.extend(heap_children(&term).iter().copied().map(Term));
     }
     false
 }
@@ -682,19 +597,12 @@ pub fn cmp_exact(a: Term, b: Term) -> isize {
 // erts scans equal tuple fields and resolves atom/small pairs before scheduling a continuation.
 #[inline]
 fn cmp_tuple_immediates(a: Term, b: Term) -> Option<isize> {
-    if a.classify() != TermKind::Tuple || b.classify() != TermKind::Tuple {
-        return None;
-    }
-    // SAFETY: callers retain both tuple terms and their owning heaps for this comparison.
-    let (left, right) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
-    let size = sign3(left.len(), right.len());
+    let (left, right) = (Tuple::try_from(a).ok()?, Tuple::try_from(b).ok()?);
+    let size = sign3(left.arity(), right.arity());
     if size != 0 {
         return Some(size);
     }
-    for index in 0..left.len() {
-        let (Some(a), Some(b)) = (left.get(index), right.get(index)) else {
-            unreachable!("tuple arity bounds its elements");
-        };
+    for (a, b) in left.elements().zip(right.elements()) {
         if a == b {
             continue;
         }
@@ -763,10 +671,8 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
             if b.bits() & 3 != 1 {
                 resolve_order!(TermKind::List as isize - b.classify() as isize);
             }
-            // SAFETY: both list cells remain live on their owning heaps for this comparison.
-            let (left_head, left_tail) = unsafe { a.cons_ref().unwrap() };
-            // SAFETY: both list cells remain live on their owning heaps for this comparison.
-            let (right_head, right_tail) = unsafe { b.cons_ref().unwrap() };
+            let (left_head, left_tail) = Cons::from_list(a).pair();
+            let (right_head, right_tail) = Cons::from_list(b).pair();
             if left_head != right_head {
                 pending
                     .work
@@ -787,13 +693,13 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
         if let Some(header) = a.header()
             && header & 63 == ARITY
         {
-            if b.header().is_none_or(|other| other & 63 != ARITY) {
+            let Some(b_header) = b.header().filter(|other| other & 63 == ARITY) else {
                 resolve_order!(TermKind::Tuple as isize - b.classify() as isize);
-            }
-            // SAFETY: both tuple payloads remain live on their owning heaps.
-            let (av, bv) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
+            };
+            let av = Tuple::from_header(a, Header::from_bits(header));
+            let bv = Tuple::from_header(b, Header::from_bits(b_header));
             // The arity word is the tuple length; erts compares it before walking elements.
-            let arity_order = sign3(av.len(), bv.len());
+            let arity_order = sign3(av.arity(), bv.arity());
             if arity_order != 0 {
                 resolve_order!(arity_order);
             }
@@ -802,7 +708,7 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
                 Ok(None) => resolve_order!(0),
                 Ok(Some((index, left_term, right_term))) => {
                     let next = index + 1;
-                    if next < av.len() {
+                    if next < av.arity() {
                         pending.push_array(&av.words()[next..], &bv.words()[next..]);
                     }
                     a = left_term;
@@ -852,12 +758,14 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
             }
             TermKind::List => unreachable!("list terms use the primary-tag fast path"),
             TermKind::Tuple => unreachable!("tuples use the primary-tag path"),
-            TermKind::Bitstring => bits_cmp(a, b, eq_only),
+            TermKind::Bitstring => bits_cmp(
+                BinRef::try_from(a).expect("a bitstring"),
+                BinRef::try_from(b).expect("a bitstring"),
+                eq_only,
+            ),
             TermKind::Record => {
-                // SAFETY: both record definitions and instances remain live.
-                let av = unsafe { a.record_ref().unwrap() };
-                // SAFETY: both record definitions and instances remain live.
-                let bv = unsafe { b.record_ref().unwrap() };
+                let av = record_view(a).unwrap();
+                let bv = record_view(b).unwrap();
                 let atoms = global_atoms();
                 let mut c = atoms.cmp_atoms(av.module(), bv.module());
                 if c == 0 {
@@ -897,10 +805,8 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
                 0
             }
             TermKind::Fun => {
-                // SAFETY: both owning heaps retain their fun entries.
-                let av = unsafe { a.fun_ref().unwrap() };
-                // SAFETY: both owning heaps retain their fun entries.
-                let bv = unsafe { b.fun_ref().unwrap() };
+                let av = fun_view(a).unwrap();
+                let bv = fun_view(b).unwrap();
                 match (av, bv) {
                     (
                         FunRef::Local {
@@ -1075,7 +981,9 @@ impl CmpStack {
             return;
         }
         if *exact {
-            let (left, right) = eq_map_arrays(left_map, right_map).expect("equal-sized flatmaps");
+            let header = Header::from_bits(crate::MAP_HEADER_FLATMAP);
+            let (left, right) =
+                eq_map_arrays(left_map, right_map, header).expect("equal-sized flatmaps");
             self.push_array(left, right);
             return;
         }
@@ -1632,16 +1540,6 @@ fn both_immed(a: Term, b: Term) -> bool {
     Term(a.0 & b.0).is_immed()
 }
 
-fn exact_eq_mixed_map_layouts(left: Term, right: Term) -> Option<Vec<(Term, Term)>> {
-    let mut values = Vec::with_capacity(crate::hamt::len(left));
-    for (key, value) in crate::hamt::PairIter::new(left) {
-        let (_, right_value) = crate::hamt::PairIter::new(right)
-            .find(|(right_key, _)| cmp_compound(key, *right_key, true, true) == 0)?;
-        values.push((value, right_value));
-    }
-    Some(values)
-}
-
 /// What `term_array:` of `eq` decided about a pair of equally long arrays.
 enum EqScan {
     /// Every element is the same word: `goto pop_next`.
@@ -1755,8 +1653,15 @@ fn eq(a: Term, b: Term) -> bool {
                             if len == 0 {
                                 break 'ne;
                             }
-                            let (left, right) = eq_boxed_payload_words(a, b, len);
-                            match eq_term_array(left, right, &mut pending, &mut default_slot) {
+                            let header = Header::from_bits(hdr);
+                            let left = Tuple::from_header(a, header);
+                            let right = Tuple::from_header(b, header);
+                            match eq_term_array(
+                                left.words(),
+                                right.words(),
+                                &mut pending,
+                                &mut default_slot,
+                            ) {
                                 EqScan::Equal => break 'ne,
                                 EqScan::NotEqual => return false,
                                 EqScan::Next(x, y) => {
@@ -1823,9 +1728,10 @@ fn eq(a: Term, b: Term) -> bool {
                             if boxed_header(b) != Some(hdr) {
                                 return false;
                             }
-                            let words = (hdr >> 6) as usize;
-                            let (left, right) = eq_boxed_payload_words(a, b, words);
-                            if left != right {
+                            let header = Header::from_bits(hdr);
+                            let left = crate::raw::bignum_from_header(a, header);
+                            let right = crate::raw::bignum_from_header(b, header);
+                            if left.digits() != right.digits() {
                                 return false;
                             }
                         }
@@ -1840,35 +1746,19 @@ fn eq(a: Term, b: Term) -> bool {
                             let Some(bh) = boxed_header(b) else {
                                 return false;
                             };
-                            if !matches!(bh & 63, HEAP_BITS | SUB_BITS) || !bits_eq(a, b) {
+                            if !matches!(bh & 63, HEAP_BITS | SUB_BITS)
+                                || !bits_eq(BinRef::from_header(a, hdr), BinRef::from_header(b, bh))
+                            {
                                 return false;
                             }
                         }
                         MAP => {
-                            let Some(bh) = boxed_header(b) else {
-                                return false;
-                            };
-                            if bh & 63 != MAP {
+                            // Port of erts/emulator/beam/utils.c (eq, MAP_SUBTAG), OTP-29.1.1.
+                            if boxed_header(b) != Some(hdr) {
                                 return false;
                             }
-                            if (a.is_flatmap() && b.is_hashmap_head())
-                                || (a.is_hashmap_head() && b.is_flatmap())
-                            {
-                                if crate::hamt::len(a) != crate::hamt::len(b) {
-                                    return false;
-                                }
-                                let Some(values) = exact_eq_mixed_map_layouts(a, b) else {
-                                    return false;
-                                };
-                                if !values.is_empty() {
-                                    let stack = eq_wstack(&mut pending, &mut default_slot);
-                                    for (left_value, right_value) in values {
-                                        stack.push2(right_value.bits(), left_value.bits());
-                                    }
-                                }
-                                break 'ne;
-                            }
-                            let Some((left, right)) = eq_map_arrays(a, b) else {
+                            let Some((left, right)) = eq_map_arrays(a, b, Header::from_bits(hdr))
+                            else {
                                 return false;
                             };
                             match eq_term_array(left, right, &mut pending, &mut default_slot) {
@@ -1885,28 +1775,18 @@ fn eq(a: Term, b: Term) -> bool {
                             if boxed_header(b) != Some(hdr) {
                                 return false;
                             }
-                            let (Some(av), Some(bv)) = (record_view(a), record_view(b)) else {
-                                return false;
-                            };
-                            if av.module() != bv.module()
-                                || av.name() != bv.name()
-                                || av.is_exported() != bv.is_exported()
-                                || av.len() != bv.len()
-                            {
-                                return false;
-                            }
-                            if !av.is_empty() {
-                                let stack = eq_wstack(&mut pending, &mut default_slot);
-                                for i in 0..av.len() {
-                                    let (ai, bi) =
-                                        (av.sorted_index(i).unwrap(), bv.sorted_index(i).unwrap());
-                                    if av.key(ai).unwrap() != bv.key(bi).unwrap() {
-                                        return false;
-                                    }
-                                    stack.push2(
-                                        bv.value(bi).unwrap().bits(),
-                                        av.value(ai).unwrap().bits(),
-                                    );
+                            // Port of utils.c (eq, RECORD_SUBTAG): scan the definition
+                            // term followed by the fields in instance storage order.
+                            let arity = Header::from_bits(hdr).arityval();
+                            let left = crate::raw::boxed_words_at(a, 1, arity);
+                            let right = crate::raw::boxed_words_at(b, 1, arity);
+                            match eq_term_array(left, right, &mut pending, &mut default_slot) {
+                                EqScan::Equal => break 'ne,
+                                EqScan::NotEqual => return false,
+                                EqScan::Next(x, y) => {
+                                    a = x;
+                                    b = y;
+                                    continue 'ne;
                                 }
                             }
                         }
@@ -1917,9 +1797,8 @@ fn eq(a: Term, b: Term) -> bool {
                             if bh & 63 != FUN {
                                 return false;
                             }
-                            let (Some(av), Some(bv)) = (fun_view(a), fun_view(b)) else {
-                                return false;
-                            };
+                            let av = crate::fun::fun_from_header(a, hdr);
+                            let bv = crate::fun::fun_from_header(b, bh);
                             match (av, bv) {
                                 (
                                     FunRef::Local {

@@ -651,7 +651,7 @@ fn dsig_send_phase_send(
     }
     drop(entry);
     if let Some(pid) = notify_proc {
-        super::notify_dist_data(pid);
+        super::notify_dist_data(c_p.as_deref(), pid);
     }
     let Some(p) = c_p else {
         debug_assert!(ctx.obufs.is_empty());

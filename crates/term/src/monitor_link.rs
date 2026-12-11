@@ -25,12 +25,17 @@ use arinsal_term::message::{OwnedSignal, sigtag};
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
-use std::mem::{ManuallyDrop, offset_of};
+use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
+#[allow(unsafe_code)]
 pub mod raw;
 pub use raw::queued_monitor_origin;
+use raw::{
+    elink_release, list_links, node_flags, node_key, node_to_main, set_black, set_color, set_left,
+    set_node_flags, set_parent, set_red, set_right, tree_links,
+};
 
 type NodePtr = NonNull<MonLnkNode>;
 
@@ -260,73 +265,12 @@ mod sealed {
     impl NodeHandle for super::Link {}
 }
 
-/// Read a node's key through its key offset (`ml_get_key`).
-fn node_key<K: Copy>(node: NodePtr) -> K {
-    // SAFETY: `node` points to a live node inside the allocation it was created in, with the
-    // full provenance of that allocation; `key_offset` was set at creation to the distance from
-    // the node to a `u64` key in the same allocation that is never written after creation.
-    unsafe {
-        let key_offset = (*node.as_ptr()).key_offset as usize;
-        node.as_ptr()
-            .cast::<u8>()
-            .add(key_offset)
-            .cast::<K>()
-            .read()
-    }
-}
-
-fn node_flags(node: NodePtr) -> u32 {
-    // SAFETY: `node` is live and only the process that owns it reads or writes its flags.
-    unsafe { (*node.as_ptr()).flags }
-}
-
-/// `ml->flags = flags` as one 32-bit store, the width gcc gives every erts
-/// `ml->flags |= / &= ERTS_ML_FLG_*` (`orl $0x100,0x2c(..)` in erts_monitor_tree_insert). LLVM
-/// otherwise narrows the read-modify-write to the one byte that changes (`orb $0x1,0x2d(..)`),
-/// and the next 32-bit `flags` read of the same node (insert then demonitor in one signal batch)
-/// cannot forward from it and stalls until the byte store retires.
-// Port of erts/emulator/beam/erl_monitor_link.h:668,692 (erts_ml_dl_list_insert__,
-// erts_ml_dl_list_delete__: `ml->flags |= / &= ~ERTS_ML_FLG_IN_TABLE`), OTP-29.1.1.
-fn set_node_flags(node: NodePtr, flags: u32) {
-    // SAFETY: as in `node_flags`; the caller holds exclusive access to the node.
-    unsafe { (&raw mut (*node.as_ptr()).flags).write_volatile(flags) }
-}
-
 fn node_other(node: NodePtr) -> Term {
     raw::other_item(node)
 }
 
-/// The containing structure of a node (`erts_ml_node_to_main_struct__`).
-fn node_to_main(node: NodePtr) -> NonNull<u8> {
-    // SAFETY: `offset` is the distance from the start of the containing allocation to the node,
-    // set at creation, and `node` carries that allocation's provenance.
-    unsafe {
-        let offset = (*node.as_ptr()).offset as usize;
-        NonNull::new_unchecked(node.as_ptr().cast::<u8>().sub(offset))
-    }
-}
-
-// Tree link accessors (`ERTS_RBT_GET_*` / `ERTS_RBT_SET_*` of erl_monitor_link.c). Every node
-// passed here is in the tree the caller holds exclusively, so its links are the tree links.
-
-fn tree_links(node: NodePtr) -> TreeLinks {
-    // SAFETY: see the comment above the tree link accessors.
-    unsafe { (*node.as_ptr()).node.tree }
-}
-
-fn tree_links_mut<'a>(node: NodePtr) -> &'a mut TreeLinks {
-    // SAFETY: see the comment above the tree link accessors; no other reference to these links
-    // is alive while the tree operation that holds the returned one runs.
-    unsafe { &mut (*node.as_ptr()).node.tree }
-}
-
 fn parent(node: NodePtr) -> Option<NodePtr> {
     NonNull::new((tree_links(node).parent & !RED) as *mut MonLnkNode)
-}
-
-fn set_parent(node: NodePtr, parent: Option<NodePtr>) {
-    let links = tree_links_mut(node);
-    links.parent = (links.parent & RED) | parent.map_or(0, |parent| parent.as_ptr() as usize);
 }
 
 fn left(node: NodePtr) -> Option<NodePtr> {
@@ -337,14 +281,6 @@ fn right(node: NodePtr) -> Option<NodePtr> {
     tree_links(node).right
 }
 
-fn set_left(node: NodePtr, child: Option<NodePtr>) {
-    tree_links_mut(node).left = child;
-}
-
-fn set_right(node: NodePtr, child: Option<NodePtr>) {
-    tree_links_mut(node).right = child;
-}
-
 fn is_red(node: NodePtr) -> bool {
     tree_links(node).parent & RED != 0
 }
@@ -353,21 +289,8 @@ fn is_black(node: Option<NodePtr>) -> bool {
     node.is_none_or(|node| !is_red(node))
 }
 
-fn set_red(node: NodePtr) {
-    tree_links_mut(node).parent |= RED;
-}
-
-fn set_black(node: NodePtr) {
-    tree_links_mut(node).parent &= !RED;
-}
-
 fn color(node: NodePtr) -> usize {
     tree_links(node).parent & RED
-}
-
-fn set_color(node: NodePtr, color: usize) {
-    let links = tree_links_mut(node);
-    links.parent = (links.parent & !RED) | color;
 }
 
 /// A red-black tree of monitor or link nodes (`ERTS_P_MONITORS`, `ERTS_P_LINKS`): the one
@@ -377,9 +300,6 @@ pub struct MonLnkTree<H: NodeHandle> {
     root: Option<NodePtr>,
     _handles: PhantomData<H>,
 }
-
-// SAFETY: the tree owns its nodes as the handles it took in did; it is as `Send` as they are.
-unsafe impl<H: NodeHandle + Send> Send for MonLnkTree<H> {}
 
 impl<H: NodeHandle> MonLnkTree<H> {
     /// An empty tree, as a static element's `ERTS_P_LINKS` / `ERTS_P_MONITORS` is NULL.
@@ -1026,12 +946,6 @@ pub struct MonitorList<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     _handles: PhantomData<Monitor<I, O, S>>,
 }
 
-// SAFETY: as for `MonLnkTree`, the list owns its nodes as the handles it took in did.
-unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
-    for MonitorList<I, O, S>
-{
-}
-
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Default for MonitorList<I, O, S> {
     fn default() -> Self {
         Self::new()
@@ -1044,16 +958,6 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for MonitorList<I, O, S> {
             drop(handle);
         }
     }
-}
-
-fn list_links(node: NodePtr) -> ListLinks {
-    // SAFETY: the node is in the list the caller holds exclusively, so its links are list links.
-    unsafe { (*node.as_ptr()).node.list }
-}
-
-fn list_links_mut<'a>(node: NodePtr) -> &'a mut ListLinks {
-    // SAFETY: as in `list_links`; no other reference to these links is alive meanwhile.
-    unsafe { &mut (*node.as_ptr()).node.list }
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
@@ -1086,8 +990,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
             Some(first) => {
                 let last = list_links(first).prev.expect("circular list");
                 raw::init_list_links(ml, first, last);
-                list_links_mut(first).prev = Some(ml);
-                list_links_mut(last).next = Some(ml);
+                raw::set_list_prev(first, ml);
+                raw::set_list_next(last, ml);
             }
         }
         set_node_flags(ml, node_flags(ml) | node_flag::IN_TABLE);
@@ -1107,8 +1011,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
             if self.first == Some(ml) {
                 self.first = Some(next);
             }
-            list_links_mut(prev).next = Some(next);
-            list_links_mut(next).prev = Some(prev);
+            raw::set_list_next(prev, next);
+            raw::set_list_prev(next, prev);
         }
         set_node_flags(ml, node_flags(ml) & !node_flag::IN_TABLE);
     }
@@ -1511,26 +1415,6 @@ impl UnlinkOp {
         OwnedSignal::host_node(header, sigtag::make_tag(op, ty, 0))
     }
 
-    /// The signal of a queued unlink operation of `tag` sent by `from`, made when it is taken
-    /// out for disposal; the operation is freed.
-    ///
-    /// # Safety
-    ///
-    /// `header` must point to the live allocation passed to [`Self::into_signal`] and must be taken
-    /// only once after its queue ownership ends.
-    pub unsafe fn take_host<I: MonitorDataPart, O: MonitorDataPart, S>(
-        tag: usize,
-        header: NonNull<u8>,
-    ) -> S
-    where
-        S: HalfSignal<I, O>,
-    {
-        let op = Self { op: header.cast() };
-        let (from, id) = op.fields();
-        drop(op);
-        S::from_unlink_signal(from, id, sigtag::op(tag) == sigtag::OP_UNLINK_ACK)
-    }
-
     /// `sizeof(ErtsSigUnlinkOp)`.
     pub const SIGNAL_BYTES: usize = std::mem::size_of::<UnlinkOpData>();
 
@@ -1555,19 +1439,6 @@ impl Drop for UnlinkOp {
             self.op.cast(),
         );
     }
-}
-
-// SAFETY: each half's node and the origin state are only touched through the one handle that
-// holds that half (a `Monitor`, a tree or list entry, or a queued signal), and the rest is atomics or the immutable `info`; so the data may be
-// shared between the two processes that hold its halves.
-unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Sync
-    for MonitorData<I, O, S>
-{
-}
-// SAFETY: as above; moving the data moves the `info` and origin state with it.
-unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
-    for MonitorData<I, O, S>
-{
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
@@ -1651,33 +1522,6 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
         arinsal_term::message::OwnedSignal::host_node(header, sigtag::make_tag(op, kind, 0))
     }
 
-    /// The signal of a half queued by [`MonitorData::half_signal`], made when it is taken out;
-    /// the half goes to the signal. A link allocation queued by [`MonitorData::link_signal`]
-    /// shares this path.
-    ///
-    /// # Safety
-    ///
-    /// `header` is the node of a half queued by `half_signal` or `link_signal` for this data
-    /// type with this `tag`, not used again.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming), OTP-29.1.1.
-    pub unsafe fn take_host<H>(tag: usize, header: NonNull<u8>) -> H
-    where
-        H: HalfSignal<I, O, S>,
-    {
-        let node = header.cast::<MonLnkNode>();
-        let op = sigtag::op(tag);
-        if op == sigtag::OP_LINK {
-            return H::from_link_signal(header);
-        }
-        H::from_half(
-            Monitor::from_node(ContainedNode {
-                node,
-                _handle: PhantomData,
-            }),
-            op == sigtag::OP_MONITOR_DOWN,
-        )
-    }
-
     /// `erts_link_size((ErtsLink *) sig)` for a link type, else `erts_monitor_size((ErtsMonitor
     /// *) sig)`: the half queued as its own signal node `header`, read in place.
     ///
@@ -1739,13 +1583,6 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for Monitor<I, O, S> {
     fn drop(&mut self) {
         raw::release_monitor::<I, O, S>(self.node, 1);
     }
-}
-
-// SAFETY: a half is moved between processes only as a whole; the data it shares with the other
-// half is `Sync` (see `MonitorData`).
-unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
-    for Monitor<I, O, S>
-{
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> NodeHandle for Monitor<I, O, S> {
@@ -3134,8 +2971,8 @@ fn dl_list_insert(first: &mut Option<NodePtr>, node: NodePtr) {
         Some(head) => {
             let last = list_links(head).prev.expect("circular list");
             raw::init_list_links(node, head, last);
-            list_links_mut(head).prev = Some(node);
-            list_links_mut(last).next = Some(node);
+            raw::set_list_prev(head, node);
+            raw::set_list_next(last, node);
         }
     }
 }
@@ -3151,8 +2988,8 @@ fn dl_list_delete(first: &mut Option<NodePtr>, node: NodePtr) {
         if *first == Some(node) {
             *first = Some(next);
         }
-        list_links_mut(prev).next = Some(next);
-        list_links_mut(next).prev = Some(prev);
+        raw::set_list_next(prev, next);
+        raw::set_list_prev(next, prev);
     }
 }
 
@@ -3165,12 +3002,14 @@ struct ELink {
     dist_half: MonLnkNode,
     /// `ld.refc`.
     reference_count: AtomicU32,
+    /// `ohhp`: off-heap chain for the external term in `heap`.
+    off_heap: usize,
     /// `dist`.
     dist: Option<MonLnkDistPtr>,
     /// `unlinking`.
     unlinking: u64,
     /// `heap`: the key of `proc_half`.
-    heap: arinsal_term::raw::InlineExternalPid,
+    heap: [MaybeUninit<u64>; raw::EXTERNAL_PID_HEAP_SIZE],
 }
 
 /// A link half owned by the process at one end, or by a dist entry (`ErtsLink`): one node of
@@ -3178,10 +3017,6 @@ struct ELink {
 pub struct Link {
     node: NodePtr,
 }
-
-// SAFETY: a link node holds plain data and is moved between processes only as a whole; the
-// two halves of an external link share only their atomic reference count and immutable data.
-unsafe impl Send for Link {}
 
 impl Drop for Link {
     /// `erts_link_release`.
@@ -3249,26 +3084,30 @@ impl Link {
         debug_assert!(kind == node_type::LINK_DIST_PROC || kind == node_type::LINK_DIST_PORT);
         debug_assert!(this.is_immed());
         let flags = node_flag::EXTENDED | kind;
-        let (proc_half, dist_half) = raw::alloc_external_link(ELink {
-            proc_half: MonLnkNode::new(
-                MonitorOther {
-                    item: Term::NON_VALUE,
-                },
-                offset_of!(ELink, proc_half),
-                offset_of!(MonLnkNode, other),
-                flags,
-            ),
-            dist_half: MonLnkNode::new(
-                MonitorOther { item: this },
-                offset_of!(ELink, dist_half),
-                offset_of!(MonLnkNode, other),
-                flags,
-            ),
-            reference_count: AtomicU32::new(2),
-            dist: None,
-            unlinking: 0,
-            heap: arinsal_term::raw::InlineExternalPid::copy_from(other),
-        });
+        let (proc_half, dist_half) = raw::alloc_external_link(
+            ELink {
+                proc_half: MonLnkNode::new(
+                    MonitorOther {
+                        item: Term::NON_VALUE,
+                    },
+                    offset_of!(ELink, proc_half),
+                    offset_of!(MonLnkNode, other),
+                    flags,
+                ),
+                dist_half: MonLnkNode::new(
+                    MonitorOther { item: this },
+                    offset_of!(ELink, dist_half),
+                    offset_of!(MonLnkNode, other),
+                    flags,
+                ),
+                reference_count: AtomicU32::new(2),
+                off_heap: 0,
+                dist: None,
+                unlinking: 0,
+                heap: [MaybeUninit::uninit(); raw::EXTERNAL_PID_HEAP_SIZE],
+            },
+            other,
+        );
         (Self { node: proc_half }, Self { node: dist_half })
     }
 
@@ -3308,18 +3147,21 @@ impl Link {
     }
 
     /// `erts_link_dist_delete(erts_link_to_other(lnk))` on the proc half of an external link:
-    /// whether the dist half left its connection's list now and the list's reference passes
-    /// to the caller. An uninserted half has no list owner.
-    pub fn dist_delete_other(&self) -> bool {
+    /// `1` when the dist half left its connection's list now (the list's reference passes to
+    /// the caller), `0` when the connection is dead or the half is not in its list, `-1` when
+    /// the link has no dist record (never inserted: the dist half's reference stayed with
+    /// the link).
+    // Port of erts/emulator/beam/erl_monitor_link.h (erts_link_dist_delete), OTP-29.1.1.
+    pub fn dist_delete_other(&self) -> i32 {
         let elink = elink_of(self.node).expect("dist delete of an external link");
-        // SAFETY: `dist` is written only before the dist half is published.
-        let dist = unsafe { (*elink.as_ptr()).dist.as_ref() };
-        let Some(dist) = dist else {
-            return false;
+        let Some(dist) = raw::elink_dist(elink) else {
+            return -1;
         };
-        // SAFETY: the dist half lives in the same allocation; this forms a field pointer.
-        let node =
-            unsafe { NonNull::new_unchecked(std::ptr::addr_of_mut!((*elink.as_ptr()).dist_half)) };
+        debug_assert_eq!(
+            node_flags(self.node) & node_flag::TYPE_MASK,
+            node_type::LINK_DIST_PROC
+        );
+        let node = raw::elink_dist_half(elink);
         let alive = dist.lock();
         let delete = alive.is_alive() && node_flags(node) & node_flag::IN_TABLE != 0;
         if delete {
@@ -3328,15 +3170,15 @@ impl Link {
                 set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
             });
         }
-        delete
+        i32::from(delete)
     }
 
-    /// Release the proc half of an external link after [`Link::dist_delete_other`]:
-    /// `erts_link_release_both` when the dist half's reference came along, else
-    /// `erts_link_release`.
-    pub fn release_external(self, other_deleted: bool) {
+    /// Release the proc half of an external link by the result of
+    /// [`Link::dist_delete_other`]: `if (erts_link_dist_delete(dlnk)) erts_link_release_both
+    /// else erts_link_release`.
+    pub fn release_external(self, dist_deleted: i32) {
         let node = self.into_node();
-        elink_release(node, if other_deleted { 2 } else { 1 });
+        elink_release(node, if dist_deleted != 0 { 2 } else { 1 });
     }
 
     pub fn view(&self) -> LinkRef<'_> {
@@ -3367,42 +3209,6 @@ impl Link {
             _handle: PhantomData,
         })
     }
-}
-
-/// Drop `count` owners of the external link holding `node` (`erts_link_release`,
-/// `erts_link_release_both`, `erts_link_destroy_elink__`).
-#[cold]
-#[inline(never)]
-fn elink_release(node: NodePtr, count: u32) {
-    let main = node_to_main(node).cast::<ELink>();
-    // SAFETY: an extended link node lives in an `ELink`; the caller owns `count` halves.
-    let old = unsafe { main.as_ref() }
-        .reference_count
-        .fetch_sub(count, AtomicOrdering::AcqRel);
-    debug_assert!(old >= count);
-    if old == count {
-        raw::free_external_link(main);
-    }
-}
-
-#[inline(always)]
-fn ilink_unlinking(node: NodePtr) -> *mut u64 {
-    if node_flags(node) & node_flag::EXTENDED != 0 {
-        return elink_unlinking(node);
-    }
-    let main = node_to_main(node).cast::<ILink>();
-    // SAFETY: unextended link nodes are created only by `Link::create` as the first field of
-    // a live `ILink`; this only forms a pointer to its `unlinking` field.
-    unsafe { std::ptr::addr_of_mut!((*main.as_ptr()).unlinking) }
-}
-
-/// `erts_link_to_elink(lnk)->unlinking`, off the local-link path.
-#[cold]
-#[inline(never)]
-fn elink_unlinking(node: NodePtr) -> *mut u64 {
-    let main = node_to_main(node).cast::<ELink>();
-    // SAFETY: extended link nodes live in an `ELink`; this only forms a field pointer.
-    unsafe { std::ptr::addr_of_mut!((*main.as_ptr()).unlinking) }
 }
 
 fn elink_of(node: NodePtr) -> Option<NonNull<ELink>> {
@@ -3436,24 +3242,13 @@ impl<'a> LinkRef<'a> {
         node_flags(self.node) & node_flag::PRIO_ML != 0
     }
 
-    pub fn unlinking(self) -> u64 {
-        // SAFETY: the view borrows the link, so the field is live and not written meanwhile.
-        unsafe { ilink_unlinking(self.node).read() }
-    }
-
     /// `erts_link_size(lnk)`: an internal link is one `ErtsLink`; an external link is its
     /// share of the `ErtsELink` block, the inline external pid included.
     // Port of erts/emulator/beam/erl_monitor_link.c:1589 (erts_link_size), OTP-29.1.1.
     pub fn size(self) -> usize {
         match elink_of(self.node) {
             None => std::mem::size_of::<MonLnkNode>(),
-            Some(elink) => {
-                // SAFETY: the view borrows the link, so its `ErtsELink` block is live.
-                let refc = unsafe { elink.as_ref() }
-                    .reference_count
-                    .load(AtomicOrdering::Relaxed);
-                std::mem::size_of::<ELink>() / refc as usize
-            }
+            Some(elink) => std::mem::size_of::<ELink>() / raw::elink_refc(elink) as usize,
         }
     }
 
@@ -3510,14 +3305,12 @@ impl<'a> LinkRef<'a> {
 
     /// The external pid of an external link (`erts_link_to_elink(lnk)->ld.proc.other.item`).
     pub fn external_pid(self) -> Option<Term> {
-        // SAFETY: the view borrows the link; its inline heap is never written after creation.
-        elink_of(self.node).map(|elink| unsafe { elink.as_ref() }.heap.term())
+        elink_of(self.node).map(raw::elink_pid)
     }
 
     /// The local pid of an external link (`ld.dist.other.item`).
     pub fn external_local(self) -> Option<Term> {
-        // SAFETY: as in `external_pid`.
-        elink_of(self.node).map(|elink| unsafe { elink.as_ref().dist_half.other.item })
+        elink_of(self.node).map(|elink| node_other(raw::elink_dist_half(elink)))
     }
 
     /// `erts_link_to_other(lnk, NULL)->other.item` of an external link half: the item of the
@@ -3526,12 +3319,6 @@ impl<'a> LinkRef<'a> {
     pub fn other_half_item(self) -> Term {
         let elink = elink_of(self.node).expect("ERTS_ML_FLG_EXTENDED link");
         node_other(raw::elink_other_half(elink, self.node))
-    }
-
-    /// `elnk->dist`: the connection or dead-dist record of an external link.
-    pub fn external_dist(self) -> Option<&'a MonLnkDist> {
-        // SAFETY: as in `external_pid`; `dist` is written only through a `LinkMut`.
-        elink_of(self.node).and_then(|elink| unsafe { (*elink.as_ptr()).dist.as_deref() })
     }
 }
 
@@ -3553,11 +3340,6 @@ impl LinkMut<'_> {
         let flags = node_flags(self.node) & !node_flag::PRIO_ML;
         let priority = if priority { node_flag::PRIO_ML } else { 0 };
         set_node_flags(self.node, flags | priority);
-    }
-
-    pub fn set_unlinking(&mut self, unlinking: u64) {
-        // SAFETY: the view borrows the link exclusively, so nothing else reads the field.
-        unsafe { ilink_unlinking(self.node).write(unlinking) }
     }
 
     /// Port of erts/emulator/beam/erl_monitor_link.c (erts_link_set_dead_dist), OTP-29.1.1.

@@ -13,6 +13,7 @@
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 
+#[allow(unsafe_code)]
 pub mod raw;
 
 pub use raw::{
@@ -64,6 +65,98 @@ pub fn value_of<'a, T: SignalHost>(node: NodePtr) -> Option<&'a T> {
 #[inline(always)]
 pub fn value_mut_of<'a, T: SignalHost>(node: NodePtr) -> Option<&'a mut T> {
     OwnedSignal::value_mut_of(node.cast())
+}
+
+/// The detached `first..last` range passed to `enqueue_signals`. The tail and
+/// last non-message links point into the owned nodes, so the range can move.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:826 (enqueue_signals), OTP-29.1.1.
+pub struct ErtsSignalRun<T: SignalHost> {
+    first: Option<NodePtr>,
+    last: InqField,
+    last_next: InqField,
+    num_msgs: usize,
+    host: std::marker::PhantomData<OwnedSignal<T>>,
+}
+
+impl<T: SignalHost> ErtsSignalRun<T> {
+    /// Begin a range with one message or control signal.
+    // Port of erl_message.c:500 (erts_queue_message) and erl_proc_sig_queue.c:1192
+    // (proc_queue_signal, first_last_done), OTP-29.1.1.
+    #[inline(always)]
+    pub fn new(mut signal: OwnedSignal<T>, num_msgs: usize) -> Self {
+        debug_assert_eq!(num_msgs, usize::from(signal.is_message()));
+        if num_msgs == 0 {
+            signal.clear_next();
+            Sig::set_specific(signal.raw_header().cast(), InqField::NULL);
+        }
+        let first = into_node(signal);
+        Self {
+            first: Some(first),
+            last: Sig::next_field(first),
+            last_next: InqField::NULL,
+            num_msgs,
+            host: std::marker::PhantomData,
+        }
+    }
+
+    /// Number of message signals in the range (`len`).
+    #[inline(always)]
+    pub fn num_msgs(&self) -> usize {
+        self.num_msgs
+    }
+
+    /// Whether the leading node is a non-message signal.
+    #[inline(always)]
+    pub fn has_non_messages(&self) -> bool {
+        sigtag::is_signal(Sig::tag(self.first.expect("nonempty signal range")))
+    }
+
+    /// Whether `last == &first->next`.
+    #[inline(always)]
+    pub fn is_single(&self) -> bool {
+        self.last == Sig::next_field(self.first.expect("nonempty signal range"))
+    }
+
+    /// Prepend a pending monitor or a trace-change signal to the range.
+    // Port of erl_message.c:463 (prepend_pending_sig_maybe) and
+    // erl_proc_sig_queue.c:1149 (proc_queue_signal), OTP-29.1.1.
+    #[inline]
+    pub fn prepend_non_message(&mut self, signal: OwnedSignal<T>) {
+        debug_assert!(non_message_signal(&signal));
+        let nonmsg = self.has_non_messages();
+        let signal = into_node(signal);
+        let next = Sig::next_field(signal);
+        Sig::store_next(next, self.first.replace(signal));
+        if nonmsg {
+            let successor = Sig::load_next(next).expect("prepended signal has a successor");
+            Sig::set_mlenoffs(successor, 0);
+            Sig::set_specific(signal, next);
+            if self.last_next.is_null() {
+                self.last_next = next;
+            }
+        } else {
+            Sig::set_specific(signal, InqField::NULL);
+        }
+        Sig::set_mlenoffs(signal, 0);
+    }
+
+    /// Unlink the first node of a range a receiver rejected.
+    pub fn pop_front(&mut self) -> Option<OwnedSignal<T>> {
+        let first = self.first?;
+        self.first = Sig::take_next(first);
+        Some(owned_signal(first))
+    }
+}
+
+impl<T: SignalHost> Drop for ErtsSignalRun<T> {
+    // Port of erts/emulator/beam/erl_message.c (erts_cleanup_messages), OTP-29.1.1.
+    fn drop(&mut self) {
+        let mut next = self.first.take();
+        while let Some(node) = next {
+            next = Sig::take_next(node);
+            drop(owned_signal::<T>(node));
+        }
+    }
 }
 
 /// An in-queue (`ErtsSignalInQueue`, also the queue of a sender buffer): `first`, `last`, the
@@ -166,20 +259,13 @@ impl ErtsSignalInQueue {
         value_mut_of(self.first_node()?)
     }
 
-    /// `*last = first; last = &last_node->next` in `enqueue_signals` and `LINK_MESSAGE`.
-    #[inline]
-    fn link_tail(&mut self, first: NodePtr, last: NodePtr) {
-        Sig::store_next(self.last, Some(first));
-        self.last = Sig::next_field(last);
-    }
-
     /// Link one ordinary message directly to the in-queue.
     // Port of erts/emulator/beam/erl_message.h (LINK_MESSAGE), OTP-29.1.1.
     #[inline]
-    pub fn link_message<T: SignalHost>(&mut self, message: OwnedSignal<T>) {
-        let node = into_node(message);
-        self.link_tail(node, node);
-        self.mlenoffs += 1;
+    pub fn link_message<T: SignalHost>(&mut self, message: &mut ErtsSignalRun<T>) {
+        debug_assert!(message.is_single() && message.num_msgs == 1);
+        let node = message.first.take().expect("one message");
+        self.link_node_run(node, message.last, 1);
     }
 
     /// Attach a detached message-only run. `first` owns the head and `last` is the final node's
@@ -201,57 +287,19 @@ impl ErtsSignalInQueue {
         self.mlenoffs += len as isize;
     }
 
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1141-1205 (proc_queue_signal)
-    // and erl_message.c:463-480 (prepend_pending_sig_maybe), OTP-29.1.1.
-    #[inline]
-    pub fn prepare_signal_run<T: SignalHost>(
-        first: &mut OwnedSignal<T>,
-        last: Option<&mut OwnedSignal<T>>,
-        num_msgs: usize,
-    ) -> InqField {
-        let Some(last) = last else {
-            if num_msgs == 0 {
-                first.clear_next();
-                Sig::set_specific(first.raw_header().cast(), InqField::NULL);
-            }
-            return InqField::NULL;
-        };
-        debug_assert!(non_message_signal(first));
-        last.clear_next();
-        let first = first.raw_header().cast();
-        let last = last.raw_header().cast();
-        let next = Sig::next_field(first);
-        Sig::store_next(next, Some(last));
-        if num_msgs == 0 {
-            Sig::set_mlenoffs(last, 0);
-            Sig::set_specific(last, InqField::NULL);
-            Sig::set_specific(first, next);
-            next
-        } else {
-            Sig::set_specific(first, InqField::NULL);
-            InqField::NULL
-        }
-    }
-
     /// Append a prepared sender run and return its in-queue state flags.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:826-975 (enqueue_signals), OTP-29.1.1.
     #[inline]
-    pub fn enqueue_signals<T: SignalHost>(
-        &mut self,
-        first: OwnedSignal<T>,
-        last: Option<OwnedSignal<T>>,
-        last_next: InqField,
-        num_msgs: usize,
-    ) -> u32 {
+    pub fn enqueue_signals<T: SignalHost>(&mut self, run: &mut ErtsSignalRun<T>) -> u32 {
         use crate::psflg;
 
-        let nmsig = non_message_signal(&first);
-        let first = into_node(first);
+        let nmsig = run.has_non_messages();
+        let first = run.first.take().expect("nonempty signal range");
         let this = self.last;
-        let last = last.map_or(first, into_node);
-        self.link_tail(first, last);
+        Sig::store_next(this, Some(first));
+        self.last = run.last;
 
-        let mut set = if num_msgs != 0 {
+        let mut set = if run.num_msgs != 0 {
             psflg::MSG_SIG_IN_Q
         } else {
             0
@@ -267,9 +315,13 @@ impl ErtsSignalInQueue {
             }
             Sig::set_mlenoffs(first, self.mlenoffs);
             self.mlenoffs = 0;
-            self.nmsigs_last = if last_next.is_null() { this } else { last_next };
+            self.nmsigs_last = if run.last_next.is_null() {
+                this
+            } else {
+                run.last_next
+            };
         }
-        self.mlenoffs += num_msgs as isize;
+        self.mlenoffs += run.num_msgs as isize;
         set
     }
 
@@ -356,29 +408,26 @@ impl ErtsSignalInQueue {
 }
 
 impl ErtsSignalInQueue {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sig_enqueue_trace), OTP-29.1.1.
-    // The run contains only non-message signals and ends at the original link.
-    pub fn prepend_non_message<T: SignalHost>(&mut self, signal: OwnedSignal<T>) {
-        debug_assert!(non_message_signal(&signal));
-        let head = self.first_field();
-        let first = self.first_node().expect("nonempty signal run");
-        debug_assert_eq!(self.nmsigs_next, head);
-        let signal = into_node(signal);
-        let next = Sig::next_field(signal);
-        Sig::set_mlenoffs(signal, 0);
-        Sig::set_specific(signal, next);
-        Sig::store_next(next, Some(first));
-        Sig::store_next(head, Some(signal));
-        if self.nmsigs_last == head {
-            self.nmsigs_last = next;
-        }
+    /// Detach a batch built in a local queue for the caller of `queue_messages`.
+    pub fn take_run<T: SignalHost>(&mut self, num_msgs: usize) -> ErtsSignalRun<T> {
+        debug_assert!(num_msgs > 0 && self.mlenoffs == num_msgs as isize);
+        let run = ErtsSignalRun {
+            first: self.first.get_mut().take(),
+            last: self.last,
+            last_next: InqField::NULL,
+            num_msgs,
+            host: std::marker::PhantomData,
+        };
+        debug_assert!(run.first.is_some());
+        debug_assert!(self.nmsigs_last.is_null() || self.nmsigs_last == self.first_field());
+        self.reset();
+        run
     }
 
     /// Link an allocated node at the end.
-    pub fn push_back_node<T: SignalHost>(&mut self, mut signal: OwnedSignal<T>) {
-        let num_msgs = usize::from(!non_message_signal(&signal));
-        Self::prepare_signal_run(&mut signal, None, num_msgs);
-        self.enqueue_signals(signal, None, InqField::NULL, num_msgs);
+    pub fn push_back_node<T: SignalHost>(&mut self, signal: OwnedSignal<T>) {
+        let num_msgs = usize::from(signal.is_message());
+        self.enqueue_signals(&mut ErtsSignalRun::new(signal, num_msgs));
     }
 
     /// Prepend a prepared message to the batch built by `convert_to_nodedown_messages`.

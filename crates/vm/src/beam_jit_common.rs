@@ -151,7 +151,7 @@ fn unloaded_fun_error_handler(
         // The module is loaded without the fun: never the error handler (it would loop).
         p.heap_mut().abi.current = std::ptr::null();
         p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_BADFUN;
-        p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(fun);
+        p.heap_mut().abi.exc.fvalue = fun;
         return 0;
     }
     let handler = crate::proc_create::raw::erts_psd_get_term(

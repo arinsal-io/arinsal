@@ -7,6 +7,9 @@
 
 #[allow(unsafe_code)]
 mod raw;
+pub(crate) use arinsal_drv::io::{
+    driver_compare_monitors, erts_driver_monitor_to_ref, erts_ref_to_driver_monitor,
+};
 pub(crate) use raw::{
     cstr, deref, deref_mut, drv_data_alloc, drv_data_free, drv_data_mut, iov_memmove,
     iovec_segments, iovec_send_slice, iovec_with_header, slice, slice_mut, with_dist_iovec, writev,

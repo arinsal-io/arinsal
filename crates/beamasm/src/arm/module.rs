@@ -5,7 +5,7 @@ use super::beam_asm::{NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP, TMP1, is_registe
 use crate::beam_asm_global::GlobalLabels;
 use crate::common::args::{
     ArgAtom, ArgLabel, ArgLiteral, ArgRegister, ArgSource, ArgWord, ArgXRegister, ArgYRegister,
-    Type,
+    Relation, Type,
 };
 pub use crate::common::beam_code::BeamCodeHeader;
 use crate::common::process;
@@ -42,6 +42,23 @@ const TMP: Gpr = Gpr::x(9);
 pub(super) struct PairVar {
     pub(super) reg: Gpr,
     slot: Option<Slot>,
+}
+
+impl PairVar {
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1682-1694 (memory_relation), OTP-29.1.1.
+    fn memory_relation(self, other: Self) -> Relation {
+        if let (Some(first), Some(second)) = (self.slot, other.slot)
+            && first.base == second.base
+        {
+            if first.offset + 8 == second.offset {
+                return Relation::Consecutive;
+            }
+            if first.offset == second.offset + 8 {
+                return Relation::ReverseConsecutive;
+            }
+        }
+        Relation::None
+    }
 }
 
 /// Moves a runtime hook argument into place. `SCHEDULER_REGS` in an argument list stands for
@@ -230,7 +247,7 @@ use crate::common::beam_asm_h::{
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:542-575 (beamasm_emit_call_nif),
 // OTP-29.1.1.
 pub fn beamasm_emit_call_nif(
-    (module, function, arity): (u64, u64, u8),
+    info: &arinsal_term::ErtsCodeInfo,
     normal_fptr: u64,
     lib: u64,
     dirty_fptr: u64,
@@ -243,8 +260,10 @@ pub fn beamasm_emit_call_nif(
         .load(core::sync::atomic::Ordering::Relaxed)
         .then(|| {
             let atoms = arinsal_term::global_atoms();
-            let name = arinsal_term::Term::from_immed_word(module)
-                .and_then(arinsal_term::Term::as_atom)
+            let name = info
+                .mfa
+                .module
+                .as_atom()
                 .and_then(|atom| atoms.text(atom))
                 .unwrap_or_default();
             std::path::PathBuf::from(format!("{name}.asm"))
@@ -260,9 +279,9 @@ pub fn beamasm_emit_call_nif(
     let start = ba.code.offset();
     ba.emit_i_func_info(
         ArgVal::word(1).r#as(),
-        ArgVal::immed(module).r#as(),
-        ArgVal::immed(function).r#as(),
-        ArgVal::word(u64::from(arity)).r#as(),
+        ArgVal::immed(info.mfa.module.tagged_word()).r#as(),
+        ArgVal::immed(info.mfa.function.tagged_word()).r#as(),
+        ArgVal::word(info.mfa.arity as u64).r#as(),
     );
     ba.emit_aligned_label(ArgLabel::new(2), ArgVal::word(8).r#as());
     ba.emit_i_breakpoint_trampoline();
@@ -334,20 +353,6 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal), OTP-29.1.1.
     pub fn beamfile_get_literal(&self, index: i64) -> u64 {
         self.beam_file.literal(index)
-    }
-
-    /// Resolves a constant operand as the erts emitter does before inspecting its term word.
-    pub(super) fn constant_word(&self, value: ArgVal) -> Option<u64> {
-        match value {
-            ArgVal {
-                ty: Type::Immediate,
-                val: word,
-            } => Some(word),
-            ArgVal {
-                ty: Type::Literal, ..
-            } => Some(self.beamfile_get_literal(value.r#as::<ArgLiteral>().get())),
-            _ => None,
-        }
     }
 
     /// `embed_vararg_rodata(args, reg)`: points `reg` at a table of the operands, one 8-byte
@@ -690,12 +695,15 @@ impl BeamModuleAssembler {
         self.lambdas[&id].trampoline
     }
 
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:959-961, OTP-29.1.1.
-    pub(super) fn add_catch_patch(&mut self, offset: usize, handler: ArgVal) {
-        debug_assert!(handler.is_catch());
-        let label = u32::try_from(handler.val).expect("catch label fits BeamLabel");
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:959-967, OTP-29.1.1.
+    pub(super) fn add_catch_patch(
+        &mut self,
+        relocation: usize,
+        handler: crate::common::args::ArgCatch,
+    ) {
+        let label = u32::try_from(handler.get()).expect("catch label fits BeamLabel");
         let handler = self.resolve_beam_label(ArgLabel::new(label));
-        self.catch_patches.push((offset, handler));
+        self.catch_patches.push((relocation, handler));
     }
 
     /// Pads with NOPs to an 8-byte boundary, then binds a function's label: the start of its
@@ -1642,26 +1650,35 @@ impl BeamModuleAssembler {
     /// Writes two destinations back to memory, as one `stp` when their slots are adjacent.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1696-1714 (flush_vars), OTP-29.1.1.
     pub(super) fn flush_vars(&mut self, first: PairVar, second: PairVar) {
-        if let (
-            Some(Slot {
-                base: base1,
-                offset: offset1,
-            }),
-            Some(Slot {
-                base: base2,
-                offset: offset2,
-            }),
-        ) = (first.slot, second.slot)
-            && base1 == base2
-        {
-            if offset1 + 8 == offset2 {
-                return self.stp_cache(first.reg, second.reg, base1, offset1);
-            } else if offset1 == offset2 + 8 {
-                return self.stp_cache(second.reg, first.reg, base1, offset2);
+        match first.memory_relation(second) {
+            Relation::Consecutive => {
+                let slot = first.slot.expect("consecutive memory slots");
+                self.stp_cache(first.reg, second.reg, slot.base, slot.offset);
+            }
+            Relation::ReverseConsecutive => {
+                let slot = second.slot.expect("consecutive memory slots");
+                self.stp_cache(second.reg, first.reg, slot.base, slot.offset);
+            }
+            Relation::None => {
+                self.flush_var(first);
+                self.flush_var(second);
             }
         }
-        self.flush_var(first);
-        self.flush_var(second)
+    }
+
+    /// Writes three destinations back, preferring a pair that includes the third slot.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1716-1729 (flush_vars), OTP-29.1.1.
+    pub(super) fn flush_three_vars(&mut self, first: PairVar, second: PairVar, third: PairVar) {
+        if second.memory_relation(third) != Relation::None {
+            self.flush_vars(second, third);
+            self.flush_var(first);
+        } else if first.memory_relation(third) != Relation::None {
+            self.flush_vars(first, third);
+            self.flush_var(second);
+        } else {
+            self.flush_vars(first, second);
+            self.flush_var(third);
+        }
     }
 
     /// Materializes a byte address beyond the load/store displacement range.
@@ -1956,8 +1973,9 @@ impl BeamModuleAssembler {
     /// `emit_raise_exception(&mfa)`: the BIF MFA the stacktrace names travels in ARG4.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:243-254
     // (BeamModuleAssembler::emit_raise_exception), OTP-29.1.1.
-    pub(super) fn branch_error_with_mfa(&mut self, mfa: usize) {
-        self.code.emit(|e| e.mov_const(Gpr::x(3), mfa as u64));
+    pub(super) fn branch_error_with_mfa(&mut self, mfa: &'static arinsal_term::ErtsCodeMfa) {
+        self.code
+            .ldr_literal(Gpr::x(3), std::ptr::from_ref(mfa) as u64);
         self.fragment_call(self.ga(GlobalLabels::RaiseException));
         self.last_error_offset = self.code.offset();
     }
@@ -2374,13 +2392,13 @@ impl BeamModuleAssembler {
     }
 
     /// `patchCatches(rw_base)`: allocates a catch index for every `catch` handler, chaining
-    /// them from `BEAM_CATCHES_NIL`, and patches each site's `movz`/`movk` with its catch tag.
+    /// them from `BEAM_CATCHES_NIL`, and patches each literal-pool word with its catch tag.
     /// Returns the head of the module's catch chain.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:506-531 (patchCatches), OTP-29.1.1.
     pub fn patch_catches(&self, rw: &mut [u8]) -> u32 {
         let placed = self.placed();
         let mut catch_no = crate::raw::BEAM_CATCHES_NIL;
-        for &(site, handler) in &self.catch_patches {
+        for &(relocation, handler) in &self.catch_patches {
             let handler = placed.base
                 + *placed
                     .labels
@@ -2390,13 +2408,11 @@ impl BeamModuleAssembler {
             let tag = crate::catch::make_catch(catch_no);
             // With the current tag scheme, more than 33 million catches can exist at once.
             assert!(tag >> 31 == 0, "catch table exhausted");
-            // `movz w9, #lo; movk w9, #hi, lsl 16`.
-            let movz = 0x5280_0009_u32 | (((tag & 0xffff) as u32) << 5);
-            let movk = 0x72a0_0009_u32 | ((((tag >> 16) & 0xffff) as u32) << 5);
-            let mut words = [0u8; 8];
-            words[..4].copy_from_slice(&movz.to_le_bytes());
-            words[4..].copy_from_slice(&movk.to_le_bytes());
-            Self::store(rw, site, &words);
+            Self::store(
+                rw,
+                Self::literal_site(placed, relocation),
+                &tag.to_le_bytes(),
+            );
         }
         catch_no
     }

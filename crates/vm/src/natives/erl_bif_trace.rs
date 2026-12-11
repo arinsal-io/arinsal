@@ -119,10 +119,7 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
         .pid()
         != pid
     {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_error(
-            c_p,
-            arinsal_term::exc::EXC_NOTSUP,
-        ));
+        return crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_NOTSUP);
     }
     if let Some(pid) = Pid::from_term(to) {
         let sent = crate::process::erts_proc_sig_send_rpc_request(
@@ -146,10 +143,7 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
         });
         return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
-    crate::native_hooks::from_raw(crate::natives::bif::bif_error(
-        c_p,
-        arinsal_term::exc::EXC_BADARG,
-    ))
+    crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARG)
 }
 
 /// `BIF_ERROR(BIF_P, BADARG)` of a BIF helper: `THE_NON_VALUE` with `freason = BADARG`.
@@ -200,10 +194,7 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     }
     let Some(session) = crate::trace::term_to_session(args[0], true) else {
         release_code_mod_permission();
-        return crate::native_hooks::from_raw(bif_badarg_with_cause(
-            c_p,
-            Term::atom(atoms::BADOPT),
-        ));
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     };
     if !crate::trace::begin_destroy_session(session.get()) {
         release_code_mod_permission();
@@ -260,10 +251,7 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     } else {
         let Some(session) = live_session(session) else {
             release_code_mod_permission();
-            return crate::native_hooks::from_raw(bif_badarg_with_cause(
-                c_p,
-                Term::atom(atoms::SESSION),
-            ));
+            return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
         };
         Some(session)
     };
@@ -315,10 +303,7 @@ pub(crate) extern "C" fn erts_internal_trace_4(
     }
     let Some(session) = live_session(session) else {
         release_code_mod_permission();
-        return crate::native_hooks::from_raw(bif_badarg_with_cause(
-            c_p,
-            Term::atom(atoms::SESSION),
-        ));
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
     };
     let result = trace(p, &session, spec, how, flags);
     release_code_mod_permission();
@@ -363,10 +348,7 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_4(
     }
     let Some(session) = live_session(session) else {
         release_code_mod_permission();
-        return crate::native_hooks::from_raw(bif_badarg_with_cause(
-            c_p,
-            Term::atom(atoms::SESSION),
-        ));
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
     };
     let result = trace_pattern(p, session, spec, pattern, flags);
     crate::native_hooks::from_raw(result.word())
@@ -546,8 +528,8 @@ fn trace_session_destroy_aux(arg: *mut std::ffi::c_void) {
 pub(crate) fn prepare_clear_all_trace_pattern(session: SessionRef) -> FinishBp {
     let mut finish = FinishBp::new(session, false, true, true);
     let mfa = ErtsCodeMfa {
-        module: 0,
-        function: 0,
+        module: Term::NON_VALUE,
+        function: Term::NON_VALUE,
         arity: 0,
     };
     finish.exports = trace_bp::erts_bp_match_export(&mfa, 0);
@@ -728,11 +710,11 @@ pub(crate) extern "C" fn seq_trace_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [component, value] = bif_args::<2>(reg);
     let Some(pid) = p.process().self_pid() else {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     };
     let res = crate::seq_trace::erts_seq_trace(p, pid, (component, value), true);
     if res.is_non_value() {
-        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
+        return crate::natives::bif::bif_badarg(c_p);
     }
     crate::native_hooks::from_raw(res.word())
 }
@@ -783,7 +765,7 @@ pub(crate) extern "C" fn erts_internal_system_monitor_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [session] = bif_args::<1>(reg);
     let Some(session) = system_monitor::resolve(session) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     crate::native_hooks::from_raw(system_monitor::get(p, session.get()).word())
 }
@@ -798,7 +780,7 @@ pub(crate) extern "C" fn erts_internal_system_monitor_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [session, receiver, list] = bif_args::<3>(reg);
     let Some(session) = system_monitor::resolve(session) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let result = crate::erts_proc_sched_data(p, |p, esdp| {
         system_monitor::set(p, esdp, session.get(), receiver, list)
@@ -1695,8 +1677,8 @@ fn get_mfa_tuple(spec: Term) -> Option<ErtsCodeMfa> {
     module.as_atom()?;
     function.as_atom()?;
     Some(ErtsCodeMfa {
-        module: crate::native_hooks::raw(module),
-        function: crate::native_hooks::raw(function),
+        module,
+        function,
         arity: arity.as_small()? as usize,
     })
 }
@@ -1843,7 +1825,7 @@ fn stage_trace_pattern(
     // `p->fvalue` names the failing argument; `goto error` raises `freason | EXF_HAS_EXT_INFO`.
     let error = |p: &mut crate::CP<'_>, freason: u64, fvalue: Atom| {
         let exc = &mut p.heap_mut().abi.exc;
-        exc.fvalue = Term::atom(fvalue).word();
+        exc.fvalue = Term::atom(fvalue);
         exc.freason = freason | arinsal_term::exc::EXF_HAS_EXT_INFO;
         None
     };
@@ -2044,8 +2026,8 @@ fn export_info(mfa: &ErtsCodeMfa) -> Option<usize> {
 // Port of erts/emulator/beam/beam_bif_load.c:944 (set_on_load_trace_pattern), OTP-29.1.1.
 pub(crate) fn set_on_load_trace_pattern(module: arinsal_term::Atom) {
     let mfa = ErtsCodeMfa {
-        module: crate::native_hooks::raw(Term::atom(module)),
-        function: 0,
+        module: Term::atom(module),
+        function: Term::NON_VALUE,
         arity: 0,
     };
     crate::trace::walk_sessions(|session| {

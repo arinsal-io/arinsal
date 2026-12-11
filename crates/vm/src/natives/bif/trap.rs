@@ -197,12 +197,12 @@ pub(crate) extern "C" fn await_exit_trap_0(
     crate::proc_create::raw::handle_incoming(p.as_ptr(), &mut state, &mut reds, max_reds, true);
     crate::natives::bif::bump_reds(p, reds.max(0));
     if state & crate::psflg::EXITING != 0 {
-        return crate::native_hooks::from_raw(p.erts_bif_exited().word());
+        return p.erts_bif_exited();
     }
     crate::bif_traps::vbump_all_reds(p);
     let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
     crate::natives::bif::erts_bif_prep_trap(p, regs, await_exit_trap_export(), &[]);
-    crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE)
+    Term::NON_VALUE
 }
 
 pub(crate) fn system_flag_scheduler_wall_time_export() -> &'static arinsal_term::ExportEntry {
@@ -225,7 +225,7 @@ pub(crate) extern "C" fn bif_return_trap_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [value, tag] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(bif_return_trap(value, tag).word())
+    bif_return_trap(value, tag)
 }
 
 fn bif_return_trap(value: Term, tag: Term) -> Term {
@@ -256,11 +256,7 @@ pub(crate) extern "C" fn bif_handle_signals_return_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [from, value] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(
-        crate::CP::bif_p(c_p)
-            .bif_handle_signals_return(from, value)
-            .word(),
-    )
+    crate::CP::bif_p(c_p).bif_handle_signals_return(from, value)
 }
 
 /// `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`: `BIF_TRAP2` to `bif_handle_signals_return/2`.

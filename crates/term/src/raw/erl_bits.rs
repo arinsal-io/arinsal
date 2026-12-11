@@ -1,10 +1,448 @@
 //! Port of erts/emulator/beam/erl_bits.c and erl_bits.h, OTP-29.1.1.
 
-use crate::erl_bits::BadRange;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use super::{BinRef, boxed_word, erl_sub_bits_init, store_at};
+use crate::bits::{
+    BINARY_FLAG_ACTIVE_WRITER, BINARY_FLAG_WRITABLE, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE,
+    grow_proc_binary_size, is_match_context, sub_bits_flags,
+};
+use crate::{
+    BIN_REF, BinaryOwner, HAllocReservation, HeapAlloc, SUB_BITS, Term, TermBuilder, TermError,
+};
+use arinsal_alloc::raw::BinaryView;
+use arinsal_alloc::typed::{
+    BIN_FLAG_MAGIC, BinaryBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free,
+};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::slice;
+
+#[inline(always)]
+fn writable_owner(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
+    let (bin_ref, binary) = binary_owner_view(term)?;
+    binary
+        .has_flags(BINARY_FLAG_WRITABLE)
+        .then_some((bin_ref, binary))
+}
+
+// Port of BinRef and SUB_BITS resolution in erts/emulator/beam/erl_bits.c:1928-2009, OTP-29.1.1.
+fn binary_owner_view(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
+    let original = match term.header()? & 63 {
+        SUB_BITS => Term(boxed_word(term, 4)),
+        BIN_REF => term,
+        _ => return None,
+    };
+    if original.header()? & 63 != BIN_REF {
+        return None;
+    }
+    // SAFETY: the live BinRef retains its Binary while the running process accesses it.
+    unsafe {
+        let bin_ref = original.raw_ptr();
+        let header = *bin_ref.add(1) as *const u64;
+        if *header & BIN_FLAG_MAGIC != 0 {
+            return None;
+        }
+        Some((bin_ref, BinaryView::from_header(header)))
+    }
+}
+
+/// Whether the term is the active writable binary handle.
+pub fn is_writable_binary(term: Term) -> bool {
+    sub_bits_flags(term) == SUB_BITS_MUTABLE | SUB_BITS_VOLATILE && writable_owner(term).is_some()
+}
+
+/// Current capacity of a writable owner's backing allocation, in bytes.
+pub fn writable_capacity(term: Term) -> Option<usize> {
+    writable_owner(term).and_then(|(_, binary)| binary.capacity())
+}
+
+/// Return the writable binary's heap `BinRef` address for young/old accounting.
+pub(crate) fn writable_bin_ref_address(term: Term) -> Option<usize> {
+    writable_owner(term).map(|(bin_ref, _)| bin_ref as usize)
+}
+
+// Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked: br->val->intern.flags),
+// OTP-29.1.1.
+pub(crate) fn binary_owner_is_writable(term: Term) -> bool {
+    if term.header().is_none_or(|h| h & 63 != BIN_REF) {
+        return false;
+    }
+    // SAFETY: the live BinRef stores its retained Binary header in word one.
+    unsafe {
+        let val = *term.raw_ptr().add(1);
+        *(val as *const u64) & BINARY_FLAG_WRITABLE != 0
+    }
+}
+
+/// Set a context's absolute bit offset, preserving it on an invalid offset.
+// Port of erts/emulator/beam/emu/bs_instrs.tab (bs_set_position), OTP-29.1.1.
+pub fn set_match_position(term: Term, position: usize) -> bool {
+    if !is_match_context(term) || position > boxed_word(term, 3) as usize {
+        return false;
+    }
+    super::write_tagged(term.bits(), 16 - 2, position as u64);
+    true
+}
+
+/// End the unique writer's lifetime before sharing, matching, or sending a binary.
+// Port of erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
+pub fn writable_finalize(term: Term) {
+    if sub_bits_flags(term) & SUB_BITS_VOLATILE != 0 {
+        let original = Term(boxed_word(term, 4));
+        debug_assert_eq!(original.header(), Some(super::HEADER_BIN_REF));
+        // SAFETY: a volatile SubBits is owned by the running process and its original is a
+        // live BinRef. Clearing volatility keeps this handle valid even after another was pinned.
+        unsafe {
+            super::erts_pin_writable_binary(
+                term.raw_ptr().cast_mut(),
+                original.raw_ptr().cast_mut(),
+            );
+        }
+    }
+}
+
+/// A retained `Binary*` (`br->val`) and the bytes of a byte-aligned bitstring it keeps alive.
+/// A resource Binary retains the resource's memory through its destructor.
+pub struct BinarySpan {
+    owner: BinaryOwner,
+    base: usize,
+    len: usize,
+}
+
+impl BinarySpan {
+    /// The referenced bytes, valid while this span holds its count.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the retained Binary keeps this byte range live and is no longer writable.
+        unsafe { slice::from_raw_parts(self.base as *const u8, self.len) }
+    }
+
+    /// The retained Binary.
+    pub fn owner(&self) -> &BinaryOwner {
+        &self.owner
+    }
+}
+
+/// The byte-aligned, immutable off-heap range extracted by `ERTS_GET_BITSTRING_REF`.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
+pub fn binary_span(term: Term) -> Option<BinarySpan> {
+    let view = BinRef::try_from(term).ok()?;
+    let owner = view.retain_owner()?;
+    if owner.is_writable() {
+        return None;
+    }
+    if !view.start_bit().is_multiple_of(8) || !view.bit_len().is_multiple_of(8) {
+        return None;
+    }
+    Some(BinarySpan {
+        owner,
+        base: view.window().as_ptr() as usize + view.start_bit() / 8,
+        len: view.bit_len() / 8,
+    })
+}
+
+/// Return a mutable slice of the active writer's reserved data.
+///
+/// # Safety
+/// The caller owns the unique writer, keeps it alive and stable for the borrow, and has
+/// no concurrent or aliased access to its payload.
+// Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked: EBS->erts_current_bin),
+// OTP-29.1.1.
+pub unsafe fn writable_bytes_mut<'a>(term: Term) -> Option<&'a mut [u8]> {
+    if sub_bits_flags(term) != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE {
+        return None;
+    }
+    let (_, binary) = writable_owner(term)?;
+    Some(
+        binary
+            .bytes_mut_unique(binary.apparent_size().unwrap_or(0))
+            .expect("unique writable Binary reference"),
+    )
+}
+
+/// A normal off-heap result that a BIF still holds privately while it fills the payload.
+///
+/// [`Self::with_bytes_mut`] resolves the term after a trap and checks the owner on every access.
+/// The caller must keep the original and its sub-binaries private and use the view without
+/// allocating on the process heap.
+// Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring) and erl_bif_binary.c
+// (binary_copy_trap: "This function cannot be traced, so it's safe to update the contents"),
+// OTP-29.1.1.
+pub struct UninitBitstring {
+    term: Term,
+}
+
+impl UninitBitstring {
+    /// Rebuild the handle of an off-heap result from a trap argument.
+    pub fn from_term(term: Term) -> Option<Self> {
+        let handle = Self { term };
+        handle.payload_len()?;
+        Some(handle)
+    }
+
+    fn payload_len(&self) -> Option<usize> {
+        let (_, binary) = binary_owner_view(self.term)?;
+        if binary.has_flags(BINARY_FLAG_WRITABLE) {
+            return None;
+        }
+        let view = BinRef::try_from(self.term).ok()?;
+        let len = binary.len()?;
+        (view.start_bit() == 0 && view.bit_len().div_ceil(8) == len).then_some(len)
+    }
+
+    /// Run `body` on the whole payload while the result stays private.
+    /// `body` must not allocate on the heap.
+    pub fn with_bytes_mut<R>(&mut self, body: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let len = self.payload_len()?;
+        let (_, binary) = binary_owner_view(self.term)?;
+        Some(body(binary.bytes_mut_unique(len)?))
+    }
+}
+
+// Port of erts/emulator/beam/erl_binary.h (erts_bin_realloc) and erl_bits.c
+// (GROW_PROC_BIN_SIZE), OTP-29.1.1.
+fn resize_writable_binary(binary: BinaryView<'_>, new_len: usize) -> (*const u64, bool) {
+    let capacity = binary
+        .capacity()
+        .expect("live writable Binary has orig_size");
+    binary.set_flags(BINARY_FLAG_ACTIVE_WRITER);
+    if new_len > capacity {
+        let mut allocation = BinaryBlock::borrow_from_view(binary)
+            .expect("live writable Binary has allocator metadata");
+        allocation.realloc(grow_proc_binary_size(new_len));
+        allocation.set_apparent_size(new_len);
+        (allocation.header_ptr(), true)
+    } else {
+        binary.set_apparent_size(new_len);
+        (binary.header_ptr(), false)
+    }
+}
+
+// Port of erts/emulator/beam/erl_bits.c (erts_bs_private_append_checked, writable case),
+// OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub(crate) fn prepare_private_append(
+    term: Term,
+    new_bits: usize,
+    allow_shrink: bool,
+) -> Result<bool, TermError> {
+    let Some((bin_ref, binary)) = writable_owner(term) else {
+        return Ok(false);
+    };
+    if sub_bits_flags(term) != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE {
+        return Ok(false);
+    }
+    let adjustment = binary.bytes_ptr() as usize & 3;
+    let current = boxed_word(term, 3) as usize - adjustment * 8;
+    if (new_bits < current && !allow_shrink) || new_bits > isize::MAX as usize {
+        return Err(TermError::SystemLimit);
+    }
+    let (header, grew) = resize_writable_binary(binary, new_bits.div_ceil(8));
+    if grew {
+        store_at(bin_ref.cast_mut().wrapping_add(1), header as u64);
+    }
+    super::write_tagged(term.bits(), 24 - 2, (new_bits + adjustment * 8) as u64);
+    Ok(true)
+}
+
+// Port of erts/emulator/beam/erl_bits.c (build_writable_bitstring), OTP-29.1.1.
+fn build_writable_bitstring<H: HeapAlloc + ?Sized>(
+    heap: &mut H,
+    hp: *mut u64,
+    binary: BinaryBlock,
+    bit_len: usize,
+    apparent_size_bits: usize,
+) -> (Term, usize) {
+    let data = binary.view().bytes_ptr() as usize;
+    let owner = binary.into_reference();
+    let bin_ref = hp.wrapping_add(5);
+    store_at(bin_ref, super::HEADER_BIN_REF);
+    store_at(bin_ref.wrapping_add(1), owner.header_ptr() as u64);
+    heap.link_bin_ref(
+        bin_ref,
+        true,
+        (apparent_size_bits.div_ceil(8) / 8) as u64,
+        Some(owner),
+    );
+    let term = erl_sub_bits_init(
+        hp,
+        SUB_BITS_MUTABLE | SUB_BITS_VOLATILE,
+        Term::from_ptr(bin_ref, 2),
+        data,
+        0,
+        bit_len,
+    );
+    (term, data)
+}
+
+impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
+    // Port of the heap reservation before build_writable_bitstring in
+    // erts/emulator/beam/erl_bits.c (erts_bs_private_append_checked, erts_bs_init_writable),
+    // OTP-29.1.1.
+    pub(crate) fn install_writable_binary(
+        &mut self,
+        binary: BinaryBlock,
+        bit_len: usize,
+        apparent_size_bits: usize,
+        fragment_only: bool,
+    ) -> (Term, usize) {
+        let hp = if fragment_only {
+            self.heap
+                .alloc_fragment_only(8)
+                .unwrap_or_else(|| crate::heap::allocation_oom(8, 512))
+        } else {
+            self.heap.alloc_halloc(8)
+        };
+        build_writable_bitstring(self.heap, hp, binary, bit_len, apparent_size_bits)
+    }
+
+    // Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked, writable case), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn writable_successor_inner(
+        &mut self,
+        source: Term,
+        requested_bits: Option<usize>,
+        extra_bits: usize,
+        unit: usize,
+    ) -> Result<Option<(Term, usize, usize, bool)>, TermError> {
+        if sub_bits_flags(source) != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE {
+            return Ok(None);
+        }
+        let Some((bin_ref, binary)) = writable_owner(source) else {
+            return Ok(None);
+        };
+        let data = binary.bytes_ptr() as usize;
+        let end = boxed_word(source, 3) as usize - (data & 3) * 8;
+        if unit > 1 && ((unit == 8 && end & 7 != 0) || (unit != 8 && !end.is_multiple_of(unit))) {
+            return Err(TermError::BadArg);
+        }
+        let new_bits = match requested_bits {
+            Some(bits) => bits,
+            None => end.checked_add(extra_bits).ok_or(TermError::SystemLimit)?,
+        };
+        if new_bits < end || new_bits > isize::MAX as usize {
+            return Err(TermError::SystemLimit);
+        }
+        if new_bits == end {
+            return Ok(Some((source, data, end, false)));
+        }
+        let flags = boxed_word(source, 1);
+        super::write_tagged(source.bits(), 8 - 2, flags & !SUB_BITS_MUTABLE);
+        self.heap
+            .update_writable_binary_overhead_at(source, bin_ref as usize, end, new_bits);
+        let (header, grew) = resize_writable_binary(binary, new_bits.div_ceil(8));
+        if grew {
+            store_at(bin_ref.cast_mut().wrapping_add(1), header as u64);
+        }
+        let original = Term(boxed_word(source, 4));
+        let data = header.wrapping_add(4) as usize;
+        let hp = self.heap.alloc_halloc(5);
+        let term = erl_sub_bits_init(
+            hp,
+            SUB_BITS_MUTABLE | SUB_BITS_VOLATILE,
+            original,
+            data,
+            0,
+            new_bits,
+        );
+        Ok(Some((term, data, end, grew)))
+    }
+
+    /// Build the fresh writable binary for a source that failed the active-writer check.
+    // Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked, not_writable),
+    // OTP-29.1.1.
+    pub fn append_nonwritable(
+        reservation: HAllocReservation<'_>,
+        source: Term,
+        extra_bits: usize,
+        unit: usize,
+    ) -> Result<(Term, usize, usize), TermError> {
+        let source = BinRef::try_from(source).map_err(|_| TermError::BadArg)?;
+        let prefix_bits = source.bit_len();
+        if unit > 1 && !prefix_bits.is_multiple_of(unit) {
+            return Err(TermError::BadArg);
+        }
+        let total_bits = prefix_bits
+            .checked_add(extra_bits)
+            .ok_or(TermError::SystemLimit)?;
+        let total_bytes = total_bits.div_ceil(8);
+        let capacity = grow_proc_binary_size(total_bytes).max(256);
+        let allocation = BinaryBlock::new(
+            capacity,
+            BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
+            total_bytes,
+        );
+        let (hp, heap) = reservation.allocate_with_heap();
+        let (term, data) = build_writable_bitstring(heap, hp, allocation, total_bits, total_bits);
+        // SAFETY: the source stays live across the heap reservation, which only bumps HTop.
+        // The fresh Binary owns a disjoint region of at least NBYTES(prefix_bits).
+        unsafe {
+            copy_binary_to_buffer(
+                data as *mut u8,
+                0,
+                source.window(),
+                source.start_bit(),
+                prefix_bits,
+            );
+        }
+        Ok((term, data, prefix_bits))
+    }
+}
+
+// Port of erts/emulator/beam/erl_bits.h (erts_cmp_bits), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_cmp_bits(a: super::BinRef<'_>, b: super::BinRef<'_>, size: usize) -> isize {
+    if size == 0 {
+        return 0;
+    }
+    let (a, a_offset) = a.byte_window();
+    let (b, b_offset) = b.byte_window();
+    if (a_offset | b_offset | size).is_multiple_of(8) {
+        return a[..size / 8].cmp(&b[..size / 8]) as isize;
+    }
+    erts_cmp_bits_unaligned(a, a_offset, b, b_offset, size)
+}
+
+// Port of erts/emulator/beam/erl_bits.c (erts_cmp_bits__), OTP-29.1.1.
+fn erts_cmp_bits_unaligned(
+    a: &[u8],
+    mut a_offset: usize,
+    b: &[u8],
+    mut b_offset: usize,
+    mut size: usize,
+) -> isize {
+    let get_bit = |bytes: &[u8], offset: usize| (bytes[offset / 8] >> (7 - offset % 8)) & 1;
+    // Align the left input, then compare whole bytes before walking the tail.
+    while !a_offset.is_multiple_of(8) && size != 0 {
+        let diff = isize::from(get_bit(a, a_offset)) - isize::from(get_bit(b, b_offset));
+        if diff != 0 {
+            return diff;
+        }
+        a_offset += 1;
+        b_offset += 1;
+        size -= 1;
+    }
+    let lshift = b_offset % 8;
+    while size >= 8 {
+        let mut b_byte = b[b_offset / 8] << lshift;
+        if lshift != 0 {
+            b_byte |= b[b_offset / 8 + 1] >> (8 - lshift);
+        }
+        let diff = isize::from(a[a_offset / 8]) - isize::from(b_byte);
+        if diff != 0 {
+            return diff;
+        }
+        a_offset += 8;
+        b_offset += 8;
+        size -= 8;
+    }
+    for i in 0..size {
+        let diff = isize::from(get_bit(a, a_offset + i)) - isize::from(get_bit(b, b_offset + i));
+        if diff != 0 {
+            return diff;
+        }
+    }
+    0
+}
 
 struct AlignedBinaryBytes(NonNull<u8>);
 
@@ -47,39 +485,33 @@ pub(crate) fn erts_get_aligned_binary_bytes<R>(
     }))
 }
 
-fn with_unaligned_binary_bytes<R>(
+pub(crate) fn with_unaligned_binary_bytes<R>(
     source: &[u8],
     offset: usize,
     bits: usize,
     body: impl FnOnce(&[u8]) -> R,
 ) -> R {
-    assert!(bits.is_multiple_of(8));
-    let size = bits / 8;
+    let size = bits.div_ceil(8);
     let block = AlignedBinaryBytes(
         erts_alloc_fnf(ErtsAlcType::TMP, size)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, size)),
     );
-    // SAFETY: the allocator returned a private block of exactly `size` uninitialized bytes.
-    let destination = unsafe { slice::from_raw_parts_mut(block.0.as_ptr().cast(), size) };
-    if bits != 0 {
-        // SAFETY: with these byte-aligned destination endpoints the copy never reads its output.
-        unsafe { erts_copy_bits_fwd(destination, 0, bits, source, offset, bits) }
-            .expect("live bitstring contains the source range");
-    }
+    // SAFETY: the allocator returned a private, disjoint block of NBYTES(bits).
+    unsafe { copy_binary_to_buffer(block.0.as_ptr(), 0, source, offset, bits) };
     // SAFETY: the copy initialized all destination bytes and the block outlives the borrow.
     body(unsafe { slice::from_raw_parts(block.0.as_ptr(), size) })
 }
 
 /// Forward bit copy into initialized storage, preserving destination bits outside the range.
+/// The caller has bounded both bit ranges to their slices.
 #[inline]
 pub(crate) fn copy_bits_fwd(
     destination: &mut [u8],
     destination_start: usize,
-    destination_end: usize,
     source: &[u8],
     source_start: usize,
     bit_count: usize,
-) -> Result<(), BadRange> {
+) {
     // SAFETY: MaybeUninit<u8> has the same layout as u8. Every byte is initialized
     // for the masked reads, and the copier only ever writes initialized u8 values.
     unsafe {
@@ -90,7 +522,6 @@ pub(crate) fn copy_bits_fwd(
         erts_copy_bits_fwd(
             destination,
             destination_start,
-            destination_end,
             source,
             source_start,
             bit_count,
@@ -132,8 +563,7 @@ pub unsafe fn copy_binary_to_buffer(
             destination[end / 8].write(0);
         }
         // SAFETY: the prefix and any new partial end byte are initialized, as this copy needs.
-        unsafe { erts_copy_bits_fwd(destination, start, end, source, source_start, bit_count) }
-            .expect("live bitstring contains the source range");
+        unsafe { erts_copy_bits_fwd(destination, start, source, source_start, bit_count) };
     }
 }
 
@@ -142,20 +572,20 @@ pub unsafe fn copy_binary_to_buffer(
 unsafe fn erts_copy_bits_fwd(
     destination: &mut [MaybeUninit<u8>],
     destination_start: usize,
-    destination_end: usize,
     source: &[u8],
     source_start: usize,
     bit_count: usize,
-) -> Result<(), BadRange> {
-    let source = source.get(source_start / 8..).ok_or(BadRange)?;
-    let destination = destination
-        .get_mut(destination_start / 8..)
-        .ok_or(BadRange)?;
+) {
+    if bit_count == 0 {
+        return;
+    }
+    let source = &source[source_start / 8..];
+    let destination = &mut destination[destination_start / 8..];
     let mut source_index = 0;
     let mut destination_index = 0;
     let source_offset = source_start % 8;
     let destination_offset = destination_start % 8;
-    let destination_end_offset = destination_end % 8;
+    let destination_end_offset = (destination_offset + bit_count) % 8;
     let left_mask = if destination_offset == 0 {
         0
     } else {
@@ -186,15 +616,14 @@ unsafe fn erts_copy_bits_fwd(
             let shift = source_offset - destination_offset;
             let mut bits = u16::from(source[source_index]) << shift;
             if source_offset + bit_count > 8 {
-                let next = source.get(source_index + 1).ok_or(BadRange)?;
-                bits |= u16::from(*next) >> (8 - shift);
+                bits |= u16::from(source[source_index + 1]) >> (8 - shift);
             }
             bits
         } else {
             u16::from(source[source_index]) >> (destination_offset - source_offset)
         };
         mask_bits(&mut destination[destination_index], bits as u8, mask);
-        return Ok(());
+        return;
     }
 
     let mut count = if left_mask == 0 {
@@ -224,7 +653,7 @@ unsafe fn erts_copy_bits_fwd(
                 right_mask,
             );
         }
-        return Ok(());
+        return;
     }
 
     let (mut bits, left_shift, right_shift) = if source_offset > destination_offset {
@@ -261,10 +690,9 @@ unsafe fn erts_copy_bits_fwd(
     if right_mask != 0 {
         let mut last = bits << left_shift;
         if (u16::from(right_mask) << right_shift) & 0xff != 0 {
-            bits = u16::from(*source.get(source_index).ok_or(BadRange)?);
+            bits = u16::from(source[source_index]);
             last |= bits >> right_shift;
         }
         mask_bits(&mut destination[destination_index], last as u8, right_mask);
     }
-    Ok(())
 }

@@ -56,19 +56,19 @@ pub(crate) extern "C" fn atomics_new_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [count, opts] = crate::bif_table::bif_args::<2>(reg);
     let count = match term_to_uword(count) {
-        Ok(0) => return crate::native_hooks::from_raw(bif_badarg(c_p)),
+        Ok(0) => return bif_badarg(c_p),
         Ok(count) => count,
-        Err(freason) => return crate::native_hooks::from_raw(bif_error(c_p, freason)),
+        Err(freason) => return bif_error(c_p, freason),
     };
     let opts = match term_to_uword(opts) {
         Ok(opts) => opts,
-        Err(freason) => return crate::native_hooks::from_raw(bif_error(c_p, freason)),
+        Err(freason) => return bif_error(c_p, freason),
     };
     let Some(owner) = usize::try_from(count)
         .ok()
         .and_then(|count| raw::new_atomics_ref(opts & OPT_SIGNED != 0, count))
     else {
-        return crate::native_hooks::from_raw(bif_system_limit(c_p));
+        return bif_system_limit(c_p);
     };
     let mut heap = ProcessHeapHandle(p.heap_mut());
     crate::native_hooks::from_raw(TermBuilder::new(&mut heap).magic_ref(owner).word())

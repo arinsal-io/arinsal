@@ -10,6 +10,18 @@ const SOURCE: &str = r#"
     big_words(Words) -> id(1) bsl (64 * Words).
 
     run() ->
+        %% Both runners give the measured process the same initial heap and stack.
+        Parent = self(),
+        {Pid, Ref} = spawn_monitor(fun() -> Parent ! {self(), measure()} end),
+        receive
+            {Pid, Result} ->
+                demonitor(Ref, [flush]),
+                Result;
+            {'DOWN', Ref, process, Pid, Reason} ->
+                error(Reason)
+        end.
+
+    measure() ->
         Big100 = big_words(100),
         Big1000 = big_words(1000),
         Big50 = big_words(50),
@@ -23,6 +35,7 @@ const SOURCE: &str = r#"
             {div_1, 'div', big_words(1), 7},
             {div_100, 'div', Big100, 7},
             {div_100_50, 'div', Big100, Big50},
+            {float_div_big, '/', big_words(15), 7},
             {rem_1, 'rem', big_words(1), 7},
             {rem_100, 'rem', Big100, 7},
             {rem_100_50, 'rem', Big100, Big50},
@@ -113,6 +126,7 @@ const SOURCE: &str = r#"
     eval_op('-', A, B) -> A - B;
     eval_op('*', A, B) -> A * B;
     eval_op(madd, A, B) -> A * B + 1;
+    eval_op('/', A, B) -> A / B;
     eval_op('div', A, B) -> A div B;
     eval_op('rem', A, B) -> A rem B;
     eval_op('band', A, B) -> A band B;
@@ -127,6 +141,7 @@ const SOURCE: &str = r#"
     eval_op_guard('+', A, B, Result) when Result =:= A + B -> ok;
     eval_op_guard('*', A, B, Result) when Result =:= A * B -> ok;
     eval_op_guard(madd, A, B, Result) when Result =:= A * B + 1 -> ok;
+    eval_op_guard('/', A, B, Result) when Result =:= A / B -> ok;
     eval_op_guard('div', A, B, Result) when Result =:= A div B -> ok;
     eval_op_guard('rem', A, B, Result) when Result =:= A rem B -> ok;
     eval_op_guard('band', A, B, Result) when Result =:= A band B -> ok;

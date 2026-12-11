@@ -74,8 +74,8 @@ pub(crate) fn bind_dirty_nif(
         let heap = &raw mut (*shadow).heap;
         env.bind_dirty_shadow(shadow.cast());
         (*heap).abi.exc.freason = 0;
-        (*heap).abi.exc.fvalue = crate::native_hooks::raw(arinsal_term::Term::NIL);
-        (*heap).abi.ftrace = crate::native_hooks::raw(arinsal_term::Term::NIL);
+        (*heap).abi.exc.fvalue = arinsal_term::Term::NIL;
+        (*heap).abi.ftrace = arinsal_term::Term::NIL;
         (*heap).abi.i = i;
     }
 }

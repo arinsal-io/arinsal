@@ -18,7 +18,7 @@ pub(crate) extern "C" fn register_2(
     crate::native_hooks::from_raw(
         match register::erts_register_name(caller.proc_ptr(), name, id) {
             Ok(()) => Term::atom(atoms::TRUE).word(),
-            Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)),
+            Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)).tagged_word(),
         },
     )
 }
@@ -36,7 +36,7 @@ pub(crate) extern "C" fn unregister_1(
         Some(name) if register::erts_unregister_name(Some(caller.process()), None, Some(name)) => {
             Term::atom(atoms::TRUE).word()
         }
-        _ => bif_badarg(c_p),
+        _ => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -49,7 +49,7 @@ pub(crate) extern "C" fn whereis_1(
 ) -> Term {
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(name) = name.as_atom() else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let caller = crate::CP::bif_p(c_p);
     let id = match register::erts_whereis_name_to_id(Some(caller.process()), name) {

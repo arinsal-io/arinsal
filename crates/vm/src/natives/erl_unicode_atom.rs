@@ -27,30 +27,30 @@ pub(crate) extern "C" fn atom_to_binary_2(
     let mut process = crate::CP::bif_p(c_p);
     let [term, encoding_term] = crate::bif_table::bif_args::<2>(reg);
     let (Some(atom), Some(encoding)) = (term.as_atom(), encoding(encoding_term)) else {
-        return crate::native_hooks::from_raw(bif_badarg(c_p));
+        return bif_badarg(c_p);
     };
     let table = global_atoms();
     if encoding == AtomEncoding::Utf8 {
         return crate::native_hooks::from_raw(
             table
                 .utf8_literal(atom)
-                .map_or_else(|| bif_badarg(c_p), crate::native_hooks::raw),
+                .map_or_else(|| bif_badarg(c_p).tagged_word(), crate::native_hooks::raw),
         );
     }
     crate::native_hooks::from_raw(match table.latin1_is_stored(atom) {
         Some(true) => table
             .utf8_literal(atom)
-            .map_or_else(|| bif_badarg(c_p), crate::native_hooks::raw),
+            .map_or_else(|| bif_badarg(c_p).tagged_word(), crate::native_hooks::raw),
         Some(false) => {
             let Some(bytes) = table.latin1_bytes(atom) else {
-                return crate::native_hooks::from_raw(bif_badarg(c_p));
+                return bif_badarg(c_p);
             };
             crate::native_hooks::raw(
                 TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(process.heap_mut()))
                     .binary(&bytes),
             )
         }
-        None => bif_badarg(c_p),
+        None => bif_badarg(c_p).tagged_word(),
     })
 }
 
@@ -77,7 +77,7 @@ pub(crate) extern "C" fn binary_to_existing_atom_2(
 fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> u64 {
     let [binary, encoding_term] = crate::bif_table::bif_args::<2>(reg);
     let Some(encoding) = encoding(encoding_term) else {
-        return bif_badarg(c_p);
+        return bif_badarg(c_p).tagged_word();
     };
     // erts_get_aligned_binary_bytes: an unaligned binary is copied; tail bits give NULL.
     let atom = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
@@ -91,8 +91,10 @@ fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> 
     });
     match atom {
         Some(Ok(atom)) => crate::native_hooks::raw(Term::atom(atom)),
-        Some(Err(AtomError::TooLong | AtomError::SystemLimit)) => bif_system_limit(c_p),
-        Some(Err(AtomError::BadEncoding)) | None => bif_badarg(c_p),
+        Some(Err(AtomError::TooLong | AtomError::SystemLimit)) => {
+            bif_system_limit(c_p).tagged_word()
+        }
+        Some(Err(AtomError::BadEncoding)) | None => bif_badarg(c_p).tagged_word(),
     }
 }
 

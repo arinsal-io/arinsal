@@ -1,5 +1,7 @@
 //! Port of erts/emulator/beam/erl_fun.h and erl_fun.c, OTP-29.1.1.
+#[allow(unsafe_code)]
 mod raw;
+pub(crate) use raw::fun_from_header;
 
 use crate::{Atom, FUN, Term, TermBuilder};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -209,9 +211,9 @@ impl FunEntry {
 #[derive(Clone, Copy, Debug)]
 pub struct ErtsCodeMfa {
     /// Tagged module atom.
-    pub module: u64,
+    pub module: Term,
     /// Tagged function atom.
-    pub function: u64,
+    pub function: Term,
     /// Word-sized arity.
     pub arity: usize,
 }
@@ -352,8 +354,8 @@ impl ExportEntry {
                 u: AtomicUsize::new(0),
                 gen_bp: AtomicUsize::new(0),
                 mfa: ErtsCodeMfa {
-                    module: Term::atom(module).0,
-                    function: Term::atom(function).0,
+                    module: Term::atom(module),
+                    function: Term::atom(function),
                     arity: arity as usize,
                 },
             },
@@ -369,12 +371,12 @@ impl ExportEntry {
 
     /// `info.mfa.module`.
     pub const fn module(&self) -> Atom {
-        Atom((self.info.mfa.module >> 6) as u32)
+        Atom(self.info.mfa.module.atom_val() as u32)
     }
 
     /// `info.mfa.function`.
     pub const fn function(&self) -> Atom {
-        Atom((self.info.mfa.function >> 6) as u32)
+        Atom(self.info.mfa.function.atom_val() as u32)
     }
 
     /// `info.mfa.arity`.

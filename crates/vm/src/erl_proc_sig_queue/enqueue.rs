@@ -1,10 +1,10 @@
 // Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
 use crate::erl_process::{
-    DirtySignals, PendingSlot, erl_trace, in_dirty_state_word, need_dirty_sig_handling, raw,
-    sched_data_key,
+    PendingSlot, erl_trace, in_dirty_state_word, need_dirty_sig_handling, raw, sched_data_key,
 };
 use crate::*;
+use arinsal_term::erl_proc_sig_queue::ErtsSignalRun;
 use arinsal_term::message::sigtag;
 use std::sync::atomic::Ordering;
 
@@ -154,42 +154,6 @@ fn lookup_raw_unmanaged(to: Pid) -> Option<ProcRef> {
     erts_proc().lookup_raw_inc_refc(to)
 }
 
-#[cold]
-#[inline(never)]
-fn queue_traced_link(
-    sender: &Process,
-    from: arinsal_term::Term,
-    process: &ProcPtr,
-    signal: &mut Option<OwnedSignal<Event>>,
-    pending: Option<OwnedSignal<Event>>,
-) -> bool {
-    let mut run = ErtsSignalInQueue::new_unbound();
-    run.init();
-    run.push_back_node(signal.take().expect("link to trace"));
-    erl_trace::sig_enqueue_trace(sender, &mut run);
-    let has_pending = pending.is_some();
-    if let Some(pending) = pending {
-        run.prepend_non_message(pending);
-    }
-    if let Some((state, _)) =
-        process.enqueue_signal_run(process.proc_state(), from, &mut run, 0, None)
-    {
-        process.erts_proc_notify_new_sig(state, 0);
-        return true;
-    }
-    let held = has_pending.then(|| run.pop_front_signal().expect("pending monitor"));
-    while let Some(node) = run.pop_front_signal() {
-        if run.is_empty() {
-            if let Some(held) = held {
-                bounce_rejected_monitor(Some(sender), from, held);
-            }
-            *signal = Some(node);
-            return false;
-        }
-    }
-    unreachable!("rejected signal run ends at the link")
-}
-
 /// Look up the receiver and enqueue the signal with any monitor held for the same receiver.
 /// A failed lookup answers the held monitor with `noproc` and leaves the signal with its owner.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal, from `rp =
@@ -241,41 +205,47 @@ fn queue_signal_first_last_done(
     if sender.is_some_and(|sender| std::ptr::eq(sender, &**process)) {
         process.set_maybe_self_sigs();
     }
+    let node = signal.take().expect("signal to enqueue");
+    let mut run = ErtsSignalRun::new(node, 0);
     if op == sigtag::OP_LINK
         && let Some(sender) = sender
         && sender.erts_trace_flags() & (erl_trace::F_TRACE_SOL | erl_trace::F_TRACE_SOL1) != 0
     {
-        return queue_traced_link(sender, from, &process, signal, pending);
+        erl_trace::sig_enqueue_trace(sender, &mut run);
     }
-    let node = signal.take().expect("signal to enqueue");
-    let (first, last) = match pending {
-        Some(held) => (held, Some(node)),
-        None => (node, None),
-    };
-    match process.push_routed_chain(
-        process.proc_state(),
-        || signal_buffer_slot(from),
-        first,
-        last,
-        0,
-        force_flush,
-    ) {
-        Ok(state) => {
-            process.erts_proc_notify_new_sig(state, 0);
-            true
-        }
-        // erl_proc_sig_queue.c:1221-1241: FREE rejects the original signal and the held
-        // monitor is answered with noproc.
-        Err((first, None)) => {
-            *signal = Some(first);
-            false
-        }
-        Err((first, Some(last))) => {
-            bounce_rejected_monitor(sender, from, first);
-            *signal = Some(last);
-            false
-        }
+    let has_pending = pending.is_some();
+    if let Some(held) = pending {
+        run.prepend_non_message(held);
     }
+
+    if !force_flush && process.erts_proc_sig_queue_try_enqueue_to_buffer(from, 0, &mut run) {
+        return true;
+    }
+    let mut msgq = process.lock_msgq();
+    let p_state = process.proc_state();
+    let state = p_state.load(Ordering::Relaxed);
+    let queue = process.sig_inq(&mut msgq);
+    if force_flush {
+        process.flush_buffers_locked(queue);
+    } else {
+        process.maybe_install_buffers_locked(state);
+    }
+    if state & psflg::FREE == 0 {
+        let state = process.enqueue_signals(p_state, queue, &mut run, state);
+        drop(msgq);
+        process.erts_proc_notify_new_sig(state, 0);
+        return true;
+    }
+    drop(msgq);
+
+    // erl_proc_sig_queue.c:1221-1241: clean up tracing signals and bounce the pending
+    // monitor after releasing MSGQ. The original signal is the last in the run.
+    let held = has_pending.then(|| run.pop_front().expect("pending monitor"));
+    *signal = std::iter::from_fn(|| run.pop_front()).last();
+    if let Some(held) = held {
+        bounce_rejected_monitor(sender, from, held);
+    }
+    false
 }
 /// Send the current process's pending monitor before scheduling it out.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1254 (erts_proc_sig_send_pending), OTP-29.1.1.
@@ -288,20 +258,6 @@ pub(crate) fn erts_proc_sig_send_pending(c_p: &Process, esdp: &ErtsSchedulerData
     debug_assert_eq!(from, crate::process::Message::monitor_signal_origin(&sig));
     send_held_monitor(Some(c_p), from, to, sig);
 }
-/// Publish the held monitor only when it is for `to`, so the signal to `to` goes after it.
-/// `to` is the receiver's tagged id word (`receiver->common.id`).
-#[inline(always)]
-pub(crate) fn send_pending_signal_to(to: u64) {
-    erts_get_scheduler_data(|esdp| {
-        if let Some(normal) = esdp.as_normal()
-            && let Some(sig) = normal.pending_signal.take_for(to)
-        {
-            let from = crate::process::Message::monitor_signal_origin(&sig);
-            send_held_monitor(None, from, Pid::from_pixdata(to >> 4), sig);
-        }
-    });
-}
-
 /// Send a held process monitor now: `proc_queue_signal` of the monitor itself, from its
 /// sender (`c_p->common.id`, the node's sender). The monitor BIF has already returned, so a
 /// dead target must bounce DOWN (erl_proc_sig_queue.c:1131-1135 and
@@ -442,41 +398,53 @@ fn delayed_notify_dirty_signal_handler(notification: ErtsDirtySignalHandlerNotif
         });
     });
 }
-/// Handle pending signals for a process running on a dirty scheduler.
+/// Handle pending signals for a process running on a dirty scheduler; the result is the
+/// atom `erts_internal:dirty_process_handle_signals/1` returns.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
 // (`erts_internal_dirty_process_handle_signals_1`), OTP-29.1.1: the main process lock is
 // taken with a try-lock.
 pub fn erts_internal_dirty_process_handle_signals_1(
     pid: Pid,
     handle: impl FnOnce(&mut CP<'_>, u32) -> bool,
-) -> DirtySignals {
-    erts_proc()
+) -> arinsal_term::Term {
+    use arinsal_term::atoms::{BUSY, MORE, NOPROC, NORMAL, OK};
+    let res = erts_proc()
         .erts_proc_lookup_raw(pid, |process| {
             let state = process.proc_state().load(Ordering::Acquire);
             if !in_dirty_state_word(state) {
-                return DirtySignals::Normal;
+                return NORMAL;
             }
             if state & (psflg::SIG_Q | psflg::SIG_IN_Q) == 0 {
-                return DirtySignals::Idle;
+                return OK;
             }
             let cell = process.try_lock_main();
             let state = process.proc_state().load(Ordering::SeqCst);
-            if state & psflg::FREE != 0 {
-                return DirtySignals::NoProc;
-            }
-            if !need_dirty_sig_handling(state) {
-                return DirtySignals::Normal;
-            }
+            let noproc = state & psflg::FREE != 0;
+            let dirty = need_dirty_sig_handling(state);
             let Some(mut cell) = cell else {
-                return DirtySignals::More;
+                return if noproc {
+                    NOPROC
+                } else if dirty {
+                    MORE
+                } else {
+                    NORMAL
+                };
             };
-            if handle(&mut CP::new(process, &mut cell), state) {
-                DirtySignals::Handled
+            let mut rp = CP::new(process, &mut cell);
+            if noproc {
+                NOPROC
+            } else if !dirty {
+                NORMAL
+            } else if rp.heap().abi.sig_qs.flags & crate::receive::FS_HANDLING_SIGS != 0 {
+                BUSY
+            } else if handle(&mut rp, state) {
+                OK
             } else {
-                DirtySignals::More
+                MORE
             }
         })
-        .unwrap_or(DirtySignals::NoProc)
+        .unwrap_or(NOPROC);
+    arinsal_term::Term::atom(res)
 }
 
 impl ProcRef {
@@ -519,7 +487,7 @@ fn notify_dirty_signal_handler(pid: Pid, state: u32, priority: Option<Priority>)
     let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
     let mut message = erts_alloc_message_term(pid.into());
     message.set_from(from);
-    handler.erts_queue_proc_message(0, from, message, None);
+    handler.erts_queue_proc_message(0, from, message, None, None);
 }
 impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1039

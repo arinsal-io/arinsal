@@ -28,7 +28,7 @@ fn wrap(
     bif_number: usize,
     dbf: Bif,
     sched_type: SchedulerType,
-) -> u64 {
+) -> Term {
     erts_reschedule_bif(c_p, regs, i, trap_export(bif_number).mfa(), dbf, sched_type)
 }
 
@@ -39,14 +39,14 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_dirty_cpu_2(
     regs: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(wrap(
+    wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_DIRTY_CPU_2,
         erts_debug_dirty_cpu_2,
         SchedulerType::DirtyCpu,
-    ))
+    )
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c (`schedule_dirty_io_erts_debug_dirty_io_2`),
@@ -56,14 +56,14 @@ pub(crate) extern "C" fn schedule_dirty_io_erts_debug_dirty_io_2(
     regs: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(wrap(
+    wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_DIRTY_IO_2,
         erts_debug_dirty_io_2,
         SchedulerType::DirtyIo,
-    ))
+    )
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c
@@ -73,14 +73,14 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_control_2(
     regs: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(wrap(
+    wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_LCNT_CONTROL_2,
         erts_debug_lcnt_control_2,
         SchedulerType::DirtyCpu,
-    ))
+    )
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c
@@ -90,14 +90,14 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_collect_0(
     regs: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(wrap(
+    wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_LCNT_COLLECT_0,
         erts_debug_lcnt_collect_0,
         SchedulerType::DirtyCpu,
-    ))
+    )
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c
@@ -107,14 +107,14 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_clear_0(
     regs: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(wrap(
+    wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_LCNT_CLEAR_0,
         erts_debug_lcnt_clear_0,
         SchedulerType::DirtyCpu,
-    ))
+    )
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c (`schedule_dirty_cpu_display_string_2`),
@@ -124,12 +124,12 @@ pub(crate) extern "C" fn schedule_dirty_cpu_display_string_2(
     regs: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(wrap(
+    wrap(
         c_p,
         regs,
         i,
         BIF_DISPLAY_STRING_2,
         display_string_2,
         SchedulerType::DirtyCpu,
-    ))
+    )
 }

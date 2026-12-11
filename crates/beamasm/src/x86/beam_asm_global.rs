@@ -461,8 +461,8 @@ pub struct BeamGlobalAssembler {
 /// `ErtsCodeMFA` a global fragment raises with (`static ErtsCodeMFA mfa` in its emitter).
 const fn bif_mfa(function: arinsal_term::Atom, arity: usize) -> ErtsCodeMfa {
     ErtsCodeMfa {
-        module: Term::atom(atoms::ERLANG).word(),
-        function: Term::atom(function).word(),
+        module: Term::atom(atoms::ERLANG),
+        function: Term::atom(function),
         arity,
     }
 }
