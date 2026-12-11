@@ -18,6 +18,7 @@ pub(crate) mod dump;
 pub mod float;
 pub mod fun;
 pub mod guard;
+mod instr_call;
 pub mod instr_common;
 pub mod instr_trace;
 pub mod map;

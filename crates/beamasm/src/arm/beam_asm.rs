@@ -33,7 +33,21 @@ pub mod register {
     pub const TMP: [&str; 6] = ["x8", "x9", "x10", "x11", "x12", "x13"];
 }
 
-// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:161-172, OTP-29.1.1.
+// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:126-172, OTP-29.1.1.
+pub(super) const E: Gpr = Gpr::x(20);
+pub(super) const FCALLS: Gpr = Gpr::w(22);
+pub(super) const C_P: Gpr = Gpr::x(21);
+pub(super) const SCHEDULER_REGS: Gpr = Gpr::x(19);
+pub(super) const XREGS: [Gpr; 6] = [
+    Gpr::x(25),
+    Gpr::x(26),
+    Gpr::x(27),
+    Gpr::x(28),
+    Gpr::x(15),
+    Gpr::x(16),
+];
+pub(super) const TMP2: Gpr = Gpr::x(9);
+
 /// First caller-saved scratch register and the target register of `runtime_call`.
 pub(crate) const TMP1: Gpr = Gpr::x(8);
 /// Scratch destroyed by emitter helpers, dispatch thunks and absolute jumps.

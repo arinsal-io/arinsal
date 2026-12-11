@@ -22,13 +22,13 @@ fn function_entries_are_eight_byte_aligned_behind_a_forty_byte_info_slot() {
             ArgVal::word(1).r#as(),
         );
         asm.emit_label(ArgVal::label(label + 100).r#as());
-        asm.return_();
+        asm.emit_return();
         for _ in 0..label {
-            asm.return_();
+            asm.emit_return();
         }
     }
     asm.emit_label(ArgVal::label(7).r#as());
-    asm.return_();
+    asm.emit_return();
     asm.emit_i_func_label(ArgVal::label(4).r#as());
     asm.emit_int_code_end();
     let (_code, _hdr) = asm.codegen(&Default::default());

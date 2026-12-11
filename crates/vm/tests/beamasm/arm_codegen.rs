@@ -90,6 +90,13 @@ fn jit_paired_moves_trims_and_tail_calls_preserve_registers() {
             ("tail_last", &regs[..2], Int(11)),
             ("tail_middle", &regs[..2], Int(11)),
             ("tail_first", &regs[..2], Int(11)),
+            ("tail_wide", &[Int(11), OwnedTerm::atom("local")], Int(11)),
+            (
+                "tail_wide",
+                &[Int(11), OwnedTerm::atom("external")],
+                Int(11),
+            ),
+            ("return_one", &[Int(11), OwnedTerm::atom("return")], Int(11)),
             ("subtract", &[Int(10), Int(3)], Tuple(vec![Int(7), Int(-7)])),
         ],
     );
@@ -219,22 +226,13 @@ fn jit_guard_select_and_binary_match_instructions_match_otp() {
     );
 }
 
-#[test]
-fn boot_crash_dump_continuations_match_otp() {
-    let dir = super::listing::scratch_dir("arm-crash-dump");
-    let frames = ["erl_eval:do_apply/7", "init:start_it/1", "init:do_boot/3"];
-    let dump_offsets = |program: &Path| {
+fn assert_crash_dump_offsets<const N: usize>(dir: &Path, eval: &str, frames: [&str; N]) {
+    let dump_offsets = |program: &Path| -> [usize; N] {
         let dump = dir.join("erl_crash.dump");
         let output = arinsal_difftest::child::timeout()
             .arg("120")
             .arg(program)
-            .args([
-                "+S",
-                "1",
-                "-noshell",
-                "-eval",
-                "erlang:halt(\"ARM continuation probe\").",
-            ])
+            .args(["+S", "1", "-noshell", "-eval", eval])
             .env("ERL_AFLAGS", "")
             .env("ERL_FLAGS", "")
             .env("ERL_ZFLAGS", "")
@@ -266,8 +264,36 @@ fn boot_crash_dump_continuations_match_otp() {
     };
     let reference = dump_offsets(&super::listing::erl());
     let arinsal = dump_offsets(&super::listing::arinsal());
-    std::fs::remove_dir(dir).unwrap();
     assert_eq!(arinsal, reference, "{frames:?}");
+}
+
+#[test]
+fn boot_crash_dump_continuations_match_otp() {
+    let dir = super::listing::scratch_dir("arm-crash-dump");
+    assert_crash_dump_offsets(
+        &dir,
+        "erlang:halt(\"ARM continuation probe\").",
+        ["erl_eval:do_apply/7", "init:start_it/1", "init:do_boot/3"],
+    );
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn crash_dump_continuation_after_fused_return_matches_otp() {
+    let dir = super::listing::scratch_dir("arm-return-crash-dump");
+    let beam = dir.join("arm_codegen.beam");
+    std::fs::write(&beam, compile_assembly()).unwrap();
+    assert_crash_dump_offsets(
+        &dir,
+        &format!(
+            "{{ok, Beam}} = file:read_file(\"{}\"), \
+             {{module, arm_codegen}} = erlang:load_module(arm_codegen, Beam), \
+             arm_codegen:return_one(\"ARM fused return probe\", halt).",
+            beam.display()
+        ),
+        ["arm_codegen:return_one/2"],
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

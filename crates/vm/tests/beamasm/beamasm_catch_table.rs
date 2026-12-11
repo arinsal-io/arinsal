@@ -17,9 +17,11 @@ fn catch_handler_resolves_after_codegen() {
     assembler.init_yregs(0, 2);
     assembler.emit_catch(ArgVal::yreg(0).r#as(), ArgVal::catch(2).r#as());
     assembler.emit_try_end(ArgVal::yreg(0).r#as());
-    assembler.deallocate_return(2);
+    assembler.emit_deallocate(ArgVal::word(2).r#as());
+    assembler.emit_return();
     assembler.emit_i_func_label(ArgVal::label(2).r#as());
-    assembler.deallocate_return(2);
+    assembler.emit_deallocate(ArgVal::word(2).r#as());
+    assembler.emit_return();
     assembler.emit_int_code_end();
     let (code, _hdr) = assembler.codegen(&Default::default());
     let handler = assembler.get_code(2);
