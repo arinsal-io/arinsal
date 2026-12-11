@@ -44,9 +44,17 @@ where
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(state)
 }
 
-/// Initialize the private exports of the persistent-term BIFs.
-// Port of erl_bif_persistent.c (erts_init_bif_persistent_term).
-pub(crate) fn init_trap_exports() {
+/// Initialize the persistent-term table and its private trap exports.
+// Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_bif_persistent_term), OTP-29.1.1.
+pub(crate) fn erts_init_bif_persistent_term(schedulers: usize) {
+    arinsal_pterm::init_global_store(schedulers);
+    crate::natives::bif::erts_init_trap_export(
+        &PUT_COMMON_EXPORT,
+        "persistent_term",
+        "put_common_trap",
+        3,
+        crate::bif_table::bif!(put_common_trap),
+    );
     crate::natives::bif::erts_init_trap_export(
         &GET_ALL_EXPORT,
         "persistent_term",
@@ -60,13 +68,6 @@ pub(crate) fn init_trap_exports() {
         "info_trap",
         1,
         crate::bif_table::bif!(info_trap),
-    );
-    crate::natives::bif::erts_init_trap_export(
-        &PUT_COMMON_EXPORT,
-        "persistent_term",
-        "put_common_trap",
-        3,
-        crate::bif_table::bif!(put_common_trap),
     );
 }
 

@@ -4,10 +4,6 @@
 //! `build_stacktrace`, `expand_error_value`) and error.h (`struct StackTrace`), OTP-29.1.1.
 
 use crate::Process;
-#[cfg(test)]
-use crate::VmError;
-#[cfg(test)]
-use arinsal_term::TermBuilder;
 use arinsal_term::exc::Class;
 use arinsal_term::{
     Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, TemporaryHeapFactory, Term, TermKind, atoms,
@@ -18,61 +14,9 @@ use arinsal_term::{
 /// with `max_depth` sharing one word (two C `int`s), as in erts/emulator/beam/error.h:222-230.
 const STACKTRACE_HEADER_WORDS: usize = 4;
 
-/// `StackTrace.depth` and `StackTrace.max_depth` in one word.
-#[cfg(test)]
-fn stacktrace_depth_word(depth: usize, max_depth: usize) -> u64 {
-    (depth as u64 & 0xffff_ffff) | ((max_depth as u64) << 32)
-}
-
 /// `(depth, max_depth)` of a `StackTrace` depth word.
 fn stacktrace_depths(word: u64) -> (usize, usize) {
     ((word as u32) as usize, (word >> 32) as usize)
-}
-
-/// Fields stored in OTP's `struct StackTrace` bignum allocation.
-#[cfg(test)]
-struct StackTraceFields<'a> {
-    freason: u64,
-    pc: u64,
-    current: u64,
-    depth: usize,
-    max_depth: usize,
-    trace: &'a [u64],
-}
-
-/// One bignum allocation laid out as `struct StackTrace` after its bignum header.
-#[cfg(test)]
-struct StackTrace;
-
-#[cfg(test)]
-impl StackTrace {
-    /// Port of `HAlloc` and `struct StackTrace` stores in beam_common.c:880-893.
-    #[cfg(test)]
-    fn allocate(heap: &mut impl HeapAlloc, fields: StackTraceFields<'_>) -> Result<Term, VmError> {
-        if fields.depth > fields.max_depth || fields.trace.len() > fields.max_depth {
-            return Err(VmError::Unsupported("stacktrace depth".into()));
-        }
-        let digits = STACKTRACE_HEADER_WORDS
-            .checked_add(fields.max_depth)
-            .ok_or_else(|| VmError::Unsupported("stacktrace size".into()))?;
-        let freason = fields.freason;
-        let pc = fields.pc;
-        let current = fields.current;
-        let depth = stacktrace_depth_word(fields.depth, fields.max_depth);
-        let trace = fields.trace;
-        TermBuilder::new(heap)
-            .pos_bignum_fill(digits, |index| match index {
-                0 => freason,
-                1 => pc,
-                2 => current,
-                3 => depth,
-                _ => trace
-                    .get(index - STACKTRACE_HEADER_WORDS)
-                    .copied()
-                    .unwrap_or(0),
-            })
-            .map_err(|error| VmError::Unsupported(format!("stacktrace allocation {error:?}")))
-    }
 }
 
 /// The first `arity` argument registers as a list on the process heap (HAlloc: young heap,
@@ -541,46 +485,32 @@ pub(crate) fn native_catch_address(term: Term) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arinsal_etf::OwnedTerm;
-    use arinsal_term::to_owned;
+    use crate::raw::stacktrace::{StackTrace, package};
 
     #[test]
     fn erts_ftrace_uses_stacktrace_bignum_fields_and_three_tuple() {
-        let mut heap = arinsal_term::VecHeap::new();
-        let trace = StackTrace::allocate(
-            &mut heap,
-            StackTraceFields {
-                freason: arinsal_beamasm::exc::EXC_ERROR,
-                pc: 0x1000,
-                current: 0,
-                depth: 1,
-                max_depth: 2,
-                trace: &[0x2000],
-            },
-        )
-        .unwrap();
-        let mut layout_matches = false;
-        trace.with_bignum_digits_mut(|digits| {
-            layout_matches = digits
-                == [
-                    arinsal_beamasm::exc::EXC_ERROR,
-                    0x1000,
-                    0,
-                    1 | (2 << 32),
-                    0x2000,
-                    0,
-                ];
-        });
-        assert!(layout_matches);
-
-        let ftrace = arinsal_term::tuple3_at(
-            heap.alloc(4).unwrap(),
-            trace,
-            Term::small(7).unwrap(),
-            Term::NIL,
+        let freason = arinsal_beamasm::exc::EXC_ERROR;
+        let mut words = [0; 11];
+        let trace = StackTrace::initialize(words.as_mut_ptr(), freason, 2);
+        trace.set_pc(0x1000);
+        trace.set_current(std::ptr::null());
+        trace.push(0x2000);
+        let mut hp = words[7..].as_mut_ptr();
+        let ftrace = package(&mut hp, trace.boxed(), Term::make_small(7), Term::NON_VALUE);
+        similar_asserts::assert_eq!(
+            &words[1..7],
+            &[freason, 0x1000, 0, 1 | (2 << 32), 0x2000, 0]
         );
-        let owned = to_owned(ftrace).unwrap();
-        assert!(matches!(&owned, OwnedTerm::Tuple(fields)
-            if fields.len() == 3 && matches!(fields.first(), Some(OwnedTerm::BigInt(_)))));
+        let owned = arinsal_term::to_owned(ftrace).expect("packaged stacktrace");
+        let arinsal_etf::OwnedTerm::Tuple(fields) = &owned else {
+            panic!("expected packaged stacktrace tuple");
+        };
+        similar_asserts::assert_eq!(fields.len(), 3);
+        assert!(matches!(fields[0], arinsal_etf::OwnedTerm::BigInt(_)));
+        similar_asserts::assert_eq!(
+            fields[1],
+            arinsal_term::to_owned(Term::make_small(7)).unwrap()
+        );
+        similar_asserts::assert_eq!(fields[2], arinsal_term::to_owned(Term::NIL).unwrap());
     }
 }

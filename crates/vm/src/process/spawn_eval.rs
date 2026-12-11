@@ -60,7 +60,7 @@ pub(crate) fn spawn_mfa_unscheduled(
             .saturating_add(parent_words),
         min_heap,
     );
-    let scheduler = crate::erl_process::try_erts_scheduler()?;
+    let scheduler = crate::erl_process::erts_scheduler();
     let mut spawned = scheduler
         .spawn_unscheduled_init(
             // alloc_process: the fields are written into the allocated struct, with the
@@ -121,7 +121,11 @@ pub(crate) fn spawn_mfa_unscheduled(
             bound,
             so.off_heap_msgq,
         )
-        .map_err(|_| CreateError::SystemLimit)?;
+        .ok_or_else(|| {
+            // erl_create_process reports the allocation failure to the group leader first.
+            crate::utils::send_error_to_logger_str(group_leader, "Too many processes\n");
+            CreateError::SystemLimit
+        })?;
     let pid = spawned.pid();
     // Port of erts/emulator/beam/erl_process.c:13025-13058 (erl_create_process, distributed spawn):
     // queue the undecoded argument list followed by `dist_spawn_init` and fetch them into the
@@ -167,9 +171,8 @@ pub(crate) fn spawn_mfa_unscheduled(
 /// schedule it (erl_create_process: `erts_proc_unlock(p, locks & ERTS_PROC_LOCK_MAIN)`,
 /// then `schedule_process`).
 // Port of erts/emulator/beam/erl_process.c:13104-13121 (erl_create_process), OTP-29.1.1.
-pub(crate) fn schedule_spawn(spawned: crate::SpawnedProcess) -> Result<(), VmError> {
-    crate::erl_process::try_erts_scheduler()?.schedule_spawned(spawned);
-    Ok(())
+pub(crate) fn schedule_spawn(spawned: crate::SpawnedProcess) {
+    crate::erl_process::erts_scheduler().schedule_spawned(spawned);
 }
 
 impl Vm {
@@ -186,7 +189,7 @@ impl Vm {
         args: &[Term],
         priority: crate::Priority,
         off_heap_msgq: bool,
-    ) -> Result<Pid, VmError> {
+    ) -> Pid {
         let arity = args.len();
         let module_atom = crate::atom_cache::put(module)
             .as_atom()
@@ -202,27 +205,25 @@ impl Vm {
                 &format!("No function {module}:{function}/{arity}"),
             );
         }
-        // erl_create_process: `arg_size = size_object_litopt(args)`, the initial heap allocated
-        // once at `erts_next_heap_size(arg_size + S_RESERVED)`, then the argument list copied
-        // into it.
         let literals = arinsal_term::copy_literal_areas();
-        let arg_size = args
-            .iter()
-            .map(|&arg| arinsal_term::size_object_litopt(arg, &literals))
-            .sum::<usize>()
-            .saturating_add(2 * arity);
         let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
-        let heap_words = arinsal_term::spawned_heap_words(
-            arg_size.saturating_add(arinsal_term::s_reserved()),
-            min_heap,
-        );
         let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
         let off_heap_msgq = off_heap_msgq || flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0;
         // erl_system_process_otp: `so.scheduler = 0`; erl_create_process enqueues on the
         // creating (boot) scheduler's run queue, before the other schedulers exist.
-        let pid = crate::erl_process::try_erts_scheduler()?
+        crate::erl_process::erts_scheduler()
             .spawn_priority_on_init(
                 |block| {
+                    // erl_create_process sizes the argument list only after alloc_process.
+                    let arg_size = args
+                        .iter()
+                        .map(|&arg| arinsal_term::size_object_litopt(arg, &literals))
+                        .sum::<usize>()
+                        .saturating_add(2 * arity);
+                    let heap_words = arinsal_term::spawned_heap_words(
+                        arg_size.saturating_add(arinsal_term::s_reserved()),
+                        min_heap,
+                    );
                     crate::proc_create::raw::initialize_spawned(
                         block,
                         3,
@@ -267,19 +268,23 @@ impl Vm {
                 crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC,
                 off_heap_msgq,
             )
-            .map_err(|error| VmError::Unsupported(format!("system process {module}: {error}")))?;
-        Ok(pid)
+            .unwrap_or_else(|| {
+                // erl_init.c (erl_first_process_otp, erl_system_process_otp):
+                // ASSERT(is_internal_pid(res)) after erl_create_process.
+                arinsal_term::erts_exit(
+                    arinsal_term::ExitMode::Error,
+                    &format!(
+                        "Failed to spawn system process {module}:{function}/{arity}: system_limit"
+                    ),
+                )
+            })
     }
 
     /// Spawns `erl_init:start(Modname, Argv)` as the node's first process, before any
     /// scheduler thread runs; it gets the first pid (`erts_init_process_id`). It is a system
     /// process: when it terminates the node ends (erl_process.c:14186).
     // Port of erts/emulator/beam/erl_init.c:356 (erl_first_process_otp), OTP-29.1.1.
-    pub(crate) fn erl_first_process_otp(
-        &mut self,
-        modname: Term,
-        argv: Term,
-    ) -> Result<Pid, VmError> {
+    pub(crate) fn erl_first_process_otp(&mut self, modname: Term, argv: Term) -> Pid {
         self.erl_spawn_system_process(
             None,
             "erl_init",
@@ -295,10 +300,10 @@ impl Vm {
     // Port of erts/emulator/beam/erl_init.c:2544-2606 (erl_start: erl_system_process_otp for
     // erts_code_purger, erts_literal_area_collector, three erts_dirty_process_signal_handler
     // and erts_trace_cleaner), OTP-29.1.1.
-    pub(crate) fn erl_system_processes_otp(&mut self) -> Result<(), VmError> {
+    pub(crate) fn erl_system_processes_otp(&mut self) {
         use crate::Priority;
         // erl_system_process_otp(erts_init_process_id, name, off_heap_msgq, prio).
-        let scheduler = crate::erl_process::try_erts_scheduler()?;
+        let scheduler = crate::erl_process::erts_scheduler();
         // erl_system_process_otp: `parent = erts_pid2proc(NULL, 0, parent_pid,
         // ERTS_PROC_LOCK_MAIN)`; erl_create_process reads its id and group leader.
         let parent_id = arinsal_term::ptab::erts_init_process_id();
@@ -316,7 +321,7 @@ impl Vm {
             &[],
             Priority::High,
             true,
-        )?;
+        );
         crate::natives::code::ERTS_CODE_PURGER.set(
             scheduler
                 .erts_proc_lookup_ref(code_purger)
@@ -329,7 +334,7 @@ impl Vm {
             &[],
             Priority::High,
             true,
-        )?;
+        );
         crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR.set(
             scheduler
                 .erts_proc_lookup_ref(literal_collector)
@@ -344,17 +349,15 @@ impl Vm {
                 &[],
                 priority,
                 true,
-            )?;
-            Ok::<_, VmError>(
-                scheduler
-                    .erts_proc_lookup_ref(pid)
-                    .expect("just spawned the dirty signal handler"),
-            )
+            );
+            scheduler
+                .erts_proc_lookup_ref(pid)
+                .expect("just spawned the dirty signal handler")
         };
         crate::init_dirty_signal_handlers(
-            spawn_handler(Priority::Normal)?,
-            spawn_handler(Priority::High)?,
-            spawn_handler(Priority::Max)?,
+            spawn_handler(Priority::Normal),
+            spawn_handler(Priority::High),
+            spawn_handler(Priority::Max),
         );
         let cleaner = self.erl_spawn_system_process(
             parent,
@@ -363,12 +366,11 @@ impl Vm {
             &[],
             Priority::Normal,
             true,
-        )?;
+        );
         let cleaner = scheduler
             .erts_proc_lookup_ref(cleaner)
             .expect("new trace cleaner");
         crate::natives::erl_bif_trace::ERTS_TRACE_CLEANER.set(cleaner);
-        Ok(())
     }
 }
 
@@ -382,7 +384,6 @@ pub(crate) fn erl_init_tables(schedulers: usize, db_spin_count: crate::db::ErtsD
     // `ets_info_binary_trap`), erl_db_tree.c (db_initialize_tree).
     crate::natives::erl_db::init_trap_exports();
     crate::natives::ets::init_trap_exports();
-    arinsal_pterm::init_global_store(schedulers);
 }
 
 /// Builds the run queues and scheduler data for `workers` normal schedulers without
@@ -423,7 +424,6 @@ pub(crate) fn erts_init_scheduling(
 
 /// Starts the scheduler threads once the first process and the system processes exist.
 // Port of erts/emulator/beam/erl_process.c:8909 (erts_start_schedulers), OTP-29.1.1.
-pub(crate) fn erts_start_schedulers() -> Result<(), VmError> {
-    crate::erl_process::try_erts_scheduler()?.erts_start_schedulers();
-    Ok(())
+pub(crate) fn erts_start_schedulers() {
+    crate::erl_process::erts_scheduler().erts_start_schedulers();
 }

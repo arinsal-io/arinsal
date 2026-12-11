@@ -75,6 +75,23 @@ impl BeamFileRef {
         self.file().lambdas.entries()
     }
 
+    /// The imported MFA annotated by the x86 assembler when dumping an import call.
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:684-687, OTP-29.1.1.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn import_entry(
+        &self,
+        import: super::args::ArgExport,
+    ) -> arinsal_beam::BeamFileImportEntry {
+        self.file().imports.entries()[import.get() as usize]
+    }
+
+    /// Whether the loader installed the default type table.
+    // Port of erts/emulator/beam/jit/x86/instr_fun.cpp:425-426, OTP-29.1.1.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn types_fallback(&self) -> bool {
+        self.file().types.fallback != 0
+    }
+
     /// `getTypeEntry`'s `beam->types.entries[typeIndex]`.
     // Port of erts/emulator/beam/jit/beam_jit_common.hpp (BeamModuleAssemblerCommon::
     // getTypeEntry), OTP-29.1.1.

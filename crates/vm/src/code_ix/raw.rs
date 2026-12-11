@@ -554,10 +554,17 @@ fn barrier_enqueue_args(
     )
 }
 
-/// Port of erts/emulator/beam/code_ix.c:595 (`global_code_barrier_lop`), OTP-29.1.1: writable
-/// static storage the thread-progress later-op list links and fills; only its address is taken
-/// (`&raw mut`). An immutable `static` lands in read-only memory and the first enqueue faults.
-static mut GLOBAL_CODE_BARRIER_LOP: ErtsThrPrgrLaterOp = ErtsThrPrgrLaterOp::new();
+/// Writable storage for the caller-owned node linked by the thread-progress later-op list.
+// Port of erts/emulator/beam/code_ix.c:595 (global_code_barrier_lop), OTP-29.1.1.
+#[repr(transparent)]
+struct GlobalCodeBarrierLaterOp(UnsafeCell<ErtsThrPrgrLaterOp>);
+
+// SAFETY: The first outstanding barrier owns the node until thread progress unlinks it.
+// Only its callback may re-enqueue the node while more barriers remain outstanding.
+unsafe impl Sync for GlobalCodeBarrierLaterOp {}
+
+static GLOBAL_CODE_BARRIER_LOP: GlobalCodeBarrierLaterOp =
+    GlobalCodeBarrierLaterOp(UnsafeCell::new(ErtsThrPrgrLaterOp::new()));
 
 /// Port of erts/emulator/beam/code_ix.c:597 (`decrement_blocking_code_barriers`), OTP-29.1.1.
 fn decrement_blocking_code_barriers(_ignored: *mut ()) {
@@ -566,7 +573,7 @@ fn decrement_blocking_code_barriers(_ignored: *mut ()) {
         crate::erts_schedule_thr_prgr_later_op(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
-            &raw mut GLOBAL_CODE_BARRIER_LOP,
+            GLOBAL_CODE_BARRIER_LOP.0.get(),
         );
     }
 }
@@ -578,7 +585,7 @@ fn schedule_blocking_code_barriers(_ignored: *mut ()) {
         crate::erts_schedule_thr_prgr_later_op(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
-            &raw mut GLOBAL_CODE_BARRIER_LOP,
+            GLOBAL_CODE_BARRIER_LOP.0.get(),
         );
     }
 }

@@ -8,10 +8,11 @@
 //! tests and bodies; each consume site is the generated `YCF_CONSUME_REDS(1)` plus yield check.
 
 use crate::hamt::{
-    HAMT_MAX_LEVEL, HEAD_ARRAY_HEADER, HxNode, boxed_object_words, cdepth, child_range,
-    head_bitmap_header, leaf_key, maskval, node_bitmap_header,
+    HAMT_MAX_LEVEL, HEAD_ARRAY_HEADER, HxNode, cdepth, child_range, head_bitmap_header, leaf_key,
+    maskval, node_bitmap_header,
 };
 use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
+use crate::raw::{Cons, boxed_word, boxed_words};
 use crate::{HeapBlockBuilder, HeapFactory, ProcessHeap, Term, TermKind};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
@@ -1545,9 +1546,7 @@ impl MapNodeChildren {
         } else {
             1
         };
-        // SAFETY: callers pass a live HAMT node or tuple; the header determines its allocation
-        // size, and the source heap remains live for the iterator's use.
-        let back = unsafe { boxed_object_words(header, node.raw_ptr()) };
+        let back = boxed_words(header, (node.bits() & !7) as usize);
         Some(Self {
             node,
             front,
@@ -1562,8 +1561,7 @@ impl MapNodeChildren {
     }
 
     fn child_at(&self, index: usize) -> Term {
-        // SAFETY: index is an initialized child slot in the live HAMT node or tuple.
-        Term(unsafe { *self.node.raw_ptr().add(index) })
+        Term(boxed_word(self.node, index))
     }
 }
 
@@ -1600,11 +1598,7 @@ impl DoubleEndedIterator for MapNodeChildren {
 /// Read a HAMT leaf's key and value without exposing its heap pointer.
 // Port of erts/emulator/beam/external.c:3404-3419 (ENC_HASHMAP_NODE), OTP-29.1.1.
 pub fn hashmap_leaf_pair(leaf: Term) -> Option<(Term, Term)> {
-    if leaf.classify() != TermKind::List {
-        return None;
-    }
-    // SAFETY: HAMT leaves are live two-word cons cells.
-    unsafe { leaf.cons_ref() }
+    Cons::try_from(leaf).ok().map(Cons::pair)
 }
 
 /// Backwards walk over a hashmap's entries, so that consing each one onto a list yields the

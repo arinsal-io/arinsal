@@ -10,9 +10,8 @@ use crate::module::BeamModuleAssembler;
 const CACHE_SIZE: usize = 16;
 
 /// `RegisterCache<16, a64::Mem, a64::Gp>` of erts/emulator/beam/jit/arm/beam_asm.hpp, keyed
-/// by [`Slot`] and pinned to the code offset and the number of labels bound.
-pub(crate) type RegCache =
-    crate::common::register_cache::RegisterCache<CACHE_SIZE, Slot, Gpr, (usize, u64)>;
+/// by [`Slot`] and pinned to the code offset.
+pub(crate) type RegCache = crate::common::register_cache::RegisterCache<CACHE_SIZE, Slot, Gpr>;
 
 /// The `a64::Mem` operand the cache is keyed by: base register and byte offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,27 +34,21 @@ impl crate::common::register_cache::CacheMem<Gpr> for Slot {
 }
 
 impl BeamModuleAssembler {
-    fn cache_here(&self) -> (usize, u64) {
-        (self.code.offset(), self.code.bind_count())
-    }
-
     /// Whether the cache describes the registers at the current code position.
     pub(crate) fn cache_valid(&self) -> bool {
-        self.reg_cache.valid_at(self.cache_here())
+        self.reg_cache.valid_at(self.code.offset())
     }
 
     /// Drops the cache unless it is valid at the current position, then pins it here.
-    // Port of beam_jit_register_cache.hpp:64-70 (consolidate), OTP-29.1.1.
+    // Port of beam_jit_register_cache.hpp:71-77 (consolidate), OTP-29.1.1.
     pub(crate) fn cache_consolidate(&mut self) {
-        let here = self.cache_here();
-        self.reg_cache.consolidate(here);
+        self.reg_cache.consolidate(self.code.offset());
     }
 
     /// Declares the cache valid after the instructions emitted so far.
-    // Port of beam_jit_register_cache.hpp:218-220 (update), OTP-29.1.1.
+    // Port of beam_jit_register_cache.hpp:206-208 (update), OTP-29.1.1.
     pub(crate) fn cache_update(&mut self) {
-        let here = self.cache_here();
-        self.reg_cache.update(here);
+        self.reg_cache.update(self.code.offset());
     }
 
     /// Removes `words` from the top of the frame and renumbers the cached Y slots, keeping the
@@ -80,10 +73,9 @@ impl BeamModuleAssembler {
     }
 
     /// The register that currently holds `slot`, if any.
-    // Port of beam_jit_register_cache.hpp:72-87 (find), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:990-992 (find_cache), OTP-29.1.1.
     pub(crate) fn cache_find(&mut self, slot: Slot) -> Option<Gpr> {
-        let here = self.cache_here();
-        self.reg_cache.find(here, slot)
+        self.reg_cache.find(self.code.offset(), slot)
     }
 
     // Port of beam_asm.hpp:982-988 (reg_cache_put), OTP-29.1.1.

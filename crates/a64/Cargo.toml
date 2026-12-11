@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+arinsal_asmjit = { path = "../asmjit" }
 libc = "0.2"
 
 [dev-dependencies]

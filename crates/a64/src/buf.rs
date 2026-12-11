@@ -1,4 +1,5 @@
 //! Label-aware AArch64 code buffer with branch veneers and a literal pool.
+//! Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp label and stub handling, OTP-29.1.1.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -344,7 +345,6 @@ pub struct CodeBuffer {
     literal_sites: HashMap<Constant, usize, BuildHasherDefault<LabelHasher>>,
     last_unreachable_offset: usize,
     last_check: usize,
-    binds: u64,
     /// The fixups a flush turns into veneers, kept between flushes.
     due_fixups: Vec<usize>,
     /// The attached logger's text (asmjit `StringLogger` on the CodeHolder), when the listing
@@ -364,11 +364,6 @@ impl CodeBuffer {
     pub fn offset(&self) -> usize {
         self.emitter.len() * 4
     }
-    /// Number of labels bound so far: a join point changes it without emitting code.
-    pub fn bind_count(&self) -> u64 {
-        self.binds
-    }
-
     /// Allocates a new unbound label.
     pub fn new_label(&mut self) -> Label {
         let label = Label(self.next_label);
@@ -465,7 +460,6 @@ impl CodeBuffer {
             }
         }
         let offset = self.offset();
-        self.binds += 1;
         self.labels.offsets[label.0 as usize] = offset;
         // Only the branches waiting for this label: scanning every pending branch per bind is
         // quadratic in the size of a module.
@@ -1189,7 +1183,6 @@ impl Default for CodeBuffer {
             literal_sites: HashMap::default(),
             last_unreachable_offset: 0,
             last_check: 0,
-            binds: 0,
             due_fixups: Vec::new(),
             logger: None,
             label_names: Vec::new(),

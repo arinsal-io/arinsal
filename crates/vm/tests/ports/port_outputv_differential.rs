@@ -41,6 +41,7 @@ run(Dir) ->
     %% More than SMALL_WRITE_VEC large refc binaries (> 16 entries even after packing -> TMP path).
     LargeVecInput = lists:duplicate(20, HugeRefc) ++ [<<"tail">>],
     LargeVec = vcheck(PV, LargeVecInput),
+    ReceiveTrace = trace_outputv(PV, [[], Sub, LargeVecInput]),
     Unaligned = [vcheck(PV, UnalignedSmall),
                  vcheck(PV, UnalignedRefc),
                  vcheck(PV, [<<"p">>, UnalignedRefc, Big, UnalignedSmall])],
@@ -73,6 +74,7 @@ run(Dir) ->
       shared_refc => SharedRefc,
       packed => Packed,
       large_vec => LargeVec,
+      receive_trace => ReceiveTrace,
       unaligned => Unaligned,
       writable => WritableRes,
       deep => Deep,
@@ -91,6 +93,22 @@ vcheck(P, Data) ->
     Payload = receive {P, {data, B}} -> B after 5000 -> timeout_payload end,
     Expected = iolist_to_binary(Data),
     {Meta, Payload =:= Expected, byte_size(Payload)}.
+
+trace_outputv(P, Inputs) ->
+    1 = erlang:trace(P, true, ['receive']),
+    Self = self(),
+    Results = [begin
+        Output = vcheck(P, Data),
+        receive
+            {trace, P, 'receive', {Self, {command, Bins}}} ->
+                {Output, iolist_to_binary(Bins) =:= iolist_to_binary(Data),
+                 [{byte_size(B), binary:referenced_byte_size(B)} || B <- Bins]}
+        after 5000 ->
+            exit(missing_outputv_receive_trace)
+        end
+    end || Data <- Inputs],
+    1 = erlang:trace(P, false, ['receive']),
+    Results.
 
 fcheck(P, Data) ->
     true = port_command(P, Data),

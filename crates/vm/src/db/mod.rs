@@ -678,10 +678,7 @@ impl StoredTerm {
         }
     }
 
-    pub(in crate::db) fn refc_binaries<H: HeapAlloc>(
-        &self,
-        dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
+    pub(in crate::db) fn refc_binaries<H: HeapAlloc>(&self, dst: &mut H) -> Vec<Term> {
         // Port of erts/emulator/beam/erl_bif_info.c (`erts_bld_bin_list`),
         // OTP-29.1.1: report each BinRef from this DbTerm's first_oh chain.
         let mut terms = Vec::new();
@@ -690,9 +687,9 @@ impl StoredTerm {
             let address = builder.int_from_i128(address as i128);
             let size = builder.int_from_i128(size as i128);
             let refc = builder.int_from_i128(refc as i128);
-            terms.push(builder.tuple(&[address, size, refc]));
+            terms.push(builder.tuple3(address, size, refc));
         });
-        Ok(terms.into_iter().collect::<Result<_, _>>()?)
+        terms
     }
 
     /// Run a match operation while a compressed row's decoded tuple is resident in `temp_alloc`.
@@ -1080,7 +1077,7 @@ impl TableReadGuard<'_> {
                 WriteConcurrency::Fixed(count) => {
                     let count = int_term(count, dst)?;
                     TermBuilder::new(dst)
-                        .tuple(&[Term::atom(atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS), count])?
+                        .tuple2(Term::atom(atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS), count)
                 }
             }),
             atoms::DECENTRALIZED_COUNTERS => Ok(bool_term(self.counters().is_decentralized())),
@@ -1181,7 +1178,7 @@ impl TableReadGuard<'_> {
         let mut items = Vec::with_capacity(names.len());
         for name in names {
             let value = self.info_item_with_counters(common, name, dst, counters)?;
-            items.push(TermBuilder::new(dst).tuple(&[Term::atom(name), value])?);
+            items.push(TermBuilder::new(dst).tuple2(Term::atom(name), value));
         }
         Ok(TermBuilder::new(dst).list_from_iter(items))
     }
@@ -1196,7 +1193,7 @@ impl TableReadGuard<'_> {
                 let routes = Term::small((bases - 1) as i64).ok_or(EtsError::BadArg)?;
                 let bases = Term::small(bases as i64).ok_or(EtsError::BadArg)?;
                 let depth = Term::small(depth as i64).ok_or(EtsError::BadArg)?;
-                Ok(TermBuilder::new(dst).tuple(&[routes, bases, depth])?)
+                Ok(TermBuilder::new(dst).tuple3(routes, bases, depth))
             }
         } else {
             {
@@ -1223,7 +1220,7 @@ impl TableReadGuard<'_> {
                     Term::small(stats.max_chain_len as i64).unwrap(),
                     Term::small(stats.kept_items as i64).unwrap(),
                     Term::small(locks).unwrap(),
-                ])?)
+                ]))
             }
         }
     }
@@ -1746,9 +1743,7 @@ fn db_key_and_objects(
         return Ok(Term::atom(atoms::EOT));
     };
     let objects = (tb.common().meth.db_get)(tb, key, ret)?;
-    TermBuilder::new(ret)
-        .tuple(&[key, objects])
-        .map_err(|_| EtsError::BadArg)
+    Ok(TermBuilder::new(ret).tuple2(key, objects))
 }
 
 /// The record `db_lookup_dbterm` holds for `update_counter`/`update_element` until
@@ -2624,13 +2619,11 @@ mod stored_size_tests {
     fn compressed_object_copy_out_reserves_stored_size() {
         crate::nif_test_support::run_on_normal_scheduler(|| {
             let mut source = VecHeap::new();
-            let object = TermBuilder::new(&mut source)
-                .tuple(&[
-                    Term::small(0).unwrap(),
-                    Term::small(7).unwrap(),
-                    Term::small(1).unwrap(),
-                ])
-                .unwrap();
+            let object = TermBuilder::new(&mut source).tuple(&[
+                Term::small(0).unwrap(),
+                Term::small(7).unwrap(),
+                Term::small(1).unwrap(),
+            ]);
             let stored = StoredTerm::copy_for_table::<()>(None, object, true, 2);
             let mut out = VecHeap::new();
             let copy = stored.copy_out(2, 0, &mut out).unwrap();
@@ -2649,9 +2642,7 @@ mod stored_size_tests {
                 let items: Vec<Term> = (0..40).map(|i| Term::small(i).unwrap()).collect();
                 builder.list_from_slice(&items)
             };
-            let object = TermBuilder::new(&mut source)
-                .tuple(&[Term::small(1).unwrap(), list])
-                .unwrap();
+            let object = TermBuilder::new(&mut source).tuple2(Term::small(1).unwrap(), list);
             let mut stored = StoredTerm::copy_for_table::<()>(None, object, false, 1);
             let expected = arinsal_term::size_object(object);
             let own = stored.term();
@@ -2692,15 +2683,12 @@ mod stored_size_tests {
                         let mut $b = TermBuilder::new(&mut source);
                         $element
                     };
-                    let object = TermBuilder::new(&mut source)
-                        .tuple(&[key, element])
-                        .unwrap();
+                    let object = TermBuilder::new(&mut source).tuple2(key, element);
                     cases.push(($name, object, $shallow));
                 }};
             }
             object!("immediates", true, |b| b
-                .tuple(&[Term::small(7).unwrap(), Term::NIL])
-                .unwrap());
+                .tuple2(Term::small(7).unwrap(), Term::NIL));
             object!("list", true, |b| b.list_from_slice(&[
                 Term::small(1).unwrap(),
                 Term::small(2).unwrap()
@@ -2711,19 +2699,18 @@ mod stored_size_tests {
             object!("refc binary", true, |b| b.binary(&[7u8; 200]));
             object!("ordinary reference", true, |b| b.local_ref([1, 2, 3]));
             object!("flatmap", true, |b| {
-                let inner = b.tuple(&[Term::small(5).unwrap()]).unwrap();
+                let inner = b.tuple(&[Term::small(5).unwrap()]);
                 b.flatmap_from_pairs(&[(Term::small(1).unwrap(), inner)])
                     .unwrap()
             });
             object!("nested", true, |b| {
-                let inner = b.tuple(&[Term::small(5).unwrap(), Term::NIL]).unwrap();
+                let inner = b.tuple2(Term::small(5).unwrap(), Term::NIL);
                 let list = b.list_from_slice(&[inner, Term::small(9).unwrap()]);
-                b.tuple(&[list, inner]).unwrap()
+                b.tuple2(list, inner)
             });
-            object!("empty tuple", true, |b| b.tuple(&[]).unwrap());
+            object!("empty tuple", true, |b| b.tuple(&[]));
             object!("local fun", true, |b| b
-                .local_fun(&fun_entry, &[Term::small(42).unwrap()])
-                .unwrap());
+                .local_fun(&fun_entry, &[Term::small(42).unwrap()]));
             object!("export fun", true, |b| {
                 b.export_fun(Arc::new(ExportEntry::new(module, function, 1)))
             });
@@ -2785,8 +2772,7 @@ mod stored_size_tests {
         arinsal_drv::misc_aux_work::schedule_owned(1, move || {
             let mut heap = VecHeap::new();
             let pair = TermBuilder::new(&mut heap)
-                .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-                .unwrap();
+                .tuple2(Term::small(1).unwrap(), Term::small(2).unwrap());
             let before = arinsal_alloc::typed::ets_allocation_bytes();
             let hash_row = StoredTerm::copy_for_table::<HashPrefix>(None, pair, false, 1);
             let after_hash = arinsal_alloc::typed::ets_allocation_bytes();

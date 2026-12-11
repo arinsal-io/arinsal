@@ -19,11 +19,12 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 pub use arinsal_alloc::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
 use arinsal_alloc::hash::{alloc_zeroed, entry_ref, free_words};
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use arinsal_alloc::typed::ErtsAlcType;
 
 use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
 
 mod raw;
+pub(crate) use raw::alloc_entry;
 
 /// `INDEX_PAGE_SHIFT` (index.h).
 pub(crate) const INDEX_PAGE_SHIFT: usize = 10;
@@ -223,15 +224,6 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         self.seg_table as *const AtomicUsize
     }
 
-    fn seg_word(&self, seg: usize) -> Option<&AtomicUsize> {
-        if seg >= self.seg_len {
-            return None;
-        }
-        // SAFETY: `seg_table` is a live, never freed array of `seg_len` aligned words and `seg` is
-        // in range; every access to its words is atomic.
-        Some(unsafe { AtomicUsize::from_ptr((self.seg_table as *mut usize).add(seg)) })
-    }
-
     /// Port of index.h:81 (erts_index_lookup): the entry published at `ix`, without any lock. The
     /// writer publishes the entry address before it advances `entries`, and pages are zero until
     /// then, so an index that was never assigned is `None`.
@@ -243,10 +235,7 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         if page == 0 {
             return None;
         }
-        // SAFETY: a nonzero page word is a page of `INDEX_PAGE_SIZE` words that is never freed;
-        // the mask keeps the offset inside it; its words are atomics.
-        let slot = unsafe { AtomicUsize::from_ptr((page as *mut usize).add(ix & INDEX_PAGE_MASK)) };
-        let addr = slot.load(Ordering::Acquire);
+        let addr = self.page_slot(page, ix).load(Ordering::Acquire);
         if addr == 0 {
             None
         } else {
@@ -280,10 +269,14 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
     // Port of erts/emulator/beam/index.c (index_info), OTP-29.1.1.
     pub(crate) fn print_index_info(&self, hash: &Hash, to: &mut impl std::io::Write) {
         hash.hash_info(to);
-        let _ = writeln!(to, "=index_table:{}", hash.name());
-        let _ = writeln!(to, "size: {}", self.size.load(Ordering::Relaxed));
-        let _ = writeln!(to, "limit: {}", self.limit);
-        let _ = writeln!(to, "entries: {}", self.entries.load(Ordering::Relaxed));
+        drop(writeln!(to, "=index_table:{}", hash.name()));
+        drop(writeln!(to, "size: {}", self.size.load(Ordering::Relaxed)));
+        drop(writeln!(to, "limit: {}", self.limit));
+        drop(writeln!(
+            to,
+            "entries: {}",
+            self.entries.load(Ordering::Relaxed)
+        ));
     }
 
     /// Port of index.c:32 (`index_info`) counters: `size`, `limit`, `entries`.
@@ -317,8 +310,7 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
             .seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
             .expect("segment table covers the limit")
             .load(Ordering::Relaxed);
-        // SAFETY: the single table writer owns the slot of the live page allocated above.
-        unsafe { AtomicUsize::from_ptr((page as *mut usize).add((ix as usize) & INDEX_PAGE_MASK)) }
+        self.page_slot(page, ix as usize)
             .store(addr, Ordering::Release);
         self.entries.store(ix + 1, Ordering::Release);
         p
@@ -383,20 +375,6 @@ fn index_exhausted(name: &str, limit: i32) -> ! {
         crate::erl_init::ExitMode::Dump,
         &format!("no more index entries in {name} (max={limit})"),
     )
-}
-
-/// Allocate one entry of `T` from `ty`; the caller initialises it with `write`.
-pub(crate) fn alloc_entry<T>(ty: ErtsAlcType) -> *mut T {
-    let words = std::mem::size_of::<T>().div_ceil(WORD);
-    let block = AllocBlock::new(ty, words).expect("erts_alloc: out of memory");
-    block.into_raw().as_ptr().cast()
-}
-
-/// Initialise the entry returned by [`alloc_entry`].
-pub(crate) fn init_entry<T>(ptr: *mut T, value: T) {
-    // SAFETY: `ptr` is a fresh, word aligned allocation of at least `size_of::<T>()` bytes from
-    // `alloc_entry` that no one else can see yet.
-    unsafe { ptr.write(value) }
 }
 
 /// `erts_free` of an entry [`alloc_entry`] returned, from `HashFunctions::free` inside

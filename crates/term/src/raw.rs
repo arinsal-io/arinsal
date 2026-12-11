@@ -22,7 +22,9 @@ mod erl_bits;
 mod erl_map;
 pub use erl_bits::copy_binary_to_buffer;
 pub(crate) use erl_bits::{copy_bits_fwd, erts_get_aligned_binary_bytes};
+pub use erl_map::boxed_object_words;
 pub use erl_map::{HxNodeArray, hashmap_from_array};
+pub(crate) use erl_map::{boxed_term_range, produce_heap};
 pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
 
 /// `ErtsCodePtr`: an instruction or continuation pointer into BEAM/BeamAsm code (`const void *`).
@@ -590,7 +592,7 @@ pub(crate) fn fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'stati
 /// The returned word may only be emitted as a code operand until its entry is bound.
 // Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
 pub fn unbound_lambda_literal(heap: &mut crate::VecHeap, arity: u8) -> u64 {
-    let header = crate::fun::local_header(arity, 0).expect("empty fun environment");
+    let header = crate::fun::local_fun_header(arity, 0);
     let words = heap.alloc_halloc(2);
     // SAFETY: the allocation returned two writable heap words.
     unsafe {
@@ -1091,11 +1093,11 @@ pub(crate) fn copy_words(src: usize, dst: usize, words: usize) {
 /// Words of the boxed object with header `header` at `address` (header word included).
 ///
 /// Contract: `address` names a live boxed object of an owned heap block or fragment with
-/// its complete payload initialized (see `hamt::boxed_object_words`).
+/// its complete payload initialized (see [`boxed_object_words`]).
 #[inline(always)]
 pub(crate) fn boxed_words(header: Header, address: usize) -> usize {
     // SAFETY: the contract above.
-    unsafe { crate::hamt::boxed_object_words(header, address as *const u64) }
+    unsafe { boxed_object_words(header, address as *const u64) }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1530,20 +1532,23 @@ pub fn proper_list_len(mut current: Term) -> isize {
     if current == Term::NIL { len } else { -1 }
 }
 
-/// Convert a proper list to a tuple when its length fits the tuple header.
+/// Copy a proper list of validated length into a tuple.
 ///
+/// # Safety
+///
+/// The caller must pass the exact length of a proper list, within `MAX_ARITYVAL`.
 /// The list's heap area must remain live through the allocation and copy.
 // Port of erts/emulator/beam/bif.c:3789-3814 (list_to_tuple_1), OTP-29.1.1.
 #[inline(always)]
-pub fn list_to_tuple<H: HeapAlloc + ?Sized>(mut list: Term, heap: &mut H) -> Option<Term> {
-    let len = proper_list_len(list);
-    if !(0..=(1 << 24) - 1).contains(&len) {
-        return None;
-    }
+pub unsafe fn list_to_tuple<H: HeapAlloc + ?Sized>(
+    mut list: Term,
+    len: usize,
+    heap: &mut H,
+) -> Term {
     if len == 0 {
-        return Some(crate::global_empty_tuple());
+        return crate::global_empty_tuple();
     }
-    let start = heap.alloc_halloc(len as usize + 1);
+    let start = heap.alloc_halloc(len + 1);
     let tuple = Term::from_ptr(start, 2);
     store(start as usize, (len as u64) << 6 | ARITY);
     let mut dst = start.wrapping_add(1) as usize;
@@ -1552,7 +1557,7 @@ pub fn list_to_tuple<H: HeapAlloc + ?Sized>(mut list: Term, heap: &mut H) -> Opt
         dst = dst.wrapping_add(8);
         list = cons.tail();
     }
-    Some(tuple)
+    tuple
 }
 
 /// A tuple: a boxed term whose header is an arity word.
@@ -1956,6 +1961,62 @@ pub(crate) fn boxed_word(term: Term, word_index: usize) -> u64 {
     read_tagged(term.0, (word_index * size_of::<u64>()) as i64 - 2)
 }
 
+impl Term {
+    /// Expose the raw tagged word, which may contain a heap address.
+    ///
+    /// # Safety
+    /// Pointer-bearing terms must not outlive their heap or be reused as an
+    /// address without ensuring the heap stays alive and unmoved.
+    // Port of erts/emulator/beam/erl_term.h (Eterm), OTP-29.1.1.
+    #[inline]
+    pub const unsafe fn raw_bits(self) -> u64 {
+        self.0
+    }
+
+    /// Reconstruct a term from its raw 64-bit representation.
+    ///
+    /// # Safety
+    /// Pointer-bearing terms must refer to live storage owned by the caller.
+    // Port of erts/emulator/beam/erl_term.h (Eterm), OTP-29.1.1.
+    #[inline]
+    pub const unsafe fn from_raw_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Access the untagged heap pointer.
+    ///
+    /// # Safety
+    /// Keep the heap live and prevent mutation or movement for the duration of access.
+    // Port of erts/emulator/beam/erl_term.h (ptr_val), OTP-29.1.1.
+    #[inline]
+    pub unsafe fn raw_ptr(self) -> *const u64 {
+        (self.0 & !7) as *const u64
+    }
+
+    /// The tuple's elements, valid for the lifetime of the owning heap.
+    ///
+    /// # Safety
+    /// The heap must outlive the returned view and must not move.
+    // Port of erts/emulator/beam/erl_term.h (tuple_val, arityval), OTP-29.1.1.
+    #[inline]
+    pub unsafe fn tuple_ref<'a>(self) -> Option<crate::TupleRef<'a>> {
+        let tuple = Tuple::try_from(self).ok()?;
+        // SAFETY: Tuple checked the header, and the caller keeps the heap live and immobile.
+        let elements = unsafe { std::slice::from_raw_parts(self.raw_ptr().add(1), tuple.arity()) };
+        Some(crate::TupleRef { elements })
+    }
+
+    /// The cons cell's head and tail.
+    ///
+    /// # Safety
+    /// The heap must remain live and unmoved.
+    // Port of erts/emulator/beam/erl_term.h (CAR, CDR), OTP-29.1.1.
+    #[inline]
+    pub unsafe fn cons_ref(self) -> Option<(Term, Term)> {
+        Cons::try_from(self).ok().map(Cons::pair)
+    }
+}
+
 /// `erts_msgq_eq_recv_mark_id__`: the same word, or two boxed things (internal refs or
 /// bignums) with the same header and data words.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2092-2120 (erts_msgq_eq_recv_mark_id__),
@@ -2162,6 +2223,27 @@ pub fn make_pos_bignum_at(hp: *mut u64, num_parts: usize, fill: impl FnOnce(&mut
     term
 }
 
+// Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn init_heap_bits(hp: *mut u64, size: usize) {
+    let words = crate::heap_bits_size(size);
+    crate::heap::store(hp, (((words - 1) as u64) << 6) | HEAP_BITS);
+    crate::heap::store(hp.wrapping_add(1), size as u64);
+}
+
+/// Write `HEAP_BITSTRING(hp, data, offset, size)` into the caller's reserved words.
+///
+/// # Safety
+/// `hp` must hold `heap_bits_size(size)` writable words disjoint from the source.
+// Port of erts/emulator/beam/erl_bits.h (HEAP_BITSTRING), OTP-29.1.1.
+pub unsafe fn write_heap_bitstring(hp: *mut u64, src: &[u8], offset: usize, size: usize) -> Term {
+    debug_assert!(size <= 64 * 8);
+    init_heap_bits(hp, size);
+    // SAFETY: the two header words precede the reserved payload and the source is disjoint.
+    unsafe { copy_binary_to_buffer(hp.wrapping_add(2).cast(), 0, src, offset, size) };
+    Term::from_ptr(hp, 2)
+}
+
 /// `erts_build_sub_bitstring(&hp, 0, NULL, base, offset, size)` for `size <=
 /// ERL_ONHEAP_BITS_LIMIT`: `HEAP_BITSTRING(hp, base, offset, size)` from a base pointer.
 ///
@@ -2171,9 +2253,11 @@ pub fn make_pos_bignum_at(hp: *mut u64, num_parts: usize, fill: impl FnOnce(&mut
 // erl_bits.h:171-176 (HEAP_BITSTRING), OTP-29.1.1.
 pub fn erts_build_heap_sub_bitstring(hp: usize, base: usize, offset: usize, size: usize) -> Term {
     debug_assert!(size <= 64 * 8);
-    // SAFETY: the contract above: `base` holds `offset + size` live bits.
-    let src = unsafe { std::slice::from_raw_parts(base as *const u8, (offset + size).div_ceil(8)) };
-    crate::heap::write_heap_bitstring(hp as *mut u64, src, offset, size)
+    // SAFETY: the live source covers offset + size bits and hp is a fresh reservation.
+    unsafe {
+        let src = std::slice::from_raw_parts(base as *const u8, (offset + size).div_ceil(8));
+        write_heap_bitstring(hp as *mut u64, src, offset, size)
+    }
 }
 
 /// Test an Erlang term for a bitstring and extract its offsets, refreshing a volatile base
@@ -2272,7 +2356,7 @@ pub fn copy_to_binary_payload(dst: usize, src: &[u8]) {
 }
 
 /// `erts_validate_and_sort_flatmap`: insertion sort of the keys (and values) of a flatmap that
-/// its builder (`dec_term`, `erts_map_from_ks_and_vs`) just filled; `false` on a duplicate key.
+/// its builder just filled; `false` on a duplicate key.
 ///
 /// Contract: `map` is a flatmap of the builder's factory heap whose keys and values are all
 /// written and whose key tuple is owned by the same build.
@@ -2291,7 +2375,14 @@ pub fn validate_and_sort_flatmap(map: Term) -> bool {
         for ix in 1..size {
             let mut jx = ix;
             while jx > 0 {
-                match crate::heap::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1)).cmp(&0) {
+                let a = *keys.add(jx);
+                let b = *keys.add(jx - 1);
+                // Port of erl_utils.h (erts_cmp_flatmap_keys), OTP-29.1.1.
+                let order = match (a.as_atom(), b.as_atom()) {
+                    (Some(a), Some(b)) => a.0.cmp(&b.0),
+                    _ => crate::cmp_exact(a, b).cmp(&0),
+                };
+                match order {
                     std::cmp::Ordering::Greater => break,
                     std::cmp::Ordering::Equal => return false,
                     std::cmp::Ordering::Less => {
@@ -2353,6 +2444,14 @@ pub fn bignum_to_i128(term: Term) -> Option<i128> {
 pub fn fun_view<'h>(term: Term) -> Option<crate::FunRef<'h>> {
     // SAFETY: the view contract of this section; fun and export entries are permanent.
     unsafe { term.fun_ref() }
+}
+
+/// Flatmap keys and values for a borrow of a term on the live source heap.
+// Port of erts/emulator/beam/erl_map.h (flatmap_get_keys, flatmap_get_values), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn flatmap_view(term: &Term) -> Option<crate::FlatMapRef<'_>> {
+    // SAFETY: the source heap remains live and unmoved during the borrow.
+    unsafe { term.flatmap_ref() }
 }
 
 /// Borrowed native record instance with its definition (`RECORD_INST_P`, `RECORD_DEF_P`).
@@ -3048,6 +3147,30 @@ pub unsafe fn binary_payload(term: Term) -> (usize, usize) {
         usize::try_from(base).unwrap(),
         usize::try_from(end / 8).unwrap(),
     )
+}
+
+/// Write a BinRef and SubBits with a null off-heap link in eight reserved words.
+/// The caller links the BinRef or keeps the Binary live for the lifetime of the term.
+// Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring), OTP-29.1.1.
+pub fn wrap_refc_bitstring_at(
+    hp: *mut u64,
+    binary: arinsal_alloc::raw::BinaryView<'_>,
+    base: *const u8,
+    offset: usize,
+    size: usize,
+) -> Term {
+    crate::heap::store(hp, (2 << 6) | BIN_REF);
+    crate::heap::store(hp.wrapping_add(1), binary.header_ptr() as u64);
+    crate::heap::store(hp.wrapping_add(2), 0);
+    let sub = hp.wrapping_add(3);
+    let result = init_refc_sub_bits(sub, Term::from_ptr(hp, 2), base as usize, offset, size);
+    if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
+        crate::heap::store(
+            sub.wrapping_add(1),
+            (base as u64 & !3) | crate::bits::SUB_BITS_VOLATILE,
+        );
+    }
+    result
 }
 
 // Port of erts/emulator/beam/erl_bits.h (erl_sub_bits_init), OTP-29.1.1.

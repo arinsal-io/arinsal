@@ -5,7 +5,7 @@
 
 use crate::erl_process::raw::{PtabListData, PtabListDeleted};
 use arinsal_term::Term;
-use arinsal_term::ptab::{ErtsPTabElementCommon, PtabIdRing};
+use arinsal_term::ptab::PtabIdRing;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 pub(crate) mod raw;
@@ -103,63 +103,6 @@ impl ErtsPTab {
                 }
             });
         }
-    }
-
-    /// Reserve a count and an identifier, let `init_ptab_el` write the element's identifier
-    /// from the identifier data, set the table's reference and store the element in its slot,
-    /// all under `list.data.rwmtx` (read, or write after the legacy slot search missed too
-    /// often). `false` when the table is full. Shared by `erts_proc` and `erts_port`.
-    ///
-    /// # Safety
-    /// `ptab_el` is the `ErtsPTabElementCommon` at the start of an element block that no other
-    /// thread reads until this returns `true`; it stays allocated while the table holds it.
-    // Port of erts/emulator/beam/erl_ptab.c:500 (erts_ptab_new_element), OTP-29.1.1.
-    pub(crate) unsafe fn erts_ptab_new_element(
-        &self,
-        ptab_el: *mut ErtsPTabElementCommon,
-        init_ptab_el: impl FnOnce(u64),
-    ) -> bool {
-        const ERTS_PTAB_NEW_MAX_RESERVE_FAIL: u32 = 1000;
-        let list = self.list.read();
-        if !self.ids.reserve_count() {
-            return false;
-        }
-        let mut started_interval = self.list.interval().load(Ordering::Relaxed);
-        let (data, _read, _write) = if !self.ids.is_legacy() {
-            (self.ids.next_free_id(), Some(list), None)
-        } else if let Some(data) = self
-            .ids
-            .reserve_legacy_slot(Some(ERTS_PTAB_NEW_MAX_RESERVE_FAIL))
-        {
-            (data, Some(list), None)
-        } else {
-            drop(list);
-            let list = self.list.write();
-            started_interval = self.list.interval().load(Ordering::Relaxed);
-            let data = self
-                .ids
-                .reserve_legacy_slot(None)
-                .expect("an unlimited legacy slot search finds a slot");
-            (data, None, Some(list))
-        };
-        // SAFETY: the caller's contract: the element is unpublished and ours.
-        unsafe { ErtsPTabElementCommon::init_started_interval(ptab_el, started_interval) };
-        init_ptab_el(data);
-        // SAFETY: as above.
-        unsafe { ErtsPTabElementCommon::init_refc(ptab_el) };
-        let slot = self
-            .slot(self.ids.layout().data2pix(data))
-            .expect("reserved table index");
-        debug_assert_eq!(
-            slot.load(Ordering::Relaxed),
-            if self.ids.is_legacy() {
-                self.ids.invalid_element()
-            } else {
-                std::ptr::null_mut()
-            }
-        );
-        slot.store(ptab_el.cast(), Ordering::Release);
-        true
     }
 
     /// Remove the element of `id`, saving it for a running list BIF as erts does.

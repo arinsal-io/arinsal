@@ -136,7 +136,7 @@ pub fn match_spec_test(
         Err(_) => {
             return Ok(
                 TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
-                    .tuple(&[Term::atom(arinsal_term::atoms::ERROR), lint_res])?,
+                    .tuple2(Term::atom(arinsal_term::atoms::ERROR), lint_res),
             );
         }
     };
@@ -156,7 +156,7 @@ pub fn match_spec_test(
             if let Some(saved) = saved {
                 c_p.heap_mut().stack_set(0, saved);
             }
-            result?
+            Some(result)
         }
         MatchDialect::Table => program.run_ets(c_p, against, &mut ret_flags)?,
     }
@@ -171,12 +171,7 @@ pub fn match_spec_test(
         flags =
             TermBuilder::new(&mut *dst).cons(Term::atom(arinsal_term::atoms::RETURN_TRACE), flags);
     }
-    Ok(TermBuilder::new(dst).tuple(&[
-        Term::atom(arinsal_term::atoms::OK),
-        result,
-        flags,
-        lint_res,
-    ])?)
+    Ok(TermBuilder::new(dst).tuple4(Term::atom(arinsal_term::atoms::OK), result, flags, lint_res))
 }
 
 /// The flags `match_spec_test` compiles with: no process state may change.
@@ -263,11 +258,11 @@ fn db_match_set_lint<H: HeapAlloc>(
                     break 'lint;
                 }
                 let mut args = head;
-                TermBuilder::new(dst).tuple_from_fn(len, |_, _| {
+                TermBuilder::new(dst).tuple_from_fn(len, |_| {
                     let (arg, tail) = cons(args).unwrap();
                     args = tail;
                     arg
-                })?
+                })
             } else {
                 head
             };
@@ -714,11 +709,11 @@ impl MatchProgram {
                     return Err(EtsError::BadArg);
                 }
                 let mut args = head;
-                TermBuilder::new(&mut heap).tuple_from_fn(len, |_, _| {
+                TermBuilder::new(&mut heap).tuple_from_fn(len, |_| {
                     let (arg, tail) = cons(args).unwrap();
                     args = tail;
                     arg
-                })?
+                })
             } else {
                 head
             };
@@ -819,11 +814,12 @@ impl MatchProgram {
         args: &[Term],
         in_flags: u32,
         return_flags: &mut u32,
-    ) -> Result<Option<Term>, EtsError> {
+    ) -> Term {
         let mut runner = self.runner(Some(c_p.process()));
         let result = runner.run_trace_sized(c_p, args, in_flags);
         *return_flags = runner.return_flags;
-        result
+        debug_assert!(result.is_some() || *return_flags == 0);
+        result.unwrap_or_else(|| truth(false))
     }
 
     /// Run a trace program whose result `consume` sees before the pseudo process is cleaned up
@@ -835,10 +831,19 @@ impl MatchProgram {
         c_p: Option<&mut crate::CP<'_>>,
         self_: Term,
         args: &[Term],
-        consume: impl FnOnce(Option<Term>) -> Result<R, EtsError>,
-    ) -> Result<R, EtsError> {
+        consume: impl FnOnce(Term) -> R,
+    ) -> R {
         let mut runner = self.runner(c_p.as_deref().map(|c_p| c_p.process()));
-        runner.run_temporary((c_p, self_), (Term::NIL, args), consume)
+        let (outcome, mpsp) = runner.run_program(
+            c_p,
+            self_,
+            (Term::NIL, None),
+            args,
+            pam::ERTS_PAM_TMP_RESULT,
+        );
+        let result = consume(outcome.unwrap_or_else(|| truth(false)));
+        mpsp.cleanup_keep_heap();
+        result
     }
 
     /// How the clause heads bound the key of an ordered table.
@@ -990,7 +995,7 @@ impl MatchRunner<'_> {
             pam::ERTS_PAM_COPY_RESULT,
         );
         mpsp.cleanup_keep_heap();
-        result
+        Ok(result)
     }
 
     /// Run a trace program on `args`, the result built on `c_p`.
@@ -1000,7 +1005,7 @@ impl MatchRunner<'_> {
         c_p: &mut crate::CP<'_>,
         args: &[Term],
         in_flags: u32,
-    ) -> Result<Option<Term>, EtsError> {
+    ) -> Option<Term> {
         let self_ = crate::native_hooks::from_raw(
             c_p.heap()
                 .abi
@@ -1029,7 +1034,7 @@ impl MatchRunner<'_> {
     ) -> Result<R, EtsError> {
         let (outcome, mpsp) =
             self.run_program(c_p, self_, (object, None), args, pam::ERTS_PAM_TMP_RESULT);
-        let result = outcome.and_then(consume);
+        let result = consume(outcome);
         mpsp.cleanup_keep_heap();
         result
     }
@@ -1042,10 +1047,7 @@ impl MatchRunner<'_> {
         (object, stored): (Term, Option<&StoredTerm>),
         args: &[Term],
         in_flags: u32,
-    ) -> (
-        Result<Option<Term>, EtsError>,
-        &mut raw::ErtsMatchPseudoProcess,
-    ) {
+    ) -> (Option<Term>, &mut raw::ErtsMatchPseudoProcess) {
         let mpsp = self.mpsp.get_mut();
         let outcome = pam::db_prog_match(
             c_p,
@@ -1062,9 +1064,8 @@ impl MatchRunner<'_> {
         );
         self.return_flags = 0;
         let result = outcome.map(|outcome| {
-            let outcome = outcome?;
             self.return_flags = outcome.return_flags;
-            Some(outcome.value)
+            outcome.value
         });
         (result, mpsp)
     }

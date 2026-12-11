@@ -14,7 +14,7 @@ use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::addr;
 pub use super::rt::eq;
-use crate::common::args::ArgVal;
+use crate::common::args::{ArgImmed, ArgLabel, ArgRegister, ArgSource, ArgVal, ArgWord};
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_term::{Term, atoms, raw::term_from_bits};
 
@@ -44,18 +44,11 @@ const _: () = {
     assert!(TAG_IMMED1_PORT - TAG_IMMED1_PID == 0x4);
 };
 
-fn fail_label(m: &BeamModuleAssembler, fail: ArgVal) -> Option<Label> {
-    let ArgVal {
-        ty: Type::Label,
-        val: index,
-    } = fail
-    else {
-        unreachable!("failure label operand");
-    };
-    if index == 0 {
+fn fail_label(m: &BeamModuleAssembler, fail: ArgLabel) -> Option<Label> {
+    if fail.get() == 0 {
         None
     } else {
-        Some(m.resolve_beam_label(fail.r#as()))
+        Some(m.resolve_beam_label(fail))
     }
 }
 
@@ -181,12 +174,14 @@ impl BeamModuleAssembler {
     // (emit_bif_is_eq_ne_exact), OTP-29.1.1.
     pub fn emit_bif_is_eq_ne_exact(
         &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
         fail_value: u64,
         succ_value: u64,
     ) {
+        let lhs = ArgVal::from(lhs);
+        let rhs = ArgVal::from(rhs);
         debug_assert_ne!(fail_value, 0);
         debug_assert_ne!(succ_value, 0);
         self.cmp_arg_mem(arg_ref(lhs), rhs, super::beam_asm::register::ARG1);
@@ -228,15 +223,15 @@ impl BeamModuleAssembler {
             });
             self.asm.bind(next);
         }
-        self.mov_arg_from_reg(dst, super::beam_asm::register::RET)
+        self.mov_arg_from_reg(dst.into(), super::beam_asm::register::RET)
     }
 
     /// Emits the `is_eq_exact/2` atom result.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:88-92
     // (emit_bif_is_eq_exact), OTP-29.1.1.
-    pub fn emit_bif_is_eq_exact(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_is_eq_exact(&mut self, lhs: ArgRegister, rhs: ArgSource, dst: ArgRegister) {
         self.emit_bif_is_eq_ne_exact(
-            lhs,
+            ArgVal::from(lhs).r#as(),
             rhs,
             dst,
             Term::atom(atoms::FALSE).word(),
@@ -247,9 +242,9 @@ impl BeamModuleAssembler {
     /// Emits the `is_ne_exact/2` atom result.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:94-98
     // (emit_bif_is_ne_exact), OTP-29.1.1.
-    pub fn emit_bif_is_ne_exact(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_is_ne_exact(&mut self, lhs: ArgRegister, rhs: ArgSource, dst: ArgRegister) {
         self.emit_bif_is_eq_ne_exact(
-            lhs,
+            ArgVal::from(lhs).r#as(),
             rhs,
             dst,
             Term::atom(atoms::TRUE).word(),
@@ -259,16 +254,24 @@ impl BeamModuleAssembler {
 }
 
 impl BeamModuleAssembler {
-    fn emit_cond_to_bool(&mut self, condition: CondCode, dst: ArgVal) {
+    fn emit_cond_to_bool(&mut self, condition: CondCode, dst: ArgRegister) {
         use super::beam_asm::register::{ARG1, RET};
         self.asm.mov_imm(RET, Term::atom(atoms::TRUE).word());
         self.asm.mov_imm(ARG1, Term::atom(atoms::FALSE).word());
         self.asm.emit(|e| e.cmovcc_rr(condition, RET, ARG1));
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
-    fn emit_bif_is_ge_lt(&mut self, condition: CondCode, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    fn emit_bif_is_ge_lt(
+        &mut self,
+        condition: CondCode,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{ARG1, ARG2, RET, RETB, RETD};
+        let lhs = ArgVal::from(lhs);
+        let rhs = ArgVal::from(rhs);
         let generic = self.asm.new_label();
         let make_boolean = self.asm.new_label();
         self.mov_arg_to_reg(ARG2, rhs);
@@ -314,23 +317,25 @@ impl BeamModuleAssembler {
     /// Emits the guard comparison `is_ge/2`.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:164-186 (emit_bif_is_ge),
     // OTP-29.1.1.
-    pub fn emit_bif_is_ge(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
-        let both_small = self.always_small(lhs) && self.always_small(rhs);
+    pub fn emit_bif_is_ge(&mut self, lhs: ArgSource, rhs: ArgSource, dst: ArgRegister) {
+        let lhs_arg = ArgVal::from(lhs);
+        let rhs_arg = ArgVal::from(rhs);
+        let both_small = self.always_small(lhs_arg) && self.always_small(rhs_arg);
         if both_small {
-            if lhs.is_register()
-                && let Some(value) = rhs.as_immed()
-                && (value as i64 as i32) as i64 == value as i64
+            if lhs_arg.is_register()
+                && rhs_arg.is_immed()
+                && let Ok(value) = i32::try_from(rhs_arg.r#as::<ArgImmed>().get() as i64)
             {
-                let lhs_ref = get_arg_ref(lhs, 8);
-                self.asm.emit(|e| e.cmp_mi(lhs_ref, value as i64));
+                let lhs_ref = get_arg_ref(lhs_arg, 8);
+                self.asm.emit(|e| e.cmp_mi(lhs_ref, i64::from(value)));
                 return self.emit_cond_to_bool(CondCode::L, dst);
             }
-            if rhs.is_register()
-                && let Some(value) = lhs.as_immed()
-                && (value as i64 as i32) as i64 == value as i64
+            if rhs_arg.is_register()
+                && lhs_arg.is_immed()
+                && let Ok(value) = i32::try_from(lhs_arg.r#as::<ArgImmed>().get() as i64)
             {
-                let rhs_ref = get_arg_ref(rhs, 8);
-                self.asm.emit(|e| e.cmp_mi(rhs_ref, value as i64));
+                let rhs_ref = get_arg_ref(rhs_arg, 8);
+                self.asm.emit(|e| e.cmp_mi(rhs_ref, i64::from(value)));
                 return self.emit_cond_to_bool(CondCode::G, dst);
             }
         }
@@ -340,19 +345,25 @@ impl BeamModuleAssembler {
     /// Emits the guard comparison `is_lt/2`.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:188-196 (emit_bif_is_lt),
     // OTP-29.1.1.
-    pub fn emit_bif_is_lt(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_is_lt(&mut self, lhs: ArgSource, rhs: ArgSource, dst: ArgRegister) {
         self.emit_bif_is_ge_lt(CondCode::GE, lhs, rhs, dst)
     }
 
     /// Emits `bit_size/1`, inlining the exact-bitstring case.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:199-234 (emit_bif_bit_size),
     // OTP-29.1.1.
-    pub fn emit_bif_bit_size(&mut self, bif: ArgVal, fail: ArgVal, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_bit_size(
+        &mut self,
+        bif: ArgWord,
+        fail: ArgLabel,
+        src: ArgSource,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{ARG1, ARG2};
-        if !self.exact_type(src, type_id::BITSTRING) {
+        if !self.exact_type(src.into(), type_id::BITSTRING) {
             return self.emit_i_bif1(src, fail, bif, dst);
         }
-        self.mov_arg_to_reg(ARG2, src);
+        self.mov_arg_to_reg(ARG2, src.into());
         let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
         self.asm
             .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed, 8, 8)));
@@ -367,18 +378,24 @@ impl BeamModuleAssembler {
         self.asm.bind(not_sub_bits);
         self.asm.emit(|e| e.shl_ri(ARG1, TAG_IMMED1_SIZE));
         self.asm.emit(|e| e.or_ri(ARG1, TAG_IMMED1_SMALL));
-        self.mov_arg_from_reg(dst, ARG1)
+        self.mov_arg_from_reg(dst.into(), ARG1)
     }
 
     /// Emits `byte_size/1`, inlining the exact-bitstring case.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:236-272 (emit_bif_byte_size),
     // OTP-29.1.1.
-    pub fn emit_bif_byte_size(&mut self, bif: ArgVal, fail: ArgVal, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_byte_size(
+        &mut self,
+        bif: ArgWord,
+        fail: ArgLabel,
+        src: ArgSource,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{ARG1, ARG2};
-        if !self.exact_type(src, type_id::BITSTRING) {
+        if !self.exact_type(src.into(), type_id::BITSTRING) {
             return self.emit_i_bif1(src, fail, bif, dst);
         }
-        self.mov_arg_to_reg(ARG2, src);
+        self.mov_arg_to_reg(ARG2, src.into());
         let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
         self.asm
             .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed, 8, 8)));
@@ -394,15 +411,23 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.add_ri(ARG1, 7));
         self.asm.emit(|e| e.shl_ri(ARG1, TAG_IMMED1_SIZE - 3));
         self.asm.emit(|e| e.or_ri(ARG1, TAG_IMMED1_SMALL));
-        self.mov_arg_from_reg(dst, ARG1)
+        self.mov_arg_from_reg(dst.into(), ARG1)
     }
 
     /// Emits `element/2`, using the source tuple and position facts to choose its inline form.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:346-510 (emit_bif_element),
     // OTP-29.1.1.
-    pub fn emit_bif_element(&mut self, fail: ArgVal, pos: ArgVal, tuple: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_element(
+        &mut self,
+        fail: ArgLabel,
+        pos: ArgSource,
+        tuple: ArgSource,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{ARG1, ARG2, ARG3, ARG4, ARG5, RET};
         let fail = fail_label(self, fail);
+        let pos = ArgVal::from(pos);
+        let tuple = ArgVal::from(tuple);
         let position = pos.small_signed();
         let const_position = position.is_some_and(|n| n > 0 && n <= MAX_ARITYVAL);
 
@@ -451,7 +476,7 @@ impl BeamModuleAssembler {
                 }
             }
             self.asm.bind(next);
-            return self.mov_arg_from_reg(dst, RET);
+            return self.mov_arg_from_reg(dst.into(), RET);
         }
 
         if const_position {
@@ -522,16 +547,16 @@ impl BeamModuleAssembler {
             let fragment = self.ga_get(GlobalLabels::BifElementShared);
             self.safe_fragment_call(fragment);
         }
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Emits `hd/1` with a cons-cell fast path.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:531-551 (emit_bif_hd),
     // OTP-29.1.1.
-    pub fn emit_bif_hd(&mut self, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_hd(&mut self, src: ArgSource, dst: ArgRegister) {
         use super::beam_asm::register::{ARG2, RET, RETB};
         let good_cons = self.asm.new_label();
-        self.mov_arg_to_reg(RET, src);
+        self.mov_arg_to_reg(RET, src.into());
         self.asm
             .emit(|e| e.test_ri(RETB, TAG_PRIMARY_MASK - i64::from(TAG_PRIMARY_LIST)));
         self.asm.short_jcc(CondCode::E, good_cons);
@@ -540,7 +565,7 @@ impl BeamModuleAssembler {
         self.asm.bind(good_cons);
         let list = self.asm.emit_ptr_val(RET, RET);
         self.asm.emit(|e| e.mov_rm(ARG2, get_car_ref(list, 8)));
-        self.mov_arg_from_reg(dst, ARG2)
+        self.mov_arg_from_reg(dst.into(), ARG2)
     }
 
     /// Emits `is_map_key/2`, specializing a known map argument.
@@ -548,17 +573,18 @@ impl BeamModuleAssembler {
     // (emit_bif_is_map_key), OTP-29.1.1.
     pub fn emit_bif_is_map_key(
         &mut self,
-        bif: ArgVal,
-        fail: ArgVal,
-        key: ArgVal,
-        src: ArgVal,
-        dst: ArgVal,
+        bif: ArgWord,
+        fail: ArgLabel,
+        key: ArgSource,
+        src: ArgSource,
+        dst: ArgRegister,
     ) {
         use super::beam_asm::register::{ARG1, ARG2, RET};
-        if !self.exact_type(src, type_id::MAP) {
+        if !self.exact_type(src.into(), type_id::MAP) {
             return self.emit_i_bif2(key, src, fail, bif, dst);
         }
-        self.mov_arg_to_reg(ARG1, src);
+        let key = ArgVal::from(key);
+        self.mov_arg_to_reg(ARG1, src.into());
         self.mov_arg_to_reg(ARG2, key);
         if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE)
             && BeamAssembler::has_cpu_feature(CpuFeature::Bmi2)
@@ -578,9 +604,17 @@ impl BeamModuleAssembler {
     /// Emits `map_get/2`, including the body and guard error paths.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:608-681 (emit_bif_map_get),
     // OTP-29.1.1.
-    pub fn emit_bif_map_get(&mut self, fail: ArgVal, key: ArgVal, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_map_get(
+        &mut self,
+        fail: ArgLabel,
+        key: ArgSource,
+        src: ArgSource,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{ARG1, ARG2, RET, RETB};
         let fail = fail_label(self, fail);
+        let key = ArgVal::from(key);
+        let src = ArgVal::from(src);
         let good_key = self.asm.new_label();
         self.mov_arg_to_reg(ARG1, src);
         self.mov_arg_to_reg(ARG2, key);
@@ -642,15 +676,16 @@ impl BeamModuleAssembler {
             self.asm.fragment_call_abs(fragment);
         }
         self.asm.bind(good_key);
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Emits `map_size/1`, inlining the exact-map case.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:703-754 (emit_bif_map_size),
     // OTP-29.1.1.
-    pub fn emit_bif_map_size(&mut self, fail: ArgVal, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_map_size(&mut self, fail: ArgLabel, src: ArgSource, dst: ArgRegister) {
         use super::beam_asm::register::{RET, RETB};
         let fail = fail_label(self, fail);
+        let src = ArgVal::from(src);
         let error = self.asm.new_label();
         let good_map = self.asm.new_label();
         self.mov_arg_to_reg(RET, src);
@@ -685,11 +720,19 @@ impl BeamModuleAssembler {
                 m.asm.emit(|e| e.or_ri(RETB, TAG_IMMED1_SMALL));
             }
         });
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
-    fn emit_bif_min_max(&mut self, condition: CondCode, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    fn emit_bif_min_max(
+        &mut self,
+        condition: CondCode,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{ARG1, ARG2, RET, RETB, RETD};
+        let lhs = ArgVal::from(lhs);
+        let rhs = ArgVal::from(rhs);
         let generic = self.asm.new_label();
         let do_cmov = self.asm.new_label();
         let both_small = self.always_small(lhs) && self.always_small(rhs);
@@ -743,29 +786,30 @@ impl BeamModuleAssembler {
         }
         self.asm.bind(do_cmov);
         self.asm.emit(|e| e.cmovcc_rr(condition, ARG1, ARG2));
-        self.mov_arg_from_reg(dst, ARG1)
+        self.mov_arg_from_reg(dst.into(), ARG1)
     }
 
     /// Emits `max/2`.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:825-829 (emit_bif_max),
     // OTP-29.1.1.
-    pub fn emit_bif_max(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_max(&mut self, lhs: ArgSource, rhs: ArgSource, dst: ArgRegister) {
         self.emit_bif_min_max(CondCode::L, lhs, rhs, dst)
     }
 
     /// Emits `min/2`.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:831-839 (emit_bif_min),
     // OTP-29.1.1.
-    pub fn emit_bif_min(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_min(&mut self, lhs: ArgSource, rhs: ArgSource, dst: ArgRegister) {
         self.emit_bif_min_max(CondCode::G, lhs, rhs, dst)
     }
 
     /// Emits `node/1` for internal and external identifiers.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:851-934 (emit_bif_node),
     // OTP-29.1.1.
-    pub fn emit_bif_node(&mut self, fail: ArgVal, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_node(&mut self, fail: ArgLabel, src: ArgRegister, dst: ArgRegister) {
         use super::beam_asm::register::{ARG1, ARG2, RETB, RETD};
         let fail = fail_label(self, fail);
+        let src = ArgVal::from(src);
         let identifier = type_id::PID | type_id::PORT | type_id::REFERENCE;
         let always_identifier = self.always_one_of(src, identifier);
         let test_internal = self.asm.new_label();
@@ -838,14 +882,21 @@ impl BeamModuleAssembler {
                 qword_ptr(ARG1, arinsal_term::ERL_NODE_SYSNAME_OFFSET as i32),
             )
         });
-        self.mov_arg_from_reg(dst, ARG1)
+        self.mov_arg_from_reg(dst.into(), ARG1)
     }
 
     /// Emits `tuple_size/1`, inlining an exact tuple argument.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:936-957 (emit_bif_tuple_size),
     // OTP-29.1.1.
-    pub fn emit_bif_tuple_size(&mut self, bif: ArgVal, fail: ArgVal, src: ArgVal, dst: ArgVal) {
+    pub fn emit_bif_tuple_size(
+        &mut self,
+        bif: ArgWord,
+        fail: ArgLabel,
+        src: ArgRegister,
+        dst: ArgRegister,
+    ) {
         use super::beam_asm::register::{RET, RETB, RETD};
+        let src = ArgVal::from(src);
         if self.exact_type(src, type_id::TUPLE) {
             self.mov_arg_to_reg(RET, src);
             let boxed = self.asm.emit_ptr_val(RET, RET);
@@ -854,9 +905,9 @@ impl BeamModuleAssembler {
             self.asm
                 .emit(|e| e.shr_ri(RETD, HEADER_ARITY_OFFSET - TAG_IMMED1_SIZE));
             self.asm.emit(|e| e.or_ri(RETB, TAG_IMMED1_SMALL));
-            self.mov_arg_from_reg(dst, RET)
+            self.mov_arg_from_reg(dst.into(), RET)
         } else {
-            self.emit_i_bif1(src, fail, bif, dst)
+            self.emit_i_bif1(src.r#as(), fail, bif, dst)
         }
     }
 }
@@ -1019,7 +1070,11 @@ mod tests {
         )
         .expect("GNU as");
         let mut eq_module = BeamModuleAssembler::new(0);
-        eq_module.emit_bif_is_eq_exact(ArgVal::xreg(0), ArgVal::immed(111), ArgVal::xreg(0));
+        eq_module.emit_bif_is_eq_exact(
+            ArgVal::xreg(0).r#as(),
+            ArgVal::immed(111).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         assert_eq!(eq_module.asm.a.bytes(Section::Code), eq_expected);
 
         let dump = erts_dump("edlin").expect("OTP 29.1.1 jdump for boot module");
@@ -1035,7 +1090,11 @@ mod tests {
         )
         .expect("GNU as");
         let mut ne_module = BeamModuleAssembler::new(0);
-        ne_module.emit_bif_is_ne_exact(ArgVal::xreg(0), ArgVal::immed(59), ArgVal::xreg(0));
+        ne_module.emit_bif_is_ne_exact(
+            ArgVal::xreg(0).r#as(),
+            ArgVal::immed(59).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         assert_eq!(ne_module.asm.a.bytes(Section::Code), ne_expected);
     }
 
@@ -1054,7 +1113,11 @@ mod tests {
             .map(|line| erts_to_arinsal(line))
             .collect::<Vec<_>>();
         let mut eq_module = BeamModuleAssembler::new(0);
-        eq_module.emit_bif_is_eq_exact(ArgVal::xreg(0), ArgVal::yreg(0), ArgVal::xreg(0));
+        eq_module.emit_bif_is_eq_exact(
+            ArgVal::xreg(0).r#as(),
+            ArgVal::yreg(0).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         let eq_actual = eq_module.asm.a.bytes(Section::Code);
         assert_eq!(
             matches_with_global_jumps(&eq_expected, eq_actual, &[]),
@@ -1074,7 +1137,11 @@ mod tests {
             .map(|line| erts_to_arinsal(line))
             .collect::<Vec<_>>();
         let mut ne_module = BeamModuleAssembler::new(0);
-        ne_module.emit_bif_is_ne_exact(ArgVal::yreg(0), ArgVal::xreg(0), ArgVal::xreg(0));
+        ne_module.emit_bif_is_ne_exact(
+            ArgVal::yreg(0).r#as(),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         let ne_actual = ne_module.asm.a.bytes(Section::Code);
         assert_eq!(
             matches_with_global_jumps(&ne_expected, ne_actual, &[]),
@@ -1092,7 +1159,11 @@ mod tests {
             .expect("small immediate is_ge/2");
         let mut module = fragment_module();
         add_type(&mut module, type_id::INTEGER, Some(0), Some(10));
-        module.emit_bif_is_ge(ArgVal::typed_x(0, 1), ArgVal::immed(31), ArgVal::xreg(0));
+        module.emit_bif_is_ge(
+            ArgVal::typed_x(0, 1).r#as(),
+            ArgVal::immed(31).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &ge, "is_ge/2");
 
         let dump = erts_dump("erl_parse").expect("OTP 29.1.1 jdump for erl_parse");
@@ -1101,7 +1172,11 @@ mod tests {
             .find(|block| block.iter().any(|line| line == "mov esi, 4111"))
             .expect("general is_lt/2");
         let mut module = fragment_module();
-        module.emit_bif_is_lt(ArgVal::xreg(0), ArgVal::immed(4111), ArgVal::xreg(0));
+        module.emit_bif_is_lt(
+            ArgVal::xreg(0).r#as(),
+            ArgVal::immed(4111).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &lt, "is_lt/2");
 
         let dump = erts_dump("binary").expect("OTP 29.1.1 jdump for binary");
@@ -1114,7 +1189,12 @@ mod tests {
         add_type(&mut module, type_id::BITSTRING, None, None);
         module.mov_arg_to_reg(super::super::beam_asm::register::TMP1, source);
         let start = module.asm.a.offset();
-        module.emit_bif_bit_size(ArgVal::immed(0), ArgVal::label(0), source, ArgVal::xreg(0));
+        module.emit_bif_bit_size(
+            ArgVal::word(0).r#as(),
+            ArgLabel::new(0),
+            source.r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes(&bytes[start..], &bit_size, "bit_size/1");
 
@@ -1127,7 +1207,12 @@ mod tests {
         add_type(&mut module, type_id::BITSTRING, None, None);
         module.mov_arg_to_reg(super::super::beam_asm::register::TMP1, source);
         let start = module.asm.a.offset();
-        module.emit_bif_byte_size(ArgVal::immed(0), ArgVal::label(0), source, ArgVal::xreg(1));
+        module.emit_bif_byte_size(
+            ArgVal::word(0).r#as(),
+            ArgLabel::new(0),
+            source.r#as(),
+            ArgVal::xreg(1).r#as(),
+        );
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes(&bytes[start..], &byte_size, "byte_size/1");
 
@@ -1142,10 +1227,10 @@ mod tests {
         let mut module = fragment_module();
         add_type(&mut module, type_id::TUPLE, None, None);
         module.emit_bif_element(
-            ArgVal::label(0),
-            ArgVal::immed(31),
-            ArgVal::typed_x(0, 1),
-            ArgVal::xreg(6),
+            ArgLabel::new(0),
+            ArgVal::immed(31).r#as(),
+            ArgVal::typed_x(0, 1).r#as(),
+            ArgVal::xreg(6).r#as(),
         );
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &element, "element/2");
 
@@ -1159,7 +1244,7 @@ mod tests {
             })
             .expect("hd/1 cons fast path");
         let mut module = fragment_module();
-        module.emit_bif_hd(ArgVal::yreg(2), ArgVal::xreg(0));
+        module.emit_bif_hd(ArgVal::yreg(2).r#as(), ArgVal::xreg(0).r#as());
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &hd, "hd/1");
 
         let dump = erts_dump("io_lib").expect("OTP 29.1.1 jdump for io_lib");
@@ -1174,10 +1259,10 @@ mod tests {
         let mut module = fragment_module();
         add_type(&mut module, type_id::TUPLE, None, None);
         module.emit_bif_tuple_size(
-            ArgVal::immed(0),
-            ArgVal::label(0),
-            ArgVal::typed_x(0, 1),
-            ArgVal::xreg(7),
+            ArgVal::word(0).r#as(),
+            ArgLabel::new(0),
+            ArgVal::typed_x(0, 1).r#as(),
+            ArgVal::xreg(7).r#as(),
         );
         assert_dump_bytes(
             module.asm.a.bytes(Section::Code),
@@ -1200,11 +1285,11 @@ mod tests {
         module.mov_arg_to_reg(super::super::beam_asm::register::ARG1, src);
         let start = module.asm.a.offset();
         module.emit_bif_is_map_key(
-            ArgVal::immed(0),
-            ArgVal::label(0),
-            ArgVal::xreg(0),
-            src,
-            ArgVal::xreg(0),
+            ArgVal::word(0).r#as(),
+            ArgLabel::new(0),
+            ArgVal::xreg(0).r#as(),
+            src.r#as(),
+            ArgVal::xreg(0).r#as(),
         );
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes(&bytes[start..], &map_key, "is_map_key/2");
@@ -1225,7 +1310,12 @@ mod tests {
         add_type(&mut module, type_id::MAP, None, None);
         module.asm.a.embed(&[0x90]);
         let start = module.asm.a.offset();
-        module.emit_bif_map_get(ArgVal::label(0), ArgVal::xreg(0), src, ArgVal::xreg(0));
+        module.emit_bif_map_get(
+            ArgLabel::new(0),
+            ArgVal::xreg(0).r#as(),
+            src.r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes_at(&bytes[start..], &map_get, "map_get/2", start);
 
@@ -1241,7 +1331,7 @@ mod tests {
         let src = ArgVal::typed_y(1, 1);
         let mut module = fragment_module();
         add_type(&mut module, type_id::MAP, None, None);
-        module.emit_bif_map_size(ArgVal::label(0), src, ArgVal::xreg(0));
+        module.emit_bif_map_size(ArgLabel::new(0), src.r#as(), ArgVal::xreg(0).r#as());
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &map_size, "map_size/1");
 
         let dump = erts_dump("logger_formatter").expect("OTP 29.1.1 jdump for logger_formatter");
@@ -1259,7 +1349,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut module = fragment_module();
-        module.emit_bif_max(ArgVal::immed(175), ArgVal::xreg(0), ArgVal::xreg(0));
+        module.emit_bif_max(
+            ArgVal::immed(175).r#as(),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &max, "max/2");
 
         let dump = erts_dump("prim_zip").expect("OTP 29.1.1 jdump for prim_zip");
@@ -1269,7 +1363,11 @@ mod tests {
             .expect("small min/2");
         let mut module = fragment_module();
         add_type(&mut module, type_id::INTEGER, Some(0), Some(100));
-        module.emit_bif_min(ArgVal::typed_x(1, 1), ArgVal::immed(959), ArgVal::xreg(1));
+        module.emit_bif_min(
+            ArgVal::typed_x(1, 1).r#as(),
+            ArgVal::immed(959).r#as(),
+            ArgVal::xreg(1).r#as(),
+        );
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &min, "min/2");
 
         let dump = erts_dump("group").expect("OTP 29.1.1 jdump for group");
@@ -1299,7 +1397,11 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = module_block(&expected, 0);
         let mut module = fragment_module();
-        module.emit_bif_node(ArgVal::label(0), ArgVal::xreg(0), ArgVal::xreg(0));
+        module.emit_bif_node(
+            ArgLabel::new(0),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::xreg(0).r#as(),
+        );
         let expected_reloc_bytes = gnu_as(&expected).expect("GNU as");
         let expected_bytes = gnu_as(&expected).expect("GNU as");
         assert_eq!(

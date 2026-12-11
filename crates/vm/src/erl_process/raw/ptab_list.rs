@@ -17,6 +17,48 @@ use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::AtomicU64;
 
+impl crate::erl_ptab::ErtsPTab {
+    /// Visit the occupied process slots under a single thread-progress delay.
+    // Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next), OTP-29.1.1.
+    #[inline(never)]
+    pub(in crate::erl_process) fn with_slot_range_inner(
+        &self,
+        first: u32,
+        limit: u32,
+        max: Option<usize>,
+        f: &mut impl FnMut(&crate::ProcRef),
+    ) -> u32 {
+        use arinsal_thr_progress::{LookupScope, erts_thr_progress_unmanaged_delay};
+        use std::sync::atomic::Ordering;
+
+        let delay = erts_thr_progress_unmanaged_delay();
+        let invalid = self.ids.invalid_element();
+        let limit = limit.min(self.ids.process_slot_count());
+        let max = max.unwrap_or(usize::MAX);
+        let mut pix = first.min(limit);
+        let mut visited = 0;
+        'scan: for chunk in self.ids.process_slot_chunks(pix) {
+            for slot in chunk {
+                if pix >= limit || visited >= max {
+                    break 'scan;
+                }
+                let raw = slot.load(Ordering::Acquire);
+                // `el != invalid_element` of ptab_list_bif_engine / erts_ptab_processes_next.
+                if !raw.is_null() && raw != invalid {
+                    let _lookup = LookupScope::enter();
+                    // SAFETY: the table holds the element reference through the delay, or
+                    // until the caller releases the write lock for a ptab list scan.
+                    unsafe { crate::ProcRef::with_borrowed(raw, &mut *f) };
+                    visited += 1;
+                }
+                pix += 1;
+            }
+        }
+        drop(delay);
+        pix
+    }
+}
+
 /// `struct ErtsPTabDeletedElement_`: a deleted table element (`ix >= 0`) or the marker of one
 /// list BIF invocation (`ix == -1`), allocated as `ERTS_ALC_T_PTAB_LIST_DEL`.
 #[repr(C)]

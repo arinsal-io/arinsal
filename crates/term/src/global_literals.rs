@@ -177,7 +177,7 @@ impl HeapAlloc for GlobalLiteralBuild {
         store(bin_ref.wrapping_add(2), crate::heap::load(slot));
         store(slot, bin_ref as u64);
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
     }
 

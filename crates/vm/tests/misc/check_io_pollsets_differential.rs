@@ -39,6 +39,78 @@ fn check_io_info_matches_erl() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn check_io_pollset_descriptor_exhaustion_matches_erl() {
+    use arinsal_difftest::child::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    fn run(node: &Command, limit: &str, scheduler_poll: &str) -> std::process::Output {
+        let mut command = arinsal_difftest::child::timeout();
+        command
+            .args(["15", "/bin/sh", "-c"])
+            .arg(r#"ulimit -c 0 && ulimit -n "$1" && shift && exec "$@""#)
+            .args(["sh", limit])
+            .arg(node.get_program())
+            .args([
+                "+S",
+                "1:1",
+                "+A",
+                "1",
+                "+IOs",
+                scheduler_poll,
+                "-noshell",
+                "-eval",
+                "halt().",
+            ])
+            .envs(
+                node.get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            )
+            .output_polled()
+            .expect("run node with RLIMIT_NOFILE")
+    }
+
+    let Some(erl) = arinsal_difftest::reference::erl() else {
+        eprintln!("erl unavailable; skipping check_io descriptor exhaustion differential test");
+        return;
+    };
+    let cli = crate::common::arinsal_binary().expect("build target/debug/arinsal first");
+    let otp_root = arinsal_difftest::reference::otp_root().expect("OTP root");
+    let mut arinsal = Command::new(cli);
+    arinsal.env("ARINSAL_OTP_ROOT", otp_root);
+    for (limit, scheduler_poll, failure) in [
+        (
+            "6",
+            "true",
+            "erts_poll_create_pollset(): Failed to create epoll set",
+        ),
+        ("7", "true", "create_wakeup_pipe(): Failed to create pipe"),
+        ("7", "false", "create_wakeup_pipe(): Failed to create pipe"),
+    ] {
+        let expected = run(&erl, limit, scheduler_poll);
+        let actual = run(&arinsal, limit, scheduler_poll);
+        let normalize = |output: std::process::Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let line = stderr
+                .lines()
+                .find_map(|line| line.find(failure).map(|offset| line[offset..].to_string()));
+            (output.status.signal(), line, stderr.into_owned())
+        };
+        let (expected_signal, expected_line, expected_stderr) = normalize(expected);
+        let (actual_signal, actual_line, actual_stderr) = normalize(actual);
+        assert_eq!(expected_signal, Some(libc::SIGABRT), "{expected_stderr}");
+        assert_eq!(
+            expected_line,
+            Some(format!("{failure}: emfile (24)")),
+            "{expected_stderr}"
+        );
+        assert_eq!(actual_signal, expected_signal, "{actual_stderr}");
+        assert_eq!(actual_line, expected_line, "{actual_stderr}");
+    }
+}
+
 #[test]
 fn sys_misc_tracks_unix_driver_data_and_pollsets() {
     let expr = r#"begin

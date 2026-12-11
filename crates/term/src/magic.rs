@@ -1,7 +1,7 @@
-//! Magic reference terms: the `ErtsMRefThing` side of a magic binary.
+//! Port of erts/emulator/beam/erl_bif_unique.c for the `ErtsMRefThing` side of a magic binary.
 
+use crate::MagicBin;
 use crate::raw::magic_bin::thing_block;
-use crate::{MagicBin, MagicRef};
 
 impl crate::Term {
     /// `erts_magic_ref_save_bin` for a reference term; other terms are left alone.
@@ -28,19 +28,13 @@ impl crate::Term {
         self,
         visit: impl FnOnce(&T) -> R,
     ) -> Option<R> {
-        // SAFETY: like every `Term` accessor taking a pointer-tagged term, the caller holds the
-        // term in a live heap (a BIF argument or register), which retains the magic binary on
-        // its off-heap list for the duration of this call.
-        let magic = unsafe { self.magic_ref() }?;
+        let magic = thing_block(self.magic_word()?);
         magic.downcast_ref::<T>().map(visit)
     }
 
-    /// Borrow the magic binary of a live reference term.
-    ///
-    /// # Safety
-    /// The term's heap and its off-heap owners must stay live for the borrow.
-    pub unsafe fn magic_ref<'a>(self) -> Option<&'a MagicRef> {
-        let word = self.magic_word()?;
-        Some(thing_block(word))
+    /// Numbers of a local magic reference, read through its magic binary.
+    // Port of erts/emulator/beam/erl_term.h (internal_magic_thing_ref_numbers), OTP-29.1.1.
+    pub fn magic_ref_numbers(self) -> Option<[u32; 3]> {
+        Some(thing_block(self.magic_word()?).ref_numbers())
     }
 }

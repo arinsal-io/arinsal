@@ -1548,9 +1548,7 @@ mod tests {
 
     fn ctl(heap: &mut VecHeap, atom: &str) -> Term {
         let atom = Term::atom(global_atoms().intern(atom).unwrap());
-        TermBuilder::new(heap)
-            .tuple(&[Term::small(2).unwrap(), atom])
-            .unwrap()
+        TermBuilder::new(heap).tuple2(Term::small(2).unwrap(), atom)
     }
 
     #[test]
@@ -1595,9 +1593,7 @@ mod tests {
         arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut heap = VecHeap::new();
         let pid = Term::pid_from_data((1 << arinsal_term::ptab::PID_NUM_SIZE) | 5);
-        let ctl = TermBuilder::new(&mut heap)
-            .tuple(&[Term::small(1).unwrap(), pid])
-            .unwrap();
+        let ctl = TermBuilder::new(&mut heap).tuple2(Term::small(1).unwrap(), pid);
         let mut cache = ErtsAtomCache::default();
         let map = ErtsAtomCacheMap::default();
         let out = encode_signal(ctl, None, 0, &mut cache, &map, 1);
@@ -1611,7 +1607,7 @@ mod tests {
     }
 
     fn tuple(heap: &mut VecHeap, elems: &[Term]) -> Term {
-        TermBuilder::new(heap).tuple(elems).unwrap()
+        TermBuilder::new(heap).tuple(elems)
     }
 
     fn small(n: i64) -> Term {
@@ -1762,7 +1758,7 @@ mod tests {
         let data: Vec<u8> = (0..4096).map(|i| (i * 3) as u8).collect();
         let mut builder = TermBuilder::new(&mut heap);
         let bin = builder.binary(&data);
-        let msg = builder.tuple(&[bin, Term::small(5).unwrap()]).unwrap();
+        let msg = builder.tuple2(bin, Term::small(5).unwrap());
         let (owner, _) = crate::raw::refc_payload(bin).expect("a refc binary");
         let refs = owner.ref_count().unwrap();
         let me = Term::pid_from_data((1 << arinsal_term::ptab::PID_NUM_SIZE) | 5);
@@ -1852,7 +1848,7 @@ mod tests {
             .collect();
         let mut builder = TermBuilder::new(&mut heap);
         let bin = builder.binary(&data);
-        let msg = builder.tuple(&[bin, Term::small(5).unwrap()]).unwrap();
+        let msg = builder.tuple2(bin, Term::small(5).unwrap());
         let (owner, base) = crate::raw::refc_payload(bin).expect("a refc binary");
         let offset = base - owner.payload_ptr() as usize;
         let refs = owner.ref_count().unwrap();

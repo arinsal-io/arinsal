@@ -1,6 +1,22 @@
-//! Port of erts/emulator/beam/bif.c (setelement_3), OTP-29.1.1.
+//! Port of erts/emulator/beam/bif.c (setelement_3, list_to_tuple_1), OTP-29.1.1.
 
-use arinsal_term::ProcessHeap;
+use arinsal_term::{ProcessHeap, Term};
+
+/// Check the list length before building its tuple.
+// Port of erts/emulator/beam/bif.c (list_to_tuple_1), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn list_to_tuple_body(
+    heap: &mut ProcessHeap,
+    list: Term,
+    on_badarg: impl FnOnce() -> u64,
+) -> u64 {
+    let len = arinsal_term::raw::proper_list_len(list);
+    if !(0..=super::ERTS_MAX_TUPLE_SIZE as isize).contains(&len) {
+        return on_badarg();
+    }
+    // SAFETY: the count proves the arity and the BIF keeps the list's heap stable.
+    unsafe { arinsal_term::raw::list_to_tuple(list, len as usize, heap).word() }
+}
 
 /// Validate `BIF_ARG_1..2`, reserve `arity + 1` words with `HAlloc`, copy the tuple with
 /// non-overlapping `memcpy`, and overwrite slot `ix` with `BIF_ARG_3`. Calls `on_badarg`
@@ -42,4 +58,11 @@ pub(super) fn setelement_body(
         hp.add(ix).write(reg.add(2).read());
         hp as u64 + 2
     }
+}
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD), OTP-29.1.1.
+// SAFETY: the trapping process owns the magic binary context through its private trap
+// argument. It runs on one scheduler at a time, so payload accesses cannot overlap.
+unsafe impl<T> arinsal_term::ExclusiveMagicPayload for crate::bif_traps::TrapContext<T> where
+    Self: arinsal_term::MagicPayload
+{
 }

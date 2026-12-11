@@ -23,36 +23,30 @@ struct Pair {
 
 /// Two structurally equal copies built separately, so no subterm is pointer-identical.
 fn var<H: HeapAlloc + ?Sized>(b: &mut TermBuilder<'_, H>, n: i64) -> Term {
-    let name = b.tuple(&[atom("@ssa_var"), small(n)]).unwrap();
-    b.tuple(&[atom("b_var"), name]).unwrap()
+    let name = b.tuple2(atom("@ssa_var"), small(n));
+    b.tuple2(atom("b_var"), name)
 }
 
 fn build(heap: &mut ProcessHeap, variant: u8) -> Vec<Term> {
     let mut b = TermBuilder::new(heap);
-    let tuple = b
-        .tuple(&[
-            atom("a"),
-            small(1),
-            atom("b"),
-            small(2),
-            atom("c"),
-            small(3),
-        ])
-        .unwrap();
-    let record = b
-        .tuple(&[atom("rec"), atom("foo"), small(42), atom("bar")])
-        .unwrap();
+    let tuple = b.tuple(&[
+        atom("a"),
+        small(1),
+        atom("b"),
+        small(2),
+        atom("c"),
+        small(3),
+    ]);
+    let record = b.tuple4(atom("rec"), atom("foo"), small(42), atom("bar"));
     let args = {
         let v1 = var(&mut b, 8);
-        let lit = b.tuple(&[atom("b_literal"), small(1)]).unwrap();
-        let ctx = b.tuple(&[atom("b_var"), atom("ctx")]).unwrap();
+        let lit = b.tuple2(atom("b_literal"), small(1));
+        let ctx = b.tuple2(atom("b_var"), atom("ctx"));
         b.list_from_iter([v1, lit, ctx])
     };
     let dst = var(&mut b, 7);
     let anno = b.flatmap_from_pairs(&[]).unwrap();
-    let ssa = b
-        .tuple(&[atom("b_set"), anno, dst, atom("bs_get_tail"), args])
-        .unwrap();
+    let ssa = b.tuple5(atom("b_set"), anno, dst, atom("bs_get_tail"), args);
     let list = b.list_from_iter(["a", "b", "c", "d", "e", "f"].into_iter().map(atom));
     let ints = b.list_from_iter((1..=8).map(small));
     let map = b
@@ -65,39 +59,34 @@ fn build(heap: &mut ProcessHeap, variant: u8) -> Vec<Term> {
         ])
         .unwrap();
     // `variant` 1 differs at the first element, 2 at the last, 0 not at all.
-    let first = b
-        .tuple(&[
-            atom(if variant == 1 { "y" } else { "x" }),
-            small(2),
-            small(3),
-            small(4),
-            small(5),
-            small(6),
-            small(7),
-            small(8),
-        ])
-        .unwrap();
-    let last = b
-        .tuple(&[
-            small(1),
-            small(2),
-            small(3),
-            small(4),
-            small(5),
-            small(6),
-            small(7),
-            small(if variant == 2 { 9 } else { 8 }),
-        ])
-        .unwrap();
+    let first = b.tuple(&[
+        atom(if variant == 1 { "y" } else { "x" }),
+        small(2),
+        small(3),
+        small(4),
+        small(5),
+        small(6),
+        small(7),
+        small(8),
+    ]);
+    let last = b.tuple(&[
+        small(1),
+        small(2),
+        small(3),
+        small(4),
+        small(5),
+        small(6),
+        small(7),
+        small(if variant == 2 { 9 } else { 8 }),
+    ]);
     let ssa_last = {
         let v1 = var(&mut b, if variant == 2 { 9 } else { 8 });
-        let lit = b.tuple(&[atom("b_literal"), small(1)]).unwrap();
-        let ctx = b.tuple(&[atom("b_var"), atom("ctx")]).unwrap();
+        let lit = b.tuple2(atom("b_literal"), small(1));
+        let ctx = b.tuple2(atom("b_var"), atom("ctx"));
         let args = b.list_from_iter([v1, lit, ctx]);
         let dst = var(&mut b, 7);
         let anno = b.flatmap_from_pairs(&[]).unwrap();
-        b.tuple(&[atom("b_set"), anno, dst, atom("bs_get_tail"), args])
-            .unwrap()
+        b.tuple5(atom("b_set"), anno, dst, atom("bs_get_tail"), args)
     };
     vec![tuple, record, ssa, list, map, ints, first, last, ssa_last]
 }

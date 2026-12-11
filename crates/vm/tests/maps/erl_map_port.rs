@@ -350,11 +350,8 @@ fn take_and_flatmap_next_vs_erl() {
     );
 
     let mut heap = VecHeap::new();
-    let tuple_key = |key: i64, heap: &mut VecHeap| {
-        arinsal_term::TermBuilder::new(heap)
-            .tuple(&[small(key)])
-            .unwrap()
-    };
+    let tuple_key =
+        |key: i64, heap: &mut VecHeap| arinsal_term::TermBuilder::new(heap).tuple(&[small(key)]);
     let flat_pairs = (1..=8)
         .map(|key| (tuple_key(key, &mut heap), small(key * 10)))
         .collect::<Vec<_>>();

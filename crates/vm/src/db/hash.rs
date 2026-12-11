@@ -2726,7 +2726,7 @@ pub(super) fn db_get_binary_info_hash(
     tb.hash().with_raw_objects_hash(hash, |objects| {
         for object in objects {
             if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {
-                binaries.extend(object.refc_binaries(ret)?);
+                binaries.extend(object.refc_binaries(ret));
             }
         }
         Ok::<_, EtsError>(())

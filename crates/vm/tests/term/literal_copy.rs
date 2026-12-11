@@ -15,11 +15,11 @@ fn fixture(area: &mut LiteralArea, heap: &mut VecHeap) -> (Term, Term) {
         let mut builder = area.builder();
         let list = builder.list_from_slice(&[small(1), small(2)]);
         let float = builder.float(1.5);
-        builder.tuple(&[list, float]).unwrap()
+        builder.tuple2(list, float)
     };
     let mut builder = TermBuilder::new(heap);
     let improper = builder.cons(literal, literal);
-    let outer = builder.tuple(&[literal, improper]).unwrap();
+    let outer = builder.tuple2(literal, improper);
     (literal, outer)
 }
 
@@ -103,7 +103,7 @@ fn copy_shared_honours_copy_literals() {
 fn literal_membership_uses_reserved_range_after_drop() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut area = LiteralArea::with_capacity_words(8);
-    let literal = area.builder().tuple(&[small(1)]).unwrap();
+    let literal = area.builder().tuple(&[small(1)]);
     assert!(literal.is_literal());
     let address = literal.tagged_word() & !7;
     drop(area);
@@ -117,8 +117,8 @@ fn literal_collection_forwards_aliases_into_the_old_heap() {
     let mut fragments = VecHeap::with_initial_chunk_words(4);
     let mut builder = TermBuilder::new(&mut fragments);
     let shared = builder.list_from_slice(&[small(1), small(2)]);
-    let first = builder.tuple(&[shared, small(3)]).unwrap();
-    let second = builder.tuple(&[shared, small(4)]).unwrap();
+    let first = builder.tuple2(shared, small(3));
+    let second = builder.tuple2(shared, small(4));
     let mut literal_roots = [first, second];
     let area = fragments.move_literals(literal_roots.iter_mut());
     let mut heap = ProcessHeap::with_words(64);

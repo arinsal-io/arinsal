@@ -448,9 +448,7 @@ fn make_list(p: &mut crate::CP<'_>, values: impl IntoIterator<Item = Term>) -> T
 }
 
 fn make_tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-        .tuple(values)
-        .expect("a code info tuple is far below the tuple arity limit")
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).tuple(values)
 }
 
 fn info_list(p: &mut crate::CP<'_>, items: impl IntoIterator<Item = Term>) -> Term {

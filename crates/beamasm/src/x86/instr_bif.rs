@@ -6,7 +6,10 @@ use arinsal_term::{ErtsCodeMfa, Term, atoms};
 use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{self, CondCode, Mem, byte_ptr, dword_ptr, qword_ptr};
 
-use crate::common::args::{ArgVal, MAX_REG, Relation, memory_relation};
+use crate::common::args::{
+    ArgAtom, ArgExport, ArgLabel, ArgRegister, ArgSource, ArgVal, ArgWord, MAX_REG, Relation,
+    memory_relation,
+};
 
 use super::beam_asm::register::{
     ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG4, ARG5, ARG5D, ARG6, C_P, E, FCALLS, HTOP,
@@ -16,7 +19,7 @@ use super::beam_asm::{
     ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
-use super::beam_asm_module::{BeamModuleAssembler, arg_label};
+use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::{
     addr, beam_jit_call_bif, beam_jit_call_nif, beam_jit_load_nif, erts_gc_after_bif_call_lhf,
     erts_printable_return_address, erts_trapping_length_1, get_on_load_address, ubif2mfa,
@@ -560,8 +563,7 @@ impl BeamGlobalAssembler {
 impl BeamModuleAssembler {
     /// Calls a BIF through its `ErtsNativeFunc` function pointer.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:890-909 (emit_call_bif), OTP-29.1.1.
-    pub fn emit_call_bif(&mut self, function: ArgVal) {
-        let function = function.as_word().expect("call_bif function pointer");
+    pub fn emit_call_bif(&mut self, function: ArgWord) {
         let entry = self.asm.new_label();
         let current = self
             .current_label()
@@ -577,7 +579,7 @@ impl BeamModuleAssembler {
         self.asm
             .a
             .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
-        self.asm.mov_imm(ARG4, function);
+        self.asm.mov_imm(ARG4, function.get());
         let fragment = self.ga_get(GlobalLabels::CallBifShared);
         let target = self.resolve_fragment(fragment);
         self.asm.jmp(target);
@@ -586,30 +588,29 @@ impl BeamModuleAssembler {
     /// `call_bif_mfa M F A`: the BIF of the active export `M:F/A`, called as `call_bif`.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (emit_call_bif_mfa),
     // OTP-29.1.1.
-    pub fn emit_call_bif_mfa(&mut self, m: ArgVal, f: ArgVal, a: ArgVal) {
-        let atom = |arg: ArgVal| Term::from_immed_word(arg.val).and_then(Term::as_atom);
+    pub fn emit_call_bif_mfa(&mut self, m: ArgAtom, f: ArgAtom, a: ArgWord) {
+        let atom = |arg: ArgAtom| Term::from_immed_word(arg.get()).and_then(Term::as_atom);
         let (Some(m), Some(f)) = (atom(m), atom(f)) else {
             unreachable!("call_bif_mfa module or function");
         };
         // `e = erts_active_export_entry(M, F, A); ASSERT(e != NULL && e->bif_number != -1)`.
-        let bif_number = arinsal_beamops::erts_active_export_entry((m, f, a.val as u32))
+        let bif_number = arinsal_beamops::erts_active_export_entry((m, f, a.get() as u32))
             .and_then(|e| usize::try_from(e.bif_number()).ok())
             .expect("call_bif_mfa of a function that is not a BIF");
         if self.asm.a.logger_text().is_some() {
             let atoms = arinsal_term::global_atoms();
             let text = |atom| atoms.text(atom).unwrap_or_default();
-            let line = format!("HBIF: {}:{}/{}", text(m), text(f), a.val);
+            let line = format!("HBIF: {}:{}/{}", text(m), text(f), a.get());
             self.asm.a.comment(&line);
         }
         let func = arinsal_beamops::bif_table[bif_number].f as usize;
-        self.emit_call_bif(ArgVal::word(func as u64))
+        self.emit_call_bif(ArgVal::word(func as u64).r#as())
     }
 
     /// Emits the position-independent NIF body trampoline.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1059 (emit_call_nif), OTP-29.1.1.
-    pub fn emit_call_nif(&mut self, function: ArgVal, module: ArgVal, dirty_function: ArgVal) {
-        let words =
-            [function, module, dirty_function].map(|arg| arg.as_word().expect("call_nif word"));
+    pub fn emit_call_nif(&mut self, function: ArgWord, module: ArgWord, dirty_function: ArgWord) {
+        let words = [function.get(), module.get(), dirty_function.get()];
         let current = self
             .current_label()
             .expect("call_nif without current function");
@@ -635,16 +636,27 @@ impl BeamModuleAssembler {
     /// Emits `call_light_bif`; the export operand remains an import patch until code loading.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:673 (emit_call_light_bif),
     // OTP-29.1.1.
-    pub fn emit_call_light_bif(&mut self, bif: ArgVal, export: ArgVal) {
-        let bif = bif.as_word().expect("light BIF function pointer");
+    pub fn emit_call_light_bif(&mut self, bif: ArgWord, export: ArgExport) {
         let entry = self.asm.new_label();
         self.asm.align_erlang_cp();
         self.asm.bind(entry);
-        self.mov_arg_to_reg(ARG4, export);
-        self.asm.mov_imm(super::beam_asm::register::RET, bif);
+        self.mov_arg_to_reg(ARG4, export.into());
+        self.asm.mov_imm(RET, bif.get());
         self.asm
             .a
             .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
+        if self.asm.a.logger_text().is_some() {
+            let import = self.beam_file.import_entry(export);
+            let atoms = arinsal_term::global_atoms();
+            let module = atoms.text(import.module.as_atom().expect("import module atom"));
+            let function = atoms.text(import.function.as_atom().expect("import function atom"));
+            self.asm.a.comment(&format!(
+                "BIF: {}:{}/{}",
+                module.unwrap_or_default(),
+                function.unwrap_or_default(),
+                import.arity
+            ));
+        }
         let fragment = self.ga_get(GlobalLabels::CallLightBifShared);
         self.asm.fragment_call_abs(fragment)
     }
@@ -652,8 +664,17 @@ impl BeamModuleAssembler {
     /// `send`: `call_light_bif_shared` with `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2`.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691-705 (emit_send), OTP-29.1.1.
     pub fn emit_send(&mut self) {
+        let entry = self.asm.new_label();
+        self.asm.align_erlang_cp();
+        self.asm.bind(entry);
         let (export, function) = crate::common::raw::send_2_trap();
-        self.emit_call_light_bif(ArgVal::word(function as u64), ArgVal::word(export as u64))
+        self.asm.emit(|e| e.mov_ri(ARG4, export as i64));
+        self.asm.emit(|e| e.mov_ri(RET, function as i64));
+        self.asm
+            .a
+            .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
+        let fragment = self.ga_get(GlobalLabels::CallLightBifShared);
+        self.asm.fragment_call_abs(fragment)
     }
 
     /// `nif_start` marks the function as a replaceable NIF body in the loader.
@@ -708,7 +729,7 @@ impl BeamModuleAssembler {
     /// Copies BIF arguments to a contiguous vector where required and sets the BIF function.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:125-159 (emit_setup_guard_bif),
     // OTP-29.1.1.
-    fn emit_setup_guard_bif(&mut self, args: &[ArgVal], bif: ArgVal) {
+    fn emit_setup_guard_bif(&mut self, args: &[ArgVal], bif: ArgWord) {
         assert!(!args.is_empty() && args.len() <= 3);
         let mut contiguous = args[0].is_register();
         for pair in args.windows(2) {
@@ -726,111 +747,115 @@ impl BeamModuleAssembler {
                 self.mov_arg_to_mem(qword_ptr(ARG2, (index * 8) as i32), arg, ARG1);
             }
         }
-        self.mov_arg_to_reg(ARG4, bif)
+        self.mov_arg_to_reg(ARG4, bif.into())
     }
 
     /// Emits one-argument BIF opcode, branching on false when Fail is nonzero.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:161-176 (emit_i_bif1), OTP-29.1.1.
-    pub fn emit_i_bif1(&mut self, src: ArgVal, fail: ArgVal, bif: ArgVal, dst: ArgVal) {
-        self.emit_i_bif(&[src], fail, bif, dst)
+    pub fn emit_i_bif1(&mut self, src: ArgSource, fail: ArgLabel, bif: ArgWord, dst: ArgRegister) {
+        self.emit_i_bif(&[src.into()], fail, bif, dst)
     }
 
     /// Emits two-argument BIF opcode, branching on false when Fail is nonzero.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:177 (emit_i_bif2), OTP-29.1.1.
     pub fn emit_i_bif2(
         &mut self,
-        src1: ArgVal,
-        src2: ArgVal,
-        fail: ArgVal,
-        bif: ArgVal,
-        dst: ArgVal,
+        src1: ArgSource,
+        src2: ArgSource,
+        fail: ArgLabel,
+        bif: ArgWord,
+        dst: ArgRegister,
     ) {
-        self.emit_i_bif(&[src1, src2], fail, bif, dst)
+        self.emit_i_bif(&[src1.into(), src2.into()], fail, bif, dst)
     }
 
     /// Emits three-argument BIF opcode, branching on false when Fail is nonzero.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:194 (emit_i_bif3), OTP-29.1.1.
     pub fn emit_i_bif3(
         &mut self,
-        src1: ArgVal,
-        src2: ArgVal,
-        src3: ArgVal,
-        fail: ArgVal,
-        bif: ArgVal,
-        dst: ArgVal,
+        src1: ArgSource,
+        src2: ArgSource,
+        src3: ArgSource,
+        fail: ArgLabel,
+        bif: ArgWord,
+        dst: ArgRegister,
     ) {
-        self.emit_i_bif(&[src1, src2, src3], fail, bif, dst)
+        self.emit_i_bif(&[src1.into(), src2.into(), src3.into()], fail, bif, dst)
     }
 
-    fn emit_i_bif(&mut self, args: &[ArgVal], fail: ArgVal, bif: ArgVal, dst: ArgVal) {
+    fn emit_i_bif(&mut self, args: &[ArgVal], fail: ArgLabel, bif: ArgWord, dst: ArgRegister) {
         self.emit_setup_guard_bif(args, bif);
-        let fail_label = arg_label(fail);
-        if fail_label.get() != 0 {
+        if fail.get() != 0 {
             let fragment = self.ga_get(GlobalLabels::IBifGuardShared);
             self.safe_fragment_call(fragment);
-            let target = self.resolve_beam_label(fail_label);
+            let target = self.resolve_beam_label(fail);
             self.asm.jcc(CondCode::E, target);
         } else {
             let fragment = self.ga_get(GlobalLabels::IBifBodyShared);
             self.safe_fragment_call(fragment);
         }
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Calls a guard BIF that cannot fail.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:218-233 (emit_nofail_bif1/2),
     // OTP-29.1.1.
-    pub fn emit_nofail_bif1(&mut self, src: ArgVal, bif: ArgVal, dst: ArgVal) {
-        self.emit_setup_guard_bif(&[src], bif);
+    pub fn emit_nofail_bif1(&mut self, src: ArgSource, bif: ArgWord, dst: ArgRegister) {
+        self.emit_setup_guard_bif(&[src.into()], bif);
         let fragment = self.ga_get(GlobalLabels::IBifGuardShared);
         self.safe_fragment_call(fragment);
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Calls a two-argument guard BIF that cannot fail.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:225-233 (emit_nofail_bif2), OTP-29.1.1.
-    pub fn emit_nofail_bif2(&mut self, src1: ArgVal, src2: ArgVal, bif: ArgVal, dst: ArgVal) {
-        self.emit_setup_guard_bif(&[src1, src2], bif);
+    pub fn emit_nofail_bif2(
+        &mut self,
+        src1: ArgSource,
+        src2: ArgSource,
+        bif: ArgWord,
+        dst: ArgRegister,
+    ) {
+        self.emit_setup_guard_bif(&[src1.into(), src2.into()], bif);
         let fragment = self.ga_get(GlobalLabels::IBifGuardShared);
         self.safe_fragment_call(fragment);
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Stores the trapped tail and accumulated length in the X registers above Live.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:235-264 (emit_i_length_setup),
     // OTP-29.1.1.
-    pub fn emit_i_length_setup(&mut self, fail: ArgVal, live: ArgVal, src: ArgVal) {
-        let live = live.as_word().expect("length live count") as u32;
-        assert!(live <= MAX_REG);
+    pub fn emit_i_length_setup(&mut self, fail: ArgLabel, live: ArgWord, src: ArgSource) {
+        debug_assert!(live.get() <= u64::from(MAX_REG));
+        let live = live.get() as u32;
         let state = get_x_ref_at(live, 8);
-        self.mov_arg_to_mem(state, src, ARG1);
+        self.mov_arg_to_mem(state, src.into(), ARG1);
         self.asm
             .emit(|e| e.mov_mi(get_x_ref_at(live + 1, 8), small(0)));
-        if arg_label(fail).get() == 0 {
-            self.mov_arg_to_mem(get_x_ref_at(live + 2, 8), src, ARG1);
+        if fail.get() == 0 {
+            self.mov_arg_to_mem(get_x_ref_at(live + 2, 8), src.into(), ARG1);
         }
     }
 
     /// Calls the shared length guard/body fragment and stores its result.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:358 (emit_i_length), OTP-29.1.1.
-    pub fn emit_i_length(&mut self, fail: ArgVal, live: ArgVal, dst: ArgVal) {
+    pub fn emit_i_length(&mut self, fail: ArgLabel, live: ArgWord, dst: ArgRegister) {
         let entry = self.asm.new_label();
         self.asm.align_erlang_cp();
         self.asm.bind(entry);
-        self.mov_arg_to_reg(ARG2, live);
+        self.mov_arg_to_reg(ARG2, live.into());
         self.asm
             .a
             .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
-        let fail_label = arg_label(fail);
-        if fail_label.get() != 0 {
+        if fail.get() != 0 {
             let fragment = self.ga_get(GlobalLabels::ILengthGuardShared);
             self.safe_fragment_call(fragment);
-            let target = self.resolve_beam_label(fail_label);
+            let target = self.resolve_beam_label(fail);
             self.asm.jcc(CondCode::E, target);
         } else {
             let fragment = self.ga_get(GlobalLabels::ILengthBodyShared);
             self.safe_fragment_call(fragment);
         }
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 }

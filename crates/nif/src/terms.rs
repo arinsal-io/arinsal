@@ -496,7 +496,7 @@ pub extern "C" fn enif_make_tuple_from_array(
     };
     // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
     let items = slice(arr, n as usize);
-    built(env(e), |b| b.tuple(items))
+    TermBuilder::new(&mut env(e).heap).tuple(items)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn arinsal_nif_tuple(e: *mut ErlNifEnv, arr: *const Term, n: c_uint) -> Term {

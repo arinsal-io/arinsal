@@ -731,7 +731,7 @@ pub(super) fn db_get_binary_info_tree(
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
     let binaries = match tb.tree().get(&tb.common().counters, key, tb.keypos()) {
-        Some(object) => object.refc_binaries(ret)?,
+        Some(object) => object.refc_binaries(ret),
         None => Vec::new(),
     };
     Ok(TermBuilder::new(ret).list_from_iter(binaries))
@@ -841,9 +841,8 @@ mod tests {
     }
 
     fn object(heap: &mut VecHeap, key: i64) -> TreeDbTerm {
-        let tuple = TermBuilder::new(heap)
-            .tuple(&[Term::small(key).unwrap(), Term::small(key * 2).unwrap()])
-            .unwrap();
+        let tuple =
+            TermBuilder::new(heap).tuple2(Term::small(key).unwrap(), Term::small(key * 2).unwrap());
         StoredTerm::copy_for_table::<crate::db::TreePrefix>(None, tuple, false, 1)
     }
 

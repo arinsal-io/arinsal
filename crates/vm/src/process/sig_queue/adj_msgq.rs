@@ -340,10 +340,7 @@ fn send_cla_reply(sender: Pid, mut node: MessageNode, result: Term) {
     });
     node.set_from(sender.into());
     let scheduler = crate::erl_process::erts_scheduler();
-    match scheduler.send_node(requester, node) {
-        Ok(()) | Err(crate::Error::NoProcess) => {}
-        Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
-    }
+    let _ = scheduler.send_node(requester, node);
 }
 
 /// Handle an already unlinked CLA while exiting.

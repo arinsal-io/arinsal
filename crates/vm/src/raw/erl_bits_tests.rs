@@ -107,21 +107,17 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
         old_index: 2,
         old_uniq: 7,
     });
-    let fun = TermBuilder::new(&mut process.heap)
-        .local_fun(&fun_entry, &[record, hamt])
-        .unwrap();
+    let fun = TermBuilder::new(&mut process.heap).local_fun(&fun_entry, &[record, hamt]);
     let export = TermBuilder::new(&mut process.heap)
         .export_fun(std::sync::Arc::new(ExportEntry::new(module, name, 2)));
     let pid = TermBuilder::new(&mut process.heap).external_pid(node.clone(), 10, 2);
     let port = TermBuilder::new(&mut process.heap).external_port(node.clone(), 999);
-    let reference = TermBuilder::new(&mut process.heap)
-        .external_ref(node, &[1, 2, 3])
-        .unwrap();
+    let reference = TermBuilder::new(&mut process.heap).external_ref(node, &[1, 2, 3]);
     let samples = [
         number, float, local_ref, heap_bits, context, off_heap, sub_bits, flatmap, hamt, record,
         fun, export, pid, port, reference,
     ];
-    let mut root = TermBuilder::new(&mut process.heap).tuple(&samples).unwrap();
+    let mut root = TermBuilder::new(&mut process.heap).tuple(&samples);
     let mut seed = 0x9e37_79b9_u64;
     for _ in 0..if cfg!(miri) { 6 } else { 32 } {
         seed ^= seed << 13;
@@ -129,9 +125,7 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
         seed ^= seed << 17;
         let leaf = samples[(seed as usize) % samples.len()];
         root = if seed & 1 == 0 {
-            TermBuilder::new(&mut process.heap)
-                .tuple(&[leaf, root])
-                .unwrap()
+            TermBuilder::new(&mut process.heap).tuple(&[leaf, root])
         } else {
             TermBuilder::new(&mut process.heap).cons(leaf, root)
         };

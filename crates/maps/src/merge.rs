@@ -6,7 +6,9 @@
 use super::{
     LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, cmp_flatmap_keys, term,
 };
-use crate::raw::{ConsCursor, HamtCursor, HashmapMergeFrame, merge_collision_node, top_frame};
+use crate::raw::{
+    ConsCursor, HamtCursor, HashmapMergeFrame, merge_collision_node, produce, top_frame,
+};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::HxNodeArray;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
@@ -26,22 +28,6 @@ pub(crate) const HALLOC_EXTRA: usize = 200;
 fn heap_filler_header(words: usize) -> u64 {
     debug_assert!(words > 0);
     ((words as u64 - 1) << 6) | 0x08
-}
-
-/// Fresh, uninitialized heap words (`HAlloc`).
-#[inline(always)]
-pub(crate) fn produce<'a, H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    words: usize,
-) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
-    let ptr = heap.alloc_halloc(words);
-    (uninitialized_words(ptr, words), ptr)
-}
-
-fn uninitialized_words<'a>(ptr: *mut u64, words: usize) -> &'a mut [MaybeUninit<u64>] {
-    // SAFETY: the allocator returned `words` writable words that nothing else
-    // references; MaybeUninit admits their uninitialized contents.
-    unsafe { std::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u64>>(), words) }
 }
 
 /// The words of a live boxed object: header plus `len - 1` payload words.
@@ -181,35 +167,28 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
         return super::empty_flatmap(heap);
     }
     let words = 4 + 2 * size;
-    let (block, ptr) = arinsal_term::alloc_terms(heap, words);
-    block[0] = term((size as u64) << 6);
+    let (block, ptr) = produce(heap, words);
+    block[0].write((size as u64) << 6);
     let map_at = size + 1;
     let values_at = map_at + 3;
-    block[map_at] = term(MAP_HEADER_FLATMAP);
-    block[map_at + 1] = term(size as u64);
-    block[map_at + 2] = term(ptr as u64 | 2);
+    block[map_at].write(MAP_HEADER_FLATMAP);
+    block[map_at + 1].write(size as u64);
+    block[map_at + 2].write(ptr as u64 | 2);
 
     let mut written = 0;
     for (key, value) in arinsal_term::hashmap_pairs(map).expect("checked hashmap") {
         if exact_eq(key, removed_key) {
             continue;
         }
-        block[1 + written] = key;
-        block[values_at + written] = value;
+        block[1 + written].write(bits(key));
+        block[values_at + written].write(bits(value));
         written += 1;
     }
     assert_eq!(written, size, "deletion size matches hashmap iterator");
 
-    // erts_validate_and_sort_flatmap uses the same insertion sort over parallel arrays.
-    for ix in 1..size {
-        let mut jx = ix;
-        while jx > 0 && super::flatmap_key_cmp(block[1 + jx], block[jx]) < 0 {
-            block.swap(1 + jx, jx);
-            block.swap(values_at + jx, values_at + jx - 1);
-            jx -= 1;
-        }
-    }
-    term(ptr.wrapping_add(map_at) as u64 | 2)
+    let result = boxed(ptr.wrapping_add(map_at));
+    arinsal_term::raw::validate_and_sort_flatmap(result);
+    result
 }
 
 /// Hash-sorted HAMT from unique (or later-wins) key/value arrays.
@@ -707,32 +686,26 @@ pub fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term 
     // in place with erts_validate_and_sort_flatmap (erl_map.c:3187-3212).
     let size = hashmap_size(res);
     let words = 4 + 2 * size;
-    let (block, ptr) = arinsal_term::alloc_terms(heap, words);
-    block[0] = term((size as u64) << 6);
+    let (block, ptr) = produce(heap, words);
+    block[0].write((size as u64) << 6);
     let map_at = 1 + size;
-    block[map_at] = term(MAP_HEADER_FLATMAP);
-    block[map_at + 1] = term(size as u64);
-    block[map_at + 2] = term(ptr as u64 | 2);
+    block[map_at].write(MAP_HEADER_FLATMAP);
+    block[map_at + 1].write(size as u64);
+    block[map_at + 2].write(ptr as u64 | 2);
     let (before_values, values) = block.split_at_mut(4 + size);
     let keys = &mut before_values[1..1 + size];
     let values = &mut values[..size];
     let mut iter = arinsal_term::hashmap_pairs(res).expect("hashmap result");
     for (key, value) in keys.iter_mut().zip(values.iter_mut()) {
         let (next_key, next_value) = iter.next().expect("hashmap size matches iterator");
-        *key = next_key;
-        *value = next_value;
+        key.write(bits(next_key));
+        value.write(bits(next_value));
     }
     assert!(iter.next().is_none());
 
-    for index in 1..size {
-        let mut at = index;
-        while at > 0 && cmp_flatmap_keys(keys[at], keys[at - 1]) < 0 {
-            keys.swap(at, at - 1);
-            values.swap(at, at - 1);
-            at -= 1;
-        }
-    }
-    boxed(ptr.wrapping_add(map_at))
+    let result = boxed(ptr.wrapping_add(map_at));
+    arinsal_term::raw::validate_and_sort_flatmap(result);
+    result
 }
 
 /// Leaf allocation and setup in yielding `hashmap_from_validated_list`.

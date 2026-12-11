@@ -249,10 +249,7 @@ fn bool_term(value: bool) -> Term {
 fn instrumentation_map(p: &mut crate::CP<'_>) -> Term {
     let key = crate::atom_cache::put("line_breakpoint");
     let value = bool_term(crate::trace_bp::line_breakpoints_instrumented());
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap)
-        .flatmap_from_sorted_arrays(&[key], &[value])
-        .expect("1-entry instrumentation map fits on process heap")
+    TermBuilder::new(p.heap_mut()).map1(key, value)
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:81-123 (erl_debugger_toggle_instrumentations_1),

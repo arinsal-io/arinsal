@@ -14,9 +14,7 @@ fn main() {
         let mut builder = TermBuilder::new(&mut heap);
         let binary = builder.binary(path.as_bytes());
         let false_atom = Term::atom(global_atoms().get("false").unwrap());
-        builder
-            .tuple(&[Term::small(302).unwrap(), binary, false_atom])
-            .unwrap()
+        builder.tuple3(Term::small(302).unwrap(), binary, false_atom)
     } else {
         Term::NIL
     };

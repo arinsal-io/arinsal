@@ -3,18 +3,17 @@
 //! The float registers live in the scheduler register block. `ArgVal::freg` carries the
 //! loader's byte offset (`register number * sizeof(FloatDef)`).
 
-use crate::common::args::Type;
 use arinsal_x64::enc::{self, CondCode, Mem, Xmm};
 
 use super::beam_asm::{
-    BeamAssembler, CpuFeature, Distance, Update, emit_boxed_val, get_f_ref, process, process_ref,
+    BeamAssembler, CpuFeature, Distance, Update, emit_boxed_val, get_arg_ref, process, process_ref,
     tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::addr;
 pub use super::rt::big_to_double;
-use crate::common::args::{ArgVal, REG_MASK};
+use crate::common::args::{ArgFRegister, ArgRegister, ArgSource, ArgVal};
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use crate::exc::EXC_BADARITH;
 
@@ -23,23 +22,6 @@ const HEADER_FLONUM: i64 = 0x58;
 const FLOAT_SIZE_OBJECT_WORDS: i64 = 2;
 const TAG_IMMED1_SIZE: i64 = 4;
 const HEADER_POS_BIG: i64 = 0x08;
-
-fn fregister(arg: ArgVal) -> Mem {
-    match arg {
-        ArgVal {
-            ty: Type::FReg,
-            val: byte_offset,
-        } if byte_offset.is_multiple_of(8) => {
-            // The loader scales a float register by sizeof(FloatDef), then ArgFRegister::get()
-            // applies REG_MASK to that scaled value before getFRef uses it as an index.
-            // Port of erts/emulator/beam/jit/beam_jit_args.hpp:309-319 and
-            // erts/emulator/beam/jit/x86/beam_asm.hpp:559-569, OTP-29.1.1.
-            get_f_ref(byte_offset as u32 & REG_MASK, 8)
-        }
-        ArgVal { ty: Type::FReg, .. } => unreachable!("float register byte offset"),
-        _ => unreachable!("float register operand"),
-    }
-}
 
 impl BeamGlobalAssembler {
     /// Checks that the computed float is finite and raises `badarith` otherwise.
@@ -89,9 +71,9 @@ impl BeamGlobalAssembler {
 impl BeamModuleAssembler {
     /// Loads a boxed float term into a BEAM float register.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:83-92 (emit_fload), OTP-29.1.1.
-    pub fn emit_fload(&mut self, src: ArgVal, dst: ArgVal) {
-        let dst = fregister(dst);
-        self.mov_arg_to_reg(super::beam_asm::register::ARG1, src);
+    pub fn emit_fload(&mut self, src: ArgSource, dst: ArgFRegister) {
+        let dst = get_arg_ref(dst.into(), 8);
+        self.mov_arg_to_reg(super::beam_asm::register::ARG1, src.into());
         let boxed_ptr = self.asm.emit_ptr_val(
             super::beam_asm::register::ARG1,
             super::beam_asm::register::ARG1,
@@ -103,8 +85,8 @@ impl BeamModuleAssembler {
 
     /// Allocates a boxed float from a BEAM float register and stores its term in Dst.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:94-111 (emit_fstore), OTP-29.1.1.
-    pub fn emit_fstore(&mut self, src: ArgVal, dst: ArgVal) {
-        let src = fregister(src);
+    pub fn emit_fstore(&mut self, src: ArgFRegister, dst: ArgRegister) {
+        let src = get_arg_ref(src.into(), 8);
         self.asm.emit(|e| e.vmovsd_xm(Xmm(0), src));
 
         self.asm.emit(|e| {
@@ -121,7 +103,7 @@ impl BeamModuleAssembler {
                 enc::qword_ptr(super::beam_asm::register::HTOP, TAG_PRIMARY_BOXED as i32),
             )
         });
-        self.mov_arg_from_reg(dst, super::beam_asm::register::ARG1);
+        self.mov_arg_from_reg(dst.into(), super::beam_asm::register::ARG1);
         self.preserve_cache(&[super::beam_asm::register::HTOP], &[], |m| {
             m.asm
                 .emit(|e| e.add_ri(super::beam_asm::register::HTOP, FLOAT_SIZE_OBJECT_WORDS * 8));
@@ -132,9 +114,9 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:66-81 (emit_float_instr), OTP-29.1.1.
     fn emit_float_instr(
         &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        lhs: ArgFRegister,
+        rhs: ArgFRegister,
+        dst: ArgFRegister,
         sse: impl FnOnce(
             &mut arinsal_x64::enc::Emitter,
             Xmm,
@@ -147,7 +129,9 @@ impl BeamModuleAssembler {
             Xmm,
         ) -> Result<(), arinsal_x64::enc::EncodeError>,
     ) {
-        let (lhs, rhs, dst) = (fregister(lhs), fregister(rhs), fregister(dst));
+        let lhs = get_arg_ref(lhs.into(), 8);
+        let rhs = get_arg_ref(rhs.into(), 8);
+        let dst = get_arg_ref(dst.into(), 8);
         let (xmm0, xmm1) = (Xmm(0), Xmm(1));
         self.asm.emit(|e| e.vmovsd_xm(xmm0, lhs));
         self.asm.emit(|e| e.vmovsd_xm(xmm1, rhs));
@@ -163,8 +147,9 @@ impl BeamModuleAssembler {
 
     /// Converts a BEAM integer or float term into a float register.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:152-211 (emit_fconv), OTP-29.1.1.
-    pub fn emit_fconv(&mut self, src: ArgVal, dst: ArgVal) {
-        let dst = fregister(dst);
+    pub fn emit_fconv(&mut self, src: ArgSource, dst: ArgFRegister) {
+        let src = ArgVal::from(src);
+        let dst = get_arg_ref(dst.into(), 8);
         if self.always_small(src) {
             self.mov_arg_to_reg(super::beam_asm::register::ARG2, src);
             self.asm
@@ -185,7 +170,7 @@ impl BeamModuleAssembler {
         let fallback = self.asm.new_label();
         let arg2 = super::beam_asm::register::ARG2;
         self.mov_arg_to_reg(arg2, src);
-        self.emit_is_small(not_small, src, arg2);
+        self.emit_is_small(not_small, src.r#as(), arg2);
         self.asm.emit(|e| e.sar_ri(arg2, TAG_IMMED1_SIZE));
         if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
             self.asm.emit(|e| e.vcvtsi2sd_xxr(Xmm(0), Xmm(0), arg2));
@@ -219,7 +204,7 @@ impl BeamModuleAssembler {
 
     /// Adds two float registers.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:213-218 (emit_i_fadd), OTP-29.1.1.
-    pub fn emit_i_fadd(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_i_fadd(&mut self, lhs: ArgFRegister, rhs: ArgFRegister, dst: ArgFRegister) {
         self.emit_float_instr(
             lhs,
             rhs,
@@ -231,7 +216,7 @@ impl BeamModuleAssembler {
 
     /// Subtracts the right float register from the left one.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:219-224 (emit_i_fsub), OTP-29.1.1.
-    pub fn emit_i_fsub(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_i_fsub(&mut self, lhs: ArgFRegister, rhs: ArgFRegister, dst: ArgFRegister) {
         self.emit_float_instr(
             lhs,
             rhs,
@@ -243,7 +228,7 @@ impl BeamModuleAssembler {
 
     /// Multiplies two float registers.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:225-230 (emit_i_fmul), OTP-29.1.1.
-    pub fn emit_i_fmul(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_i_fmul(&mut self, lhs: ArgFRegister, rhs: ArgFRegister, dst: ArgFRegister) {
         self.emit_float_instr(
             lhs,
             rhs,
@@ -255,7 +240,7 @@ impl BeamModuleAssembler {
 
     /// Divides the left float register by the right one.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:231-236 (emit_i_fdiv), OTP-29.1.1.
-    pub fn emit_i_fdiv(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+    pub fn emit_i_fdiv(&mut self, lhs: ArgFRegister, rhs: ArgFRegister, dst: ArgFRegister) {
         self.emit_float_instr(
             lhs,
             rhs,
@@ -267,17 +252,14 @@ impl BeamModuleAssembler {
 
     /// Negates a float by toggling its sign bit.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:237-247 (emit_i_fnegate), OTP-29.1.1.
-    pub fn emit_i_fnegate(&mut self, src: ArgVal, dst: ArgVal) {
-        let src_mem = fregister(src);
-        let dst_mem = fregister(dst);
+    pub fn emit_i_fnegate(&mut self, src: ArgFRegister, dst: ArgFRegister) {
         if src != dst {
-            self.asm
-                .emit(|e| e.mov_rm(super::beam_asm::register::RET, src_mem));
-            self.asm
-                .emit(|e| e.btc_ri(super::beam_asm::register::RET, 63));
-            self.asm
-                .emit(|e| e.mov_mr(dst_mem, super::beam_asm::register::RET));
+            let ret = super::beam_asm::register::RET;
+            self.mov_arg_to_reg(ret, src.into());
+            self.asm.emit(|e| e.btc_ri(ret, 63));
+            self.mov_arg_from_reg(dst.into(), ret);
         } else {
+            let dst_mem = get_arg_ref(dst.into(), 8);
             self.asm.emit(|e| e.btc_mi(dst_mem, 63));
         }
     }
@@ -471,11 +453,11 @@ mod tests {
     #[test]
     fn float_register_offsets_are_loader_byte_offsets() {
         assert_eq!(
-            fregister(ArgVal::freg(0)).disp,
+            get_arg_ref(ArgVal::freg(0).r#as::<ArgFRegister>().into(), 8).disp,
             super::super::beam_asm::f_ref_disp(0)
         );
         assert_eq!(
-            fregister(ArgVal::freg(8)).disp,
+            get_arg_ref(ArgVal::freg(8).r#as::<ArgFRegister>().into(), 8).disp,
             super::super::beam_asm::f_ref_disp(8)
         );
     }
@@ -491,7 +473,7 @@ mod tests {
         )
         .expect("GNU as");
         let mut module = BeamModuleAssembler::new(0);
-        module.emit_fload(ArgVal::xreg(0), ArgVal::freg(8));
+        module.emit_fload(ArgVal::xreg(0).r#as(), ArgVal::freg(8).r#as());
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }
 
@@ -506,7 +488,7 @@ mod tests {
         )
         .expect("GNU as");
         let mut module = BeamModuleAssembler::new(0);
-        module.emit_fstore(ArgVal::freg(0), ArgVal::xreg(7));
+        module.emit_fstore(ArgVal::freg(0).r#as(), ArgVal::xreg(7).r#as());
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }
 
@@ -517,7 +499,7 @@ mod tests {
                 "rand",
                 "i_fadd_lll",
                 BeamModuleAssembler::emit_i_fadd
-                    as fn(&mut BeamModuleAssembler, ArgVal, ArgVal, ArgVal),
+                    as fn(&mut BeamModuleAssembler, ArgFRegister, ArgFRegister, ArgFRegister),
                 8,
                 0,
             ),
@@ -541,9 +523,9 @@ mod tests {
             let mut module = fragment_module();
             emit(
                 &mut module,
-                ArgVal::freg(lhs),
-                ArgVal::freg(rhs),
-                ArgVal::freg(0),
+                ArgVal::freg(lhs).r#as(),
+                ArgVal::freg(rhs).r#as(),
+                ArgVal::freg(0).r#as(),
             );
             let actual = module.asm.a.bytes(Section::Code);
             let expected = module_block(&lines);
@@ -563,7 +545,7 @@ mod tests {
             max: None,
             unit: 1,
         });
-        module.emit_fconv(source, ArgVal::freg(0));
+        module.emit_fconv(source.r#as(), ArgVal::freg(0).r#as());
         let actual = module.asm.a.bytes(Section::Code);
         let expected = module_block(&lines);
         assert_eq!(
@@ -574,7 +556,7 @@ mod tests {
 
         let lines = first_block("rand", "i_fnegate_ll");
         let mut module = fragment_module();
-        module.emit_i_fnegate(ArgVal::freg(0), ArgVal::freg(0));
+        module.emit_i_fnegate(ArgVal::freg(0).r#as(), ArgVal::freg(0).r#as());
         let expected = gnu_as(&module_block(&lines)).expect("GNU as");
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }

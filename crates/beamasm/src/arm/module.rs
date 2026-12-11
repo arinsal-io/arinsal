@@ -1,14 +1,16 @@
 //! Module-local BeamAsm code generation for calls, frames, and register moves.
 //! Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp, OTP-29.1.1.
 
-use super::beam_asm::{
-    NUM_REGISTER_BACKED_XREGS, NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP, TMP1, is_register_backed,
-};
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP, TMP1, is_register_backed};
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::{ArgLabel, ArgLiteral, ArgWord, ArgXRegister, ArgYRegister, Type};
+use crate::common::args::{
+    ArgAtom, ArgLabel, ArgLiteral, ArgRegister, ArgSource, ArgWord, ArgXRegister, ArgYRegister,
+    Type,
+};
 pub use crate::common::beam_code::BeamCodeHeader;
+use crate::common::process;
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon, StdUnorderedMap};
-use crate::common::{args::REG_MASK, process};
+use crate::regcache::Slot;
 use std::path::Path;
 
 pub use crate::common::args::ArgVal;
@@ -39,7 +41,7 @@ const TMP: Gpr = Gpr::x(9);
 #[derive(Clone, Copy)]
 pub(super) struct PairVar {
     pub(super) reg: Gpr,
-    slot: Option<ArgVal>,
+    slot: Option<Slot>,
 }
 
 /// Moves a runtime hook argument into place. `SCHEDULER_REGS` in an argument list stands for
@@ -60,18 +62,18 @@ pub(super) fn move_hook_arg(
 }
 
 /// Byte offset of a word from its base register for the operands that live in memory.
-fn memory_slot(arg: ArgVal) -> Option<(Gpr, u32)> {
-    match arg.untyped() {
-        ArgVal {
-            ty: Type::YReg,
-            val: i,
-        } => (i as u32).checked_mul(8).map(|offset| (E, offset)),
-        ArgVal {
-            ty: Type::XReg,
-            val: i,
-        } if i >= u64::from(NUM_REGISTER_BACKED_XREGS) => {
-            Some((SCHEDULER_REGS, crate::arm::beam_asm::x_ref(i as u32)))
-        }
+// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1461-1469 (isRegisterBacked) and
+// 252-259 (getXRef), OTP-29.1.1.
+fn memory_slot(arg: ArgVal) -> Option<Slot> {
+    match arg.ty {
+        Type::YReg => Some(Slot {
+            base: E,
+            offset: arg.r#as::<ArgYRegister>().get() * 8,
+        }),
+        Type::XReg if !is_register_backed(arg) => Some(Slot {
+            base: SCHEDULER_REGS,
+            offset: crate::arm::beam_asm::x_ref(arg.r#as::<ArgXRegister>().get()),
+        }),
         _ => None,
     }
 }
@@ -107,6 +109,9 @@ pub struct BeamModuleAssembler {
     pub(super) rodata_label_patches: Vec<(usize, Label)>,
     /// Literal relocations to read-only words: (literal id, word index).
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
+    /// `embed_constant(ArgLabel)`: literal-pool words holding the address of a module label
+    /// (`a.embed_label` of `emit_constant`), by literal relocation id.
+    label_constants: Vec<(usize, Label)>,
     /// `literals[index].patches`: literal table index to the words holding the literal.
     pub(super) literals: crate::common::types::StdUnorderedMap<i64, Vec<Patch>>,
     /// `strings` patch offsets and their literal-pool relocation IDs.
@@ -127,8 +132,6 @@ pub struct BeamModuleAssembler {
     ga: Vec<Option<usize>>,
     /// `rawLabels`: assembler labels keyed by BEAM label number.
     raw_labels: StdUnorderedMap<u32, Label>,
-    /// Arity of the function being emitted: the live X registers at its `i_test_yield`.
-    function_arity: u8,
     /// Whether this host can execute AArch64 Large System Extension atomics.
     coverage_lse: bool,
     catch_patches: Vec<(usize, Label)>,
@@ -136,11 +139,6 @@ pub struct BeamModuleAssembler {
     /// Shared fragment call targets in first-use order: the stubs are emitted in that order, so
     /// the layout does not depend on hash order.
     dispatch_fragments: Vec<(usize, Label)>,
-    /// Shared `element/2` error raisers (entered after the guard fragment failed, entered with
-    /// the arguments in x0 and x1), bound in `finalize` when used.
-    /// Offset right after the current function's entry label (its `i_breakpoint_trampoline`).
-    entry_offset: Option<usize>,
-    entry_label: Option<Label>,
     /// `code_header`: the label of the module's `BeamCodeHeader` at the start of the text,
     /// with the room of `functions[0..=num_functions]` (absent in a NIF stub assembler).
     code_header: Option<(Label, usize)>,
@@ -157,9 +155,9 @@ pub struct BeamModuleAssembler {
     /// fills the code header's function table.
     functions: Vec<u32>,
     /// `current_label`: the BEAM label bound last.
-    current_label: u32,
+    current_label: Option<Label>,
     /// `on_load`: the entry label of the `-on_load` function.
-    on_load: Option<u32>,
+    on_load: Option<Label>,
     /// `code_end`: bound by `int_code_end` at the end of the last function.
     code_end: Option<Label>,
     /// The code holder after `codegen`: where the module was placed, which the `getCode` and
@@ -173,12 +171,12 @@ pub struct BeamModuleAssembler {
 struct Placed {
     /// `getBaseAddress()`: executable address of the text, which starts the span.
     base: usize,
-    /// Byte offset of the base in the span's writable view (`rw_base`).
-    span_offset: usize,
     /// Byte length of the text (`a.offset()` after codegen).
     text_size: usize,
     /// Byte offset from the base of the `.rodata` section.
     rodata_offset: usize,
+    /// Byte length of the `.rodata` section.
+    rodata_size: usize,
     /// `code.label_offset_from_base(label)`.
     labels: arinsal_a64::buf::LabelTable,
     /// Byte offset from the base of each literal-pool word, by relocation id.
@@ -257,21 +255,21 @@ pub fn beamasm_emit_call_nif(
         crate::common::BeamFileRef::default(),
         logger_file.as_deref(),
     );
-    ba.emit_i_func_label(ArgVal::label(1));
+    ba.emit_i_func_label(ArgLabel::new(1));
     // The stub starts at the aligned label; a fresh assembler pads before it.
     let start = ba.code.offset();
     ba.emit_i_func_info(
-        ArgVal::word(1),
-        ArgVal::immed(module),
-        ArgVal::immed(function),
-        ArgVal::word(u64::from(arity)),
+        ArgVal::word(1).r#as(),
+        ArgVal::immed(module).r#as(),
+        ArgVal::immed(function).r#as(),
+        ArgVal::word(u64::from(arity)).r#as(),
     );
-    ba.emit_aligned_label(ArgVal::label(2), ArgVal::word(8));
+    ba.emit_aligned_label(ArgLabel::new(2), ArgVal::word(8).r#as());
     ba.emit_i_breakpoint_trampoline();
     ba.emit_call_nif(
-        ArgVal::word(normal_fptr),
-        ArgVal::word(lib),
-        ArgVal::word(dirty_fptr),
+        ArgVal::word(normal_fptr).r#as(),
+        ArgVal::word(lib).r#as(),
+        ArgVal::word(dirty_fptr).r#as(),
     );
     // asmjit's logger has written the listing to its unbuffered file by `code.flatten()`.
     let listing = ba.code.take_logger_text();
@@ -305,14 +303,13 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:443-463 (BeamModuleAssembler::emit),
     // OTP-29.1.1.
     pub fn emit(&mut self, specific_op: usize, args: &[ArgVal]) -> bool {
+        // Flush short-branch veneers before the next instruction can exceed their reach.
+        self.check_pending_stubs();
         if self.has_logger()
             && let Some((name, _)) = arinsal_beamops::specific_op(specific_op as u16)
         {
             self.comment(name);
         }
-        // `tbz`/`tbnz` reach only ±32KB: each instruction flushes the veneers of forward short
-        // branches before they fall out of range.
-        self.check_pending_stubs();
         arinsal_beamops::beamasm_emit!(self, specific_op, args);
         true
     }
@@ -379,12 +376,7 @@ impl BeamModuleAssembler {
                     (u64::from(arg.r#as::<ArgYRegister>().get()) << LOADER_TAG_SIZE) | LOADER_Y_REG,
                 ),
                 Type::Literal => Word::Literal(arg.r#as::<ArgLiteral>().get()),
-                Type::Label => Word::Label(
-                    *self
-                        .raw_labels
-                        .entry(arg.r#as::<ArgLabel>().get())
-                        .or_default(),
-                ),
+                Type::Label => Word::Label(self.resolve_beam_label(arg.r#as())),
                 Type::Immediate => Word::Value(arg.val),
                 Type::Word => Word::Value(arg.r#as::<ArgWord>().get()),
                 _ => unreachable!("vararg rodata operand"),
@@ -457,7 +449,8 @@ impl BeamModuleAssembler {
 
     /// Loads `erts_this_node->sysname`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_node), OTP-29.1.1.
-    pub fn emit_node(&mut self, dst: ArgVal) {
+    pub fn emit_node(&mut self, dst: ArgRegister) {
+        let dst: ArgVal = dst.into();
         let this_node = arinsal_term::erts_this_node_addr();
         self.code.emit(|e| {
             e.mov_const(Gpr::x(8), this_node as u64)?;
@@ -550,6 +543,7 @@ impl BeamModuleAssembler {
             rodata_words: Vec::new(),
             rodata_label_patches: Vec::new(),
             rodata_pointer_patches: Vec::new(),
+            label_constants: Vec::new(),
             literals: Default::default(),
             strings: Vec::new(),
             imports: Default::default(),
@@ -561,18 +555,15 @@ impl BeamModuleAssembler {
             code_label_patches: Vec::new(),
             reg_cache: crate::regcache::RegCache::new(SCHEDULER_REGS, E),
             raw_labels: StdUnorderedMap::default(),
-            function_arity: 0,
             coverage_lse: has_lse_at_runtime(),
             catch_patches: Vec::new(),
             dispatch_fragments: Vec::new(),
-            entry_offset: None,
-            entry_label: None,
             code_header: None,
             rodata: Vec::new(),
             last_error_offset: 0,
             logger: None,
             functions: Vec::new(),
-            current_label: 0,
+            current_label: None,
             on_load: None,
             code_end: None,
             placed: None,
@@ -702,7 +693,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:959-961, OTP-29.1.1.
     pub(super) fn add_catch_patch(&mut self, offset: usize, handler: ArgVal) {
         debug_assert!(handler.is_catch());
-        let handler = *self.raw_labels.entry(handler.val as u32).or_default();
+        let label = u32::try_from(handler.val).expect("catch label fits BeamLabel");
+        let handler = self.resolve_beam_label(ArgLabel::new(label));
         self.catch_patches.push((offset, handler));
     }
 
@@ -710,10 +702,9 @@ impl BeamModuleAssembler {
     /// `i_func_info` slot.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:550-559 (emit_aligned_label and
     // emit_i_func_label), OTP-29.1.1.
-    pub fn emit_i_func_label(&mut self, label: ArgVal) {
+    pub fn emit_i_func_label(&mut self, label: ArgLabel) {
         self.flush_last_error();
-        self.align_code(8);
-        self.emit_label(label)
+        self.emit_aligned_label(label, ArgVal::word(8).r#as());
     }
 
     /// `a.align(AlignMode::kCode, alignment)`: NOP padding up to `alignment` bytes.
@@ -728,11 +719,11 @@ impl BeamModuleAssembler {
 
     /// Binds a BEAM label at the current offset.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:541-548 (emit_label), OTP-29.1.1.
-    pub fn emit_label(&mut self, label: ArgVal) {
-        let id = label.r#as::<ArgLabel>().get();
-        let label = *self.raw_labels.entry(id).or_default();
+    pub fn emit_label(&mut self, label: ArgLabel) {
+        let label = self.resolve_beam_label(label);
+        self.current_label = Some(label);
         self.code.bind(label);
-        self.current_label = id;
+        self.reg_cache.invalidate_all();
     }
 
     /// `emit_on_load`: the function whose entry label was bound last is the `-on_load`
@@ -740,26 +731,16 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:561-563 (emit_on_load),
     // OTP-29.1.1.
     pub fn emit_on_load(&mut self) {
-        self.on_load = Some(self.current_label);
+        self.on_load = self.current_label;
     }
 
     /// `aligned_label Label Alignment`: the function entry (ops.tab rewrites `func_prologue`
     /// to it), bound after `Alignment` bytes of padding.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:550-554 (emit_aligned_label),
     // OTP-29.1.1.
-    pub fn emit_aligned_label(&mut self, label: ArgVal, alignment: ArgVal) {
-        self.align_code(alignment.r#as::<ArgWord>().get() as usize);
-        self.emit_i_entry_label(label.r#as::<ArgLabel>().get())
-    }
-
-    /// Binds the aligned entry label without changing the owning function label.
-    // Port of erts/emulator/beam/jit/arm/ops.tab:925-936, OTP-29.1.1.
-    pub fn emit_i_entry_label(&mut self, id: u32) {
-        let label = *self.raw_labels.entry(id).or_default();
-        self.code.bind(label);
-        self.current_label = id;
-        self.entry_label = Some(label);
-        self.entry_offset = Some(self.code.offset());
+    pub fn emit_aligned_label(&mut self, label: ArgLabel, alignment: ArgWord) {
+        self.align_code(usize::try_from(alignment.get()).expect("code alignment fits usize"));
+        self.emit_label(label);
     }
 
     /// Emits `b.cond` to this module's dispatch stub of the process-wide fragment `target`.
@@ -829,7 +810,8 @@ impl BeamModuleAssembler {
         }
         self.code.bind(next);
         debug_assert_eq!(
-            self.entry_offset
+            self.current_label
+                .and_then(|label| self.code.label_offset(label))
                 .map(|entry| entry + BEAM_ASM_FUNC_PROLOGUE_SIZE),
             Some(self.code.offset())
         );
@@ -839,9 +821,9 @@ impl BeamModuleAssembler {
     /// line-breakpoint trampoline so its branch can be rewritten atomically.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3203-3222 (emit_i_debug_line),
     // OTP-29.1.1.
-    pub fn emit_i_debug_line(&mut self, _loc: ArgVal, _index: ArgVal, live: ArgVal) {
+    pub fn emit_i_debug_line(&mut self, _loc: ArgWord, _index: ArgWord, live: ArgWord) {
         // `emit_validate(Live)` only emits code in DEBUG builds.
-        self.code.emit(|e| e.mov_const(Gpr::x(8), live.val));
+        self.code.emit(|e| e.mov_const(Gpr::x(8), live.get()));
         self.align_code(8)
     }
 
@@ -865,9 +847,15 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_i_nif_padding(&mut self) {
         let minimum_size = std::mem::size_of::<u64>() * BEAM_NATIVE_MIN_FUNC_SZ;
-        let Some(prev_func_start) = self.entry_offset else {
-            unreachable!("i_nif_padding has no owning function")
-        };
+        let info = *self
+            .functions
+            .last()
+            .expect("i_nif_padding follows a function");
+        let entry = self.resolve_beam_label(ArgLabel::new(info + 1));
+        let prev_func_start = self
+            .code
+            .label_offset(entry)
+            .expect("function entry is bound");
         let diff = self.code.offset() - prev_func_start;
         if diff < minimum_size {
             self.code.emit(|e| {
@@ -883,20 +871,21 @@ impl BeamModuleAssembler {
     /// ARG2 = its `ErtsCodeMFA`, ARG4 = `func` (`bif_table[e->bif_number].f` of the active
     /// export), then a branch to `call_bif_shared`.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa), OTP-29.1.1.
-    pub fn emit_call_bif_mfa(&mut self, m: ArgVal, f: ArgVal, a: ArgVal) {
-        let atom = |arg: ArgVal| {
-            arinsal_term::Term::from_immed_word(arg.val).and_then(arinsal_term::Term::as_atom)
+    pub fn emit_call_bif_mfa(&mut self, m: ArgAtom, f: ArgAtom, a: ArgWord) {
+        let atom = |arg: ArgAtom| {
+            arinsal_term::Term::from_immed_word(arg.get()).and_then(arinsal_term::Term::as_atom)
         };
         let (Some(m), Some(f)) = (atom(m), atom(f)) else {
             unreachable!("call_bif_mfa module or function")
         };
         // `e = erts_active_export_entry(M, F, A); ASSERT(e != NULL && e->bif_number != -1)`.
-        let bif_number = arinsal_beamops::erts_active_export_entry((m, f, a.val as u32))
+        let arity = u32::try_from(a.get()).expect("BIF arity fits Uint");
+        let bif_number = arinsal_beamops::erts_active_export_entry((m, f, arity))
             .and_then(|e| usize::try_from(e.bif_number()).ok())
             .expect("call_bif_mfa of a function that is not a BIF");
         let func = arinsal_beamops::bif_table[bif_number].f as usize;
         let call_bif_shared = self.ga(GlobalLabels::CallBifShared);
-        let Some(current) = self.entry_label else {
+        let Some(current) = self.current_label else {
             unreachable!("call_bif_mfa has no function entry")
         };
         self.code.adr(Gpr::x(2), current);
@@ -911,7 +900,7 @@ impl BeamModuleAssembler {
         if self.has_logger() {
             let atoms = arinsal_term::global_atoms();
             let text = |atom| atoms.text(atom).unwrap_or_default();
-            let line = format!("HBIF: {}:{}/{}", text(m), text(f), a.val);
+            let line = format!("HBIF: {}:{}/{}", text(m), text(f), arity);
             self.comment(&line);
         }
         self.code.ldr_literal(Gpr::x(3), func as u64);
@@ -923,24 +912,26 @@ impl BeamModuleAssembler {
     /// the function's entry in ARG3. The sequence is copied over function bodies by
     /// `load_nif_1st_finisher`, so it is position-independent.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:956-992 (emit_call_nif), OTP-29.1.1.
-    pub fn emit_call_nif(&mut self, func: ArgVal, nif_mod: ArgVal, dirty_func: ArgVal) {
-        let (func, nif_mod, dirty_func) = (func.val, nif_mod.val, dirty_func.val);
-        let (Some(current), Some(entry)) = (self.entry_label, self.entry_offset) else {
-            unreachable!("call_nif has no function entry")
-        };
+    pub fn emit_call_nif(&mut self, func: ArgWord, nif_mod: ArgWord, dirty_func: ArgWord) {
+        let current = self.current_label.expect("call_nif has no function entry");
         let dispatch = self.code.new_label();
         self.code.b(dispatch);
         // Everything before this, including the breakpoint trampoline, is the
         // `call_bif_nif` field of ErtsNativeFunc.
         debug_assert!(self.code.offset().is_multiple_of(8));
         self.code.emit(|e| {
-            e.embed_uint64(func);
-            e.embed_uint64(nif_mod);
-            e.embed_uint64(dirty_func);
+            e.embed_uint64(func.get());
+            e.embed_uint64(nif_mod.get());
+            e.embed_uint64(dirty_func.get());
             Ok(())
         });
         // `call_nif_yield_helper` computes the address of `dispatch` from this.
-        debug_assert_eq!(self.code.offset() - entry, BEAM_ASM_NFUNC_SIZE + 24);
+        debug_assert_eq!(
+            self.code
+                .label_offset(current)
+                .map(|entry| self.code.offset() - entry),
+            Some(BEAM_ASM_NFUNC_SIZE + 24)
+        );
         self.code.bind(dispatch);
         self.code.adr(Gpr::x(2), current);
         // pic_jmp (beam_asm.hpp): an absolute jump, the copy runs from another address.
@@ -958,15 +949,14 @@ impl BeamModuleAssembler {
     // into the slot, where the global fragment derives the MFA and sets `c_p->current`.
     pub fn emit_i_func_info(
         &mut self,
-        label: ArgVal,
-        module: ArgVal,
-        function: ArgVal,
-        arity: ArgVal,
+        label: ArgWord,
+        module: ArgAtom,
+        function: ArgAtom,
+        arity: ArgWord,
     ) {
-        let (module, function) = (module.val, function.val);
-        let arity = arity.val as u8;
-        self.functions.push(label.val as u32);
-        self.function_arity = arity;
+        // The loader and emulator encode this label as a word (`i_func_info_IaaI`).
+        self.functions
+            .push(u32::try_from(label.get()).expect("function label fits BeamLabel"));
         let start = self.code.offset();
         if self.code_header.is_some() {
             self.fragment_call(self.ga(GlobalLabels::FuncInfoShared));
@@ -980,9 +970,9 @@ impl BeamModuleAssembler {
         self.code.emit(|e| {
             e.embed_uint32(0);
             e.embed_uint64(0);
-            e.embed_uint64(module);
-            e.embed_uint64(function);
-            e.embed_uint64(u64::from(arity));
+            e.embed_uint64(module.get());
+            e.embed_uint64(function.get());
+            e.embed_uint64(arity.get());
             Ok(())
         });
         debug_assert_eq!(self.code.offset() - start, FUNC_INFO_BYTES);
@@ -1002,62 +992,64 @@ impl BeamModuleAssembler {
 
     /// Emits a direct local call with an Erlang continuation on the stack.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:71-74, OTP-29.1.1
-    pub fn call(&mut self, target: u32) {
-        let target_label = self.resolve_beam_label(ArgLabel::new(target));
+    pub fn call(&mut self, target: ArgLabel) {
+        let target_label = self.resolve_beam_label(target);
         self.code.bl(target_label);
     }
 
     /// Emits a tail call after releasing the requested Y frame.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:77-80, OTP-29.1.1
-    pub fn call_last(&mut self, target: u32, deallocate: u32) {
+    pub fn call_last(&mut self, target: ArgLabel, deallocate: u32) {
         self.deallocate(deallocate);
         self.call_only(target)
     }
 
     /// Moves a value and performs a local call.
-    pub fn move_call(&mut self, src: ArgVal, dst: ArgVal, target: u32) {
+    pub fn move_call(&mut self, src: ArgVal, dst: ArgVal, target: ArgLabel) {
         self.move_(src, dst);
         self.call(target)
     }
 
     /// Moves a value, deallocates the frame, and performs a local tail call.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:83-115 (emit_move_call_last), OTP-29.1.1
-    pub fn move_call_last(&mut self, src: ArgVal, dst: ArgVal, target: u32, deallocate: u32) {
-        if let ArgVal {
-            ty: Type::YReg,
-            val: src_index,
-        } = src.untyped()
-            && matches!(dst, ArgVal { ty: Type::XReg, .. })
-        {
-            let bytes = u64::from(deallocate) * 8;
-            if src_index == 0 && deallocate == 1 {
-                let var = self.pair_destination(dst, TMP);
-                self.code.emit(|e| e.ldp_post(var.reg, Gpr::x(30), E, 16));
-                self.flush_var(var);
-                return self.branch_to_label(target);
-            } else if src_index == 0 && bytes < 256 {
-                let var = self.pair_destination(dst, TMP);
-                self.code.emit(|e| e.ldr_post(var.reg, E, bytes as i16));
-                self.flush_var(var);
-                return self.call_only(target);
-            } else if src_index + 1 == u64::from(deallocate) {
-                let var = self.pair_destination(dst, TMP);
-                self.safe_ldp(var.reg, Gpr::x(30), E, (src_index * 8) as u32);
-                self.flush_var(var);
-                let frame = (deallocate + 1) * 8;
-                let imm = u16::try_from(frame).expect("stack deallocation exceeds immediate range");
-                self.code.emit(|e| e.add_imm(E, E, imm, false));
-                return self.branch_to_label(target);
-            }
+    pub fn move_call_last(
+        &mut self,
+        src: ArgYRegister,
+        dst: ArgRegister,
+        target: ArgLabel,
+        deallocate: u32,
+    ) {
+        let src_index = src.get();
+        let dst: ArgVal = dst.into();
+        let bytes = u64::from(deallocate) * 8;
+        if src_index == 0 && deallocate == 1 {
+            let var = self.pair_destination(dst, TMP);
+            self.code.emit(|e| e.ldp_post(var.reg, Gpr::x(30), E, 16));
+            self.flush_var(var);
+            self.branch_to_label(target)
+        } else if src_index == 0 && bytes < 256 {
+            let var = self.pair_destination(dst, TMP);
+            self.code.emit(|e| e.ldr_post(var.reg, E, bytes as i16));
+            self.flush_var(var);
+            self.call_only(target)
+        } else if src_index + 1 == deallocate {
+            let var = self.pair_destination(dst, TMP);
+            self.safe_ldp(var.reg, Gpr::x(30), E, src_index * 8);
+            self.flush_var(var);
+            let frame = (deallocate + 1) * 8;
+            let imm = u16::try_from(frame).expect("stack deallocation exceeds immediate range");
+            self.code.emit(|e| e.add_imm(E, E, imm, false));
+            self.branch_to_label(target)
+        } else {
+            self.move_(src.into(), dst);
+            self.call_last(target, deallocate)
         }
-        self.move_(src, dst);
-        self.call_last(target, deallocate)
     }
 
     // `a.b(resolve_beam_label(CallTarget, disp128MB)); mark_unreachable();` of
     // instr_call.cpp:95-96,108-109 (emit_move_call_last).
-    fn branch_to_label(&mut self, target: u32) {
-        let target = self.resolve_beam_label(ArgLabel::new(target));
+    fn branch_to_label(&mut self, target: ArgLabel) {
+        let target = self.resolve_beam_label(target);
         self.code.b(target);
         self.code.mark_unreachable();
     }
@@ -1231,9 +1223,9 @@ impl BeamModuleAssembler {
 
     /// Emits a local tail call without pushing another continuation.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:118-123, OTP-29.1.1
-    pub fn call_only(&mut self, target: u32) {
+    pub fn call_only(&mut self, target: ArgLabel) {
         self.emit_leave_frame();
-        let target = self.resolve_beam_label(ArgLabel::new(target));
+        let target = self.resolve_beam_label(target);
         self.code.b(target);
         self.code.mark_unreachable();
     }
@@ -1248,16 +1240,9 @@ impl BeamModuleAssembler {
 
     /// Branches to a module label when an X register contains zero.
     pub fn branch_if_zero(&mut self, reg: ArgVal, target: u32) {
-        let ArgVal {
-            ty: Type::XReg,
-            val: index,
-        } = reg.untyped()
-        else {
-            unreachable!("CBZ requires X register")
-        };
-        debug_assert!(index < 6, "X register index must be below 6");
+        let index = reg.r#as::<ArgXRegister>().get() as usize;
         let label = self.resolve_beam_label(ArgLabel::new(target));
-        self.code.cbz(XREGS[index as usize], label);
+        self.code.cbz(XREGS[index], label);
     }
 
     /// Branches to a module label when the supplied hardware register is zero.
@@ -1398,27 +1383,18 @@ impl BeamModuleAssembler {
             .checked_mul(8)
             .and_then(|bytes| i16::try_from(bytes).ok())
             .filter(|bytes| *bytes < 256);
-        if let (
-            ArgVal {
-                ty: Type::YReg,
-                val: 0,
-            },
-            Some(trim),
-        ) = (src.untyped(), trim)
+        if src.is_y_register()
+            && src.r#as::<ArgYRegister>().get() == 0
+            && let Some(trim) = trim
             && let Some(trimmed) = dst.trimmed(words)
         {
             let to = self.pair_destination(trimmed, Gpr::x(8));
             self.code.emit(|e| e.ldr_post(to.reg, E, trim));
             return self.flush_var(to);
         }
-        if let (
-            ArgVal {
-                ty: Type::YReg,
-                val: index,
-            },
-            Some(trim),
-        ) = (dst, trim)
-            && index == u64::from(words)
+        if dst.is_y_register()
+            && dst.r#as::<ArgYRegister>().get() == words
+            && let Some(trim) = trim
         {
             let value = self.source_reg_into(src, Gpr::x(8));
             self.code.emit(|e| e.str_pre(value, E, trim));
@@ -1438,7 +1414,12 @@ impl BeamModuleAssembler {
             .and_then(|bytes| i16::try_from(bytes).ok())
             .filter(|bytes| *bytes < 256);
         if src2 != src1 + 1 {
-            self.emit_store_two_values(ArgVal::yreg(src1), dst1, ArgVal::yreg(src2), dst2);
+            self.emit_store_two_values(
+                ArgVal::yreg(src1).into(),
+                dst1.into(),
+                ArgVal::yreg(src2).into(),
+                dst2.into(),
+            );
             return self.trim_preserve_cache(words);
         }
         let first = self.pair_destination(dst1, Gpr::x(8));
@@ -1454,25 +1435,15 @@ impl BeamModuleAssembler {
             return self.flush_vars(first, second);
         }
         self.safe_ldp(first.reg, second.reg, E, src1 * 8);
-        if let (
-            ArgVal {
-                ty: Type::YReg,
-                val: index,
-            },
-            Some(trim),
-        ) = (dst1, trim)
-            && index == u64::from(words)
+        if dst1.is_y_register()
+            && dst1.r#as::<ArgYRegister>().get() == words
+            && let Some(trim) = trim
         {
             self.flush_var(second);
             self.code.emit(|e| e.str_pre(first.reg, E, trim));
-        } else if let (
-            ArgVal {
-                ty: Type::YReg,
-                val: index,
-            },
-            Some(trim),
-        ) = (dst2, trim)
-            && index == u64::from(words)
+        } else if dst2.is_y_register()
+            && dst2.r#as::<ArgYRegister>().get() == words
+            && let Some(trim) = trim
         {
             self.flush_var(first);
             self.code.emit(|e| e.str_pre(second.reg, E, trim));
@@ -1484,26 +1455,33 @@ impl BeamModuleAssembler {
 
     /// Initializes `count` consecutive Y slots starting at `first`.
     pub fn init_yregs(&mut self, first: u32, count: u32) {
-        let registers: Vec<u32> = (first..first.saturating_add(count)).collect();
-        self.init_yregs_list(&registers)
+        let registers: Vec<ArgVal> = (first..first.saturating_add(count))
+            .map(ArgVal::yreg)
+            .collect();
+        self.emit_init_yregs(ArgVal::word(registers.len() as u64).r#as(), &registers);
     }
 
     /// Initializes Y slots: runs of four or more slots with vector stores of the all-ones
     /// word, shorter runs with `stp` and `str` of the nil immediate.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:424-508 (emit_init_yregs), OTP-29.1.1.
-    pub fn init_yregs_list(&mut self, registers: &[u32]) {
+    pub fn emit_init_yregs(&mut self, size: ArgWord, registers: &[ArgVal]) {
         const MAX_LDP_STP_DISPLACEMENT: u32 = 0x3f;
         const MAX_LDUR_STUR_DISPLACEMENT: u32 = 0xff;
+        let count = usize::try_from(size.get()).expect("Y register count fits usize");
+        debug_assert_eq!(count, registers.len());
         let nil = Gpr::x(8);
         let vector = VecReg(0);
         let mut x_initialized = false;
         let mut q_initialized = false;
         let mut index = 0;
-        while index < registers.len() {
-            let mut first_y = registers[index];
+        while index < count {
+            let mut first_y = registers[index].r#as::<ArgYRegister>().get();
             let mut slots = 1u32;
-            while index + (slots as usize) < registers.len() {
-                if first_y + slots != registers[index + slots as usize] {
+            while index + (slots as usize) < count {
+                let current_y = registers[index + slots as usize]
+                    .r#as::<ArgYRegister>()
+                    .get();
+                if first_y + slots != current_y {
                     break;
                 }
                 slots += 1;
@@ -1566,14 +1544,11 @@ impl BeamModuleAssembler {
     }
 
     /// Moves a typed value between X registers, Y slots, and immediates.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:760-780, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1731-1743 (mov_arg), OTP-29.1.1.
     pub fn move_(&mut self, src: ArgVal, dst: ArgVal) {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 6 => {
-                let to = XREGS[i as usize];
+        match dst.ty {
+            Type::XReg if is_register_backed(dst) => {
+                let to = XREGS[dst.r#as::<ArgXRegister>().get() as usize];
                 let from = self.source_reg_into(src, to);
                 if from != to {
                     self.preserve_cache(&[to], |this| {
@@ -1582,7 +1557,7 @@ impl BeamModuleAssembler {
                 }
                 self.cache_invalidate_reg(to);
             }
-            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => {
+            Type::YReg | Type::XReg => {
                 let from = self.source_reg_into(src, SUPER_TMP);
                 self.store_operand(dst, from)
             }
@@ -1612,30 +1587,22 @@ impl BeamModuleAssembler {
     // emit_load_two_xregs), OTP-29.1.1.
     pub fn emit_store_two_values(
         &mut self,
-        src1: ArgVal,
-        dst1: ArgVal,
-        src2: ArgVal,
-        dst2: ArgVal,
+        src1: ArgSource,
+        dst1: ArgRegister,
+        src2: ArgSource,
+        dst2: ArgRegister,
     ) {
-        if !is_register_backed(dst1)
-            && matches!(
-                dst1,
-                ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. }
-            )
-            && !is_register_backed(dst2)
-            && matches!(
-                dst2,
-                ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. }
-            )
-        {
+        let (src1, dst1, src2, dst2): (ArgVal, ArgVal, ArgVal, ArgVal) =
+            (src1.into(), dst1.into(), src2.into(), dst2.into());
+        if let (Some(slot1), Some(slot2)) = (memory_slot(dst1), memory_slot(dst2)) {
             let (first, second) = self.load_two_sources(src1, Gpr::x(8), src2, Gpr::x(9));
             let first = PairVar {
                 reg: first,
-                slot: Some(dst1),
+                slot: Some(slot1),
             };
             let second = PairVar {
                 reg: second,
-                slot: Some(dst2),
+                slot: Some(slot2),
             };
             return self.flush_vars(first, second);
         }
@@ -1649,17 +1616,14 @@ impl BeamModuleAssembler {
     /// register-backed X register, `tmp` for one that lives in memory.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1482-1493 (init_destination), OTP-29.1.1.
     pub(super) fn pair_destination(&self, dst: ArgVal, tmp: Gpr) -> PairVar {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 6 => PairVar {
-                reg: XREGS[i as usize],
+        match dst.ty {
+            Type::XReg if is_register_backed(dst) => PairVar {
+                reg: XREGS[dst.r#as::<ArgXRegister>().get() as usize],
                 slot: None,
             },
-            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => PairVar {
+            Type::YReg | Type::XReg => PairVar {
                 reg: tmp,
-                slot: Some(dst),
+                slot: Some(memory_slot(dst).expect("destination lives in memory")),
             },
             _ => unreachable!("destination must be an X or Y register"),
         }
@@ -1669,7 +1633,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1667-1673 (flush_var), OTP-29.1.1.
     pub(super) fn flush_var(&mut self, var: PairVar) {
         if let Some(slot) = var.slot {
-            self.store_operand(slot, var.reg);
+            self.str_cache(var.reg, slot);
         } else {
             self.cache_invalidate_reg(var.reg);
         }
@@ -1678,9 +1642,16 @@ impl BeamModuleAssembler {
     /// Writes two destinations back to memory, as one `stp` when their slots are adjacent.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1696-1714 (flush_vars), OTP-29.1.1.
     pub(super) fn flush_vars(&mut self, first: PairVar, second: PairVar) {
-        if let (Some(slot1), Some(slot2)) = (first.slot, second.slot)
-            && let (Some((base1, offset1)), Some((base2, offset2))) =
-                (memory_slot(slot1), memory_slot(slot2))
+        if let (
+            Some(Slot {
+                base: base1,
+                offset: offset1,
+            }),
+            Some(Slot {
+                base: base2,
+                offset: offset2,
+            }),
+        ) = (first.slot, second.slot)
             && base1 == base2
         {
             if offset1 + 8 == offset2 {
@@ -1765,8 +1736,22 @@ impl BeamModuleAssembler {
     /// Loads two consecutive memory words into two distinct X registers with one `ldp`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:616-630 (emit_load_two_xregs),
     // OTP-29.1.1.
-    pub fn emit_load_two_xregs(&mut self, src1: ArgVal, dst1: ArgVal, src2: ArgVal, dst2: ArgVal) {
-        let (Some((base, offset)), Some((base2, offset2))) = (memory_slot(src1), memory_slot(src2))
+    pub fn emit_load_two_xregs(
+        &mut self,
+        src1: ArgRegister,
+        dst1: ArgXRegister,
+        src2: ArgRegister,
+        dst2: ArgXRegister,
+    ) {
+        let (src1, dst1, src2, dst2): (ArgVal, ArgVal, ArgVal, ArgVal) =
+            (src1.into(), dst1.into(), src2.into(), dst2.into());
+        let (
+            Some(Slot { base, offset }),
+            Some(Slot {
+                base: base2,
+                offset: offset2,
+            }),
+        ) = (memory_slot(src1), memory_slot(src2))
         else {
             unreachable!("load_two_xregs sources must be memory words")
         };
@@ -1787,14 +1772,12 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1575-1584 (load_source without a tmp),
     // OTP-29.1.1.
     pub(super) fn load_source_any(&mut self, src: ArgVal, tmp: Gpr, avoid: &[Gpr]) -> Gpr {
-        if let Some((base, offset)) = memory_slot(src) {
-            let slot = crate::regcache::Slot { base, offset };
-            if let Some(reg) = self.cache_find(slot)
-                && !avoid.contains(&reg)
-            {
-                self.ldr_cached(reg, slot);
-                return reg;
-            }
+        if let Some(slot) = memory_slot(src)
+            && let Some(reg) = self.cache_find(slot)
+            && !avoid.contains(&reg)
+        {
+            self.ldr_cached(reg, slot);
+            return reg;
         }
         self.source_reg_into(src, tmp)
     }
@@ -1827,8 +1810,16 @@ impl BeamModuleAssembler {
         src2: ArgVal,
         tmp2: Gpr,
     ) -> (Gpr, Gpr) {
-        if let (Some((base1, offset1)), Some((base2, offset2))) =
-            (memory_slot(src1), memory_slot(src2))
+        if let (
+            Some(Slot {
+                base: base1,
+                offset: offset1,
+            }),
+            Some(Slot {
+                base: base2,
+                offset: offset2,
+            }),
+        ) = (memory_slot(src1), memory_slot(src2))
             && base1 == base2
         {
             if offset1 + 8 == offset2 {
@@ -1872,19 +1863,19 @@ impl BeamModuleAssembler {
 
     /// Like [`Self::source_reg`], but materializes memory and immediate operands in `scratch`
     /// so that two operands can be live at once.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1504-1548 (load_source), OTP-29.1.1.
     pub(super) fn source_reg_into(&mut self, src: ArgVal, scratch: Gpr) -> Gpr {
-        match src {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i as u32 & REG_MASK < 6 => XREGS[(i as u32 & REG_MASK) as usize],
+        match src.ty {
+            Type::XReg if is_register_backed(src) => {
+                let reg = XREGS[src.r#as::<ArgXRegister>().get() as usize];
+                // The caller may overwrite the register it is handed.
+                self.cache_invalidate_reg(reg);
+                reg
+            }
             // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-259
             // (getXRef), OTP-29.1.1.
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } => {
-                let offset = crate::arm::beam_asm::x_ref(i as u32 & REG_MASK);
+            Type::XReg => {
+                let offset = crate::arm::beam_asm::x_ref(src.r#as::<ArgXRegister>().get());
                 self.ldr_cached(
                     scratch,
                     crate::regcache::Slot {
@@ -1894,34 +1885,23 @@ impl BeamModuleAssembler {
                 );
                 scratch
             }
-            ArgVal {
-                ty: Type::YReg,
-                val: i,
-            } => {
-                let offset = (i as u32 & REG_MASK) * 8;
+            Type::YReg => {
+                let offset = src.r#as::<ArgYRegister>().get() * 8;
                 self.ldr_cached(scratch, crate::regcache::Slot { base: E, offset });
                 scratch
             }
             // `mov_arg`: `isImmed()` and `isWord()` are both `mov_imm`.
-            ArgVal {
-                ty: Type::Immediate | Type::Word,
-                val: v,
-            } => {
-                self.mov_value(scratch, v);
+            Type::Immediate | Type::Word => {
+                self.mov_value(scratch, src.val);
                 scratch
             }
-            ArgVal {
-                ty: Type::Literal,
-                val: index,
-            } => {
-                self.load_literal(scratch, index as i64);
+            Type::Literal => {
+                self.load_literal(scratch, src.r#as::<ArgLiteral>().get());
                 scratch
             }
             // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:955-958, OTP-29.1.1.
-            ArgVal {
-                ty: Type::BytePtr,
-                val: index,
-            } => {
+            Type::BytePtr => {
+                let index = src.val;
                 self.preserve_cache(&[scratch], |this| {
                     if let Some(relocation) =
                         this.code
@@ -1932,18 +1912,22 @@ impl BeamModuleAssembler {
                 });
                 scratch
             }
-            ArgVal {
-                ty: Type::Export,
-                val: v,
-            } => {
-                self.code.emit(|e| e.mov_const(scratch, v));
+            // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:968-972 (emit_constant,
+            // `ArgVal::Type::Export`), OTP-29.1.1: the pool word receives the `Export *` of
+            // the import entry from `patchImport`.
+            Type::Export => {
+                let index = src.val as u32;
+                self.preserve_cache(&[scratch], |this| this.load_import(scratch, index));
                 scratch
             }
-            ArgVal {
-                ty: Type::Label, ..
-            } => {
+            // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:948-949 (emit_constant,
+            // `value.isLabel()`), OTP-29.1.1: the pool word holds the label's address.
+            Type::Label => {
                 let label = self.resolve_beam_label(src.r#as());
-                self.code.adr(scratch, label);
+                self.preserve_cache(&[scratch], |this| {
+                    let relocation = this.code.ldr_literal_reloc(scratch);
+                    this.label_constants.push((relocation, label));
+                });
                 scratch
             }
             _ => unreachable!("invalid move source"),
@@ -1986,12 +1970,10 @@ impl BeamModuleAssembler {
     /// `init_destination`: the cached register of an X destination, otherwise `scratch`.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1479-1491, OTP-29.1.1.
     pub(super) fn init_destination(&self, dst: ArgVal, scratch: Gpr) -> Gpr {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 6 => XREGS[i as usize],
-            _ => scratch,
+        if is_register_backed(dst) {
+            XREGS[dst.r#as::<ArgXRegister>().get() as usize]
+        } else {
+            scratch
         }
     }
 
@@ -2057,8 +2039,19 @@ impl BeamModuleAssembler {
             return self.swap(right, left);
         }
         let second_tmp = Gpr::x(10);
-        match (memory_slot(left), memory_slot(right)) {
-            (Some((base1, offset1)), Some((base2, offset2))) if base1 == base2 => {
+        let left_slot = memory_slot(left);
+        let right_slot = memory_slot(right);
+        match (left_slot, right_slot) {
+            (
+                Some(Slot {
+                    base: base1,
+                    offset: offset1,
+                }),
+                Some(Slot {
+                    base: base2,
+                    offset: offset2,
+                }),
+            ) if base1 == base2 => {
                 if offset1 + 8 == offset2 {
                     self.safe_ldp(TMP, second_tmp, base1, offset1);
                 } else if offset1 == offset2 + 8 {
@@ -2075,11 +2068,11 @@ impl BeamModuleAssembler {
         }
         let into_right = PairVar {
             reg: TMP,
-            slot: Some(right),
+            slot: right_slot,
         };
         let into_left = PairVar {
             reg: second_tmp,
-            slot: Some(left),
+            slot: left_slot,
         };
         self.flush_vars(into_right, into_left)
     }
@@ -2111,41 +2104,27 @@ impl BeamModuleAssembler {
     /// Loads an X register (cached or in the scheduler register array) or a Y slot into `dst`.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-276 (getXRef, getYRef), OTP-29.1.1.
     pub(super) fn load_operand(&mut self, src: ArgVal, dst: Gpr) {
-        match src.untyped() {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 6 => {
-                if dst != XREGS[i as usize] {
+        match src.ty {
+            Type::XReg if is_register_backed(src) => {
+                let reg = XREGS[src.r#as::<ArgXRegister>().get() as usize];
+                if dst != reg {
                     self.preserve_cache(&[dst], |this| {
-                        this.code.emit(|e| e.mov_reg(dst, XREGS[i as usize]));
+                        this.code.emit(|e| e.mov_reg(dst, reg));
                     });
                 }
             }
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 1024 => {
+            Type::XReg => {
                 self.ldr_cached(
                     dst,
                     crate::regcache::Slot {
                         base: SCHEDULER_REGS,
-                        offset: crate::arm::beam_asm::x_ref(i as u32),
+                        offset: crate::arm::beam_asm::x_ref(src.r#as::<ArgXRegister>().get()),
                     },
                 );
             }
-            ArgVal {
-                ty: Type::YReg,
-                val: i,
-            } => {
-                let offset = i.checked_mul(8).expect("Y register offset overflow");
-                self.ldr_cached(
-                    dst,
-                    crate::regcache::Slot {
-                        base: E,
-                        offset: offset as u32,
-                    },
-                );
+            Type::YReg => {
+                let offset = src.r#as::<ArgYRegister>().get() * 8;
+                self.ldr_cached(dst, crate::regcache::Slot { base: E, offset });
             }
             _ => {
                 unreachable!("operand must be an X or Y register")
@@ -2156,35 +2135,26 @@ impl BeamModuleAssembler {
     /// Stores `src` into an X register (cached or in the scheduler register array) or a Y slot.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-276 (getXRef, getYRef), OTP-29.1.1.
     pub(super) fn store_operand(&mut self, dst: ArgVal, src: Gpr) {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i as u32 & REG_MASK < 6 => {
-                let target = XREGS[(i as u32 & REG_MASK) as usize];
+        match dst.ty {
+            Type::XReg if is_register_backed(dst) => {
+                let target = XREGS[dst.r#as::<ArgXRegister>().get() as usize];
                 if src != target {
                     self.preserve_cache(&[target], |this| {
                         this.code.emit(|e| e.mov_reg(target, src));
                     });
                 }
             }
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } => {
+            Type::XReg => {
                 self.str_cache(
                     src,
                     crate::regcache::Slot {
                         base: SCHEDULER_REGS,
-                        offset: crate::arm::beam_asm::x_ref(i as u32 & REG_MASK),
+                        offset: crate::arm::beam_asm::x_ref(dst.r#as::<ArgXRegister>().get()),
                     },
                 );
             }
-            ArgVal {
-                ty: Type::YReg,
-                val: i,
-            } => {
-                let offset = (i as u32 & REG_MASK) * 8;
+            Type::YReg => {
+                let offset = dst.r#as::<ArgYRegister>().get() * 8;
                 self.str_cache(src, crate::regcache::Slot { base: E, offset });
             }
             _ => {
@@ -2220,7 +2190,7 @@ impl BeamModuleAssembler {
     /// moves the module into executable memory (the text, which starts with the code header,
     /// then the `.rodata` section), copies `in_hdr` into the module's header and fills its
     /// `on_load` and function table (each function's `ErtsCodeInfo`, then the end of the
-    /// module code). Returns the span (both views) and the executable header address. The
+    /// module code). Returns the unsealed span and the executable header address. The
     /// assembler keeps the placement for the `get_code` and `patch_*` calls of
     /// `beam_load_finish_emit` and `beam_load_finalize_code`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:217-256 (BeamModuleAssembler::codegen)
@@ -2249,11 +2219,8 @@ impl BeamModuleAssembler {
             rodata_at.push(total_bytes);
             total_bytes += data.len();
         }
-        // `allocator->alloc(...)`: `ERTS_ASSERT(!"Failed to allocate module code")`.
-        let mut memory = CodeMemory::new(total_bytes).expect("Failed to allocate module code");
-        let base = memory
-            .alloc(total_bytes)
-            .expect("Failed to allocate module code");
+        // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamAssemblerCommon::codegen).
+        let mut memory = CodeMemory::new(total_bytes + 16).expect("Failed to allocate module code");
         let sections: Vec<(&'static str, usize)> = self
             .rodata
             .iter()
@@ -2262,7 +2229,8 @@ impl BeamModuleAssembler {
             .collect();
 
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
-        let code_base = memory.ptr_at(base) as usize;
+        let code_base = memory.as_ptr() as usize;
+        let writable = &mut memory.writable()[..total_bytes];
         labels.relocate(&mut words, code_base);
         for (site, label) in std::mem::take(&mut self.code_label_patches) {
             let address = code_base + *labels.get(&label).expect("select label is bound");
@@ -2272,45 +2240,49 @@ impl BeamModuleAssembler {
             self.rodata_words[word] =
                 (code_base + *labels.get(&label).expect("select label is bound")) as u64;
         }
+        for (literal_id, label) in std::mem::take(&mut self.label_constants) {
+            let address = code_base + *labels.get(&label).expect("embedded label is bound");
+            arinsal_a64::buf::LabelTable::write_address(
+                &mut words,
+                literal_relocations[literal_id],
+                address,
+            );
+        }
         for (literal_id, word) in std::mem::take(&mut self.rodata_pointer_patches) {
             let site = literal_relocations[literal_id];
             let address = code_base + rodata_offset + word * 8;
             arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
         let rodata_sections = std::mem::take(&mut self.rodata);
-        memory
-            .write(base, total_bytes, |dst| {
-                for ((_, data), &at) in rodata_sections.iter().zip(&rodata_at) {
-                    dst[at..at + data.len()].copy_from_slice(data);
-                }
-                let (text, rodata) = dst.split_at_mut(rodata_offset);
-                for (chunk, word) in text[..code_bytes_len]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(&words)
-                {
-                    *chunk = word.to_le_bytes();
-                }
-                text[code_bytes_len..].fill(0);
-                for (chunk, word) in rodata
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(&self.rodata_words)
-                {
-                    *chunk = word.to_le_bytes();
-                }
-            })
-            .expect("module code inside its span");
+        for ((_, data), &at) in rodata_sections.iter().zip(&rodata_at) {
+            writable[at..at + data.len()].copy_from_slice(data);
+        }
+        let (text, rodata) = writable.split_at_mut(rodata_offset);
+        for (chunk, word) in text[..code_bytes_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&words)
+        {
+            *chunk = word.to_le_bytes();
+        }
+        text[code_bytes_len..].fill(0);
+        for (chunk, word) in rodata
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(&self.rodata_words)
+        {
+            *chunk = word.to_le_bytes();
+        }
         if let (Some(path), Some(listing)) = (&self.logger, listing) {
             let _ = std::fs::write(path, listing);
         }
         self.placed = Some(Placed {
             base: code_base,
-            span_offset: base,
             text_size: code_bytes_len,
             rodata_offset,
+            rodata_size: total_bytes - rodata_offset,
             labels,
             literal_relocations,
             sections,
@@ -2318,24 +2290,21 @@ impl BeamModuleAssembler {
         // `code_hdr_rw` is the header in the writable view at
         // `code.label_offset_from_base(code_header)`; `in_hdr`, `on_load` and the function
         // table go through it.
-        let header_offset = base + self.placed().labels[&code_header];
+        let header_offset = self.placed().labels[&code_header];
         let mut hdr = *in_hdr;
         hdr.on_load = self.get_on_load().unwrap_or(0);
         let mut head = hdr.head_words().to_vec();
         for &label in &self.functions {
-            let ci = self.get_code(label).expect("function label is unbound");
+            let ci = self.get_code(label);
             head.push(ci as u64);
         }
         // `module_end = code.base_address() + a.offset()`.
         let module_end = code_base + code_bytes_len;
         head.push(module_end as u64);
-        memory
-            .write(header_offset, head.len() * 8, |dst| {
-                for (chunk, word) in dst.as_chunks_mut::<8>().0.iter_mut().zip(&head) {
-                    *chunk = word.to_le_bytes();
-                }
-            })
-            .expect("module code inside its span");
+        let header = &mut writable[header_offset..header_offset + head.len() * 8];
+        for (chunk, word) in header.as_chunks_mut::<8>().0.iter_mut().zip(&head) {
+            *chunk = word.to_le_bytes();
+        }
         let code_hdr = memory.ptr_at(header_offset) as usize;
         (memory, code_hdr)
     }
@@ -2359,12 +2328,29 @@ impl BeamModuleAssembler {
             .map_or_else(|| self.code.offset(), |placed| placed.text_size)
     }
 
+    /// `getCodeSize()`: the size of the whole module image.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1138-1141 (getCodeSize), OTP-29.1.1.
+    pub fn get_code_size(&self) -> usize {
+        let placed = self.placed();
+        placed.rodata_offset + placed.rodata_size
+    }
+
+    /// `getCodeHeader()`: the executable address of the module header after codegen.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:494-496 (getCodeHeader), OTP-29.1.1.
+    pub fn get_code_header(&self) -> usize {
+        let (header, _) = self
+            .code_header
+            .expect("module assembler has no code header");
+        let placed = self.placed();
+        placed.base + placed.labels[&header]
+    }
+
     /// `getCode(BeamLabel)`: the executable address of a BEAM label after codegen.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:74-77 (getCode), OTP-29.1.1.
-    pub fn get_code(&self, label: u32) -> Option<usize> {
-        let label = *self.raw_labels.get(&label)?;
-        let placed = self.placed.as_ref()?;
-        Some(placed.base + *placed.labels.get(&label)?)
+    pub fn get_code(&self, label: u32) -> usize {
+        let label = self.resolve_beam_label(ArgLabel::new(label));
+        let placed = self.placed();
+        placed.base + placed.labels[&label]
     }
 
     /// `getLambda(index)`: the code of lambda `index` (its trampoline).
@@ -2383,7 +2369,8 @@ impl BeamModuleAssembler {
     /// `getOnLoad()`: the `ErtsCodeInfo` of the `-on_load` function, if any.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:498-504 (getOnLoad), OTP-29.1.1.
     pub fn get_on_load(&self) -> Option<usize> {
-        Some(self.get_code(self.on_load?)? - FUNC_INFO_BYTES)
+        let placed = self.placed.as_ref()?;
+        Some(placed.base + *placed.labels.get(&self.on_load?)? - FUNC_INFO_BYTES)
     }
 
     /// `beamasm_get_rodata(ba, label)`: the executable address of the embedded section
@@ -2400,15 +2387,15 @@ impl BeamModuleAssembler {
 
     /// The span offset of the literal-pool word of `relocation`.
     fn literal_site(placed: &Placed, relocation: usize) -> usize {
-        placed.span_offset + placed.literal_relocations[relocation]
+        placed.literal_relocations[relocation]
     }
 
     /// `rw_base + getOffset(patch.where)`: the span offset of a literal patch.
     fn patch_site(placed: &Placed, patch: Patch) -> usize {
         match patch {
             Patch::Pool(relocation) => Self::literal_site(placed, relocation),
-            Patch::Text(offset) => placed.span_offset + offset,
-            Patch::Rodata(word) => placed.span_offset + placed.rodata_offset + word * 8,
+            Patch::Text(offset) => offset,
+            Patch::Rodata(word) => placed.rodata_offset + word * 8,
         }
     }
 
@@ -2442,7 +2429,7 @@ impl BeamModuleAssembler {
             let mut words = [0u8; 8];
             words[..4].copy_from_slice(&movz.to_le_bytes());
             words[4..].copy_from_slice(&movk.to_le_bytes());
-            Self::store(rw, placed.span_offset + site, &words);
+            Self::store(rw, site, &words);
         }
         catch_no
     }
@@ -2513,21 +2500,21 @@ fn has_lse_at_runtime() -> bool {
 /// The emitters of erts' `BEAMASM_PROTOS` that `beamasm_emit!` calls with the massaged
 /// operands of their specific instruction.
 impl BeamModuleAssembler {
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_line), OTP-29.1.1.
-    pub fn emit_line(&mut self, _loc: ArgVal) {
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:612-618 (emit_line), OTP-29.1.1.
+    pub fn emit_line(&mut self, _loc: ArgWord) {
         self.flush_last_error()
     }
 
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_func_line), OTP-29.1.1.
-    pub fn emit_func_line(&mut self, _loc: ArgVal) {}
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:620-624 (emit_func_line), OTP-29.1.1.
+    pub fn emit_func_line(&mut self, _loc: ArgWord) {}
 
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_empty_func_line),
     // OTP-29.1.1.
     pub fn emit_empty_func_line(&mut self) {}
 
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_executable_line),
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:626-628 (emit_executable_line),
     // OTP-29.1.1.
-    pub fn emit_executable_line(&mut self, _loc: ArgVal, _index: ArgVal) {}
+    pub fn emit_executable_line(&mut self, _loc: ArgWord, _index: ArgWord) {}
 
     /// `int_code_end`: binds `code_end` (the end of the last function), then the dispatch
     /// table of the fragments the module calls and every remaining stub.
@@ -2567,8 +2554,8 @@ impl BeamModuleAssembler {
     pub fn emit_nif_start(&mut self) {}
 
     /// `emit_validate(Arity)` only emits code in DEBUG builds.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_validate), OTP-29.1.1.
-    pub fn emit_i_validate(&mut self, _arity: ArgVal) {}
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:202-204 (emit_i_validate), OTP-29.1.1.
+    pub fn emit_i_validate(&mut self, _arity: ArgWord) {}
 
     /// `i_test_yield`: the reduction test of a function prologue, right after its breakpoint
     /// trampoline; out of reductions, `i_test_yield_shared` switches out with the function's
@@ -2576,9 +2563,11 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3097-3119 (emit_i_test_yield),
     // OTP-29.1.1.
     pub fn emit_i_test_yield(&mut self) {
-        let current = self.entry_label.expect("i_test_yield outside a function");
+        let current = self.current_label.expect("i_test_yield outside a function");
         debug_assert_eq!(
-            self.entry_offset.map(|entry| self.code.offset() - entry),
+            self.code
+                .label_offset(current)
+                .map(|entry| self.code.offset() - entry),
             Some(crate::beam_asm_global::FUNC_PROLOGUE_SIZE)
         );
         self.code.adr(Gpr::x(2), current);
@@ -2603,92 +2592,107 @@ impl BeamModuleAssembler {
         self.code.mark_unreachable();
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_allocate), OTP-29.1.1.
-    pub fn emit_allocate(&mut self, need_stack: ArgVal, live: ArgVal) {
-        self.allocate_checked(need_stack.val as u32, live.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:218-221 (emit_allocate), OTP-29.1.1.
+    pub fn emit_allocate(&mut self, need_stack: ArgWord, live: ArgWord) {
+        let need_stack = u32::try_from(need_stack.get()).expect("stack size fits u32");
+        let live = u32::try_from(live.get()).expect("live count fits u32");
+        self.allocate_checked(need_stack, live)
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_deallocate), OTP-29.1.1.
-    pub fn emit_deallocate(&mut self, deallocate: ArgVal) {
-        self.deallocate(deallocate.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:223-225 (emit_deallocate), OTP-29.1.1.
+    pub fn emit_deallocate(&mut self, deallocate: ArgWord) {
+        self.deallocate(u32::try_from(deallocate.get()).expect("stack size fits u32"))
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_trim), OTP-29.1.1.
-    pub fn emit_trim(&mut self, words: ArgVal, remaining: ArgVal) {
-        self.trim(words.val as u32, remaining.val as u32)
-    }
-
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_init_yregs), OTP-29.1.1.
-    pub fn emit_init_yregs(&mut self, _size: ArgVal, args: &[ArgVal]) {
-        let registers: Vec<u32> = args.iter().map(|arg| arg.untyped().val as u32).collect();
-        self.init_yregs_list(&registers)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:511-514 (emit_trim), OTP-29.1.1.
+    pub fn emit_trim(&mut self, words: ArgWord, _remaining: ArgWord) {
+        self.trim_preserve_cache(u32::try_from(words.get()).expect("stack size fits u32"))
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_move), OTP-29.1.1.
-    pub fn emit_i_move(&mut self, src: ArgVal, dst: ArgVal) {
-        self.move_(src, dst)
+    pub fn emit_i_move(&mut self, src: ArgSource, dst: ArgRegister) {
+        self.move_(src.into(), dst.into())
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_move_trim), OTP-29.1.1.
-    pub fn emit_move_trim(&mut self, src: ArgVal, dst: ArgVal, words: ArgVal) {
-        self.move_trim(src, dst, words.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:568-600 (emit_move_trim), OTP-29.1.1.
+    pub fn emit_move_trim(&mut self, src: ArgSource, dst: ArgRegister, words: ArgWord) {
+        self.move_trim(
+            src.into(),
+            dst.into(),
+            u32::try_from(words.get()).expect("stack size fits u32"),
+        )
     }
 
     /// Both Y sources are read before either destination is written, then the frame is
     /// trimmed.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_move_two_trim), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:521-566 (emit_move_two_trim), OTP-29.1.1.
     pub fn emit_move_two_trim(
         &mut self,
-        src1: ArgVal,
-        dst1: ArgVal,
-        src2: ArgVal,
-        dst2: ArgVal,
-        words: ArgVal,
+        src1: ArgYRegister,
+        dst1: ArgRegister,
+        src2: ArgYRegister,
+        dst2: ArgRegister,
+        words: ArgWord,
     ) {
         self.move_two_trim(
-            src1.untyped().val as u32,
-            dst1,
-            src2.untyped().val as u32,
-            dst2,
-            words.val as u32,
+            src1.get(),
+            dst1.into(),
+            src2.get(),
+            dst2.into(),
+            u32::try_from(words.get()).expect("stack size fits u32"),
         )
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap), OTP-29.1.1.
-    pub fn emit_swap(&mut self, r1: ArgVal, r2: ArgVal) {
-        self.swap(r1, r2)
+    pub fn emit_swap(&mut self, r1: ArgRegister, r2: ArgRegister) {
+        self.swap(r1.into(), r2.into())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap2), OTP-29.1.1.
-    pub fn emit_swap2(&mut self, r1: ArgVal, r2: ArgVal, r3: ArgVal) {
-        self.swap(r1, r2);
-        self.swap(r2, r3)
+    pub fn emit_swap2(&mut self, r1: ArgRegister, r2: ArgRegister, r3: ArgRegister) {
+        self.emit_swap(r1, r2);
+        self.emit_swap(r2, r3)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap3), OTP-29.1.1.
-    pub fn emit_swap3(&mut self, r1: ArgVal, r2: ArgVal, r3: ArgVal, r4: ArgVal) {
-        self.swap(r1, r2);
-        self.swap(r2, r3);
-        self.swap(r3, r4)
+    pub fn emit_swap3(
+        &mut self,
+        r1: ArgRegister,
+        r2: ArgRegister,
+        r3: ArgRegister,
+        r4: ArgRegister,
+    ) {
+        self.emit_swap(r1, r2);
+        self.emit_swap(r2, r3);
+        self.emit_swap(r3, r4)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap4), OTP-29.1.1.
-    pub fn emit_swap4(&mut self, r1: ArgVal, r2: ArgVal, r3: ArgVal, r4: ArgVal, r5: ArgVal) {
-        self.swap(r1, r2);
-        self.swap(r2, r3);
-        self.swap(r3, r4);
-        self.swap(r4, r5)
+    pub fn emit_swap4(
+        &mut self,
+        r1: ArgRegister,
+        r2: ArgRegister,
+        r3: ArgRegister,
+        r4: ArgRegister,
+        r5: ArgRegister,
+    ) {
+        self.emit_swap(r1, r2);
+        self.emit_swap(r2, r3);
+        self.emit_swap(r3, r4);
+        self.emit_swap(r4, r5)
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get_tuple_element),
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-388 (emit_i_get_tuple_element),
     // OTP-29.1.1.
-    pub fn emit_i_get_tuple_element(&mut self, src: ArgVal, element: ArgVal, dst: ArgVal) {
-        self.emit_get_tuple_element(src, element.val as u32, dst)
+    pub fn emit_i_get_tuple_element(&mut self, src: ArgSource, element: ArgWord, dst: ArgRegister) {
+        let element = u32::try_from(element.get()).expect("tuple offset fits u32");
+        self.emit_get_tuple_element(src.into(), element, dst.into())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get), OTP-29.1.1.
-    pub fn emit_i_get(&mut self, src: ArgVal, dst: ArgVal) {
-        self.mov_arg_to_reg(Gpr::x(1), src);
+    pub fn emit_i_get(&mut self, src: ArgSource, dst: ArgRegister) {
+        let dst: ArgVal = dst.into();
+        self.mov_arg_to_reg(Gpr::x(1), src.into());
         crate::emit_enter_runtime(&mut self.code, 6, crate::Update::NONE);
         self.code.emit(|e| e.mov_reg(Gpr::x(0), C_P));
         self.fragment_call(crate::rt::addr(crate::raw::erts_pd_hash_get as *const ()));
@@ -2697,9 +2701,10 @@ impl BeamModuleAssembler {
     }
 
     /// `erts_pd_hash_get_with_hx(c_p, Hash, Src)`: the loader computed the key's hash.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get_hash), OTP-29.1.1.
-    pub fn emit_i_get_hash(&mut self, src: ArgVal, hash: ArgVal, dst: ArgVal) {
-        self.mov_arg_to_reg(Gpr::x(1), hash);
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:333-348 (emit_i_get_hash), OTP-29.1.1.
+    pub fn emit_i_get_hash(&mut self, src: ArgVal, hash: ArgWord, dst: ArgRegister) {
+        let dst: ArgVal = dst.into();
+        self.mov_value(Gpr::x(1), hash.get());
         self.mov_arg_to_reg(Gpr::x(2), src);
         crate::emit_enter_runtime(&mut self.code, 6, crate::Update::NONE);
         self.code.emit(|e| e.mov_reg(Gpr::x(0), C_P));
@@ -2721,75 +2726,73 @@ impl BeamModuleAssembler {
         self.move_deallocate_return(ArgVal::yreg(0), ArgVal::xreg(0), 1)
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_i_call), OTP-29.1.1.
-    pub fn emit_i_call(&mut self, call_target: ArgVal) {
-        self.call(call_target.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:73-75 (emit_i_call), OTP-29.1.1.
+    pub fn emit_i_call(&mut self, call_target: ArgLabel) {
+        self.call(call_target)
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_i_call_last), OTP-29.1.1.
-    pub fn emit_i_call_last(&mut self, call_target: ArgVal, deallocate: ArgVal) {
-        self.call_last(call_target.val as u32, deallocate.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:77-81 (emit_i_call_last), OTP-29.1.1.
+    pub fn emit_i_call_last(&mut self, call_target: ArgLabel, deallocate: ArgWord) {
+        let deallocate = u32::try_from(deallocate.get()).expect("stack size fits u32");
+        self.call_last(call_target, deallocate)
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_i_call_only), OTP-29.1.1.
-    pub fn emit_i_call_only(&mut self, call_target: ArgVal) {
-        self.call_only(call_target.val as u32)
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:117-121 (emit_i_call_only), OTP-29.1.1.
+    pub fn emit_i_call_only(&mut self, call_target: ArgLabel) {
+        self.call_only(call_target)
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_move_call_last), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:83-115 (emit_move_call_last), OTP-29.1.1.
     pub fn emit_move_call_last(
         &mut self,
-        src: ArgVal,
-        dst: ArgVal,
-        call_target: ArgVal,
-        deallocate: ArgVal,
+        src: ArgYRegister,
+        dst: ArgRegister,
+        call_target: ArgLabel,
+        deallocate: ArgWord,
     ) {
-        self.move_call_last(src, dst, call_target.val as u32, deallocate.val as u32)
+        let deallocate = u32::try_from(deallocate.get()).expect("stack size fits u32");
+        self.move_call_last(src, dst, call_target, deallocate)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:172-207 (emit_move_call_ext_last),
     // OTP-29.1.1.
     pub fn emit_move_call_ext_last(
         &mut self,
-        src: ArgVal,
-        dst: ArgVal,
+        src: ArgYRegister,
+        dst: ArgRegister,
         exp: ArgVal,
-        deallocate: ArgVal,
+        deallocate: ArgWord,
     ) {
         let import = exp.val as u32;
-        let deallocate = deallocate.val as u32;
-        if let ArgVal {
-            ty: Type::YReg,
-            val: src_index,
-        } = src.untyped()
-            && matches!(dst, ArgVal { ty: Type::XReg, .. })
-        {
-            let bytes = u64::from(deallocate) * 8;
-            if src_index == 0 && deallocate == 1 {
-                let var = self.pair_destination(dst, TMP);
-                self.load_import(Gpr::x(0), import);
-                self.code.emit(|e| e.ldp_post(var.reg, Gpr::x(30), E, 16));
-                self.flush_var(var);
-                return self.branch_dispatchable_arg1();
-            } else if src_index == 0 && bytes < 256 {
-                let var = self.pair_destination(dst, TMP);
-                self.code.emit(|e| e.ldr_post(var.reg, E, bytes as i16));
-                self.flush_var(var);
-                return self.dispatch_import(import, true);
-            } else if src_index + 1 == u64::from(deallocate) {
-                let var = self.pair_destination(dst, TMP);
-                self.load_import(Gpr::x(0), import);
-                self.safe_ldp(var.reg, Gpr::x(30), E, (src_index * 8) as u32);
-                self.flush_var(var);
-                let frame = (deallocate + 1) * 8;
-                let imm = u16::try_from(frame).expect("stack deallocation exceeds immediate range");
-                self.code.emit(|e| e.add_imm(E, E, imm, false));
-                return self.branch_dispatchable_arg1();
-            }
+        let deallocate = u32::try_from(deallocate.get()).expect("stack size fits u32");
+        let src_index = src.get();
+        let dst: ArgVal = dst.into();
+        let bytes = u64::from(deallocate) * 8;
+        if src_index == 0 && deallocate == 1 {
+            let var = self.pair_destination(dst, TMP);
+            self.load_import(Gpr::x(0), import);
+            self.code.emit(|e| e.ldp_post(var.reg, Gpr::x(30), E, 16));
+            self.flush_var(var);
+            self.branch_dispatchable_arg1()
+        } else if src_index == 0 && bytes < 256 {
+            let var = self.pair_destination(dst, TMP);
+            self.code.emit(|e| e.ldr_post(var.reg, E, bytes as i16));
+            self.flush_var(var);
+            self.dispatch_import(import, true)
+        } else if src_index + 1 == deallocate {
+            let var = self.pair_destination(dst, TMP);
+            self.load_import(Gpr::x(0), import);
+            self.safe_ldp(var.reg, Gpr::x(30), E, src_index * 8);
+            self.flush_var(var);
+            let frame = (deallocate + 1) * 8;
+            let imm = u16::try_from(frame).expect("stack deallocation exceeds immediate range");
+            self.code.emit(|e| e.add_imm(E, E, imm, false));
+            self.branch_dispatchable_arg1()
+        } else {
+            self.move_(src.into(), dst);
+            self.deallocate(deallocate);
+            self.dispatch_import(import, true)
         }
-        self.move_(src, dst);
-        self.deallocate(deallocate);
-        self.dispatch_import(import, true)
     }
 
     /// `branch(emit_setup_dispatchable_call(ARG1)); mark_unreachable();`: tail-calls
@@ -2810,12 +2813,44 @@ mod runtime_sync_tests {
     use super::*;
 
     #[test]
+    fn beam_labels_invalidate_the_register_cache_at_the_same_offset() {
+        let mut assembler = BeamModuleAssembler::blank();
+        let local = assembler.code.new_label();
+        for id in 1..=2 {
+            let label = assembler.code.new_label();
+            assembler.raw_labels.insert(id, label);
+        }
+        let reg = Gpr::x(9);
+        let slot = crate::regcache::Slot { base: E, offset: 0 };
+
+        assembler.str_cache(reg, slot);
+        let offset = assembler.code.offset();
+        assembler.code.bind(local);
+        assembler.ldr_cached(reg, slot);
+        similar_asserts::assert_eq!(assembler.code.offset(), offset);
+
+        assembler.emit_label(ArgLabel::new(1));
+        assert!(!assembler.cache_valid());
+        assembler.ldr_cached(reg, slot);
+        similar_asserts::assert_eq!(assembler.code.offset(), offset + 4);
+
+        assembler.emit_aligned_label(ArgLabel::new(2), ArgVal::word(8).r#as());
+        assert!(!assembler.cache_valid());
+        assembler.ldr_cached(reg, slot);
+        similar_asserts::assert_eq!(assembler.code.offset(), offset + 8);
+    }
+
+    #[test]
     fn disabled_line_breakpoint_branches_past_the_fragment_call() {
         let mut assembler = BeamModuleAssembler::blank();
         let mut ga = vec![None; crate::beam_asm_global::GLOBAL_LABELS.len()];
         ga[GlobalLabels::ILineBreakpointTrampolineShared as usize] = Some(0x1000);
         assembler.ga = ga;
-        assembler.emit_i_debug_line(ArgVal::word(7), ArgVal::word(1), ArgVal::word(9));
+        assembler.emit_i_debug_line(
+            ArgVal::word(7).r#as(),
+            ArgVal::word(1).r#as(),
+            ArgVal::word(9).r#as(),
+        );
         let branch = assembler.code.offset();
         assembler.emit_i_line_breakpoint_trampoline();
         let next = assembler.code.offset();

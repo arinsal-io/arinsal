@@ -269,10 +269,9 @@ impl BeamGlobalAssembler {
             .unwrap_or_else(|error| panic!("Could not flatten code: {error}"));
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
         let size = words.len() * 4;
-        let mut memory = CodeMemory::new(size.max(4))?;
-        let offset = memory.alloc(size.max(4))?;
-        table.relocate(&mut words, memory.ptr_at(offset) as usize);
-        memory.write(offset, size, |dst| {
+        let mut memory = CodeMemory::new(size + 16)?;
+        table.relocate(&mut words, memory.as_ptr() as usize);
+        memory.write(0, size, |dst| {
             for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
                 *chunk = word.to_le_bytes();
             }

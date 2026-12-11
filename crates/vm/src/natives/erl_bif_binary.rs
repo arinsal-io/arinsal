@@ -1861,9 +1861,6 @@ fn continue_longest_common(
     crate::native_hooks::raw(erts_make_integer(position / 8, p))
 }
 
-/// `MAX_ARITYVAL`.
-const MAX_ARITYVAL: usize = (1 << 26) - 1;
-
 /// `start_longest_common`.
 // Port of erts/emulator/beam/erl_bif_binary.c (start_longest_common), OTP-29.1.1.
 fn start_longest_common(c_p: *mut ProcessHeader, list: Term, suffix: bool) -> u64 {
@@ -1884,7 +1881,7 @@ fn start_longest_common(c_p: *mut ProcessHeader, list: Term, suffix: bool) -> u6
         smallest_size = smallest_size.min(size);
         binary_count += 1;
     }
-    if binary_count >= MAX_ARITYVAL {
+    if binary_count >= arinsal_term::MAX_ARITYVAL {
         return bif_system_limit(c_p);
     } else if l != Term::NIL || binary_count == 0 {
         return bif_badarg(c_p);
@@ -1894,13 +1891,12 @@ fn start_longest_common(c_p: *mut ProcessHeader, list: Term, suffix: bool) -> u6
         return crate::native_hooks::raw(erts_make_integer(smallest_size / 8, p));
     }
     let mut l = list;
-    let binaries = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-        .tuple_from_fn(binary_count, |_, _| {
+    let binaries =
+        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).tuple_from_fn(binary_count, |_| {
             let (binary, tail) = Cons::try_from(l).expect("counted cell").pair();
             l = tail;
             binary
-        })
-        .expect("binary_count < MAX_ARITYVAL");
+        });
     continue_longest_common(p, suffix, binaries, 1, smallest_size, 0)
 }
 

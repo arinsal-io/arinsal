@@ -11,6 +11,20 @@ use arinsal_term::{ExitMode, erts_exit};
 use arinsal_term::{Header, HeapAlloc, MAX_SMALL, Term, atoms, exact_eq, internal_hash};
 use std::mem::MaybeUninit;
 
+/// Reserve uninitialized words for a flatmap.
+// Port of erts/emulator/beam/erl_map.c (hashmap_from_validated_list, hashmap_delete), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn produce<H: HeapAlloc + ?Sized>(
+    heap: &mut H,
+    words: usize,
+) -> (&mut [MaybeUninit<u64>], *mut u64) {
+    let ptr = heap.alloc_halloc(words);
+    // SAFETY: HAlloc reserves exclusive, word-aligned storage. The heap stays borrowed while
+    // the slice is used and its slots may be uninitialized.
+    let slots = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u64>>(), words) };
+    (slots, ptr)
+}
+
 /// Insert in a HAMT already selected by the caller's map-header check.
 ///
 /// # Safety

@@ -7,6 +7,25 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+use super::ProcPtr;
+
+// SAFETY: this crate never dereferences the held process address. The owner transfers
+// the reference between threads under the same rules as the process it came from.
+unsafe impl Send for ProcPtr {}
+
+impl ProcPtr {
+    /// Store the process reference as `ErtsProcList.u.p`.
+    ///
+    /// # Safety
+    /// The caller transfers a counted reference to a live, thread-safe process at this
+    /// address, in the representation expected by the consumer of the list. That consumer
+    /// takes back the same reference once.
+    // Port of erts/emulator/beam/erl_process.h (ErtsProcList.u.p), OTP-29.1.1.
+    pub unsafe fn new(process: NonNull<()>) -> Self {
+        Self(process)
+    }
+}
+
 struct Node<E> {
     entry: E,
     next: NonNull<Node<E>>,

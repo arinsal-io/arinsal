@@ -20,7 +20,7 @@ const _: () = {
 
 // SAFETY: the preparer writes the fields before the magic reference is reachable;
 // `erts_finish_loading` holds the node's code-load permission for every later write
-// (`finalize_code`, `beam_load_prepared_dtor`); other users only read `on_load`, `module` and
+// (`release_code`, `beam_load_prepared_dtor`); other users only read `on_load`, `module` and
 // `code_hdr`, which are not written after preparation until the code-load permission holder
 // finishes the load. Dropping the last magic reference excludes all accesses.
 unsafe impl Sync for LoaderState {}
@@ -96,23 +96,14 @@ impl LoaderState {
     /// `are_nifs` and coverage tables its code header points at, are no longer the loader's;
     /// the module instance holds them (`inst_p->executable_region`, `writable_region`,
     /// `code_hdr`, `code_length`).
-    // Port of erts/emulator/beam/jit/asm_load.c:1135-1275 (beam_load_finalize_code), OTP-29.1.1.
-    pub(super) fn finalize_code(&self) -> crate::module::ModuleInstance {
-        // SAFETY: only the load-permission holder transfers ownership, following validation.
+    // Port of erts/emulator/beam/jit/asm_load.c:1266-1275 (beam_load_finalize_code), OTP-29.1.1.
+    pub(super) fn release_code(&self) {
+        // SAFETY: the load-permission holder has finished patching and ended the borrow of stp.
         let stp = unsafe { &mut *self.0.get() };
-        let region = std::mem::replace(&mut stp.executable_region, ptr::null());
-        assert!(!region.is_null(), "validated code header");
-        let code_hdr = std::mem::replace(&mut stp.code_hdr, ptr::null());
-        let writable = std::mem::replace(&mut stp.writable_region, ptr::null_mut());
-        // The code header of the executable region holds the literal area, `are_nifs` and the
-        // coverage tables now, and purge frees them.
         stp.release_code_tables();
-        crate::module::ModuleInstance::new(
-            region as usize,
-            writable as usize,
-            code_hdr as usize,
-            stp.loaded_size as usize,
-        )
+        stp.executable_region = ptr::null();
+        stp.writable_region = ptr::null_mut();
+        stp.code_hdr = ptr::null();
     }
 
     /// Frees what the loader still owns; safe to call more than once.
@@ -121,19 +112,18 @@ impl LoaderState {
         // SAFETY: called by the code-load permission holder in `erts_finish_loading`, or by
         // the magic binary's destructor when no reference remains.
         let stp = unsafe { &mut *self.0.get() };
+        stp.beam_load_prepared_dtor();
         arinsal_beamjit::beamasm_delete_assembler(stp);
-        let region = std::mem::replace(&mut stp.executable_region, ptr::null());
-        stp.code_hdr = ptr::null();
-        let writable = std::mem::replace(&mut stp.writable_region, ptr::null_mut());
-        if !region.is_null() {
-            // The uncommitted code is freed.
+        if !stp.executable_region.is_null() {
             crate::beamasm_integration::beamasm_purge_module(
-                region as usize,
-                writable as usize,
+                stp.executable_region as usize,
+                stp.writable_region as usize,
                 stp.loaded_size as usize,
             );
+            stp.executable_region = ptr::null();
+            stp.writable_region = ptr::null_mut();
         }
-        stp.beam_load_prepared_dtor();
+        stp.code_hdr = ptr::null();
     }
 }
 

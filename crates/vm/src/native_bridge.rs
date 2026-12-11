@@ -1,52 +1,80 @@
 //! Native execution bridge. Catch unwinding ports erts/emulator/beam/beam_common.c (next_catch), OTP-29.1.1.
 
 use super::*;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::OnceLock;
 
 use arinsal_alloc::ethread::ErtsMtx;
+use arinsal_thr_progress::InitOnceStatic;
 
-/// `JitPerfSupport::mutex`: serializes the perf map writes of concurrent loaders.
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:510-515 (JitPerfSupport), OTP-29.1.1.
-static PERF_MUTEX: ErtsMtx = ErtsMtx::new();
+struct JitPerfSupport {
+    mutex: ErtsMtx,
+    perf_map: Option<File>,
+}
 
-fn perf_map_file() -> Option<&'static File> {
-    static FILE: OnceLock<Option<File>> = OnceLock::new();
-    FILE.get_or_init(open_perf_map).as_ref()
+// JitPerfSupport's static constructor starts in NONE mode, before beamasm_init.
+static PERF: InitOnceStatic<JitPerfSupport> = InitOnceStatic::with_value(JitPerfSupport {
+    mutex: ErtsMtx::new(),
+    perf_map: None,
+});
+
+/// Open the perf map before publishing metadata for the global fragments.
+// Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:525-541,561-569
+// (JitPerfSupport::init, beamasm_metadata_early_init), OTP-29.1.1.
+pub(crate) fn beamasm_metadata_early_init() {
+    let perf_map = open_perf_map();
+    PERF.init(JitPerfSupport {
+        mutex: ErtsMtx::new(),
+        perf_map,
+    });
 }
 
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:470-501 (JitPerfMap), OTP-29.1.1.
 fn open_perf_map() -> Option<File> {
-    use crate::beam_jit_main::{BEAMASM_PERF_MAP, ERTS_JIT_PERF_SUPPORT};
+    use crate::beam_jit_main::{BEAMASM_PERF_MAP, ERTS_JIT_PERF_SUPPORT, PERF_DIRECTORY_SIZE};
     let enabled =
         (ERTS_JIT_PERF_SUPPORT.load(std::sync::atomic::Ordering::Relaxed) & BEAMASM_PERF_MAP) != 0;
     if !enabled {
         return None;
     }
-    let directory = PathBuf::from(crate::beam_jit_main::etrs_jit_perf_directory());
-    let path = std::env::var_os("ERL_SYM_MAP_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| directory.join(format!("perf-{}.map", std::process::id())));
+    let mut name = [0; PERF_DIRECTORY_SIZE];
+    let override_name = std::env::var_os("ERL_SYM_MAP_FILE");
+    let path = if let Some(path) = override_name
+        .as_deref()
+        .filter(|path| path.len() < PERF_DIRECTORY_SIZE)
+    {
+        Path::new(path)
+    } else {
+        let directory = crate::beam_jit_main::etrs_jit_perf_directory().as_bytes();
+        name[..directory.len()].copy_from_slice(directory);
+        let limit = name.len() - 1;
+        let mut suffix = &mut name[directory.len()..limit];
+        // erts_snprintf keeps the prefix that fits before the terminating NUL.
+        drop(write!(&mut suffix, "/perf-{}.map", std::process::id()));
+        let end = limit - suffix.len();
+        Path::new(OsStr::from_bytes(&name[..end]))
+    };
     match OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&path)
+        .open(path)
     {
         Ok(file) => Some(file),
         Err(error) => {
-            eprintln!("perf: Failed to open {} ({error})", path.display());
+            let mut message = b"perf: Failed to open ".to_vec();
+            message.extend_from_slice(path.as_os_str().as_bytes());
+            write!(&mut message, " ({})", error.raw_os_error().unwrap())
+                .expect("write to perf map error message");
+            crate::utils::send_error_to_logger_bytes_nogl(&message);
             None
         }
     }
-}
-
-/// Whether the perf map is being written.
-fn perf_map_enabled() -> bool {
-    perf_map_file().is_some()
 }
 
 /// Records the global fragment ranges (`$global::<fragment>`) in the perf map.
@@ -54,23 +82,29 @@ fn perf_map_enabled() -> bool {
 // (JitPerfMap::update, beamasm_metadata_insert) and
 // erts/emulator/beam/jit/x86/beam_asm_global.cpp:65-90, OTP-29.1.1.
 pub(crate) fn beamasm_metadata_insert_global(ranges: &[(usize, usize, &str)]) {
-    let Some(mut file) = perf_map_file() else {
+    let perf = PERF.get();
+    let Some(mut file) = perf.perf_map.as_ref() else {
         return;
     };
-    let _held = Pin::static_ref(&PERF_MUTEX).lock();
+    let _held = Pin::static_ref(&perf.mutex).lock();
     for &(start, stop, name) in ranges {
-        let _ = writeln!(file, "{start:#x} {:x} $global::{name}", stop - start);
+        drop(writeln!(
+            file,
+            "{start:#x} {:x} $global::{name}",
+            stop - start
+        ));
     }
-    let _ = file.flush();
+    drop(file.flush());
 }
 
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:535-552 (JitPerfSupport::update), OTP-29.1.1:
 // one line per function of the module's code header.
 pub(crate) fn update_perf_map(code_hdr: usize, code_end: usize) {
-    let Some(mut file) = perf_map_file() else {
+    let perf = PERF.get();
+    let Some(mut file) = perf.perf_map.as_ref() else {
         return;
     };
-    let _held = Pin::static_ref(&PERF_MUTEX).lock();
+    let _held = Pin::static_ref(&perf.mutex).lock();
     let functions = crate::code_ix::raw::code_header_functions(code_hdr);
     let atoms = arinsal_term::global_atoms();
     for (index, &ci) in functions[..functions.len() - 1].iter().enumerate() {
@@ -83,16 +117,23 @@ pub(crate) fn update_perf_map(code_hdr: usize, code_end: usize) {
                 .and_then(|atom| atoms.text(atom))
                 .unwrap_or("?")
         };
-        let _ = writeln!(
+        drop(writeln!(
             file,
             "{start:#x} {:x} ${}:{}/{}",
             end - start,
             text(mfa.module),
             text(mfa.function),
             mfa.arity
-        );
+        ));
     }
-    let _ = file.flush();
+    drop(file.flush());
+}
+
+#[cfg(test)]
+#[test]
+fn perf_map_update_before_beamasm_init_is_disabled() {
+    // Code registration may reach this before startup. A disabled map never reads code ranges.
+    update_perf_map(0, 0);
 }
 
 /// Find and commit the nearest native catch while processing trace frames in that same walk.
@@ -180,21 +221,6 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
     let target = catch_pc(crate::raw::beam_common_ffi::read_word(ptr, 0));
     crate::raw::beam_common_ffi::write_word(ptr, Term::NIL.word());
     target
-}
-
-/// Installs one loaded module image: its range in the staging code index, which the
-/// `BeamCodeHeader` at `code_hdr` describes.
-// Port of erts/emulator/beam/jit/asm_load.c:1172 (`erts_update_ranges(inst_p->code_hdr,
-// code_size)` in beam_load_finalize_code), OTP-29.1.1.
-pub(crate) fn register_native_module(
-    staging: &crate::code_ix::Staging,
-    code_hdr: usize,
-    code_end: usize,
-) {
-    if perf_map_enabled() {
-        update_perf_map(code_hdr, code_end);
-    }
-    crate::beam_ranges::erts_update_ranges(staging, code_hdr, code_end - code_hdr);
 }
 
 /// Removes a purged module's range from the active code index.

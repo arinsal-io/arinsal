@@ -48,8 +48,8 @@ fn a_shared_subterm_is_copied_once() {
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
     let list = builder.list_from_slice(&[small(1), small(2), small(3)]);
-    let inner = builder.tuple(&[list, list]).unwrap();
-    let root = builder.tuple(&[list, list, inner]).unwrap();
+    let inner = builder.tuple2(list, list);
+    let root = builder.tuple3(list, list, inner);
     // Outer tuple 4, inner tuple 3, the list 6 words once.
     similar_asserts::assert_eq!(size_shared(root), 13);
     similar_asserts::assert_eq!(size_object(root), 4 + 6 + 6 + 3 + 6 + 6);
@@ -67,7 +67,7 @@ fn cons_cells_with_every_kind_of_head_and_tail() {
     setup();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let boxed = builder.tuple(&[Term::NIL]).unwrap();
+    let boxed = builder.tuple(&[Term::NIL]);
     let one = builder.list_from_slice(&[small(1)]);
     // Tail boxed with an immediate, boxed and list head; immediate tail; list tail.
     let immediate_boxed = builder.cons(small(1), boxed);
@@ -75,18 +75,16 @@ fn cons_cells_with_every_kind_of_head_and_tail() {
     let list_boxed = builder.cons(one, boxed);
     let boxed_immediate = builder.cons(boxed, small(2));
     let boxed_list = builder.list_from_slice(&[boxed, boxed]);
-    let root = builder
-        .tuple(&[
-            immediate_boxed,
-            boxed_boxed,
-            list_boxed,
-            boxed_immediate,
-            boxed_list,
-            immediate_boxed,
-            boxed_boxed,
-            list_boxed,
-        ])
-        .unwrap();
+    let root = builder.tuple(&[
+        immediate_boxed,
+        boxed_boxed,
+        list_boxed,
+        boxed_immediate,
+        boxed_list,
+        immediate_boxed,
+        boxed_boxed,
+        list_boxed,
+    ]);
     let mut destination = VecHeap::new();
     let copy = copy_checked(root, &mut destination);
     for (first, second) in [(0, 5), (1, 6), (2, 7)] {
@@ -101,9 +99,7 @@ fn large_terms_grow_the_work_arrays() {
     setup();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let tuples: Vec<Term> = (0..300)
-        .map(|n| builder.tuple(&[small(n)]).unwrap())
-        .collect();
+    let tuples: Vec<Term> = (0..300).map(|n| builder.tuple(&[small(n)])).collect();
     let pairs: Vec<Term> = tuples
         .iter()
         .map(|tuple| builder.cons(*tuple, *tuple))
@@ -118,9 +114,7 @@ fn large_terms_grow_the_work_arrays() {
     let pair_list = builder.list_from_slice(&pairs);
     let cell_list = builder.list_from_slice(&cells);
     let tuple_list = builder.list_from_slice(&tuples);
-    let root = builder
-        .tuple(&[pair_list, cell_list, tuple_list, pair_list])
-        .unwrap();
+    let root = builder.tuple4(pair_list, cell_list, tuple_list, pair_list);
     let mut destination = VecHeap::new();
     let copy = copy_checked(root, &mut destination);
     similar_asserts::assert_eq!(element(copy, 0), element(copy, 3));
@@ -133,7 +127,7 @@ fn maps_floats_and_bignums_keep_their_sharing() {
     let mut heap = VecHeap::new();
     let (value, float, big) = {
         let mut builder = TermBuilder::new(&mut heap);
-        let value = builder.tuple(&[small(7), small(8)]).unwrap();
+        let value = builder.tuple2(small(7), small(8));
         let float = builder.float(1.5);
         let big = builder.int_from_i128(1 << 100);
         (value, float, big)
@@ -142,9 +136,7 @@ fn maps_floats_and_bignums_keep_their_sharing() {
     let hamt = build_hamt_from_unique(&entries, &mut heap);
     let flat_entries: Vec<(Term, Term)> = (0..3).map(|n| (small(n), float)).collect();
     let flat = build_hamt_from_unique(&flat_entries, &mut heap);
-    let root = TermBuilder::new(&mut heap)
-        .tuple(&[hamt, hamt, flat, float, big, big, value])
-        .unwrap();
+    let root = TermBuilder::new(&mut heap).tuple(&[hamt, hamt, flat, float, big, big, value]);
     let mut destination = VecHeap::new();
     let copy = copy_checked_with(root, &mut destination, false);
     similar_asserts::assert_eq!(element(copy, 0), element(copy, 1));

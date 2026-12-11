@@ -13,6 +13,7 @@ use arinsal_a64::{
 
 use super::beam_asm::SUPER_TMP;
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, runtime_call};
+use crate::bif::{ELEMENT_MFA, ErtsCodeMfa};
 use crate::common::beam_asm_h::{BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY};
 use crate::common::process;
 use crate::rt::{self, addr};
@@ -320,18 +321,13 @@ const XREG1: Gpr = Gpr::x(26);
 
 // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:52-57 (BeamGlobalAssembler::
 // emit_raise_badarg), OTP-29.1.1: `freason = BADARG`, ARG4 = the MFA, `b raise_exception`.
-fn emit_raise_badarg(code: &mut CodeBuffer, raise_exception: Label, mfa: usize) {
+fn emit_raise_badarg(code: &mut CodeBuffer, raise_exception: Label, mfa: &'static ErtsCodeMfa) {
     code.emit(|e| {
         e.mov_const(TMP1, arinsal_term::exc::EXC_BADARG)?;
         e.str_uoff(TMP1, Gpr::x(21), process::FREASON as u32)?;
-        e.mov_const(Gpr::x(3), mfa as u64)
+        e.mov_const(Gpr::x(3), std::ptr::from_ref(mfa) as u64)
     });
     code.b(raise_exception);
-}
-
-/// `erlang:element/2`, the MFA `emit_raise_badarg` names.
-fn element_mfa() -> usize {
-    crate::bif::guard_bif_mfa(0).expect("element/2 MFA descriptor")
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:518-543
@@ -374,7 +370,7 @@ fn emit_bif_element_body_shared(code: &mut CodeBuffer, raise_exception: Label) {
         e.mov_reg(XREG0, ARG1)?;
         e.mov_reg(XREG1, ARG2)
     });
-    emit_raise_badarg(code, raise_exception, element_mfa())
+    emit_raise_badarg(code, raise_exception, &ELEMENT_MFA)
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:558-568
@@ -397,7 +393,7 @@ fn emit_handle_element_error_shared(code: &mut CodeBuffer, raise_exception: Labe
         e.mov_reg(XREG0, ARG1)?;
         e.mov_reg(XREG1, ARG2)
     });
-    emit_raise_badarg(code, raise_exception, element_mfa())
+    emit_raise_badarg(code, raise_exception, &ELEMENT_MFA)
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_arith_compare_shared),

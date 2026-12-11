@@ -6,9 +6,7 @@ use arinsal_term::{HeapAlloc, TermBuilder, VecHeap};
 #[test]
 fn immediate_head_list_starts_at_the_element_block() {
     let mut source = VecHeap::new();
-    let tail = TermBuilder::new(&mut source)
-        .tuple(&[Term::small(2).unwrap()])
-        .unwrap();
+    let tail = TermBuilder::new(&mut source).tuple(&[Term::small(2).unwrap()]);
     let root = TermBuilder::new(&mut source).cons(Term::small(1).unwrap(), tail);
     let size = arinsal_term::size_object(root);
 

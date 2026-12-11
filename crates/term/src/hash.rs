@@ -348,15 +348,13 @@ fn atom_hvalue(atom: crate::Atom) -> u32 {
 /// `fun_val` of a live fun.
 #[inline(always)]
 fn fun_of<'a>(term: Term) -> crate::FunRef<'a> {
-    // SAFETY: the owning heap and process-lifetime fun entry remain live during the walk.
-    unsafe { term.fun_ref() }.expect("a fun")
+    raw::fun_view(term).expect("a fun")
 }
 
 /// `ERTS_GET_BITSTRING` of a live bitstring.
 #[inline(always)]
 fn bitstring_of<'a>(term: Term) -> crate::BinaryRef<'a> {
-    // SAFETY: the source heap and the binary's backing store remain live during the walk.
-    unsafe { term.binary_ref() }.expect("a bitstring")
+    raw::bif_arg_binary_ref(term).expect("a bitstring")
 }
 
 /// Push a flatmap or leaf pair behind its `HASH_MAP_PAIR` marker.
@@ -553,8 +551,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
     }
     macro_rules! flatmap_pairs {
         ($map:expr, $i:expr) => {{
-            // SAFETY: the owning heap remains live and unmoved during the walk.
-            let map = unsafe { $map.flatmap_ref() }.expect("a flatmap");
+            let map = raw::flatmap_view(&$map).expect("a flatmap");
             let (keys, values) = map.arrays();
             let mut i: usize = $i.unwrap_or(keys.len());
             while i > 0 {
@@ -585,8 +582,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
             let digits = Header::from_bits(header).arityval();
             let mut i: usize = $i;
             while i < digits {
-                // SAFETY: `i` is below the digit count of the live bignum's header.
-                let digit = unsafe { *big.raw_ptr().add(i + 1) };
+                let digit = raw::boxed_word(big, i + 1);
                 i += 1;
                 // OTP mixes each 64-bit digit as two 32-bit words, low half first.
                 combine(&mut hash, digit as u32, (digit >> 32) as u32, constant);

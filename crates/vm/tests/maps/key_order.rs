@@ -53,8 +53,8 @@ fn nested_map_keys_use_exact_iterative_order() {
     assert!(cmp_exact(integer_map, float_map) < 0);
     assert!(cmp_flatmap_keys(integer_map, float_map) < 0);
 
-    let integer_tuple = builder.tuple(&[integer_map]).unwrap();
-    let float_tuple = builder.tuple(&[float_map]).unwrap();
+    let integer_tuple = builder.tuple(&[integer_map]);
+    let float_tuple = builder.tuple(&[float_map]);
     let integer_list = builder.list_from_iter([integer_tuple]);
     let float_list = builder.list_from_iter([float_tuple]);
     assert!(cmp_flatmap_keys(integer_tuple, float_tuple) < 0);

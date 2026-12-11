@@ -28,7 +28,7 @@ pub(super) fn swap_spawn_waiter(
 /// `ErlHeapFragment.mem[0]` precedes the intrusive links in the C struct. On completion the
 /// control tuple again uses the entire word area, including these links.
 #[repr(C)]
-struct DistSeqNode {
+pub(super) struct DistSeqNode {
     hfrag: [u64; HFRAG_MEM_OFFSET / size_of::<u64>() + 1],
     links: Links<Self, libc::c_char>,
     seq_id: u64,
@@ -83,6 +83,49 @@ pub(super) enum DistFragment {
     },
 }
 
+impl DistSeqNode {
+    /// Reserve the whole heap fragment before publishing the sequence in the tree.
+    // Port of erts/emulator/beam/dist.c:2103–2119 (erts_net_message), OTP-29.1.1.
+    pub(super) fn allocate(ctl_len: usize, edep: &ErtsDistExternal<'_>) -> Option<NodePtr> {
+        let used = ctl_len.max(NODE_WORDS);
+        let words = used.checked_add(erts_dist_ext_size(edep)?)?;
+        let mut hfrag = NodeFragment::new_message_buffer(words);
+        hfrag.set_head_used(used);
+        let node: NodePtr = into_message_buffer(hfrag).as_ptr().cast();
+        // SAFETY: the freshly allocated HEAP_FRAG covers the node prefix and the external
+        // descriptor. Write only the fields beyond the allocator's initialized header.
+        unsafe {
+            ptr::addr_of_mut!((*node).ctl_len).write(ctl_len);
+            ptr::addr_of_mut!((*node).seq_id).write(edep.data().seq_id);
+            ptr::addr_of_mut!((*node).cnt).write(edep.data().frag_id as i32);
+        }
+        Some(node)
+    }
+
+    /// Install the copied descriptor and consume the first fragment of a pending sequence.
+    // Port of erts/emulator/beam/dist.c:2127–2134 (erts_net_message), OTP-29.1.1.
+    pub(super) fn copy_first_fragment(node: NodePtr, edep: &ErtsDistExternal<'_>) -> bool {
+        // SAFETY: the published node reserves the descriptor and its `data[]` after the
+        // control. The input handler is the sole fragment writer. As in erts, the entry
+        // lock has been released and teardown can independently detach and clean the tree.
+        unsafe {
+            ExternalHeader::place(ext_thin(node), erts_make_dist_ext_copy(edep));
+            if edep.data().frag_id > 1 {
+                (*node).cnt = (*node).cnt.wrapping_sub(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Release a detached sequence's heap fragment.
+    pub(super) fn free_message_buffer(node: NodePtr) {
+        // SAFETY: the caller transferred ownership from a detached HEAP_FRAG whose descriptor
+        // either has been released or was never initialized.
+        drop(unsafe { from_message_buffer(NonNull::new_unchecked(node.cast())) });
+    }
+}
+
 impl DistSeqTree {
     /// `insert_sequence` of each `DistSeqNode`: its heap fragment's `off_heap.first` and the
     /// address of the dist entry of its `ErtsDistExternal`. The caller blocks thread progress.
@@ -110,41 +153,17 @@ impl DistSeqTree {
         self.0.root.is_null()
     }
 
-    /// Insert the first fragment and complete it immediately if it is also the last.
-    // Port of erts/emulator/beam/dist.c (erts_net_message, ERTS_PREP_DIST_EXT_FRAG), OTP-29.1.1.
-    pub(super) fn start(&mut self, ctl_len: usize, edep: &ErtsDistExternal<'_>) -> DistFragment {
-        let (seq_id, frag_id) = (edep.data().seq_id, edep.data().frag_id);
-        let used = ctl_len.max(NODE_WORDS);
-        let Some(words) = erts_dist_ext_size(edep).and_then(|extra| used.checked_add(extra)) else {
-            return DistFragment::DataError;
-        };
-        let mut hfrag = NodeFragment::new_message_buffer(words);
-        hfrag.set_head_used(used);
-        let node: NodePtr = into_message_buffer(hfrag).as_ptr().cast();
-        // SAFETY: the freshly allocated HEAP_FRAG covers the node prefix and the external
-        // descriptor. Write only the fields beyond the allocator's initialized header.
-        let duplicate = unsafe {
-            ptr::addr_of_mut!((*node).seq_id).write(seq_id);
-            ptr::addr_of_mut!((*node).cnt).write(frag_id as i32);
-            ptr::addr_of_mut!((*node).ctl_len).write(ctl_len);
-            self.0.insert(node, true, |x| seq_id.cmp(&(*x).seq_id))
-        };
-        if !duplicate.is_null() {
-            free_message_buffer(node);
-            return DistFragment::DataError;
-        }
-        let copy = erts_make_dist_ext_copy(edep);
-        // SAFETY: the buffer reserves the descriptor and its `data[]` after the control.
-        unsafe { ExternalHeader::place(ext_thin(node), copy) };
-        // SAFETY: this controller is the sole writer under the entry lock and has initialized cnt.
+    /// `dist_seq_rbt_lookup_insert`: transfer the node to the tree on success.
+    // Port of erts/emulator/beam/dist.c:2123 (erts_net_message), OTP-29.1.1.
+    pub(super) fn insert(&mut self, node: NodePtr) -> bool {
+        // SAFETY: the handler owns this fresh node and holds the entry read lock protecting
+        // the tree from teardown. Insertion compares only the initialized sequence IDs.
         unsafe {
-            if frag_id > 1 {
-                (*node).cnt = (*node).cnt.wrapping_sub(1);
-                return DistFragment::Pending;
-            }
+            let seq_id = (*node).seq_id;
+            self.0
+                .insert(node, true, |x| seq_id.cmp(&(*x).seq_id))
+                .is_null()
         }
-        // The first fragment in the sequence was also the last fragment.
-        self.finish_fragment(edep.data(), false)
     }
 
     /// Find the sequence of `ede_data` (`ede.data`), store it when it is a continuation
@@ -158,7 +177,7 @@ impl DistSeqTree {
         frag_cont: bool,
     ) -> DistFragment {
         let (seq_id, frag_id) = (ede_data.seq_id, ede_data.frag_id);
-        // SAFETY: the entry lock keeps every linked, initialized node live.
+        // SAFETY: the entry lock keeps the tree live, and sequence IDs are set before insertion.
         let node = unsafe { self.0.lookup(|x| seq_id.cmp(&(*x).seq_id)) };
         if node.is_null() {
             return DistFragment::DataError;
@@ -203,7 +222,7 @@ impl Drop for DistSeqTree {
 
 /// `erts_get_dist_ext(&seq->hfrag)` of a placed descriptor.
 fn ext(node: NodePtr) -> NonNull<ExternalHeader> {
-    // SAFETY: called only after `start` placed the descriptor, before it is freed.
+    // SAFETY: the caller accesses a live descriptor placed by `copy_first_fragment`.
     unsafe { ExternalHeader::at(ext_thin(node)) }
 }
 
@@ -218,17 +237,12 @@ fn ext_thin(node: NodePtr) -> NonNull<u64> {
     NonNull::new(pointer).expect("message buffer")
 }
 
-fn free_message_buffer(node: NodePtr) {
-    // SAFETY: the caller transferred ownership from a detached HEAP_FRAG whose descriptor
-    // either has been released or was never initialized.
-    drop(unsafe { from_message_buffer(NonNull::new_unchecked(node.cast())) });
-}
-
 // Port of erts/emulator/beam/dist.c (dist_seq_cleanup), OTP-29.1.1.
 fn dist_seq_cleanup(node: NodePtr) -> isize {
-    // SAFETY: the detached tree owns the external payload in this live sequence's tail.
+    // SAFETY: as in erts, cleanup assumes the descriptor has been installed in the tail
+    // of each heap fragment owned by the detached tree.
     unsafe { ext(node).as_ptr().drop_in_place() };
-    free_message_buffer(node);
+    DistSeqNode::free_message_buffer(node);
     1
 }
 

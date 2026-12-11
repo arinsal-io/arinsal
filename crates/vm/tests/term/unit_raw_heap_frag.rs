@@ -6,6 +6,7 @@ use arinsal_term::raw::heap_frag::{
     HEAP_FRAG_MEM_OFFSET, HeapFrag, INVALID_HFRAG_PTR, MbufList, free_message_buffer, iter,
 };
 use arinsal_term::{HeapFragsFactory, TemporaryHeapFactory, TermBuilder};
+use similar_asserts::assert_eq;
 
 #[test]
 fn literal_fragment_factory_grows_and_moves_into_one_area() {
@@ -17,7 +18,7 @@ fn literal_fragment_factory_grows_and_moves_into_one_area() {
     let mut builder = TermBuilder::new(&mut factory);
     let list = builder.string_to_list(text);
     let binary = builder.binary(&[7u8; 200]);
-    let mut value = builder.tuple(&[list, binary]).unwrap();
+    let mut value = builder.tuple2(list, binary);
     let mut fragments = factory.close();
     assert!(
         !HeapFrag::from_ptr(fragments.head())

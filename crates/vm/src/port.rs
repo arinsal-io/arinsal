@@ -7,10 +7,11 @@ use crate::erl_ptab::ErtsPTab;
 use crate::monitor_link::UnlinkOp;
 use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
+use crate::trace::{PortReceive, trace_port_receive};
 use crate::{Pid, Scheduler};
 use arinsal_term::message::MessageHeapBuilder;
 use arinsal_term::ptab::{PtabIdRing, PtabLayout};
-use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, global_atoms};
 pub(crate) use raw::PortDataCell;
 use std::ffi::CStr;
 use std::os::fd::{OwnedFd, RawFd};
@@ -1030,116 +1031,6 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
     })
 }
 
-// Port of erts/emulator/beam/io.c:1508 (trace_port_receive am_command), OTP-29.1.1.
-pub(crate) fn trace_command_received(caller: Pid, handle: Port, bytes: &[u8]) {
-    if !crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
-        return;
-    }
-    let Some(caller) = caller.to_term() else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    let data = TermBuilder::new(&mut heap).binary(bytes);
-    emit_port_command_trace(caller, handle, &mut heap, data);
-}
-
-// Port of erts/emulator/beam/io.c:1380 and erl_trace.c:2159 (trace_port_receive am_commandv),
-// OTP-29.1.1.
-pub(crate) fn trace_commandv_received(caller: Pid, handle: Port, ev: &crate::drv::ErlIOVec) {
-    if !crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
-        return;
-    }
-    let Some(caller) = caller.to_term() else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    let mut binaries = Vec::new();
-    for seg in crate::drv::mem::iovec_segments(ev) {
-        binaries.push(TermBuilder::new(&mut heap).binary(seg));
-    }
-    let data = TermBuilder::new(&mut heap).list_from_iter(binaries);
-    emit_port_command_trace(caller, handle, &mut heap, data);
-}
-
-fn emit_port_command_trace(caller: Term, handle: Port, heap: &mut VecHeap, data: Term) {
-    let Ok(command) =
-        TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::COMMAND), data])
-    else {
-        return;
-    };
-    let Ok(event) = TermBuilder::new(heap).tuple(&[caller, command]) else {
-        return;
-    };
-    crate::trace::emit_port_event_scoped(
-        &handle,
-        crate::trace::RECEIVE,
-        arinsal_term::atoms::RECEIVE,
-        &[event],
-    );
-}
-
-fn trace_port_receive_term(caller: Pid, handle: Port, message: Term) {
-    if !crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
-        return;
-    }
-    let Some(caller) = caller.to_term() else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    let (caller, message) = (copy_term(caller, &mut heap), copy_term(message, &mut heap));
-    let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, message]) else {
-        return;
-    };
-    crate::trace::emit_port_event_scoped(
-        &handle,
-        crate::trace::RECEIVE,
-        arinsal_term::atoms::RECEIVE,
-        &[event],
-    );
-}
-
-/// `trace_port_receive(prt, caller, Name, Index, Data)` (erl_trace.c) without a process.
-#[inline]
-fn trace_port_receive_indexed_rt(caller: Pid, handle: Port, name: &str, index: u32, data: &[u8]) {
-    if !crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
-        return;
-    }
-    trace_port_receive_indexed_rt_slow(caller, handle, name, index, data);
-}
-
-#[cold]
-#[inline(never)]
-fn trace_port_receive_indexed_rt_slow(
-    caller: Pid,
-    handle: Port,
-    name: &str,
-    index: u32,
-    data: &[u8],
-) {
-    let Some(caller) = caller.to_term() else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    let data = TermBuilder::new(&mut heap).binary(data);
-    let Ok(arg) =
-        TermBuilder::new(&mut heap).tuple(&[Term::small(i64::from(index)).unwrap(), data])
-    else {
-        return;
-    };
-    let Ok(message) = TermBuilder::new(&mut heap).tuple(&[atom_dyn(name), arg]) else {
-        return;
-    };
-    let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, message]) else {
-        return;
-    };
-    crate::trace::emit_port_event_scoped(
-        &handle,
-        crate::trace::RECEIVE,
-        arinsal_term::atoms::RECEIVE,
-        &[event],
-    );
-}
-
 // Port of erts/emulator/beam/io.c:209 (kill_port), OTP-29.1.1.
 fn kill_port(handle: Port) {
     crate::trace::port_closed(&handle);
@@ -1348,10 +1239,7 @@ fn set_port_connected(handle: Port, bang: bool, from: Pid, to: Option<Pid>) -> b
         handle.set_connected(to.data());
     }
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
-        let mut heap = VecHeap::new();
-        let message =
-            TermBuilder::new(&mut heap).tuple2(Term::atom(arinsal_term::atoms::CONNECT), to.into());
-        trace_port_receive_term(from, handle, message);
+        trace_port_receive(handle, from.into(), PortReceive::Connect(to.into()));
     }
     if bang {
         handle.set_connected(to.data());
@@ -2017,7 +1905,7 @@ mod term_helper_tests {
         let mut heap = VecHeap::new();
         let a = Term::small(1).unwrap();
         let b = Term::small(2).unwrap();
-        let t = TermBuilder::new(&mut heap).tuple(&[a, b]).unwrap();
+        let t = TermBuilder::new(&mut heap).tuple2(a, b);
         assert_eq!(tuple(t), Some(vec![a, b]));
         assert_eq!(tuple(a), None);
 

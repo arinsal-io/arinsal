@@ -2,13 +2,13 @@
 //!
 //! Port of erts/emulator/beam/erl_trace.c, OTP-29.1.1.
 
+use crate::Process;
 use crate::natives::erl_bif_trace::{
     ERTS_NEW_PORTS_TRACE_CNT, ERTS_NEW_PROCS_TRACE_CNT, ERTS_TRACE_CLEANER,
     ERTS_TRACE_CLEANER_LISTS, erts_trace_flag2bit, erts_trace_flags, erts_trace_session_0,
     erts_trace_session_list_lock,
 };
 use crate::{ErtsProcLocks, ErtsSchedulerData, Pid, ProcRef};
-use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Atom, Term, TermBuilder, VecHeap, atoms, copy_term, global_atoms};
 use smallvec::SmallVec;
@@ -1055,11 +1055,22 @@ pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<(u64, ErtsTrac
 fn port_tracer_opts(class: u64) -> (ErtsTracerOpt, ErtsTracerOpt) {
     match class {
         SEND => (ErtsTracerOpt::ESend, ErtsTracerOpt::TSend),
-        RECEIVE => (ErtsTracerOpt::EReceive, ErtsTracerOpt::TReceive),
         RUNNING_PORTS => (ErtsTracerOpt::ESchedPort, ErtsTracerOpt::TSchedPort),
         _ => (ErtsTracerOpt::EPorts, ErtsTracerOpt::TPorts),
     }
 }
+
+/// Arguments carried by the port's receive operation.
+#[derive(Clone, Copy)]
+pub(crate) enum PortReceive<'a> {
+    Close,
+    Command(&'a [u8]),
+    Commandv(&'a crate::drv::ErlIOVec),
+    Indexed(Atom, u32, &'a [u8]),
+    Connect(Term),
+}
+
+pub(crate) use raw::trace_port_receive;
 
 pub(crate) fn emit_port_event(port: Term, class: u64, name: Atom, fields: &[Term]) {
     if crate::erl_process::erts_scheduler_if_started().is_none() {
@@ -1529,7 +1540,7 @@ fn erts_call_trace(
     args: &[Term],
     local: bool,
     tracer: &mut CallTracer,
-) -> Result<u32, VmError> {
+) -> u32 {
     let id = Term::from(p.pid());
     let mut tnif = None;
     let (mut word, mut tracee_flags) = match *tracer {
@@ -1537,17 +1548,17 @@ fn erts_call_trace(
             // `trace_status` and then `call` are asked before the match specification runs.
             let mut ask = |topt, tag| is_own_ref_enabled(p, session, &mut tnif, topt, tag);
             if ask(ErtsTracerOpt::Enabled, atoms::TRACE_STATUS).is_none() {
-                return Ok(0);
+                return 0;
             }
             let Some(found) = ask(ErtsTracerOpt::ECall, atoms::CALL) else {
-                return Ok(0);
+                return 0;
             };
             found
         }
         CallTracer::Meta { tracer: meta } => {
             // No trace messages for sensitive processes (`generic_breakpoint` returned).
             if meta == Term::NIL {
-                return Ok(0);
+                return 0;
             }
             let status = call_enabled_tracer(
                 meta,
@@ -1557,11 +1568,11 @@ fn erts_call_trace(
                 id,
             );
             if status == Term::atom(atoms::DISCARD) {
-                return Ok(0);
+                return 0;
             }
             if status != Term::atom(atoms::TRACE) {
                 *tracer = CallTracer::Meta { tracer: Term::NIL };
-                return Ok(0);
+                return 0;
             }
             if call_enabled_tracer(
                 meta,
@@ -1571,7 +1582,7 @@ fn erts_call_trace(
                 id,
             ) != Term::atom(atoms::TRACE)
             {
-                return Ok(0);
+                return 0;
             }
             (meta, CALL | TIMESTAMP)
         }
@@ -1586,18 +1597,13 @@ fn erts_call_trace(
         word = pre_ms_tracer.word();
         // The call's arguments are the program's argument array. No matching clause is
         // `false`.
-        pam_result = spec
-            .run_trace(p, args, 0, &mut return_flags)
-            .map_err(|error| {
-                VmError::Unsupported(format!("trace match spec execution: {error:?}"))
-            })?
-            .unwrap_or(Term::atom(atoms::FALSE));
+        pam_result = spec.run_trace(p, args, 0, &mut return_flags);
     }
 
     match *tracer {
         CallTracer::Meta { .. } => {
             if pam_result == Term::atom(atoms::FALSE) {
-                return Ok(return_flags);
+                return return_flags;
             }
         }
         CallTracer::Ref { session } => {
@@ -1606,10 +1612,10 @@ fn erts_call_trace(
                 tracee_flags = get_tracer_ref_flags(p.process(), session).unwrap_or(0);
             }
             if tracee_flags & SILENT != 0 {
-                return Ok(0);
+                return 0;
             }
             if pam_result == Term::atom(atoms::FALSE) {
-                return Ok(return_flags);
+                return return_flags;
             }
             if local && tracee_flags & RETURN_TO != 0 {
                 return_flags |= MATCH_SET_RETURN_TO_TRACE;
@@ -1631,7 +1637,7 @@ fn erts_call_trace(
         None,
         pam_result,
     );
-    Ok(return_flags)
+    return_flags
 }
 
 /// `is_tracer_ref_enabled(p, ERTS_PROC_LOCK_MAIN, &p->common, ref, ...)` of the running
@@ -1691,8 +1697,8 @@ fn do_call_trace(
     match_spec: Option<&crate::db::match_spec::MatchProgram>,
     session: u64,
     mut tracer: CallTracer,
-) -> Result<CallTracer, VmError> {
-    let flags = erts_call_trace(p, mfa, match_spec, reg, local, &mut tracer)?;
+) -> CallTracer {
+    let flags = erts_call_trace(p, mfa, match_spec, reg, local, &mut tracer);
     if flags & MATCH_SET_RETURN_TO_TRACE != 0 {
         push_return_to_frame(p, session, reg);
     }
@@ -1711,7 +1717,7 @@ fn do_call_trace(
             reg,
         );
     }
-    Ok(tracer)
+    tracer
 }
 
 /// One session's breakpoint of a call: sends the call events, counts, accounts call time and
@@ -1725,14 +1731,14 @@ pub(crate) fn do_session_breakpoint(
     mfa: &arinsal_term::ErtsCodeMfa,
     reg: &mut [Term],
     g: &crate::trace_bp::GenericBp,
-) -> Result<u32, VmError> {
+) -> u32 {
     use crate::proc_create::raw::{ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP};
     use crate::trace_bp::{
         BPF_COUNT_ACTIVE, BPF_GLOBAL_TRACE, BPF_LOCAL_TRACE, BPF_MEM_TRACE, BPF_MEM_TRACE_ACTIVE,
         BPF_META_TRACE, BPF_TIME_TRACE, BPF_TIME_TRACE_ACTIVE,
     };
     if !g.session.is_alive() {
-        return Ok(0);
+        return 0;
     }
     let ref_flags = get_tracer_ref_flags(p.process(), g.session);
     let bp = g.data(crate::trace_bp::erts_active_bp_ix());
@@ -1758,7 +1764,7 @@ pub(crate) fn do_session_breakpoint(
             bp.local_ms.as_ref(),
             g.session.key(),
             CallTracer::Ref { session: g.session },
-        )?;
+        );
     }
     if bp_flags & BPF_META_TRACE != 0 {
         let meta = bp.meta_tracer();
@@ -1773,7 +1779,7 @@ pub(crate) fn do_session_breakpoint(
             bp.meta_ms.as_ref(),
             g.session.key(),
             CallTracer::Meta { tracer: old_tracer },
-        )?;
+        );
         if matches!(new_tracer, CallTracer::Meta { tracer } if tracer != old_tracer) {
             meta.clear(old_tracer);
         }
@@ -1834,7 +1840,7 @@ pub(crate) fn do_session_breakpoint(
             );
         }
     }
-    Ok(bp_flags)
+    bp_flags
 }
 
 /// The module and function atoms of a code info's MFA.
@@ -2278,35 +2284,6 @@ pub(crate) fn erl_create_process_tracer_refs(
     });
 }
 
-/// The `spawn` / `link` events of the parent and the `spawned` / `getting_linked` events of the
-/// child, after the child's tracer refs are set.
-// Port of erts/emulator/beam/erl_process.c:12872-12902 (erl_create_process: trace_proc_spawn),
-// OTP-29.1.1.
-pub(crate) fn spawned(parent: &crate::Process, child: &crate::Process, mfa: Term, linked: bool) {
-    let child_id = child.pid().into();
-    trace_proc(parent, atoms::SPAWN, &[child_id, mfa]);
-    if linked {
-        trace_proc(parent, atoms::LINK, &[child_id]);
-    }
-    let parent_id = parent.pid().into();
-    trace_proc(child, atoms::SPAWNED, &[parent_id, mfa]);
-    if linked {
-        trace_proc(child, atoms::GETTING_LINKED, &[parent_id]);
-    }
-}
-
-/// Whether `erl_create_process` emits any spawn event: the parent or the child (whose tracer
-/// refs are already set) traces `procs`.
-// Port of erts/emulator/beam/erl_process.c:12872 and 12889 (`ERTS_IS_P_TRACED_FL(parent,
-// F_TRACE_PROCS)`, `ERTS_IS_P_TRACED_FL(p, F_TRACE_PROCS)`), OTP-29.1.1.
-pub(crate) fn spawn_interested(
-    process: &Process,
-    parent: Pid,
-    child: &crate::SpawnedProcess,
-) -> bool {
-    flags(process, parent) & PROCS != 0 || is_traced_word(child.erts_trace_flags(), PROCS)
-}
-
 /// Apply one ordered `TRACE_CHANGE_STATE` operation to the receiving process.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565 (handle_trace_change_state), OTP-29.1.1.
 pub(crate) fn handle_trace_change_state(
@@ -2416,9 +2393,8 @@ fn trace_sched_session(tracee: crate::ProcPtr, what: Atom, reference: &TracerRef
     false
 }
 
-/// Emit a process event to the live tracee refs under MAIN. `fields` are the data and, for a
-/// spawn event, the `{M, F, A}`.
-// Port of erts/emulator/beam/erl_trace.c (trace_proc, trace_proc_spawn), OTP-29.1.1.
+/// Emit a process event to the live tracee refs under MAIN.
+// Port of erts/emulator/beam/erl_trace.c (trace_proc), OTP-29.1.1.
 pub(crate) fn trace_proc(tracee: &crate::Process, what: Atom, fields: &[Term]) {
     if !is_traced_word(tracee.erts_trace_flags(), PROCS) {
         return;
@@ -2611,13 +2587,7 @@ fn run_event_match(
     // The result is `false` when nothing matched or `{message,false}`, `true` when there is no
     // message payload, else the payload (erts_match_set_run_trace).
     // `ERTS_PAM_TMP_RESULT`: the payload leaves the pseudo process by a copy.
-    program
-        .run_trace_temporary(c_p, self_, arguments, |result| {
-            Ok(result.map(|result| copy_term(result, scratch)))
-        })
-        .ok()
-        .flatten()
-        .unwrap_or(Term::atom(atoms::FALSE))
+    program.run_trace_temporary(c_p, self_, arguments, |result| copy_term(result, scratch))
 }
 
 /// Report `{what, msg}` of a collection of `c_p`.

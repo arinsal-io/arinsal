@@ -24,12 +24,6 @@ pub(crate) mod test_value {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Val<T>(pub T);
 
-    impl<T> SignalHost for Val<T> {
-        unsafe fn take_host(_: usize, _: NonNull<u8>) -> Self {
-            unreachable!("test values are never host-overlaid")
-        }
-    }
-
     const SIGNAL: usize = arinsal_term::message::sigtag::make_tag(
         arinsal_term::message::sigtag::OP_FLUSH,
         arinsal_term::message::sigtag::TYPE_UNDEFINED,
@@ -208,6 +202,20 @@ mod tests {
 
     use super::test_value::{Val, node_val, val};
 
+    pub(super) struct Counted {
+        _owner: std::sync::Arc<()>,
+    }
+
+    impl InSignal for Counted {
+        fn tag(&self) -> usize {
+            arinsal_term::message::sigtag::make_tag(
+                arinsal_term::message::sigtag::OP_FLUSH,
+                arinsal_term::message::sigtag::TYPE_UNDEFINED,
+                0,
+            )
+        }
+    }
+
     /// The non-message chain from `nmsigs.next` through `specific.next`: each signal's value and
     /// `mlenoffs`, then the queue's trailing `mlenoffs`. Checks that `nmsigs.last` names the
     /// last signal of the chain.
@@ -314,25 +322,15 @@ mod tests {
     fn cleanup_frees_the_queued_values() {
         arinsal_alloc::typed::configure(1, 0);
         let counter = std::sync::Arc::new(());
-        struct Counted(#[allow(dead_code)] std::sync::Arc<()>);
-        impl SignalHost for Counted {
-            unsafe fn take_host(_: usize, _: NonNull<u8>) -> Self {
-                unreachable!("counted values are never host-overlaid")
-            }
-        }
-        impl InSignal for Counted {
-            fn tag(&self) -> usize {
-                arinsal_term::message::sigtag::make_tag(
-                    arinsal_term::message::sigtag::OP_FLUSH,
-                    arinsal_term::message::sigtag::TYPE_UNDEFINED,
-                    0,
-                )
-            }
-        }
         let mut queue = ErtsSignalInQueue::new_unbound();
         queue.init();
         for _ in 0..10 {
-            queue.push_back_node(Counted(counter.clone()).into_node());
+            queue.push_back_node(
+                Counted {
+                    _owner: counter.clone(),
+                }
+                .into_node(),
+            );
         }
         let taken = queue.pop_front_signal::<Counted>().expect("node");
         assert_eq!(std::sync::Arc::strong_count(&counter), 11);

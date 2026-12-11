@@ -5,6 +5,7 @@ run(Case, DriverDir) ->
     ok = erl_ddll:load_driver(DriverDir, echo_drv),
     Result = case Case of
         command -> command();
+        indexed -> indexed();
         connect -> connect();
         driver_remote_send_term -> remote_send_term();
         driver_send_term -> driver_send_term();
@@ -30,6 +31,14 @@ command() ->
     BeforeClose = collect(),
     erlang:port_close(P),
     BeforeClose ++ collect().
+
+indexed() ->
+    P = open(['receive']),
+    Results = [{erlang:port_control(P, 0, <<0, Bin/binary>>),
+                erlang:port_call(P, 0, {payload, Bin})}
+               || Bin <- [<<1>>, binary:copy(<<2>>, 96)]],
+    true = erlang:port_close(P),
+    Results.
 
 connect() ->
     _ = erlang:trace(new_ports, true, [send, 'receive', ports]),

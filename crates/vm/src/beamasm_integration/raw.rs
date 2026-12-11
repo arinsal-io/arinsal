@@ -1,7 +1,7 @@
-//! Raw access to code-header coverage and executable line-breakpoint words.
+//! Raw access to the writable region, code headers and executable line-breakpoint words.
 //!
-//! Port of erts/emulator/beam/erl_bif_coverage.c (code_reset_coverage_1) and beam_bp.c
-//! (erts_is_line_breakpoint_code), OTP-29.1.1.
+//! Port of erts/emulator/beam/jit/asm_load.c (loader patching), erl_bif_coverage.c
+//! (code_reset_coverage_1) and beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
 
 // Port of erts/emulator/beam/jit/asm_load.c:1225-1237, OTP-29.1.1.
 pub(super) fn bind_lambda_literal(literal: u64, entry: &arinsal_term::FunEntry) {
@@ -10,14 +10,18 @@ pub(super) fn bind_lambda_literal(literal: u64, entry: &arinsal_term::FunEntry) 
     unsafe { arinsal_term::raw::bind_lambda_literal(literal, entry) };
 }
 
-/// The span `beam_load_finish_emit` left in `stp->executable_region`, taken back by its
-/// executable address to patch it (`beam_load_finalize_code`).
-pub(super) fn code_memory_from_region(executable_region: usize) -> arinsal_beamjit::CodeMemory {
-    // SAFETY: `executable_region` came from `CodeMemory::into_raw` in `beam_load_finish_emit`,
-    // and its one owner (the loader state, then the module instance) takes it back here only
-    // to give it up again (`into_raw`).
-    unsafe { arinsal_beamjit::CodeMemory::from_raw(executable_region as *const u8) }
-        .expect("executable_region of beam_load_finish_emit")
+/// The byte range at `stp->writable_region` used for loader patching.
+// Port of erts/emulator/beam/jit/asm_load.c:1056-1121,1175-1242
+// (beam_load_finish_emit, beam_load_finalize_code), OTP-29.1.1.
+pub(super) fn with_writable_region<R>(
+    stp: &arinsal_beamops::LoaderState,
+    code_size: usize,
+    patch: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    // SAFETY: codegen initialized code_size bytes at this live RW alias. Before publication,
+    // the preparer or code-load permission holder has exclusive access to the region and
+    // has enabled writes on platforms with per-thread JIT permissions.
+    patch(unsafe { std::slice::from_raw_parts_mut(stp.writable_region, code_size) })
 }
 
 /// `*erts_writable_code_ptr(inst, exec) = bytes`: writes the loaded code at the executable
@@ -56,15 +60,13 @@ pub(crate) fn read_code_u8(address: usize) -> u8 {
 /// (`jit_allocator->release(executable_region)`).
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:581-586 (beamasm_purge_module),
 // OTP-29.1.1.
-pub(crate) fn beamasm_purge_module(executable_region: usize, writable_region: usize, size: usize) {
+pub(crate) fn beamasm_purge_module(
+    executable_region: usize,
+    _writable_region: usize,
+    _size: usize,
+) {
     // SAFETY: the loader destructor or code purge owns this live span and has excluded readers.
-    unsafe {
-        arinsal_beamjit::beamasm_purge_module(
-            executable_region as *const u8,
-            writable_region as *mut u8,
-            size,
-        );
-    }
+    drop(unsafe { arinsal_asmjit::allocator().release(executable_region as *const u8) });
 }
 
 /// Zero `len` bytes of the coverage table the JIT counts into.

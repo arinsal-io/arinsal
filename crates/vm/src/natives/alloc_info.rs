@@ -81,9 +81,9 @@ impl ErtsIRefStorage {
     pub(crate) fn make_ref<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
         match self {
             Self::Ordinary(ids) => builder.local_ref(*ids),
-            Self::PidRef(ids, pid_word) => builder
-                .local_pid_ref_from_words(*ids, *pid_word as u32, (*pid_word >> 32) as u32)
-                .expect("saved PID ref has a valid local PID"),
+            Self::PidRef(ids, pid_word) => {
+                builder.local_pid_ref_from_words(*ids, *pid_word as u32, (*pid_word >> 32) as u32)
+            }
             Self::Magic(owner) => builder.magic_ref(owner.clone()),
         }
     }

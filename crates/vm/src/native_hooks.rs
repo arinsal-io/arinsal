@@ -2,16 +2,12 @@
 // Ports of erts/emulator/beam/utils.c and beam_common.c, OTP-29.1.1.
 
 use arinsal_arith::ArithError;
+pub(crate) use arinsal_term::raw::term_from_bits as from_raw;
 use arinsal_term::{Term, cmp_compound, global_atoms};
 
+#[inline]
 pub(crate) fn raw(term: Term) -> u64 {
-    // SAFETY: Every value crossing this hook ABI is a tagged BEAM term.
-    unsafe { term.raw_bits() }
-}
-
-pub(crate) fn from_raw(raw: u64) -> Term {
-    // SAFETY: The emitter passes tagged BEAM terms for term operands.
-    unsafe { Term::from_raw_bits(raw) }
+    term.tagged_word()
 }
 
 /// Atom order. The shared fragment only calls this when both operands are atoms.

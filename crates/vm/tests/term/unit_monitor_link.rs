@@ -769,7 +769,7 @@ fn monitor_tree_distinguishes_pid_marker_from_ordinary_reference() {
     let mut heap = arinsal_term::VecHeap::new();
     let numbers = [42, 0x9000_0008, 0xf5b4];
     let ordinary = Term::local_ref(&mut heap, numbers);
-    let alias = Term::local_pid_ref(&mut heap, numbers, pid(1)).expect("PID reference");
+    let alias = Term::local_pid_ref(&mut heap, numbers, pid(1));
     let (origin, _target) = TestMonitor::create(
         node_type::MONITOR_PROC,
         alias,

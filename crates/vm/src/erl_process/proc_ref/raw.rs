@@ -336,6 +336,17 @@ impl Process {
         unsafe { &(*self.native_abi_ptr()).sig_inq }
     }
 
+    /// `p->sig_inq`, under MSGQ.
+    // Port of erts/emulator/beam/erl_process.h (Process.sig_inq, ERTS_PROC_LOCK_MSGQ),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn sig_inq<'s>(&self, msgq: &'s mut MsgqLock<'_>) -> &'s mut ErtsSignalInQueue {
+        msgq.check_owner(self);
+        // SAFETY: the guard holds this process's MSGQ bit and its mutable borrow keeps
+        // it from yielding another queue borrow for the duration of this one.
+        unsafe { &mut *msgq.p.sig_inq.get() }
+    }
+
     /// The nodes of `p->sig_inq.first`, unlocked: the caller blocks thread progress, so no
     /// sender or receiver changes the queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig),
@@ -653,6 +664,13 @@ impl<'a> CP<'a> {
     #[inline(always)]
     pub(crate) fn proc_ptr(&self) -> ProcPtr {
         self.p
+    }
+
+    /// Borrow the running process as a receiver while MAIN keeps it live.
+    // Port of erts/emulator/beam/erl_process.c (erts_send_local_spawn_reply), OTP-29.1.1.
+    pub(crate) fn with_proc_ref<R>(&self, body: impl FnOnce(&ProcRef) -> R) -> R {
+        // SAFETY: the MAIN-locked process allocation remains live for this call.
+        unsafe { ProcRef::with_borrowed(self.as_ptr().cast(), body) }
     }
 
     /// The live process address under the main lock, never null.

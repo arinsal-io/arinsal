@@ -44,8 +44,7 @@ pub(crate) fn erl_init_test_scheduler(
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ];
-        let (vm, _, _) =
-            crate::erl_init::erl_start_init(argv, pre, &initial_env).expect("erl_start");
+        let (vm, _, _) = crate::erl_init::erl_start_init(argv, pre, &initial_env);
         // The node's tables live as long as the OS process, as erts never frees them.
         Box::leak(Box::new(vm));
         crate::erl_process::erts_scheduler()
@@ -90,7 +89,7 @@ pub fn start_test_schedulers_with(workers: usize, emu_flags: &[&str]) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = erl_init_test_scheduler(workers, emu_flags);
-        crate::process::erts_start_schedulers().expect("erts_start_schedulers");
+        crate::process::erts_start_schedulers();
     });
 }
 

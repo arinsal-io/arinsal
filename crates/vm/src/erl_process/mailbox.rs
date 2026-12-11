@@ -196,18 +196,6 @@ impl Process {
         set
     }
 
-    /// `p->sig_inq`, under MSGQ.
-    // Port of erts/emulator/beam/erl_process.h (`Process.sig_inq`, ERTS_PROC_LOCK_MSGQ),
-    // OTP-29.1.1.
-    #[inline(always)]
-    pub fn sig_inq<'s>(&self, msgq: &'s mut MsgqLock<'_>) -> &'s mut ErtsSignalInQueue {
-        debug_assert!(msgq.is_of(self.native_abi()));
-        // SAFETY: `msgq` holds the MSGQ bit of this in-queue's lock word, which protects the
-        // queue; the guard is mutably borrowed for `'s` and borrows the lock word (and so this
-        // in-queue) for longer.
-        unsafe { &mut *self.sig_inq_cell().get() }
-    }
-
     /// `erts_proc_sig_queue_lock`: take the msgq lock; a busy lock counts as contention, a
     /// free one cancels one. The contention counter lives under the lock.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10240 (erts_proc_sig_queue_lock), OTP-29.1.1.

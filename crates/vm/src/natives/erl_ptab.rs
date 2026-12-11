@@ -69,9 +69,7 @@ pub(crate) fn erts_debug_ptab_list_bif_info(p: &mut crate::CP<'_>) -> Term {
         Term::make_small(i64::from(DEBUGLEVEL)),
     ];
     let mut hp = arinsal_term::HeapReservation::new(p.heap_mut(), elements.len() + 1);
-    let res = TermBuilder::new(&mut hp)
-        .tuple(&elements)
-        .expect("10-tuple arity fits");
+    let res = TermBuilder::new(&mut hp).tuple(&elements);
     debug_assert_eq!(hp.cursor(), hp.limit());
     res
 }

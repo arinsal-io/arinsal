@@ -51,7 +51,6 @@ fn boot_with_flags(extra: &[&str]) -> arinsal_vm::Vm {
         Path::new(&launch.root_dir),
         &initial_env,
     )
-    .expect("start VM with flags")
 }
 
 /// Asserts that the JIT allocator single-maps code memory: a span's execute and write

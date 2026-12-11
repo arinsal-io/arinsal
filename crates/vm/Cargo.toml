@@ -44,6 +44,7 @@ arinsal_pterm.workspace = true
 arinsal_float.workspace = true
 arinsal_beamasm = { path = "../beamasm" }
 arinsal_a64 = { path = "../a64" }
+arinsal_asmjit = { path = "../asmjit" }
 arinsal_beamjit = { path = "../beamjit" }
 arinsal_beamops = { path = "../beamops" }
 arinsal_thr_progress.workspace = true

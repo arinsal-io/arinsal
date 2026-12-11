@@ -11,8 +11,9 @@ use arinsal_a64::{
 use crate::{
     Update,
     beam_asm_global::{ARITH_LABELS, BeamGlobalAssembler, GlobalLabels, runtime_call},
+    bif::{LENGTH_MFA, MAP_GET_MFA, MAP_SIZE_MFA},
     emit_enter_runtime, emit_leave_runtime,
-    guard::{EXC_BADKEY, EXC_BADMAP, LENGTH_MFA_INDEX, MAP_GET_MFA_INDEX, MAP_SIZE_MFA_INDEX},
+    guard::{EXC_BADKEY, EXC_BADMAP},
     rt::{self, addr},
 };
 
@@ -133,10 +134,8 @@ impl BeamGlobalAssembler {
         });
 
         let bif_error = code.new_label();
-        let map_get_mfa = crate::bif::guard_bif_mfa(usize::from(MAP_GET_MFA_INDEX))
-            .expect("map_get MFA descriptor");
-        let map_size_mfa = crate::bif::guard_bif_mfa(usize::from(MAP_SIZE_MFA_INDEX))
-            .expect("map_size MFA descriptor");
+        let map_get_mfa = std::ptr::from_ref(&MAP_GET_MFA) as u64;
+        let map_size_mfa = std::ptr::from_ref(&MAP_SIZE_MFA) as u64;
 
         // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_handle_map_get_badmap):
         // map in ARG1, key in ARG2; fvalue is the map.
@@ -146,7 +145,7 @@ impl BeamGlobalAssembler {
             e.stp(TMP1, ARG1, C_P, PROCESS_FREASON as i16)?;
             e.mov_reg(XREG0, ARG2)?;
             e.mov_reg(XREG1, ARG1)?;
-            e.mov_const(TMP2, map_get_mfa as u64)
+            e.mov_const(TMP2, map_get_mfa)
         });
         code.b(bif_error);
 
@@ -157,7 +156,7 @@ impl BeamGlobalAssembler {
             e.stp(TMP1, ARG2, C_P, PROCESS_FREASON as i16)?;
             e.mov_reg(XREG0, ARG2)?;
             e.mov_reg(XREG1, ARG1)?;
-            e.mov_const(TMP2, map_get_mfa as u64)
+            e.mov_const(TMP2, map_get_mfa)
         });
         code.b(bif_error);
 
@@ -166,7 +165,7 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_const(TMP1, EXC_BADMAP)?;
             e.stp(TMP1, XREG0, C_P, PROCESS_FREASON as i16)?;
-            e.mov_const(TMP2, map_size_mfa as u64)
+            e.mov_const(TMP2, map_size_mfa)
         });
 
         // Port of instr_guard_bifs.cpp:832-858: the failure words are already in Process, while
@@ -398,8 +397,6 @@ fn emit_i_length_body_shared(
     // `state_size = 3` to include the original argument.
     emit_i_length_common(code, error, 3, context_switch);
     code.bind(error);
-    let length_mfa =
-        crate::bif::guard_bif_mfa(usize::from(LENGTH_MFA_INDEX)).expect("length MFA descriptor");
     // Move the original argument to x0. It's stored in the third word of the trap state.
     code.emit(|e| {
         crate::arm::beam_asm::load_x_reg_array(e, TMP1)?;
@@ -410,7 +407,7 @@ fn emit_i_length_body_shared(
     leave_runtime_frame(code);
     code.emit(|e| {
         e.mov_reg(XREG0, TMP1)?;
-        e.mov_const(Gpr::x(3), length_mfa as u64)
+        e.mov_const(Gpr::x(3), std::ptr::from_ref(&LENGTH_MFA) as u64)
     });
     code.b(raise_exception);
 }

@@ -21,7 +21,10 @@ use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS, GlobalLabels};
 use super::raw;
 pub use super::rt::{addr, beam_catches_cons, beam_catches_cons_nil, i_emit_nyi};
 use crate::common::BeamFileRef;
-use crate::common::args::{ArgLabel, ArgLiteral, ArgVal, ArgWord, ArgXRegister, ArgYRegister};
+use crate::common::args::{
+    ArgExport, ArgImmed, ArgLabel, ArgLambda, ArgLiteral, ArgVal, ArgWord, ArgXRegister,
+    ArgYRegister,
+};
 use crate::common::beam_asm_h::{
     BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, ERTS_ASM_BP_FLAG_BP,
     ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY, ERTS_ASM_BP_FLAG_CALL_NIF_EARLY, ERTS_ASM_BP_FLAG_NONE,
@@ -267,9 +270,9 @@ impl super::beam_asm_global::BeamGlobalAssembler {
         );
         ba.emit_i_breakpoint_trampoline();
         ba.emit_call_nif(
-            ArgVal::word(normal_fptr as u64),
-            ArgVal::word(lib as u64),
-            ArgVal::word(dirty_fptr as u64),
+            ArgVal::word(normal_fptr as u64).r#as(),
+            ArgVal::word(lib as u64).r#as(),
+            ArgVal::word(dirty_fptr as u64).r#as(),
         );
 
         // Port of `BeamModuleAssembler::codegen(char *, size_t)`: flatten, resolve
@@ -958,23 +961,23 @@ impl BeamModuleAssembler {
                 val: offset,
             } => Self::make_move_patch(&mut self.asm, to, &mut self.strings, offset as usize),
             ArgVal {
-                ty: Type::Export,
-                val: index,
+                ty: Type::Export, ..
             } => {
-                let patches = self.imports.entry(index as u32).or_default();
+                let index = from.r#as::<ArgExport>().get() as u32;
+                let patches = self.imports.entry(index).or_default();
                 Self::make_move_patch(&mut self.asm, to, patches, 0)
             }
             ArgVal {
                 ty: Type::Immediate,
-                val: value,
+                ..
             } => self.preserve_cache(&[to], &[], |m| {
-                m.asm.mov_imm(to, value);
+                m.asm.mov_imm(to, from.r#as::<ArgImmed>().get());
             }),
             ArgVal {
-                ty: Type::FunEntry,
-                val: index,
+                ty: Type::FunEntry, ..
             } => self.preserve_cache(&[to], &[], |m| {
-                let lambda = m.lambdas.get_mut(&(index as u32)).expect("lambda index");
+                let index = from.r#as::<ArgLambda>().get() as u32;
+                let lambda = m.lambdas.get_mut(&index).expect("lambda index");
                 Self::make_move_patch(&mut m.asm, to, &mut lambda.patches, 0)
             }),
             ArgVal {
@@ -1529,28 +1532,22 @@ impl BeamModuleAssembler {
     }
 
     /// Writes `value` over a patch site's `LLONG_MAX` placeholder.
-    fn write_patch(&self, rw: &mut arinsal_x64::exec::CodeMemory, patch: &Patch, value: u64) {
+    fn write_patch(&self, rw: &mut [u8], patch: &Patch, value: u64) {
         let offset = self
             .asm
             .label_offset_from_base(patch.at)
             .expect("patch label");
-        let where_ = offset + patch.ptr_offs;
-        if cfg!(debug_assertions) {
-            // `ASSERT(LLONG_MAX == *where)`.
-            let mut placeholder = [0; 8];
-            rw.read(where_, &mut placeholder)
-                .expect("patch site is inside the module");
-            debug_assert_eq!(u64::from_le_bytes(placeholder), i64::MAX as u64);
-        }
-        rw.write(where_, &value.to_le_bytes())
-            .expect("patch site is inside the module");
+        let at = offset + patch.ptr_offs;
+        let site = &mut rw[at..at + 8];
+        debug_assert_eq!(site, &i64::MAX.to_le_bytes());
+        site.copy_from_slice(&value.to_le_bytes());
     }
 
     /// `patchCatches(rw_base)`: allocates a catch index for every `catch` handler, chaining
     /// them from `BEAM_CATCHES_NIL`, and patches each site's `mov` with its catch tag. Returns
     /// the head of the module's catch chain.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:506-531 (patchCatches), OTP-29.1.1.
-    pub fn patch_catches(&self, rw: &mut arinsal_x64::exec::CodeMemory) -> u32 {
+    pub fn patch_catches(&self, rw: &mut [u8]) -> u32 {
         let mut catch_no = BEAM_CATCHES_NIL;
         for c in &self.catches {
             let handler = self.asm.get_code(c.handler).expect("catch handler");
@@ -1562,16 +1559,10 @@ impl BeamModuleAssembler {
                 .asm
                 .label_offset_from_base(c.patch.at)
                 .expect("catch patch label");
-            let where_ = offset + c.patch.ptr_offs;
-            if cfg!(debug_assertions) {
-                // `ASSERT(INT_MAX == *where)`.
-                let mut placeholder = [0; 4];
-                rw.read(where_, &mut placeholder)
-                    .expect("catch patch site is inside the module");
-                debug_assert_eq!(u32::from_le_bytes(placeholder), i32::MAX as u32);
-            }
-            rw.write(where_, &(catch_term as u32).to_le_bytes())
-                .expect("catch patch site is inside the module");
+            let at = offset + c.patch.ptr_offs;
+            let site = &mut rw[at..at + 4];
+            debug_assert_eq!(site, &i32::MAX.to_le_bytes());
+            site.copy_from_slice(&(catch_term as u32).to_le_bytes());
         }
         catch_no
     }
@@ -1579,7 +1570,7 @@ impl BeamModuleAssembler {
     /// `patchImport(rw_base, index, import)`: `import + val_offs` into every use of the
     /// import entry `index`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
-    pub fn patch_import(&self, rw: &mut arinsal_x64::exec::CodeMemory, index: u32, import: usize) {
+    pub fn patch_import(&self, rw: &mut [u8], index: u32, import: usize) {
         for patch in self.imports.get(&index).into_iter().flatten() {
             self.write_patch(rw, patch, import as u64 + patch.val_offs as u64);
         }
@@ -1587,7 +1578,7 @@ impl BeamModuleAssembler {
 
     /// `patchLambda(rw_base, index, fe)`: the fun entry `fe` into every use of lambda `index`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:545-555 (patchLambda), OTP-29.1.1.
-    pub fn patch_lambda(&self, rw: &mut arinsal_x64::exec::CodeMemory, index: u32, fe: usize) {
+    pub fn patch_lambda(&self, rw: &mut [u8], index: u32, fe: usize) {
         for patch in self
             .lambdas
             .get(&index)
@@ -1600,7 +1591,7 @@ impl BeamModuleAssembler {
 
     /// `patchLiteral(rw_base, index, lit)`: the moved literal `lit` into every use of index.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:557-567 (patchLiteral), OTP-29.1.1.
-    pub fn patch_literal(&self, rw: &mut arinsal_x64::exec::CodeMemory, index: i64, lit: u64) {
+    pub fn patch_literal(&self, rw: &mut [u8], index: i64, lit: u64) {
         for patch in self.literals.get(&index).into_iter().flatten() {
             self.write_patch(rw, patch, lit + patch.val_offs as u64);
         }
@@ -1609,7 +1600,7 @@ impl BeamModuleAssembler {
     /// `patchStrings(rw_base, string_table)`: the address of each string in the module's
     /// string table into its uses.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:569-579 (patchStrings), OTP-29.1.1.
-    pub fn patch_strings(&self, rw: &mut arinsal_x64::exec::CodeMemory, string_table: usize) {
+    pub fn patch_strings(&self, rw: &mut [u8], string_table: usize) {
         for patch in &self.strings {
             self.write_patch(rw, patch, string_table as u64 + patch.val_offs as u64);
         }

@@ -198,7 +198,7 @@ fn erlc_module_emits_x86_code_header() {
         num_functions: beam.beam.code.function_count as u64,
         ..BeamCodeHeader::default()
     };
-    let (memory, code_hdr) = arinsal_beamjit::beamasm_codegen(ba, &in_hdr);
+    let (memory, code_hdr) = ba.codegen(&in_hdr);
     let base = memory.as_ptr() as usize;
     assert_eq!(ba.get_code_header(), Some(code_hdr));
     assert_eq!(code_hdr % 8, 0);

@@ -23,6 +23,48 @@ const SOURCE: &str = r#"
 -export([receive_trace_pending/0, local_breakpoint_chain/0]).
 -export([receive_trace_preserves_seq_token/0]).
 -export([send_match_enable_receive/0]).
+-export([spawn_trace_mfa/0, spawn_trace_child/2, trace_match_hashmap/0]).
+
+spawn_trace_mfa() ->
+    Parent = self(),
+    Tracer = spawn(fun() -> spawn_trace_forward(Parent) end),
+    Session = trace:session_create(spawn_trace_mfa, Tracer, []),
+    1 = trace:process(Session, Parent, true, [procs, set_on_spawn]),
+    Child = spawn(trace_compat_diff, spawn_trace_child, [Parent, {nested, [a,b]}]),
+    Spawn = spawn_trace_mfa_event(Parent, spawn, Child, Parent),
+    Spawned = spawn_trace_mfa_event(Child, spawned, Parent, Parent),
+    true = trace:session_destroy(Session),
+    Child ! stop,
+    Tracer ! stop,
+    [Spawn, Spawned].
+
+spawn_trace_forward(Parent) ->
+    receive
+        stop -> ok;
+        Event -> Parent ! Event, spawn_trace_forward(Parent)
+    end.
+
+spawn_trace_mfa_event(Tracee, What, Other, Parent) ->
+    receive
+        {trace, Tracee, What, Other, {M,F,[Parent,Arg]}} -> {M,F,Arg}
+    after 2000 ->
+        {missing, What}
+    end.
+
+spawn_trace_child(Parent, Arg) ->
+    receive stop -> {Parent, Arg} end.
+
+trace_match_hashmap() ->
+    Elements = lists:seq(1, 33),
+    Body = maps:from_list([{{element,N,'$1'},N} || N <- Elements]),
+    Spec = [{['$1'],[{is_tuple,'$1'}],[{message,Body}]}],
+    % The internal atom indices affect HAMT order. Rank the duplicate case in that order.
+    Keys = [Key || {Key,_} <- maps:to_list(Body)],
+    Ranked = maps:from_list(lists:zip(Keys, Elements)),
+    DuplicateSpec = [{['$1'],[{is_tuple,'$1'}],[{message,Ranked}]}],
+    [erlang:match_spec_test([list_to_tuple(Elements)],Spec,trace),
+     erlang:match_spec_test([erlang:make_tuple(33,key)],DuplicateSpec,trace),
+     erlang:match_spec_test([no_match],Spec,trace)].
 
 k(X) -> [X].
 f(X) -> g(X).
@@ -702,6 +744,16 @@ fn seq_trace_counters_survive_unset_token() {
 #[test]
 fn match_spec_self_is_the_tracee() {
     check("call_match_self");
+}
+
+#[test]
+fn trace_spawn_mfa_is_emitted_for_parent_and_child() {
+    check("spawn_trace_mfa");
+}
+
+#[test]
+fn trace_match_spec_builds_a_hashmap_and_compacts_duplicate_keys() {
+    check("trace_match_hashmap");
 }
 
 #[test]

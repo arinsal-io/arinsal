@@ -8,8 +8,7 @@
 
 use crate::beam_asm::{CompileError, debug_line_out_of_range, failed_to_emit};
 pub use arinsal_a64::exec::{
-    CodeMemory, beamasm_flush_icache, beamasm_purge_module, beamasm_seal_module,
-    beamasm_unseal_module, write_code,
+    CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, write_code,
 };
 use arinsal_beam as beam;
 use arinsal_beamasm::{
@@ -78,7 +77,7 @@ pub fn compile_module(
     ba.embed_rodata("str", strings);
     let in_hdr = *stp.load_hdr().expect("load_hdr of beam_load_prepare_emit");
     let ba = crate::raw::beamasm_ba_mut(&mut stp).expect("stp->ba of beam_load_prepare_emit");
-    let (mut memory, _) = beamasm_codegen(ba, &in_hdr);
+    let (mut memory, _) = ba.codegen(&in_hdr);
     let area = beam::beamfile_move_literals(&mut stp.beam);
     let ba = crate::raw::beamasm_ba(&stp).expect("stp->ba of beam_load_prepare_emit");
     let beam = &stp.beam;
@@ -93,7 +92,7 @@ pub fn compile_module(
                 beamasm_patch_literal(ba, rw, index, literal.tagged_word());
             }
             if beam.strings.size > 0 {
-                let string_table = beamasm_get_rodata(ba, "str").expect("embedded string table");
+                let string_table = beamasm_get_rodata(ba, "str");
                 beamasm_patch_strings(ba, rw, string_table);
             }
         })
@@ -204,37 +203,47 @@ fn beam_load_emit(
 }
 
 /// `beamasm_codegen(instance, &executable, &writable, in_hdr, &out_exec_hdr, &out_rw_hdr)`:
-/// the span (both views) and the executable code header.
+/// hands the loader both addresses of the allocation and the executable code header.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:620-633 (beamasm_codegen), OTP-29.1.1.
 pub fn beamasm_codegen(
     ba: &mut BeamModuleAssembler,
     in_hdr: &BeamCodeHeader,
-) -> (CodeMemory, usize) {
-    ba.codegen(in_hdr)
+) -> (*const u8, *mut u8, usize) {
+    let (memory, code_hdr) = ba.codegen(in_hdr);
+    let (executable, writable) = memory.into_raw();
+    (executable, writable, code_hdr)
 }
 
 /// `beamasm_get_code(instance, label)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:588-591 (beamasm_get_code), OTP-29.1.1.
-pub fn beamasm_get_code(ba: &BeamModuleAssembler, label: u32) -> Option<usize> {
+pub fn beamasm_get_code(ba: &BeamModuleAssembler, label: u32) -> usize {
     ba.get_code(label)
 }
 
 /// `beamasm_get_lambda(instance, index)`: the code of the lambda `index` (its trampoline).
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:593-596 (beamasm_get_lambda), OTP-29.1.1.
-pub fn beamasm_get_lambda(ba: &BeamModuleAssembler, index: u32) -> Option<usize> {
+pub fn beamasm_get_lambda(ba: &BeamModuleAssembler, index: u32) -> usize {
     ba.get_lambda(index)
+        .expect("a bound lambda trampoline after codegen")
 }
 
 /// `beamasm_get_rodata(instance, label)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:598-601 (beamasm_get_rodata), OTP-29.1.1.
-pub fn beamasm_get_rodata(ba: &BeamModuleAssembler, label: &str) -> Option<usize> {
-    ba.get_rodata(label)
+pub fn beamasm_get_rodata(ba: &BeamModuleAssembler, label: &str) -> usize {
+    ba.get_rodata(label).expect("an embedded section")
+}
+
+/// `beamasm_get_header(instance, &hdr)`: the executable code header and the code size.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:642-648 (beamasm_get_header), OTP-29.1.1.
+pub fn beamasm_get_header(ba: &BeamModuleAssembler) -> (usize, usize) {
+    (ba.get_code_header(), ba.get_code_size())
 }
 
 /// `beamasm_get_base(instance)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:650-653 (beamasm_get_base), OTP-29.1.1.
-pub fn beamasm_get_base(ba: &BeamModuleAssembler) -> Option<usize> {
+pub fn beamasm_get_base(ba: &BeamModuleAssembler) -> usize {
     ba.get_base_address()
+        .expect("a placed module after codegen")
 }
 
 /// `beamasm_get_offset(instance)`.

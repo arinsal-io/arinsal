@@ -9,6 +9,7 @@ use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::message::sigtag;
 
 use super::{InqField, NodePtr, OwnedSignal, RecvMarker, Sig, SigCont, SignalHost};
+use crate::proc_create::{MonitorInfo, OriginMonitor, ProcessMonitorData};
 use crate::{Event, ProcSigRpc, ProcessInfoRequest, Signal, TraceInfo};
 pub(super) use arinsal_term::erl_proc_sig_queue::{into_node, owned_signal, typed, value_of};
 
@@ -28,10 +29,38 @@ impl SignalHost for Event {
                     Signal::TraceChangeState(TraceInfo::take_host(header))
                 }
                 sigtag::OP_RPC => Signal::Rpc(ProcSigRpc::take_host(header)),
-                _ => crate::process::Message::take_host(tag, header),
+                sigtag::OP_MONITOR
+                | sigtag::OP_DEMONITOR
+                | sigtag::OP_MONITOR_DOWN
+                | sigtag::OP_LINK => return ProcessMonitorData::take_host(tag, header),
+                sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK => {
+                    return crate::monitor_link::UnlinkOp::take_host::<
+                        MonitorInfo,
+                        OriginMonitor,
+                        Event,
+                    >(tag, header);
+                }
+                sigtag::OP_GROUP_LEADER => {
+                    Signal::GroupLeader(crate::GroupLeaderRequest::take_host(header))
+                }
+                op => unreachable!("signal op {op} is not host-overlaid"),
             }
         };
         Self { payload }
+    }
+}
+
+#[cfg(test)]
+impl<T> SignalHost for super::test_value::Val<T> {
+    unsafe fn take_host(_: usize, _: NonNull<u8>) -> Self {
+        unreachable!("test values are never host-overlaid")
+    }
+}
+
+#[cfg(test)]
+impl SignalHost for super::tests::Counted {
+    unsafe fn take_host(_: usize, _: NonNull<u8>) -> Self {
+        unreachable!("counted values are never host-overlaid")
     }
 }
 

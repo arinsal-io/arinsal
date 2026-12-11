@@ -1358,8 +1358,7 @@ pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
         ets::free_table_continue(p.process(), &deleting, &mut reds);
         if reds < 0 {
             let state = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-                .pos_bignum_prefix(1, [deleting.address() as u64])
-                .expect("the delete continuation holds one pointer word");
+                .pos_bignum_prefix(1, [deleting.address() as u64]);
             crate::natives::bif::bump_all_reds(p);
             return crate::natives::bif::erts_bif_prep_trap_ret(
                 p,
@@ -2532,9 +2531,7 @@ fn ets_all_reply(
 
     let request = state.ongoing.take().expect("an active ETS all request");
     let reference = Term::local_ref(&mut heap, request.refn);
-    let mut reply = TermBuilder::new(&mut heap)
-        .tuple(&[reference, list])
-        .expect("ETS all reply tuple fits the message fragment");
+    let mut reply = TermBuilder::new(&mut heap).tuple2(reference, list);
     heap.resize_to_used(&mut reply);
     let recipient = request.take_recipient(esdp.no() - 1);
     crate::erts_queue_system_message(
@@ -2826,10 +2823,7 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _
     let [a1, a2, a3] = bif_args::<3>(reg);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     if a1 == Term::NIL {
-        return match TermBuilder::new(&mut heap).tuple(&[a2, a3]) {
-            Ok(pair) => crate::native_hooks::raw(pair),
-            Err(_) => crate::natives::bif::bif_system_limit(c_p),
-        };
+        return TermBuilder::new(&mut heap).tuple2(a2, a3).word();
     }
     let mut max_iter = REVERSE_CELLS;
     let mut list = a1;
@@ -2856,8 +2850,5 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _
         (CONTEXT_REDS - max_iter / 10).clamp(0, i64::from(i32::MAX)) as i32,
     );
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    match TermBuilder::new(&mut heap).tuple(&[result, a3]) {
-        Ok(pair) => crate::native_hooks::raw(pair),
-        Err(_) => crate::natives::bif::bif_system_limit(c_p),
-    }
+    TermBuilder::new(&mut heap).tuple2(result, a3).word()
 }

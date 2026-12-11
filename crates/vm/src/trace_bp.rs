@@ -910,14 +910,7 @@ pub extern "C" fn erts_generic_breakpoint(
         let reg = &mut registers.x_reg_array[..arity];
         let mut bp_flags = 0;
         for g in raw::chain(ci) {
-            match crate::trace::do_session_breakpoint(p, ci, mfa, reg, g) {
-                Ok(flags) => bp_flags |= flags,
-                Err(_) => {
-                    p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-                    bp_flags = 0;
-                    break;
-                }
-            }
+            bp_flags |= crate::trace::do_session_breakpoint(p, ci, mfa, reg, g);
         }
         if bp_flags & BPF_DEBUG != 0 {
             return arinsal_term::OP_I_DEBUG_BREAKPOINT;

@@ -219,15 +219,12 @@ pub(crate) fn node_booted_with(init_args: &[String]) -> std::sync::MutexGuard<'s
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), launch.path.clone()),
         ];
-        let mut vm = Vm::new(
-            arinsal_vm::boot::erl_start(
-                launch.emu_argv.clone(),
-                pre,
-                std::path::Path::new(&launch.root_dir),
-                &initial_env,
-            )
-            .expect("start test node"),
-        );
+        let mut vm = Vm::new(arinsal_vm::boot::erl_start(
+            launch.emu_argv.clone(),
+            pre,
+            std::path::Path::new(&launch.root_dir),
+            &initial_env,
+        ));
         // `init:get_status/0` calls the registered `init`, which `init:boot/1` registers first.
         let init = arinsal_term::Term::atom(
             arinsal_term::global_atoms()

@@ -55,19 +55,22 @@ pub(crate) fn writev(fd: i32, iov: &[SysIOVec]) -> isize {
     unsafe { libc::writev(fd, iov.as_ptr().cast(), iov.len() as c_int) }
 }
 
-/// Non-empty byte segments of an `ErlIOVec` in order (`0..ev.vsize`).
+/// Non-empty byte segments and their live driver binaries, from the end of the vector.
 // Port of erts/emulator/beam/erl_trace.c:2171 (trace_port_receive am_commandv), OTP-29.1.1.
-pub(crate) fn iovec_segments(ev: &ErlIOVec) -> impl Iterator<Item = &[u8]> {
-    let count = usize::try_from(ev.vsize).unwrap_or(0);
-    let iov = if count == 0 || ev.iov.is_null() {
-        &[]
-    } else {
-        // SAFETY: `ev` is a live `ErlIOVec` whose `iov` array holds `ev.vsize` valid entries.
-        unsafe { std::slice::from_raw_parts(ev.iov, count) }
-    };
-    iov.iter()
-        .filter(|entry| entry.iov_len > 0)
-        .map(|entry| slice(entry.iov_base.cast(), entry.iov_len))
+pub(crate) fn iovec_segments(
+    ev: &ErlIOVec,
+) -> impl Iterator<Item = (arinsal_alloc::raw::BinaryView<'_>, usize, usize)> {
+    let count = ev.vsize as usize;
+    slice(ev.iov, count)
+        .iter()
+        .zip(slice(ev.binv, count))
+        .rev()
+        .filter(|(entry, _)| entry.iov_len != 0)
+        .map(|(entry, &bin)| {
+            let binary = binary::view(bin);
+            let offset = entry.iov_base.addr() - binary.bytes_ptr().addr();
+            (binary, offset, entry.iov_len)
+        })
 }
 
 /// Copy the next `len` bytes of `ev`'s segments into the writable allocation at `buf` and advance the segments

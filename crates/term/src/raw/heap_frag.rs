@@ -349,7 +349,7 @@ impl HeapAlloc for TemporaryHeapFactory<'_> {
         crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
         ohp.overhead = ohp.overhead.saturating_add(overhead_words);
     }
@@ -573,7 +573,7 @@ impl HeapAlloc for HeapFragsFactory {
         crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
         ohp.overhead = ohp.overhead.saturating_add(overhead_words);
     }

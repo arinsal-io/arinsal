@@ -442,6 +442,34 @@ impl From<ArgRegister> for ArgVal {
     }
 }
 
+/// An immediate or literal that supplies a BEAM value.
+// Port of erts/emulator/beam/jit/beam_jit_args.hpp:320-325, OTP-29.1.1.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ArgConstant(ArgSource);
+
+impl From<ArgVal> for ArgConstant {
+    #[inline(always)]
+    fn from(arg: ArgVal) -> Self {
+        debug_assert!(arg.is_constant());
+        Self(ArgSource::from(arg))
+    }
+}
+
+impl From<ArgConstant> for ArgVal {
+    #[inline(always)]
+    fn from(arg: ArgConstant) -> Self {
+        arg.0.into()
+    }
+}
+
+impl From<ArgConstant> for ArgSource {
+    #[inline(always)]
+    fn from(arg: ArgConstant) -> Self {
+        arg.0
+    }
+}
+
 arg_view!(
     /// An X register operand, with its packed type index.
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:271-288, OTP-29.1.1.
@@ -453,9 +481,29 @@ arg_view!(
     ArgYRegister, is_y_register, u32, arg => arg.val as u32 & REG_MASK
 );
 arg_view!(
+    /// A float register operand, whose loader-scaled value is masked like other registers.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:309-318, OTP-29.1.1.
+    ArgFRegister, is_f_register, u32, arg => arg.val as u32 & REG_MASK
+);
+arg_view!(
+    /// An index into the module's import table.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:184-193, OTP-29.1.1.
+    ArgExport, is_export, u64, arg => arg.val
+);
+arg_view!(
     /// A BEAM label operand, including the zero failure-label sentinel.
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:195-204, OTP-29.1.1.
     ArgLabel, is_label, u32, arg => arg.val as u32
+);
+arg_view!(
+    /// An index into the module's lambda table.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:206-215, OTP-29.1.1.
+    ArgLambda, is_lambda, u64, arg => arg.val
+);
+arg_view!(
+    /// A tagged immediate term.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:327-341, OTP-29.1.1.
+    ArgImmed, is_immed, u64, arg => arg.val
 );
 arg_view!(
     /// A literal operand, whose table index can be negative.
@@ -471,6 +519,11 @@ arg_view!(
     /// A tagged atom immediate.
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:354-363, OTP-29.1.1.
     ArgAtom, is_atom, u64, arg => arg.val
+);
+arg_view!(
+    /// An offset into the BEAM file's string table.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:162-171, OTP-29.1.1.
+    ArgBytePtr, is_byte_ptr, u64, arg => arg.val
 );
 arg_view!(
     /// A tagged small-integer immediate.
@@ -499,6 +552,29 @@ impl ArgLabel {
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:195-204, OTP-29.1.1.
     pub const fn new(label: u32) -> Self {
         Self(ArgVal::label(label))
+    }
+}
+
+impl ArgImmed {
+    /// Constructs an immediate operand from its tagged word.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:328-331, OTP-29.1.1.
+    pub const fn new(term: u64) -> Self {
+        Self(ArgVal::immed(term))
+    }
+}
+
+impl ArgWord {
+    /// Constructs an untagged machine word operand.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:217-224, OTP-29.1.1.
+    pub const fn new(word: u64) -> Self {
+        Self(ArgVal::word(word))
+    }
+}
+
+impl From<ArgRegister> for ArgSource {
+    #[inline(always)]
+    fn from(arg: ArgRegister) -> Self {
+        arg.0
     }
 }
 

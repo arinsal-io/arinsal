@@ -6,7 +6,9 @@
 // erl_process.h (`erts_proclist_same`), OTP-29.1.1.
 
 use super::{Pid, ProcRef, Process, erts_proc};
+mod raw;
 pub use arinsal_erts_process::proc_list::{ErtsProcListU, ProcPtr};
+pub use raw::erts_proclist_to_port;
 
 /// An `ErtsProcList` whose `u.p` is a counted process reference.
 pub type ErtsProcList = arinsal_erts_process::proc_list::ErtsProcList<ProcRef>;
@@ -41,24 +43,6 @@ impl ProcListP for ProcRef {
     }
 }
 
-impl ProcListP for ProcPtr {
-    fn into_proc_ref(self) -> ProcRef {
-        // SAFETY: a `ProcPtr` element is made only by `erts_proclist_to_port` from
-        // `ProcRef::into_raw`, and the element is consumed here, once.
-        unsafe { ProcRef::from_raw(self.into_raw().as_ptr()) }
-    }
-
-    fn is(&self, p: &Process) -> bool {
-        std::ptr::eq(self.as_ptr().cast_const().cast(), p)
-    }
-
-    fn pid(&self) -> Pid {
-        // SAFETY: the element keeps the reference `erts_proclist_to_port` gave it, so the
-        // process is alive while it is borrowed here.
-        unsafe { ProcRef::with_borrowed(self.as_ptr(), |p| p.pid()) }
-    }
-}
-
 /// `erts_proclist_same(plp, p)`: the element names this incarnation of `p`.
 // Port of erts/emulator/beam/erl_process.h (erts_proclist_same), OTP-29.1.1.
 pub fn erts_proclist_same<P: ProcListP>(
@@ -80,11 +64,6 @@ pub fn erts_proclist_pid<P: ProcListP>(
         ErtsProcListU::Pid(pid) => Pid::from_data(*pid),
         ErtsProcListU::P(p) => p.pid(),
     }
-}
-
-/// Hand an element to `prt->suspended`: `u.p` keeps its reference as a bare address.
-pub fn erts_proclist_to_port(plp: ErtsProcListEntry) -> PortProcListEntry {
-    plp.map_p(|p| ProcPtr::new(std::ptr::NonNull::new(p.into_raw()).expect("process address")))
 }
 
 /// `proclist_create(p)`: an element naming `p`, by its pid while `p` is in the process

@@ -23,14 +23,10 @@ fn badarg(p: &mut crate::CP<'_>) -> Term {
 
 /// Visit the heads of a proper list in order, without allocating. `visit` returns `false` to
 /// stop. The result is `true` only when the list is proper and every head was visited.
-// The walk is the one erts makes for `list_val` cells (erl_utils.h), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_term.h (is_list, list_val, CAR, CDR), OTP-29.1.1.
 fn for_each_list_item(term: Term, mut visit: impl FnMut(Term) -> bool) -> bool {
     let mut current = term;
-    while current.classify() == TermKind::List {
-        // SAFETY: The caller's terms stay rooted for this BIF invocation.
-        let Some((head, tail)) = (unsafe { current.cons_ref() }) else {
-            return false;
-        };
+    while let Some((head, tail)) = crate::lists::split(current) {
         if !visit(head) {
             return false;
         }
@@ -46,9 +42,7 @@ pub(crate) fn make_list(p: &mut crate::CP<'_>, values: impl IntoIterator<Item = 
 
 pub(crate) fn make_tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap)
-        .tuple(values)
-        .expect("a fixed-arity tuple fits the heap")
+    TermBuilder::new(&mut heap).tuple(values)
 }
 
 /// One `erts_produce_heap(hfact, words, extra)` of `process_info`: a block of exactly `words`
@@ -1368,13 +1362,12 @@ fn process_info_item_monitors(
         result = info_produce(factory, p, *reserve, words, |block| {
             let object = match &object {
                 Object::Term(term) => *term,
-                Object::Remote(remote) => remote.build(block.heap_alloc())?,
+                Object::Remote(remote) => remote.build(block.heap_alloc()),
                 Object::NameNode(name, node) => block.tuple2(*name, *node),
             };
             let pair = block.tuple2(kind, object);
-            Ok::<_, TermError>(block.cons(pair, result))
-        })
-        .expect("process_info reserves the words it builds");
+            block.cons(pair, result)
+        });
     }
     result
 }
@@ -2423,14 +2416,13 @@ struct SuspendOptions {
     tag: Option<Term>,
 }
 
+// Port of erts/emulator/beam/erl_process.c (erts_internal_suspend_process_2), OTP-29.1.1.
 fn parse_suspend_options(options: Term) -> Option<SuspendOptions> {
     let mut unless_suspending = false;
     let mut asynchronous = false;
     let mut tag = None;
     let mut current = options;
-    while current.classify() == TermKind::List {
-        // SAFETY: The option list stays rooted for this BIF call.
-        let (head, tail) = unsafe { current.cons_ref() }?;
+    while let Some((head, tail)) = crate::lists::split(current) {
         current = tail;
         if head == Term::atom(arinsal_term::atoms::UNLESS_SUSPENDING) {
             unless_suspending = true;
@@ -2456,15 +2448,9 @@ fn parse_suspend_options(options: Term) -> Option<SuspendOptions> {
 }
 
 pub(crate) fn tuple2(term: Term) -> Option<(Term, Term)> {
-    if term.classify() != TermKind::Tuple {
-        return None;
-    }
-    // SAFETY: The tuple stays rooted for this BIF call.
-    let tuple = unsafe { term.tuple_ref() }?;
-    if tuple.len() != 2 {
-        return None;
-    }
-    Some((tuple.get(0)?, tuple.get(1)?))
+    arinsal_term::raw::Tuple2::try_from(term)
+        .ok()
+        .map(|view| view.pair())
 }
 
 // Port of erts/emulator/beam/erl_gc.c:3824 (`erts_max_heap_size`) and

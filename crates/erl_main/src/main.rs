@@ -157,7 +157,5 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         .unwrap_or_else(|_| PathBuf::from("arinsal"))
         .display()
         .to_string();
-    let Err(error) = arinsal_vm::boot::erl_main(emu_argv, &root, &seeded);
-    eprintln!("arinsal: {error}");
-    std::process::exit(1)
+    arinsal_vm::boot::erl_main(emu_argv, &root, &seeded)
 }

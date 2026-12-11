@@ -47,9 +47,8 @@ fn get_is_lock_free_under_concurrent_put() {
     let mut updater = Updater::new(&store);
     let key = Term::small(9001).unwrap();
     let mut source = VecHeap::new();
-    let initial = TermBuilder::new(&mut source)
-        .tuple(&[Term::small(0).unwrap(), Term::small(0).unwrap()])
-        .unwrap();
+    let initial =
+        TermBuilder::new(&mut source).tuple2(Term::small(0).unwrap(), Term::small(0).unwrap());
     updater.put(key, initial).unwrap();
 
     let start = Arc::new(Barrier::new(9));
@@ -74,8 +73,7 @@ fn get_is_lock_free_under_concurrent_put() {
         start.wait();
         for value in 1..=20_000 {
             let term = TermBuilder::new(&mut source)
-                .tuple(&[Term::small(value).unwrap(), Term::small(-value).unwrap()])
-                .unwrap();
+                .tuple2(Term::small(value).unwrap(), Term::small(-value).unwrap());
             updater.put(key, term).unwrap();
         }
         finished.store(true, Ordering::Release);
@@ -90,9 +88,8 @@ fn erase_keeps_old_value_alive_for_readers() {
     let mut updater = Updater::new(&store);
     let key = Term::small(41).unwrap();
     let mut source = VecHeap::new();
-    let value = TermBuilder::new(&mut source)
-        .tuple(&[Term::small(17).unwrap(), Term::small(23).unwrap()])
-        .unwrap();
+    let value =
+        TermBuilder::new(&mut source).tuple2(Term::small(17).unwrap(), Term::small(23).unwrap());
     updater.put(key, value).unwrap();
     let reader_value = store.get(key).unwrap();
 
@@ -124,9 +121,7 @@ fn a_blocker_holds_the_release_of_the_active_area() {
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
     let key = Term::atom(arinsal_term::atoms::TRUE);
-    let value = builder
-        .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-        .unwrap();
+    let value = builder.tuple2(Term::small(1).unwrap(), Term::small(2).unwrap());
     updater.put(key, value).unwrap();
     assert!(updater.erase(key));
     updater.thread_progress();
@@ -317,15 +312,13 @@ fn the_collector_activates_queued_areas_in_order_and_releases_on_the_next_switch
     let mut updater = Updater::new(&store);
     let key = Term::small(2).unwrap();
     let mut heap = VecHeap::new();
-    let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
+    let value = TermBuilder::new(&mut heap).tuple(&[key]);
     updater.put(key, value).unwrap();
     let persistent_literal = store.get(key).unwrap();
     updater.put(key, key).unwrap();
     updater.thread_progress();
     let mut area = VecHeap::new();
-    let mut literal = TermBuilder::new(&mut area)
-        .tuple(&[Term::small(23).unwrap()])
-        .unwrap();
+    let mut literal = TermBuilder::new(&mut area).tuple(&[Term::small(23).unwrap()]);
     let area = area.move_literals(std::iter::once(&mut literal));
     let module_area = area.as_ptr();
     store.retire_module_area(area);
@@ -383,7 +376,7 @@ fn retired_storage_drops_after_the_switch_and_thread_progress() {
     let mut updater = Updater::new(&store);
     let key = Term::small(1).unwrap();
     let mut heap = VecHeap::new();
-    let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
+    let value = TermBuilder::new(&mut heap).tuple(&[key]);
     updater.put(key, value).unwrap();
     updater.put(key, Term::small(2).unwrap()).unwrap();
     assert!(

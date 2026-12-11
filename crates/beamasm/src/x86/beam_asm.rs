@@ -14,7 +14,7 @@ use arinsal_x64::enc::{self, CondCode, Emitter, EncodeError, Gp, Mem};
 use arinsal_x64::exec::CodeMemory;
 use std::path::{Path, PathBuf};
 
-use crate::common::args::{ArgVal, ArgXRegister, ArgYRegister, REG_MASK};
+use crate::common::args::{ArgFRegister, ArgVal, ArgXRegister, ArgYRegister};
 use crate::{
     F_REG_ARRAY_DISP, ProcessHeader, RUNTIME_STACK_DISP, SchedulerRegisters, X_REG_ARRAY_OFFSET,
     scheduler_reg_disp, tmp_mem_disp,
@@ -323,10 +323,7 @@ pub fn get_arg_ref(arg: ArgVal, size: u8) -> Mem {
     match arg.ty {
         Type::XReg => get_x_ref(arg.r#as::<ArgXRegister>(), size),
         Type::YReg => get_y_ref(arg.r#as::<ArgYRegister>(), size),
-        _ => {
-            debug_assert!(arg.is_f_register());
-            get_f_ref(arg.val as u32 & REG_MASK, size)
-        }
+        _ => get_f_ref(arg.r#as::<ArgFRegister>().get(), size),
     }
 }
 

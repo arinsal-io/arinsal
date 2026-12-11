@@ -234,14 +234,12 @@ fn prepare_select_msg(
             }
             let resource = arinsal_nif::resource_term(resource.data(), heap)?;
             let reference = arinsal_term::copy_term(msg, heap);
-            arinsal_term::TermBuilder::new(heap)
-                .tuple(&[
-                    Term::atom(atoms::SELECT),
-                    resource,
-                    reference,
-                    Term::atom(event_atom),
-                ])
-                .ok()
+            Some(arinsal_term::TermBuilder::new(heap).tuple4(
+                Term::atom(atoms::SELECT),
+                resource,
+                reference,
+                Term::atom(event_atom),
+            ))
         })
         .expect("enif_select_x: the resource and the message fit the reserved fragment")
     };

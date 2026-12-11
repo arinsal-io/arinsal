@@ -1,83 +1,21 @@
 //! Read-only HAMT traversal and the shared term-level bulk constructor.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
-use crate::raw::{hashmap_iterator_init, hashmap_iterator_next};
+use crate::raw::{
+    Cons, boxed_word, flatmap_view, hashmap_iterator_init, hashmap_iterator_next, produce_heap,
+};
+pub(crate) use crate::raw::{boxed_object_words, boxed_term_range};
 use crate::stack::WStack;
 use crate::{
-    Header, HeapAlloc, MAP, MAP_HEADER_TAG_FLATMAP_HEAD, MAP_HEADER_TAG_HAMT_HEAD_ARRAY,
-    MAP_HEADER_TAG_HAMT_HEAD_BITMAP, MAP_HEADER_TAG_HAMT_NODE_BITMAP, Term, TermKind,
-    internal_hash,
+    Header, HeapAlloc, MAP_HEADER_TAG_HAMT_HEAD_ARRAY, MAP_HEADER_TAG_HAMT_HEAD_BITMAP,
+    MAP_HEADER_TAG_HAMT_NODE_BITMAP, Term, TermKind, internal_hash,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use smallvec::SmallVec;
-use std::mem::MaybeUninit;
-
-/// Number of words in a boxed object whose header is at `ptr`.
-///
-/// The caller must pass a live, initialized boxed object. Tuple and collision
-/// tuple payloads (words 1..) are terms. Record words 1.. are terms. Bignum
-/// digits, float payloads, heap-bit length/data, ref payloads, bin-ref
-/// ownership, and external identity payloads are raw. A fun has a raw entry
-/// pointer in word 1 and term captures from word 2. Sub-bits has its original
-/// term in word 4; words 1..3 are raw base/flags and bit offsets. A flatmap
-/// has a raw size in word 1, its key-tuple term in word 2, and term values
-/// from word 3. HAMT heads have a raw size in word 1 and child terms from word
-/// 2; bitmap nodes have child terms from word 1. Leaf cons cells have two term
-/// words and no header. Fun entry, external node, and binary owner pointers
-/// must be retained separately when the GC copies these raw words.
-///
-/// # Safety
-/// `ptr` must address the live boxed object described by `header`, with its
-/// complete payload initialized.
-// Port of erts/emulator/beam/erl_gc.h (move_boxed), OTP-29.1.1.
-#[inline(always)]
-pub unsafe fn boxed_object_words(header: Header, ptr: *const u64) -> usize {
-    let mut payload = header.header_arity();
-    match header.thing_subtag() {
-        MAP => {
-            if header.map_kind() == MAP_HEADER_TAG_FLATMAP_HEAD {
-                // SAFETY: a live flatmap has its size in word 1.
-                payload += unsafe { *ptr.add(1) } as usize + 1;
-            } else {
-                payload += header.hamt_bitmap().count_ones() as usize;
-            }
-        }
-        crate::FUN => payload += header.fun_num_free(),
-        _ => {}
-    }
-    1 + payload
-}
-
-/// Range of tagged term words in a boxed object. All other words are raw.
-/// The flatmap key tuple is word 2; HAMT heads and bitmap nodes contain
-/// children, while collision tuples use the ordinary tuple layout.
-///
-/// # Safety
-/// `ptr` must address the live, completely initialized boxed object described by `header`.
-pub(crate) unsafe fn boxed_term_range(header: Header, ptr: *const u64) -> std::ops::Range<usize> {
-    // SAFETY: The caller provides a live, initialized boxed object.
-    let words = unsafe { boxed_object_words(header, ptr) };
-    match header.thing_subtag() {
-        crate::ARITY | crate::RECORD => 1..words,
-        MAP => child_range(header, words),
-        crate::FUN => 2..words,
-        crate::SUB_BITS => 4..5,
-        crate::POS_BIG
-        | crate::NEG_BIG
-        | crate::REF
-        | crate::FLOAT
-        | crate::HEAP_BITS
-        | crate::BIN_REF
-        | crate::EXTERNAL_PID
-        | crate::EXTERNAL_PORT
-        | crate::EXTERNAL_REF => 0..0,
-        other => panic!("invalid boxed subtag {other:#x}"),
-    }
-}
 
 /// Size stored in the head of a map.
+// Port of erts/emulator/beam/erl_map.h (flatmap_get_size, hashmap_size), OTP-29.1.1.
 pub(crate) fn len(map: Term) -> usize {
-    // SAFETY: map heads have a raw size in word 1.
-    unsafe { *map.raw_ptr().add(1) as usize }
+    boxed_word(map, 1) as usize
 }
 
 /// Term-bearing child slots in a map node (excluding the flatmap key tuple).
@@ -118,8 +56,7 @@ pub(crate) fn with_flatmap_arrays<R>(
     map: Term,
     body: impl for<'a> FnOnce(&'a [u64], &'a [u64]) -> R,
 ) -> Option<R> {
-    // SAFETY: callers retain the source map and its owning heap for the callback.
-    let view = unsafe { map.flatmap_ref()? };
+    let view = flatmap_view(&map)?;
     Some(view.with_arrays(body))
 }
 
@@ -154,8 +91,7 @@ pub fn hashmap_pairs(map: Term) -> Option<impl Iterator<Item = (Term, Term)>> {
 /// Collect pairs in `maps:to_list/1` order.
 pub(crate) fn pairs(map: Term) -> Vec<(Term, Term)> {
     if !map.is_hashmap() {
-        // SAFETY: the caller keeps the source heap live during traversal.
-        return unsafe { map.flatmap_ref().unwrap() }.iter().collect();
+        return flatmap_view(&map).unwrap().iter().collect();
     }
     // Child HAMT nodes are map terms too, but only the head stores the map's
     // entry count in word 1. Grow from the iterator so internal nodes do not
@@ -249,50 +185,9 @@ pub(crate) fn maskval(v: u64, level: usize) -> u64 {
     (v >> (((HAMT_MAX_LEVEL - 1) - level) * 4)) & 0xF
 }
 
-/// Fresh heap words (`erts_produce_heap` / `HAlloc`).
-///
-/// `T` is `MaybeUninit<u64>` or [`Term`] (`repr(transparent)` over one word).
-fn alloc_words<'a, T, H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    words: usize,
-    extra: usize,
-) -> (&'a mut [T], *mut u64) {
-    let ptr = heap.alloc_halloc_with_extra(words, extra);
-    const {
-        assert!(std::mem::size_of::<T>() == 8);
-        assert!(std::mem::align_of::<T>() == 8);
-    }
-    // SAFETY: `HeapAlloc::alloc` returned `words` exclusive, aligned machine words
-    // (HAlloc, erl_map.c:376). This is the one slice view of that block. A `Term`
-    // slot is an Eterm: the caller stores it before loading it (erl_map.c:399-455).
-    let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<T>(), words) };
-    (slice, ptr)
-}
-
-/// Fresh, uninitialized heap words (`erts_produce_heap`).
-fn produce<'a, H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    words: usize,
-    extra: usize,
-) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
-    alloc_words(heap, words, extra)
-}
-
-/// `HAlloc` `words` machine words and view them as `Eterm` slots.
-///
-/// Port of `Eterm *hp = HAlloc(p, words)` in erts/emulator/beam/erl_map.c:376,
-/// OTP-29.1.1. The slice is that block. Each slot is stored before it is loaded,
-/// as `flatmap_from_validated_list` does at erl_map.c:399-455.
-pub fn alloc_terms<'a, H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    words: usize,
-) -> (&'a mut [Term], *mut u64) {
-    alloc_words(heap, words, 0)
-}
-
 /// Allocate one node holding exactly `words`.
 fn produce_words<H: HeapAlloc + ?Sized>(heap: &mut H, words: &[u64], extra: usize) -> Term {
-    let (slice, ptr) = produce(heap, words.len(), extra);
+    let (slice, ptr) = produce_heap(heap, words.len(), extra);
     for (slot, word) in slice.iter_mut().zip(words) {
         slot.write(*word);
     }
@@ -318,7 +213,7 @@ pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> crate::raw::HxNodeArray {
     let n = pairs.len();
-    let (slice, ptr) = produce(heap, 2 * n, 0);
+    let (slice, ptr) = produce_heap(heap, 2 * n, 0);
     let mut hxns = crate::raw::HxNodeArray::new(n, ErtsAlcType::TMP);
     for (i, (key, value)) in pairs.enumerate() {
         let hx = hashmap_key_hash(key);
@@ -344,7 +239,7 @@ pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> crate::raw::HxNodeArray {
     let n = entries.len();
-    let (slice, ptr) = produce(heap, 2 * n, 0);
+    let (slice, ptr) = produce_heap(heap, 2 * n, 0);
     let mut hxns = crate::raw::HxNodeArray::new(n, ErtsAlcType::MAP_TRAP);
     for (i, &(hx, key, value)) in entries.iter().enumerate() {
         slice[2 * i].write(key.bits());
@@ -360,8 +255,7 @@ pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
 }
 
 pub(crate) fn leaf_key(leaf: Term) -> Term {
-    // SAFETY: hash records hold live leaf conses until chunking replaces them.
-    unsafe { leaf.cons_ref() }.expect("HAMT leaf").0
+    Cons::try_from(leaf).expect("HAMT leaf").head()
 }
 
 /// Build a HAMT from unsorted leaf records. Returns `None` when
@@ -461,7 +355,7 @@ fn hashmap_from_sorted_unique_array<H: HeapAlloc + ?Sized>(
                 jx += 1;
             }
             let n_colliders = jx - ix;
-            let (words, ptr) = produce(heap, 1 + n_colliders, HALLOC_EXTRA);
+            let (words, ptr) = produce_heap(heap, 1 + n_colliders, HALLOC_EXTRA);
             words[0].write((n_colliders as u64) << 6);
             for (word, node) in words[1..].iter_mut().zip(&hxns[ix..jx]) {
                 word.write(node.val.bits());
@@ -511,7 +405,7 @@ fn stack_node<H: HeapAlloc + ?Sized>(
 ) -> Term {
     let word_count = header.len() + sz;
     let extra = if header.len() == 1 { HALLOC_EXTRA } else { 0 };
-    let (words, ptr) = produce(heap, word_count, extra);
+    let (words, ptr) = produce_heap(heap, word_count, extra);
     for (word, value) in words.iter_mut().zip(header) {
         word.write(*value);
     }

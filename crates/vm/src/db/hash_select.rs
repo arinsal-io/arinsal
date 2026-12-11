@@ -554,22 +554,18 @@ fn select_chunk_on_loop_ended<H: HeapAlloc>(
     if rest != Term::NIL || slot.is_some() {
         let reference = ctx.reference.unwrap_or_else(|| ctx.program.reference(heap));
         let slot = slot.map_or(-1, |slot| slot as i64);
-        let continuation = TermBuilder::new(heap)
-            .tuple(&[
-                tid,
-                Term::small(slot)?,
-                Term::small(chunk as i64)?,
-                reference,
-                rest,
-                Term::small(rest_size as i64)?,
-            ])
-            .ok()?;
-        return TermBuilder::new(heap).tuple(&[matches, continuation]).ok();
+        let continuation = TermBuilder::new(heap).tuple(&[
+            tid,
+            Term::small(slot)?,
+            Term::small(chunk as i64)?,
+            reference,
+            rest,
+            Term::small(rest_size as i64)?,
+        ]);
+        return Some(TermBuilder::new(heap).tuple2(matches, continuation));
     }
     if matches != Term::NIL {
-        return TermBuilder::new(heap)
-            .tuple(&[matches, Term::atom(atoms::EOT)])
-            .ok();
+        return Some(TermBuilder::new(heap).tuple2(matches, Term::atom(atoms::EOT)));
     }
     Some(Term::atom(atoms::EOT))
 }
@@ -643,7 +639,6 @@ fn select_traverse(
                 crate::natives::erl_db::ets_select_trap_export(),
             )
         };
-        let continuation = continuation.map_err(|_| EtsError::BadArg)?;
         return Ok(crate::natives::bif::erts_bif_prep_trap_ret(
             p,
             export,
@@ -805,9 +800,7 @@ fn select_modify_traverse(
         let slot = slot_term(slot).ok_or(EtsError::BadArg)?;
         let got = TermBuilder::new(&mut heap).int_from_i128(total as i128);
         let safety = Term::small(encode_safety(safety)).ok_or(EtsError::BadArg)?;
-        let continuation = TermBuilder::new(&mut heap)
-            .tuple(&[tid, slot, reference, got, safety])
-            .map_err(|_| EtsError::BadArg)?;
+        let continuation = TermBuilder::new(&mut heap).tuple5(tid, slot, reference, got, safety);
         let export = match operation {
             SelectModify::Delete => crate::natives::erl_db::ets_select_delete_trap_export(),
             SelectModify::Replace => crate::natives::erl_db::ets_replace_trap_export(),

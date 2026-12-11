@@ -16,7 +16,7 @@ use crate::drv::port_task::{
 use crate::drv::{ControlReply, ErlIOVec, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use arinsal_external::external_dec_size::erts_decode_ext_size;
 use arinsal_external::external_dec_term::erts_decode_ext;
-use arinsal_term::{Atom, HeapReservation, atoms, message::NodeFragment};
+use arinsal_term::{Atom, HeapReservation, VecHeap, atoms, message::NodeFragment};
 use std::cell::Cell;
 
 // Port of erts/emulator/beam/erl_port.h:362-381 (ERTS_PORT_REDS_*), OTP-29.1.1.
@@ -255,7 +255,7 @@ fn call_driver_output(
     // io.c:1507: trace_port_receive under prt->lock, before the driver callback.
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
         let tracer = if bang { from } else { caller.unwrap_or(from) };
-        trace_command_received(tracer, handle, bytes);
+        trace_port_receive(handle, tracer.into(), PortReceive::Command(bytes));
     }
     let caller_data = caller.map_or(INVALID_CALLER, caller_data);
     drv.output(bytes, caller_data);
@@ -278,7 +278,7 @@ fn call_driver_outputv(
     // io.c:1379: trace_port_receive under prt->lock, before the driver callback.
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
         let tracer = if bang { from } else { caller.unwrap_or(from) };
-        trace_commandv_received(tracer, handle, ev);
+        trace_port_receive(handle, tracer.into(), PortReceive::Commandv(ev));
     }
     let caller_data = caller.map_or(INVALID_CALLER, caller_data);
     drv.outputv(ev, caller_data);
@@ -674,7 +674,13 @@ fn call_driver_control(
     bytes: &mut [u8],
 ) -> Option<crate::drv::ControlReply> {
     let id = drv.id();
-    trace_port_receive_indexed_rt(caller, drv, "control", op, bytes);
+    if crate::trace::is_port_handle_traced_fl(&drv, crate::trace::RECEIVE) {
+        trace_port_receive(
+            drv,
+            caller.into(),
+            PortReceive::Indexed(atoms::CONTROL, op, bytes),
+        );
+    }
     let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
         .load(Ordering::Relaxed)
         != 0)
@@ -702,12 +708,10 @@ fn call_driver_control(
         };
         let mut trace_heap = VecHeap::new();
         let binary = TermBuilder::new(&mut trace_heap).binary(response);
-        if let Ok(control) = TermBuilder::new(&mut trace_heap)
-            .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
-            && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[id, control])
-        {
-            trace_port_send(handle, caller, message, true);
-        }
+        let mut builder = TermBuilder::new(&mut trace_heap);
+        let control = builder.tuple2(Term::atom(arinsal_term::atoms::CONTROL), binary);
+        let message = builder.tuple2(id, control);
+        trace_port_send(handle, caller, message, true);
     }
     Some(reply)
 }
@@ -848,7 +852,13 @@ fn call_driver_call(
     op: u32,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    trace_port_receive_indexed_rt(caller, handle, "call", op, bytes);
+    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
+        trace_port_receive(
+            handle,
+            caller.into(),
+            PortReceive::Indexed(atoms::CALL, op, bytes),
+        );
+    }
     let reply = drv.call(op, bytes, caller_data(caller))?;
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
         let mut heap = VecHeap::new();
@@ -974,14 +984,7 @@ fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
 /// Port of erts/emulator/beam/io.c:2164 (call_deliver_port_exit) for `port_close/1`,
 /// `Port ! {Pid, close}` and `exit(Port, Reason)`: terminate the port with links and
 /// monitors notified. `bang` checks the connected process.
-fn deliver_exit(
-    handle: Port,
-    bang: bool,
-    from: Pid,
-    reason: Term,
-    broken_link: bool,
-    trace_close: bool,
-) -> bool {
+fn deliver_exit(handle: Port, bang: bool, from: Pid, reason: Term, broken_link: bool) -> bool {
     let id = handle.id();
     if !handle.is_alive() {
         return false;
@@ -998,32 +1001,12 @@ fn deliver_exit(
     {
         return false;
     }
-    if trace_close && crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
-        trace_close_receive(handle, from);
+    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
+        trace_port_receive(handle, from.into(), PortReceive::Close);
     }
     // io.c:3841 (erts_deliver_port_exit): links and monitors first, then
     // terminate_port runs `stop`, whose output still reaches the connected process.
     erts_deliver_port_exit(handle, from.into(), reason, bang, broken_link)
-}
-
-/// `trace_port_receive(prt, from, am_close)` (io.c:2196).
-#[cold]
-#[inline(never)]
-fn trace_close_receive(handle: Port, from: Pid) {
-    let Some(caller) = from.to_term() else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    if let Ok(event) =
-        TermBuilder::new(&mut heap).tuple(&[caller, Term::atom(arinsal_term::atoms::CLOSE)])
-    {
-        crate::trace::emit_port_event_scoped(
-            &handle,
-            crate::trace::RECEIVE,
-            arinsal_term::atoms::RECEIVE,
-            &[event],
-        );
-    }
 }
 
 /// Port of erts/emulator/beam/io.c:2241 (erts_port_exit) for a loaded driver.
@@ -1042,7 +1025,7 @@ pub(crate) fn exit(
 ) -> PortOp {
     match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, "close") {
         Ok(imm) => {
-            let done = deliver_exit(handle, bang, from, reason, false, true);
+            let done = deliver_exit(handle, bang, from, reason, false);
             imm.finalize(Some(p));
             if done {
                 crate::natives::bif::bump_reds(p, REDS_EXIT);
@@ -1103,7 +1086,6 @@ fn port_sig_exit(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
             *from,
             *reason,
             broken_link,
-            !broken_link,
         ) {
             result = atoms::TRUE;
         }

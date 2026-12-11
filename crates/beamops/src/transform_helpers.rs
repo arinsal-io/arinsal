@@ -1062,7 +1062,7 @@ pub(crate) mod generators {
         // Port of erts/emulator/beam/jit/arm/generators.tab:250-294
         // (gen.new_small_map_lit), OTP-29.1.1.
         let mut temporary = arinsal_term::TemporaryHeap::new(elements.len() + 1).ok()?;
-        let tuple = TermBuilder::new(&mut temporary).tuple(&elements).ok()?;
+        let tuple = TermBuilder::new(&mut temporary).tuple(&elements);
         let lit = st.add_literal(tuple, true) as u64;
 
         let o = st.ops.op_mut(op);

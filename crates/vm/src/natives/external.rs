@@ -281,9 +281,7 @@ fn return_ttb_state(
         let mut reservation = HeapReservation::new(p.heap_mut(), 3 + 5);
         let mut builder = TermBuilder::new(&mut reservation);
         let mref = builder.magic_ref(context);
-        builder
-            .tuple(&[term, opts, mref, bix])
-            .expect("reserved state tuple")
+        builder.tuple4(term, opts, mref, bix)
     };
     // Port of erts/emulator/beam/external.c:2484 (RETURN_STATE: BUMP_ALL_REDS), OTP-29.1.1.
     crate::natives::bif::bump_all_reds(p);

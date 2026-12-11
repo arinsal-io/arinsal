@@ -230,14 +230,22 @@ fn beam_load_finalize_code(
     module_entry: &'static crate::module::Module,
     on_load: bool,
 ) {
-    let inst_p = stp.finalize_code();
-    let stp = stp.stp();
-    ERTS_TOTAL_CODE_SIZE.fetch_add(inst_p.code_length(), Ordering::Relaxed);
-    // Make the code writable until we're done with it.
+    let prepared = stp.stp();
+    let ba = arinsal_beamjit::beamasm_ba(prepared).expect("stp->ba of beam_load_finish_emit");
+    let (code_hdr, code_size) = arinsal_beamjit::beamasm_get_header(ba);
+    ERTS_TOTAL_CODE_SIZE.fetch_add(code_size, Ordering::Relaxed);
+    let inst_p = crate::module::ModuleInstance::new(
+        prepared.executable_region as usize,
+        prepared.writable_region as usize,
+        code_hdr,
+        code_size,
+    );
     inst_p.erts_unseal_module();
-    inst_p.install(staging, stp, on_load);
+    inst_p.install(staging, prepared, on_load);
+    install_record_definitions(&prepared.beam);
+    crate::native_bridge::update_perf_map(code_hdr, code_hdr + code_size);
     inst_p.erts_seal_module();
-    install_record_definitions(&stp.beam);
+    stp.release_code();
     module_entry.install(inst_p, on_load);
 }
 

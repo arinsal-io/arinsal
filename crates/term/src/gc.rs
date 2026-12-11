@@ -7,14 +7,13 @@
 //! sweep copies both heaps into a new young heap. Stack frame pointers into the
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
-use crate::hamt::{boxed_object_words, boxed_term_range, child_range};
 use crate::message::{erts_foreach_sig_privqs, erts_heap_altact_from_mut, erts_msg_mut};
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{copy_words, load, store};
 use crate::{
-    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, HEAP_BITS, Header, HeapAlloc, MAP, MagicBin,
-    Node, ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
+    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, HEAP_BITS, Header, HeapAlloc, MagicBin, Node,
+    ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::Ordering;
@@ -22,6 +21,7 @@ use std::time::Instant;
 
 mod raw;
 pub use raw::GcRootRange;
+use raw::{offset_stack_slots, release_binary_ref, shrink_writable_binary};
 
 /// The process root descriptors walked by garbage collection.
 // Port of erts/emulator/beam/erl_gc.c:112-119 (`Roots` / `Rootset`), OTP-29.1.1.
@@ -306,16 +306,6 @@ pub(crate) fn release_off_heap_node(node: usize) {
         }
         crate::heap::OffHeapKind::BinRef => release_binary_ref(node),
     }
-}
-
-fn release_binary_ref(bin_ref: usize) {
-    let ptr = bin_ref as *const u64;
-    let header = crate::heap::load(ptr.wrapping_add(1)) as *const u64;
-    // SAFETY: callers own the live heap or fragment containing this BinRef; its val field
-    // names the refcounted Binary kept by that BinRef.
-    let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(header) };
-    arinsal_alloc::typed::BinaryBlock::release_view(view)
-        .expect("live BinRef has allocator metadata");
 }
 
 /// What a collection copies out of: the blocks and tops a process heap held when the collection
@@ -765,28 +755,6 @@ const ERTS_INACT_WR_PB_LEAVE_MUCH_PERCENTAGE: usize = 20;
 const ERTS_INACT_WR_PB_LEAVE_LIMIT: usize = 10;
 const ERTS_INACT_WR_PB_LEAVE_PERCENTAGE: usize = 10;
 
-/// Shrink the writable binary of the BinRef `br` to its apparent size plus
-/// `leave_unused` percent; `br->val` names the reallocated binary.
-// Port of erts/emulator/beam/erl_gc.c (shrink_writable_binary), OTP-29.1.1.
-fn shrink_writable_binary(br: usize, leave_unused: usize) {
-    let val = (br as *mut u64).wrapping_add(1);
-    let binary = crate::heap::load(val) as *const u64;
-    let orig_size = usize::try_from(crate::heap::load(binary.wrapping_add(3))).unwrap();
-    let mut new_size = usize::try_from(crate::heap::load(binary.wrapping_add(1))).unwrap();
-    debug_assert!(orig_size >= new_size);
-    new_size += (new_size * leave_unused) / 100;
-    // Allocators are 8-byte aligned: shrinking by less than 8 bytes has no real effect.
-    if new_size + 8 < orig_size {
-        // SAFETY: the collected process holds the only reference to its writable Binary,
-        // whose header names `orig_size` payload bytes.
-        let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(binary) };
-        let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
-            .expect("live writable Binary has allocator metadata");
-        allocation.realloc(new_size);
-        crate::heap::store(val, allocation.header_ptr() as u64);
-    }
-}
-
 /// The virtual binary heap words an off-heap list node of the new heap charges: `orig_size`
 /// of its binary or magic binary in words, nothing for an external thing.
 // Port of erts/emulator/beam/erl_gc.c (sweep_off_heap: `overhead / sizeof(Eterm)`), OTP-29.1.1.
@@ -1065,43 +1033,27 @@ impl ProcessHeap {
         let end = start.saturating_add(words);
         let mut index = start;
         while index < end {
-            // SAFETY: Heap ranges contain complete initialized objects; stack
-            // ranges contain initialized term or continuation words.
-            let (word, sub_bits_orig, object_words) = unsafe {
-                let word = *base.add(index);
-                if heap_objects && word & 3 == 0 {
-                    let kind = word & 63;
-                    if kind == SUB_BITS {
-                        (
-                            word,
-                            Some(*base.add(index + 4)),
-                            Some(boxed_object_words(Header::from_bits(word), base.add(index))),
-                        )
-                    } else if kind != ARITY && kind != RECORD {
-                        (
-                            word,
-                            None,
-                            Some(boxed_object_words(Header::from_bits(word), base.add(index))),
-                        )
-                    } else {
-                        (word, None, None)
-                    }
-                } else {
-                    (word, None, None)
-                }
-            };
+            let object = base.wrapping_add(index);
+            let word = load(object as usize);
             if word & 3 == 1 || word & 3 == 2 {
                 let term = Term(word);
                 if is_area_pointer(term) {
                     return true;
                 }
             }
-            if sub_bits_orig.is_some_and(|orig| is_area_pointer(Term(orig))) {
-                return true;
-            }
-            if let Some(object_words) = object_words {
-                index += object_words;
-                continue;
+            // Port of beam_bif_load.c (any_heap_refs): thing_arityval skips only the raw
+            // prefix. The following words of a map or fun can themselves reference literals.
+            if heap_objects
+                && word & 3 == 0
+                && word & (63 & !crate::SHARED_SUBTAG) != ARITY
+                && word & 63 != RECORD
+            {
+                if word == (4 << 6) | SUB_BITS
+                    && is_area_pointer(Term(load(object.wrapping_add(4) as usize)))
+                {
+                    return true;
+                }
+                index += Header::from_bits(word).header_arity();
             }
             index += 1;
         }
@@ -1401,47 +1353,6 @@ impl ProcessHeap {
         }
         let address = usize::try_from(term.0 & !7).unwrap();
         self.abi.old_heap as usize <= address && address < self.abi.old_htop as usize
-    }
-
-    /// Check that every old-generation term field avoids the young heap and fragments.
-    pub fn old_generation_is_closed(&self) -> bool {
-        let young_start = self.abi.heap as usize;
-        let young_end = self.abi.htop as usize;
-        let mut index = 0;
-        while index < self.old_used_words() {
-            let ptr = self.abi.old_heap.wrapping_add(index).cast_const();
-            // SAFETY: All copied objects have complete initialized layouts.
-            let first = unsafe { *ptr };
-            let (first_child, words) = if first & 3 != 0 {
-                (0, 1)
-            } else {
-                // SAFETY: A header begins a complete boxed object.
-                unsafe {
-                    let header = Header::from_bits(first);
-                    let words = boxed_object_words(header, ptr);
-                    let first_child = if header.thing_subtag() == MAP {
-                        child_range(header, words).start
-                    } else {
-                        boxed_term_range(header, ptr).start
-                    };
-                    (first_child, words)
-                }
-            };
-            for offset in first_child..words {
-                // SAFETY: The range selects initialized tagged term fields.
-                let word = unsafe { *ptr.add(offset) };
-                if word & 3 == 1 || word & 3 == 2 {
-                    let address = usize::try_from(word & !7).unwrap();
-                    if address >= young_start && address < young_end
-                        || self.in_heap_frag_area(address)
-                    {
-                        return false;
-                    }
-                }
-            }
-            index += words;
-        }
-        true
     }
 
     /// Set the number of minor collections permitted before a full sweep.
@@ -2745,27 +2656,6 @@ pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
             }
         }
         hp += 8;
-    }
-}
-
-// Port of erts/emulator/beam/erl_gc.c:3368-3400 (offset_stack), OTP-29.1.1.
-fn offset_stack_slots(base: *mut u64, count: usize, heap_move: MoveRange, stack_move: MoveRange) {
-    let rebase_fp = erts_frame_layout() == ErtsFrameLayout::FpRa
-        && stack_move.new_start != stack_move.old_start;
-    for index in 0..count {
-        // SAFETY: `index` is inside the copied stack or root image.
-        unsafe {
-            let slot = base.add(index);
-            let value = *slot;
-            *slot = if rebase_fp {
-                match classify_stack_word(value, stack_move) {
-                    StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
-                    StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
-                }
-            } else {
-                offset_word(value, heap_move).unwrap_or(value)
-            };
-        }
     }
 }
 

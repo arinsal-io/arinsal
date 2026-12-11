@@ -163,9 +163,8 @@ fn dist_ext(bytes: &'static [u8]) -> arinsal_term::dist_ext::DistExtCopy<'static
 fn an_unfragmented_dist_message_keeps_token_and_dist_ext_in_its_own_fragment() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut token_heap = MessageHeapBlock::with_words(3);
-    let token = TermBuilder::new(&mut token_heap)
-        .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-        .unwrap();
+    let token =
+        TermBuilder::new(&mut token_heap).tuple2(Term::small(1).unwrap(), Term::small(2).unwrap());
     // erl_message.c (erts_queue_dist_message): `data.heap_frag = &mp->hfrag`, the token as
     // the used words, the dist ext at `erts_get_dist_ext`.
     let mut node = OwnedSignal::<V>::new_dist_message(Term::NIL, token, dist_ext(&[131, 97, 7]));
@@ -213,9 +212,8 @@ fn a_gen_exit_signal_keeps_its_data_and_token_after_the_used_words() {
         let words = 3 + data_words + arinsal_term::dist_ext::dist_ext_words(0, 1).unwrap();
         let mut node = OwnedSignal::<V>::new_gen_exit(tag, words);
         let mut heap = node.heap_fragment().unwrap();
-        let token = TermBuilder::new(&mut heap)
-            .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-            .unwrap();
+        let token =
+            TermBuilder::new(&mut heap).tuple2(Term::small(1).unwrap(), Term::small(2).unwrap());
         heap.set_exit_signal_data(
             ExitSignalData {
                 message: Term::NON_VALUE,
@@ -301,9 +299,7 @@ fn a_message_is_built_in_its_node() {
     let mut node = combined_message(8);
     let term = {
         let mut fragment = node.heap_fragment().expect("inline fragment");
-        TermBuilder::new(&mut fragment)
-            .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-            .unwrap()
+        TermBuilder::new(&mut fragment).tuple2(Term::small(1).unwrap(), Term::small(2).unwrap())
     };
     assert_eq!(node.fragment_words().map(<[u64]>::len), Some(3));
     assert_eq!(OwnedSignal::attached_heap_frag_size_of(node.as_ptr()), 3);
@@ -408,10 +404,10 @@ fn dropping_an_undelivered_reply_releases_off_heap_refs_in_both_fragments() {
     let mut heap = ProcessHeap::new();
     let mut factory = HeapFactory::selfcontained_message_init(8);
     let older = factory.produce(&mut heap, 8, 0, |builder| {
-        builder.refc_bits(&binary, 0, 1024).unwrap()
+        builder.refc_bits(&binary, 0, 1024)
     });
     let mut reply = factory.produce(&mut heap, 11, 262_144, |builder| {
-        let newer = builder.refc_bits(&binary, 0, 1024).unwrap();
+        let newer = builder.refc_bits(&binary, 0, 1024);
         builder.tuple2(older, newer)
     });
     let fragments = factory.trim_and_close(&mut reply);

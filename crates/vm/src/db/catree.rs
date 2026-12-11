@@ -914,7 +914,7 @@ impl DbTableCATree {
         common: &DbTableCommon,
         key: Term,
         dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
+    ) -> Vec<Term> {
         let mut fbn = FindBaseNode {
             parent: NodePtr::NULL,
             current_level: 0,
@@ -922,7 +922,7 @@ impl DbTableCATree {
         let node = self.find_wlock_valid_base_node(key, &mut fbn);
         let result = Node::get(base_root(node), key, common.keypos as usize)
             .map(|object| object.refc_binaries(dst))
-            .unwrap_or_else(|| Ok(Vec::new()));
+            .unwrap_or_default();
         wunlock_base_node(node);
         result
     }
@@ -1672,7 +1672,7 @@ pub(super) fn db_get_binary_info_catree(
     key: Term,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
-    let binaries = tb.catree().binary_info(tb.common(), key, ret)?;
+    let binaries = tb.catree().binary_info(tb.common(), key, ret);
     Ok(TermBuilder::new(ret).list_from_iter(binaries))
 }
 

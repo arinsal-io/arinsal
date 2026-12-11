@@ -47,9 +47,8 @@ fn eight_readers_and_one_hundred_thousand_updates() {
     let mut updater = Updater::new(&store);
     let key = Term::small(7).unwrap();
     let mut source = VecHeap::new();
-    let initial = TermBuilder::new(&mut source)
-        .tuple(&[Term::small(0).unwrap(), Term::small(0).unwrap()])
-        .unwrap();
+    let initial =
+        TermBuilder::new(&mut source).tuple2(Term::small(0).unwrap(), Term::small(0).unwrap());
     updater.put(key, initial).unwrap();
     let start = Arc::new(Barrier::new(9));
     let done = AtomicBool::new(false);
@@ -71,8 +70,7 @@ fn eight_readers_and_one_hundred_thousand_updates() {
         start.wait();
         for i in 1..=100_000 {
             let value = TermBuilder::new(&mut source)
-                .tuple(&[Term::small(i).unwrap(), Term::small(-i).unwrap()])
-                .unwrap();
+                .tuple2(Term::small(i).unwrap(), Term::small(-i).unwrap());
             updater.put(key, value).unwrap();
         }
         similar_asserts::assert_eq!(
@@ -130,9 +128,8 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
     let mut updater = Updater::new(&store);
     let key = Term::small(1).unwrap();
     let mut source = VecHeap::new();
-    let old = TermBuilder::new(&mut source)
-        .tuple(&[Term::small(17).unwrap(), Term::small(23).unwrap()])
-        .unwrap();
+    let old =
+        TermBuilder::new(&mut source).tuple2(Term::small(17).unwrap(), Term::small(23).unwrap());
     updater.put(key, old).unwrap();
     let borrowed = store.get(key).unwrap();
     updater.put(key, Term::small(99).unwrap()).unwrap();

@@ -53,7 +53,7 @@ pub(in crate::erl_trace) static SYS_MESSAGE_QUEUE: SysMessageQueue = SysMessageQ
 };
 
 impl SysMessageQueue {
-    // Port of erl_trace.c (init_sys_msg_dispatcher -> init_smq_element_alloc), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_trace.c:2902 (init_sys_msg_dispatcher), OTP-29.1.1.
     pub(in crate::erl_trace) fn init(&'static self) {
         let mut locked = self.lock();
         let state = locked.state();
@@ -65,6 +65,9 @@ impl SysMessageQueue {
             unsafe { ptr::addr_of_mut!((*entry).next).write(state.free) };
             state.free = entry;
         }
+        // The dispatcher starts with an empty queue, including after early startup diagnostics.
+        locked.take_batch();
+        locked.free_previous();
     }
 
     pub(in crate::erl_trace) fn lock(&'static self) -> QueueLock {
@@ -174,8 +177,8 @@ impl QueueLock {
         let state = self.state();
         while let Some(entry) = NonNull::new(state.local) {
             let ptr = entry.as_ptr();
-            // SAFETY: only the dispatcher takes and releases the local list. The previous
-            // dispatch ended, and each initialized entry and its message are owned here.
+            // SAFETY: the previous dispatch ended or the dispatcher has yet to start.
+            // Each initialized entry and its message are owned here.
             unsafe {
                 state.local = (*ptr).next;
                 ptr::drop_in_place(ptr::addr_of_mut!((*ptr).message));

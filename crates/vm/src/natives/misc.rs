@@ -157,16 +157,14 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool) {
             let mut frag = bp.fragment_mut();
             let mut builder = TermBuilder::new(&mut frag);
             let ts_term = ts.write(&mut builder);
-            builder
-                .tuple(&[
-                    am_profile,
-                    am_scheduler,
-                    Term::make_small(i64::from(scheduler_id)),
-                    state,
-                    Term::make_small(active_schedulers as i64),
-                    ts_term,
-                ])
-                .expect("profile_scheduler tuple fits in message buffer")
+            builder.tuple(&[
+                am_profile,
+                am_scheduler,
+                Term::make_small(i64::from(scheduler_id)),
+                state,
+                Term::make_small(active_schedulers as i64),
+                ts_term,
+            ])
         };
         (msg, Some(MessageHeap::Node(bp)))
     });
@@ -502,7 +500,5 @@ enum StringFloatPart {
 
 fn tuple(p: &mut crate::CP<'_>, items: &[Term]) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap)
-        .tuple(items)
-        .expect("tuple allocation")
+    TermBuilder::new(&mut heap).tuple(items)
 }

@@ -16,7 +16,7 @@ fn key(index: usize, builder: &mut TermBuilder<'_, VecHeap>) -> Term {
     match index % 6 {
         0 => Term::small(n + 100_000).unwrap(),
         1 => builder.float(n as f64 + 0.5),
-        2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
+        2 => builder.tuple(&[Term::small(n).unwrap()]),
         3 => builder.list_from_iter([Term::small(n).unwrap()]),
         4 => builder.binary(&(index as u32).to_be_bytes()),
         _ => Term::small(-n - 1).unwrap(),
@@ -295,7 +295,7 @@ fn differential_mixed_hamt_comparison_sizes() {
             let key = match key_index % 6 {
                 0 => Term::small(n + 100_000).unwrap(),
                 1 => builder.float(n as f64 + 0.5),
-                2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
+                2 => builder.tuple(&[Term::small(n).unwrap()]),
                 3 => builder.list_from_iter([Term::small(n).unwrap()]),
                 4 => builder.binary(&(key_index as u32).to_be_bytes()),
                 _ => Term::small(-n - 1).unwrap(),
@@ -362,8 +362,8 @@ fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
     let atom = |name| Term::atom(arinsal_term::global_atoms().intern(name).unwrap());
     let small = |value| Term::small(value).unwrap();
     let one_float = builder.float(1.0);
-    let int_tuple = builder.tuple(&[small(1)]).unwrap();
-    let float_tuple = builder.tuple(&[one_float]).unwrap();
+    let int_tuple = builder.tuple(&[small(1)]);
+    let float_tuple = builder.tuple(&[one_float]);
     let [a, b, c, d] = [
         (atom("a"), small(1), int_tuple),
         (atom("a"), one_float, float_tuple),
@@ -383,8 +383,8 @@ fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
         }
         inner
     });
-    let tuple_a = builder.tuple(&[a, small(3)]).unwrap();
-    let tuple_b = builder.tuple(&[b, small(2)]).unwrap();
+    let tuple_a = builder.tuple2(a, small(3));
+    let tuple_b = builder.tuple2(b, small(2));
     let actual = [(a, b), (tuple_a, tuple_b), (a, c), (a, d), (d, a)]
         .map(|(left, right)| (cmp(left, right) as i32 + 1).to_string())
         .join(" ");

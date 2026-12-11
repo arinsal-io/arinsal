@@ -679,9 +679,7 @@ fn string<H: HeapAlloc + ?Sized>(heap: &mut H, value: &str) -> Term {
 
 /// `TUPLE_N`/`HAlloc(arity + 1)` of an element list whose arity is fixed by the caller.
 fn tuple<H: HeapAlloc + ?Sized>(heap: &mut H, elements: &[Term]) -> Term {
-    TermBuilder::new(heap)
-        .tuple(elements)
-        .expect("a system_info tuple is far below the tuple arity limit")
+    TermBuilder::new(heap).tuple(elements)
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c:2161-2219 (bld_monotonic_time_source,

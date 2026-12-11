@@ -20,14 +20,13 @@ use std::time::Duration;
 
 use crate::{MsaccState, Pid, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind};
 use arinsal_thr_progress::ethread::{
     ErtsTse, erts_tse_fetch, erts_tse_reset, erts_tse_set, erts_tse_wait, tse_load, tse_store,
 };
 
+use crate::Process;
 use crate::module::ModuleInstance;
-use crate::{Process, VmError};
 
 /// Initializes the NIF call table.
 // Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init, static_nifs_init),
@@ -239,62 +238,23 @@ pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a
     }
 }
 
-fn alloc(error: impl std::fmt::Debug) -> VmError {
-    VmError::Unsupported(format!("nif term: {error:?}"))
-}
-
-fn error_reason(c_p: *mut Process, reason: &str, message: &str) -> Result<Term, VmError> {
-    let mut heap = ProcessHeapHandle(crate::natives::raw::load_nif_heap(c_p));
+// Port of erts/emulator/beam/erl_nif.c (load_nif_error), OTP-29.1.1.
+fn load_nif_error(c_p: *mut Process, reason: &str, message: &str) -> Term {
+    let heap = crate::natives::raw::load_nif_heap(c_p);
+    let mut heap = arinsal_term::HeapReservation::new(heap, 2 * message.len() + 6);
     let mut builder = TermBuilder::new(&mut heap);
-    let mut list = Term::NIL;
-    for ch in message.chars().rev() {
-        let small = Term::small(ch as i64).ok_or_else(|| alloc(ch))?;
-        list = builder.cons(small, list);
-    }
-    let inner = builder
-        .tuple(&[crate::atom_cache::put(reason), list])
-        .map_err(alloc)?;
-    builder
-        .tuple(&[Term::atom(arinsal_term::atoms::ERROR), inner])
-        .map_err(alloc)
+    let list = builder.bytes_to_list(message.as_bytes());
+    let inner = builder.tuple2(crate::atom_cache::put(reason), list);
+    builder.tuple2(Term::atom(arinsal_term::atoms::ERROR), inner)
 }
 
-fn cons_pair(term: Term) -> Option<(Term, Term)> {
-    if term.classify() != TermKind::List {
-        return None;
-    }
-    // SAFETY: the caller keeps this process heap stable for the BIF call.
-    unsafe { term.cons_ref() }
-}
-
+// Port of erts/emulator/beam/erl_unicode.c (erts_convert_filename_to_encoding), OTP-29.1.1.
+// load_nif allows the empty name and accepts lists or binaries.
 fn filename_bytes(term: Term) -> Option<Vec<u8>> {
-    if term == Term::NIL {
-        return Some(Vec::new());
+    if term.classify() == TermKind::Bitstring {
+        return arinsal_term::erl_bits::binary_bytes(term);
     }
-    // SAFETY: a binary view is copied before the heap can move.
-    if let Some(bytes) = unsafe { term.binary_ref() } {
-        return Some(bytes.bytes().to_vec());
-    }
-    if term.classify() != TermKind::List {
-        return None;
-    }
-    let mut points = Vec::new();
-    let mut tail = term;
-    while let Some((head, next)) = cons_pair(tail) {
-        let point = head.as_small()?;
-        let point = u32::try_from(point).ok()?;
-        points.push(char::from_u32(point)?);
-        tail = next;
-    }
-    if tail != Term::NIL {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    for ch in points {
-        let mut buf = [0_u8; 4];
-        bytes.extend(ch.encode_utf8(&mut buf).as_bytes());
-    }
-    Some(bytes)
+    super::erl_unicode::native_filename_bytes(term)
 }
 
 /// `nfunc_cleanup_nif_mod`: drop the wrapper's `dynlib_refc` reference to its library.
@@ -779,11 +739,7 @@ fn handle_halting_unblocked_halt(flags: u32) -> ! {
     eternal_sleep()
 }
 
-fn nif_open_error(
-    process: *mut Process,
-    path: &[u8],
-    error: arinsal_nif::NifError,
-) -> Result<Term, VmError> {
+fn nif_open_error(process: *mut Process, path: &[u8], error: arinsal_nif::NifError) -> Term {
     let message = match error {
         arinsal_nif::NifError::Link(detail) => {
             let text = if detail
@@ -798,35 +754,35 @@ fn nif_open_error(
                     String::from_utf8_lossy(path)
                 )
             };
-            return error_reason(process, "load_failed", &text);
+            return load_nif_error(process, "load_failed", &text);
         }
         arinsal_nif::NifError::MissingInit(detail) => {
             format!("Failed to find library init function: '{detail}'")
         }
         arinsal_nif::NifError::BadLibrary(detail) => detail,
         arinsal_nif::NifError::LoadRejected(code) => {
-            return error_reason(
+            return load_nif_error(
                 process,
                 "load",
                 &format!("Library load-call unsuccessful ({code})."),
             );
         }
         arinsal_nif::NifError::UpgradeUnsupported => {
-            return error_reason(
+            return load_nif_error(
                 process,
                 "upgrade",
                 "Upgrade not supported by this NIF library.",
             );
         }
         arinsal_nif::NifError::UpgradeRejected(code) => {
-            return error_reason(
+            return load_nif_error(
                 process,
                 "upgrade",
                 &format!("Library upgrade-call unsuccessful ({code})."),
             );
         }
     };
-    error_reason(process, "bad_lib", &message)
+    load_nif_error(process, "bad_lib", &message)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:4851-4876 (erts_load_nif: resolve a NIF function
@@ -1158,7 +1114,7 @@ fn load_dynamic(
     (caller, mod_atom): (&str, Term),
     path: &[u8],
     info: Term,
-) -> Result<Term, VmError> {
+) -> Term {
     let file = Path::new(OsStr::from_bytes(path));
     let handle = match arinsal_nif::erts_sys_ddll_open(file) {
         Ok(handle) => handle,
@@ -1186,7 +1142,7 @@ fn load_image(
     path: &[u8],
     image: arinsal_nif::NifImage,
     info: Term,
-) -> Result<Term, VmError> {
+) -> Term {
     let nstubs = image.functions().len();
     // The library resolves `enif_schedule_nif` from this binary's dynamic symbols.
     std::hint::black_box(enif_schedule_nif as *const () as usize);
@@ -1215,23 +1171,23 @@ fn load_image(
         return nif_open_error(process, path, error);
     }
     publish_nif(instance, lib);
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    Term::atom(arinsal_term::atoms::OK)
 }
 
 /// Loads the NIF library `filename` for the module whose code `i` is in.
 // Port of erts/emulator/beam/erl_nif.c:4708-5040 (erts_load_nif), OTP-29.1.1.
-pub(crate) fn erts_load_nif(
-    process: *mut Process,
-    i: usize,
-    path: Term,
-    info: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn erts_load_nif(process: *mut Process, i: usize, path: Term, info: Term) -> Term {
     retain_exports();
     // Port of erts/emulator/beam/erl_nif.c:4736 (erts_load_nif filename), OTP-29.1.1.
     // A filename that cannot be encoded is `badarg` before the static-module shortcut.
     let Some(mut bytes) = filename_bytes(path) else {
-        return Ok(Term::NON_VALUE);
+        return Term::NON_VALUE;
     };
+    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_open), OTP-29.1.1.
+    // The suffix follows the C filename's first terminator, including for a binary name.
+    if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
+        bytes.truncate(end);
+    }
     bytes.extend(b".so");
     // The caller's code (and its native version) may have been loaded by another scheduler.
     // Port of erts/emulator/beam/erl_nif.c:4744-4772 (erts_load_nif), OTP-29.1.1: the library
@@ -1239,16 +1195,16 @@ pub(crate) fn erts_load_nif(
     // on_load instance takes it, and a call from old code is refused.
     let pc = i;
     let function = crate::beam_ranges::erts_find_function_from_pc(pc)
-        .ok_or_else(|| VmError::Unsupported("load_nif without a call site".into()))?;
+        .expect("load_nif instruction is in a loaded function");
     let function_module = crate::native_bridge::mfa_names(function).0;
     let ix = erts_active_code_ix();
     let entry = crate::module::erts_get_module(function_module, ix)
-        .ok_or_else(|| VmError::Unsupported("load_nif caller".into()))?;
+        .expect("load_nif caller is in the active code index");
     let caller = function_module.to_owned();
     let mod_atom = crate::native_hooks::from_raw(function.module);
     let old = entry.old();
     if old.is_some_and(|old| old.contains_code(pc)) {
-        return error_reason(
+        return load_nif_error(
             process,
             "old_code",
             &format!("Calling load_nif from old module '{caller}' not allowed"),
@@ -1264,15 +1220,8 @@ pub(crate) fn erts_load_nif(
             old,
         )
     };
-    if caller == "erlang" {
-        return error_reason(
-            process,
-            "bad_lib",
-            "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
-        );
-    }
     if instance.nif().is_some() {
-        return error_reason(
+        return load_nif_error(
             process,
             "reload",
             "NIF library already loaded (reload disallowed since OTP 20).",
@@ -1408,11 +1357,10 @@ pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
     if c_p.is_null() {
         return 0;
     }
-    error_reason(
+    load_nif_error(
         c_p.cast(),
         "bad_lib",
         "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
     )
-    .expect("load_nif/2 error term fits process heap")
     .word()
 }

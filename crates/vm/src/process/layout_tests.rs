@@ -4,10 +4,8 @@ use similar_asserts::assert_eq;
 
 fn envelope() -> super::MessageNode {
     let mut source = ProcessHeap::with_words(8);
-    let term = TermBuilder::new(&mut source)
-        .tuple(&[Term::small(17).unwrap()])
-        .unwrap();
-    Message::copy_from(term).unwrap()
+    let term = TermBuilder::new(&mut source).tuple(&[Term::small(17).unwrap()]);
+    Message::copy_from(term)
 }
 
 #[test]
@@ -80,7 +78,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
         std::sync::atomic::Ordering::Relaxed,
     );
     let heap_words = process.heap.total_heap_size_words();
-    process.msgq().push_message(envelope()).unwrap();
+    process.msgq().push_message(envelope());
 
     let (attached, term) = peek_message(&mut process.c_p());
     assert!(attached);
@@ -104,7 +102,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
 #[test]
 fn on_heap_message_is_a_gc_root_in_the_process_heap() {
     let mut process = crate::boot::test_empty_process();
-    process.msgq().push_message(envelope()).unwrap();
+    process.msgq().push_message(envelope());
 
     // The fetched message keeps its fragment until a collection moves it onto the heap.
     // `data.attached != NULL`: the message is not on the heap yet.
@@ -182,9 +180,7 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
         Term::small(2).unwrap(),
         Term::small(3).unwrap(),
     ];
-    let result = TermBuilder::new(&mut process.heap)
-        .tuple(&elements)
-        .unwrap();
+    let result = TermBuilder::new(&mut process.heap).tuple(&elements);
     let expected = arinsal_term::to_owned(result).unwrap();
     let mut roots = [result];
     let stats = process.c_p().collect_heap_roots_objv(
@@ -253,9 +249,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
             trace.len() as u64 | ((trace.len() as u64) << 32),
         ];
         digits.extend_from_slice(trace);
-        let stack = TermBuilder::new(p.heap_mut())
-            .pos_bignum_from_digits(&digits)
-            .unwrap();
+        let stack = TermBuilder::new(p.heap_mut()).pos_bignum_from_digits(&digits);
         let ftrace = TermBuilder::new(p.heap_mut()).tuple3(stack, Term::NIL, Term::NIL);
         p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
         p.heap_mut().abi.exc.fvalue = Term::small(1).unwrap().tagged_word();

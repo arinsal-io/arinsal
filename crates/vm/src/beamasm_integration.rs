@@ -2,6 +2,11 @@
 //! alongside the global code pointers in [`crate::beam_jit_main`].
 //! Port of erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
 
+use arinsal_beamasm::common::beam_code::BeamCodeHeader;
+use arinsal_beamjit as jit;
+use arinsal_beamops::{LoadCodeError, LoaderState};
+use std::mem::offset_of;
+
 #[cfg(test)]
 mod export_entry_tests {
     use arinsal_term::global_atoms;
@@ -60,6 +65,63 @@ mod raw;
 pub(crate) use raw::beamasm_purge_module;
 
 impl crate::module::ModuleInstance {
+    /// Registers the code range and patches the unsealed code through `stp->writable_region`.
+    // Port of erts/emulator/beam/jit/asm_load.c:1172-1244 (beam_load_finalize_code), OTP-29.1.1.
+    pub(crate) fn install(
+        &self,
+        staging: &crate::code_ix::Staging,
+        stp: &LoaderState,
+        deferred: bool,
+    ) {
+        let beam = &stp.beam;
+        let ba = jit::beamasm_ba(stp).expect("stp->ba of beam_load_finish_emit");
+        crate::beam_ranges::erts_update_ranges(staging, self.code_hdr(), self.code_length());
+        raw::with_writable_region(stp, self.code_length(), |rw| {
+            self.set_catches(jit::beamasm_patch_catches(ba, rw));
+            let ix = staging.ix();
+            let module = beam.module_atom();
+            for entry in beam.exports.entries() {
+                let address = jit::beamasm_get_code(ba, entry.label as u32);
+                let function = entry
+                    .function
+                    .as_atom()
+                    .expect("beamfile_read checked ExpT");
+                let ep = crate::export::erts_export_put((module, function, entry.arity as u32));
+                if deferred {
+                    // Keep the current exports callable while on_load runs.
+                    ep.set_trampoline_address(address);
+                } else {
+                    ep.set_address(ix, address);
+                }
+            }
+            // A module may remote-call itself, so patch imports after exporting functions.
+            for (i, entry) in beam.imports.entries().iter().enumerate() {
+                let import = crate::export::erts_export_put((
+                    entry.module.as_atom().expect("import module atom"),
+                    entry.function.as_atom().expect("import function atom"),
+                    entry.arity as u32,
+                ));
+                jit::beamasm_patch_import(ba, rw, i as u32, std::ptr::from_ref(import) as usize);
+            }
+            for (index, (lambda, literal)) in beam
+                .lambdas
+                .entries()
+                .iter()
+                .zip(stp.lambda_literals())
+                .enumerate()
+            {
+                let index = index as u32;
+                let entry = put_lambda(module, beam.checksum, index, lambda);
+                if let Some(literal) = literal {
+                    let literal = arinsal_beam::beamfile_get_literal(beam, literal);
+                    raw::bind_lambda_literal(literal.tagged_word(), entry);
+                }
+                entry.set_fun_code(ix, jit::beamasm_get_lambda(ba, index));
+                jit::beamasm_patch_lambda(ba, rw, index, std::ptr::from_ref(entry) as usize);
+            }
+        });
+    }
+
     /// `code_hdr_rw->on_load = NULL` through the writable view of the unsealed instance, once
     /// its on_load function has run.
     // Port of erts/emulator/beam/beam_bif_load.c:902-911 (erts_internal_finish_after_on_load_2),
@@ -80,6 +142,144 @@ pub(crate) use x86::*;
 mod arm;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arm::*;
+
+/// Moves the code into its final region and finishes the prepared code header.
+// Port of erts/emulator/beam/jit/asm_load.c:947-1138 (beam_load_finish_emit), OTP-29.1.1.
+fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeError> {
+    let beam = &stp.beam;
+    let line_size = (!beam.lines.items().is_empty()).then(|| line_table_size(stp));
+    let debug_size = (beam.debug.item_count() > 0).then(|| debug_table_size(stp));
+    let strings = beam.strings.slice(input);
+    let attributes = beam.attributes.slice(input);
+    let compile_info = beam.compile_info.slice(input);
+    let checksum = beam.checksum;
+    let ba = jit::beamasm_ba_mut(stp).expect("stp->ba of beam_load_prepare_emit");
+    for (label, size) in [("line", line_size), ("debug", debug_size)] {
+        if let Some(size) = size {
+            ba.embed_bss(label, size);
+        }
+    }
+    for (label, bytes) in [
+        ("str", strings),
+        ("attr", attributes),
+        ("compile", compile_info),
+        ("md5", checksum.as_slice()),
+    ] {
+        ba.embed_rodata(label, bytes);
+    }
+    stp.transfer_coverage();
+    let load_hdr = *stp.load_hdr().expect("load_hdr of beam_load_prepare_emit");
+    let ba = jit::beamasm_ba_mut(stp).expect("stp->ba of beam_load_prepare_emit");
+    let (executable, writable, code_hdr) = jit::beamasm_codegen(ba, &load_hdr);
+    stp.executable_region = executable.cast();
+    stp.writable_region = writable;
+    stp.code_hdr = code_hdr as *const u8;
+    let ba = jit::beamasm_ba(stp).expect("stp->ba of beam_load_prepare_emit");
+    let on_load = jit::beamasm_get_on_load(ba);
+    let module_base = jit::beamasm_get_base(ba);
+    let module_size = jit::beamasm_get_offset(ba);
+    let (_, code_size) = jit::beamasm_get_header(ba);
+    stp.on_load = on_load.map_or(std::ptr::null(), |ci| ci as *const u8);
+    stp.loaded_size = module_size as u32;
+
+    let area = arinsal_beam::beamfile_move_literals(&mut stp.beam);
+    let area_ptr = area.as_ptr();
+    stp.set_literal_area(area);
+    let ba = jit::beamasm_ba(stp).expect("stp->ba of beam_load_prepare_emit");
+    let beam = &stp.beam;
+    let statics = 0..beam.static_literals.count() as i64;
+    let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
+    let rodata = |label| jit::beamasm_get_rodata(ba, label);
+    let result = raw::with_writable_region(stp, code_size, |rw| {
+        for index in statics.chain(dynamics) {
+            let literal = arinsal_beam::beamfile_get_literal(beam, index);
+            jit::beamasm_patch_literal(ba, rw, index, literal.tagged_word());
+        }
+        let mut header_rw = raw::ModuleRw::new(rw, module_base);
+        header_rw.put(
+            code_hdr + offset_of!(BeamCodeHeader, literal_area),
+            area_ptr as u64,
+        );
+        let line = if line_size.is_some() {
+            finish_line_table(
+                &mut header_rw,
+                rodata("line"),
+                stp,
+                module_base,
+                module_size,
+            )
+        } else {
+            0
+        };
+        header_rw.put(
+            code_hdr + offset_of!(BeamCodeHeader, line_table),
+            line as u64,
+        );
+        let debug = if debug_size.is_some() {
+            finish_debug_table(&mut header_rw, rodata("debug"), stp)
+        } else {
+            0
+        };
+        header_rw.put(code_hdr + offset_of!(BeamCodeHeader, debug), debug as u64);
+        if !attributes.is_empty() {
+            header_rw.put(
+                code_hdr + offset_of!(BeamCodeHeader, attr_ptr),
+                rodata("attr") as u64,
+            );
+            header_rw.put(
+                code_hdr + offset_of!(BeamCodeHeader, attr_size),
+                attributes.len() as u64,
+            );
+            let (size, _) = arinsal_external::external_dec_size::erts_decode_ext_size(attributes)
+                .ok_or_else(|| {
+                stp.beam_load_error(
+                    1088,
+                    "bad external term representation of module attributes",
+                )
+            })?;
+            header_rw.put(
+                code_hdr + offset_of!(BeamCodeHeader, attr_size_on_heap),
+                size as u64,
+            );
+        }
+        if !compile_info.is_empty() {
+            header_rw.put(
+                code_hdr + offset_of!(BeamCodeHeader, compile_ptr),
+                rodata("compile") as u64,
+            );
+            header_rw.put(
+                code_hdr + offset_of!(BeamCodeHeader, compile_size),
+                compile_info.len() as u64,
+            );
+            let (size, _) = arinsal_external::external_dec_size::erts_decode_ext_size(compile_info)
+                .ok_or_else(|| {
+                    stp.beam_load_error(
+                        1105,
+                        "bad external term representation of compilation information",
+                    )
+                })?;
+            header_rw.put(
+                code_hdr + offset_of!(BeamCodeHeader, compile_size_on_heap),
+                size as u64,
+            );
+        }
+        header_rw.put(
+            code_hdr + offset_of!(BeamCodeHeader, md5_ptr),
+            rodata("md5") as u64,
+        );
+        if !strings.is_empty() {
+            jit::beamasm_patch_strings(ba, rw, rodata("str"));
+        }
+        Ok(())
+    });
+    // Restore execution permissions even when an external term in the module was bad.
+    jit::beamasm_seal_module(
+        stp.executable_region.cast(),
+        stp.writable_region,
+        module_size,
+    );
+    result
+}
 
 /// The size of the `line` BSS `beam_load_finish_emit` embeds: the `BeamCodeLineTab` with its
 /// `func_tab`, the location items, the file names and `loc_tab`.

@@ -1,7 +1,43 @@
 //! Hash access for the owner-synchronized IndexTable of index.c, OTP-29.1.1.
 
-use super::{Hash, HashFunctions, IndexEntry, IndexTable};
+use super::{Hash, HashFunctions, INDEX_PAGE_MASK, IndexEntry, IndexTable, WORD};
 use crate::raw::rwmtx_data::RwMtxData;
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
+use std::sync::atomic::AtomicUsize;
+
+impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
+    // Port of erts/emulator/beam/index.h (erts_index_lookup), OTP-29.1.1.
+    pub(super) fn seg_word(&self, seg: usize) -> Option<&AtomicUsize> {
+        if seg >= self.seg_len {
+            return None;
+        }
+        // SAFETY: the live segment table has seg_len aligned atomic words.
+        Some(unsafe { AtomicUsize::from_ptr((self.seg_table as *mut usize).add(seg)) })
+    }
+
+    // Port of erts/emulator/beam/index.h (erts_index_lookup) and index.c (index_put_entry),
+    // OTP-29.1.1.
+    pub(super) fn page_slot(&self, page: usize, ix: usize) -> &AtomicUsize {
+        // SAFETY: the page comes from this table's published segments and cannot be freed while
+        // the table is borrowed. The mask bounds the index to the aligned atomic slots.
+        unsafe { AtomicUsize::from_ptr((page as *mut usize).add(ix & INDEX_PAGE_MASK)) }
+    }
+}
+
+/// Allocate an index entry and initialize it before publication.
+// Port of erts/emulator/beam/atom.c (atom_alloc) and erl_node_tables.c (node_table_alloc),
+// OTP-29.1.1.
+pub(crate) fn alloc_entry<T>(ty: ErtsAlcType, init: impl FnOnce() -> T) -> *mut T {
+    const { assert!(std::mem::align_of::<T>() <= WORD) };
+    let words = std::mem::size_of::<T>().div_ceil(WORD);
+    let block = AllocBlock::new(ty, words)
+        .unwrap_or_else(|_| erts_alloc_enomem(ty, std::mem::size_of::<T>()));
+    let value = init();
+    let ptr = block.into_raw().as_ptr().cast::<T>();
+    // SAFETY: the allocation is sized and aligned for T and has yet to be published.
+    unsafe { ptr.write(value) };
+    ptr
+}
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     pub(super) fn hash(&self) -> &Hash {

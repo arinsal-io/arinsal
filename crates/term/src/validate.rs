@@ -3,6 +3,7 @@
 //! Automatic checks are compiled with the `validate-terms` feature.
 //! Validation errors receive their phase label from the caller.
 
+use crate::raw::{Cons, Tuple};
 use crate::{ProcessHeap, Term};
 use std::sync::Mutex;
 
@@ -178,18 +179,12 @@ pub fn check_deep_if_active(heap: &ProcessHeap, term: Term, context: &str) {
                 &format!("{context} (deep, after {seen} nodes, root {:#x})", term.0),
             );
         }
-        let ptr = (t.0 & !7) as *const u64;
-        // SAFETY: `accepted` just confirmed `ptr` lies in a live allocation.
-        unsafe {
-            if t.0 & 3 == 1 {
-                stack.push(Term(*ptr));
-                stack.push(Term(*ptr.add(1)));
-            } else if t.0 & 3 == 2 && *ptr & 63 == crate::ARITY {
-                let n = (*ptr >> 6) as usize;
-                for i in 1..=n {
-                    stack.push(Term(*ptr.add(i)));
-                }
-            }
+        if let Ok(cons) = Cons::try_from(t) {
+            let (head, tail) = cons.pair();
+            stack.push(head);
+            stack.push(tail);
+        } else if let Ok(tuple) = Tuple::try_from(t) {
+            stack.extend(tuple.elements());
         }
     }
 }

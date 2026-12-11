@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_term.h and erl_bif_unique.h for term identities.
-use crate::{Atom, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, REF, Term, TermError, atoms};
+use crate::raw::{boxed_word, external_thing_data, node_entry};
+use crate::{Atom, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, REF, Term, atoms};
 
 /// Reference classification used by erts_get_pid_of_ref.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,7 +52,7 @@ impl Term {
     // Port of erts/emulator/beam/erl_bif_unique.h (erts_get_pid_of_ref), OTP-29.1.1.
     pub fn ref_kind(self) -> RefKind {
         match self.header() {
-            Some(crate::PID_REF_THING_HEADER) => RefKind::PidRef(crate::raw::boxed_word(self, 3)),
+            Some(crate::PID_REF_THING_HEADER) => RefKind::PidRef(boxed_word(self, 3)),
             Some(header) if matches!(header & 63, REF | EXTERNAL_REF) => RefKind::NonPidRef,
             _ => RefKind::NotRef,
         }
@@ -63,11 +64,11 @@ impl Term {
         if header & 63 != REF {
             return None;
         }
-        let one = crate::raw::boxed_word(self, 1);
+        let one = boxed_word(self, 1);
         if crate::is_magic_ref_thing_with_hdr(header, one) {
             return None;
         }
-        let two = crate::raw::boxed_word(self, 2);
+        let two = boxed_word(self, 2);
         Some([(one >> 32) as u32, two as u32, (two >> 32) as u32])
     }
 
@@ -76,23 +77,12 @@ impl Term {
     #[inline]
     pub(crate) fn internal_ref_numbers(self) -> [u32; 3] {
         let header = self.header().unwrap();
-        // SAFETY: an internal ref's header bounds its three words.
-        let (one, two) = unsafe {
-            let p = self.raw_ptr();
-            (*p.add(1), *p.add(2))
-        };
+        let one = boxed_word(self, 1);
         if crate::is_magic_ref_thing_with_hdr(header, one) {
             return self.magic_ref_numbers().unwrap();
         }
+        let two = boxed_word(self, 2);
         [(one >> 32) as u32, two as u32, (two >> 32) as u32]
-    }
-
-    /// Numbers of a local magic reference, read through its magic binary like
-    /// erts `internal_magic_ref_numbers` reads `mb->refn`.
-    // Port of erts/emulator/beam/erl_term.h:1083-1087 (internal_magic_thing_ref_numbers), OTP-29.1.1.
-    pub fn magic_ref_numbers(self) -> Option<[u32; 3]> {
-        // SAFETY: the magic binary is retained by the off-heap list of the term's heap.
-        unsafe { self.magic_ref() }?.ref_numbers().into()
     }
 
     /// Read an identity as owned numeric fields.
@@ -115,8 +105,6 @@ impl Term {
             });
         }
         let header = self.header()?;
-        // SAFETY: a valid identity's header determines initialized payload fields.
-        let p = unsafe { self.raw_ptr() };
         match header & 63 {
             REF => {
                 let mut ids = self
@@ -135,12 +123,10 @@ impl Term {
                 })
             }
             EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                // SAFETY: a live external thing's node word names a referenced `ErlNode`.
-                let node = crate::raw::node_entry(unsafe { *p.add(1) } as usize);
+                let node = node_entry(boxed_word(self, 1) as usize);
                 match header & 63 {
                     EXTERNAL_PID => {
-                        // SAFETY: packed number and serial occupy one data word.
-                        let data = unsafe { *p.add(3) };
+                        let data = external_thing_data(self);
                         Some(Identity::Pid {
                             node: node.sysname(),
                             creation: node.creation(),
@@ -149,8 +135,7 @@ impl Term {
                         })
                     }
                     EXTERNAL_PORT => {
-                        // SAFETY: port id occupies one data word.
-                        let id = unsafe { *p.add(3) };
+                        let id = external_thing_data(self);
                         Some(Identity::Port {
                             node: node.sysname(),
                             creation: node.creation(),
@@ -160,38 +145,26 @@ impl Term {
                     _ => {
                         // OTP packs the ETF arity before the 32-bit ids in the data words.
                         // SAFETY: the live reference header bounds its count and packed ids.
-                        let ids = unsafe {
-                            let count = (*p.add(3) as u32) as usize;
-                            (0..count)
-                                .map(|i| {
-                                    let index = i + 1;
-                                    let word = *p.add(3 + index / 2);
-                                    if index % 2 == 0 {
-                                        word as u32
-                                    } else {
-                                        (word >> 32) as u32
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                        };
+                        let count = external_thing_data(self) as u32 as usize;
+                        let ids = (1..=count)
+                            .map(|index| {
+                                let word = boxed_word(self, 3 + index / 2);
+                                if index % 2 == 0 {
+                                    word as u32
+                                } else {
+                                    (word >> 32) as u32
+                                }
+                            })
+                            .collect();
                         Some(Identity::Ref {
                             node: node.sysname(),
                             creation: node.creation(),
-                            ids: ids.into(),
+                            ids,
                         })
                     }
                 }
             }
             _ => None,
         }
-    }
-}
-
-/// Return a typed error if an external identity cannot fit the OTP layout.
-pub(crate) fn check_external_ref(ids: &[u32]) -> Result<(), TermError> {
-    if (1..=5).contains(&ids.len()) {
-        Ok(())
-    } else {
-        Err(TermError::BadArg)
     }
 }

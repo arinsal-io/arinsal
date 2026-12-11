@@ -142,9 +142,7 @@ mod boot_loop1_shared_tests {
         // `reg`, the register array the caller holds.
         let mut reg = [Term::NIL; 2];
         process.c_p().ensure_objv(2, &mut reg[..0]);
-        let value = TermBuilder::new(&mut process.heap)
-            .tuple(&[Term::NIL])
-            .unwrap();
+        let value = TermBuilder::new(&mut process.heap).tuple(&[Term::NIL]);
         reg[0] = value;
         reg[1] = value;
         let allocation_to_force_gc = process.heap.free_words() + 1;
@@ -195,22 +193,6 @@ mod boot_loop1_shared_tests {
         assert_ne!(code.code_hdr(), 0);
     }
 }
-
-/// A VM limitation.
-#[derive(Debug)]
-pub enum VmError {
-    /// Instruction or external service not implemented yet.
-    Unsupported(String),
-}
-
-impl std::fmt::Display for VmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unsupported(s) => write!(f, "unsupported: {s}"),
-        }
-    }
-}
-impl std::error::Error for VmError {}
 
 /// The node's code loader, set up by `erl_start`.
 pub struct Vm {}

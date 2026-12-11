@@ -91,9 +91,8 @@ pub use global_literals::{
     set_global_os_version,
 };
 pub use hamt::{
-    HxNode, alloc_terms, boxed_object_words, build_hamt_from_unique,
-    build_hamt_from_unique_with_random, flatmap_keys, hashmap_from_ks_and_vs,
-    hashmap_from_ks_and_vs_extra, hashmap_from_ks_and_vs_extra_with_random,
+    HxNode, build_hamt_from_unique, build_hamt_from_unique_with_random, flatmap_keys,
+    hashmap_from_ks_and_vs, hashmap_from_ks_and_vs_extra, hashmap_from_ks_and_vs_extra_with_random,
     hashmap_from_ks_and_vs_with_random, hashmap_from_unsorted_array,
     hashmap_from_unsorted_array_with_random, hashmap_key_hash, hashmap_leaves,
     hashmap_leaves_hashed, hashmap_node_children, hashmap_pairs, swizzle_map_hash,
@@ -115,7 +114,6 @@ pub use heap::{
     flat_key_cmp, heap_bits_size, make_tuple, map1_at, map2_at, map3_at, move_literal_entries,
     native_record_literal_words, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg,
     s_redzone, s_reserved, set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at,
-    write_heap_bitstring,
 };
 pub use identity::{Identity, RefKind};
 pub use index_table::{
@@ -126,6 +124,7 @@ pub use literal::{
     ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas, is_literal_address,
     literal_area,
 };
+pub use raw::write_heap_bitstring;
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
@@ -149,7 +148,7 @@ pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicBinPtr, MagicDestructor,
     MagicPayload, MagicRef, ZeroCountMagicBin,
 };
-pub use raw::{cons_at, erts_bin_bytes_to_list};
+pub use raw::{boxed_object_words, cons_at, erts_bin_bytes_to_list};
 pub use record::{
     RecordRef, RecordSnapshot, record_map_pairs, term_sequence, term_sequence_frames,
     term_sequence_small,
@@ -260,6 +259,9 @@ pub const THE_NON_VALUE: u64 = 0;
 pub const MIN_SMALL: i64 = -(1_i64 << 59);
 /// Small integer upper bound (60-bit signed payload).
 pub const MAX_SMALL: i64 = (1_i64 << 59) - 1;
+/// Largest arity representable by a tuple header.
+// Port of erts/emulator/beam/erl_term.h (MAX_ARITYVAL), OTP-29.1.1.
+pub const MAX_ARITYVAL: usize = (1 << 24) - 1;
 /// Reserved header subtag for a future shared term (ADR 0003).
 pub const SHARED_SUBTAG: u64 = 0x04;
 
@@ -446,23 +448,6 @@ impl Term {
     #[inline]
     pub const fn tagged_word(self) -> u64 {
         self.0
-    }
-    /// Expose the raw tagged word, which may contain a heap address.
-    ///
-    /// # Safety
-    /// Pointer-bearing terms must not outlive their heap or be reused as an
-    /// address without ensuring the heap stays alive and unmoved.
-    #[inline]
-    pub const unsafe fn raw_bits(self) -> u64 {
-        self.0
-    }
-    /// Reconstruct a term from its raw 64-bit representation.
-    ///
-    /// # Safety
-    /// Pointer-bearing terms must refer to live storage owned by the caller.
-    #[inline]
-    pub const unsafe fn from_raw_bits(bits: u64) -> Self {
-        Self(bits)
     }
     /// Whether this is a local pid (`is_internal_pid`).
     #[inline]
@@ -660,42 +645,8 @@ impl Term {
         if self.header() != Some(REF_THING_HEADER) {
             return None;
         }
-        // SAFETY: a REF thing of arity two has an initialized word one.
-        let word1 = unsafe { *self.raw_ptr().add(1) };
+        let word1 = raw::boxed_word(self, 1);
         is_magic_ref_thing_with_hdr(REF_THING_HEADER, word1).then_some(word1)
-    }
-    /// Access a raw heap pointer. Caller must ensure its owner is live and
-    /// prevent concurrent mutation or movement for the duration of access.
-    ///
-    /// # Safety
-    /// The pointer must belong to a live, stable heap allocation.
-    #[inline]
-    pub unsafe fn raw_ptr(self) -> *const u64 {
-        (self.0 & !7) as *const u64
-    }
-    /// The tuple's elements, valid for the lifetime of the owning heap.
-    ///
-    /// # Safety
-    /// The heap must outlive the returned view and must not move.
-    #[inline]
-    pub unsafe fn tuple_ref<'a>(self) -> Option<TupleRef<'a>> {
-        let h = self.header()?;
-        if h & 63 != ARITY {
-            return None;
-        }
-        let len = (h >> 6) as usize;
-        // SAFETY: Header arity describes this live allocation; caller holds heap stable.
-        let elements = unsafe { std::slice::from_raw_parts(self.raw_ptr().add(1), len) };
-        Some(TupleRef { elements })
-    }
-    /// The cons cell's head and tail.
-    ///
-    /// # Safety
-    /// The heap must remain live and unmoved.
-    #[inline]
-    pub unsafe fn cons_ref(self) -> Option<(Term, Term)> {
-        // A list pointer denotes two initialized words on a live heap (the caller's contract).
-        raw::Cons::try_from(self).ok().map(raw::Cons::pair)
     }
     // Port of erts/emulator/beam/erl_term.h:199,219 (_unchecked_make_boxed,
     // _unchecked_make_list), OTP-29.1.1. The untagged word address is aligned.
@@ -707,7 +658,7 @@ impl Term {
 
 /// A borrowed tuple element array.
 pub struct TupleRef<'a> {
-    elements: &'a [u64],
+    pub(crate) elements: &'a [u64],
 }
 impl<'a> TupleRef<'a> {
     /// The element words, for scans that borrow past this view.

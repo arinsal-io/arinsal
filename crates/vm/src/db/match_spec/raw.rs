@@ -5,7 +5,7 @@ use super::MatchProg;
 use arinsal_alloc::ethread::ethr_install_exit_handler;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_spec::erl_bif_table::Bif;
-use arinsal_term::{MagicBin, ProcessHeap, Term};
+use arinsal_term::{HeapAlloc, HeapFactory, MagicBin, ProcessHeap, Term};
 use arinsal_thr_progress::InitOnceStatic;
 use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 use std::mem::MaybeUninit;
@@ -97,6 +97,65 @@ pub(super) fn terms<'a>(pointer: *const u64, n: usize) -> &'a [Term] {
 pub(super) fn reverse_terms(pointer: *mut u64, n: usize) {
     // SAFETY: the DMC stack analysis reserves each live range before it is emitted.
     unsafe { std::slice::from_raw_parts_mut(pointer.cast::<Term>(), n).reverse() };
+}
+
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match: matchMkHashMap), OTP-29.1.1.
+pub(super) fn match_mk_hashmap(heap: &mut ProcessHeap, pairs: &[[Term; 2]]) -> Term {
+    let leaves = heap.alloc_halloc(2 * pairs.len()).cast::<[Term; 2]>();
+    let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
+    // SAFETY: the live PAM arguments and the HAlloc block are disjoint. The committed
+    // leaf words stay live while the factory allocates the map nodes.
+    let leaves = unsafe {
+        ptr::copy_nonoverlapping(pairs.as_ptr(), leaves, pairs.len());
+        std::slice::from_raw_parts(leaves, pairs.len())
+    };
+    let mut factory = HeapFactory::proc_init(heap);
+    let mut block = factory.open(heap);
+    // SAFETY: these leaf conses are now on build_proc's heap (or an attached fragment).
+    let map = unsafe { arinsal_term::raw::hashmap_from_array(leaves, &mut block, &mut random) };
+    factory.park(block);
+    factory.close(heap);
+
+    let n = arinsal_maps::size(map).expect("constructed hashmap");
+    if n > 32 {
+        return map;
+    }
+
+    // Duplicate keys can bring the result below MAP_SMALL_MAP_LIMIT.
+    let key_words = n + usize::from(n != 0);
+    let mut factory = HeapFactory::proc_init(heap);
+    let mut block = factory.open(heap);
+    let hp = block.alloc_halloc(key_words + 3 + n);
+    let flatmap = hp.wrapping_add(key_words);
+    let keys = if n == 0 {
+        arinsal_term::global_empty_tuple()
+    } else {
+        boxed_term(hp)
+    };
+    // SAFETY: the factory reserved the tuple, flatmap header and values as one block.
+    // The iterator reads the live hashmap and yields exactly n pairs.
+    unsafe {
+        if n != 0 {
+            hp.write((n as u64) << 6);
+        }
+        // MAP_HEADER_FLATMAP, erl_map.h.
+        flatmap.write(0x12c);
+        flatmap.add(1).write(n as u64);
+        flatmap.add(2).write(keys.word());
+        for (i, (key, value)) in arinsal_term::hashmap_pairs(map)
+            .expect("constructed hashmap")
+            .enumerate()
+        {
+            hp.add(1 + i).write(key.word());
+            flatmap.add(3 + i).write(value.word());
+        }
+    }
+    let flatmap = boxed_term(flatmap);
+    let unique = arinsal_term::raw::validate_and_sort_flatmap(flatmap);
+    debug_assert!(unique);
+    factory.park(block);
+    factory.close(heap);
+    flatmap
 }
 
 /// Form the boxed term used by `make_boxed(ep)` after `matchMap`.

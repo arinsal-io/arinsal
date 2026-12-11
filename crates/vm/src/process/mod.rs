@@ -1,7 +1,7 @@
 //! Scheduler adapter and message envelopes for BEAM processes.
 
 use crate::{Config, Event, Pid, Scheduler, Signal};
-use crate::{Process, Vm, VmError};
+use crate::{Process, Vm};
 
 /// erts' `Process *c_p`: the running VM process, with whole-struct provenance.
 // Port of erts/emulator/beam/erl_process.h (`Process *c_p`), OTP-29.1.1.

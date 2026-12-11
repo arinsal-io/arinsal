@@ -36,13 +36,13 @@ fn size_object_estack_growth_matches_erts() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut source = VecHeap::new();
     let mut builder = TermBuilder::new(&mut source);
-    let head = builder.tuple(&[Term::small(7).unwrap()]).unwrap();
-    let tail = builder.tuple(&[Term::small(8).unwrap()]).unwrap();
+    let head = builder.tuple(&[Term::small(7).unwrap()]);
+    let tail = builder.tuple(&[Term::small(8).unwrap()]);
     let leaf = builder.cons(head, tail);
 
     let mut sizes = std::str::from_utf8(&output.stdout).unwrap().lines();
     for width in [0, 1, 17, 18, 257, 258] {
-        let term = builder.tuple(&vec![leaf; width]).unwrap();
+        let term = builder.tuple(&vec![leaf; width]);
         let expected = sizes.next().unwrap().parse::<usize>().unwrap();
         similar_asserts::assert_eq!(size_object(term), expected, "tuple width {width}");
 

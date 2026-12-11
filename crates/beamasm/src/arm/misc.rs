@@ -199,13 +199,12 @@ fn emit_apply_fun(asm: &mut BeamModuleAssembler, tail: bool) {
     asm.code.cbz(Gpr::x(0), unpacked);
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:300-316 (emit_apply_fun_shared,
     // `raise_error`: `ARG4 = &apply_mfa`), OTP-29.1.1.
-    static APPLY2_MFA: std::sync::OnceLock<crate::bif::ErtsCodeMfa> = std::sync::OnceLock::new();
-    let mfa = APPLY2_MFA.get_or_init(|| crate::bif::ErtsCodeMfa {
+    static APPLY2_MFA: crate::bif::ErtsCodeMfa = crate::bif::ErtsCodeMfa {
         module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
         function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
         arity: 2,
-    });
-    asm.branch_error_with_mfa(std::ptr::from_ref(mfa) as usize);
+    };
+    asm.branch_error_with_mfa(std::ptr::from_ref(&APPLY2_MFA) as usize);
     asm.code.bind(unpacked);
     asm.emit_dynamic_fun_call(tail, 0);
 }

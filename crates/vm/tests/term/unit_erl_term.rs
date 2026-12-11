@@ -10,7 +10,7 @@ fn tuple_accessors_read_tuple_words_and_reject_other_shapes() {
     let mut heap = VecHeap::new();
     let first = Term::small(17).unwrap();
     let second = Term::small(29).unwrap();
-    let tuple = TermBuilder::new(&mut heap).tuple(&[first, second]).unwrap();
+    let tuple = TermBuilder::new(&mut heap).tuple2(first, second);
 
     assert_eq!(tuple_arity(tuple), Some(2));
     assert_eq!(tuple_element(tuple, 1), Some(second));

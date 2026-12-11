@@ -151,9 +151,7 @@ fn make_list(p: &mut crate::CP<'_>, values: impl IntoIterator<Item = Term>) -> T
 
 fn make_tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap)
-        .tuple(values)
-        .expect("a fixed-arity tuple fits the heap")
+    TermBuilder::new(&mut heap).tuple(values)
 }
 
 /// `erts_internal:trace_session_create/3`.

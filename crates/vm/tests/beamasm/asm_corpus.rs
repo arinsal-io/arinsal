@@ -220,7 +220,7 @@ fn beamasm_compile_time_per_module() {
                 .functions()
                 .iter()
                 .map(|&label| {
-                    let ci = arinsal_beamjit::beamasm_get_code(ba, label).expect("function label");
+                    let ci = arinsal_beamjit::beamasm_get_code(ba, label);
                     (label, ci - base)
                 })
                 .collect();

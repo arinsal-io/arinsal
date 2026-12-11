@@ -2,13 +2,13 @@
 //! Selective receive state owned by the running process: the receive marker block and the
 //! save pointer operations of the message queue.
 
+use crate::Process;
 use crate::proc_create::raw::ErtsPSD;
 use crate::process::{MessageNode, MessageNodePtr, MessageQueue, SaveField};
 use crate::{
     Event, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END, RECV_MARKER_TYPE_RECV,
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
-use crate::{Process, VmError};
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 use arinsal_term::{Term, TermBuilder};
@@ -701,21 +701,21 @@ impl crate::CP<'_> {
     /// caller fetched the outer queue first.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2226 (erts_msgq_recv_marker_insert)
     // and erl_proc_sig_queue.c:4366 (erts_msgq_recv_marker_create_insert), OTP-29.1.1.
-    pub(crate) fn reserve_receive_marker(&mut self) -> Result<Term, VmError> {
+    pub(crate) fn reserve_receive_marker(&mut self) -> Term {
         let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
         if self.process().sig_cont().is_empty() && self.msgq().is_empty() {
-            return Ok(undefined);
+            return undefined;
         }
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:4084 (recv_marker_uniq), OTP-29.1.1.
         let id = arinsal_term::MIN_SMALL.wrapping_add(self.heap_mut().abi.uniq);
         let Some(ix) = self.recv_marker_alloc() else {
-            return Ok(undefined);
+            return undefined;
         };
         let id_term = TermBuilder::new(self.heap_mut()).int_from_i64(id);
         self.heap_mut().abi.uniq = self.heap_mut().abi.uniq.wrapping_add(1);
         self.recv_marker_block_mut().expect("allocated").refs[ix] = id_term;
         self.recv_marker_insert(ix, false);
-        Ok(id_term)
+        id_term
     }
 
     /// Insert a marker into the middle queue that sets the save pointer when it enters the
@@ -861,13 +861,7 @@ impl crate::CP<'_> {
 pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::ProcessHeader) -> u64 {
     let p = &mut crate::CP::bif_p(header);
     crate::proc_create::raw::fetch_signals(p);
-    match p.reserve_receive_marker() {
-        Ok(marker) => crate::native_hooks::raw(marker),
-        Err(_) => {
-            p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-            0
-        }
-    }
+    crate::native_hooks::raw(p.reserve_receive_marker())
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerInsertFn =
     erts_msgq_recv_marker_insert;
@@ -962,12 +956,12 @@ mod tests {
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
         let mut process = crate::boot::test_empty_process();
         similar_asserts::assert_eq!(
-            process.c_p().reserve_receive_marker().unwrap(),
+            process.c_p().reserve_receive_marker(),
             Term::atom(arinsal_term::atoms::UNDEFINED)
         );
         assert!(process.heap.abi.sig_qs.recv_mrk_blk.is_null());
         process.msgq().push_back_term(Term::small(7).unwrap());
-        let first = process.c_p().reserve_receive_marker().unwrap();
+        let first = process.c_p().reserve_receive_marker();
         similar_asserts::assert_eq!(first, Term::small(arinsal_term::MIN_SMALL).unwrap());
         let block = process.recv_marker_block().unwrap();
         similar_asserts::assert_eq!(
@@ -977,10 +971,7 @@ mod tests {
         process.c_p().remove_message();
         assert!(process.heap.abi.sig_qs.recv_mrk_blk.is_null());
         process.msgq().push_back_term(Term::small(8).unwrap());
-        similar_asserts::assert_eq!(
-            first == process.c_p().reserve_receive_marker().unwrap(),
-            false
-        );
+        similar_asserts::assert_eq!(first == process.c_p().reserve_receive_marker(), false);
     }
 
     #[test]
@@ -988,7 +979,7 @@ mod tests {
         let mut process = crate::boot::test_empty_process();
         process.msgq().push_back_term(Term::small(7).unwrap());
         process.heap.abi.uniq = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
-        let marker = process.c_p().reserve_receive_marker().unwrap();
+        let marker = process.c_p().reserve_receive_marker();
         similar_asserts::assert_eq!(marker.as_small(), None);
         similar_asserts::assert_eq!(
             arinsal_term::raw::bignum_to_i128(marker).and_then(|value| i64::try_from(value).ok()),
@@ -1006,7 +997,7 @@ mod tests {
         // matches the marker's ref by its words, wherever the copy lives.
         let mut process = crate::boot::test_empty_process();
         process.msgq().push_back_term(Term::small(1).unwrap());
-        let marker = process.c_p().reserve_receive_marker().unwrap();
+        let marker = process.c_p().reserve_receive_marker();
         let reference = crate::signals::reference(&mut process.c_p(), 7);
         let other = crate::signals::reference(&mut process.c_p(), 8);
         let copy = {
@@ -1033,7 +1024,7 @@ mod tests {
         let mut process = crate::boot::test_empty_process();
         for i in 0..100_000 {
             process.msgq().push_back_term(Term::small(i).unwrap());
-            let marker = process.c_p().reserve_receive_marker().unwrap();
+            let marker = process.c_p().reserve_receive_marker();
             // Bound to a non-reference: the marker is unused and reused first.
             process
                 .c_p()

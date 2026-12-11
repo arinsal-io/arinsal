@@ -6,7 +6,7 @@ use super::dmc;
 use super::raw::ErtsMatchPseudoProcess;
 use super::{bool_term, float_bits, is_float_term};
 use super::{cons, tuple_view};
-use crate::db::{EtsError, StoredTerm};
+use crate::db::StoredTerm;
 use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, copy_term, exact_eq};
 
 /// `am_EXIT`, the result of a failed guard BIF under `catch`. `EXIT_2` is the atom `EXIT`;
@@ -16,8 +16,8 @@ const fn exit_atom() -> Term {
 }
 
 /// `dpm_array_to_list`.
-fn array_to_list(array: &[Term], heap: &mut ProcessHeap) -> Result<Term, EtsError> {
-    Ok(TermBuilder::new(heap).list_from_slice(array))
+fn array_to_list(array: &[Term], heap: &mut ProcessHeap) -> Term {
+    TermBuilder::new(heap).list_from_slice(array)
 }
 
 /// Result of a successful run.
@@ -72,7 +72,7 @@ pub(super) fn db_prog_match(
     (term, dbterm): (Term, Option<&StoredTerm>),
     array: &[Term],
     in_flags: u32,
-) -> Result<Option<Outcome>, EtsError> {
+) -> Option<Outcome> {
     debug_assert!(c_p.is_some() || in_flags & ERTS_PAM_COPY_RESULT == 0);
     let esdp = crate::sched_data_key::erts_get_scheduler_data_ref();
     let current_scheduled = esdp.and_then(crate::ErtsSchedulerData::current_process);
@@ -94,8 +94,7 @@ pub(super) fn db_prog_match(
     outcome
 }
 
-/// The instruction loop of [`db_prog_match`], apart so that the error returns of the Rust
-/// operations leave `esdp->current_process` to the caller to restore.
+/// The instruction loop of [`db_prog_match`], which restores `esdp->current_process`.
 #[allow(clippy::too_many_arguments)] // The arguments of erts db_prog_match.
 #[inline(always)]
 fn run_program(
@@ -110,7 +109,7 @@ fn run_program(
     (term, dbterm): (Term, Option<&StoredTerm>),
     array: &[Term],
     in_flags: u32,
-) -> Result<Option<Outcome>, EtsError> {
+) -> Option<Outcome> {
     let arity = array.len();
     let copy_result = in_flags & ERTS_PAM_COPY_RESULT != 0;
     let (heap, mut variables, stack_base) = mpsp.parts(num_bindings);
@@ -216,7 +215,7 @@ fn run_program(
                 }
                 dmc::MATCH_ARRAY_BIND => {
                     let n = operand!() as usize;
-                    variables.write(n, array_to_list(array, build_proc!())?)
+                    variables.write(n, array_to_list(array, build_proc!()))
                 }
                 dmc::MATCH_TUPLE => {
                     let n = operand!() as usize;
@@ -258,7 +257,7 @@ fn run_program(
                     let n = operand!() as usize;
                     let value = deref!();
                     if value.classify() != TermKind::Map
-                        || arinsal_maps::size(value).map_err(|_| EtsError::BadArg)? < n
+                        || arinsal_maps::size(value).expect("live map term") < n
                     {
                         fail!();
                     }
@@ -268,7 +267,7 @@ fn run_program(
                     let n = operand!() as usize;
                     let value = deref!();
                     if value.classify() != TermKind::Map
-                        || arinsal_maps::size(value).map_err(|_| EtsError::BadArg)? < n
+                        || arinsal_maps::size(value).expect("live map term") < n
                     {
                         fail!();
                     }
@@ -278,7 +277,7 @@ fn run_program(
                 dmc::MATCH_KEY => {
                     let key = super::raw::term(operand!());
                     let map = super::raw::boxed_term(ep);
-                    match arinsal_maps::get_ptr(map, key).map_err(|_| EtsError::BadArg)? {
+                    match arinsal_maps::get_ptr(map, key).expect("matchMap validated the map") {
                         Some(value) => {
                             push_sp!(ep);
                             ep = value;
@@ -336,7 +335,8 @@ fn run_program(
                 dmc::MATCH_EQ_FLOAT => {
                     let bits = operand!();
                     let value = deref!();
-                    if !is_float_term(value) || float_bits(value)? != bits {
+                    if !is_float_term(value) || float_bits(value).expect("live float term") != bits
+                    {
                         fail!();
                     }
                     ep = ep.wrapping_add(1);
@@ -373,44 +373,25 @@ fn run_program(
                     let base_esp = esp.wrapping_sub(n);
                     super::raw::reverse_terms(base_esp, n);
                     let tuple =
-                        TermBuilder::new(build_proc!()).tuple(super::raw::terms(base_esp, n))?;
+                        TermBuilder::new(build_proc!()).tuple(super::raw::terms(base_esp, n));
                     esp = base_esp;
                     push_esp!(tuple);
                 }
                 dmc::MATCH_MK_FLATMAP => {
                     let n = operand!() as usize;
                     let keys_term = pop!();
-                    let Some(keys) = tuple_view(keys_term) else {
-                        fail!()
-                    };
                     let base_esp = esp.wrapping_sub(n);
                     super::raw::reverse_terms(base_esp, n);
-                    for index in 0..n {
-                        if keys.get(index).is_none() {
-                            fail!();
-                        }
-                    }
                     let map = TermBuilder::new(build_proc!())
-                        .flatmap_with_key_tuple_usort(keys_term, super::raw::terms(base_esp, n))?;
+                        .flatmap_with_key_tuple_usort(keys_term, super::raw::terms(base_esp, n));
                     esp = base_esp;
                     push_esp!(map);
                 }
                 dmc::MATCH_MK_HASHMAP => {
                     let n = operand!() as usize;
-                    let base_esp = esp.wrapping_sub(2 * n);
-                    let pairs: Vec<(Term, Term)> = super::raw::terms(base_esp, 2 * n)
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|[key, value]| (*key, *value))
-                        .collect();
-                    esp = base_esp;
-                    let mut random =
-                        || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-                    push_esp!(
-                        TermBuilder::new(build_proc!())
-                            .flatmap_from_pairs_with_random(&pairs, &mut random)?
-                    );
+                    esp = esp.wrapping_sub(2 * n);
+                    let pairs = super::raw::terms(esp, 2 * n).as_chunks::<2>().0;
+                    push_esp!(super::raw::match_mk_hashmap(build_proc!(), pairs));
                 }
                 dmc::MATCH_CALL0 => {
                     let bif = super::raw::guard_entry(operand!());
@@ -484,7 +465,7 @@ fn run_program(
                     }
                 }
                 dmc::MATCH_PUSH_ARRAY_AS_LIST | dmc::MATCH_PUSH_ARRAY_AS_LIST_U => {
-                    push_esp!(array_to_list(array, build_proc!())?);
+                    push_esp!(array_to_list(array, build_proc!()));
                 }
                 dmc::MATCH_TRUE => {
                     if pop!() != true_term {
@@ -738,10 +719,10 @@ fn run_program(
             }
         };
         if success {
-            return Ok(Some(Outcome {
+            return Some(Outcome {
                 value: ret,
                 return_flags,
-            }));
+            });
         }
         if fail_label >= 0 {
             // We failed during a "TryMeElse": restart with the next match program, after
@@ -752,6 +733,6 @@ fn run_program(
             start = fail_label as usize;
             continue 'restart;
         }
-        return Ok(None);
+        return None;
     }
 }

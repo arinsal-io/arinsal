@@ -326,18 +326,15 @@ fn seq_trace_output_generic(
     let msg = if exitfrom == Term::NIL {
         msg
     } else {
-        hp.tuple(&[Term::atom(atoms::EXIT_2), exitfrom, msg])
-            .expect("a 3-tuple fits the local heap")
+        hp.tuple3(Term::atom(atoms::EXIT_2), exitfrom, msg)
     };
-    let mess = hp
-        .tuple(&[
-            type_atom,
-            lastcnt_serial,
-            t_elem(token, T_SENDER),
-            receiver,
-            msg,
-        ])
-        .expect("a 5-tuple fits the local heap");
+    let mess = hp.tuple5(
+        type_atom,
+        lastcnt_serial,
+        t_elem(token, T_SENDER),
+        receiver,
+        msg,
+    );
     let mut seq_tracer_flags = 0;
     for (seq_flag, trace_flag) in [
         (TIMESTAMP, crate::trace::TIMESTAMP),
@@ -368,9 +365,7 @@ fn new_seq_trace_token(p: &mut crate::CP<'_>, pid: Pid, ensure_new_heap: bool) -
         let lastcnt = make_small(p.heap().abi.seq_trace_lastcnt);
         let zero = make_small(0);
         let from = pid.to_term().expect("a local process has an internal pid");
-        TermBuilder::new(p.heap_mut())
-            .tuple(&[zero, zero, zero, from, lastcnt])
-            .expect("a token tuple fits HAlloc")
+        TermBuilder::new(p.heap_mut()).tuple5(zero, zero, zero, from, lastcnt)
     } else if ensure_new_heap {
         let address = (token.tagged_word() & !3) as usize;
         let young =
@@ -379,9 +374,7 @@ fn new_seq_trace_token(p: &mut crate::CP<'_>, pid: Pid, ensure_new_heap: bool) -
             token
         } else {
             let elements: [Term; T_ARITY] = std::array::from_fn(|index| t_elem(token, index));
-            TermBuilder::new(p.heap_mut())
-                .tuple(&elements)
-                .expect("a token tuple fits HAlloc")
+            TermBuilder::new(p.heap_mut()).tuple(&elements)
         }
     } else {
         token
@@ -453,8 +446,7 @@ pub(crate) fn erts_seq_trace(
             let token = new_seq_trace_token(p, pid, false);
             if build_result {
                 old_value = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                    .tuple(&[t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL)])
-                    .expect("HAlloc does not fail");
+                    .tuple2(t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL));
             }
             let tuple = t_tuple(token);
             tuple.set(T_LASTCNT, lastcnt);
@@ -519,18 +511,11 @@ pub(crate) fn info(p: &mut crate::CP<'_>, component: Term) -> Term {
     } else if name == "label" {
         t_elem(token, T_LABEL)
     } else if name == "serial" {
-        let Ok(serial) = TermBuilder::new(p.heap_mut())
-            .tuple(&[t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL)])
-        else {
-            return erts_bif_prep_error(p, exc::EXC_UNDEF);
-        };
-        serial
+        TermBuilder::new(p.heap_mut()).tuple2(t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL))
     } else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    TermBuilder::new(p.heap_mut())
-        .tuple(&[component, value])
-        .unwrap_or_else(|_| erts_bif_prep_error(p, exc::EXC_UNDEF))
+    TermBuilder::new(p.heap_mut()).tuple2(component, value)
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:3229-3258 (seq_trace_print), OTP-29.1.1.

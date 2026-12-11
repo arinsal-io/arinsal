@@ -13,21 +13,23 @@ fn call_nif_stub_layout() {
         BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_ASM_NFUNC_SIZE, FUNC_INFO_BYTES, NIF_STUB_CODE_BYTES,
     };
     use arinsal_beamasm::module::beamasm_emit_call_nif;
-    let mut buf = [0u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES];
-    beamasm_emit_call_nif(
-        (0x11, 0x22, 3),
-        0xaaaa_0000,
-        0xbbbb_0000,
-        0xcccc_0000,
-        ga(),
-        &mut buf,
+    use arinsal_term::{Term, atoms};
+    let mfa = (
+        Term::atom(atoms::ERLANG).word(),
+        Term::atom(atoms::APPLY).word(),
+        3,
     );
+    let mut buf = [0u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES];
+    beamasm_emit_call_nif(mfa, 0xaaaa_0000, 0xbbbb_0000, 0xcccc_0000, ga(), &mut buf);
     let word = |offset: usize| u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
     let insn = |offset: usize| u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
     // ErtsCodeInfo: flag word clear, MFA at 16/24/32.
     assert_eq!(insn(0), 0xF1F0);
     assert_eq!(insn(4), 0);
-    assert_eq!((word(16), word(24), word(32)), (0x11, 0x22, 3));
+    assert_eq!(
+        (word(16), word(24), word(32)),
+        (mfa.0, mfa.1, u64::from(mfa.2))
+    );
     let code = FUNC_INFO_BYTES;
     // Trampoline: `str x30, [x20, #-8]!`, `b next`, `udf #0xB1F`.
     assert_eq!(insn(code + 4), 0x1400_0002);

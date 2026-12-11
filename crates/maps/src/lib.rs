@@ -220,7 +220,7 @@ fn flat<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
 /// The empty flatmap, sharing the static empty key tuple.
 fn empty_flatmap<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
     // Port of erts/emulator/beam/erl_map.c:379-383 (ERTS_GLOBAL_LIT_EMPTY_TUPLE keys), OTP-29.1.1.
-    let (slice, ptr) = merge::produce(heap, 3);
+    let (slice, ptr) = raw::produce(heap, 3);
     slice[0].write(MAP_HEADER_FLATMAP);
     slice[1].write(0);
     slice[2].write(bits(arinsal_term::global_empty_tuple()));
@@ -692,7 +692,7 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
     }
     let tuple_words = if n == 1 { 0 } else { n };
     let need_words = tuple_words + FLATMAP_HEADER_WORDS + n - 1;
-    let (output, start) = merge::produce(heap, need_words);
+    let (output, start) = raw::produce(heap, need_words);
     let (tuple, rest) = output.split_at_mut(tuple_words);
     let (header, values) = rest.split_at_mut(FLATMAP_HEADER_WORDS);
     if n > 1 {
@@ -770,7 +770,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
     let n = ks.len();
     if list_mode {
         let need_words = 5 * n;
-        let (output, start) = merge::produce(heap, need_words);
+        let (output, start) = raw::produce(heap, need_words);
         let mut at = start;
         let mut res = acc;
         let pairs = ks.iter().rev().zip(vs.iter().rev());
@@ -786,7 +786,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
         res
     } else {
         let need_words = 4 * n;
-        let (output, start) = merge::produce(heap, need_words);
+        let (output, start) = raw::produce(heap, need_words);
         let mut at = start;
         let mut res = NONE;
         let pairs = ks.iter().rev().zip(vs.iter().rev());

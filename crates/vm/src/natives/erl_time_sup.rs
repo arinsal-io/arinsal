@@ -68,15 +68,13 @@ fn send_time_offset_changed_notifications(new_offset: erl_time_sup::ErtsMonotoni
                 arinsal_term::copy_struct(info.ref_term(), &mut frag, info.ref_words_len());
             let mut builder = TermBuilder::new(&mut frag);
             let offset_term = builder.int_from_i128(ext_offset);
-            let message = builder
-                .tuple(&[
-                    Term::atom(arinsal_term::atoms::CHANGE),
-                    ref_copy,
-                    Term::atom(arinsal_term::atoms::TIME_OFFSET),
-                    from,
-                    offset_term,
-                ])
-                .expect("time_offset notification fragment fits 5-tuple");
+            let message = builder.tuple(&[
+                Term::atom(arinsal_term::atoms::CHANGE),
+                ref_copy,
+                Term::atom(arinsal_term::atoms::TIME_OFFSET),
+                from,
+                offset_term,
+            ]);
             (ref_copy, message)
         };
         node.payload = crate::Signal::PersistentMonitorMessage {

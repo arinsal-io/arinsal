@@ -130,7 +130,7 @@ impl DmcErrInfo {
                 .map(|&byte| Term::small(i64::from(byte)).ok_or(EtsError::BadArg))
                 .collect::<Result<Vec<_>, _>>()?;
             let text = builder.list_from_iter(chars);
-            entries.push(builder.tuple(&[Term::atom(arinsal_term::atoms::ERROR), text])?);
+            entries.push(builder.tuple2(Term::atom(arinsal_term::atoms::ERROR), text));
         }
         for entry in entries.into_iter().rev() {
             list = builder.cons(entry, list);
@@ -419,7 +419,7 @@ fn const_value(term: Term, heap: &mut VecHeap) -> DmcResult<Term> {
                 for element in inner {
                     values.push(const_value(element, heap)?);
                 }
-                return Ok(TermBuilder::new(heap).tuple(&values)?);
+                return Ok(TermBuilder::new(heap).tuple(&values));
             }
             if items.len() == 2 && atom_is(items[0], "const") {
                 return Ok(items[1]);
@@ -584,7 +584,7 @@ impl Dmc<'_> {
         for &element in elements {
             values.push(const_value(element, self.heap)?);
         }
-        let tuple = TermBuilder::new(self.heap).tuple(&values)?;
+        let tuple = TermBuilder::new(self.heap).tuple(&values);
         self.emit_term(MATCH_PUSH_C, tuple);
         self.stack_used += 1;
         self.bump_need();
@@ -1468,7 +1468,7 @@ fn match_compact(
                 for element in tuple_items(term) {
                     values.push(rewrite(element, map, heap)?);
                 }
-                TermBuilder::new(heap).tuple(&values)?
+                TermBuilder::new(heap).tuple(&values)
             }
             TermKind::Map => {
                 let mut pairs = Vec::new();

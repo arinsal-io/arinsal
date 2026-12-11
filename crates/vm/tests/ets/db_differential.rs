@@ -480,16 +480,14 @@ fn trace_operations_are_validated_and_run_on_c_p() {
         };
         let mut process = arinsal_vm::nif_test_support::new_test_process();
         let mut return_flags = 0;
-        let result = program
-            .run_trace(
-                &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
-                &[Term::small(1).unwrap()],
-                0,
-                &mut return_flags,
-            )
-            .unwrap();
-        assert_eq!(return_flags, expected_flags, "{name}");
-        assert_eq!(result, Some(expected), "{name}");
+        let result = program.run_trace(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+            &[Term::small(1).unwrap()],
+            0,
+            &mut return_flags,
+        );
+        similar_asserts::assert_eq!(return_flags, expected_flags, "{name}");
+        similar_asserts::assert_eq!(result, expected, "{name}");
     }
 }
 

@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::Term;
 use crate::heap::TermBuilder;
 use crate::index_table::{
-    HashEntry, HashFunctions, IndexEntry, IndexSlot, IndexTable, alloc_entry, init_entry,
+    HashEntry, HashFunctions, IndexEntry, IndexSlot, IndexTable, alloc_entry,
 };
 use arinsal_alloc::typed::ErtsAlcType;
+
+mod raw;
 
 /// Stable atom index. Its value matches the OTP preloaded atom order at startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -106,15 +108,6 @@ impl IndexEntry for AtomRec {
 }
 
 impl AtomRec {
-    /// Port of atom.c:107 (erts_atom_get_name): the UTF-8 bytes inside `u.bin`.
-    #[inline(always)]
-    fn name(&self) -> &str {
-        let bytes = crate::raw::atom_literal_bytes(self.bin, self.len as usize);
-        // SAFETY: `atom_alloc` stored only text that passed `analyze_utf8` (or ASCII, or Latin-1
-        // converted to UTF-8), and the literal binary is immutable.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
-    }
-
     #[inline(always)]
     fn hvalue(&self) -> u64 {
         self.slot.hvalue()
@@ -149,18 +142,16 @@ impl HashFunctions for AtomFns {
 
     fn alloc(&self, tmpl: &AtomTemplate<'_>) -> *mut AtomRec {
         // Port of atom.c:130 (atom_alloc).
-        let obj = alloc_entry::<AtomRec>(ErtsAlcType::ATOM);
-        let bin = literal_atom(tmpl.name);
-        init_entry(
-            obj,
+        let obj = alloc_entry(ErtsAlcType::ATOM, || {
+            let bin = literal_atom(tmpl.name);
             AtomRec {
                 slot: IndexSlot::new(),
                 len: tmpl.name.len() as u16,
                 latin1_chars: tmpl.latin1_chars,
                 ord0: ord0_of(tmpl.name),
                 bin,
-            },
-        );
+            }
+        });
         self.atom_space
             .fetch_add(tmpl.name.len() as u64, Ordering::Relaxed);
         obj

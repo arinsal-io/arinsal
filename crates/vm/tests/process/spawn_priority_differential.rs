@@ -5,7 +5,7 @@ const MODULE: &str = "spawn_priority_diff";
 const SOURCE: &str = r#"
 -module(spawn_priority_diff).
 -behaviour(gen_server).
--export([run/0, run_queue_pick/0, init/1, handle_call/3, handle_cast/2,
+-export([run/0, run_queue_pick/0, process_limit/0, init/1, handle_call/3, handle_cast/2,
          handle_info/2, terminate/2, code_change/3]).
 
 run() ->
@@ -38,6 +38,26 @@ run_queue_pick() ->
                              {low_second, low}, {normal_second, normal},
                              {high, high}, {max, max}]],
     [receive {ran, Name} -> Name end || _ <- lists:seq(1, 6)].
+
+process_limit() ->
+    Hold = fun() -> receive stop -> ok end end,
+    [First | Rest] = fill_process_table(Hold, []),
+    Sync = try spawn_monitor(Hold) of
+        _ -> unexpected_success
+    catch error:Reason -> Reason end,
+    Request = spawn_request(Hold),
+    Async = receive {spawn_reply, Request, Status, Result} -> {Status, Result} end,
+    Ref = monitor(process, First),
+    First ! stop,
+    receive {'DOWN', Ref, process, First, normal} -> ok end,
+    Replacement = spawn(Hold),
+    [Pid ! stop || Pid <- [Replacement | Rest]],
+    {Sync, Async, is_pid(Replacement)}.
+
+fill_process_table(Hold, Pids) ->
+    try spawn(Hold) of
+        Pid -> fill_process_table(Hold, [Pid | Pids])
+    catch error:system_limit -> Pids end.
 
 init(State) -> {ok, State}.
 handle_call(_Request, _From, State) -> {reply, ok, State}.
@@ -93,6 +113,30 @@ fn run_queue_pick_matches_erts_for_max_high_normal_and_low() {
             .collect(),
             tail: Box::new(OwnedTerm::Nil),
         })
+    );
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn spawn_system_limit_matches_erts_until_a_process_slot_is_freed() {
+    let reference = RefErl::start_with_erl_args(&["+S", "2:2", "+P", "1024"]).unwrap();
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let expected = reference.call(MODULE, "process_limit", &[]);
+
+    let flags = ["+S", "2:2", "+P", "1024"].map(str::to_owned);
+    let mut vm = crate::common::node_booted_with(&flags);
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(MODULE, "process_limit", &[], 1).unwrap();
+
+    let system_limit = OwnedTerm::atom("system_limit");
+    similar_asserts::assert_eq!(
+        expected,
+        CallResult::Ok(OwnedTerm::Tuple(vec![
+            system_limit.clone(),
+            OwnedTerm::Tuple(vec![OwnedTerm::atom("error"), system_limit]),
+            OwnedTerm::atom("true"),
+        ]))
     );
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

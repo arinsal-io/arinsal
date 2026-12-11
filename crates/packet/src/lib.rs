@@ -277,8 +277,7 @@ impl<A: HeapAlloc + ?Sized> PacketCallbacks for PacketCallbackArgs<'_, A> {
             .binary_from_fn(prefix.len() + data.len(), |bytes| {
                 bytes[..prefix.len()].copy_from_slice(prefix);
                 bytes[prefix.len()..].copy_from_slice(data);
-            })
-            .expect("HAlloc");
+            });
         // {ssl_tls,NIL,ContentType,{Major,Minor},Bin}
         let ver = self
             .builder()

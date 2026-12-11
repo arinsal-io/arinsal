@@ -3,7 +3,7 @@
 //! Port of `erts/emulator/beam/erl_trace.c` and `erl_bif_trace.c` (OTP-29.1.1).
 
 use super::tracer_nif::TracerFuncs;
-use super::{ErtsTraceSession, ErtsTracingEvent};
+use super::{ErtsTraceSession, ErtsTracerOpt, ErtsTracingEvent, PROCS};
 use crate::natives::erl_nif::ModuleNifPtr;
 use crate::trace_bp::OnLoadPattern;
 use arinsal_alloc::ethread::{
@@ -22,6 +22,159 @@ use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Trace a receive operation under the port lock, with no process locks held.
+// Port of erts/emulator/beam/erl_trace.c (trace_port_receive), OTP-29.1.1.
+pub(crate) fn trace_port_receive(
+    port: crate::port::Port,
+    caller: Term,
+    args: super::PortReceive<'_>,
+) {
+    let mut next = port.tracee().with(port, |refs| refs.first_ref);
+    while let Some(pointer) = next {
+        // SAFETY: the port lock protects this ref. Save its successor before an enabled
+        // check can delete the current one.
+        let reference = unsafe { pointer.as_ref() };
+        next = reference.next;
+        if reference.flags() & super::RECEIVE != 0 {
+            trace_port_session_receive(port, reference, caller, args);
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_trace.c (trace_port_session_receive), OTP-29.1.1.
+fn trace_port_session_receive(
+    port: crate::port::Port,
+    reference: &super::TracerRef,
+    caller: Term,
+    args: super::PortReceive<'_>,
+) {
+    use super::PortReceive;
+    use arinsal_term::{heap_bits_size, raw::cons_at, tuple2_at};
+
+    let tracer = reference.tracer.word();
+    let flags = reference.flags();
+    let session = reference.session;
+    let mut tnif = None;
+    match super::is_tracer_ref_enabled(
+        (session.is_alive(), tracer),
+        port.id(),
+        Some(&mut tnif),
+        ErtsTracerOpt::EReceive,
+        atoms::RECEIVE,
+    ) {
+        Some(true) => {}
+        Some(false) => return,
+        None => {
+            if super::may_remove_tracer_ref() {
+                super::change_port_tracer_refs(&port, |refs| {
+                    refs.retain(|reference| reference.session.key() != session.key());
+                });
+            }
+            return;
+        }
+    }
+
+    const REFC_BITS_SIZE: usize = 8;
+    const LOCAL_HEAP_SIZE: usize = 3 + 3 + 3 + heap_bits_size(64 * 8);
+    let mut local_heap = [MaybeUninit::<u64>::uninit(); LOCAL_HEAP_SIZE];
+    let mut hp = local_heap.as_mut_ptr().cast();
+    let mut orig_heap = None;
+    let mut binary = None;
+
+    let message = match args {
+        PortReceive::Close => None,
+        PortReceive::Command(bytes) => {
+            let arg = trace_port_tmp_binary(&mut hp, bytes, &mut binary);
+            Some((atoms::COMMAND, arg))
+        }
+        PortReceive::Indexed(what, index, bytes) => {
+            let binary = trace_port_tmp_binary(&mut hp, bytes, &mut binary);
+            let arg = tuple2_at(hp, Term::make_small(i64::from(index)), binary);
+            hp = hp.wrapping_add(3);
+            Some((what, arg))
+        }
+        PortReceive::Commandv(ev) => {
+            let words = 6 + ev.vsize as usize * (2 + REFC_BITS_SIZE);
+            if words > LOCAL_HEAP_SIZE {
+                let block = AllocBlock::new(ErtsAlcType::TMP, words).unwrap_or_else(|_| {
+                    arinsal_alloc::typed::erts_alloc_enomem(
+                        ErtsAlcType::TMP,
+                        words * size_of::<u64>(),
+                    )
+                });
+                hp = orig_heap.insert(block).as_mut_ptr();
+            }
+            let mut arg = Term::NIL;
+            for (binary, offset, len) in crate::drv::mem::iovec_segments(ev) {
+                let wrapped = arinsal_term::raw::wrap_refc_bitstring_at(
+                    hp,
+                    binary,
+                    binary.bytes_ptr(),
+                    offset * 8,
+                    len * 8,
+                );
+                hp = hp.wrapping_add(REFC_BITS_SIZE);
+                arg = cons_at(hp, wrapped, arg);
+                hp = hp.wrapping_add(2);
+            }
+            Some((atoms::COMMAND, arg))
+        }
+        PortReceive::Connect(pid) => Some((atoms::CONNECT, pid)),
+    };
+    let data = if let Some((what, arg)) = message {
+        let tuple = tuple2_at(hp, Term::atom(what), arg);
+        hp = hp.wrapping_add(3);
+        tuple
+    } else {
+        Term::atom(atoms::CLOSE)
+    };
+    let data = tuple2_at(hp, caller, data);
+    debug_assert!(
+        orig_heap.is_some()
+            || hp.wrapping_add(3)
+                <= local_heap
+                    .as_ptr()
+                    .cast_mut()
+                    .cast::<u64>()
+                    .wrapping_add(LOCAL_HEAP_SIZE)
+    );
+    super::send_to_tracer_nif_raw(
+        None,
+        None,
+        tracer,
+        flags,
+        port.id(),
+        tnif,
+        ErtsTracerOpt::TReceive,
+        Term::atom(atoms::RECEIVE),
+        data,
+        None,
+        Term::atom(atoms::TRUE),
+    );
+}
+
+// Port of erts/emulator/beam/erl_trace.c (trace_port_tmp_binary), OTP-29.1.1.
+fn trace_port_tmp_binary(
+    hp: &mut *mut u64,
+    bytes: &[u8],
+    binary: &mut Option<arinsal_term::RefcBinary>,
+) -> Term {
+    let size = bytes.len() * 8;
+    if bytes.len() <= 64 {
+        // SAFETY: the local trace heap has room for the bitstring and is disjoint from bytes.
+        let result = unsafe { arinsal_term::write_heap_bitstring(*hp, bytes, 0, size) };
+        *hp = hp.wrapping_add(arinsal_term::heap_bits_size(size));
+        return result;
+    }
+
+    let binary = binary.insert(arinsal_term::RefcBinary::new_uninit(bytes.len()));
+    arinsal_term::raw::copy_to_binary_payload(binary.as_ptr().addr(), bytes);
+    let result =
+        arinsal_term::raw::wrap_refc_bitstring_at(*hp, binary.view(), binary.as_ptr(), 0, size);
+    *hp = hp.wrapping_add(8);
+    result
+}
+
 /// Walk the running process's tracer refs under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:704-714 (trace_sched), OTP-29.1.1.
 pub(crate) fn for_each_tracer_ref(
@@ -32,6 +185,57 @@ pub(crate) fn for_each_tracer_ref(
     // traversal to unlink its current ref, or runs a send match-spec trace operation, which
     // changes refs only through the locked tracee writers (erl_db_util.c matchEnableTrace).
     unsafe { tracee.erts_for_each_tracer_ref(remove) }
+}
+
+/// Emit a spawn event, sharing the tracee's MFA tuple across enabled tracers.
+// Port of erts/emulator/beam/erl_trace.c (trace_proc_spawn), OTP-29.1.1.
+#[cold]
+pub(crate) fn trace_proc_spawn(
+    tracee: &mut crate::CP<'_>,
+    what: Atom,
+    other: Term,
+    (module, function, args): (Term, Term, Term),
+) {
+    let id = tracee.process().pid().into();
+    let mut mfa = None;
+    // SAFETY: the tracee's MAIN lock protects its ref list throughout the traversal.
+    let mut next = unsafe { tracee.process().tracee().read(|refs| refs.first_ref) };
+    while let Some(pointer) = next {
+        // SAFETY: MAIN retains this ref, and a spawn event cannot unlink the tracer refs.
+        let reference = unsafe { pointer.as_ref() };
+        next = reference.next;
+        let flags = reference.flags();
+        if flags & PROCS == 0 {
+            continue;
+        }
+        let tracer = reference.tracer.word();
+        let mut tnif = None;
+        if super::is_tracer_ref_enabled(
+            (reference.session.is_alive(), tracer),
+            id,
+            Some(&mut tnif),
+            ErtsTracerOpt::EProcs,
+            what,
+        ) == Some(true)
+        {
+            let mfa = *mfa.get_or_insert_with(|| {
+                arinsal_term::TermBuilder::new(tracee.heap_mut()).tuple3(module, function, args)
+            });
+            super::send_to_tracer_nif_raw(
+                None,
+                Some(tracee.process()),
+                tracer,
+                flags,
+                id,
+                tnif,
+                ErtsTracerOpt::TProcs,
+                Term::atom(what),
+                other,
+                Some(mfa),
+                Term::atom(atoms::TRUE),
+            );
+        }
+    }
 }
 
 /// The current MFA tuple built by `trace_sched_session` under MAIN.

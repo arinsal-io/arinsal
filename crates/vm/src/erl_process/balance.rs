@@ -1803,7 +1803,7 @@ mod tests {
         let mut argv = ["arinsal", "-S", "4", "-SDcpu", "1", "--"]
             .map(String::from)
             .to_vec();
-        crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
+        crate::erl_init::early_init(&mut argv, pre, &[]);
         let _scheduler = crate::Scheduler::build(
             crate::Config {
                 workers: 4,

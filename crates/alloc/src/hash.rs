@@ -218,11 +218,11 @@ impl Hash {
     // Port of erts/emulator/beam/hash.c (hash_info), OTP-29.1.1.
     pub fn hash_info(&self, to: &mut impl std::io::Write) {
         let hi = self.stats();
-        let _ = writeln!(to, "=hash_table:{}", self.name);
-        let _ = writeln!(to, "size: {}", hi.size);
-        let _ = writeln!(to, "used: {}", hi.used);
-        let _ = writeln!(to, "objs: {}", hi.objs);
-        let _ = writeln!(to, "depth: {}", hi.depth);
+        drop(writeln!(to, "=hash_table:{}", self.name));
+        drop(writeln!(to, "size: {}", hi.size));
+        drop(writeln!(to, "used: {}", hi.used));
+        drop(writeln!(to, "objs: {}", hi.objs));
+        drop(writeln!(to, "depth: {}", hi.depth));
     }
 
     /// Port of hash.c:300 (hash_foreach): `f` on every object.

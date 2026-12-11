@@ -65,7 +65,7 @@ pub(crate) fn send_ets_transfer_message(
         tid,
         caller,
         gift,
-    ])?;
+    ]);
     crate::erts_send_message(
         esdp,
         caller,

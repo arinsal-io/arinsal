@@ -130,12 +130,6 @@ const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, links) == 16);
 const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, lt_monitors) == 24);
 const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, monitors) == 32);
 
-// SAFETY: the fields behind `UnsafeCell` are protected by the process locks or the port lock
-// of the element that owns this header; the rest are atomics.
-unsafe impl Send for ErtsPTabElementCommon {}
-// SAFETY: as Send.
-unsafe impl Sync for ErtsPTabElementCommon {}
-
 /// Bits of identifier data in a local pid or port word.
 // Port of erts/emulator/beam/erl_ptab.h:171 (ERTS_PTAB_ID_DATA_SIZE), OTP-29.1.1.
 pub const PTAB_ID_DATA_SIZE: u32 = 60;

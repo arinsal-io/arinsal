@@ -55,7 +55,7 @@ pub(crate) fn sig_enqueue_trace(sender: &Process, signals: &mut ErtsSignalInQueu
 
 /// One `ErtsTracerRef` linked from a tracee.
 pub struct ErtsTracerRef<Tr, S> {
-    next: Option<NonNull<Self>>,
+    pub(crate) next: Option<NonNull<Self>>,
     /// The trace session referenced by this node.
     pub session: S,
     flags: AtomicU32,
@@ -109,7 +109,7 @@ pub struct TracerRefSnapshot<Tr, S> {
 /// `ErtsTracee.first_ref`, a singly linked list in newest-first order.
 #[repr(transparent)]
 pub struct ErtsTracee<Tr, S> {
-    first_ref: Option<NonNull<ErtsTracerRef<Tr, S>>>,
+    pub(crate) first_ref: Option<NonNull<ErtsTracerRef<Tr, S>>>,
 }
 
 impl<Tr, S> Default for ErtsTracee<Tr, S> {

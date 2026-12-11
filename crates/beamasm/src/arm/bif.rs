@@ -1,7 +1,6 @@
 //! BIF, export, and apply call emission for BeamAsm modules.
 
 use arinsal_a64::enc::{Cond, Gpr};
-use std::sync::OnceLock;
 
 use crate::beam_asm_global::GlobalLabels;
 use crate::module::{ArgVal, BeamModuleAssembler};
@@ -42,9 +41,9 @@ pub static ERLANG_REM_MFA: ErtsCodeMfa = ErtsCodeMfa {
     arity: 2,
 };
 
-macro_rules! arith_mfa {
-    ($name:ident, $function:ident, $arity:literal) => {
-        pub static $name: ErtsCodeMfa = ErtsCodeMfa {
+macro_rules! erlang_mfa {
+    ($vis:vis $name:ident, $function:ident, $arity:literal) => {
+        $vis static $name: ErtsCodeMfa = ErtsCodeMfa {
             module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
             function: arinsal_term::Term::atom(arinsal_term::atoms::$function).word(),
             arity: $arity,
@@ -52,119 +51,34 @@ macro_rules! arith_mfa {
     };
 }
 
-arith_mfa!(ERLANG_PLUS_MFA, PLUS, 2);
-arith_mfa!(ERLANG_MINUS_MFA, MINUS, 2);
-arith_mfa!(ERLANG_TIMES_MFA, TIMES, 2);
-arith_mfa!(ERLANG_BAND_MFA, BAND, 2);
-arith_mfa!(ERLANG_BOR_MFA, BOR, 2);
-arith_mfa!(ERLANG_BXOR_MFA, BXOR, 2);
-arith_mfa!(ERLANG_BNOT_MFA, BNOT, 1);
-arith_mfa!(ERLANG_NEGATE_MFA, MINUS, 1);
-arith_mfa!(ERLANG_BSL_MFA, BSL, 2);
-arith_mfa!(ERLANG_BSR_MFA, BSR, 2);
-arith_mfa!(ERLANG_DIV_2_MFA, DIV_2, 2);
+erlang_mfa!(pub ERLANG_PLUS_MFA, PLUS, 2);
+erlang_mfa!(pub ERLANG_MINUS_MFA, MINUS, 2);
+erlang_mfa!(pub ERLANG_TIMES_MFA, TIMES, 2);
+erlang_mfa!(pub ERLANG_BAND_MFA, BAND, 2);
+erlang_mfa!(pub ERLANG_BOR_MFA, BOR, 2);
+erlang_mfa!(pub ERLANG_BXOR_MFA, BXOR, 2);
+erlang_mfa!(pub ERLANG_BNOT_MFA, BNOT, 1);
+erlang_mfa!(pub ERLANG_NEGATE_MFA, MINUS, 1);
+erlang_mfa!(pub ERLANG_BSL_MFA, BSL, 2);
+erlang_mfa!(pub ERLANG_BSR_MFA, BSR, 2);
+erlang_mfa!(pub ERLANG_DIV_2_MFA, DIV_2, 2);
 
-fn guard_mfas() -> &'static [ErtsCodeMfa; 14] {
-    static MFAS: OnceLock<[ErtsCodeMfa; 14]> = OnceLock::new();
-    MFAS.get_or_init(|| {
-        let module = arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word();
-        let function = |name| {
-            arinsal_term::Term::atom(
-                arinsal_term::global_atoms()
-                    .get(name)
-                    .unwrap_or_else(|| panic!("predefined BIF atom {name} is missing")),
-            )
-            .word()
-        };
-        [
-            ErtsCodeMfa {
-                module,
-                function: function("element"),
-                arity: 2,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("hd"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("tl"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("bit_size"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("byte_size"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("map_size"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("tuple_size"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("map_get"),
-                arity: 2,
-            },
-            // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:278-299, OTP-29.1.1:
-            // `i_length` raises with this explicit `bif_mfa` when the list is improper.
-            ErtsCodeMfa {
-                module,
-                function: function("length"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("is_map_key"),
-                arity: 2,
-            },
-            // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_handle_not_error,
-            // emit_handle_and_error, emit_handle_or_error: `static ErtsCodeMFA mfa`), OTP-29.1.1.
-            ErtsCodeMfa {
-                module,
-                function: function("not"),
-                arity: 1,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("and"),
-                arity: 2,
-            },
-            ErtsCodeMfa {
-                module,
-                function: function("or"),
-                arity: 2,
-            },
-            // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1084-1087
-            // (emit_handle_node_error), OTP-29.1.1.
-            ErtsCodeMfa {
-                module,
-                function: function("node"),
-                arity: 1,
-            },
-        ]
-    })
-}
-
-/// Stable MFA addresses for the inline guard BIFs that raise `badarg`.
-// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:52-56, OTP-29.1.1.
-pub fn guard_bif_mfa(index: usize) -> Option<usize> {
-    // Indexes: 0 element, 1 hd, 2 tl, 3 bit_size, 4 byte_size, 5 map_size, 6 tuple_size,
-    // 7 map_get, 8 length, 9 is_map_key, 10 not, 11 and, 12 or, 13 node.
-    let mfa = guard_mfas().get(index)?;
-    Some(std::ptr::from_ref(mfa) as usize)
-}
+// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:376,452,553,573,769,833,844,
+// 939,1085,1173,289,1211,1262,1317 (guard BIF error MFAs), OTP-29.1.1.
+erlang_mfa!(pub(super) BIT_SIZE_MFA, BIT_SIZE, 1);
+erlang_mfa!(pub(super) BYTE_SIZE_MFA, BYTE_SIZE, 1);
+erlang_mfa!(pub(super) ELEMENT_MFA, ELEMENT, 2);
+erlang_mfa!(pub(super) HD_MFA, HD, 1);
+erlang_mfa!(pub(super) MAP_GET_MFA, MAP_GET, 2);
+erlang_mfa!(pub(super) MAP_SIZE_MFA, MAP_SIZE, 1);
+erlang_mfa!(pub(super) NODE_MFA, NODE, 1);
+erlang_mfa!(pub(super) NOT_MFA, NOT, 1);
+erlang_mfa!(pub(super) AND_MFA, AND, 2);
+erlang_mfa!(pub(super) OR_MFA, OR, 2);
+erlang_mfa!(pub(super) TL_MFA, TL, 1);
+erlang_mfa!(pub(super) TUPLE_SIZE_MFA, TUPLE_SIZE, 1);
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:285 (emit_i_length_body_shared), OTP-29.1.1.
+erlang_mfa!(pub(super) LENGTH_MFA, LENGTH, 1);
 
 /// Returns the static MFA used for an arithmetic slow-path operation.
 pub fn arithmetic_bif_mfa(op: u32) -> Option<usize> {

@@ -8,6 +8,7 @@ use arinsal_term::{
     HeapAlloc, MoveRange, ProcessHeap, Term, TermBuilder, erts_next_heap_size, heap_sizes,
     offset_heap, offset_off_heap_head,
 };
+use similar_asserts::assert_eq;
 
 /// Read one heap word.
 fn load(address: usize) -> u64 {
@@ -102,7 +103,7 @@ fn literal_area_scan_finds_raw_heap_references() {
     let mut heap = ProcessHeap::with_words(16);
     let mut literals = ProcessHeap::with_words(16);
     assert!(heap.alloc(1).is_some());
-    let literal = TermBuilder::new(&mut literals).tuple(&[Term::NIL]).unwrap();
+    let literal = TermBuilder::new(&mut literals).tuple(&[Term::NIL]);
     assert!(heap.debug_write_heap_word(0, literal.word()));
 
     assert!(heap.has_heap_reference(|term| term == literal));
@@ -120,7 +121,7 @@ fn moving_a_message_fragment_chain_rebases_cross_fragment_terms() {
     let mut newer = arinsal_term::message::NodeFragment::new_message_buffer(8);
     let outer = {
         let mut fragment = newer.fragment_mut();
-        TermBuilder::new(&mut fragment).tuple(&[inner]).unwrap()
+        TermBuilder::new(&mut fragment).tuple(&[inner])
     };
     older.prepend(newer);
     similar_asserts::assert_eq!(
@@ -177,9 +178,7 @@ fn adopted_message_fragment_exposes_only_the_words_below_its_heap_top() {
     // The message heap block is not cleared; words above its heap top are not objects, so a
     // literal-area scan must not walk them (heap fragment `used_size`).
     let mut message_heap = arinsal_term::message::MessageHeapBlock::with_words(256);
-    TermBuilder::new(&mut message_heap)
-        .tuple(&[Term::NIL, Term::NIL])
-        .unwrap();
+    TermBuilder::new(&mut message_heap).tuple2(Term::NIL, Term::NIL);
     let mut heap = ProcessHeap::with_words(64);
     heap.link_message_buffer(message_heap.into_fragment());
     assert_eq!(heap.fragment_count(), 1);

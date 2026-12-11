@@ -19,7 +19,7 @@ fn immediates_and_heap_pointers_pass() {
     start_with_active_checker();
     let mut heap = ProcessHeap::with_words(64);
     let list = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
-    let empty = TermBuilder::new(&mut heap).tuple(&[]).unwrap();
+    let empty = TermBuilder::new(&mut heap).tuple(&[]);
     check_term(&heap, Term::NIL, "term:imm/0 move");
     check_term(&heap, Term::small(3).unwrap(), "term:imm/0 move");
     check_term(&heap, list, "term:imm/0 move");
@@ -31,9 +31,7 @@ fn immediates_and_heap_pointers_pass() {
 fn literal_and_fragment_pointers_pass() {
     start_with_active_checker();
     let mut literals = VecHeap::new();
-    let literal = TermBuilder::new(&mut literals)
-        .tuple(&[Term::small(7).unwrap()])
-        .unwrap();
+    let literal = TermBuilder::new(&mut literals).tuple(&[Term::small(7).unwrap()]);
     let heap = ProcessHeap::with_words(64);
     check_term(&heap, literal, "lit:mod/0 move");
 

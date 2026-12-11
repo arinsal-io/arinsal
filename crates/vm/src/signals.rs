@@ -37,9 +37,7 @@ pub(crate) static PF_SPAWN_FUN_SCHED_NS: std::sync::atomic::AtomicU64 =
 
 pub(crate) fn each_list_item(term: Term, mut visit: impl FnMut(Term)) -> Option<()> {
     let mut current = term;
-    while current.classify() == TermKind::List {
-        // SAFETY: The source heap remains live during this BIF call.
-        let (head, tail) = unsafe { current.cons_ref()? };
+    while let Some((head, tail)) = crate::lists::split(current) {
         visit(head);
         current = tail;
     }
@@ -335,12 +333,8 @@ fn send_port_noproc_down(from: Term, half: crate::proc_create::ProcessMonitor) {
 
 /// `{Name, Node}` with both atoms and `Node` the local node: the by-name port target.
 fn named_on_this_node(target: Term, local_node: Option<Atom>) -> Option<Atom> {
-    // SAFETY: `target` is a BIF argument, rooted for the duration of the call.
-    let tuple = unsafe { target.tuple_ref() }?;
-    if tuple.len() != 2 {
-        return None;
-    }
-    let (name, node) = (tuple.get(0)?.as_atom()?, tuple.get(1)?.as_atom()?);
+    let (name, node) = arinsal_term::raw::Tuple2::try_from(target).ok()?.pair();
+    let (name, node) = (name.as_atom()?, node.as_atom()?);
     (Some(node) == local_node).then_some(name)
 }
 

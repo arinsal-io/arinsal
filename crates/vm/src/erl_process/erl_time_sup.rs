@@ -532,7 +532,7 @@ mod tests {
     fn early_init() {
         let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
         let mut argv = ["arinsal", "-S", "1:1"].map(String::from).to_vec();
-        crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
+        crate::erl_init::early_init(&mut argv, pre, &[]);
     }
 
     #[test]

@@ -46,9 +46,7 @@ fn otp_crypto_callbacks_match_erl() {
     let mut builder = TermBuilder::new(&mut heap);
     let path_bin = builder.binary(path_text.as_bytes());
     let false_atom = Term::atom(global_atoms().get("false").unwrap());
-    let info = builder
-        .tuple(&[Term::small(302).unwrap(), path_bin, false_atom])
-        .unwrap();
+    let info = builder.tuple3(Term::small(302).unwrap(), path_bin, false_atom);
     let nif = load_nif(
         &path,
         LoadInfo {

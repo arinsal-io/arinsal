@@ -51,6 +51,9 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     values.push(builder.bitstring(bytes, (bytes.len() - 1) * 8 + *bits as usize));
                 }
                 OwnedTerm::Tuple(items) => {
+                    if items.len() > crate::MAX_ARITYVAL {
+                        return Err(TermError::SystemLimit);
+                    }
                     tasks.push(Task::Tuple(items.len()));
                     for item in items.iter().rev() {
                         tasks.push(Task::Visit(item));
@@ -110,7 +113,9 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     values.push(match saved {
                         Some(owner) => builder.magic_ref(owner),
                         None if ids.len() == 5 && ids[1] & (1 << 16) != 0 => {
-                            builder.local_pid_ref_from_words(local_ids, ids[3], ids[4])?
+                            Term::local_pid_ref_data_from_words(ids[3], ids[4])
+                                .ok_or(TermError::BadArg)?;
+                            builder.local_pid_ref_from_words(local_ids, ids[3], ids[4])
                         }
                         None => builder.local_ref(local_ids),
                     });
@@ -137,10 +142,13 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     ids,
                     creation,
                 } => {
+                    if !(1..=5).contains(&ids.len()) {
+                        return Err(TermError::BadArg);
+                    }
                     let name = global_atoms()
                         .intern(node)
                         .map_err(|_| TermError::SystemLimit)?;
-                    values.push(builder.external_ref(Node::new(name, *creation), ids)?);
+                    values.push(builder.external_ref(Node::new(name, *creation), ids));
                 }
                 OwnedTerm::Export {
                     module,
@@ -181,6 +189,9 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 ..
             }) => {
                 let start = values.len() - free_vars.len();
+                if free_vars.len() > u8::MAX as usize {
+                    return Err(TermError::SystemLimit);
+                }
                 let module = global_atoms()
                     .intern(module)
                     .map_err(|_| TermError::SystemLimit)?;
@@ -196,7 +207,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 };
                 // Port of erts/emulator/beam/external.c:5162-5168, OTP-29.1.1: the creator pid
                 // of the NEW_FUN_EXT is discarded.
-                let fun = builder.local_fun(&entry, &values[start..])?;
+                let fun = builder.local_fun(&entry, &values[start..]);
                 values.truncate(start);
                 values.push(fun);
             }
@@ -230,7 +241,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
             Task::Record(_) => return Err(TermError::BadArg),
             Task::Tuple(n) => {
                 let start = values.len() - n;
-                let term = builder.tuple(&values[start..])?;
+                let term = builder.tuple(&values[start..]);
                 values.truncate(start);
                 values.push(term);
             }
@@ -353,8 +364,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     }
                 }
                 TermKind::Bitstring => {
-                    // SAFETY: source heap and backing bytes remain live.
-                    let view = unsafe { term.binary_ref().unwrap() };
+                    let view = crate::raw::bif_arg_binary_ref(term).unwrap();
                     let mut bytes = vec![0_u8; view.bit_len().div_ceil(8)];
                     if view.start_bit().is_multiple_of(8) && view.bit_len().is_multiple_of(8) {
                         let first = view.start_bit() / 8;
@@ -377,8 +387,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     }
                 }
                 TermKind::Fun => {
-                    // SAFETY: source heap retains the fun entry.
-                    match unsafe { term.fun_ref().unwrap() } {
+                    match crate::raw::fun_view(term).unwrap() {
                         FunRef::Export { entry } => values.push(OwnedTerm::Export {
                             module: global_atoms()
                                 .text(entry.module())
@@ -438,10 +447,9 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     }
                 }
                 TermKind::Tuple => {
-                    // SAFETY: source heap remains stable during traversal.
-                    let tuple = unsafe { term.tuple_ref().unwrap() };
-                    tasks.push(Task::Tuple(tuple.len()));
-                    for value in tuple.iter().collect::<Vec<_>>().into_iter().rev() {
+                    let tuple = crate::raw::Tuple::try_from(term).unwrap();
+                    tasks.push(Task::Tuple(tuple.arity()));
+                    for value in tuple.elements().collect::<Vec<_>>().into_iter().rev() {
                         tasks.push(Task::Visit(value));
                     }
                 }
@@ -449,8 +457,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     let mut elems = Vec::new();
                     let mut tail = term;
                     while tail.classify() == TermKind::List {
-                        // SAFETY: list cells remain stable during traversal.
-                        let (head, next) = unsafe { tail.cons_ref().unwrap() };
+                        let (head, next) = crate::raw::Cons::try_from(tail).unwrap().pair();
                         elems.push(head);
                         tail = next;
                     }

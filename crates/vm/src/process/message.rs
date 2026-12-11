@@ -43,9 +43,9 @@ impl Message {
     /// `erts_alloc_message(0, NULL)` then `mp->data.heap_frag = new_message_buffer(sz)` and
     /// `copy_struct` of `term` into it: the message node of a send whose receiver is not
     /// known here.
-    pub fn copy_from(term: Term) -> Result<MessageNode, VmError> {
+    pub fn copy_from(term: Term) -> MessageNode {
         if !term.is_pointer() {
-            return Ok(crate::erts_alloc_message_term(term));
+            return crate::erts_alloc_message_term(term);
         }
         // Port of erts/emulator/beam/erl_message.c:824 (erts_send_message),
         // OTP-29.1.1. Exact sizing keeps unused words out of long-lived
@@ -53,7 +53,7 @@ impl Message {
         // Literals outside the collector's purge area stay shared (copy_struct_litopt).
         let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
-        Ok(Self::copy_counted(term, words, &literals))
+        Self::copy_counted(term, words, &literals)
     }
 
     /// The message of an `enif_send`: `erts_alloc_message(0, NULL)` whose `data.heap_frag` is
@@ -78,12 +78,6 @@ impl Message {
         fragment: arinsal_term::message::NodeFragment,
     ) -> MessageNode {
         Self::from_nif_env(term, Some(fragment))
-    }
-
-    /// Copy a live VM term into a freshly sized message fragment.
-    // Port of erts/emulator/beam/erl_message.c:824 (`erts_send_message`), OTP-29.1.1.
-    pub(crate) fn copy_from_infallible(term: Term) -> MessageNode {
-        Self::copy_from(term).expect("a live message term has a valid copy layout")
     }
 
     // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
@@ -373,37 +367,6 @@ impl Message {
 }
 
 impl Message {
-    /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
-    /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
-    /// unlink or its acknowledgement an unlink operation.
-    pub(crate) unsafe fn take_host(tag: usize, header: std::ptr::NonNull<u8>) -> crate::Signal {
-        use arinsal_term::message::sigtag;
-        type Half = crate::proc_create::ProcessMonitorData;
-        // SAFETY: the contract of `Message::take_host`, passed on to the host's owner.
-        let event: Event = unsafe {
-            match sigtag::op(tag) {
-                sigtag::OP_MONITOR
-                | sigtag::OP_DEMONITOR
-                | sigtag::OP_MONITOR_DOWN
-                | sigtag::OP_LINK => Half::take_host(tag, header),
-                sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK => {
-                    crate::monitor_link::UnlinkOp::take_host::<
-                        crate::proc_create::MonitorInfo,
-                        crate::proc_create::OriginMonitor,
-                        Event,
-                    >(tag, header)
-                }
-                sigtag::OP_GROUP_LEADER => {
-                    return crate::Signal::GroupLeader(crate::GroupLeaderRequest::take_host(
-                        header,
-                    ));
-                }
-                op => unreachable!("signal op {op} is not host-overlaid"),
-            }
-        };
-        event.payload
-    }
-
     /// The monitor and demonitor signals are the monitor halves' own nodes, in the data both
     /// halves share (erl_proc_sig_queue.c, erts_proc_sig_send_monitor and
     /// erts_proc_sig_send_demonitor queue the `ErtsMonitor` itself), so they allocate nothing.

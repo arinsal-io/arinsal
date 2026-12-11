@@ -887,9 +887,7 @@ fn process_flag(p: &mut crate::CP<'_>, flag: Term, value: Term) -> Term {
         return crate::natives::proc::max_heap_flag(p, value);
     }
     if flag == Term::atom(atoms::MESSAGE_QUEUE_DATA) {
-        let Ok(old) = p.erts_change_message_queue_management(value) else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
-        };
+        let old = p.erts_change_message_queue_management(value);
         if old.is_non_value() {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
@@ -1960,14 +1958,8 @@ fn spawn_opt(p: &mut crate::CP<'_>, module: Term, function: Term, args: Term, op
     if so.monitor.is_none() {
         return modified_timing_result(p, pid);
     }
-    let result = {
-        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-        arinsal_term::TermBuilder::new(&mut heap).tuple(&[pid, so.mref])
-    };
-    match result {
-        Ok(term) => modified_timing_result(p, term),
-        Err(_) => erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT),
-    }
+    let result = TermBuilder::new(p.heap_mut()).tuple2(pid, so.mref);
+    modified_timing_result(p, result)
 }
 
 /// `erts_internal:spawn_request/4`: the reference, or `badarg`/`badopt` as a value. The child
@@ -2023,26 +2015,27 @@ fn spawn_request(
             ) {
                 Ok(_) => return modified_timing_result(p, so.mref),
                 Err(CreateError::SystemLimit) => atoms::SYSTEM_LIMIT,
-                Err(CreateError::Badarg | CreateError::Init) => {
-                    return erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
+                Err(CreateError::Badarg) => {
+                    // bif.c (erts_internal_spawn_request_4): ERTS_INTERNAL_ERROR.
+                    arinsal_term::erts_exit(
+                        arinsal_term::ExitMode::Abort,
+                        "bif.c:erts_internal_spawn_request_4(): Internal error: Unexpected error from erl_create_process()",
+                    );
                 }
             }
         }
     };
     // send_error: `{Tag, Ref, error, Error}` to the caller unless SPO_NO_EMSG.
     let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
-    if !so.no_emsg
-        && crate::natives::erl_process::erts_send_local_spawn_reply(
+    if !so.no_emsg {
+        crate::natives::erl_process::erts_send_local_spawn_reply(
             p,
             None,
             tag,
             reference,
             Term::atom(error),
             Term::NIL,
-        )
-        .is_err()
-    {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
+        );
     }
     reference
 }
@@ -2214,7 +2207,6 @@ pub(crate) extern "C" fn error_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let p = &mut crate::CP::bif_p(c_p);
     let [reason, arguments] = bif_args::<2>(reg);
     error_with_value(
-        c_p,
         p,
         &[reason, arguments],
         arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
@@ -2233,7 +2225,6 @@ pub(crate) extern "C" fn nif_error_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let p = &mut crate::CP::bif_p(c_p);
     let [reason, arguments] = bif_args::<2>(reg);
     error_with_value(
-        c_p,
         p,
         &[reason, arguments],
         arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
@@ -2247,7 +2238,6 @@ pub(crate) extern "C" fn error_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let [reason, arguments, options] = bif_args::<3>(reg);
     if let Some(info) = crate::exceptions::error_info_term(options) {
         error_with_value(
-            c_p,
             p,
             &[reason, arguments, info],
             arinsal_term::exc::EXC_ERROR
@@ -2256,7 +2246,6 @@ pub(crate) extern "C" fn error_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
         )
     } else {
         error_with_value(
-            c_p,
             p,
             &[reason, arguments],
             arinsal_term::exc::EXC_ERROR | arinsal_term::exc::EXF_ARGLIST,
@@ -2264,17 +2253,8 @@ pub(crate) extern "C" fn error_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     }
 }
 
-fn error_with_value(
-    c_p: *mut ProcessHeader,
-    p: &mut crate::CP<'_>,
-    values: &[Term],
-    freason: u64,
-) -> u64 {
-    let Ok(value) =
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).tuple(values)
-    else {
-        return bif_system_limit(c_p);
-    };
+fn error_with_value(p: &mut crate::CP<'_>, values: &[Term], freason: u64) -> u64 {
+    let value = TermBuilder::new(p.heap_mut()).tuple(values);
     p.heap_mut().abi.exc.freason = freason;
     p.heap_mut().abi.exc.fvalue = value.word();
     p.heap_mut().abi.ftrace = 0;
@@ -2635,7 +2615,7 @@ pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
 
 /// `ERTS_MAX_TUPLE_SIZE`.
 // Port of erts/emulator/beam/erl_term.h (ERTS_MAX_TUPLE_SIZE), OTP-29.1.1.
-const ERTS_MAX_TUPLE_SIZE: usize = (1 << 24) - 1;
+const ERTS_MAX_TUPLE_SIZE: usize = arinsal_term::MAX_ARITYVAL;
 
 /// `tuple_to_list/1`: `n` cons cells, filled from the last element to the first.
 // Port of erts/emulator/beam/bif.c:3762-3786 (tuple_to_list_1), OTP-29.1.1.
@@ -2653,10 +2633,7 @@ pub(crate) extern "C" fn tuple_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64,
 pub(crate) extern "C" fn list_to_tuple_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [list] = bif_args::<1>(reg);
-    match arinsal_term::raw::list_to_tuple(list, p.heap_mut()) {
-        Some(tuple) => crate::native_hooks::raw(tuple),
-        None => bif_badarg(c_p),
-    }
+    raw::list_to_tuple_body(p.heap_mut(), list, || bif_badarg(c_p))
 }
 
 /// The arity argument of `make_tuple/2,3`, `None` for `BADARG`.
@@ -2681,14 +2658,36 @@ pub(crate) extern "C" fn make_tuple_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 // Port of erts/emulator/beam/bif.c:3027-3077 (make_tuple_3), OTP-29.1.1.
 pub(crate) extern "C" fn make_tuple_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let [n, initial, list] = bif_args::<3>(reg);
+    let [n, initial, mut list] = bif_args::<3>(reg);
     let Some(limit) = make_tuple_arity(n) else {
         return bif_badarg(c_p);
     };
-    match p.heap_mut().make_tuple_with_list(limit, initial, list) {
-        Ok(tuple) => crate::native_hooks::raw(tuple),
-        Err(_) => bif_badarg(c_p),
+    let mut builder = TermBuilder::new(p.heap_mut());
+    let mut tuple = builder.reserve_tuple(limit, initial);
+    while let Ok(cons) = arinsal_term::raw::Cons::try_from(list) {
+        list = cons.tail();
+        let Some(entry) = arinsal_term::raw::Tuple::try_from(cons.head())
+            .ok()
+            .filter(|entry| entry.arity() == 2)
+        else {
+            return bif_badarg(c_p);
+        };
+        let Some(index) = entry.get(0).and_then(Term::as_small) else {
+            return bif_badarg(c_p);
+        };
+        let index = (index as usize).wrapping_sub(1);
+        if index >= limit {
+            return bif_badarg(c_p);
+        }
+        tuple.set(
+            index,
+            entry.get(1).expect("a two-tuple has a second element"),
+        );
     }
+    if list != Term::NIL {
+        return bif_badarg(c_p);
+    }
+    tuple.finish().word()
 }
 
 /// `append_element/2`.
@@ -2993,7 +2992,7 @@ pub(crate) extern "C" fn list_to_ref_1(c_p: *mut ProcessHeader, reg: *mut u64, _
             return match pid.filter(|pid| pid.classify() == TermKind::Pid) {
                 Some(pid) => TermBuilder::new(&mut heap)
                     .local_pid_ref(numbers, pid)
-                    .map_or_else(|_| bif_badarg(c_p), Term::word),
+                    .word(),
                 None => bif_badarg(c_p),
             };
         }
@@ -3013,7 +3012,7 @@ pub(crate) extern "C" fn list_to_ref_1(c_p: *mut ProcessHeader, reg: *mut u64, _
     let node = arinsal_term::Node::new(dep.sysname, creation);
     TermBuilder::new(&mut heap)
         .external_ref(node, &refn[..n])
-        .map_or_else(|_| bif_badarg(c_p), Term::word)
+        .word()
 }
 
 /// `erts_internal:process_flag/3`.

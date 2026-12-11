@@ -85,9 +85,7 @@ fn reordered_maps_and_nested_cons_copy() {
     let mut list = Term::small(99).unwrap();
     for n in 0..2_048 {
         let head = if n % 3 == 0 {
-            TermBuilder::new(&mut source)
-                .tuple(&[Term::small(n).unwrap(), first])
-                .unwrap()
+            TermBuilder::new(&mut source).tuple2(Term::small(n).unwrap(), first)
         } else {
             Term::small(n).unwrap()
         };

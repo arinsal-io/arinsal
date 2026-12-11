@@ -20,7 +20,7 @@ use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
 use arinsal_alloc::typed::ErtsAlcType;
 
 use crate::index_table::{
-    Hash, HashBucket, HashEntry, HashFunctions, HashValue, alloc_entry, free_entry, init_entry,
+    Hash, HashBucket, HashEntry, HashFunctions, HashValue, alloc_entry, free_entry,
 };
 use crate::monitor_link::MonLnkDistPtr;
 use crate::raw::node_table::DeOwned;
@@ -279,18 +279,13 @@ impl HashFunctions for NodeTableFunctions {
 
     // Port of erl_node_tables.c (node_table_alloc).
     fn alloc(&self, &(sysname, creation): &(Atom, u32)) -> *mut ErlNode {
-        let enp = alloc_entry::<ErlNode>(ErtsAlcType::NODE_ENTRY);
-        init_entry(
-            enp,
-            ErlNode {
-                hash_bucket: HashBucket::new(),
-                refc: AtomicIsize::new(-1),
-                sysname: Term::atom(sysname).tagged_word(),
-                creation,
-                dist_entry: crate::raw::find_or_insert_dist_entry(sysname),
-            },
-        );
-        enp
+        alloc_entry(ErtsAlcType::NODE_ENTRY, || ErlNode {
+            hash_bucket: HashBucket::new(),
+            refc: AtomicIsize::new(-1),
+            sysname: Term::atom(sysname).tagged_word(),
+            creation,
+            dist_entry: crate::raw::find_or_insert_dist_entry(sysname),
+        })
     }
 
     // Port of erl_node_tables.c (node_table_free).

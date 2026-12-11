@@ -2,7 +2,6 @@
 //!
 // Port of erts/emulator/beam/erl_cpu_topology.c.
 
-use crate::VmError;
 use crate::natives::bif::erts_bif_prep_error;
 use arinsal_alloc::cpuinfo::CpuTopologyEntry;
 use arinsal_term::raw::{Cons, Tuple};
@@ -205,9 +204,6 @@ pub(crate) fn erts_debug_reader_groups_map(p: &mut crate::CP<'_>, groups: i64) -
             &data.cpuinfo,
             true,
         )
-    };
-    let Some(map) = map else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     get_cpu_groups_map(p, &map, 1)
 }
@@ -429,7 +425,7 @@ pub(crate) fn erts_update_cpu_info() -> bool {
 // Port of erts/emulator/beam/erl_cpu_topology.c:1725 (erts_init_cpu_topology: with a bind
 // order other than NONE, `write_schedulers_bind_change` and
 // `erts_sched_notify_check_cpu_bind`), OTP-29.1.1.
-pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(), VmError> {
+pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) {
     raw::init_cpuinfo_rwmtx();
     let mut data = write_topology();
     data.scheduler2cpu_map = vec![ErtsCpuRelation::default(); scheduler.worker_count()];
@@ -440,28 +436,21 @@ pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(),
         &data.system_cpudata,
         &data.cpuinfo,
         false,
-    )
-    .ok_or_else(|| VmError::Unsupported("invalid cpu topology".into()))?;
+    );
     data.decentralized_counter_groups_map = make_cpu_groups_map(
         counts.decentralized_counter_groups,
         data.user_cpudata.as_deref(),
         &data.system_cpudata,
         &data.cpuinfo,
         false,
-    )
-    .ok_or_else(|| VmError::Unsupported("invalid cpu topology".into()))?;
+    );
     if data.cpu_bind_order.is_unbound() {
-        return Ok(());
+        return;
     }
-    let Some(bindings) =
-        scheduler_bindings_for_order(&data, data.cpu_bind_order, scheduler.worker_count())
-    else {
-        return Ok(());
-    };
+    let bindings = scheduler_bindings(&data, scheduler.worker_count());
     write_schedulers_bind_change(&mut data, &bindings);
     drop(data);
     scheduler.erts_sched_notify_check_cpu_bind();
-    Ok(())
 }
 
 /// Stores each scheduler's new bind target under the write lock of `cpuinfo_rwmtx`.
@@ -481,16 +470,14 @@ pub(crate) fn erts_get_schedulers_binds(p: &mut crate::CP<'_>) -> Term {
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let mut block = HeapReservation::new(&mut heap, schedulers + 1);
     let data = read_topology();
-    let bindings = data.scheduler2cpu_map.iter().map(|relation| {
+    TermBuilder::new(&mut block).tuple_from_fn(schedulers, |ix| {
+        let relation = &data.scheduler2cpu_map[ix];
         if relation.bound_id >= 0 {
             Term::make_small(i64::from(relation.bound_id))
         } else {
             unbound
         }
-    });
-    TermBuilder::new(&mut block)
-        .tuple_iter(schedulers, bindings)
-        .expect("one binding per normal scheduler")
+    })
 }
 
 /// `erts_bound_schedulers_term`: the atom of the current `cpu_bind_order`.
@@ -532,17 +519,15 @@ fn bld_topology_term(p: &mut crate::CP<'_>, cpudata: &[CpuTopologyEntry]) -> Ter
     let am_cpu = crate::atom_cache::put("cpu");
     let mut res = Term::NIL;
     for cpu in cpudata.iter().rev() {
-        let tuple = builder
-            .tuple(&[
-                am_cpu,
-                Term::make_small(i64::from(cpu.node)),
-                Term::make_small(i64::from(cpu.processor)),
-                Term::make_small(i64::from(cpu.processor_node)),
-                Term::make_small(i64::from(cpu.core)),
-                Term::make_small(i64::from(cpu.thread)),
-                Term::make_small(i64::from(cpu.logical)),
-            ])
-            .expect("bld_topology_term reserves the words it builds");
+        let tuple = builder.tuple(&[
+            am_cpu,
+            Term::make_small(i64::from(cpu.node)),
+            Term::make_small(i64::from(cpu.processor)),
+            Term::make_small(i64::from(cpu.processor_node)),
+            Term::make_small(i64::from(cpu.core)),
+            Term::make_small(i64::from(cpu.thread)),
+            Term::make_small(i64::from(cpu.logical)),
+        ]);
         res = builder.cons(tuple, res);
     }
     debug_assert_eq!(block.cursor(), block.limit());
@@ -677,24 +662,20 @@ pub(crate) fn bind_schedulers(p: &mut crate::CP<'_>, value: Term) -> Term {
 // Port of erts/emulator/beam/erl_cpu_topology.c (update_cpu_groups_maps), OTP-29.1.1.
 fn update_cpu_groups_maps(data: &mut CpuTopologyData) {
     let counts = topology_counts();
-    if let Some(map) = make_cpu_groups_map(
+    data.reader_groups_map = make_cpu_groups_map(
         counts.reader_groups,
         data.user_cpudata.as_deref(),
         &data.system_cpudata,
         &data.cpuinfo,
         false,
-    ) {
-        data.reader_groups_map = map;
-    }
-    if let Some(map) = make_cpu_groups_map(
+    );
+    data.decentralized_counter_groups_map = make_cpu_groups_map(
         counts.decentralized_counter_groups,
         data.user_cpudata.as_deref(),
         &data.system_cpudata,
         &data.cpuinfo,
         false,
-    ) {
-        data.decentralized_counter_groups_map = map;
-    }
+    );
 }
 
 fn scheduler_bindings(data: &CpuTopologyData, workers: usize) -> Vec<Option<usize>> {
@@ -714,13 +695,13 @@ fn make_cpu_groups_map(
     system_cpudata: &[CpuTopologyEntry],
     cpuinfo: &arinsal_alloc::cpuinfo::ErtsCpuInfo,
     test: bool,
-) -> Option<CpuGroupsMap> {
+) -> CpuGroupsMap {
     if groups == 0 {
-        return Some(CpuGroupsMap::default());
+        return CpuGroupsMap::default();
     }
     let entries = user_cpudata.unwrap_or(system_cpudata);
     if entries.is_empty() {
-        return Some(CpuGroupsMap::default());
+        return CpuGroupsMap::default();
     }
     let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(entries, "no_spread")
         .expect("no_spread is a CPU bind order");
@@ -738,14 +719,14 @@ fn make_cpu_groups_map(
             ],
         })
         .collect();
-    assign_cpu_groups(rows, groups).map(|rows| CpuGroupsMap::new(groups, rows))
+    CpuGroupsMap::new(groups, assign_cpu_groups(rows, groups))
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c:1907-2237 (make_available_cpu_topology,
 // make_cpu_groups_map, sub_levels, write_cpu_groups), OTP-29.1.1.
-fn assign_cpu_groups(mut rows: Vec<AvailableCpu>, groups: usize) -> Option<Vec<(i32, i32)>> {
+fn assign_cpu_groups(mut rows: Vec<AvailableCpu>, groups: usize) -> Vec<(i32, i32)> {
     if rows.is_empty() {
-        return Some(Vec::new());
+        return Vec::new();
     }
     // Port of make_available_cpu_topology: count changes at each level.
     let mut counts = [-1_i32; 6];
@@ -827,21 +808,15 @@ fn assign_cpu_groups(mut rows: Vec<AvailableCpu>, groups: usize) -> Option<Vec<(
                 }
             }
             while cgs > 0 {
-                let mut progressed = false;
                 for entry in &mut counts {
                     if entry.1 == entry.2 {
                         break;
                     }
                     entry.2 += 1;
-                    progressed = true;
                     cgs -= 1;
                     if cgs == 0 {
                         break;
                     }
-                }
-                // The C loop spins forever here; no group can be placed, so it is badarg.
-                if !progressed {
-                    return None;
                 }
             }
             counts.sort_by_key(|entry| entry.0);
@@ -851,13 +826,9 @@ fn assign_cpu_groups(mut rows: Vec<AvailableCpu>, groups: usize) -> Option<Vec<(
         let mut ix = 0;
         while a < rows.len() {
             let (id, sub_levels, cpu_groups) = counts[ix];
-            // The C code divides by zero when fewer groups than top levels were requested.
-            let (Some(per_group), Some(xsl)) = (
-                sub_levels.checked_div(cpu_groups),
-                sub_levels.checked_rem(cpu_groups),
-            ) else {
-                return None;
-            };
+            // The preceding topology level has at most `groups` entries.
+            let per_group = sub_levels / cpu_groups;
+            let xsl = sub_levels % cpu_groups;
             let xsl_cg_lim = (cpu_groups - xsl) as i32 + cg + 1;
             let mut sls = 0;
             let mut last = -1;
@@ -882,12 +853,10 @@ fn assign_cpu_groups(mut rows: Vec<AvailableCpu>, groups: usize) -> Option<Vec<(
             ix += 1;
         }
     }
-    Some(
-        rows.into_iter()
-            .zip(assigned)
-            .map(|(row, group)| (row.level[5], group))
-            .collect(),
-    )
+    rows.into_iter()
+        .zip(assigned)
+        .map(|(row, group)| (row.level[5], group))
+        .collect()
 }
 
 fn scheduler_bindings_for_order(

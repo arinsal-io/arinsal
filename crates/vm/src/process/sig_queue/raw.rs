@@ -450,10 +450,7 @@ unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
     let (requester, reply) =
         crate::suspend::sync_reply_node(node, crate::native_hooks::from_raw(sender), state);
     let scheduler = crate::erl_process::erts_scheduler();
-    match scheduler.send_node(requester, reply) {
-        Ok(()) | Err(crate::Error::NoProcess) => {}
-        Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),
-    }
+    let _ = scheduler.send_node(requester, reply);
 }
 
 /// Dispatch the nonempty middle queue of a live process under MAIN.

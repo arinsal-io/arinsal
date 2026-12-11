@@ -21,6 +21,10 @@ const TMP1: Gpr = Gpr::x(8);
 const TMP: Gpr = Gpr::x(9);
 
 const M_TMP2: Gpr = Gpr::x(9);
+/// `_TAG_IMMED1_MASK` and `_TAG_IMMED1_SMALL` (erts/emulator/beam/erl_term.h).
+const TAG_IMMED1_MASK: u64 = 0xf;
+const TAG_IMMED1_SMALL: u16 = 0xf;
+const TAG_IMMED1_SMALL_U64: u64 = 0xf;
 const M_TMP3: Gpr = Gpr::x(10);
 const M_TMP4: Gpr = Gpr::x(11);
 
@@ -306,18 +310,89 @@ impl BeamModuleAssembler {
         self.emit_bsr(lhs, rhs, dst, fail)
     }
 
-    /// Emits `i_bnot`.
+    /// Emits `i_bnot`: the small result and the runtime result meet in `ARG1`, which is stored
+    /// once after the join.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1456-1490 (emit_i_bnot), OTP-29.1.1.
-    pub fn emit_i_bnot(&mut self, fail: ArgVal, _live: ArgVal, src: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
-        self.emit_unary_small(src, dst, false, fail)
+    pub fn emit_i_bnot(&mut self, fail: ArgVal, live: ArgVal, src: ArgVal, dst: ArgVal) {
+        let live = live.val as usize;
+        let next = self.code.new_label();
+        let src_reg = self.source_reg_into(src, TMP);
+        let dst_var = self.pair_destination(dst, ARG1);
+        // Invert everything except the tag so the small result needs no retagging.
+        self.code
+            .emit(|e| e.eor_imm(ARG1, src_reg, !TAG_IMMED1_MASK));
+        if self.always_one_of(src, type_id::NUMBER) {
+            self.emit_is_boxed_arg(next, src, ARG1);
+        } else {
+            self.code.emit(|e| {
+                e.and_imm(TMP1, src_reg, TAG_IMMED1_MASK)?;
+                e.cmp_imm(TMP1, TAG_IMMED1_SMALL, false)
+            });
+            self.code.b_cond(Cond::Eq, next);
+        }
+        let fail = self.arith_fail_label(fail.val as u32);
+        let fragment = if fail.is_some() {
+            self.ga(GlobalLabels::BnotGuardShared)
+        } else {
+            self.ga(GlobalLabels::BnotBodyShared)
+        };
+        crate::emit_enter_runtime(&mut self.code, live, ARITH_UPDATE);
+        self.fragment_call(fragment);
+        crate::emit_leave_runtime(&mut self.code, live, ARITH_UPDATE);
+        if let Some(fail) = fail {
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+            self.code.cbz(ARG1, fail);
+        }
+        self.code.bind(next);
+        self.mov_if_needed(dst_var.reg, ARG1);
+        self.flush_var(dst_var);
     }
 
-    /// Emits `i_unary_minus`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-333 (emit_i_unary_minus), OTP-29.1.1.
-    pub fn emit_i_unary_minus(&mut self, fail: ArgVal, _live: ArgVal, src: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
-        self.emit_unary_small(src, dst, true, fail)
+    /// Emits `i_unary_minus`: the small result and the runtime result meet in `ARG1`, which is
+    /// stored once after the join.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-292 (emit_i_unary_minus), OTP-29.1.1.
+    pub fn emit_i_unary_minus(&mut self, fail: ArgVal, live: ArgVal, src: ArgVal, dst: ArgVal) {
+        let live = live.val as usize;
+        let src_reg = self.source_reg_into(src, ARG2);
+        let zero = ArgVal::immed(TAG_IMMED1_SMALL_U64);
+        let is_small_result = self.is_diff_small_if_args_are_small(zero, src);
+        self.code.emit(|e| {
+            e.mov_const(TMP1, TAG_IMMED1_SMALL_U64)?;
+            e.and_imm(M_TMP2, src_reg, !TAG_IMMED1_MASK)
+        });
+        if self.always_small(src) && is_small_result {
+            let dst_var = self.pair_destination(dst, ARG1);
+            self.code
+                .emit(|e| e.sub_reg(dst_var.reg, TMP1, M_TMP2, Shift::Lsl, 0));
+            self.flush_var(dst_var);
+            return;
+        }
+        let next = self.code.new_label();
+        // Test for not overflow AND small operands. As in erts, the ccmp tests the untagged
+        // operand (TMP2), which never equals the small tag, so this always takes the runtime path.
+        self.code.emit(|e| {
+            e.subs_reg(ARG1, TMP1, M_TMP2, Shift::Lsl, 0)?;
+            e.ccmp_imm(M_TMP2, TAG_IMMED1_SMALL as u8, 0, Cond::Vc)
+        });
+        self.code.b_cond(Cond::Eq, next);
+        self.mov_if_needed(ARG2, src_reg);
+        if let Some(fail) = self.arith_fail_label(fail.val as u32) {
+            self.emit_runtime_hook(
+                addr(crate::rt::erts_unary_minus as *const ()),
+                &[ARG2],
+                live,
+                ARITH_UPDATE,
+            );
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+            self.code.cbz(ARG1, fail);
+        } else {
+            let body = self.ga(GlobalLabels::UnaryMinusBodyShared);
+            crate::emit_enter_runtime(&mut self.code, live, ARITH_UPDATE);
+            self.fragment_call(body);
+            crate::emit_leave_runtime(&mut self.code, live, ARITH_UPDATE);
+        }
+        self.code.bind(next);
+        self.mov_reg_to_arg(dst, ARG1);
     }
 
     /// `load_sources(LHS, ARG2, RHS, ARG3)`, pairing adjacent memory operands with `ldp`.
@@ -1390,88 +1465,6 @@ impl BeamModuleAssembler {
         self.code.b_cond(Cond::Eq, store_result);
         let int128_to_big = self.ga(GlobalLabels::Int128ToBigShared);
         self.fragment_call(int128_to_big)
-    }
-
-    fn emit_small_range_check(&mut self, slow: arinsal_a64::buf::Label) {
-        self.code.emit(|e| {
-            e.lsl_imm(Gpr::x(13), Gpr::x(12), 4)?;
-            e.asr_imm(Gpr::x(13), Gpr::x(13), 4)?;
-            e.cmp_reg(Gpr::x(12), Gpr::x(13), Shift::Lsl, 0)
-        });
-        self.code.b_cond(Cond::Ne, slow);
-    }
-
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-290,1456-1493, OTP-29.1.1.
-    fn emit_unary_small(&mut self, src: ArgVal, dst: ArgVal, negate: bool, fail: u32) {
-        let value = self.source_reg_into(src, if negate { ARG2 } else { TMP });
-        let slow = self.code.new_label();
-        let done = self.code.new_label();
-        self.code.emit(|e| {
-            e.ands_imm(Gpr::x(8), value, 15)?;
-            e.cmp_imm(Gpr::x(8), 15, false)
-        });
-        self.code.b_cond(Cond::Ne, slow);
-        self.code.emit(|e| e.asr_imm(Gpr::x(10), value, 4));
-        if negate {
-            self.code
-                .emit(|e| e.sub_reg(Gpr::x(12), Gpr::xzr(), Gpr::x(10), Shift::Lsl, 0));
-        } else {
-            self.code.emit(|e| {
-                e.sub_reg(Gpr::x(12), Gpr::xzr(), Gpr::x(10), Shift::Lsl, 0)?;
-                e.sub_imm(Gpr::x(12), Gpr::x(12), 1, false)
-            });
-        }
-        self.emit_small_range_check(slow);
-        self.code.emit(|e| {
-            e.lsl_imm(Gpr::x(12), Gpr::x(12), 4)?;
-            e.orr_imm(Gpr::x(12), Gpr::x(12), 15)
-        });
-        self.store_result(dst, Gpr::x(12));
-        self.code.b(done);
-        self.code.bind(slow);
-        self.emit_unary_fallback(value, negate, fail);
-        self.store_result(dst, ARG1);
-        self.code.bind(done);
-    }
-
-    /// The slow path of `i_unary_minus` / `i_bnot`, returning in ARG1.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:271-284 (emit_i_unary_minus) and
-    // :1477-1486 (emit_i_bnot), OTP-29.1.1.
-    fn emit_unary_fallback(&mut self, value: Gpr, negate: bool, fail: u32) {
-        let fail = self.arith_fail_label(fail);
-        if negate {
-            if let Some(fail) = fail {
-                self.emit_runtime_hook(
-                    addr(crate::rt::erts_unary_minus as *const ()),
-                    &[value],
-                    6,
-                    ARITH_UPDATE,
-                );
-                let fail = self.resolve_beam_label(ArgLabel::new(fail));
-                self.code.cbz(ARG1, fail);
-                return;
-            }
-            let body = self.ga(GlobalLabels::UnaryMinusBodyShared);
-            crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE);
-            self.mov_if_needed(ARG2, value);
-            self.fragment_call(body);
-            crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE);
-            return;
-        }
-        // Invert everything except the tag, as the module code of erts does before the test.
-        let fragment = if fail.is_some() {
-            self.ga(GlobalLabels::BnotGuardShared)
-        } else {
-            self.ga(GlobalLabels::BnotBodyShared)
-        };
-        self.code.emit(|e| e.eor_imm(ARG1, value, !15u64));
-        crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE);
-        self.fragment_call(fragment);
-        crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE);
-        if let Some(fail) = fail {
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.cbz(ARG1, fail);
-        }
     }
 
     fn store_result(&mut self, dst: ArgVal, src: Gpr) {

@@ -1,7 +1,7 @@
 //! OTP startup through the first process used by ERTS.
 //! Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
-use crate::{Vm, VmError};
+use crate::Vm;
 use arinsal_term::{AtomEncoding, Term, TermBuilder, VecHeap, global_atoms};
 use arinsal_thr_progress::erl_init::{ExitMode, erts_exit};
 use std::path::Path;
@@ -16,15 +16,11 @@ pub use crate::erl_init::erl_start;
 /// returns: the node ends through `erts_exit`.
 // Port of erts/emulator/sys/unix/erl_main.c (main) and erl_init.c:2617 (erl_start ending in
 // `erts_sys_main_thread()`), OTP-29.1.1.
-pub fn erl_main(
-    argv: Vec<String>,
-    root: &Path,
-    initial_env: &[(String, String)],
-) -> Result<std::convert::Infallible, VmError> {
+pub fn erl_main(argv: Vec<String>, root: &Path, initial_env: &[(String, String)]) -> ! {
     // "Must be done before we have a chance to spawn any scheduler threads."
     crate::sys_signals::sys_init_signal_stack();
     let pre = erts_pre_early_init_cpu_topology();
-    let _vm = erl_start(argv, pre, root, initial_env)?;
+    erl_start(argv, pre, root, initial_env);
     crate::sys_signals::erts_sys_main_thread()
 }
 
@@ -35,7 +31,7 @@ pub(crate) fn erl_first_process_otp_init(
     vm: &mut Vm,
     modname: &str,
     boot_argv: &[String],
-) -> Result<crate::erl_process::Pid, VmError> {
+) -> crate::erl_process::Pid {
     let mut input_heap = VecHeap::new();
     let boot_list = {
         let mut builder = TermBuilder::new(&mut input_heap);
@@ -211,15 +207,6 @@ pub(crate) fn erl_init_atoms() {
     arinsal_term::intern_erl_init_atoms().expect("builtin erl_init atom names");
 }
 
-/// Directory containing this build's `erl_child_setup` (forker_start's `$BINDIR`).
-/// erlexec always exports BINDIR; cargo tests that skip erlexec must seed it the same way.
-#[cfg(test)]
-fn test_bindir() -> std::path::PathBuf {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| arinsal_difftest::test_bindir(&find_erl_child_setup()))
-        .clone()
-}
-
 #[cfg(test)]
 fn find_erl_child_setup() -> std::path::PathBuf {
     if let Some(path) = option_env!("CARGO_BIN_EXE_erl_child_setup") {
@@ -253,7 +240,7 @@ pub(crate) fn test_init_atoms() {
     INIT.call_once(|| {
         let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
         let mut argv = vec!["arinsal".to_owned(), "-S".into(), "1".into(), "--".into()];
-        crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
+        crate::erl_init::early_init(&mut argv, pre, &[]);
         arinsal_term::init_global_literals();
         arinsal_term::init_atom_table();
         arinsal_alloc::magic_ref::init_magic_ref_tables(1);
@@ -297,7 +284,8 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, crate::eval_carrier:
     static NODE: std::sync::OnceLock<std::sync::Mutex<TestNode>> = std::sync::OnceLock::new();
     NODE.get_or_init(|| {
         let root = arinsal_difftest::reference::otp_root().expect("OTP root (erl on PATH)");
-        let bindir = test_bindir();
+        // Tests call erl_start directly, so seed the BINDIR that erlexec normally exports.
+        let bindir = arinsal_difftest::test_bindir(&find_erl_child_setup());
         let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
         env.insert("ERL_ROOTDIR".into(), root.display().to_string());
         env.insert("BINDIR".into(), bindir.display().to_string());
@@ -315,15 +303,12 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, crate::eval_carrier:
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), launch.path.clone()),
         ];
-        let mut vm = TestNode::new(
-            erl_start(
-                launch.emu_argv.clone(),
-                pre,
-                Path::new(&launch.root_dir),
-                &initial_env,
-            )
-            .expect("start test node"),
-        );
+        let mut vm = TestNode::new(erl_start(
+            launch.emu_argv.clone(),
+            pre,
+            Path::new(&launch.root_dir),
+            &initial_env,
+        ));
         let init = Term::atom(global_atoms().intern("init").expect("intern init"));
         for _ in 0..12_000 {
             // `init:get_status/0` calls the registered `init`, which `init:boot/1` registers first.

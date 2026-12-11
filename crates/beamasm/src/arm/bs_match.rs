@@ -2,9 +2,9 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_jit_bs.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, is_register_backed};
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, is_register_backed, tmp_mem_ref};
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::{ArgLabel, Type};
+use crate::common::args::ArgLabel;
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::addr;
@@ -81,35 +81,6 @@ impl BeamModuleAssembler {
         crate::common::bs::beam_jit_bs_get_flags(value, &|index| self.beamfile_get_literal(index))
     }
 
-    /// Checks heap space for a match allocation while keeping the match context alive.
-    ///
-    /// The runtime call that follows allocates without collecting, so every allocating match
-    /// instruction reserves its words here with the instruction's live count. A context outside
-    /// the live prefix is parked in `X[live]` so that the collection updates it.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_gc_test_preserve), OTP-29.1.1.
-    pub fn emit_gc_test_preserve(&mut self, need: u32, live: u32, ctx: ArgVal) {
-        let index = match ctx.untyped() {
-            ArgVal {
-                ty: Type::XReg,
-                val: index,
-            } => index as u32,
-            _ => return self.emit_gc_test(0, need, live),
-        };
-        if index < live {
-            return self.emit_gc_test(0, need, live);
-        }
-        let parked = ArgVal::xreg(live);
-        let value = self.source_reg(ctx);
-        self.store_x(parked, value);
-        self.emit_gc_test(0, need, live + 1);
-        let value = self.source_reg(parked);
-        self.store_x(ctx, value)
-    }
-
-    fn store_x(&mut self, dst: ArgVal, src: Gpr) {
-        self.store_operand(dst, src)
-    }
-
     /// Tagged match-context pointer. Cached X registers are already stable; other operands
     /// are copied to `CTX` so a later field read can address them with `ldur`/`stur`.
     fn tagged_context(&mut self, ctx: ArgVal) -> Gpr {
@@ -143,67 +114,58 @@ impl BeamModuleAssembler {
     }
 
     /// Creates or reuses a `SUB_BITS` match context.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_start_match3), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_start_match3), OTP-29.1.1:
+    // the reused and the fresh context meet in `ARG2`, stored once after the join.
     pub fn emit_i_bs_start_match3(&mut self, src: ArgVal, live: ArgVal, fail: ArgVal, dst: ArgVal) {
         let (live, fail) = (live.val as u32, fail.val as u32);
         let next = self.code.new_label();
-        let hit = self.code.new_label();
-        let src_reg = self.source_reg_into(src, Gpr::x(8));
-        self.code.emit(|e| e.mov_reg(Gpr::x(8), src_reg));
+        self.mov_arg_to_reg(ARG2, src);
         if fail != 0 {
             let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.tbnz(Gpr::x(8), 0, fail_label);
+            self.emit_is_boxed_arg(fail_label, src, ARG2);
         }
         self.code.emit(|e| {
-            e.and_imm(CTX, Gpr::x(8), !7)?;
-            e.ldp(Gpr::x(10), Gpr::x(12), CTX, 0)?;
+            e.and_imm(TMP1, ARG2, !7)?;
+            e.ldp(TMP, TMP3, TMP1, 0)?;
             // Insert the sub-bits flags into the header and compare with a match context.
-            e.bfi(Gpr::x(10), Gpr::x(12), 0, 2)?;
-            e.cmp_imm(Gpr::x(10), (4 << 6) | 0x24 | 1, false)
+            e.bfi(TMP, TMP3, 0, 2)?;
+            e.cmp_imm(TMP, (4 << 6) | 0x24 | 1, false)
         });
-        self.code.b_cond(Cond::Eq, hit);
+        self.code.b_cond(Cond::Eq, next);
         if fail != 0 {
             let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.emit(|e| {
-                e.and_imm(Gpr::x(9), Gpr::x(10), 0x38)?;
-                e.cmp_imm(Gpr::x(9), 0x20, false)
+                e.and_imm(TMP, TMP, 0x38)?;
+                e.cmp_imm(TMP, 0x20, false)
             });
             self.code.b_cond(Cond::Ne, fail_label);
         }
-        // erts delegates construction of all fresh contexts to its ErlBits implementation.
-        // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:134-190.
-        self.emit_gc_test_preserve(ERL_SUB_BITS_SIZE, live, src);
-        let src_reg = self.source_reg_into(src, Gpr::x(8));
-        self.code.emit(|e| e.mov_reg(Gpr::x(8), src_reg));
+        self.emit_gc_test_preserve(ERL_SUB_BITS_SIZE, live, src, ARG2);
         emit_bs_runtime_call(
             self,
             addr(crate::raw::erts_bs_start_match_3 as *const ()),
             live as usize,
             crate::Update::HEAP,
-            &[Gpr::x(21), Gpr::x(8)],
+            &[Gpr::x(21), ARG2],
         );
-        self.code
-            .emit(|e| e.add_imm(Gpr::x(0), Gpr::x(0), 2, false));
-        self.store_register(dst, Gpr::x(0));
-        self.code.b(next);
-        self.code.bind(hit);
-        self.store_register(dst, Gpr::x(8));
+        self.code.emit(|e| e.add_imm(ARG2, ARG1, 2, false));
         self.code.bind(next);
+        self.mov_reg_to_arg(dst, ARG2);
     }
 
     /// Reads the current bit position into a destination term.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:236-255, OTP-29.1.1.
     pub fn emit_i_bs_get_position(&mut self, ctx: ArgVal, dst: ArgVal) {
-        // One unscaled load of `start`. The position is tagged in a temporary so the
-        // cursor registers stay available to the next command.
-        // Port of instr_bs.cpp:244-252, OTP-29.1.1.
-        let source = self.source_reg(ctx);
-        self.code.emit(|e| {
-            e.ldur(Gpr::x(10), source, 14)?;
-            e.lsl_imm(Gpr::x(10), Gpr::x(10), 4)?;
-            e.orr_imm(Gpr::x(10), Gpr::x(10), 0xf)
+        let context = self.load_source_any(ctx, TMP1, &[]);
+        let position = self.pair_destination(dst, TMP);
+        self.preserve_cache(&[position.reg], |this| {
+            this.code.emit(|e| {
+                e.ldur(position.reg, context, 14)?;
+                e.lsl_imm(position.reg, position.reg, 4)?;
+                e.orr_imm(position.reg, position.reg, 0xf)
+            });
         });
-        self.store_register(dst, Gpr::x(10))
+        self.flush_var(position);
     }
 
     /// Restores a saved match position.
@@ -514,16 +476,21 @@ impl BeamModuleAssembler {
         if !self.emit_bs_field_size(bits, unit, fail_label) {
             return;
         }
-        self.emit_gc_test_preserve(heap_need, live, ctx);
-        let context = self.source_reg(ctx);
-        self.code.emit(|e| e.and_imm(CTX, context, !7));
-        self.emit_bs_field_size(bits, unit, fail_label);
+        let tmp_mem = tmp_mem_ref(0);
+        self.code
+            .emit(|e| e.str_uoff(FIELD_BITS, Gpr::x(19), tmp_mem));
+        self.mov_arg_to_reg(ARG4, ctx);
+        self.emit_gc_test_preserve(heap_need, live, ctx, ARG4);
+        self.code.emit(|e| {
+            e.and_imm(ARG3, ARG4, !7)?;
+            e.ldr_uoff(ARG2, Gpr::x(19), tmp_mem)
+        });
         emit_bs_runtime_call(
             self,
             addr(crate::raw::erts_bs_get_binary_2 as *const ()),
             live as usize,
             crate::Update::HEAP,
-            &[Gpr::x(21), FIELD_BITS, CTX],
+            &[Gpr::x(21), ARG2, ARG3],
         );
         self.code.cbz(Gpr::x(0), fail_label);
         self.store_register(dst, Gpr::x(0))
@@ -555,10 +522,10 @@ impl BeamModuleAssembler {
             });
             self.code.b_cond(Cond::Ne, fail_label);
         }
-        self.emit_gc_test_preserve(BUILD_SUB_BITSTRING_HEAP_NEED, live, ctx);
-        let context = self.source_reg(ctx);
+        self.mov_arg_to_reg(ARG1, ctx);
+        self.emit_gc_test_preserve(BUILD_SUB_BITSTRING_HEAP_NEED, live, ctx, ARG1);
         self.code.emit(|e| {
-            e.and_imm(CTX, context, !7)?;
+            e.and_imm(CTX, ARG1, !7)?;
             e.ldp(ARG3, ARG4, CTX, 16)?;
             e.sub_reg(FIELD_BITS, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)
         });
@@ -620,9 +587,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_bs_get_tail), OTP-29.1.1.
     pub fn emit_bs_get_tail(&mut self, ctx: ArgVal, dst: ArgVal, live: ArgVal) {
         let live = live.val as u32;
-        // erts keeps the context in ARG1 across the GC test; here it stays in its register.
-        self.emit_gc_test_preserve(BUILD_SUB_BITSTRING_HEAP_NEED, live, ctx);
         self.mov_arg_to_reg(ARG1, ctx);
+        self.emit_gc_test_preserve(BUILD_SUB_BITSTRING_HEAP_NEED, live, ctx, ARG1);
         self.fragment_call(self.ga(GlobalLabels::BsGetTailShared));
         self.store_register(dst, ARG1)
     }
@@ -756,20 +722,20 @@ impl BeamModuleAssembler {
     ) {
         let (fail, live, flags) = (fail.val as u32, live.val as u32, flags.val as u32);
         let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.emit_gc_test_preserve(FLOAT_SIZE_OBJECT, live, ctx);
+        self.mov_arg_to_reg(ARG4, ctx);
+        self.emit_gc_test_preserve(FLOAT_SIZE_OBJECT, live, ctx, ARG4);
         if !self.emit_bs_field_size(bits, flags >> 3, fail_label) {
             return;
         }
         self.code
             .emit(|e| e.mov_const(Gpr::x(10), u64::from(flags)));
-        let context = self.source_reg(ctx);
-        self.code.emit(|e| e.and_imm(CTX, context, !7));
+        self.code.emit(|e| e.and_imm(ARG4, ARG4, !7));
         emit_bs_runtime_call(
             self,
             addr(crate::raw::erts_bs_get_float_2 as *const ()),
             live as usize,
             crate::Update::HEAP,
-            &[Gpr::x(21), FIELD_BITS, Gpr::x(10), CTX],
+            &[Gpr::x(21), FIELD_BITS, Gpr::x(10), ARG4],
         );
         self.code.cbz(Gpr::x(0), fail_label);
         self.store_register(dst, Gpr::x(0))

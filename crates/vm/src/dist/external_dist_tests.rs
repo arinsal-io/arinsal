@@ -123,11 +123,10 @@ fn fragmented_dist_payload_is_joined_after_control_decode() {
     let mut external = edep(&mut ede_data, &[], Some(&*dep));
     let words = usize::try_from(erts_decode_dist_ext_size(&mut external, false, false)).unwrap();
     let mut sequences = crate::dist::raw::DistSeqTree::default();
-    use crate::dist::raw::DistFragment;
-    assert!(matches!(
-        sequences.start(words, &external),
-        DistFragment::Pending
-    ));
+    use crate::dist::raw::{DistFragment, DistSeqNode};
+    let seq = DistSeqNode::allocate(words, &external).unwrap();
+    assert!(sequences.insert(seq));
+    assert!(DistSeqNode::copy_first_fragment(seq, &external));
     drop(dep);
     assert!(crate::node_tables::find_dist_entry(sysname).is_some());
     let mut continuation = ErtsDistExternalData::new(&[13, 14, 15], None);
@@ -166,11 +165,10 @@ fn three_fragments_join_in_data_order() {
     let mut external = edep(&mut ede_data, &[], Some(&*dep));
     let words = usize::try_from(erts_decode_dist_ext_size(&mut external, false, false)).unwrap();
     let mut sequences = crate::dist::raw::DistSeqTree::default();
-    use crate::dist::raw::DistFragment;
-    assert!(matches!(
-        sequences.start(words, &external),
-        DistFragment::Pending
-    ));
+    use crate::dist::raw::{DistFragment, DistSeqNode};
+    let seq = DistSeqNode::allocate(words, &external).unwrap();
+    assert!(sequences.insert(seq));
+    assert!(DistSeqNode::copy_first_fragment(seq, &external));
     drop(dep);
     let mut second = ErtsDistExternalData::new(&[3, 4], None);
     (second.seq_id, second.frag_id) = (4, 2);

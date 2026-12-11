@@ -93,9 +93,7 @@ fn monitor_collection(process: &Process, pid: Pid, kind: usize, value: u64) {
                 atoms::LARGE_HEAP
             };
             let pid = Term::from(pid);
-            let term = builder
-                .tuple(&[Term::atom(atoms::MONITOR), pid, Term::atom(tag), list])
-                .expect("system monitor message heap size");
+            let term = builder.tuple4(Term::atom(atoms::MONITOR), pid, Term::atom(tag), list);
             enqueue_sysmon(
                 pid,
                 session,
@@ -173,14 +171,12 @@ fn long_schedule_message(
     let list = builder.cons(out_term, Term::NIL);
     let list = builder.cons(in_term, list);
     let list = builder.cons(timeout, list);
-    let message = builder
-        .tuple(&[
-            Term::atom(arinsal_term::atoms::MONITOR),
-            pid,
-            Term::atom(arinsal_term::atoms::LONG_SCHEDULE),
-            list,
-        ])
-        .ok()?;
+    let message = builder.tuple(&[
+        Term::atom(arinsal_term::atoms::MONITOR),
+        pid,
+        Term::atom(arinsal_term::atoms::LONG_SCHEDULE),
+        list,
+    ]);
     debug_assert_eq!(heap.len(), words);
     Some((
         message,
@@ -211,14 +207,12 @@ pub(crate) fn after_port_task(port: Term, operation: &str, elapsed_nanoseconds: 
             );
             let list = builder.cons(op, Term::NIL);
             let list = builder.cons(timeout, list);
-            let term = builder
-                .tuple(&[
-                    Term::atom(atoms::MONITOR),
-                    port,
-                    Term::atom(atoms::LONG_SCHEDULE),
-                    list,
-                ])
-                .expect("long schedule message heap size");
+            let term = builder.tuple(&[
+                Term::atom(atoms::MONITOR),
+                port,
+                Term::atom(atoms::LONG_SCHEDULE),
+                list,
+            ]);
             enqueue_sysmon(
                 port,
                 session,
@@ -357,9 +351,8 @@ fn monitor_long_msgq_off(p: &mut crate::CP<'_>) {
 // Port of erts/emulator/beam/erl_trace.c (monitor_generic), OTP-29.1.1.
 fn monitor_generic(id: Term, kind: arinsal_term::Atom, spec: Term, session: &ErtsTraceSession) {
     let mut heap = arinsal_term::message::MessageHeapBlock::with_words(5);
-    let term = TermBuilder::new(&mut heap)
-        .tuple(&[Term::atom(atoms::MONITOR), id, Term::atom(kind), spec])
-        .expect("monitor_generic allocated the four-tuple");
+    let term =
+        TermBuilder::new(&mut heap).tuple4(Term::atom(atoms::MONITOR), id, Term::atom(kind), spec);
     enqueue_sysmon(
         id,
         session,
@@ -529,9 +522,7 @@ fn dirty_test_body(
             // 3-word {ok, Big} tuple directly on the process heap/fragment.
             let mut alloc = ProcessHeapHandle(heap);
             let mut builder = TermBuilder::new(&mut alloc);
-            let big = builder
-                .pos_bignum_fill(9_999, |_| 4711)
-                .expect("9999 digits fits BIG_ARITY_MAX");
+            let big = builder.pos_bignum_fill(9_999, |_| 4711);
             Ok(builder.tuple2(Term::atom(atoms::OK), big))
         }
         _ => Err("badarg"),
@@ -1074,9 +1065,7 @@ fn gather_ahist_append_result(
     for &count in counts {
         slot_terms.push(builder.int_from_u64(count));
     }
-    let hist_tuple = builder
-        .tuple(slot_terms)
-        .expect("histogram tuple fits message buffer");
+    let hist_tuple = builder.tuple(slot_terms);
     let identity = match origin {
         HistOrigin::Atom(idx) => Term::atom(arinsal_term::Atom(idx)),
         HistOrigin::Immed(word) => Term::from_immed_word(word).expect("immediate origin term"),
@@ -1199,9 +1188,7 @@ fn gather_cinfo_append_result(
     for &count in &info.free_histogram {
         slot_terms.push(builder.int_from_u64(count as u64));
     }
-    let histogram_tuple = builder
-        .tuple(slot_terms)
-        .expect("carrier free histogram tuple fits message buffer");
+    let histogram_tuple = builder.tuple(slot_terms);
 
     let carrier_size = builder.int_from_u64(info.carrier_size as u64);
     let unscanned_size = builder.int_from_u64(info.unscanned_size as u64);
@@ -1210,16 +1197,14 @@ fn gather_cinfo_append_result(
     } else {
         Term::atom(atoms::FALSE)
     };
-    let carrier_tuple = builder
-        .tuple(&[
-            allocator_atom,
-            in_pool,
-            carrier_size,
-            unscanned_size,
-            block_list,
-            histogram_tuple,
-        ])
-        .expect("carrier info tuple fits message buffer");
+    let carrier_tuple = builder.tuple(&[
+        allocator_atom,
+        in_pool,
+        carrier_size,
+        unscanned_size,
+        block_list,
+        histogram_tuple,
+    ]);
 
     finish.result_list = builder.cons(carrier_tuple, finish.result_list);
 }
@@ -1784,9 +1769,7 @@ fn internal_monitor_list_from(
             MonitorEntity::Resource(owner) => (resource_atom, builder.magic_ref(owner.clone())),
         };
         let reference = builder.local_ref(crate::unique::ordinary_ref_words(*id));
-        let tup = builder
-            .tuple(&[tag, kind, target_atom, reference, term, *extra])
-            .expect("6-tuple arity fits");
+        let tup = builder.tuple(&[tag, kind, target_atom, reference, term, *extra]);
         res = builder.cons(tup, res);
     }
     for &(id, pid, extra) in origins.iter().rev() {
@@ -1794,9 +1777,7 @@ fn internal_monitor_list_from(
             continue;
         };
         let reference = builder.local_ref(crate::unique::ordinary_ref_words(id));
-        let tup = builder
-            .tuple(&[tag, process_atom, origin_atom, reference, pid, extra])
-            .expect("6-tuple arity fits");
+        let tup = builder.tuple(&[tag, process_atom, origin_atom, reference, pid, extra]);
         res = builder.cons(tup, res);
     }
     debug_assert_eq!(hp.cursor(), hp.limit());
@@ -2264,8 +2245,7 @@ pub(crate) fn internal_state_set(
             p.set_gc_enabled(false);
             let index = p.heap().used_words();
             let broken = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-                .tuple(&[Term::atom(atoms::OK)])
-                .expect("1-tuple arity fits");
+                .tuple(&[Term::atom(atoms::OK)]);
             let base = p.heap().heap_bounds().0 as usize;
             let address = broken.tagged_word() & !7;
             let Some(word_index) = address
@@ -2462,8 +2442,7 @@ pub(crate) fn internal_state_set(
                 bytes.fill(0);
             }
             return TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-                .refc_binary(binary, bit_len)
-                .expect("refc_binary bit_len matches allocated byte size");
+                .refc_binary(binary, bit_len);
         }
         // Port of erts/emulator/beam/erl_bif_info.c:5274-5284 (node_tab_delayed_delete),
         // OTP-29.1.1.
@@ -2632,10 +2611,7 @@ fn test_multizero_timeout_in_timeout2(vproc: usize) {
 
 fn test_multizero_timeout_in_timeout3(vproc: usize) {
     let pid = crate::Pid::from_data(vproc as u64);
-    let Ok(done) = Message::copy_from(crate::atom_cache::put("multizero_timeout_in_timeout_done"))
-    else {
-        return;
-    };
+    let done = Message::copy_from(crate::atom_cache::put("multizero_timeout_in_timeout_done"));
     // erts_queue_message(proc, 0, mp, AM_multizero_timeout_in_timeout_done, am_system): the
     // timer callback runs on the scheduler whose wheel fired it.
     let _ = crate::erts_get_scheduler_data(|esdp| {

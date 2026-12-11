@@ -154,9 +154,6 @@ pub struct Process {
     /// The first member of the process is the fixed native ABI prefix.
     pub heap: ProcessHeap,
 }
-// SAFETY: ProcessHeader pointers refer only to this process's stable heap/code allocations.
-// The scheduler transfers exclusive ownership of each Process between workers.
-unsafe impl Send for Process {}
 const _: () = assert!(std::mem::offset_of!(Process, heap) == 0);
 
 pub use crate::monitor_link::{DistOrigin, MonitorInfo, OriginMonitor};

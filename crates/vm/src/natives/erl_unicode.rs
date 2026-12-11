@@ -1306,16 +1306,14 @@ fn do_bif_utf8_to_list(
             let new_bytes = make_integer(p, num_bytes_to_process - num_eaten);
             let new_processed = make_integer(p, num_processed_bytes + num_eaten);
             let state_term = Term::small(i64::from(state)).expect("a small state");
-            let trap_tuple = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-                .tuple(&[
-                    orig_bin,
-                    new_processed,
-                    new_bytes,
-                    new_chars,
-                    state_term,
-                    list,
-                ])
-                .expect("HAlloc");
+            let trap_tuple = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).tuple(&[
+                orig_bin,
+                new_processed,
+                new_bytes,
+                new_chars,
+                state_term,
+                list,
+            ]);
             bump_all_reds(p);
             return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple]);
         }
@@ -1650,8 +1648,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
             _ => atoms::WARNING,
         };
         let result = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-            .tuple(&[Term::atom(atoms::ERROR), Term::atom(warn_type)])
-            .expect("HAlloc");
+            .tuple2(Term::atom(atoms::ERROR), Term::atom(warn_type));
         return crate::native_hooks::raw(result);
     };
     let points: Vec<u32> = if encoding == ERL_FILENAME_UTF8_MAC {

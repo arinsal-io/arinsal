@@ -162,7 +162,13 @@ fn do_send_logger_message(
         }
         pairs.push((Term::atom(atoms::TIME), time));
         let md = builder.flatmap_from_pairs_with_random(&pairs, &mut random)?;
-        builder.tuple(&[Term::atom(atoms::LOG), tag, format, args, md])
+        Ok::<_, arinsal_term::TermError>(builder.tuple5(
+            Term::atom(atoms::LOG),
+            tag,
+            format,
+            args,
+            md,
+        ))
     })();
     let Ok(term) = event else {
         return;
@@ -236,15 +242,7 @@ pub(crate) fn bld_tuple<H: HeapAlloc + ?Sized>(
     builder: &mut TermBuilder<'_, H>,
     elems: &[Term],
 ) -> Term {
-    if elems.is_empty() {
-        return arinsal_term::global_empty_tuple();
-    }
-    let mut block = builder.reserve_boxed_words(1 + elems.len(), 0);
-    block.write_header((elems.len() as u64) << 6);
-    for &elem in elems {
-        block.write_term(elem);
-    }
-    block.finish()
+    builder.tuple(elems)
 }
 
 /// `erts_bld_uint` on the process heap: a small, or a bignum when it does not fit.

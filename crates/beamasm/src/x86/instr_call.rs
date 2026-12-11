@@ -1,16 +1,15 @@
 //! Port of erts/emulator/beam/jit/x86/instr_call.cpp, OTP-29.1.1.
 
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
-use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{CondCode, Mem, dword_ptr, qword_ptr};
 
 use super::beam_asm::register::{ARG1, ARG1D, ARG2, ARG3, ARG4, ARG5, C_P, E, FCALLS, RET};
 use super::beam_asm::{Update, process, process_ref, tmp_mem_q};
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
-use super::beam_asm_module::{BeamModuleAssembler, arg_label};
+use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::addr;
 pub use super::rt::{apply, fixed_apply, save_calls};
-use crate::common::args::ArgVal;
+use crate::common::args::{ArgExport, ArgLabel, ArgWord};
 
 // Port of the `apply3_mfa` initializer in instr_call.cpp:145, OTP-29.1.1.
 const fn mfa(function: arinsal_term::Atom, arity: usize) -> ErtsCodeMfa {
@@ -83,30 +82,30 @@ impl BeamModuleAssembler {
 
     /// `i_call CallDest`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:80-82 (emit_i_call), OTP-29.1.1.
-    pub fn emit_i_call(&mut self, call_dest: ArgVal) {
-        let target = self.call_label(call_dest);
+    pub fn emit_i_call(&mut self, call_dest: ArgLabel) {
+        let target = self.resolve_beam_label(call_dest);
         self.asm.erlang_call(target)
     }
 
     /// `i_call_last CallDest Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:84-88 (emit_i_call_last), OTP-29.1.1.
-    pub fn emit_i_call_last(&mut self, call_dest: ArgVal, deallocate: ArgVal) {
-        self.emit_deallocate(deallocate);
+    pub fn emit_i_call_last(&mut self, call_dest: ArgLabel, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate.into());
         self.emit_i_call_only(call_dest)
     }
 
     /// `i_call_only CallDest`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:90-94 (emit_i_call_only), OTP-29.1.1.
-    pub fn emit_i_call_only(&mut self, call_dest: ArgVal) {
+    pub fn emit_i_call_only(&mut self, call_dest: ArgLabel) {
         self.asm.emit_leave_frame();
-        let target = self.call_label(call_dest);
+        let target = self.resolve_beam_label(call_dest);
         self.asm.jmp(target);
     }
 
     /// `i_call_ext Exp`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:120-124 (emit_i_call_ext), OTP-29.1.1.
-    pub fn emit_i_call_ext(&mut self, export: ArgVal) {
-        self.mov_arg_to_reg(RET, export);
+    pub fn emit_i_call_ext(&mut self, export: ArgExport) {
+        self.mov_arg_to_reg(RET, export.into());
         let target = self.asm.emit_setup_dispatchable_call_active(RET);
         self.asm.erlang_call_m(target)
     }
@@ -114,8 +113,8 @@ impl BeamModuleAssembler {
     /// `i_call_ext_only Exp`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:126-132
     // (emit_i_call_ext_only), OTP-29.1.1.
-    pub fn emit_i_call_ext_only(&mut self, export: ArgVal) {
-        self.mov_arg_to_reg(RET, export);
+    pub fn emit_i_call_ext_only(&mut self, export: ArgExport) {
+        self.mov_arg_to_reg(RET, export.into());
         let target = self.asm.emit_setup_dispatchable_call_active(RET);
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.jmp_m(target));
@@ -124,9 +123,9 @@ impl BeamModuleAssembler {
     /// `i_call_ext_last Exp Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:134-145
     // (emit_i_call_ext_last), OTP-29.1.1.
-    pub fn emit_i_call_ext_last(&mut self, export: ArgVal, deallocate: ArgVal) {
-        self.emit_deallocate(deallocate);
-        self.mov_arg_to_reg(RET, export);
+    pub fn emit_i_call_ext_last(&mut self, export: ArgExport, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate.into());
+        self.mov_arg_to_reg(RET, export.into());
         let target = self.asm.emit_setup_dispatchable_call_active(RET);
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.jmp_m(target));
@@ -171,8 +170,8 @@ impl BeamModuleAssembler {
 
     /// `i_apply_last Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:184-187 (emit_i_apply_last), OTP-29.1.1.
-    pub fn emit_i_apply_last(&mut self, deallocate: ArgVal) {
-        self.emit_deallocate(deallocate);
+    pub fn emit_i_apply_last(&mut self, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate.into());
         self.emit_i_apply_only()
     }
 
@@ -187,13 +186,13 @@ impl BeamModuleAssembler {
     /// Builds the fixed-arity `apply/3` dispatch before its caller invokes the export.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:196-228 (emit_fixed_apply),
     // OTP-29.1.1.
-    fn emit_fixed_apply(&mut self, arity: ArgVal, include_i: bool) -> Mem {
+    fn emit_fixed_apply(&mut self, arity: ArgWord, include_i: bool) -> Mem {
         let dispatch = self.asm.new_label();
         let entry = self.asm.new_label();
 
         self.asm.align_erlang_cp();
         self.asm.bind(entry);
-        self.mov_arg_to_reg(ARG3, arity);
+        self.mov_arg_to_reg(ARG3, arity.into());
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
         self.asm.emit_enter_runtime(update);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
@@ -217,32 +216,29 @@ impl BeamModuleAssembler {
 
     /// `apply Arity`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:231-234 (emit_apply), OTP-29.1.1.
-    pub fn emit_apply(&mut self, arity: ArgVal) {
+    pub fn emit_apply(&mut self, arity: ArgWord) {
         let target = self.emit_fixed_apply(arity, false);
         self.asm.erlang_call_m(target)
     }
 
     /// `apply_last Arity Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:236-246 (emit_apply_last), OTP-29.1.1.
-    pub fn emit_apply_last(&mut self, arity: ArgVal, deallocate: ArgVal) {
-        self.emit_deallocate(deallocate);
+    pub fn emit_apply_last(&mut self, arity: ArgWord, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate.into());
         let target = self.emit_fixed_apply(arity, true);
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.jmp_m(target));
-    }
-
-    fn call_label(&self, call_dest: ArgVal) -> Label {
-        self.resolve_beam_label(arg_label(call_dest))
     }
 }
 
 #[cfg(test)]
 pub(crate) mod differential_tests {
     use super::*;
+    use crate::common::args::ArgVal;
     use crate::x86::beam_asm_global::GLOBAL_LABELS;
     use crate::x86::beam_asm_module::LambdaPatch;
     use crate::x86::jdump::{erts_dump, erts_to_arinsal, gnu_as, matches_with_global_jumps};
-    use arinsal_x64::buf::Section;
+    use arinsal_x64::buf::{Label, Section};
 
     const FAR_LABEL_PADDING: usize = 200;
 
@@ -646,7 +642,7 @@ pub(crate) mod differential_tests {
             &calls,
             "i_call_f",
             |_| true,
-            |m| m.emit_i_call(ArgVal::label(1)),
+            |m| m.emit_i_call(ArgLabel::new(1)),
             &[TargetRewrite {
                 source: "new_type_test/2",
                 target: Target::Beam(1),
@@ -658,7 +654,7 @@ pub(crate) mod differential_tests {
             &calls,
             "i_call_last_ft",
             |_| true,
-            |m| m.emit_i_call_last(ArgVal::label(1), ArgVal::word(2)),
+            |m| m.emit_i_call_last(ArgLabel::new(1), ArgVal::word(2).r#as()),
             &[TargetRewrite {
                 source: "old_type_test/2",
                 target: Target::Beam(1),
@@ -670,7 +666,7 @@ pub(crate) mod differential_tests {
             &calls,
             "i_call_only_f",
             |_| true,
-            |m| m.emit_i_call_only(ArgVal::label(1)),
+            |m| m.emit_i_call_only(ArgLabel::new(1)),
             &[TargetRewrite {
                 source: "new_type_test/2",
                 target: Target::Beam(1),
@@ -682,7 +678,7 @@ pub(crate) mod differential_tests {
             &calls,
             "i_call_ext_e",
             |_| true,
-            |m| m.emit_i_call_ext(ArgVal::export(0)),
+            |m| m.emit_i_call_ext(ArgVal::export(0).r#as()),
             no_targets,
             no_pointers,
             &[],
@@ -691,7 +687,7 @@ pub(crate) mod differential_tests {
             &ordsets,
             "i_call_ext_only_e",
             |_| true,
-            |m| m.emit_i_call_ext_only(ArgVal::export(0)),
+            |m| m.emit_i_call_ext_only(ArgVal::export(0).r#as()),
             no_targets,
             no_pointers,
             &[],
@@ -700,7 +696,7 @@ pub(crate) mod differential_tests {
             &calls,
             "i_call_ext_last_et",
             |_| true,
-            |m| m.emit_i_call_ext_last(ArgVal::export(0), ArgVal::word(0)),
+            |m| m.emit_i_call_ext_last(ArgVal::export(0).r#as(), ArgVal::word(0).r#as()),
             no_targets,
             no_pointers,
             &[],
@@ -712,7 +708,7 @@ pub(crate) mod differential_tests {
             &file,
             "apply_t",
             |block| block.iter().any(|line| line == "mov edx, 1"),
-            |m| m.emit_apply(ArgVal::word(1)),
+            |m| m.emit_apply(ArgVal::word(1).r#as()),
             &[TargetRewrite {
                 source: "L481",
                 target: Target::Fragment(GlobalLabels::RaiseExceptionShared),
@@ -724,7 +720,7 @@ pub(crate) mod differential_tests {
             &raw_file_io,
             "apply_last_tt",
             |_| true,
-            |m| m.emit_apply_last(ArgVal::word(3), ArgVal::word(2)),
+            |m| m.emit_apply_last(ArgVal::word(3).r#as(), ArgVal::word(2).r#as()),
             &[TargetRewrite {
                 source: "L52",
                 target: Target::Fragment(GlobalLabels::RaiseExceptionShared),
@@ -748,7 +744,7 @@ pub(crate) mod differential_tests {
             &net_kernel,
             "i_apply_last_t",
             |_| true,
-            |m| m.emit_i_apply_last(ArgVal::word(3)),
+            |m| m.emit_i_apply_last(ArgVal::word(3).r#as()),
             &[TargetRewrite {
                 source: "L925",
                 target: Target::Fragment(GlobalLabels::RaiseExceptionShared),

@@ -34,7 +34,7 @@ fn minimum_size_mixed_hamt_matches_erl() {
         let key = match key_index % 6 {
             0 => Term::small(n + 100_000).unwrap(),
             1 => builder.float(n as f64 + 0.5),
-            2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
+            2 => builder.tuple(&[Term::small(n).unwrap()]),
             3 => builder.list_from_iter([Term::small(n).unwrap()]),
             4 => builder.binary(&(key_index as u32).to_be_bytes()),
             _ => Term::small(-n - 1).unwrap(),

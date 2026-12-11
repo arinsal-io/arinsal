@@ -527,15 +527,12 @@ impl RemoteObject {
     /// The object on `heap`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message: copy of
     // `mdep->md.origin.other.item` / TUPLE2(name, node)), OTP-29.1.1.
-    pub(crate) fn build(
-        self,
-        heap: &mut impl arinsal_term::HeapAlloc,
-    ) -> Result<Term, arinsal_term::TermError> {
+    pub(crate) fn build(self, heap: &mut impl arinsal_term::HeapAlloc) -> Term {
         match self.name {
             Some(name) => {
-                arinsal_term::TermBuilder::new(heap).tuple(&[Term::atom(name), self.target])
+                arinsal_term::TermBuilder::new(heap).tuple2(Term::atom(name), self.target)
             }
-            None => Ok(arinsal_term::copy_term(self.target, heap)),
+            None => arinsal_term::copy_term(self.target, heap),
         }
     }
 

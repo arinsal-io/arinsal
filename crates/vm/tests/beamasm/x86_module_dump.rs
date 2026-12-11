@@ -242,9 +242,9 @@ fn assemble_nif_stub(dump_function: &DumpFunction) -> Result<(Vec<u8>, Vec<OpSpa
     push(&ba, "i_breakpoint_trampoline", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     ba.emit_call_nif(
-        ArgVal::word(words[0]),
-        ArgVal::word(words[1]),
-        ArgVal::word(words[2]),
+        ArgVal::word(words[0]).r#as(),
+        ArgVal::word(words[1]).r#as(),
+        ArgVal::word(words[2]).r#as(),
     );
     push(&ba, "call_nif_WWW", start);
     let code = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();

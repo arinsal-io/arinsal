@@ -61,7 +61,7 @@ pub(crate) fn erts_make_pid_ref(c_p: &mut crate::CP<'_>) -> Term {
     let mut heap = ProcessHeapHandle(c_p.heap_mut());
     let mut ref_n = [0; 3];
     crate::unique::erts_make_ref_in_array(&mut ref_n);
-    Term::local_pid_ref(&mut heap, ref_n, pid.into()).expect("c_p's pid is a local pid")
+    Term::local_pid_ref(&mut heap, ref_n, pid.into())
 }
 
 fn option_flags(options: Term) -> Option<(bool, bool)> {

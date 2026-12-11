@@ -9,8 +9,8 @@ use crate::monitor_link::node_flag;
 use crate::natives::bif::{erts_bif_prep_trap, erts_bif_prep_yield_return};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::erl_term::tuple_pair;
-use arinsal_term::raw::{Cons, Tuple, proper_list_len};
-use arinsal_term::{ExportEntry, ProcessHeapHandle, Term, TermBuilder, atoms};
+use arinsal_term::raw::{Cons, Tuple, cons_at, proper_list_len, term_from_bits};
+use arinsal_term::{ExportEntry, HeapAlloc, ProcessHeapHandle, Term, TermBuilder, atoms};
 
 static SPAWN_REQUEST_YIELD_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
@@ -220,16 +220,22 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
             // OTP-29.1.1: rebuild only the prefix before the last removed option and reuse
             // `new_opts` as the tail.
             let mut heap = ProcessHeapHandle(p.heap_mut());
-            let mut list_builder = TermBuilder::new(&mut heap).reserve_cons_list(rebuild_opts);
+            let start = heap.alloc_halloc(2 * rebuild_opts);
+            let mut hp = start.wrapping_add(2 * (rebuild_opts - 1));
+            let make_list = |cell: *mut u64| term_from_bits(cell.addr() as u64 | 1);
+            let push = |hp: &mut *mut u64, car| {
+                let cell = *hp;
+                *hp = cell.wrapping_sub(2);
+                cons_at(cell, car, make_list(*hp))
+            };
+            let reusable_tail = new_opts;
+            new_opts = make_list(hp);
+            let mut previous = Term::NIL;
             if add_link {
-                list_builder
-                    .append(Term::atom(atoms::LINK))
-                    .expect("reserved rebuild_opts cons cells");
+                previous = push(&mut hp, Term::atom(atoms::LINK));
             }
             if add_monitor {
-                list_builder
-                    .append(Term::atom(atoms::MONITOR))
-                    .expect("reserved rebuild_opts cons cells");
+                previous = push(&mut hp, Term::atom(atoms::MONITOR));
             }
             let mut scan = opts;
             let mut rm_cnt = 0usize;
@@ -244,18 +250,17 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
                 {
                     rm_cnt += 1;
                     if rm_cnt == rm_opts {
-                        debug_assert_eq!(scan, new_opts);
+                        debug_assert_eq!(scan, reusable_tail);
+                        Cons::try_from(previous)
+                            .expect("rebuilt prefix precedes its reusable tail")
+                            .set_tail(scan);
                         break;
                     }
                     continue;
                 }
-                list_builder
-                    .append(car)
-                    .expect("reserved rebuild_opts cons cells");
+                previous = push(&mut hp, car);
             }
-            new_opts = list_builder
-                .finish(new_opts)
-                .expect("filled exact rebuild_opts cons cells");
+            debug_assert_eq!(hp, start.wrapping_sub(2));
         }
         opts = new_opts;
     }
@@ -506,8 +511,7 @@ fn send_spawn_error(
     if no_error_msg {
         return;
     }
-    super::erl_process::erts_send_local_spawn_reply(p, None, tag, reference, reason, Term::NIL)
-        .expect("a spawn error reply to the running parent is queued");
+    super::erl_process::erts_send_local_spawn_reply(p, None, tag, reference, reason, Term::NIL);
 }
 
 #[cfg(test)]

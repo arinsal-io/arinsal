@@ -4,7 +4,10 @@
 use crate::common::args::Type;
 use arinsal_x64::enc::{self as enc, CondCode, Mem, byte_ptr, qword_ptr};
 
-use crate::common::args::{ArgVal, Relation, memory_relation};
+use crate::common::args::{
+    ArgConstant, ArgLabel, ArgLiteral, ArgRegister, ArgSource, ArgVal, ArgWord, ArgXRegister,
+    Relation, memory_relation,
+};
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 
 use super::beam_asm::register::{
@@ -15,7 +18,7 @@ use super::beam_asm::{
     get_arg_ref, get_car_ref, get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
-use super::beam_asm_module::{BeamModuleAssembler, arg_label, arg_word};
+use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::{
     addr, beam_jit_get_map_elements, erts_gc_new_map, erts_gc_update_map_assoc,
     erts_gc_update_map_exact, erts_maps_put, erts_maps_update, get_map_element,
@@ -357,14 +360,20 @@ impl BeamGlobalAssembler {
 impl BeamModuleAssembler {
     /// `new_map`: embeds the key/value vector and calls the GC-aware constructor fragment.
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:255-267 (emit_new_map), OTP-29.1.1.
-    pub fn emit_new_map(&mut self, dst: ArgVal, live: ArgVal, size: ArgVal, args: &[ArgVal]) {
-        assert_eq!(arg_word(size), args.len() as u64);
-        self.asm.mov_imm(ARG3, arg_word(live));
+    pub fn emit_new_map(
+        &mut self,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        args: &[ArgVal],
+    ) {
+        debug_assert_eq!(size.get(), args.len() as u64);
+        self.asm.mov_imm(ARG3, live.get());
         self.asm.mov_imm(ARG4, args.len() as u64);
         self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32);
         let fragment = self.ga_get(GlobalLabels::NewMapShared);
         self.asm.fragment_call_abs(fragment);
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Builds a literal-key flatmap directly on the heap, using the AVX pair copy when erts does.
@@ -372,20 +381,20 @@ impl BeamModuleAssembler {
     // (emit_i_new_small_map_lit), OTP-29.1.1.
     pub fn emit_i_new_small_map_lit(
         &mut self,
-        dst: ArgVal,
-        live: ArgVal,
-        keys: ArgVal,
-        size: ArgVal,
+        dst: ArgRegister,
+        live: ArgWord,
+        keys: ArgLiteral,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        assert_eq!(arg_word(size), args.len() as u64);
-        let live = arg_word(live);
+        debug_assert_eq!(size.get(), args.len() as u64);
+        let live = live.get();
         self.emit_gc_test(0, args.len() as u64 + MAP_HEADER_FLATMAP_SZ + 1, live);
 
         let mut data = Vec::with_capacity(args.len() + MAP_HEADER_FLATMAP_SZ as usize + 1);
         data.push(ArgVal::word(MAP_HEADER_FLATMAP));
-        data.push(size);
-        data.push(keys);
+        data.push(size.into());
+        data.push(keys.into());
         data.extend_from_slice(args);
         let size = data.len();
         self.asm
@@ -442,16 +451,24 @@ impl BeamModuleAssembler {
         self.asm
             .emit(|e| e.lea(ARG1, byte_ptr(HTOP, TAG_PRIMARY_BOXED as i32)));
         self.asm.emit(|e| e.add_ri(HTOP, (size * 8) as i64));
-        self.mov_arg_from_reg(dst, ARG1)
+        self.mov_arg_from_reg(dst.into(), ARG1)
     }
 
     /// Looks up one map element through the shared flatmap/HAMT fragment when the key may be
     /// immediate and BMI2 is available; otherwise calls the generic runtime lookup.
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:395-419 (emit_i_get_map_element),
     // OTP-29.1.1.
-    pub fn emit_i_get_map_element(&mut self, fail: ArgVal, src: ArgVal, key: ArgVal, dst: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        self.mov_arg_to_reg(ARG1, src);
+    pub fn emit_i_get_map_element(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgRegister,
+        key: ArgRegister,
+        dst: ArgRegister,
+    ) {
+        let fail = self.resolve_beam_label(fail);
+        let key = ArgVal::from(key);
+        let dst = ArgVal::from(dst);
+        self.mov_arg_to_reg(ARG1, src.into());
         self.mov_arg_to_reg(ARG2, key);
 
         if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE)
@@ -479,13 +496,14 @@ impl BeamModuleAssembler {
     // (emit_i_get_map_elements), OTP-29.1.1.
     pub fn emit_i_get_map_elements(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        size: ArgVal,
+        fail: ArgLabel,
+        src: ArgSource,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        assert_eq!(arg_word(size), args.len() as u64);
+        let fail = self.resolve_beam_label(fail);
+        let src = ArgVal::from(src);
+        debug_assert_eq!(size.get(), args.len() as u64);
         assert_eq!(args.len() % 3, 0);
 
         let generic = self.asm.new_label();
@@ -565,16 +583,18 @@ impl BeamModuleAssembler {
     // (emit_i_get_map_element_hash), OTP-29.1.1.
     pub fn emit_i_get_map_element_hash(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        key: ArgVal,
-        hash: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        src: ArgRegister,
+        key: ArgConstant,
+        hash: ArgWord,
+        dst: ArgRegister,
     ) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        self.mov_arg_to_reg(ARG1, src);
+        let fail = self.resolve_beam_label(fail);
+        let key = ArgVal::from(key);
+        let dst = ArgVal::from(dst);
+        self.mov_arg_to_reg(ARG1, src.into());
         self.mov_arg_to_reg(ARG2, key);
-        self.mov_arg_to_reg(ARG3, hash);
+        self.mov_arg_to_reg(ARG3, hash.into());
 
         if key.is_immed() && BeamAssembler::has_cpu_feature(CpuFeature::Bmi2) {
             let fragment = self.ga_get(GlobalLabels::IGetMapElementHashShared);
@@ -589,7 +609,7 @@ impl BeamModuleAssembler {
             self.asm.jcc(CondCode::E, fail);
         }
 
-        if !(dst.is_x_register() && dst.reg() == Some(SCRATCH_X_REG)) {
+        if !(dst.is_x_register() && dst.r#as::<ArgXRegister>().get() == SCRATCH_X_REG) {
             self.mov_arg_from_reg(dst, RET);
         }
     }
@@ -599,14 +619,15 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_update_map_assoc(
         &mut self,
-        src: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        size: ArgVal,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        assert_eq!(arg_word(size), args.len() as u64);
-        let live = arg_word(live);
+        debug_assert_eq!(size.get(), args.len() as u64);
+        let live = live.get();
+        let src = ArgVal::from(src);
         if args.len() == 2 {
             self.mov_arg_to_reg(ARG2, args[0]);
             self.mov_arg_to_reg(ARG3, args[1]);
@@ -621,7 +642,7 @@ impl BeamModuleAssembler {
             let fragment = self.ga_get(GlobalLabels::UpdateMapAssocShared);
             self.asm.fragment_call_abs(fragment);
         }
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Applies exact map updates, branching to the fail label or raising BADKEY as erts specifies.
@@ -629,16 +650,16 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_update_map_exact(
         &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        size: ArgVal,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        assert_eq!(arg_word(size), args.len() as u64);
-        let fail = arg_label(fail);
-        let live = arg_word(live);
+        debug_assert_eq!(size.get(), args.len() as u64);
+        let live = live.get();
+        let src = ArgVal::from(src);
         if args.len() == 2 && fail.get() == 0 {
             self.mov_arg_to_reg(ARG2, args[0]);
             self.mov_arg_to_reg(ARG3, args[1]);
@@ -660,7 +681,7 @@ impl BeamModuleAssembler {
                 self.asm.fragment_call_abs(fragment);
             }
         }
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 }
 
@@ -669,7 +690,6 @@ impl BeamModuleAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::args::ArgLabel;
     use crate::x86::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
     use crate::x86::jdump::{
         erts_boot_atom_word, erts_dump, erts_to_arinsal, gnu_as, matches_with_global_jumps,
@@ -704,10 +724,10 @@ mod tests {
         addresses[GlobalLabels::GarbageCollect as usize] = Some(0x7000_0000);
         let mut module = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         module.emit_i_new_small_map_lit(
-            ArgVal::xreg(0),
-            ArgVal::word(1),
-            ArgVal::literal(0x1234),
-            ArgVal::word(1),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::word(1).r#as(),
+            ArgVal::literal(0x1234).r#as(),
+            ArgVal::word(1).r#as(),
             &[ArgVal::xreg(1)],
         );
         assert!(!module.asm.a.bytes(Section::Code).is_empty());
@@ -956,9 +976,9 @@ mod tests {
         let mut new_map = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         new_map.asm.emit(|e| e.nop());
         new_map.emit_new_map(
-            ArgVal::xreg(0),
-            ArgVal::word(0),
-            ArgVal::word(2),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::word(0).r#as(),
+            ArgVal::word(2).r#as(),
             &[ArgVal::immed(0x17), ArgVal::immed(ok)],
         );
         let mut code = new_map.asm.a.bytes(Section::Code)[1..].to_vec();
@@ -985,10 +1005,10 @@ mod tests {
             small_map.asm.emit(|e| e.nop());
         }
         small_map.emit_i_new_small_map_lit(
-            ArgVal::xreg(1),
-            ArgVal::word(2),
-            ArgVal::literal(i64::MAX),
-            ArgVal::word(2),
+            ArgVal::xreg(1).r#as(),
+            ArgVal::word(2).r#as(),
+            ArgVal::literal(i64::MAX).r#as(),
+            ArgVal::word(2).r#as(),
             &[ArgVal::xreg(1), ArgVal::immed(erl_kernel_errors)],
         );
         let op_end = small_map.asm.a.offset();
@@ -1008,10 +1028,10 @@ mod tests {
         addresses[GlobalLabels::UpdateMapSingleAssocShared as usize] = Some(0x7000_3000);
         let mut assoc = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         assoc.emit_update_map_assoc(
-            ArgVal::yreg(3),
-            ArgVal::xreg(1),
-            ArgVal::word(2),
-            ArgVal::word(2),
+            ArgVal::yreg(3).r#as(),
+            ArgVal::xreg(1).r#as(),
+            ArgVal::word(2).r#as(),
+            ArgVal::word(2).r#as(),
             &[ArgVal::yreg(0), ArgVal::yreg(1)],
         );
         let assoc_code = assoc.asm.a.bytes(Section::Code).to_vec();
@@ -1036,11 +1056,11 @@ mod tests {
         addresses[GlobalLabels::UpdateMapSingleExactBodyShared as usize] = Some(0x7000_4000);
         let mut exact = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         exact.emit_update_map_exact(
-            ArgVal::yreg(3),
-            ArgVal::label(0),
-            ArgVal::yreg(3),
-            ArgVal::word(2),
-            ArgVal::word(2),
+            ArgVal::yreg(3).r#as(),
+            ArgLabel::new(0),
+            ArgVal::yreg(3).r#as(),
+            ArgVal::word(2).r#as(),
+            ArgVal::word(2).r#as(),
             &[ArgVal::yreg(0), ArgVal::xreg(0)],
         );
         let exact_code = exact.asm.a.bytes(Section::Code).to_vec();
@@ -1080,9 +1100,9 @@ mod tests {
             module.asm.emit(|e| e.nop());
         }
         module.emit_i_get_map_elements(
-            ArgVal::label(1),
-            ArgVal::xreg(1),
-            ArgVal::word(6),
+            ArgLabel::new(1),
+            ArgVal::xreg(1).r#as(),
+            ArgVal::word(6).r#as(),
             &[
                 ArgVal::immed(id),
                 ArgVal::xreg(SCRATCH_X_REG),
@@ -1136,7 +1156,12 @@ mod tests {
         module.mov_arg_to_reg(ARG1, ArgVal::xreg(0));
         module.mov_arg_to_reg(TMP1, key);
         let start = module.asm.a.offset();
-        module.emit_i_get_map_element(ArgVal::label(1), ArgVal::xreg(0), key, ArgVal::xreg(1));
+        module.emit_i_get_map_element(
+            ArgLabel::new(1),
+            ArgVal::xreg(0).r#as(),
+            key.r#as(),
+            ArgVal::xreg(1).r#as(),
+        );
         let fail = module.resolve_beam_label(ArgLabel::new(1));
         module.asm.bind(fail);
         let code = module.asm.a.bytes(Section::Code)[start..].to_vec();
@@ -1164,11 +1189,11 @@ mod tests {
         module.mov_arg_to_reg(ARG1, ArgVal::xreg(0));
         let start = module.asm.a.offset();
         module.emit_i_get_map_element_hash(
-            ArgVal::label(1),
-            ArgVal::xreg(0),
-            ArgVal::immed(connection_id),
-            ArgVal::word(immediate_internal_hash(connection_id)),
-            ArgVal::xreg(2),
+            ArgLabel::new(1),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::immed(connection_id).r#as(),
+            ArgVal::word(immediate_internal_hash(connection_id)).r#as(),
+            ArgVal::xreg(2).r#as(),
         );
         let fail = module.resolve_beam_label(ArgLabel::new(1));
         module.asm.bind(fail);

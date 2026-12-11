@@ -1,16 +1,13 @@
 //! Port of erts/emulator/beam/jit/x86/instr_select.cpp, OTP-29.1.1.
 
-use crate::common::args::Type;
-use arinsal_term::Term;
-use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{CondCode, Mem};
 
 use super::beam_asm::{
     Distance, emit_boxed_val,
     register::{ARG1, ARG2, ARG2D, RET},
 };
-use super::beam_asm_module::{BeamModuleAssembler, arg_label, arg_word};
-use crate::common::args::ArgVal;
+use super::beam_asm_module::BeamModuleAssembler;
+use crate::common::args::{ArgImmed, ArgLabel, ArgRegister, ArgSource, ArgVal, ArgWord};
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 
 const TAG_HEADER_MASK: i64 = 0x3f;
@@ -24,20 +21,16 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_i_select_tuple_arity(
         &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        size: ArgVal,
+        src: ArgRegister,
+        fail: ArgLabel,
+        _size: ArgWord,
         args: &[ArgVal],
     ) {
-        let fail = arg_label(fail);
-        let size = arg_word(size) as usize;
-        validate_size(size, args);
         let fail = self.resolve_beam_label(fail);
+        let src = ArgVal::from(src);
 
         self.mov_arg_to_reg(ARG2, src);
-        if !self.always_one_of(src, type_id::ALWAYS_BOXED) {
-            self.emit_is_boxed(fail, ARG2, Distance::Long);
-        }
+        self.emit_is_boxed_source(fail, src, ARG2, Distance::Long);
 
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
         self.asm
@@ -50,16 +43,9 @@ impl BeamModuleAssembler {
 
         let count = args.len() / 2;
         for index in 0..count {
-            let value = args[index];
-            let label = self.resolve_arg_label(args[index + count]);
-            let ArgVal {
-                ty: Type::Immediate,
-                val: value,
-            } = value
-            else {
-                unreachable!("tuple arity select value");
-            };
-            self.asm.emit(|e| e.cmp_ri(ARG2D, value as i64));
+            let value = args[index].r#as::<ArgImmed>();
+            let label = self.resolve_beam_label(args[index + count].r#as());
+            self.asm.emit(|e| e.cmp_ri(ARG2D, value.get() as i64));
             self.asm.jcc(CondCode::E, label);
         }
         self.asm.jcc(CondCode::NE, fail);
@@ -70,15 +56,13 @@ impl BeamModuleAssembler {
     // (emit_linear_search, emit_i_select_val_lins), OTP-29.1.1.
     pub fn emit_i_select_val_lins(
         &mut self,
-        src: ArgVal,
+        src: ArgSource,
         fail: ArgVal,
-        size: ArgVal,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        let size = arg_word(size) as usize;
-        validate_size(size, args);
-        self.mov_arg_to_reg(ARG2, src);
-        let fail = self.resolve_optional_fail(fail);
+        debug_assert_eq!(size.get(), args.len() as u64);
+        self.mov_arg_to_reg(ARG2, src.into());
         self.emit_linear_search(ARG2, fail, args)
     }
 
@@ -87,31 +71,24 @@ impl BeamModuleAssembler {
     // (emit_i_select_val_bins, emit_binsearch_nodes), OTP-29.1.1.
     pub fn emit_i_select_val_bins(
         &mut self,
-        src: ArgVal,
+        src: ArgSource,
         fail: ArgVal,
-        size: ArgVal,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        let size = arg_word(size) as usize;
-        validate_size(size, args);
+        debug_assert_eq!(size.get(), args.len() as u64);
         let count = args.len() / 2;
-        debug_assert!(count != 0, "binary select needs at least one value");
-
-        let (fail, fail_is_label) = match fail {
-            ArgVal {
-                ty: Type::Label, ..
-            } => (self.resolve_beam_label(fail.r#as()), true),
-            ArgVal {
-                ty: Type::Immediate,
-                val: value,
-            } if value == Term::NIL.word() => (self.asm.new_label(), false),
-            _ => unreachable!("select fail must be label or nil"),
+        let fail_label = if fail.is_label() {
+            self.resolve_beam_label(fail.r#as())
+        } else {
+            debug_assert!(fail.is_nil());
+            self.asm.new_label()
         };
 
-        self.mov_arg_to_reg(ARG2, src);
-        self.emit_binsearch_nodes(0, count - 1, fail, fail_is_label, args);
-        if !fail_is_label {
-            self.asm.bind(fail);
+        self.mov_arg_to_reg(ARG2, src.into());
+        self.emit_binsearch_nodes(0, count - 1, fail, args);
+        if fail.is_nil() {
+            self.asm.bind(fail_label);
         }
     }
 
@@ -120,37 +97,30 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_i_jump_on_val(
         &mut self,
-        src: ArgVal,
+        src: ArgSource,
         fail: ArgVal,
-        base: ArgVal,
-        size: ArgVal,
+        base: ArgWord,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        let base = arg_word(base);
-        let size = arg_word(size) as usize;
-        debug_assert!(size == args.len(), "jump table size does not match labels");
+        let base = base.get();
+        debug_assert_eq!(size.get(), args.len() as u64);
 
-        self.mov_arg_to_reg(ARG1, src);
+        self.mov_arg_to_reg(ARG1, src.into());
         self.asm.emit(|e| e.mov_rr(RET.r32(), ARG1.r32()));
         self.asm.emit(|e| e.and_ri(RET.r8(), TAG_IMMED1_MASK));
         self.asm.emit(|e| e.cmp_ri(RET.r8(), TAG_IMMED1_SMALL));
 
-        let fail_label = match fail {
-            ArgVal {
-                ty: Type::Label, ..
-            } => Some(self.resolve_beam_label(fail.r#as())),
-            ArgVal {
-                ty: Type::Immediate,
-                val: value,
-            } if value == Term::NIL.word() => None,
-            _ => unreachable!("jump table fail must be label or nil"),
+        let fail_label = if fail.is_label() {
+            let target = self.resolve_beam_label(fail.r#as());
+            self.asm.jcc(CondCode::NE, target);
+            target
+        } else {
+            debug_assert!(fail.is_nil());
+            let target = self.asm.new_label();
+            self.asm.short_jcc(CondCode::NE, target);
+            target
         };
-        let fallthrough = fail_label.is_none().then(|| self.asm.new_label());
-        if let Some(label) = fail_label {
-            self.asm.jcc(CondCode::NE, label);
-        } else if let Some(label) = fallthrough {
-            self.asm.short_jcc(CondCode::NE, label);
-        }
 
         self.asm
             .emit(|e| e.sar_ri(ARG1, i64::from(TAG_IMMED1_SIZE)));
@@ -164,18 +134,19 @@ impl BeamModuleAssembler {
         }
 
         self.asm.emit(|e| e.cmp_ri(ARG1, args.len() as i64));
-        if let Some(label) = fail_label {
-            self.asm.jcc(CondCode::AE, label);
-        } else if let Some(label) = fallthrough {
-            self.asm.short_jcc(CondCode::AE, label);
+        if fail.is_label() {
+            self.asm.jcc(CondCode::AE, fail_label);
+        } else {
+            self.asm.short_jcc(CondCode::AE, fail_label);
         }
 
+        debug_assert!(args.iter().all(|arg| arg.is_label()));
         self.embed_vararg_rodata(args, RET, 0);
         self.asm
             .emit(|e| e.jmp_m(Mem::base_index(RET, ARG1, 3, 0, 8)));
 
-        if let Some(label) = fallthrough {
-            self.asm.bind(label);
+        if fail.is_nil() {
+            self.asm.bind(fail_label);
         }
     }
 
@@ -183,20 +154,20 @@ impl BeamModuleAssembler {
     fn emit_linear_search(
         &mut self,
         comparand: arinsal_x64::enc::Gp,
-        fail: Option<Label>,
+        fail: ArgVal,
         args: &[ArgVal],
     ) {
         let count = args.len() / 2;
         let mut index = 0;
         while index < count {
-            let value = args[index];
+            let value = args[index].r#as::<ArgImmed>();
             let label_value = args[index + count];
 
             if index < count - 1 && label_value == args[index + count + 1] {
                 let destructive = index == count - 2;
                 if self.emit_optimized_two_way_select(
                     destructive,
-                    value,
+                    value.into(),
                     args[index + 1],
                     label_value,
                 ) {
@@ -205,18 +176,17 @@ impl BeamModuleAssembler {
                 }
             }
 
-            let label = self.resolve_arg_label(label_value);
-            self.cmp_arg_reg(comparand, value, ARG1);
+            let label = self.resolve_beam_label(label_value.r#as());
+            self.cmp_arg_reg(comparand, value.into(), ARG1);
             self.asm.jcc(CondCode::E, label);
             index += 1;
         }
 
-        self.emit_fail_branch(fail)
-    }
-
-    fn emit_fail_branch(&mut self, fail: Option<Label>) {
-        if let Some(fail) = fail {
-            self.asm.jmp(fail);
+        if fail.is_label() {
+            let target = self.resolve_beam_label(fail.r#as());
+            self.asm.jmp(target);
+        } else {
+            debug_assert!(fail.is_nil());
         }
     }
 
@@ -228,26 +198,15 @@ impl BeamModuleAssembler {
         value2: ArgVal,
         label: ArgVal,
     ) -> bool {
-        let (
-            ArgVal {
-                ty: Type::Immediate,
-                val: x,
-            },
-            ArgVal {
-                ty: Type::Immediate,
-                val: y,
-            },
-        ) = (value1, value2)
-        else {
-            return false;
-        };
+        let x = value1.r#as::<ArgImmed>().get();
+        let y = value2.r#as::<ArgImmed>().get();
         let combined = x | y;
         let diff = x ^ y;
         if diff & diff.wrapping_sub(1) != 0 {
             return false;
         }
 
-        let target = self.resolve_arg_label(label);
+        let target = self.resolve_beam_label(label.r#as());
         if destructive && fits_i32(diff as i64) {
             self.asm.emit(|e| e.or_ri(ARG2, diff as i64));
             self.cmp_arg_reg(ARG2, ArgVal::immed(combined), RET);
@@ -261,75 +220,46 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_select.cpp:135-197, OTP-29.1.1.
-    fn emit_binsearch_nodes(
-        &mut self,
-        left: usize,
-        right: usize,
-        fail: Label,
-        fail_is_label: bool,
-        args: &[ArgVal],
-    ) {
+    fn emit_binsearch_nodes(&mut self, left: usize, right: usize, fail: ArgVal, args: &[ArgVal]) {
         let count = args.len() / 2;
         debug_assert!(left <= right && right < count, "binary select interval");
 
         let mid = (left + right) >> 1;
-        let mid_value = args[mid];
+        let mid_value = args[mid].r#as::<ArgImmed>();
         let remaining = right - left + 1;
 
         if remaining <= 10 {
             let mut shrunk = Vec::with_capacity(remaining * 2);
             shrunk.extend_from_slice(&args[left..left + remaining]);
             shrunk.extend_from_slice(&args[count + left..count + left + remaining]);
-            self.emit_linear_search(ARG2, fail_is_label.then_some(fail), &shrunk);
+            self.emit_linear_search(ARG2, fail, &shrunk);
             return;
         }
 
-        self.cmp_arg_reg(ARG2, mid_value, ARG1);
+        self.cmp_arg_reg(ARG2, mid_value.into(), ARG1);
         if left == right {
-            let label = self.resolve_arg_label(args[mid + count]);
+            let label = self.resolve_beam_label(args[mid + count].r#as());
             self.asm.jcc(CondCode::E, label);
-            self.asm.jmp(fail);
+            let target = self.resolve_beam_label(fail.r#as());
+            self.asm.jmp(target);
             return;
         }
 
-        let equal = self.resolve_arg_label(args[mid + count]);
+        let equal = self.resolve_beam_label(args[mid + count].r#as());
         self.asm.jcc(CondCode::E, equal);
 
         if left == mid {
-            self.asm.jcc(CondCode::B, fail);
+            let target = self.resolve_beam_label(fail.r#as());
+            self.asm.jcc(CondCode::B, target);
         } else {
             let right_tree = self.asm.new_label();
             self.asm.jcc(CondCode::A, right_tree);
-            self.emit_binsearch_nodes(left, mid - 1, fail, fail_is_label, args);
+            self.emit_binsearch_nodes(left, mid - 1, fail, args);
             self.asm.bind(right_tree);
         }
 
-        self.emit_binsearch_nodes(mid + 1, right, fail, fail_is_label, args)
+        self.emit_binsearch_nodes(mid + 1, right, fail, args)
     }
-
-    fn resolve_arg_label(&self, value: ArgVal) -> Label {
-        self.resolve_beam_label(value.r#as())
-    }
-
-    fn resolve_optional_fail(&self, fail: ArgVal) -> Option<Label> {
-        match fail {
-            ArgVal {
-                ty: Type::Label, ..
-            } => Some(self.resolve_beam_label(fail.r#as())),
-            ArgVal {
-                ty: Type::Immediate,
-                val: value,
-            } if value == Term::NIL.word() => None,
-            _ => unreachable!("select fail must be label or nil"),
-        }
-    }
-}
-
-fn validate_size(size: usize, args: &[ArgVal]) {
-    debug_assert!(
-        size == args.len() && args.len().is_multiple_of(2),
-        "select size does not match pair table"
-    );
 }
 
 fn fits_i32(value: i64) -> bool {
@@ -339,9 +269,12 @@ fn fits_i32(value: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::args::Type;
     use crate::common::types::ArgType;
     use crate::x86::jdump::{beam_register, erts_dump, gnu_as, op_blocks};
+    use arinsal_term::Term;
     use arinsal_x64::buf::{RelocationKind, RelocationTarget, Section};
+    use similar_asserts::assert_eq;
 
     const MODULES: [&str; 6] = [
         "edlin",
@@ -761,7 +694,12 @@ mod tests {
                     continue;
                 };
                 compared += assert_block_matches_erts(&block, |m| {
-                    m.emit_i_select_val_lins(source, fail, ArgVal::word(args.len() as u64), &args)
+                    m.emit_i_select_val_lins(
+                        source.r#as(),
+                        fail,
+                        ArgVal::word(args.len() as u64).r#as(),
+                        &args,
+                    )
                 });
             }
         }
@@ -786,7 +724,12 @@ mod tests {
                     continue;
                 };
                 compared += assert_block_matches_erts(&block, |m| {
-                    m.emit_i_select_val_bins(source, fail, ArgVal::word(args.len() as u64), &args)
+                    m.emit_i_select_val_bins(
+                        source.r#as(),
+                        fail,
+                        ArgVal::word(args.len() as u64).r#as(),
+                        &args,
+                    )
                 });
             }
         }
@@ -818,9 +761,9 @@ mod tests {
                 compared += assert_block_matches_erts(&block, |m| {
                     let source = m.typed_arg(source.0, source.1);
                     m.emit_i_select_tuple_arity(
-                        source,
-                        ArgVal::label(fail),
-                        ArgVal::word(args.len() as u64),
+                        source.r#as(),
+                        ArgLabel::new(fail),
+                        ArgVal::word(args.len() as u64).r#as(),
                         &args,
                     )
                 });
@@ -869,10 +812,10 @@ mod tests {
                 let label_count = target_ids.iter().copied().chain([fail]).max().unwrap_or(0) + 1;
                 let mut assembler = BeamModuleAssembler::new(label_count);
                 assembler.emit_i_jump_on_val(
-                    source,
+                    source.r#as(),
                     ArgVal::label(fail),
-                    ArgVal::word(base),
-                    ArgVal::word(size as u64),
+                    ArgVal::word(base).r#as(),
+                    ArgVal::word(size as u64).r#as(),
                     &args,
                 );
                 for _ in 0..FAR_LABEL_PADDING {

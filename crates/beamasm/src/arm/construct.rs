@@ -1,7 +1,7 @@
 //! Inline list, tuple, and heap allocation emitters.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
-use crate::common::args::Type;
+use crate::common::args::{ArgXRegister, Type};
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
 use super::beam_asm::SUPER_TMP;
@@ -627,6 +627,40 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_const(Gpr::x(3), u64::from(live)));
         self.gc_fragment_call();
         self.code.bind(done);
+    }
+
+    /// Checks heap space and updates the preserved register if the collector moves its term.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:90-135, OTP-29.1.1.
+    pub(super) fn emit_gc_test_preserve(
+        &mut self,
+        need: u32,
+        live: u32,
+        preserve: ArgVal,
+        preserve_reg: Gpr,
+    ) {
+        const ARG3: Gpr = Gpr::x(2);
+        const ARG4: Gpr = Gpr::x(3);
+        let after_gc_check = self.code.new_label();
+        let bytes = (u64::from(need) + u64::from(RESERVED_WORDS)) * 8;
+        self.add(ARG3, HTOP, bytes);
+        self.code
+            .emit(|e| e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0));
+        self.code.b_cond(Cond::Ls, after_gc_check);
+
+        debug_assert!(live < MAX_LIVE_X_REGS);
+        // A preserved term that is not live is parked in `X[live]` so the collector moves it.
+        if preserve.is_x_register() && preserve.r#as::<ArgXRegister>().get() >= live {
+            let parked = ArgVal::xreg(live);
+            self.mov_reg_to_arg(parked, preserve_reg);
+            self.mov_value(ARG4, u64::from(live) + 1);
+            self.gc_fragment_call();
+            self.mov_arg_to_reg(preserve_reg, parked);
+        } else {
+            self.mov_value(ARG4, u64::from(live));
+            self.gc_fragment_call();
+            self.mov_arg_to_reg(preserve_reg, preserve);
+        }
+        self.code.bind(after_gc_check);
     }
 
     pub(super) fn emit_stack_check(&mut self, stack_words: u32, live: u32) {

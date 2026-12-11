@@ -27,17 +27,13 @@ pub(crate) fn os_info_init() {
         let flavor = Term::atom(intern(&os_flavor()));
 
         let mut build = arinsal_term::global_literal_allocate(3);
-        let tuple = TermBuilder::new(&mut build)
-            .tuple(&[os_type, flavor])
-            .expect("os_type literal");
+        let tuple = TermBuilder::new(&mut build).tuple2(os_type, flavor);
         arinsal_term::set_global_os_type(build.register(tuple));
 
         let mut build = arinsal_term::global_literal_allocate(4);
         let version = os_version();
         let elements = version.map(|value| Term::small(value).expect("OS version small int"));
-        let tuple = TermBuilder::new(&mut build)
-            .tuple(&elements)
-            .expect("os_version literal");
+        let tuple = TermBuilder::new(&mut build).tuple(&elements);
         arinsal_term::set_global_os_version(build.register(tuple));
     });
 }

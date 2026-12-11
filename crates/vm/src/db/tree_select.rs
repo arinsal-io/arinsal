@@ -528,18 +528,16 @@ fn select_continuation<H: HeapAlloc>(
     (list, got): (Term, usize),
 ) -> Option<Term> {
     let key = copy_term(key.term(), heap);
-    TermBuilder::new(heap)
-        .tuple(&[
-            tid,
-            key,
-            end_condition,
-            Term::small(chunk as i64)?,
-            reference,
-            list,
-            Term::small(i64::from(reverse))?,
-            Term::small(got as i64)?,
-        ])
-        .ok()
+    Some(TermBuilder::new(heap).tuple(&[
+        tid,
+        key,
+        end_condition,
+        Term::small(chunk as i64)?,
+        reference,
+        list,
+        Term::small(i64::from(reverse))?,
+        Term::small(got as i64)?,
+    ]))
 }
 
 /// `{Tid, Key, End, MatchProgram, Got}`.
@@ -552,12 +550,10 @@ fn count_continuation<H: HeapAlloc>(
     key: &SavedKey,
     end_condition: Term,
     got: usize,
-) -> Option<Term> {
+) -> Term {
     let key = copy_term(key.term(), heap);
     let got = TermBuilder::new(heap).int_from_i128(got as i128);
-    TermBuilder::new(heap)
-        .tuple(&[tid, key, end_condition, reference, got])
-        .ok()
+    TermBuilder::new(heap).tuple5(tid, key, end_condition, reference, got)
 }
 
 /// One select or select_count cycle and the result or trap it ends with.
@@ -609,8 +605,7 @@ fn select_tree_traverse(
             .reference
             .unwrap_or_else(|| program.reference(&mut heap));
         let (term, export) = if count {
-            let term = count_continuation(&mut heap, tid, reference, key, bound, got)
-                .ok_or(EtsError::BadArg)?;
+            let term = count_continuation(&mut heap, tid, reference, key, bound, got);
             (term, crate::natives::erl_db::ets_count_trap_export())
         } else {
             let term = select_continuation(
@@ -652,9 +647,7 @@ fn select_tree_traverse(
         return Ok(eot);
     }
     if end.key_bound {
-        return TermBuilder::new(&mut heap)
-            .tuple(&[accum, eot])
-            .map_err(|_| EtsError::BadArg);
+        return Ok(TermBuilder::new(&mut heap).tuple2(accum, eot));
     }
     Ok(crate::natives::bif::erts_bif_prep_trap_ret(
         p,
@@ -787,8 +780,7 @@ fn select_modify_tree_traverse(
         } else {
             copy_term(end_condition, &mut heap)
         };
-        let continuation = count_continuation(&mut heap, tid, reference, &key, end, total)
-            .ok_or(EtsError::BadArg)?;
+        let continuation = count_continuation(&mut heap, tid, reference, &key, end, total);
         let export = match operation {
             SelectModify::Delete => crate::natives::erl_db::ets_select_delete_trap_export(),
             SelectModify::Replace => crate::natives::erl_db::ets_replace_trap_export(),

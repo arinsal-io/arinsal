@@ -5,6 +5,9 @@
 //! the VM reads them and never names a backend item.
 
 use arinsal_term::ErtsCodePtr;
+use arinsal_thr_progress::InitOnceStatic;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// `BEAMASM_PERF_DUMP`: `+JPperf dump`.
@@ -21,17 +24,28 @@ pub(crate) const BEAMASM_PERF_ENABLED: u32 = BEAMASM_PERF_DUMP | BEAMASM_PERF_MA
 // etrs_jit_perf_directory), OTP-29.1.1: set by erl_start's `-JP` and `-JM` switches.
 pub(crate) static ERTS_JIT_PERF_SUPPORT: AtomicU32 = AtomicU32::new(0);
 pub(crate) static ERTS_JIT_SINGLE_MAP: AtomicBool = AtomicBool::new(false);
-static ETRS_JIT_PERF_DIRECTORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub(crate) const PERF_DIRECTORY_SIZE: usize = libc::PATH_MAX as usize;
+pub(crate) const DEFAULT_PERF_DIRECTORY: [u8; PERF_DIRECTORY_SIZE] = {
+    let mut path = [0; PERF_DIRECTORY_SIZE];
+    path[0] = b'/';
+    path[1] = b't';
+    path[2] = b'm';
+    path[3] = b'p';
+    path
+};
+static ETRS_JIT_PERF_DIRECTORY: InitOnceStatic<[u8; PERF_DIRECTORY_SIZE]> =
+    InitOnceStatic::with_value(DEFAULT_PERF_DIRECTORY);
 
-/// `sys_strncpy(etrs_jit_perf_directory, arg, ..)` (`+JPperfdirectory`). The buffer is written
-/// once: a repeated switch keeps the first directory, where erts copies the last.
-pub(crate) fn set_etrs_jit_perf_directory(directory: &str) {
-    let _ = ETRS_JIT_PERF_DIRECTORY.set(directory.to_owned());
+/// Publish the directory chosen by `erl_start` before JIT metadata initialization.
+pub(crate) fn set_etrs_jit_perf_directory(directory: [u8; PERF_DIRECTORY_SIZE]) {
+    ETRS_JIT_PERF_DIRECTORY.init(directory);
 }
 
 /// `etrs_jit_perf_directory`, `/tmp` unless `+JPperfdirectory` set it.
-pub(crate) fn etrs_jit_perf_directory() -> &'static str {
-    ETRS_JIT_PERF_DIRECTORY.get().map_or("/tmp", String::as_str)
+pub(crate) fn etrs_jit_perf_directory() -> &'static OsStr {
+    let directory = ETRS_JIT_PERF_DIRECTORY.get();
+    let end = directory.iter().position(|byte| *byte == 0).unwrap();
+    OsStr::from_bytes(&directory[..end])
 }
 
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:56-65 (the `ErtsCodePtr` globals declared
@@ -202,10 +216,59 @@ pub(crate) fn beam_call_trace_return() -> ErtsCodePtr {
 // Port of erts/emulator/beam/erl_init.c:292-296 (erl_init: beamasm_init before
 // init_emulator) and jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
 pub(crate) fn beamasm_init() {
+    crate::native_bridge::beamasm_metadata_early_init();
+    #[cfg(target_arch = "aarch64")]
+    arinsal_a64::exec::init_cache_info();
+    arinsal_asmjit::init_allocator(pick_allocator());
     #[cfg(target_arch = "aarch64")]
     crate::beamasm_integration::beamasm_init();
     #[cfg(target_arch = "x86_64")]
     x86::beamasm_init();
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (create_allocator), OTP-29.1.1.
+fn create_allocator(dual_mapping: bool) -> (Option<arinsal_asmjit::JitAllocator>, bool) {
+    let Ok(allocator) = arinsal_asmjit::JitAllocator::new(dual_mapping) else {
+        return (None, false);
+    };
+    let Ok(span) = allocator.alloc(1) else {
+        return (None, false);
+    };
+    let single_mapped = span.rx() == span.rw();
+    drop(span);
+    (Some(allocator), single_mapped)
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (pick_allocator), OTP-29.1.1.
+fn pick_allocator() -> arinsal_asmjit::JitAllocator {
+    use arinsal_term::{ExitMode, erts_exit};
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ERTS_JIT_SINGLE_MAP.store(true, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    if ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed) & BEAMASM_PERF_ENABLED != 0 {
+        ERTS_JIT_SINGLE_MAP.store(true, Ordering::Relaxed);
+    }
+    let single_map = ERTS_JIT_SINGLE_MAP.load(Ordering::Relaxed);
+    let (mut allocator, mut single_mapped) = (None, false);
+    if !single_map {
+        (allocator, single_mapped) = create_allocator(true);
+    }
+    if allocator.is_none() {
+        (allocator, single_mapped) = create_allocator(false);
+    }
+    if single_map && !single_mapped {
+        erts_exit(
+            ExitMode::Abort,
+            "beam/jit/beam_jit_main.cpp:232:pick_allocator(): Internal error: jit: Failed to allocate executable+writable memory. Either allow this or disable both the '+JPperf' and '+JMsingle' options.",
+        );
+    }
+    allocator.unwrap_or_else(|| {
+        erts_exit(
+            ExitMode::Abort,
+            "beam/jit/beam_jit_main.cpp:238:pick_allocator(): Internal error: jit: Cannot allocate executable memory. Use the interpreter instead.",
+        )
+    })
 }
 
 /// `init_emulator`: installs the BIF exports and their hidden trap exports after `beamasm_init`.
@@ -299,21 +362,17 @@ mod x86 {
     pub(super) fn beamasm_init() {
         let jit = {
             use std::sync::atomic::Ordering;
-            let perf_support = super::ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed);
             #[cfg(target_os = "linux")]
-            let frame_layout = if (perf_support & super::BEAMASM_PERF_FP) != 0 {
+            let frame_layout = if (super::ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed)
+                & super::BEAMASM_PERF_FP)
+                != 0
+            {
                 arinsal_beamasm::beam_asm::FrameLayout::FpRa
             } else {
                 arinsal_beamasm::beam_asm::FrameLayout::Ra
             };
             #[cfg(not(target_os = "linux"))]
             let frame_layout = arinsal_beamasm::beam_asm::FrameLayout::Ra;
-            // Port of erts/emulator/beam/jit/beam_jit_main.cpp:198-242,313 (pick_allocator):
-            // +JMsingle true, or any +JPperf mode, forces single-mapped RWX memory.
-            let single_map = super::ERTS_JIT_SINGLE_MAP.load(Ordering::Relaxed)
-                || (perf_support & super::BEAMASM_PERF_ENABLED) != 0;
-            arinsal_beamjit::pick_allocator(single_map)
-                .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
             let jit = arinsal_beamjit::beamasm_init(
                 ProcessOffsets {
                     state: crate::PROCESS_STATE_OFFSET as u32,

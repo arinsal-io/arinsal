@@ -21,14 +21,6 @@ impl<T> std::ops::Deref for TrapContext<T> {
     }
 }
 
-// SAFETY: a trap context is created by the BIF that traps and reachable only through the trap
-// term in that process's own registers (erts ERTS_MAGIC_BIN_DATA of a trap export's state); the
-// process runs on one scheduler thread at a time, so no two accesses to the payload overlap.
-unsafe impl<T> arinsal_term::ExclusiveMagicPayload for TrapContext<T> where
-    TrapContext<T>: arinsal_term::MagicPayload
-{
-}
-
 impl<T> std::ops::DerefMut for TrapContext<T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.0
@@ -55,8 +47,7 @@ mod export_trap_tests {
     fn export_trap_arguments_survive_a_collection_while_trapped() {
         let mut process = crate::boot::test_empty_process();
         let tuple = TermBuilder::new(&mut process.heap)
-            .tuple(&[Term::small(7).unwrap(), Term::small(8).unwrap()])
-            .unwrap();
+            .tuple2(Term::small(7).unwrap(), Term::small(8).unwrap());
         let false_atom = Term::atom(global_atoms().intern("false").unwrap());
         let true_atom = Term::atom(global_atoms().intern("true").unwrap());
         let entry = crate::signals::flush_monitor_messages_export();

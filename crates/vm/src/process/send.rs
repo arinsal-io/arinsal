@@ -81,9 +81,7 @@ fn altact_info(
         fields.push(Term::make_small((fragment & 0xffff_ffff) as i64));
         fields.push(Term::make_small((fragment >> 32) as i64));
     }
-    arinsal_term::TermBuilder::new(heap)
-        .tuple(&fields)
-        .expect("reserved alternative-action info tuple")
+    arinsal_term::TermBuilder::new(heap).tuple(&fields)
 }
 
 /// Words of a sent message that cost one reduction of the sender.

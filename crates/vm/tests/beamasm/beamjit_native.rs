@@ -154,7 +154,7 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
     }
     // Each function's entry label follows its `ErtsCodeInfo`.
     let ba = arinsal_beamjit::beamasm_ba(&stp).expect("stp->ba");
-    let code = |label| arinsal_beamjit::beamasm_get_code(ba, label).expect("bound label");
+    let code = |label| arinsal_beamjit::beamasm_get_code(ba, label);
     let info_bytes = arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES;
     let found: Vec<_> = ba.functions().iter().map(|&label| code(label)).collect();
     let entries: Vec<_> = expected

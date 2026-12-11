@@ -75,7 +75,7 @@ mod tests {
             // erl_sys_args.
             let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
             let mut argv = vec!["arinsal".to_owned(), "-S".into(), "1".into(), "--".into()];
-            crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
+            crate::erl_init::early_init(&mut argv, pre, &[]);
             let value = get(KEY.as_bytes()).expect("startup imported the duplicate key");
             println!("OSENV_VALUE={}", String::from_utf8(value).unwrap());
             return;

@@ -224,14 +224,12 @@ fn native_external_return_preserves_tuple_for_native_guards() {
     crate::common::load_fixture(&mut vm, &target_beam).unwrap();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut input_heap = vm.new_process();
-    let input = TermBuilder::new(&mut input_heap.heap)
-        .tuple(&[
-            Term::small(1).unwrap(),
-            Term::small(2).unwrap(),
-            Term::small(3).unwrap(),
-            Term::small(4).unwrap(),
-        ])
-        .unwrap();
+    let input = TermBuilder::new(&mut input_heap.heap).tuple(&[
+        Term::small(1).unwrap(),
+        Term::small(2).unwrap(),
+        Term::small(3).unwrap(),
+        Term::small(4).unwrap(),
+    ]);
     let direct = vm
         .eval_scheduled(
             target,

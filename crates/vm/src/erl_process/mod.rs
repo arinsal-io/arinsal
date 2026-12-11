@@ -1648,10 +1648,9 @@ pub struct Config {
 // ERTS_DEFAULT_DCPU_SCHED_STACK_SIZE, ERTS_DEFAULT_DIO_SCHED_STACK_SIZE), OTP-29.1.1.
 pub const ERTS_DEFAULT_SCHED_STACK_SIZES: [usize; 3] = [128, 40, 40];
 
-/// Recoverable scheduler operation error.
+/// Failure to find the receiving process for a message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    Capacity,
     NoProcess,
 }
 
@@ -2305,7 +2304,7 @@ impl ErtsPTab {
         priority: Priority,
         run_queue: *mut (),
         static_flags: u32,
-    ) -> Result<SpawnedProcess, Error> {
+    ) -> Option<SpawnedProcess> {
         self.insert_init(
             crate::Process::erl_create_process_fields,
             |_, _| {},
@@ -2331,7 +2330,7 @@ impl ErtsPTab {
         run_queue: *mut (),
         static_flags: u32,
         off_heap_msgq: bool,
-    ) -> Result<SpawnedProcess, Error> {
+    ) -> Option<SpawnedProcess> {
         // erl_process.c:12511-12520 (erl_create_process): `state` holds the priority bits and
         // ERTS_PSFLG_OFF_HEAP_MSGQ.
         let state = psflg::initial(priority.index() as u32)
@@ -2340,9 +2339,7 @@ impl ErtsPTab {
             } else {
                 0
             };
-        let Some(process) = ProcRef::alloc_process(self, run_queue, state) else {
-            return Err(Error::Capacity);
-        };
+        let process = ProcRef::alloc_process(self, run_queue, state)?;
         build(process.block());
         // Port of erts/emulator/beam/erl_process.c:12535 (alloc_process: "All proc locks are
         // locked by this thread" until erl_create_process releases them and schedules the
@@ -2361,7 +2358,7 @@ impl ErtsPTab {
         // keeps `Process *` without a reference.
         let child = process.ptr();
         let _ = process.into_raw();
-        Ok(SpawnedProcess::new(child, main_lock))
+        Some(SpawnedProcess::new(child, main_lock))
     }
 
     /// Run `f` on the process in slot `pix`. Thread progress keeps it alive: a managed thread
@@ -2400,44 +2397,6 @@ impl ErtsPTab {
         mut f: impl FnMut(&ProcRef),
     ) -> u32 {
         self.with_slot_range_inner(first, limit, Some(max), &mut f)
-    }
-
-    #[inline(never)]
-    fn with_slot_range_inner(
-        &self,
-        first: u32,
-        limit: u32,
-        max: Option<usize>,
-        f: &mut impl FnMut(&ProcRef),
-    ) -> u32 {
-        let delay = erts_thr_progress_unmanaged_delay();
-        let invalid = self.ids.invalid_element();
-        let limit = limit.min(self.ids.process_slot_count());
-        let max = max.unwrap_or(usize::MAX);
-        let mut pix = first.min(limit);
-        let mut visited = 0;
-        // Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next scan loop),
-        // OTP-29.1.1: one load and compare per slot.
-        'scan: for chunk in self.ids.process_slot_chunks(pix) {
-            for slot in chunk {
-                if pix >= limit || visited >= max {
-                    break 'scan;
-                }
-                let raw = slot.load(Ordering::Acquire);
-                // `el != invalid_element` of ptab_list_bif_engine / erts_ptab_processes_next.
-                if !raw.is_null() && raw != invalid {
-                    let _lookup = thr_progress::LookupScope::enter();
-                    // SAFETY: `raw` remains table-owned during the delay, and a later operation
-                    // cannot release it until thread progress has passed this chunk, or until
-                    // the caller releases the process-table write lock for a ptab list scan.
-                    unsafe { ProcRef::with_borrowed(raw, &mut *f) };
-                    visited += 1;
-                }
-                pix += 1;
-            }
-        }
-        drop(delay);
-        pix
     }
 
     fn load_slot(&self, pix: u32) -> Option<ProcRef> {
@@ -7498,14 +7457,6 @@ pub(crate) fn erts_scheduler() -> &'static Scheduler {
         .expect("erts_init_scheduling built the scheduler")
 }
 
-/// Fallible lookup for callers returning `Result<_, VmError>`.
-#[inline(always)]
-pub(crate) fn try_erts_scheduler() -> Result<&'static Scheduler, crate::VmError> {
-    ERTS_SCHEDULER
-        .get()
-        .ok_or_else(|| crate::VmError::Unsupported("scheduler has stopped".into()))
-}
-
 /// Handle to the process-wide scheduler state, which lives until the node exits.
 pub struct Scheduler {
     started: AtomicBool,
@@ -7837,16 +7788,13 @@ impl Scheduler {
     }
     #[cfg(test)]
     /// Spawn a normal-priority process with no code to run yet.
-    pub(crate) fn spawn(&self) -> Result<Pid, Error> {
+    pub(crate) fn spawn(&self) -> Option<Pid> {
         self.spawn_priority(Priority::Normal)
     }
     #[cfg(test)]
     /// Insert a child at `priority` with its main lock held by the caller, who schedules it
     /// with [`erts_schedule_spawned`] or [`Self::schedule_spawned`].
-    pub(crate) fn spawn_unscheduled_handle(
-        &self,
-        priority: Priority,
-    ) -> Result<SpawnedProcess, Error> {
+    pub(crate) fn spawn_unscheduled_handle(&self, priority: Priority) -> Option<SpawnedProcess> {
         let run_queue = runq_word(creator_run_queue(), false);
         erts_proc().insert(priority, run_queue, 0)
     }
@@ -7864,17 +7812,11 @@ impl Scheduler {
         priority: Priority,
         scheduler_id: Option<usize>,
         off_heap_msgq: bool,
-    ) -> Result<SpawnedProcess, Error> {
-        let bound = match scheduler_id {
-            Some(id) => {
-                let worker = id
-                    .checked_sub(1)
-                    .filter(|worker| *worker < erts_no_schedulers())
-                    .ok_or(Error::Capacity)?;
-                Some(worker)
-            }
-            None => None,
-        };
+    ) -> Option<SpawnedProcess> {
+        let bound = scheduler_id.map(|id| {
+            debug_assert!((1..=erts_no_schedulers()).contains(&id));
+            id - 1
+        });
         erts_proc().insert_init(
             build,
             init,
@@ -7902,17 +7844,11 @@ impl Scheduler {
         scheduler_id: Option<usize>,
         static_flags: u32,
         off_heap_msgq: bool,
-    ) -> Result<SpawnedProcess, Error> {
-        let bound = match scheduler_id {
-            Some(id) => {
-                let worker = id
-                    .checked_sub(1)
-                    .filter(|worker| *worker < erts_no_schedulers())
-                    .ok_or(Error::Capacity)?;
-                Some(worker)
-            }
-            None => None,
-        };
+    ) -> Option<SpawnedProcess> {
+        let bound = scheduler_id.map(|id| {
+            debug_assert!((1..=erts_no_schedulers()).contains(&id));
+            id - 1
+        });
         erts_proc().insert_init(
             build,
             init,
@@ -7931,12 +7867,9 @@ impl Scheduler {
         &self,
         scheduler_id: usize,
         priority: Priority,
-    ) -> Result<SpawnedProcess, Error> {
-        let worker = scheduler_id.checked_sub(1).ok_or(Error::Capacity)?;
-        if worker >= erts_no_schedulers() {
-            return Err(Error::Capacity);
-        }
-        erts_proc().insert(priority, runq_word(runq(worker), true), 0)
+    ) -> Option<SpawnedProcess> {
+        debug_assert!((1..=erts_no_schedulers()).contains(&scheduler_id));
+        erts_proc().insert(priority, runq_word(runq(scheduler_id - 1), true), 0)
     }
     /// Release the main lock of a child returned by `spawn_unscheduled_*` and schedule it, from
     /// a thread that is not a normal scheduler (erl_create_process's `schedule_process`).
@@ -7958,10 +7891,8 @@ impl Scheduler {
         worker: usize,
         static_flags: u32,
         off_heap_msgq: bool,
-    ) -> Result<Pid, Error> {
-        if worker >= erts_no_schedulers() {
-            return Err(Error::Capacity);
-        }
+    ) -> Option<Pid> {
+        debug_assert!(worker < erts_no_schedulers());
         let spawned = erts_proc().insert_init(
             build,
             init,
@@ -7974,15 +7905,15 @@ impl Scheduler {
         // erl_create_process: `erts_proc_unlock(p, locks)`, then schedule_process with the
         // entry on run queue `worker`.
         erts_schedule_spawned(spawned);
-        Ok(pid)
+        Some(pid)
     }
     #[cfg(test)]
     /// Spawn a task at a chosen scheduler priority.
-    pub(crate) fn spawn_priority(&self, priority: Priority) -> Result<Pid, Error> {
+    pub(crate) fn spawn_priority(&self, priority: Priority) -> Option<Pid> {
         let spawned = self.spawn_unscheduled_handle(priority)?;
         let pid = spawned.pid;
         self.schedule_spawned(spawned);
-        Ok(pid)
+        Some(pid)
     }
     /// Queue a message from one logical sender.
     pub fn send(
@@ -8356,9 +8287,7 @@ mod in_signal_tests {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let message = || {
             let mut heap = arinsal_term::message::MessageHeapBlock::with_words(8);
-            let term = arinsal_term::TermBuilder::new(&mut heap)
-                .refc_bits(&binary, 0, 1024)
-                .unwrap();
+            let term = arinsal_term::TermBuilder::new(&mut heap).refc_bits(&binary, 0, 1024);
             let mut message = crate::process::Message::from_heap_block(term, heap);
             message.set_from(from);
             message

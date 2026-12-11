@@ -5,6 +5,12 @@ use super::{ErtsPTabAlive, ErtsPTabData, ErtsPTabElementCommon, PtabCacheLine};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
+// SAFETY: the fields behind UnsafeCell are protected by the process locks or the port lock
+// of the element that owns this erl_ptab.h header. The other mutable fields are atomic.
+unsafe impl Send for ErtsPTabElementCommon {}
+// SAFETY: the same lock and atomic field invariants protect all shared accesses.
+unsafe impl Sync for ErtsPTabElementCommon {}
+
 /// Allocate the cache-line-aligned permanent `tab` and `free_id_data` block through
 /// `erts_alloc_permanent_cache_aligned`, zero all slots, and populate `free_id_data` when
 /// `!legacy`.

@@ -14,34 +14,31 @@ mod tests;
 #[cfg(test)]
 use arinsal_vm as _;
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::task::Poll;
 
 use arinsal_term::{LiteralAreaOwner, Term, TermError, exact_eq, internal_hash};
+use arinsal_thr_progress::InitOnceStatic;
 pub use raw::{AccessedLiteralAreas, Bucket, TableRef};
 use raw::{
     CopyTableCtx, CopyType, DeleteOp, DeleteQueue, FastUpdate, HashTable, ReleaseLiteralAreaQueue,
     Stored, Table,
 };
 
-static GLOBAL: OnceLock<Store> = OnceLock::new();
+static GLOBAL: InitOnceStatic<Store> = InitOnceStatic::new();
 
 /// The persistent-term table of the node: one per OS process, as in erts.
 // Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_bif_persistent_term), OTP-29.1.1.
 pub fn global_store() -> &'static Store {
-    GLOBAL
-        .get()
-        .expect("persistent_term table initialized by erl_init")
+    GLOBAL.get()
 }
 
 /// Initialize the node's persistent-term store with its normal scheduler count.
 // Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_bif_persistent_term) and
 // erts/emulator/beam/beam_bif_load.c (init_release_literal_areas), OTP-29.1.1.
-pub fn init_global_store(schedulers: usize) -> &'static Store {
-    let store = GLOBAL.get_or_init(|| Store::new_with_schedulers(schedulers));
-    assert_eq!(store.block_counters.len(), schedulers);
-    store
+pub fn init_global_store(schedulers: usize) {
+    GLOBAL.init(Store::new_with_schedulers(schedulers));
 }
 
 // Port of erts/emulator/beam/erl_bif_persistent.c:42 (Parameters for the hash table), OTP-29.1.1

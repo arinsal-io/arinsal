@@ -35,6 +35,14 @@ impl BeamModuleAssembler {
         })
     }
 
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_is_boxed(Label, ArgVal, Gp)),
+    // OTP-29.1.1: no test when the argument's type says it is always boxed.
+    pub(super) fn emit_is_boxed_arg(&mut self, label: Label, arg: ArgVal, reg: Gpr) {
+        if !self.always_one_of(arg, type_id::ALWAYS_BOXED) {
+            self.emit_is_boxed(label, reg);
+        }
+    }
+
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_is_not_boxed), OTP-29.1.1:
     // branches when the value is boxed.
     pub(super) fn emit_is_not_boxed(&mut self, label: Label, reg: Gpr) {

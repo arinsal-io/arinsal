@@ -895,6 +895,17 @@ unsafe fn retain_unless_dead(block: NonNull<MagicRef>) -> Option<MagicBin> {
     }
 }
 
+impl crate::Term {
+    /// Borrow the magic binary of a live reference term.
+    ///
+    /// # Safety
+    /// The term's heap and its off-heap owners must stay live for the borrow.
+    // Port of erts/emulator/beam/erl_bif_unique.c (erts_magic_ref2bin), OTP-29.1.1.
+    pub unsafe fn magic_ref<'a>(self) -> Option<&'a MagicRef> {
+        Some(thing_block(self.magic_word()?))
+    }
+}
+
 /// Borrow the magic binary of a live magic reference thing's pointer word.
 pub(crate) fn thing_block<'a>(word: u64) -> &'a MagicRef {
     // SAFETY: callers pass the pointer word of a live magic reference thing, which holds a

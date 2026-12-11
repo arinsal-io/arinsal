@@ -1,11 +1,12 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c and erl_process.c, OTP-29.1.1.
 
-use super::erts_poll_max_fds;
+use super::{ErtsPollSet, erts_poll_create_pollset, erts_poll_max_fds};
 use arinsal_alloc::ethread::{ErtsCnd, ErtsMtx, EthrMutexGuard};
 use arinsal_thr_progress::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::io;
+use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::RawFd;
 use std::pin::Pin;
@@ -14,6 +15,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FD_LOCK_COUNT: usize = 128;
 const FD_TABLE_MIN_LENGTH: usize = 1024;
+const ERTS_ALC_T_POLLSET: u32 = arinsal_thr_progress::erl_alloc_types::type_value("POLLSET");
+
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io: pollsetv), OTP-29.1.1.
+pub(super) fn create_pollsets(len: usize) -> &'static [&'static ErtsPollSet] {
+    let ptr =
+        arinsal_thr_progress::raw::erts_alloc(ERTS_ALC_T_POLLSET, size_of::<&ErtsPollSet>() * len)
+            .cast();
+    // SAFETY: the fresh allocation has room for len pointers and belongs to this initializer.
+    let slots: &mut [MaybeUninit<&ErtsPollSet>] =
+        unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+    for (id, slot) in slots.iter_mut().enumerate() {
+        slot.write(erts_poll_create_pollset(id as i32));
+    }
+    // SAFETY: each slot has been written and the allocation lives for the node.
+    unsafe { slots.assume_init_ref() }
+}
 
 /// `poll_thread(void *arg)`.
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
@@ -153,15 +170,29 @@ impl<T: Default> FdStateTable<T> {
         if index >= self.len.load(Ordering::Acquire) {
             self.grow_fd_table(fd, index)?;
         }
+        // SAFETY: index was already published or initialized by grow_fd_table.
+        Ok(unsafe { self.lock_slot(index) })
+    }
 
+    /// Lock a descriptor whose select state has already been initialized.
+    // Port of erts/emulator/sys/common/erl_check_io.c (fd_mtx, get_drv_ev_state), OTP-29.1.1.
+    #[inline]
+    pub(super) fn lock_existing(&'static self, fd: RawFd) -> FdStateGuard<'static, T> {
+        let index = fd as usize;
+        assert!(index < self.len.load(Ordering::Acquire));
+        // SAFETY: the published length covers the slot and the table never shrinks.
+        unsafe { self.lock_slot(index) }
+    }
+
+    #[inline]
+    unsafe fn lock_slot(&'static self, index: usize) -> FdStateGuard<'static, T> {
         let guard = Pin::static_ref(&self.locks[index % FD_LOCK_COUNT].0).lock();
-        // SAFETY: The stripe guard prevents vector growth until it is dropped. The index was
-        // initialized by grow_fd_table, and distinct indices are only accessed under their stripes.
+        // SAFETY: the initialized index is protected by its stripe, which also prevents growth.
         let state = unsafe { (&mut *self.states.get()).as_mut_ptr().add(index) };
-        Ok(FdStateGuard {
+        FdStateGuard {
             state,
             _guard: guard,
-        })
+        }
     }
 
     /// `drv_ev_state_len()`: the number of descriptor slots.

@@ -2,6 +2,7 @@
 //! jit/arm/instr_common.cpp and jit/arm/instr_call.cpp.
 #![cfg(target_arch = "aarch64")]
 
+use arinsal_beamasm::common::args::ArgLabel;
 use arinsal_beamasm::module::{ArgVal, BeamModuleAssembler};
 use similar_asserts::assert_eq;
 
@@ -17,10 +18,22 @@ fn assert_size(expected: usize, emit: impl FnOnce(&mut BeamModuleAssembler)) {
 fn load_two_xregs_is_one_ldp_for_register_backed_destinations() {
     assert_size(4, |asm| {
         asm.emit_load_two_xregs(
-            ArgVal::yreg(0),
-            ArgVal::xreg(2),
-            ArgVal::yreg(1),
-            ArgVal::xreg(3),
+            ArgVal::yreg(0).into(),
+            ArgVal::xreg(2).into(),
+            ArgVal::yreg(1).into(),
+            ArgVal::xreg(3).into(),
+        )
+    });
+}
+
+#[test]
+fn load_two_xregs_ignores_the_type_indices_of_register_backed_destinations() {
+    assert_size(4, |asm| {
+        asm.emit_load_two_xregs(
+            ArgVal::typed_y(0, 1).into(),
+            ArgVal::typed_x(2, 1).into(),
+            ArgVal::typed_y(1, 2).into(),
+            ArgVal::typed_x(3, 2).into(),
         )
     });
 }
@@ -29,10 +42,10 @@ fn load_two_xregs_is_one_ldp_for_register_backed_destinations() {
 fn load_two_xregs_into_memory_destinations_stores_one_pair() {
     assert_size(8, |asm| {
         asm.emit_load_two_xregs(
-            ArgVal::yreg(0),
-            ArgVal::xreg(6),
-            ArgVal::yreg(1),
-            ArgVal::xreg(7),
+            ArgVal::yreg(0).into(),
+            ArgVal::xreg(6).into(),
+            ArgVal::yreg(1).into(),
+            ArgVal::xreg(7).into(),
         )
     });
 }
@@ -80,7 +93,12 @@ fn get_tuple_element_swap_is_a_move_and_a_load() {
 fn move_call_last_pairs_the_last_y_slot_with_the_continuation() {
     for (slots, expected) in [(1, 8), (3, 12), (4, 12)] {
         assert_size(expected, |asm| {
-            asm.move_call_last(ArgVal::yreg(slots - 1), ArgVal::xreg(1), 2, slots)
+            asm.move_call_last(
+                ArgVal::yreg(slots - 1).into(),
+                ArgVal::xreg(1).into(),
+                ArgLabel::new(2),
+                slots,
+            )
         });
     }
 }
@@ -88,14 +106,24 @@ fn move_call_last_pairs_the_last_y_slot_with_the_continuation() {
 #[test]
 fn move_call_last_from_y0_loads_with_post_index() {
     assert_size(12, |asm| {
-        asm.move_call_last(ArgVal::yreg(0), ArgVal::xreg(1), 2, 5)
+        asm.move_call_last(
+            ArgVal::yreg(0).into(),
+            ArgVal::xreg(1).into(),
+            ArgLabel::new(2),
+            5,
+        )
     });
 }
 
 #[test]
 fn move_call_last_in_the_general_case_moves_then_deallocates() {
     assert_size(16, |asm| {
-        asm.move_call_last(ArgVal::yreg(1), ArgVal::xreg(1), 2, 4)
+        asm.move_call_last(
+            ArgVal::yreg(1).into(),
+            ArgVal::xreg(1).into(),
+            ArgLabel::new(2),
+            4,
+        )
     });
 }
 

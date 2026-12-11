@@ -211,8 +211,8 @@ fn builder_preserves_last_duplicate() {
         .unwrap();
     assert_eq!(get(map, small(1)), Ok(Some(small(9))));
     let zero = builder.float(0.0);
-    let nested_int = builder.tuple(&[small(2)]).unwrap();
-    let nested_float = builder.tuple(&[zero]).unwrap();
+    let nested_int = builder.tuple(&[small(2)]);
+    let nested_float = builder.tuple(&[zero]);
     let map = builder
         .flatmap_from_pairs(&[
             (zero, small(1)),
@@ -270,9 +270,7 @@ fn differential_aliases_survive_existing_key_replacement() {
         let mut heap = VecHeap::new();
         let entries: Vec<_> = (1..=n).map(|key| (small(key), small(0))).collect();
         let old = from_pairs(&entries, &mut heap);
-        let tuple_alias = arinsal_term::TermBuilder::new(&mut heap)
-            .tuple(&[old])
-            .unwrap();
+        let tuple_alias = arinsal_term::TermBuilder::new(&mut heap).tuple(&[old]);
         let fun_capture = old;
         let first = put(old, small(1), small(7), &mut heap).unwrap();
         let second = put(first, small(n), small(9), &mut heap).unwrap();

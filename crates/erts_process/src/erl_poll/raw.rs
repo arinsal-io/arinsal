@@ -10,7 +10,6 @@ use rustix::event::FdSetElement;
 use rustix::event::Timespec;
 #[cfg(target_os = "macos")]
 use rustix::event::kqueue;
-#[cfg(target_os = "macos")]
 use rustix::fd::AsFd;
 use rustix::io::Errno;
 #[cfg(target_os = "macos")]
@@ -18,17 +17,121 @@ use rustix::io::Errno as KqueueErrno;
 use std::cell::UnsafeCell;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, AtomicI64};
 
-use super::ErtsPollResFd;
+use super::{ErtsPollResFd, ErtsPollSet, ErtsPollThread};
 
 const ERTS_ALC_T_POLLSET: u32 = arinsal_thr_progress::erl_alloc_types::type_value("POLLSET");
+
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_create_pollset), OTP-29.1.1.
+fn alloc_pollset<T: 'static>() -> &'static mut MaybeUninit<T> {
+    const { assert!(align_of::<T>() <= align_of::<usize>()) };
+    let ptr = erts_alloc(ERTS_ALC_T_POLLSET, size_of::<T>()).cast::<MaybeUninit<T>>();
+    // SAFETY: this is a fresh, word-aligned, process-lifetime pollset allocation.
+    unsafe { &mut *ptr.as_ptr() }
+}
+
+pub(super) fn alloc_kernel_pollset() -> &'static mut MaybeUninit<ErtsPollSet> {
+    alloc_pollset()
+}
+
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io: psiv), OTP-29.1.1.
+pub(super) fn alloc_poll_threads(
+    len: usize,
+    entries: impl Iterator<Item = ErtsPollThread>,
+) -> &'static [ErtsPollThread] {
+    let ptr = erts_alloc(ERTS_ALC_T_POLLSET, size_of::<ErtsPollThread>() * len).cast();
+    // SAFETY: the freshly allocated block has space for len poll thread records.
+    let slots: &mut [MaybeUninit<ErtsPollThread>] =
+        unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+    let mut initialized = 0;
+    for (slot, entry) in slots.iter_mut().zip(entries) {
+        slot.write(entry);
+        initialized += 1;
+    }
+    // SAFETY: each slot in the returned prefix has been written and lives for the node.
+    unsafe { slots[..initialized].assume_init_ref() }
+}
+
+// Port of erts/emulator/sys/common/erl_check_io.c (ErtsPollThread.ps), OTP-29.1.1.
+pub(super) struct PollSetPtr(NonNull<()>);
+
+// SAFETY: the referenced pollset is permanent and its shared state is synchronized.
+unsafe impl Send for PollSetPtr {}
+// SAFETY: the referenced pollset is permanent and its shared state is synchronized.
+unsafe impl Sync for PollSetPtr {}
+
+impl PollSetPtr {
+    pub(super) fn kernel(set: &'static ErtsPollSet) -> Self {
+        Self(NonNull::from(set).cast())
+    }
+
+    pub(super) fn fallback(set: &'static FallbackSet) -> Self {
+        Self(NonNull::from(set).cast())
+    }
+
+    pub(super) fn kernel_pollset(
+        &self,
+        fallback: &'static FallbackSet,
+    ) -> Option<&'static ErtsPollSet> {
+        if self.0 == NonNull::from(fallback).cast() {
+            return None;
+        }
+        // SAFETY: the only non-fallback pointers are to permanent kernel pollsets.
+        Some(unsafe { self.0.cast::<ErtsPollSet>().as_ref() })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn last_errno() -> Errno {
+    // SAFETY: libc returns the address of this thread's current errno.
+    Errno::from_raw_os_error(unsafe { *libc::__errno_location() })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn epoll_create() -> Result<OwnedFd, Errno> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: a positive size is the sole argument of epoll_create.
+    let fd = unsafe { libc::epoll_create(256) };
+    if fd < 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: epoll_create returned a new descriptor owned by this pollset.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+// Port of erts/emulator/sys/common/erl_poll.c (timerfd_set, timerfd_clear), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+pub(super) fn timerfd_settime(fd: RawFd, value: rustix::time::Timespec) {
+    let timer = libc::itimerspec {
+        it_interval: libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: libc::timespec {
+            tv_sec: value.tv_sec,
+            tv_nsec: value.tv_nsec,
+        },
+    };
+    // SAFETY: timer is initialized and lives through the call. A failed timerfd_create
+    // leaves fd at -1, which timerfd_settime rejects with EBADF.
+    unsafe { libc::timerfd_settime(fd, 0, &timer, ptr::null_mut()) };
+}
+
+pub(super) fn errno_id(error: Errno) -> &'static std::ffi::CStr {
+    unsafe extern "C" {
+        fn erl_errno_id(error: libc::c_int) -> *const libc::c_char;
+    }
+    // SAFETY: erl_errno_id returns a permanent, NUL-terminated errno name.
+    unsafe { std::ffi::CStr::from_ptr(erl_errno_id(error.raw_os_error())) }
+}
 
 /// The native `psi->pollres` array and `psi->pollres_len`.
 // Port of erts/emulator/sys/common/erl_check_io.c (ErtsPollThread, erts_init_check_io),
@@ -75,7 +178,7 @@ impl PollWaitBuffer {
         &mut self,
         psi: &super::ErtsPollThread,
         timeout_time: i64,
-    ) -> io::Result<&[ErtsPollResFd]> {
+    ) -> Result<&[ErtsPollResFd], Errno> {
         let slots = self.slots();
         let count = psi.wait(slots, timeout_time)?;
         // SAFETY: a successful poll initializes exactly the returned result prefix.
@@ -95,7 +198,7 @@ pub(super) fn save_kernel_result(
     control: &super::PollControl,
     results: &mut [MaybeUninit<ErtsPollResFd>],
     polled: usize,
-) -> io::Result<usize> {
+) -> usize {
     // SAFETY: the kernel wait just initialized the first polled slots.
     let results = unsafe { results[..polled].assume_init_mut() };
     let mut count = polled;
@@ -104,10 +207,10 @@ pub(super) fn save_kernel_result(
         if let Some(wake_read) = &control.wake_read
             && fd == wake_read.as_raw_fd()
         {
-            super::cleanup_wakeup_pipe(wake_read, &control.wakeup_state)?;
+            super::cleanup_wakeup_pipe(wake_read.as_fd(), &control.wakeup_state);
         } else {
             #[cfg(target_os = "linux")]
-            if fd != control.timer_fd.as_raw_fd() {
+            if fd != control.timer_fd() {
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -116,7 +219,7 @@ pub(super) fn save_kernel_result(
         *result = super::erts_poll_res(super::ERTS_SYS_FD_INVALID, super::ERTS_POLL_EV_NONE);
         count -= 1;
     }
-    Ok(if count == 0 { 0 } else { polled })
+    if count == 0 { 0 } else { polled }
 }
 
 /// Add or rearm one descriptor in the Linux poll set.
@@ -281,12 +384,11 @@ pub(super) fn kqueue_wait<'a>(
     queue: &rustix::fd::OwnedFd,
     events: &'a mut [MaybeUninit<kqueue::Event>],
     timeout: Option<&Timespec>,
-) -> io::Result<&'a mut [kqueue::Event]> {
+) -> Result<&'a mut [kqueue::Event], Errno> {
     // SAFETY: kqueue removes filters when the registered descriptor closes; no Rust
     // reference is stored in the queue (`udata` is an integer event mask).
     unsafe { kqueue::kevent_timespec(queue.as_fd(), &[], events, timeout) }
         .map(|(results, _)| results)
-        .map_err(Into::into)
 }
 
 // Port of the kevent syscall steps in erts/emulator/sys/common/erl_poll.c
@@ -454,10 +556,11 @@ pub(super) struct PollSetLocked {
 
 /// Owner of the C-layout pollset and of the arrays its `poll_fds` (Linux) or fd sets (Darwin)
 /// and `fds_status` point into.
-pub(super) struct FallbackSet {
-    pub ps: ErtsPollSetFlbk,
-    pub arrays: UnsafeCell<PollArrays>,
-    pub fds_status: UnsafeCell<Vec<ErtsFdStatus>>,
+#[repr(C)]
+pub struct FallbackSet {
+    pub(super) ps: ErtsPollSetFlbk,
+    pub(super) arrays: UnsafeCell<PollArrays>,
+    pub(super) fds_status: UnsafeCell<Vec<ErtsFdStatus>>,
 }
 
 // SAFETY: mutable fields are accessed atomically or under the pollset mutex.
@@ -466,11 +569,11 @@ unsafe impl Send for FallbackSet {}
 unsafe impl Sync for FallbackSet {}
 
 impl FallbackSet {
-    pub(super) fn new() -> Box<Self> {
-        let set = Box::new(Self {
+    pub(super) fn new(id: i32) -> &'static mut Self {
+        let set = alloc_pollset().write(Self {
             ps: ErtsPollSetFlbk {
                 locked: UnsafeCell::new(PollSetLocked {
-                    id: -1,
+                    id,
                     internal_fd_limit: 0,
                     no_of_user_fds: AtomicI64::new(0),
                     #[cfg(not(target_os = "macos"))]
@@ -520,10 +623,9 @@ impl FallbackSet {
     }
 }
 
-/// `ps->mtx`, in place in the boxed set, which never moves.
+/// `ps->mtx`, in place in the permanent pollset allocation.
 fn pollset_mtx(set: &FallbackSet) -> Pin<&ErtsMtx> {
-    // SAFETY: `FallbackSet::new` boxes the set before sharing it, and the box is dropped only
-    // with the set, so the mutex stays at this address until it is destroyed.
+    // SAFETY: `FallbackSet::new` initializes the mutex in its permanent ERTS allocation.
     unsafe { Pin::new_unchecked(&*ptr::addr_of!((*set.ps.locked.get()).mtx)) }
 }
 
@@ -587,10 +689,7 @@ pub(super) fn ppoll(
         )
     };
     if count < 0 {
-        let error = io::Error::last_os_error()
-            .raw_os_error()
-            .expect("ppoll errno");
-        Err(Errno::from_raw_os_error(error))
+        Err(last_errno())
     } else {
         Ok(count)
     }
@@ -616,28 +715,21 @@ pub(super) fn erts_select(
 pub(super) fn wake_write(fd: RawFd) {
     // SAFETY: `fd` is the write end of the fallback wakeup pipe.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    super::write_wakeup(borrowed).expect("write to fallback wakeup pipe");
+    super::write_wakeup(borrowed);
 }
 
 pub(super) fn drain_wakeup(fd: RawFd, wakeup_state: &AtomicI32) {
     // SAFETY: `fd` is the non-blocking read end of the fallback wakeup pipe.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    super::cleanup_wakeup_pipe(borrowed, wakeup_state).expect("drain fallback wakeup pipe");
+    super::cleanup_wakeup_pipe(borrowed, wakeup_state);
 }
 
-pub(super) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+// Port of erts/emulator/beam/sys.h (SET_NONBLOCKING), OTP-29.1.1.
+pub(super) fn set_nonblocking(fd: RawFd) {
     // SAFETY: `fd` is a pipe end this pollset still owns.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
     // SAFETY: same live descriptor; O_NONBLOCK is a valid status flag.
-    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
 }
 
 /// `psi->tpd` (erl_check_io.c `ErtsPollThread.tpd`): a pointer to a managed thread's tpd, which

@@ -3,7 +3,8 @@
 
 use super::c_scan::{atoi, strtol};
 use super::early_init::early_init;
-use crate::{Vm, VmError};
+use crate::Vm;
+use crate::beam_jit_main::{DEFAULT_PERF_DIRECTORY, PERF_DIRECTORY_SIZE};
 use arinsal_alloc::usage::{erts_fprintf_stderr_line, erts_usage};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -79,17 +80,17 @@ pub fn erl_start(
     pre: crate::natives::erl_cpu_topology::ErtsPreEarlyCpuTopology,
     root: &Path,
     initial_env: &[(String, String)],
-) -> Result<Vm, VmError> {
-    let (mut vm, init, boot_argv) = erl_start_init(argv, pre, initial_env)?;
+) -> Vm {
+    let (mut vm, init, boot_argv) = erl_start_init(argv, pre, initial_env);
 
     let erts_ebin = root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin"));
     crate::boot::load_preloaded(&erts_ebin);
     arinsal_thr_progress::erl_init::erts_set_initialized();
-    let init_pid = crate::boot::erl_first_process_otp_init(&mut vm, &init, &boot_argv)?;
+    let init_pid = crate::boot::erl_first_process_otp_init(&mut vm, &init, &boot_argv);
     arinsal_term::ptab::set_erts_init_process_id(init_pid.into());
-    vm.erl_system_processes_otp()?;
-    crate::process::erts_start_schedulers()?;
-    Ok(vm)
+    vm.erl_system_processes_otp();
+    crate::process::erts_start_schedulers();
+    vm
 }
 
 /// The part of `erl_start` up to and including `erl_init`: `early_init`, the argument loop up
@@ -100,9 +101,9 @@ pub(crate) fn erl_start_init(
     mut argv: Vec<String>,
     pre: crate::natives::erl_cpu_topology::ErtsPreEarlyCpuTopology,
     initial_env: &[(String, String)],
-) -> Result<(Vm, String, Vec<String>), VmError> {
+) -> (Vm, String, Vec<String>) {
     use crate::db::ErtsDbSpinCount;
-    let ncpu = early_init(&mut argv, pre, initial_env)?;
+    let ncpu = early_init(&mut argv, pre, initial_env);
     // erl_init.c: `static char *init = "init";`, the module of the initial function.
     let mut init = String::from("init");
     let mut proc_tab_sz = ERTS_DEFAULT_MAX_PROCESSES;
@@ -117,6 +118,7 @@ pub(crate) fn erl_start_init(
     let mut db_spin_count = ErtsDbSpinCount::Normal;
     let mut have_break_handler = true;
     let mut debugger_flags = (false, true);
+    let mut perf_directory = DEFAULT_PERF_DIRECTORY;
 
     let user_requested_db_max_tabs = match std::env::var("ERL_MAX_ETS_TABLES") {
         Ok(value) => atoi(&value),
@@ -255,7 +257,7 @@ pub(crate) fn erl_start_init(
             }
             // Define name of module for initial function.
             b'i' => init = get_arg(from(argi, 2), &argv, &mut i).to_owned(),
-            b'J' => erl_start_j(argi, &argv, &mut i),
+            b'J' => erl_start_j(argi, &argv, &mut i, &mut perf_directory),
             b'B' => {
                 let next = argv.get(i + 1).map_or(0, |next| at(next, 0));
                 match at(argi, 2) {
@@ -501,6 +503,7 @@ pub(crate) fn erl_start_init(
     let boot_argv = argv.split_off(i.min(argv.len()));
 
     crate::erl_process::erts_sched_clamp_suggested_stack_sizes(ERTS_SCHED_THREAD_MIN_STACK_SIZE);
+    crate::beam_jit_main::set_etrs_jit_perf_directory(perf_directory);
 
     let vm = super::erl_init(
         ncpu,
@@ -514,8 +517,8 @@ pub(crate) fn erl_start_init(
         time_warp_mode,
         node_tab_delete_delay,
         db_spin_count,
-    )?;
-    Ok((vm, init, boot_argv))
+    );
+    (vm, init, boot_argv)
 }
 
 /// The `case 'h':` arm of `erl_start`.
@@ -595,7 +598,12 @@ fn erl_start_h(argi: &str, argv: &[String], i: &mut usize) {
 
 /// The `case 'J':` arm of `erl_start`.
 // Port of erts/emulator/beam/erl_init.c:1708-1816 (erl_start, -J), OTP-29.1.1.
-fn erl_start_j(argi: &str, argv: &[String], i: &mut usize) {
+fn erl_start_j(
+    argi: &str,
+    argv: &[String],
+    i: &mut usize,
+    perf_directory: &mut [u8; PERF_DIRECTORY_SIZE],
+) {
     use crate::beam_jit_main::{
         BEAMASM_PERF_DUMP, BEAMASM_PERF_ENABLED, BEAMASM_PERF_FP, BEAMASM_PERF_MAP,
         ERTS_JIT_PERF_SUPPORT, ERTS_JIT_SINGLE_MAP,
@@ -621,7 +629,10 @@ fn erl_start_j(argi: &str, argv: &[String], i: &mut usize) {
                 if !cfg!(target_os = "linux") {
                     usage("+JPperfdirectory is not supported on this platform");
                 }
-                crate::beam_jit_main::set_etrs_jit_perf_directory(value);
+                // erl_init.c:1735-1736 (`erl_start`): the last switch wins, with a final NUL.
+                let len = value.len().min(perf_directory.len() - 1);
+                perf_directory[..len].copy_from_slice(&value.as_bytes()[..len]);
+                perf_directory[len..].fill(0);
             } else if sub_param.starts_with("perf") {
                 let value = get_arg(from(sub_param, 4), argv, i);
                 if !cfg!(target_os = "linux") {

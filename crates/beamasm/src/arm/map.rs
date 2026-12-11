@@ -3,6 +3,7 @@
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP};
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
+use crate::bif::{AND_MFA, NOT_MFA, OR_MFA};
 use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::{
     buf::{CodeBuffer, Label},
@@ -28,10 +29,6 @@ const X: [Gpr; 6] = [
 const E: Gpr = Gpr::x(20);
 const HTOP: Gpr = Gpr::x(23);
 const ATOM_TAG: u16 = 0x0b;
-/// [`crate::bif::guard_bif_mfa`] indexes of `erlang:not/1`, `'and'/2` and `'or'/2`.
-const NOT_MFA_INDEX: u64 = 10;
-const AND_MFA_INDEX: u64 = 11;
-const OR_MFA_INDEX: u64 = 12;
 
 // These entries map logical XREG4/5 to their caller-saved hardware registers.
 const fn logical_xreg(index: u8) -> Gpr {
@@ -732,7 +729,7 @@ impl BeamModuleAssembler {
             self.code.b(done);
             self.code.bind(badarg);
             // `mov_var(XREG0, src); fragment_call(ga->get_handle_not_error())`.
-            self.emit_raise_badarg(NOT_MFA_INDEX, &[value]);
+            self.emit_raise_badarg(&NOT_MFA, &[value]);
             self.code.bind(done);
             return;
         }
@@ -778,7 +775,7 @@ impl BeamModuleAssembler {
             self.code.b(done);
             self.code.bind(badarg);
             // `mov_var(XREG0, src1); mov_var(XREG1, src2); fragment_call(handle_and/or_error)`.
-            let mfa = if is_or { OR_MFA_INDEX } else { AND_MFA_INDEX };
+            let mfa = if is_or { &OR_MFA } else { &AND_MFA };
             self.emit_raise_badarg(mfa, &[Gpr::x(8), Gpr::x(9)]);
             self.code.bind(done);
             return;

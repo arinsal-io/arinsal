@@ -12,18 +12,18 @@ fn catch_handler_resolves_after_codegen() {
         Default::default(),
         None,
     );
-    assembler.emit_i_func_label(ArgVal::label(1));
+    assembler.emit_i_func_label(ArgVal::label(1).r#as());
     assembler.allocate(2, 0);
     assembler.init_yregs(0, 2);
     assembler.emit_catch(ArgVal::yreg(0), ArgVal::catch(2));
     assembler.emit_try_end(ArgVal::yreg(0));
     assembler.deallocate_return(2);
-    assembler.emit_i_func_label(ArgVal::label(2));
+    assembler.emit_i_func_label(ArgVal::label(2).r#as());
     assembler.deallocate_return(2);
     assembler.emit_int_code_end();
     let (code, _hdr) = assembler.codegen(&Default::default());
-    let handler = assembler.get_code(2).unwrap();
+    let handler = assembler.get_code(2);
     let base = code.as_ptr() as usize;
     assert!((base..base + code.capacity()).contains(&handler));
-    assert!(assembler.get_code(1).unwrap() < handler);
+    assert!(assembler.get_code(1) < handler);
 }

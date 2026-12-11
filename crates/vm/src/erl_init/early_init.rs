@@ -3,7 +3,6 @@
 
 use super::c_scan::{ScanPair, atoi, sscanf_d, sscanf_pair};
 use super::erl_start::{THIS_REL, at, from, get_arg, usage};
-use crate::VmError;
 use std::sync::atomic::Ordering;
 
 /// `ERTS_MAX_NO_OF_SCHEDULERS` (erl_process.h).
@@ -23,7 +22,7 @@ pub(crate) fn early_init(
     argv: &mut Vec<String>,
     pre: crate::natives::erl_cpu_topology::ErtsPreEarlyCpuTopology,
     initial_env: &[(String, String)],
-) -> Result<i32, VmError> {
+) -> i32 {
     crate::utils::erts_save_emu_args(argv);
     let ncpu = pre.cpus.ncpu;
     let mut max_decentralized_counter_groups = pre.max_decentralized_counter_groups as i32;
@@ -299,16 +298,14 @@ pub(crate) fn early_init(
     crate::erl_lock_check::erts_lc_late_init();
     // erl_sys_args: init_smp_sig_notify, init_smp_sig_suspend, then erts_sys_env_init; after
     // erts_thr_late_init (the dispatcher is an ethread thread, sysenv_rwmtx an ethread rwmutex).
-    crate::sys_signals::init_smp_sig_notify()?;
+    crate::sys_signals::init_smp_sig_notify();
     crate::sys_signals::erl_sys_init_smp_sig_suspend();
     crate::erl_osenv::erts_sys_env_init(initial_env);
-    // erl_sys_init: the boot tty mode, which the break handler restores while its menu runs,
-    // and the reserved crash dump fd.
+    // erl_sys_init: the boot tty mode, which the break handler restores while its menu runs.
     crate::natives::tty::erl_sys_init_tty_mode();
-    crate::sys_signals::erl_sys_init_crashdump_companion_cube();
     crate::db::ERTS_ETS_REALLOC_ALWAYS_MOVES.store(false, Ordering::Relaxed);
     crate::db::ERTS_ETS_ALWAYS_COMPRESS.store(false, Ordering::Relaxed);
     // erts_dist_buf_busy_limit = ERTS_DE_BUSY_LIMIT.
     crate::dist::ERTS_DIST_BUF_BUSY_LIMIT.store(1024 * 1024, Ordering::Relaxed);
-    Ok(ncpu)
+    ncpu
 }

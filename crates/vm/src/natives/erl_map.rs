@@ -875,9 +875,7 @@ fn hashmap_info(p: &mut crate::CP<'_>, node: Term) -> Term {
         for (term, &n) in terms.iter_mut().zip(counts) {
             *term = builder.int_from_u64(n as u64);
         }
-        let info = builder
-            .tuple(&terms[..counts.len()])
-            .expect("map histogram tuple arity is fixed");
+        let info = builder.tuple(&terms[..counts.len()]);
         let item = builder.tuple3(name, Term::make_small(count as i64), info);
         result = builder.cons(item, result);
     }

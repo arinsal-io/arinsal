@@ -354,13 +354,10 @@ impl Process {
 impl crate::CP<'_> {
     // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management),
     // OTP-29.1.1.
-    pub(crate) fn erts_change_message_queue_management(
-        &mut self,
-        new_state: Term,
-    ) -> Result<Term, VmError> {
+    pub(crate) fn erts_change_message_queue_management(&mut self, new_state: Term) -> Term {
         let old = self.process().message_queue_data().to_term();
         if old == new_state {
-            return Ok(old);
+            return old;
         }
         match new_state.as_atom() {
             Some(arinsal_term::atoms::OFF_HEAP) => {
@@ -385,8 +382,8 @@ impl crate::CP<'_> {
                         .fetch_and(!psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
                 }
             }
-            _ => return Ok(Term::NON_VALUE),
+            _ => return Term::NON_VALUE,
         }
-        Ok(old)
+        old
     }
 }

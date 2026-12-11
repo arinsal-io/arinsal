@@ -6,6 +6,7 @@ version = 4
 name = "arinsal_a64"
 version = "0.0.0"
 dependencies = [
+ "arinsal_asmjit",
  "libc",
  "similar-asserts",
 ]
@@ -40,6 +41,14 @@ version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
  "arinsal_term",
+]
+
+[[package]]
+name = "arinsal_asmjit"
+version = "0.0.0"
+dependencies = [
+ "arinsal_thr_progress",
+ "libc",
 ]
 
 [[package]]
@@ -412,6 +421,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_args",
  "arinsal_arith",
+ "arinsal_asmjit",
  "arinsal_beam",
  "arinsal_beamasm",
  "arinsal_beamjit",
@@ -461,7 +471,7 @@ dependencies = [
 name = "arinsal_x64"
 version = "0.0.0"
 dependencies = [
- "rustix",
+ "arinsal_asmjit",
  "similar-asserts",
 ]
 

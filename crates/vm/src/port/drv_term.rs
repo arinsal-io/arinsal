@@ -294,7 +294,7 @@ pub(super) fn build(
             }
             TUPLE => {
                 let start = stack.len() - arg(0);
-                let tuple = TermBuilder::new(heap).tuple(&stack[start..])?;
+                let tuple = TermBuilder::new(heap).tuple(&stack[start..]);
                 stack.truncate(start);
                 (tuple, 1)
             }

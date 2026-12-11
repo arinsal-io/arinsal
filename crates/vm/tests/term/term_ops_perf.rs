@@ -138,14 +138,14 @@ fn equality_and_comparison_microbench_10m() {
         if let Some(value) = last {
             *values.last_mut().unwrap() = Term::small(value).unwrap();
         }
-        TermBuilder::new(heap).tuple(&values).unwrap()
+        TermBuilder::new(heap).tuple(&values)
     }
 
     fn nest(heap: &mut VecHeap, mut term: Term, depth: usize) -> Term {
         let tag = Term::small(1).unwrap();
         let tail = Term::small(2).unwrap();
         for _ in 0..depth {
-            term = TermBuilder::new(heap).tuple(&[tag, term, tail]).unwrap();
+            term = TermBuilder::new(heap).tuple3(tag, term, tail);
         }
         term
     }
@@ -217,13 +217,11 @@ fn equality_and_comparison_microbench_10m() {
     let atom_a = Term::atom(global_atoms().intern("eq_cmp_bench_alpha").unwrap());
     let atom_b = Term::atom(global_atoms().intern("eq_cmp_bench_beta").unwrap());
     let tuple_atoms = [atom_a; 10];
-    let tuple_atoms_term = TermBuilder::new(&mut heap).tuple(&tuple_atoms).unwrap();
-    let tuple_atoms_equal = TermBuilder::new(&mut heap).tuple(&tuple_atoms).unwrap();
-    let tuple_atoms_different = TermBuilder::new(&mut heap)
-        .tuple(&[
-            atom_b, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a,
-        ])
-        .unwrap();
+    let tuple_atoms_term = TermBuilder::new(&mut heap).tuple(&tuple_atoms);
+    let tuple_atoms_equal = TermBuilder::new(&mut heap).tuple(&tuple_atoms);
+    let tuple_atoms_different = TermBuilder::new(&mut heap).tuple(&[
+        atom_b, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a, atom_a,
+    ]);
     let list100 = sequence(&mut heap, 100, None);
     let list100_equal = sequence(&mut heap, 100, None);
     let list100_different_first = sequence_first(&mut heap, 100);

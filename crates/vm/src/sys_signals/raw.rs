@@ -1,7 +1,6 @@
 //! POSIX signal and pipe operations for `sys_signals`.
 // Port of erts/emulator/sys/unix/sys.c (`init_smp_sig_notify`), OTP-29.1.1.
 
-use crate::VmError;
 use arinsal_alloc::ethread::{ErtsTid, EthrThrOpts, erts_thr_create};
 use std::ffi::c_void;
 use std::os::fd::RawFd;
@@ -14,27 +13,21 @@ static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
 
 // Port of `init_smp_sig_notify` in erts/emulator/sys/unix/sys.c (`pipe(sig_notify_fds)`),
 // OTP-29.1.1. erts does not SET_CLOEXEC on this pipe.
-pub(super) fn init_dispatcher() -> Result<(), VmError> {
+pub(super) fn init_dispatcher() {
     let mut fds = [-1; 2];
     // SAFETY: `pipe` writes two new descriptors into `fds` or returns -1.
     let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
     if rc != 0 {
-        return Err(VmError::Unsupported(format!(
-            "signal pipe creation: {}",
-            std::io::Error::last_os_error()
-        )));
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .expect("pipe sets errno");
+        let name = arinsal_drv::erl_errno_id(errno).to_string_lossy();
+        arinsal_term::erts_exit(
+            arinsal_term::ExitMode::Abort,
+            &format!("Failed to create signal-dispatcher pipe: {name} ({errno})"),
+        );
     }
-    if SIGNAL_WRITE_FD
-        .compare_exchange(-1, fds[1], Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        // SAFETY: another initializer published the process signal pipe first.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-        return Ok(());
-    }
+    SIGNAL_WRITE_FD.store(fds[1], Ordering::Relaxed);
     SIGNAL_READ_FD.store(fds[0], Ordering::Relaxed);
     // `thr_opts.detached = 1; thr_opts.name = "erts_ssig_disp"`.
     let opts = EthrThrOpts {
@@ -49,7 +42,6 @@ pub(super) fn init_dispatcher() -> Result<(), VmError> {
         std::ptr::null_mut(),
         Some(&opts),
     );
-    Ok(())
 }
 
 pub(super) fn signal_handler() -> libc::sighandler_t {
@@ -275,8 +267,8 @@ pub(super) fn thr_create_data_free(vtcdp: *mut c_void) {
 /// always get one for its file.
 static CRASHDUMP_COMPANION_CUBE_FD: AtomicI32 = AtomicI32::new(-1);
 
-/// `crashdump_companion_cube_fd = open("/dev/null", O_RDONLY)` of erl_sys_init.
-// Port of erts/emulator/sys/unix/sys.c (erl_sys_init), OTP-29.1.1.
+/// `crashdump_companion_cube_fd = open("/dev/null", O_RDONLY)` of erts_sys_pre_init.
+// Port of erts/emulator/sys/unix/sys.c (erts_sys_pre_init), OTP-29.1.1.
 pub(super) fn open_crashdump_companion_cube() {
     // SAFETY: the path is a NUL-terminated literal; `open` returns a new descriptor or -1.
     let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };

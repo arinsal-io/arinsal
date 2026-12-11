@@ -150,9 +150,13 @@ fn bif_entry_emitters_match_erts_dump() {
         module.emit_aligned_label(ArgVal::label(2), ArgVal::word(4));
         let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
         if use_mfa {
-            module.emit_call_bif_mfa(module_atom, function_atom, ArgVal::word(3));
+            module.emit_call_bif_mfa(
+                module_atom.r#as(),
+                function_atom.r#as(),
+                ArgVal::word(3).r#as(),
+            );
         } else {
-            module.emit_call_bif(ArgVal::word(TEST_FUNCTION_POINTER as u64));
+            module.emit_call_bif(ArgVal::word(TEST_FUNCTION_POINTER as u64).r#as());
         }
         let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
         let mut expected = module_code_lines(&reference.1, &reference.0, start);
@@ -210,9 +214,9 @@ fn call_nif_emitter_matches_erts_dump() {
     module.emit_label(ArgVal::label(1));
     let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     module.emit_call_nif(
-        ArgVal::word(words[0]),
-        ArgVal::word(words[1]),
-        ArgVal::word(words[2]),
+        ArgVal::word(words[0]).r#as(),
+        ArgVal::word(words[1]).r#as(),
+        ArgVal::word(words[2]).r#as(),
     );
     let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
     let mut expected = module_code_lines(&reference.1, &reference.0, start);
@@ -354,11 +358,12 @@ fn patches_reach_the_generated_code() {
     m.emit_int_code_end();
 
     let (mut memory, code_hdr) = m.codegen(&BeamCodeHeader::default());
-    m.patch_import(&mut memory, 3, 0x1000);
-    m.patch_literal(&mut memory, first, 0x2002);
-    m.patch_literal(&mut memory, second, 0x2222);
-    m.patch_strings(&mut memory, 0x3000);
-    m.patch_lambda(&mut memory, 0, 0x4000);
+    let rw = memory.writable(0, memory.capacity()).unwrap();
+    m.patch_import(rw, 3, 0x1000);
+    m.patch_literal(rw, first, 0x2002);
+    m.patch_literal(rw, second, 0x2222);
+    m.patch_strings(rw, 0x3000);
+    m.patch_lambda(rw, 0, 0x4000);
 
     // `on_load` is the `ErtsCodeInfo` in front of the entry, also the first function.
     let entry = m.get_code(2).unwrap();

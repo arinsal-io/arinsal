@@ -11,7 +11,7 @@ use super::beam_asm::{
     THE_NON_VALUE, Update, get_x_ref_at, process, process_ref, tmp_mem_d, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
-use super::beam_asm_module::{BeamModuleAssembler, arg_label};
+use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::addr;
 pub use super::rt::{
     beam_jit_decode_dist, beam_jit_remove_message, beam_jit_take_receive_lock, beam_jit_timeout,
@@ -19,7 +19,7 @@ pub use super::rt::{
     erts_msgq_recv_marker_bind, erts_msgq_recv_marker_clear, erts_msgq_recv_marker_insert,
     erts_msgq_recv_marker_set_save, erts_msgq_set_save_next, erts_proc_sig_receive_helper,
 };
-use crate::common::args::ArgVal;
+use crate::common::args::{ArgLabel, ArgRegister, ArgSource};
 
 /// `F_DELAY_GC` of `c_p->flags`.
 // Port of erts/emulator/beam/erl_process.h (F_DELAY_GC), OTP-29.1.1.
@@ -35,11 +35,6 @@ const fn flags_ref() -> Mem {
 }
 
 impl BeamModuleAssembler {
-    /// `resolve_beam_label(Label)` of a label operand.
-    fn msg_label(&self, label: ArgVal) -> arinsal_x64::buf::Label {
-        self.resolve_beam_label(arg_label(label))
-    }
-
     /// `a.lea(reg, x86::qword_ptr(label))`.
     fn lea_label(&mut self, reg: arinsal_x64::enc::Gp, label: arinsal_x64::buf::Label) {
         self.asm
@@ -49,20 +44,20 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:34-43 (emit_recv_marker_reserve),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_reserve(&mut self, dst: ArgVal) {
+    pub fn emit_recv_marker_reserve(&mut self, dst: ArgRegister) {
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
             .runtime_call(addr(erts_msgq_recv_marker_insert as *const ()));
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
-        self.mov_arg_from_reg(dst, RET)
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:45-56 (emit_recv_marker_bind),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_bind(&mut self, marker: ArgVal, reference: ArgVal) {
-        self.mov_arg_to_reg(ARG2, marker);
-        self.mov_arg_to_reg(ARG3, reference);
+    pub fn emit_recv_marker_bind(&mut self, marker: ArgRegister, reference: ArgRegister) {
+        self.mov_arg_to_reg(ARG2, marker.into());
+        self.mov_arg_to_reg(ARG3, reference.into());
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
@@ -72,8 +67,8 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:58-66 (emit_recv_marker_clear),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_clear(&mut self, reference: ArgVal) {
-        self.mov_arg_to_reg(ARG2, reference);
+    pub fn emit_recv_marker_clear(&mut self, reference: ArgRegister) {
+        self.mov_arg_to_reg(ARG2, reference.into());
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
@@ -83,8 +78,8 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:68-76 (emit_recv_marker_use),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_use(&mut self, reference: ArgVal) {
-        self.mov_arg_to_reg(ARG2, reference);
+    pub fn emit_recv_marker_use(&mut self, reference: ArgRegister) {
+        self.mov_arg_to_reg(ARG2, reference.into());
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
@@ -93,12 +88,12 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:236-245 (emit_i_loop_rec), OTP-29.1.1.
-    pub fn emit_i_loop_rec(&mut self, wait: ArgVal) {
+    pub fn emit_i_loop_rec(&mut self, wait: ArgLabel) {
         let entry = self.asm.new_label();
         self.asm.align_erlang_cp();
         self.asm.bind(entry);
         self.lea_label(ARG1, entry);
-        let wait = self.msg_label(wait);
+        let wait = self.resolve_beam_label(wait);
         self.lea_label(ARG2, wait);
         let fragment = self.ga_get(GlobalLabels::ILoopRecShared);
         self.asm.fragment_call_abs(fragment)
@@ -122,22 +117,22 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:265-275 (emit_loop_rec_end), OTP-29.1.1.
-    pub fn emit_loop_rec_end(&mut self, dest: ArgVal) {
+    pub fn emit_loop_rec_end(&mut self, dest: ArgLabel) {
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
             .runtime_call(addr(erts_msgq_set_save_next as *const ()));
         self.asm.emit_leave_runtime(Update::NONE);
         self.asm.emit(|e| e.dec_r(FCALLS));
-        let dest = self.msg_label(dest);
+        let dest = self.resolve_beam_label(dest);
         self.asm.jmp(dest);
     }
 
     /// `emit_wait_unlocked` / `emit_wait_locked`: `wait` is the runtime function.
-    fn emit_wait(&mut self, dest: ArgVal, wait: usize) {
+    fn emit_wait(&mut self, dest: ArgLabel, wait: usize) {
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
-        let dest = self.msg_label(dest);
+        let dest = self.resolve_beam_label(dest);
         self.lea_label(ARG2, dest);
         self.asm.runtime_call(wait);
         self.asm.emit_leave_runtime(Update::NONE);
@@ -148,18 +143,18 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:277-288 (emit_wait_unlocked),
     // OTP-29.1.1.
-    pub fn emit_wait_unlocked(&mut self, dest: ArgVal) {
+    pub fn emit_wait_unlocked(&mut self, dest: ArgLabel) {
         self.emit_wait(dest, addr(beam_jit_wait_unlocked as *const ()))
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:290-301 (emit_wait_locked), OTP-29.1.1.
-    pub fn emit_wait_locked(&mut self, dest: ArgVal) {
+    pub fn emit_wait_locked(&mut self, dest: ArgLabel) {
         self.emit_wait(dest, addr(beam_jit_wait_locked as *const ()))
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:303-313 (emit_wait_timeout_unlocked),
     // OTP-29.1.1.
-    pub fn emit_wait_timeout_unlocked(&mut self, src: ArgVal, dest: ArgVal) {
+    pub fn emit_wait_timeout_unlocked(&mut self, src: ArgSource, dest: ArgLabel) {
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
@@ -170,10 +165,10 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:315-345 (emit_wait_timeout_locked),
     // OTP-29.1.1.
-    pub fn emit_wait_timeout_locked(&mut self, src: ArgVal, dest: ArgVal) {
+    pub fn emit_wait_timeout_locked(&mut self, src: ArgSource, dest: ArgLabel) {
         let wait = self.asm.new_label();
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, src);
+        self.mov_arg_to_reg(ARG2, src.into());
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.lea_label(ARG3, next);
@@ -308,6 +303,7 @@ impl BeamGlobalAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::args::ArgVal;
     use crate::x86::beam_asm_global::GLOBAL_LABELS;
     use crate::x86::jdump::{beam_register, erts_dump, erts_to_arinsal, gnu_as, op_blocks};
     use arinsal_x64::buf::Section;
@@ -419,9 +415,9 @@ mod tests {
     }
 
     /// The label a `lea rsi, qword ptr [label_N]` / `jmp label_N` line names.
-    fn beam_label(line: &str) -> Option<ArgVal> {
+    fn beam_label(line: &str) -> Option<ArgLabel> {
         let n = line.rsplit_once("label_")?.1.trim_end_matches(']');
-        Some(ArgVal::label(n.parse().ok()?))
+        Some(ArgLabel::new(n.parse().ok()?))
     }
 
     /// The source operand `mov rsi, <src>` loads.
@@ -505,13 +501,17 @@ mod tests {
         });
         check("wait_timeout_locked_sf", 3, &|b| {
             let src = source(&b[0])?;
-            let dest = ArgVal::label(1);
-            Some(Box::new(move |m| m.emit_wait_timeout_locked(src, dest)))
+            let dest = ArgLabel::new(1);
+            Some(Box::new(move |m| {
+                m.emit_wait_timeout_locked(src.r#as(), dest)
+            }))
         });
         check("wait_timeout_unlocked_sf", 3, &|b| {
             let src = b.iter().find_map(|l| source(l))?;
-            let dest = ArgVal::label(1);
-            Some(Box::new(move |m| m.emit_wait_timeout_unlocked(src, dest)))
+            let dest = ArgLabel::new(1);
+            Some(Box::new(move |m| {
+                m.emit_wait_timeout_unlocked(src.r#as(), dest)
+            }))
         });
     }
 
@@ -519,21 +519,21 @@ mod tests {
     fn recv_markers_match_erts_dump() {
         check("recv_marker_reserve_S", 5, &|b| {
             let dst = beam_register(b.last()?.strip_prefix("mov ")?.split_once(", rax")?.0)?;
-            Some(Box::new(move |m| m.emit_recv_marker_reserve(dst)))
+            Some(Box::new(move |m| m.emit_recv_marker_reserve(dst.r#as())))
         });
         check("recv_marker_clear_S", 5, &|b| {
             let r = source(&b[0])?;
-            Some(Box::new(move |m| m.emit_recv_marker_clear(r)))
+            Some(Box::new(move |m| m.emit_recv_marker_clear(r.r#as())))
         });
         check("recv_marker_use_S", 5, &|b| {
             let r = source(&b[0])?;
-            Some(Box::new(move |m| m.emit_recv_marker_use(r)))
+            Some(Box::new(move |m| m.emit_recv_marker_use(r.r#as())))
         });
         check("recv_marker_bind_SS", 5, &|b| {
             let marker = source(&b[0])?;
             let reference = beam_register(b[1].strip_prefix("mov rdx, ")?)?;
             Some(Box::new(move |m| {
-                m.emit_recv_marker_bind(marker, reference)
+                m.emit_recv_marker_bind(marker.r#as(), reference.r#as())
             }))
         });
     }

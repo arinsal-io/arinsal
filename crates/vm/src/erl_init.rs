@@ -213,7 +213,7 @@ pub(crate) fn erl_init(
     time_warp_mode: crate::erl_time_sup::ErtsTimeWarpMode,
     node_tab_delete_delay: i32,
     db_spin_count: crate::db::ErtsDbSpinCount,
-) -> Result<crate::Vm, crate::VmError> {
+) -> crate::Vm {
     let workers = NO_SCHEDULERS.load(Ordering::Relaxed);
     let scheduler_counts = (
         NO_SCHEDULERS_ONLINE.load(Ordering::Relaxed),
@@ -250,7 +250,7 @@ pub(crate) fn erl_init(
     // Port of erts/emulator/beam/erl_init.c:267 (erts_init_scheduling), OTP-29.1.1.
     let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
     crate::erl_time_sup::erts_late_init_time_sup();
-    crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
+    crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler);
     init_heap_defaults();
     crate::natives::erl_debugger::erts_init_debugger();
     // Port of erts/emulator/beam/erl_init.c:283-308 (erts_code_ix_init, init_export_table,
@@ -299,7 +299,7 @@ pub(crate) fn erl_init(
     crate::natives::erl_bif_chksum::init_trap_exports();
     crate::natives::erl_bif_binary::init_trap_exports();
     crate::natives::erl_bif_guard::init_trap_exports();
-    crate::natives::erl_bif_persistent::init_trap_exports();
+    crate::natives::erl_bif_persistent::erts_init_bif_persistent_term(workers);
     crate::natives::erl_bif_re::init_trap_exports();
     crate::natives::erl_unicode::init_trap_exports();
     crate::natives::external::init_trap_exports();
@@ -317,5 +317,5 @@ pub(crate) fn erl_init(
     crate::natives::erl_nif::erl_nif_init();
     // Port of erl_init.c:329 (erl_init -> beamfile_init), OTP-29.1.1.
     arinsal_beam::beamfile_init();
-    Ok(vm)
+    vm
 }

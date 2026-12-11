@@ -124,10 +124,9 @@ impl MessageQueue<'_> {
     #[cfg(test)]
     /// Append a scheduler message while applying the active queue policy.
     // Port of erts/emulator/beam/erl_message.c:698 (erts_send_message), OTP-29.1.1.
-    pub(crate) fn push_message(&mut self, mut node: MessageNode) -> Result<(), VmError> {
+    pub(crate) fn push_message(&mut self, mut node: MessageNode) {
         node.set_from(Pid::from_data(0).into());
         self.push_back(node);
-        Ok(())
     }
 
     /// The fragment words of messages whose data is inline in their node, with the message.
@@ -331,7 +330,7 @@ mod tests {
             let mut fragment = combined.heap_fragment().unwrap();
             let mut builder = TermBuilder::new(&mut fragment);
             let binary = builder.binary(&[1; 80]);
-            builder.tuple(&[binary, Term::small(3).unwrap()]).unwrap()
+            builder.tuple2(binary, Term::small(3).unwrap())
         };
         combined.set_from(Pid::from_data(0).into());
         combined.message_words_mut().term = term;

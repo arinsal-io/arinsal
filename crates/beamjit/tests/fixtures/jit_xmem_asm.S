@@ -13,8 +13,8 @@
     {line,[]}.
     {func_info,{atom,jit_xmem_asm},{atom,run},0}.
   {label,2}.
-    {allocate,5,0}.
-    {init_yregs,{list,[{y,0},{y,1},{y,2},{y,3},{y,4}]}}.
+    {allocate,6,0}.
+    {init_yregs,{list,[{y,0},{y,1},{y,2},{y,3},{y,4},{y,5}]}}.
     {call,0,{f,4}}.
     {move,{x,0},{y,0}}.
     {call,0,{f,6}}.
@@ -26,14 +26,17 @@
     {call,0,{f,16}}.
     {move,{x,0},{y,4}}.
     {call,0,{f,21}}.
-    {test_heap,12,1}.
+    {move,{x,0},{y,5}}.
+    {call,0,{f,27}}.
+    {test_heap,14,1}.
     {put_list,{x,0},nil,{x,0}}.
+    {put_list,{y,5},{x,0},{x,0}}.
     {put_list,{y,4},{x,0},{x,0}}.
     {put_list,{y,3},{x,0},{x,0}}.
     {put_list,{y,2},{x,0},{x,0}}.
     {put_list,{y,1},{x,0},{x,0}}.
     {put_list,{y,0},{x,0},{x,0}}.
-    {deallocate,5}.
+    {deallocate,6}.
     return.
 
 %% swap and swap chains on X6+.
@@ -224,4 +227,31 @@
     {move,{x,1},{x,10}}.
     {bif,raise,{f,0},[{x,9},{x,10}],{x,0}}.
     {deallocate,1}.
+    return.
+
+%% Unary minus and bnot whose small and runtime results meet before an X6+ destination is
+%% read by the next instruction.
+{function, joins, 0, 27}.
+  {label,26}.
+    {line,[]}.
+    {func_info,{atom,jit_xmem_asm},{atom,joins},0}.
+  {label,27}.
+    {move,nil,{x,0}}.
+    {move,nil,{x,1}}.
+    {move,nil,{x,2}}.
+    {move,nil,{x,3}}.
+    {move,nil,{x,4}}.
+    {move,nil,{x,5}}.
+    {move,{integer,123456789012345678901234567890},{x,6}}.
+    {gc_bif,'-',{f,0},7,[{x,6}],{x,8}}.
+    {move,{x,8},{x,0}}.
+    {gc_bif,'bnot',{f,0},7,[{x,6}],{x,9}}.
+    {move,{x,9},{x,1}}.
+    {move,{integer,5},{x,7}}.
+    {gc_bif,'-',{f,0},8,[{x,7}],{x,10}}.
+    {move,{x,10},{x,2}}.
+    {gc_bif,'bnot',{f,0},8,[{x,7}],{x,11}}.
+    {move,{x,11},{x,3}}.
+    {test_heap,5,4}.
+    {put_tuple2,{x,0},{list,[{x,0},{x,1},{x,2},{x,3}]}}.
     return.

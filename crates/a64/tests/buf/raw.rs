@@ -208,12 +208,12 @@ fn generated_function_executes_forward_branch_loop_and_literal() {
     b.ldr_literal(Gpr::x(1), 1);
     b.b(loop_label);
     let words = b.finish().unwrap();
-    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
+    let allocator = arinsal_asmjit::JitAllocator::new(!cfg!(target_os = "macos")).unwrap();
+    arinsal_asmjit::init_allocator(allocator);
     let mut memory = CodeMemory::new(words.len() * 4).unwrap();
-    let offset = memory.alloc(words.len() * 4).unwrap();
     memory
         .write_bytes(
-            offset,
+            0,
             &words
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
@@ -221,7 +221,7 @@ fn generated_function_executes_forward_branch_loop_and_literal() {
         )
         .unwrap();
     // SAFETY: the generated function uses the AArch64 C ABI with no arguments and returns u64.
-    let f: extern "C" fn() -> u64 = unsafe { memory.entry(offset).get() };
+    let f: extern "C" fn() -> u64 = unsafe { memory.entry(0).get() };
     assert_eq!(f(), 0);
 }
 

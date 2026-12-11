@@ -1380,8 +1380,9 @@ fn load_nif_errors_and_roundtrip_match_erts() {
         r#"
         -module(nifdyn_badarg).
         -export([run/0]).
-        run() ->
-            try erlang:load_nif(1, []) of
+        run() -> {attempt(1), attempt(["bad", [0], "name"])}.
+        attempt(Path) ->
+            try erlang:load_nif(Path, []) of
                 Value -> {ok, Value}
             catch
                 error:Reason -> {error, Reason}
@@ -1394,7 +1395,19 @@ fn load_nif_errors_and_roundtrip_match_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_dummy", &dummy_src);
     let add_src = format!(
-        "-module(nifdyn_add).\n-export([run/0, add/2]).\n-nifs([add/2]).\nrun() ->\n    First = erlang:load_nif(\"{}\", []),\n    Second = erlang:load_nif(\"{}\", []),\n    {{First, add(20, 22), Second}}.\nadd(_, _) -> erlang:nif_error(undef).\n",
+        r#"
+        -module(nifdyn_add).
+        -export([run/0, add/2]).
+        -nifs([add/2]).
+        run() ->
+            Path = <<"{}", 0, "ignored">>,
+            Size = byte_size(Path),
+            <<_:1, Unaligned:Size/binary, _:7>> = <<0:1, Path/binary, 0:7>>,
+            First = erlang:load_nif(Unaligned, []),
+            Second = erlang:load_nif("{}", []),
+            {{First, add(20, 22), Second}}.
+        add(_, _) -> erlang:nif_error(undef).
+        "#,
         add.display(),
         add.display()
     );
@@ -1405,8 +1418,8 @@ fn load_nif_errors_and_roundtrip_match_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_missing_fn", &missing_src);
     let plain_src = format!(
-        "-module(nifdyn_plain).\n-export([run/0, plain/1]).\nrun() -> erlang:load_nif(\"{}\", []).\nplain(X) -> X.\n",
-        plain.display()
+        "-module(nifdyn_plain).\n-export([run/0, plain/1]).\nrun() -> erlang:load_nif([\"{}/\", [\"nifdyn_\", \"plain\"]], []).\nplain(X) -> X.\n",
+        plain.parent().unwrap().display()
     );
     compile_beam(&erl, &dir, "nifdyn_plain", &plain_src);
     let veto_src = format!(

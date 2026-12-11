@@ -65,9 +65,7 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
     let mut source = VecHeap::new();
     let binary = TermBuilder::new(&mut source).binary(&[0x5a; 100]);
     let list = TermBuilder::new(&mut source).cons(Term::small(7).unwrap(), Term::NIL);
-    let message = TermBuilder::new(&mut source)
-        .tuple(&[binary, list])
-        .unwrap();
+    let message = TermBuilder::new(&mut source).tuple2(binary, list);
     let expected = to_owned(message).unwrap();
     let mut envelope = arinsal_term::message::MessageHeapBlock::with_words(size_object(message));
     let copied = copy_term(message, &mut envelope);
@@ -114,7 +112,7 @@ fn gc_leaves_a_combined_message_in_its_node_fragment() {
     let message = {
         let mut fragment = node.heap_fragment().unwrap();
         let binary = TermBuilder::new(&mut fragment).binary(&payload);
-        TermBuilder::new(&mut fragment).tuple(&[binary]).unwrap()
+        TermBuilder::new(&mut fragment).tuple(&[binary])
     };
     node.message_words_mut().term = message;
     let expected = to_owned(message).unwrap();
@@ -138,9 +136,7 @@ fn gc_moves_a_heap_frag_message_onto_the_heap_and_roots_it() {
     let mut message_heap = arinsal_term::message::MessageHeapBlock::with_words(128);
     let payload = vec![0x5a; 100];
     let binary = TermBuilder::new(&mut message_heap).binary(&payload);
-    let message = TermBuilder::new(&mut message_heap)
-        .tuple(&[binary])
-        .unwrap();
+    let message = TermBuilder::new(&mut message_heap).tuple(&[binary]);
     let expected = to_owned(message).unwrap();
     let node = QueuedNode::new_message(
         arinsal_term::message::MessageWords {
@@ -338,7 +334,7 @@ fn sharing_and_stack_roots_survive() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(256);
     let child = TermBuilder::new(&mut heap).cons(Term::small(42).unwrap(), Term::NIL);
-    let parent = TermBuilder::new(&mut heap).tuple(&[child, child]).unwrap();
+    let parent = TermBuilder::new(&mut heap).tuple2(child, child);
     assert!(heap.reserve_stack(1));
     assert!(heap.stack_set(0, parent));
     let mut roots = [parent];
@@ -441,9 +437,7 @@ fn collection_moves_fragment_terms_and_keeps_the_global_empty_tuple() {
 fn sparse_heap_shrinks_after_full_collection() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(10_000);
-    let mut roots = [TermBuilder::new(&mut heap)
-        .tuple(&[Term::small(1).unwrap()])
-        .unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple(&[Term::small(1).unwrap()])];
     heap.collect(&mut roots, &mut [], 0);
     assert!(heap.capacity_words() < 10_000);
     // SAFETY: the tuple is still live in the shrunken heap.
@@ -468,9 +462,7 @@ fn random_shared_graphs_survive_repeated_collections() {
         let next = if step % 2 == 0 {
             TermBuilder::new(&mut heap).cons(source, source)
         } else {
-            TermBuilder::new(&mut heap)
-                .tuple(&[source, source])
-                .unwrap()
+            TermBuilder::new(&mut heap).tuple2(source, source)
         };
         roots[(seed as usize / 3) % roots.len()] = next;
         if step % 100 == 99 {
@@ -566,9 +558,7 @@ fn external_things_move_their_node_reference_through_collections() {
     let mut roots = [
         TermBuilder::new(&mut heap).external_pid(node.clone(), 1, 0),
         TermBuilder::new(&mut heap).external_port(node.clone(), 7),
-        TermBuilder::new(&mut heap)
-            .external_ref(node.clone(), &[1, 2, 3])
-            .unwrap(),
+        TermBuilder::new(&mut heap).external_ref(node.clone(), &[1, 2, 3]),
     ];
     // A dead one among live ones.
     let _dead = TermBuilder::new(&mut heap).external_pid(node.clone(), 2, 0);
@@ -625,6 +615,33 @@ fn br_val_names_the_binary_without_taking_a_count() {
 }
 
 #[test]
+fn literal_scan_visits_fun_environment_and_flatmap_entries() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut literals = ProcessHeap::with_words(64);
+    let mut builder = TermBuilder::new(&mut literals);
+    let capture = builder.tuple(&[Term::NIL, Term::NIL]);
+    let map_value = builder.tuple(&[Term::NIL]);
+
+    let module = global_atoms().intern("gc_literal_fun").unwrap();
+    let entry = FunEntry {
+        dispatch_target: Default::default(),
+        pend_purge_address: Default::default(),
+        module,
+        arity: 0,
+        uniq: [0; 16],
+        index: 0,
+        old_index: 0,
+        old_uniq: 0,
+    };
+    let mut heap = ProcessHeap::with_words(64);
+    TermBuilder::new(&mut heap).local_fun(&entry, &[capture]);
+    arinsal_maps::from_pairs(&[(Term::make_small(0), map_value)], &mut heap);
+
+    assert!(heap.has_heap_reference(|term| term == capture));
+    assert!(heap.has_heap_reference(|term| term == map_value));
+}
+
+#[test]
 fn heaps_do_not_count_fun_or_export_entries() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(256);
@@ -643,7 +660,7 @@ fn heaps_do_not_count_fun_or_export_entries() {
     });
     let export = Arc::new(ExportEntry::new(module, function, 0));
     let _identity = TermBuilder::new(&mut heap).external_pid(node.clone(), 1, 0);
-    let _fun = TermBuilder::new(&mut heap).local_fun(&fun, &[]).unwrap();
+    let _fun = TermBuilder::new(&mut heap).local_fun(&fun, &[]);
     let _export = TermBuilder::new(&mut heap).export_fun(export.clone());
     let fun_owners = Arc::strong_count(&fun);
     let export_owners = Arc::strong_count(&export);
@@ -677,7 +694,7 @@ fn fun_entries_survive_heap_owner_drop_and_collection() {
             old_index: 2,
             old_uniq: 2,
         });
-        TermBuilder::new(&mut heap).local_fun(&entry, &[]).unwrap()
+        TermBuilder::new(&mut heap).local_fun(&entry, &[])
     };
     let export = {
         let entry = Arc::new(ExportEntry::new(module, function, 0));
@@ -769,7 +786,7 @@ fn gc_throughput() {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|pair| TermBuilder::new(&mut tree_heap).tuple(pair).unwrap())
+            .map(|pair| TermBuilder::new(&mut tree_heap).tuple(pair))
             .collect();
     }
     measure("tuple tree", tree_heap, level[0]);
@@ -789,7 +806,7 @@ fn promotion_closes_old_graph_without_young_references() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(512);
     let leaf = TermBuilder::new(&mut heap).cons(Term::small(9).unwrap(), Term::NIL);
-    let mut roots = [TermBuilder::new(&mut heap).tuple(&[leaf, leaf]).unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple2(leaf, leaf)];
     // erts runs the first collection of a heap without old heap or mature data as a full
     // sweep (erl_gc.c:1461-1488); the second one then tenures the data.
     let first = heap.collect(&mut roots, &mut [], 0);
@@ -805,9 +822,7 @@ fn promotion_closes_old_graph_without_young_references() {
     let old_leaf = tuple.get(0).unwrap();
     assert_eq!(tuple.get(1), Some(old_leaf));
     assert!(heap.old_generation_contains(old_leaf));
-    let young = TermBuilder::new(&mut heap)
-        .tuple(&[Term::small(99).unwrap()])
-        .unwrap();
+    let young = TermBuilder::new(&mut heap).tuple(&[Term::small(99).unwrap()]);
     let mut extra = [young];
     heap.collect(&mut roots, &mut extra, 0);
     assert_eq!(roots[0], old_parent);
@@ -823,9 +838,7 @@ fn fullsweep_after_zero_never_builds_old_generation() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(256);
     heap.set_fullsweep_after(0);
-    let mut roots = [TermBuilder::new(&mut heap)
-        .tuple(&[Term::small(1).unwrap()])
-        .unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple(&[Term::small(1).unwrap()])];
     for _ in 0..5 {
         let stats = heap.collect(&mut roots, &mut [], 0);
         assert_eq!(stats.major_collections, 1);
@@ -839,12 +852,10 @@ fn fullsweep_shrinks_heap_with_many_dead_objects() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(12_000);
     heap.set_fullsweep_after(0);
-    let mut roots = [TermBuilder::new(&mut heap)
-        .tuple(&[Term::small(7).unwrap()])
-        .unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple(&[Term::small(7).unwrap()])];
     for i in 0..if cfg!(miri) { 100 } else { 3_000 } {
         let value = Term::small(i).unwrap();
-        let _dead = TermBuilder::new(&mut heap).tuple(&[value, value]).unwrap();
+        let _dead = TermBuilder::new(&mut heap).tuple2(value, value);
     }
     heap.collect(&mut roots, &mut [], 0);
     assert!(heap.capacity_words() < 1_000);
@@ -882,7 +893,7 @@ fn trees_like_short_lived_tuples_copy_few_words() {
     let leaves = (0..256)
         .map(|i| Term::small(i).unwrap())
         .collect::<Vec<_>>();
-    let mut roots = [TermBuilder::new(&mut heap).tuple(&leaves).unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple(&leaves)];
     // The first collection is a full sweep without an old heap (erl_gc.c:1461-1488);
     // run it up front so the measured loop only sees minor collections.
     assert_eq!(heap.collect(&mut roots, &mut [], 0).major_collections, 1);
@@ -894,7 +905,7 @@ fn trees_like_short_lived_tuples_copy_few_words() {
     for _ in 0..if cfg!(miri) { 4 } else { 40 } {
         for i in 0..200 {
             let value = Term::small(i).unwrap();
-            let _temporary = TermBuilder::new(&mut heap).tuple(&[value, value]).unwrap();
+            let _temporary = TermBuilder::new(&mut heap).tuple2(value, value);
         }
         let stats = heap.collect(&mut roots, &mut [], 0);
         minor += stats.minor_collections;
@@ -917,15 +928,12 @@ fn trees_like_short_lived_tuples_copy_few_words() {
 fn repeated_short_lived_bursts_do_not_expand_young_heap() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(512);
-    let mut roots = [TermBuilder::new(&mut heap)
-        .tuple(&[Term::small(1).unwrap()])
-        .unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple(&[Term::small(1).unwrap()])];
     for _ in 0..if cfg!(miri) { 4 } else { 40 } {
         // HeapWordsLeft (erl_vm.h:175): what HAlloc may take below HEAP_LIMIT.
         while heap.words_left() >= 3 {
             let _dead = TermBuilder::new(&mut heap)
-                .tuple(&[Term::small(2).unwrap(), Term::small(3).unwrap()])
-                .unwrap();
+                .tuple2(Term::small(2).unwrap(), Term::small(3).unwrap());
         }
         heap.collect(&mut roots, &mut [], 3);
         assert!(heap.capacity_words() < 1_000);
@@ -938,7 +946,7 @@ fn high_survival_grows_young_without_oversizing_old() {
     let mut heap = ProcessHeap::with_words(512);
     heap.set_min_heap_size(512);
     let values = [Term::small(1).unwrap(); 127];
-    let mut roots = [TermBuilder::new(&mut heap).tuple(&values).unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).tuple(&values)];
     heap.collect(&mut roots, &mut [], 0);
     for _ in 0..190 {
         roots[0] = TermBuilder::new(&mut heap).cons(Term::small(2).unwrap(), roots[0]);
@@ -971,13 +979,13 @@ fn minor_gc_shrinks_a_dead_heap_without_a_presizing_walk() {
     let sub = TermBuilder::new(&mut heap)
         .sub_binary(off_heap, 1, 16)
         .unwrap();
-    let live = TermBuilder::new(&mut heap).tuple(&[bits, sub]).unwrap();
+    let live = TermBuilder::new(&mut heap).tuple2(bits, sub);
     assert!(heap.reserve_stack(2));
     assert!(heap.stack_set(0, live));
     assert!(heap.stack_set(1, Term::catch(7)));
     for i in 0..if cfg!(miri) { 40 } else { 3_000 } {
         let value = Term::small(i).unwrap();
-        let _dead = TermBuilder::new(&mut heap).tuple(&[value, value]).unwrap();
+        let _dead = TermBuilder::new(&mut heap).tuple2(value, value);
     }
     let mut reference = VecHeap::new();
     let expected = copy_term(live, &mut reference);

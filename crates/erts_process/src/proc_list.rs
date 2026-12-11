@@ -62,16 +62,7 @@ impl<P: Clone> ErtsProcListEntry<P> {
 /// the address of a process reference, given back to the process code that resumes it.
 pub struct ProcPtr(NonNull<()>);
 
-// SAFETY: it is the bare address of a process struct, which is `Send + Sync`; this crate never
-// dereferences it.
-unsafe impl Send for ProcPtr {}
-
 impl ProcPtr {
-    /// Wrap a process address.
-    pub fn new(process: NonNull<()>) -> Self {
-        Self(process)
-    }
-
     /// The process address, still held by this value.
     pub fn as_ptr(&self) -> *mut () {
         self.0.as_ptr()

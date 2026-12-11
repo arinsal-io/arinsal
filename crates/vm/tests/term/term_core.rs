@@ -31,7 +31,7 @@ fn tag_roundtrips_and_heap_layouts() {
     let mut b = TermBuilder::new(&mut heap);
     let float = b.float(-0.0);
     assert_eq!(float.header(), Some((1 << 6) | 0x18));
-    assert_eq!(size_object(b.tuple(&[]).unwrap()), 0);
+    assert_eq!(size_object(b.tuple(&[])), 0);
     let big = b.int_from_i128(1 << 70);
     assert_eq!(big.header().unwrap() & 63, 0x08);
     let heap_binary = b.binary(&[1; 64]);
@@ -39,7 +39,7 @@ fn tag_roundtrips_and_heap_layouts() {
     let off_heap = b.binary(&[1; 65]);
     assert_eq!(off_heap.header().unwrap() & 63, 0x24);
     assert_eq!(size_object(off_heap), 8);
-    let tuple = b.tuple(&[Term::small(1).unwrap(), big]).unwrap();
+    let tuple = b.tuple2(Term::small(1).unwrap(), big);
     assert_eq!(size_object(tuple), 3 + 3);
 }
 
@@ -52,7 +52,7 @@ fn flatmap_update_reuses_keys_and_allocates_header_and_values_only() {
         Term::small(9).unwrap(),
     ];
     let mut key_heap = VecHeap::new();
-    let key_tuple = TermBuilder::new(&mut key_heap).tuple(&keys).unwrap();
+    let key_tuple = TermBuilder::new(&mut key_heap).tuple(&keys);
 
     let mut heap = VecHeap::new();
     let values = [
@@ -60,9 +60,7 @@ fn flatmap_update_reuses_keys_and_allocates_header_and_values_only() {
         Term::small(50).unwrap(),
         Term::small(90).unwrap(),
     ];
-    let map = TermBuilder::new(&mut heap)
-        .flatmap_with_key_tuple(key_tuple, &values)
-        .unwrap();
+    let map = TermBuilder::new(&mut heap).flatmap_with_key_tuple(key_tuple, &values);
 
     // Port of erts/emulator/beam/beam_common.c:2260-2274, OTP-29.1.1.
     assert_eq!(heap.used_words(), 3 + values.len());
@@ -304,7 +302,7 @@ fn differential_hash2_primitives() {
         abc,
         ok,
         Term::NIL,
-        b.tuple(&[]).unwrap(),
+        b.tuple(&[]),
         b.list_from_iter([small(1), small(2)]),
         b.binary(&[1, 2, 3]),
         b.float(0.0),
@@ -339,8 +337,8 @@ fn differential_hash2_improper_byte_list_and_tuple_order() {
     let tail = Term::atom(arinsal_term::global_atoms().intern("tail").unwrap());
     let byte_tail = builder.cons(small(98), tail);
     let improper = builder.cons(small(97), byte_tail);
-    let inner = builder.tuple(&[small(2), small(3)]).unwrap();
-    let tuple = builder.tuple(&[small(1), inner, small(4)]).unwrap();
+    let inner = builder.tuple2(small(2), small(3));
+    let tuple = builder.tuple3(small(1), inner, small(4));
 
     assert_eq!(make_hash2(improper), reference[0], "improper byte list");
     assert_eq!(make_hash2(tuple), reference[1], "tuple traversal order");
@@ -400,7 +398,7 @@ fn microbenchmark() {
         ));
     });
     measure("tuple_2", 1_000_000, || {
-        std::hint::black_box(TermBuilder::new(&mut heap).tuple(&[a, b]).unwrap());
+        std::hint::black_box(TermBuilder::new(&mut heap).tuple(&[a, b]));
     });
     measure("phash2_1kb", 100_000, || {
         std::hint::black_box(phash2(std::hint::black_box(binary)));
@@ -428,9 +426,7 @@ fn differential_hash2_ten_thousand_terms() {
             2 => builder.float((n - 5000) as f64 / 7.0),
             3 => builder.binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8]),
             4 => builder.bitstring(&[((n as u8) & 31) << 3], 5),
-            5 => builder
-                .tuple(&[small(n % 97), small(n - 5000), ok])
-                .unwrap(),
+            5 => builder.tuple3(small(n % 97), small(n - 5000), ok),
             6 => builder.list_from_iter([small(n & 255), small((n >> 8) & 255), small(n)]),
             _ => builder
                 .flatmap_from_pairs(&[(small(n % 31), small(n)), (ok, small(-n))])
@@ -478,7 +474,7 @@ fn copy_deep_list_and_tuple() {
     let mut nested = Term::small(1).unwrap();
     let tuple_depth = if cfg!(miri) { 100 } else { 100_000 };
     for _ in 0..tuple_depth {
-        nested = TermBuilder::new(&mut source).tuple(&[nested]).unwrap();
+        nested = TermBuilder::new(&mut source).tuple(&[nested]);
     }
     let mut target = VecHeap::new();
     let copy = copy_term(nested, &mut target);
@@ -495,7 +491,7 @@ fn external_identities_and_copy() {
     let mut builder = TermBuilder::new(&mut heap);
     let pid = builder.external_pid(node.clone(), 42, 3);
     let port = builder.external_port(node.clone(), 0x1_0000_0001);
-    let reference = builder.external_ref(node, &[1, 2, 3]).unwrap();
+    let reference = builder.external_ref(node, &[1, 2, 3]);
     assert_eq!(size_object(pid), 4);
     assert_eq!(size_object(port), 4);
     assert_eq!(size_object(reference), 5);
@@ -538,9 +534,7 @@ fn external_reference_id_counts_survive_copy_and_compare() {
         &[1, 2, 3, 4, 5],
     ] {
         let mut source = VecHeap::new();
-        let external = TermBuilder::new(&mut source)
-            .external_ref(node.clone(), ids)
-            .unwrap();
+        let external = TermBuilder::new(&mut source).external_ref(node.clone(), ids);
         assert!(
             matches!(external.identity(), Some(Identity::Ref { ids: actual, .. }) if actual.as_slice() == ids)
         );
@@ -622,9 +616,7 @@ fn fun_layout_copy_and_conversion() {
         old_uniq: 9,
         old_index: 2,
     });
-    let local = builder
-        .local_fun(&entry, &[Term::small(42).unwrap()])
-        .unwrap();
+    let local = builder.local_fun(&entry, &[Term::small(42).unwrap()]);
     assert_eq!(size_object(local), 3);
     // SAFETY: the owning heap is live and stable.
     let fun_view = unsafe { local.fun_ref().unwrap() };
@@ -908,9 +900,7 @@ fn differential_term_order_two_thousand_terms() {
             2 => builder.float((n - 1000) as f64 / 7.0),
             3 => builder.binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8]),
             4 => builder.bitstring(&[((n as u8) & 31) << 3], 5),
-            5 => builder
-                .tuple(&[small(n % 97), small(n - 1000), ok])
-                .unwrap(),
+            5 => builder.tuple3(small(n % 97), small(n - 1000), ok),
             6 => builder.list_from_iter([small(n & 255), small((n >> 8) & 255), small(n)]),
             _ => builder
                 .flatmap_from_pairs(&[(small(n % 31), small(n)), (ok, small(-n))])
@@ -1012,9 +1002,7 @@ fn differential_local_fun_hashes() {
         old_index: 0,
         old_uniq: fields[1] as u32,
     });
-    let fun = TermBuilder::new(&mut heap)
-        .local_fun(&entry, &[Term::small(42).unwrap()])
-        .unwrap();
+    let fun = TermBuilder::new(&mut heap).local_fun(&entry, &[Term::small(42).unwrap()]);
     assert_eq!(make_hash2(fun) as u64, fields[2]);
     assert_eq!(phash(fun, 1_u64 << 32), Some(fields[3]));
     assert_eq!(size_object(fun) as u64, fields[4]);
@@ -1185,9 +1173,7 @@ fn pid_reference_keeps_its_creator_through_etf_copy() {
 
     let mut heap = VecHeap::new();
     let owner = Term::pid(17, 3).unwrap();
-    let reference = TermBuilder::new(&mut heap)
-        .local_pid_ref([0x1234, 0x5678, 0x9abc], owner)
-        .unwrap();
+    let reference = TermBuilder::new(&mut heap).local_pid_ref([0x1234, 0x5678, 0x9abc], owner);
     assert_eq!(reference.header(), Some((3 << 6) | 0x10));
     assert_eq!(
         reference.local_ref_numbers(),

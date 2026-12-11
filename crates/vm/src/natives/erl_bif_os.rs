@@ -4,7 +4,7 @@
 //! os_unsetenv_1, os_getpid_0, os_set_signal_2), OTP-29.1.1. The environment storage is
 //! `erts_osenv_t` in `crate::erl_osenv`, protected by its process-wide rwlock.
 
-use super::bif::{bif_badarg, bif_badarg_with_cause, bif_error};
+use super::bif::{bif_badarg, bif_badarg_with_cause};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermBuilder, atoms};
 
@@ -108,10 +108,10 @@ pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     {
         return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     }
-    match crate::sys_signals::erts_set_signal(signal, action) {
-        Ok(true) => Term::atom(atoms::OK).word(),
-        Ok(false) => bif_badarg(c_p),
-        Err(_) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
+    if crate::sys_signals::erts_set_signal(signal, action) {
+        Term::atom(atoms::OK).word()
+    } else {
+        bif_badarg(c_p)
     }
 }
 

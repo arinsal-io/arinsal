@@ -77,7 +77,7 @@ fn clear_for_exit_frees_the_temporary_heap_fragment_of_an_abandoned_generation()
 fn positive_bignum_block_leaves_digits_for_incremental_fill() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
-    let mut block = TermBuilder::new(&mut heap).pos_bignum_block(3).unwrap();
+    let mut block = TermBuilder::new(&mut heap).pos_bignum_block(3);
     let term = block.term_at(0);
     for digit in [11, 22, 33] {
         block.write_header(digit);
@@ -93,9 +93,7 @@ fn positive_bignum_block_leaves_digits_for_incremental_fill() {
 fn temporary_factory_grows_and_keeps_prior_terms_stable() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = TemporaryHeapFactory::new();
-    let first = TermBuilder::new(&mut heap)
-        .tuple(&[Term::small(17).unwrap()])
-        .unwrap();
+    let first = TermBuilder::new(&mut heap).tuple(&[Term::small(17).unwrap()]);
     let values = (0..400).map(|value| Term::small(value).unwrap());
     let list = TermBuilder::new(&mut heap).list_from_iter(values);
 

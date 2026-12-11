@@ -13,6 +13,9 @@ use arinsal_term::{
 
 use super::beam_asm::SUPER_TMP;
 use crate::beam_asm_global::GlobalLabels;
+use crate::bif::{
+    BIT_SIZE_MFA, BYTE_SIZE_MFA, ErtsCodeMfa, HD_MFA, NODE_MFA, TL_MFA, TUPLE_SIZE_MFA,
+};
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::{self, addr};
@@ -96,12 +99,6 @@ const MAP_HEADER_FLATMAP: u64 = 0x12c;
 /// The empty list / `[]` immediate word.
 const NIL_WORD: u64 = 0x3b;
 
-/// Index of `erlang:map_size/1` in the guard BIF MFA table.
-pub const MAP_SIZE_MFA_INDEX: u8 = 5;
-/// Index of `erlang:map_get/2` in the guard BIF MFA table.
-pub const MAP_GET_MFA_INDEX: u8 = 7;
-/// Index of `erlang:length/1` in the guard BIF MFA table.
-pub const LENGTH_MFA_INDEX: u8 = 8;
 /// `freason` of a missing key in exact map update: `{badkey, Key}` (erts `EXC_BADKEY`).
 // Port of erts/emulator/beam/error.h:168, OTP-29.1.1.
 pub use crate::exc::EXC_BADKEY;
@@ -1242,8 +1239,7 @@ impl BeamModuleAssembler {
     /// (and X1), `freason = BADARG`, and `handle_error` names `mfa` with those registers.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp (emit_raise_badarg) and
     // instr_guard_bifs.cpp (emit_bif_not, emit_bif_and, emit_bif_or), OTP-29.1.1.
-    pub(super) fn emit_raise_badarg(&mut self, mfa_index: u64, operands: &[Gpr]) {
-        let mfa = crate::bif::guard_bif_mfa(mfa_index as usize).expect("guard BIF MFA index");
+    pub(super) fn emit_raise_badarg(&mut self, mfa: &'static ErtsCodeMfa, operands: &[Gpr]) {
         let x_regs = [Gpr::x(25), Gpr::x(26)];
         debug_assert!(operands.len() <= x_regs.len(), "guard BIF arity");
         self.code.emit(|e| {
@@ -1256,37 +1252,36 @@ impl BeamModuleAssembler {
             e.mov_const(Gpr::x(9), crate::exc::EXC_BADARG)?;
             e.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)
         });
-        self.branch_error_with_mfa(mfa)
-    }
-
-    /// The `ErtsCodeMFA` of guard BIF `index`, embedded as erts' `emit_raise_exception(&mfa)`
-    /// constant.
-    pub(super) fn guard_mfa(&self, index: u64) -> usize {
-        crate::bif::guard_bif_mfa(index as usize).expect("guard BIF MFA index")
+        self.branch_error_with_mfa(std::ptr::from_ref(mfa) as usize)
     }
 
     /// Emits `hd/1`.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:768-797, OTP-29.1.1: anything
     // but a cons cell raises badarg.
     pub fn emit_bif_hd(&mut self, list: ArgVal, destination: ArgVal) {
-        self.emit_cons_field(list, destination, 0)
+        self.emit_cons_field(list, destination, 0, &HD_MFA)
     }
 
     /// Emits `tl/1`.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1261-1290, OTP-29.1.1.
     pub fn emit_bif_tl(&mut self, list: ArgVal, destination: ArgVal) {
-        self.emit_cons_field(list, destination, 8)
+        self.emit_cons_field(list, destination, 8, &TL_MFA)
     }
 
-    fn emit_cons_field(&mut self, list: ArgVal, destination: ArgVal, offset: i16) {
+    fn emit_cons_field(
+        &mut self,
+        list: ArgVal,
+        destination: ArgVal,
+        offset: i16,
+        mfa: &'static ErtsCodeMfa,
+    ) {
         let output = self.guard_destination(destination);
         let list = self.source_reg(list);
         let good = self.code.new_label();
         // A cons cell has primary tag 0b01; boxed, immediate and header words all have bit 1 set.
         self.code.tbz(list, 1, good);
         self.code.emit(|e| e.mov_reg(Gpr::x(25), list));
-        let mfa = self.guard_mfa(if offset == 0 { 1 } else { 2 });
-        self.emit_guard_fail(0, mfa);
+        self.emit_guard_fail(0, std::ptr::from_ref(mfa) as usize);
         self.code.bind(good);
         self.code.emit(|e| {
             e.and_imm(Gpr::x(10), list, !7)?;
@@ -1326,8 +1321,7 @@ impl BeamModuleAssembler {
             // erlang:tuple_size/1 as the top frame.
             self.code.emit(|e| e.mov_reg(Gpr::x(25), tuple));
         }
-        let mfa = if fail == 0 { self.guard_mfa(6) } else { 0 };
-        self.emit_guard_fail(fail, mfa);
+        self.emit_guard_fail(fail, std::ptr::from_ref(&TUPLE_SIZE_MFA) as usize);
         self.code.bind(ok);
         self.store_guard_result(destination, output);
     }
@@ -1576,12 +1570,8 @@ impl BeamModuleAssembler {
         if fail == 0 {
             self.code.emit(|e| e.mov_reg(Gpr::x(25), term));
         }
-        let mfa = if fail == 0 {
-            self.guard_mfa(if bytes { 4 } else { 3 })
-        } else {
-            0
-        };
-        self.emit_guard_fail(fail, mfa);
+        let mfa = if bytes { &BYTE_SIZE_MFA } else { &BIT_SIZE_MFA };
+        self.emit_guard_fail(fail, std::ptr::from_ref(mfa) as usize);
         self.code.bind(ok);
         self.store_guard_result(destination, output);
     }
@@ -1647,8 +1637,7 @@ impl BeamModuleAssembler {
             // `mov_var(XREG0, src); fragment_call(ga->get_handle_node_error())`.
             self.code.emit(|e| e.mov_reg(Gpr::x(25), Gpr::x(1)));
             self.cache_invalidate_reg(Gpr::x(25));
-            let mfa = self.guard_mfa(13);
-            self.emit_guard_fail(0, mfa);
+            self.emit_guard_fail(0, std::ptr::from_ref(&NODE_MFA) as usize);
         }
         self.code.bind(external);
         // `ExternalThing.node`, the word after the header.

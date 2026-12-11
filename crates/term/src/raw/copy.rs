@@ -112,7 +112,7 @@ impl HeapAlloc for BlockHeap<'_> {
         store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
         self.off_heap.first = bin_ref as usize;
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
         self.off_heap.overhead += overhead_words;
     }

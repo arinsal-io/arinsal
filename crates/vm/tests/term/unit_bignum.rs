@@ -24,7 +24,7 @@ fn square_matches_bigint_for_dense_and_sparse_digits() {
         let expected = (input.clone() * input).to_u64_digits().1;
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);
-        let x = builder.pos_bignum_from_digits(&digits).unwrap();
+        let x = builder.pos_bignum_from_digits(&digits);
         let square = builder.bignum_times(x, x).unwrap();
         let output = with_bignum_digits(square, |digits, negative| {
             assert!(!negative);

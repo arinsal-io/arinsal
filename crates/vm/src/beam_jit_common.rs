@@ -421,16 +421,12 @@ pub extern "C" fn beam_jit_load_nif(
     let info = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 1));
     let result = crate::natives::nif::erts_load_nif(c_p.cast(), i, path, info);
     crate::code_ix::release_code_mod_permission();
-    match result {
-        Ok(value) if !value.is_non_value() => {
-            crate::raw::beam_common_ffi::write_word(reg, crate::native_hooks::raw(value));
-            BeamJitNifLoadRet::Success
-        }
-        _ => {
-            crate::raw::beam_common_ffi::exception_fields(c_p).freason =
-                arinsal_term::exc::EXC_BADARG;
-            BeamJitNifLoadRet::Error
-        }
+    if result.is_non_value() {
+        crate::raw::beam_common_ffi::exception_fields(c_p).freason = arinsal_term::exc::EXC_BADARG;
+        BeamJitNifLoadRet::Error
+    } else {
+        crate::raw::beam_common_ffi::write_word(reg, result.word());
+        BeamJitNifLoadRet::Success
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitLoadNifFn = beam_jit_load_nif;
@@ -505,11 +501,10 @@ mod tests {
         let mut process = crate::boot::test_empty_process();
         let value =
             arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-                .tuple(&[
+                .tuple2(
                     arinsal_term::Term::small(37).unwrap(),
                     arinsal_term::Term::small(91).unwrap(),
-                ])
-                .unwrap();
+                );
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         registers.x_reg_array[0] = value;
         process.heap.set_force_gc(true);

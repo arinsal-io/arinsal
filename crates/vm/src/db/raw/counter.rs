@@ -110,13 +110,13 @@ pub(in crate::db) fn update_counter_record<H: HeapAlloc>(
             handle.update_element(object, tb, position, result)?;
 
             if let Some(results) = &mut results {
-                results.append(result)?;
+                results.append(result);
             } else {
                 break;
             }
         }
         let result = match results {
-            Some(list) => list.finish(Term::NIL)?,
+            Some(list) => list.finish(Term::NIL),
             None => result,
         };
         result_heap.finish();

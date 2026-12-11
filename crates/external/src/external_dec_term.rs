@@ -530,9 +530,9 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 old_uniq,
             };
             let entry_ref = fun_entry_get_or_make_stub(&entry);
-            let header = local_fun_header(entry_ref.arity, num_free)
-                .ok_or(TermError::SystemLimit)
-                .map_err(map_term_build_error)?;
+            // decoded_size has already validated the environment count against MAX_ARG.
+            debug_assert!(u8::try_from(num_free).is_ok());
+            let header = local_fun_header(entry_ref.arity, num_free as u8);
             funp.write(header);
             funp.offset(1).write(std::ptr::from_ref(entry_ref) as u64);
             hp = WordPtr::from_ptr(fac.cursor());
@@ -1622,9 +1622,7 @@ mod tests {
         assert_eq!(arinsal_term::cmp_exact(elems[1], expected_port), 0);
         for len in 1usize..=5 {
             let ids: Vec<u32> = (0..len as u32).map(|w| 0x100 + w).collect();
-            let expected_ref = TermBuilder::new(&mut heap)
-                .external_ref(Node::new(peer, 5), &ids)
-                .unwrap();
+            let expected_ref = TermBuilder::new(&mut heap).external_ref(Node::new(peer, 5), &ids);
             assert_eq!(arinsal_term::cmp_exact(elems[1 + len], expected_ref), 0);
         }
         let expected_local_ref = TermBuilder::new(&mut heap).local_ref([11, 22, 33]);

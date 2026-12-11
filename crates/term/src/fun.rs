@@ -1,4 +1,6 @@
-//! OTP 29 two-word fun head and opaque code-table entries.
+//! Port of erts/emulator/beam/erl_fun.h and erl_fun.c, OTP-29.1.1.
+mod raw;
+
 use crate::{Atom, FUN, Term, TermBuilder};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
@@ -513,44 +515,11 @@ impl Term {
         let header = self.header()?;
         (header & 63 == FUN).then_some(((header >> 8) & 255) as u8)
     }
-
-    /// Borrow a fun entry and its captured variables.
-    ///
-    /// # Safety
-    /// The owning heap and process-lifetime code-table entry must remain live during the view.
-    pub unsafe fn fun_ref<'a>(self) -> Option<FunRef<'a>> {
-        let h = self.header()?;
-        if h & 63 != FUN {
-            return None;
-        }
-        // SAFETY: the boxed header encodes the fun kind and environment size.
-        let p = unsafe { self.raw_ptr() };
-        if h & (1 << 24) != 0 {
-            // SAFETY: export entries are permanent export-table entries.
-            let entry = unsafe { &*(*p.add(1) as *const ExportEntry) };
-            Some(FunRef::Export { entry })
-        } else {
-            // SAFETY: local fun entries are permanent fun-table entries.
-            let entry = unsafe { &*(*p.add(1) as *const FunEntry) };
-            // SAFETY: the fun header gives the number of allocated environment words.
-            let free_vars =
-                unsafe { std::slice::from_raw_parts(p.add(2), ((h >> 16) & 255) as usize) };
-            Some(FunRef::Local { entry, free_vars })
-        }
-    }
 }
 
 /// Build a local closure header word (`MAKE_FUN_HEADER(arity, free, 0)`).
-pub fn local_fun_header(arity: u8, free: usize) -> Option<u64> {
-    if free > 255 {
-        None
-    } else {
-        Some(FUN | ((arity as u64) << 8) | ((free as u64) << 16))
-    }
-}
-/// Build a local closure from a retained fun-table entry.
-pub(crate) fn local_header(arity: u8, free: usize) -> Option<u64> {
-    local_fun_header(arity, free)
+pub fn local_fun_header(arity: u8, free: u8) -> u64 {
+    FUN | ((arity as u64) << 8) | ((free as u64) << 16)
 }
 /// Build an export fun header.
 pub(crate) fn export_header(arity: u32) -> u64 {

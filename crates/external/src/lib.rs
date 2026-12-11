@@ -1455,8 +1455,8 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
             }
         }
     };
-    let size = binary.len();
-    let value = tri!(install_refc_binary(heap, binary, size));
+    let bit_len = binary.len() * 8;
+    let value = TermBuilder::new(heap).refc_binary(binary, bit_len);
     TtbStep::Done(value, bump)
 }
 
@@ -1506,17 +1506,6 @@ fn return_normal_iov<H: HeapAlloc>(
         }),
         vlen - 2 * fragments,
     )
-}
-
-/// Build the heap term of a refc binary that holds a finished encoding of `size` bytes.
-fn install_refc_binary<H: HeapAlloc>(
-    heap: &mut H,
-    binary: RefcBinary,
-    size: usize,
-) -> Result<Term, EncodeError> {
-    TermBuilder::new(heap)
-        .refc_binary(binary, size * 8)
-        .map_err(|_| EncodeError::SystemLimit)
 }
 
 /// `TTBSizeContext`: the state of `encode_size_struct_int` across a yield.

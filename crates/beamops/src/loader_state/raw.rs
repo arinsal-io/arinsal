@@ -455,11 +455,10 @@ impl LoaderState {
     }
 
     /// What the loader still owns: the file, the operation blocks, the code header with the
-    /// tables it owns, and the tables. Safe to call more than once. `ba` and
-    /// `executable_region` belong to the assembler of the node, which frees them first.
-    // Port of erts/emulator/beam/jit/asm_load.c:221-305 (beam_load_prepared_dtor), OTP-29.1.1.
+    /// tables it owns, and the tables. Safe to call more than once. The node frees `ba`
+    /// and the executable region after these tables.
+    // Port of erts/emulator/beam/jit/asm_load.c:221-297 (beam_load_prepared_dtor), OTP-29.1.1.
     pub fn beam_load_prepared_dtor(&mut self) {
-        debug_assert!(self.ba.is_null() && self.executable_region.is_null());
         arinsal_beam::beamfile_free(&mut self.beam);
         self.ops.dtor();
         if let Some(hdr) = self.load_hdr_mut() {
@@ -499,6 +498,7 @@ impl LoaderState {
 
 impl Drop for LoaderState {
     fn drop(&mut self) {
+        debug_assert!(self.ba.is_null() && self.executable_region.is_null());
         self.beam_load_prepared_dtor();
     }
 }

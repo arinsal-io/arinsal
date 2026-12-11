@@ -1,0 +1,14 @@
+[package]
+name = "arinsal_asmjit"
+description = "AsmJit executable memory for BeamAsm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arinsal_thr_progress.workspace = true
+libc = "0.2"

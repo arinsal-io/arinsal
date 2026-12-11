@@ -575,9 +575,8 @@ mod tests {
         );
         let mut actual = vec![own(get_map_element(map, raw(key_b)))];
 
-        let keys = TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-            .tuple(&[key_a, key_b])
-            .unwrap();
+        let keys =
+            TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).tuple2(key_a, key_b);
         let values = [raw(one), raw(two)];
         let small_map = erts_gc_new_small_map_lit(
             process.native_header(),
@@ -869,8 +868,7 @@ mod tests {
             .collect();
         let padding = process.heap.words_left() - data.len();
         TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-            .tuple(&vec![Term::NIL; padding - 1])
-            .unwrap();
+            .tuple(&vec![Term::NIL; padding - 1]);
         let map = erts_gc_new_map(
             process.native_header(),
             reg,

@@ -15,17 +15,17 @@ use arinsal_erts_process::erl_poll::ERTS_POLL_EV_OUT;
 use arinsal_erts_process::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NVAL, ERTS_POLL_INF_TIMEOUT,
     ERTS_SYS_FD_INVALID, ErtsPollOp, ErtsPollSet, ErtsPollThread, erts_create_pollset_thread,
-    erts_poll_control, erts_poll_control_flbk, erts_poll_create_pollset, erts_poll_info,
-    erts_poll_info_flbk, erts_poll_init, erts_poll_init_flbk, erts_poll_max_fds,
-    erts_poll_res_get_evts, erts_poll_res_get_fd, init_poll_threads,
+    erts_poll_control, erts_poll_control_flbk, erts_poll_create_pollset,
+    erts_poll_create_pollset_flbk, erts_poll_info, erts_poll_info_flbk, erts_poll_init,
+    erts_poll_max_fds, erts_poll_res_get_evts, erts_poll_res_get_fd, init_poll_threads,
 };
 use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
 use arinsal_term::Term;
 use arinsal_thr_progress::{InitOnceStatic, erts_thr_progress_active};
+use rustix::io::Errno;
 use std::io;
 use std::os::fd::RawFd;
 use std::ptr;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -255,7 +255,7 @@ struct CheckIoState {
     next_registration: AtomicUsize,
     states: FdStateTable,
     /// `pollsetv`: `erts_no_pollsets` pollsets, selected by hashing the descriptor.
-    pollsetv: Box<[Arc<ErtsPollSet>]>,
+    pollsetv: &'static [&'static ErtsPollSet],
     /// `erts_no_poll_threads`.
     no_poll_threads: usize,
 }
@@ -279,7 +279,7 @@ impl CheckIoState {
 
     // Port of erts/emulator/sys/common/erl_check_io.c (get_pollset), OTP-29.1.1.
     fn get_pollset(&self, fd: RawFd) -> &ErtsPollSet {
-        &self.pollsetv[self.get_pollset_id(fd)]
+        self.pollsetv[self.get_pollset_id(fd)]
     }
 }
 
@@ -295,27 +295,21 @@ fn fd_hash(fd: RawFd) -> i32 {
 static CHECK_IO: InitOnceStatic<CheckIoState> = InitOnceStatic::new();
 // Port of erts/emulator/sys/common/erl_check_io.c:167 (sched_pollset), OTP-29.1.1.
 // `None` is the NULL of `+IOs false`.
-static SCHED_POLLSET: InitOnceStatic<Option<Arc<ErtsPollSet>>> = InitOnceStatic::with_value(None);
+static SCHED_POLLSET: InitOnceStatic<Option<&'static ErtsPollSet>> =
+    InitOnceStatic::with_value(None);
 
 fn check_io() -> &'static CheckIoState {
     CHECK_IO.get()
 }
 
 fn sched_pollset() -> &'static ErtsPollSet {
-    SCHED_POLLSET
-        .get()
-        .as_deref()
-        .expect("scheduler pollset is disabled")
+    SCHED_POLLSET.get().expect("scheduler pollset is disabled")
 }
 
 /// Clear an in-flight NIF select before disposing of its undelivered signal.
 // Port of erts/emulator/sys/common/erl_check_io.c:782 (erts_io_clear_nif_select), OTP-29.1.1.
 pub fn erts_io_clear_nif_select(fd: RawFd) {
-    check_io()
-        .states
-        .lock_slots(fd)
-        .expect("a NIF select signal names an initialized descriptor")
-        .clear_nif_select();
+    check_io().states.lock_existing(fd).clear_nif_select();
 }
 
 /// Clear the NIF select signals handled by this scheduler before it waits.
@@ -499,7 +493,6 @@ fn parse_args(argv: &mut Vec<String>, concurrent_waiters: bool) -> CheckIoArgs {
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
 pub fn erts_init_check_io(argv: &mut Vec<String>) {
     let concurrent_waiters = erts_poll_init();
-    erts_poll_init_flbk();
     let CheckIoArgs {
         use_sched_poll,
         no_pollsets,
@@ -507,23 +500,12 @@ pub fn erts_init_check_io(argv: &mut Vec<String>) {
     } = parse_args(argv, concurrent_waiters);
 
     // Create the actual pollsets.
-    let pollsetv: Box<[Arc<ErtsPollSet>]> = (0..no_pollsets)
-        .map(|j| Arc::new(erts_poll_create_pollset(j as i32).expect("create ERTS poll set")))
-        .collect();
-    let scheduler_thread = if use_sched_poll {
-        let sched = Arc::new(erts_poll_create_pollset(-1).expect("create scheduler poll set"));
-        let psi = ErtsPollThread::new(Arc::clone(&sched));
-        SCHED_POLLSET.init(Some(sched));
-        Some(psi)
-    } else {
-        SCHED_POLLSET.init(None);
-        None
-    };
+    let pollsetv = raw::create_pollsets(no_pollsets);
+    let sched = use_sched_poll.then(|| erts_poll_create_pollset(-1));
+    SCHED_POLLSET.init(sched);
+    let fallback = erts_poll_create_pollset_flbk(-1 - i32::from(use_sched_poll));
     // psiv: the fallback, the scheduler pollset, then poll thread j on pollsetv[j % no_pollsets].
-    init_poll_threads(
-        scheduler_thread,
-        (0..no_poll_threads).map(|j| ErtsPollThread::new(Arc::clone(&pollsetv[j % no_pollsets]))),
-    );
+    init_poll_threads(fallback, sched, no_poll_threads, pollsetv);
     CHECK_IO.init(CheckIoState {
         #[cfg(test)]
         next_registration: AtomicUsize::new(1),
@@ -730,12 +712,7 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
     let states = &check_io().states;
     let from = match psi.kernel_pollset() {
         None => PollSetKind::Fallback,
-        Some(ps)
-            if SCHED_POLLSET
-                .get()
-                .as_deref()
-                .is_some_and(|set| ptr::eq(set, ps)) =>
-        {
+        Some(ps) if SCHED_POLLSET.get().is_some_and(|set| ptr::eq(set, ps)) => {
             PollSetKind::Scheduler
         }
         Some(_) => PollSetKind::Main,
@@ -752,17 +729,10 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
             }
             let ready = match result {
                 Ok(ready) => ready,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return;
-                }
+                Err(Errno::AGAIN) => continue,
+                Err(Errno::INTR | Errno::TIMEDOUT) => return,
                 Err(error) => {
-                    let errno = error.raw_os_error().expect("poll errno");
+                    let errno = error.raw_os_error();
                     let reason = crate::drv::errno_id(errno);
                     crate::utils::erts_send_error_to_logger_nogl(&format!(
                         "erts_poll_wait() failed: {reason} ({errno})\n"
@@ -914,7 +884,7 @@ pub(crate) fn erts_check_io_size() -> u64 {
     if let Some(sched) = SCHED_POLLSET.get() {
         size += erts_poll_info(sched).memory_size;
     }
-    for pollset in &io.pollsetv {
+    for pollset in io.pollsetv {
         size += erts_poll_info(pollset).memory_size;
     }
     size + (std::mem::size_of::<FdState>() * io.states.len()) as u64
@@ -1041,7 +1011,7 @@ mod tests {
         let mut wake = true;
         assert_eq!(
             erts_poll_control(
-                &check_io().pollsetv[0],
+                check_io().pollsetv[0],
                 -1,
                 ErtsPollOp::Add,
                 ERTS_POLL_EV_IN,

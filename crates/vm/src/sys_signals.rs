@@ -2,9 +2,8 @@
 //!
 //! Port of erts/emulator/sys/unix/sys.c (signal delivery), OTP-29.1.1.
 
-use crate::VmError;
 use crate::process::Message;
-use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
+use arinsal_term::{Term, TermBuilder, global_atoms};
 mod raw;
 
 use arinsal_alloc::ethread::erts_thr_sigmask;
@@ -65,8 +64,7 @@ pub(crate) fn erts_sys_scheduler_init() {
     raw::sys_thread_init_signal_stack();
 }
 
-/// The thread-library part of `erts_sys_pre_init`: every thread `ethr_thr_create` makes from
-/// now on runs the three functions above.
+/// Initialize the thread library, system time, and the crash dump reserve before check-I/O.
 // Port of erts/emulator/sys/unix/sys.c (erts_sys_pre_init), OTP-29.1.1.
 pub(crate) fn erts_sys_pre_init() {
     let eid = arinsal_alloc::ethread::ErtsThrInitData {
@@ -80,12 +78,13 @@ pub(crate) fn erts_sys_pre_init() {
     #[cfg(debug_assertions)]
     crate::erl_lock_check::erts_lc_init();
     crate::erl_time_sup::erts_init_sys_time_sup();
+    raw::open_crashdump_companion_cube();
 }
 
 /// `init_smp_sig_notify`: the signal pipe and the `erts_ssig_disp` dispatcher thread, from
 /// `erl_sys_args` in `early_init`, before any handled disposition is installed.
 // Port of erts/emulator/sys/unix/sys.c:1183 (init_smp_sig_notify), OTP-29.1.1.
-pub(crate) fn init_smp_sig_notify() -> Result<(), VmError> {
+pub(crate) fn init_smp_sig_notify() {
     raw::init_dispatcher()
 }
 
@@ -116,18 +115,13 @@ pub(crate) fn erl_sys_late_init_sigpipe() {
 }
 
 /// Port of `erts_set_signal` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
-pub(crate) fn erts_set_signal(signal: Term, action: Term) -> Result<bool, VmError> {
+pub(crate) fn erts_set_signal(signal: Term, action: Term) -> bool {
     let Some(name) = signal.as_atom().and_then(|atom| global_atoms().text(atom)) else {
-        return Ok(false);
+        return false;
     };
     let Some(signum) = signal_name_to_signum(name) else {
-        return Ok(false);
+        return false;
     };
-    if action != Term::atom(arinsal_term::atoms::DEFAULT)
-        && action != Term::atom(arinsal_term::atoms::IGNORE)
-    {
-        raw::init_dispatcher()?;
-    }
     let handler = if action == Term::atom(arinsal_term::atoms::IGNORE) {
         libc::SIG_IGN
     } else if action == Term::atom(arinsal_term::atoms::DEFAULT) {
@@ -136,7 +130,7 @@ pub(crate) fn erts_set_signal(signal: Term, action: Term) -> Result<bool, VmErro
         raw::signal_handler()
     };
     raw::sys_signal(signum, handler);
-    Ok(true)
+    true
 }
 
 /// `erts_set_ignore_break`: ignore the signals the controlling terminal's key combinations
@@ -216,17 +210,23 @@ fn signal_notify_requested(signal: &str) {
     let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return;
     };
-    let mut heap = ProcessHeap::with_words(8);
-    let message = TermBuilder::new(&mut heap)
-        .tuple(&[
-            Term::atom(arinsal_term::atoms::NOTIFY),
-            crate::atom_cache::put(signal),
-        ])
-        .ok()
-        .and_then(|term| Message::copy_from(term).ok());
-    if let Some(message) = message {
-        let _ = scheduler.send(Term::atom(arinsal_term::atoms::SYSTEM), pid, message);
-    }
+    let Some(receiver) = scheduler.erts_proc_lookup_ref(pid) else {
+        return;
+    };
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    Message::alloc_message_heap(
+        &receiver,
+        None,
+        from,
+        3,
+        |hp| {
+            TermBuilder::new(hp).tuple2(
+                Term::atom(arinsal_term::atoms::NOTIFY),
+                crate::atom_cache::put(signal),
+            )
+        },
+        |message, locks| receiver.erts_queue_proc_message(locks, from, message, None),
+    );
 }
 
 /// The main thread after `erl_start` has started the schedulers: it never returns. On Darwin it
@@ -249,13 +249,6 @@ pub(crate) fn erts_sys_main_thread() -> ! {
         // `select(0, NULL, NULL, NULL, NULL)`: sleep until the process ends.
         std::thread::park();
     }
-}
-
-/// The crash dump companion descriptor of erl_sys_init.
-// Port of erts/emulator/sys/unix/sys.c (erl_sys_init: crashdump_companion_cube_fd),
-// OTP-29.1.1.
-pub(crate) fn erl_sys_init_crashdump_companion_cube() {
-    raw::open_crashdump_companion_cube();
 }
 
 /// `erts_sys_prepare_crash_dump(secs)` → `prepare_crash_dump`: set the dump alarm, close

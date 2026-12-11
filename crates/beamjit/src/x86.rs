@@ -27,8 +27,7 @@ use arinsal_beamops::beam_opcodes::{
 };
 use arinsal_beamops::{self as beamops, BeamOpArg};
 pub use arinsal_x64::exec::{
-    CodeMemory, beamasm_flush_icache, beamasm_purge_module, beamasm_seal_module,
-    beamasm_unseal_module, pick_allocator, write_code,
+    CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, write_code,
 };
 
 /// erts' process-wide JIT state after `beamasm_init`: the global assembler `bga`, whose
@@ -198,37 +197,53 @@ pub fn beamasm_emit(ba: &mut BeamModuleAssembler, specific_op: usize, args: &[Ar
 }
 
 /// `beamasm_codegen(instance, &executable, &writable, in_hdr, &out_exec_hdr, &out_rw_hdr)`:
-/// the span (both views) and the executable code header.
+/// hands the loader both addresses of the allocation and the executable code header.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:620-633 (beamasm_codegen), OTP-29.1.1.
 pub fn beamasm_codegen(
     ba: &mut BeamModuleAssembler,
     in_hdr: &BeamCodeHeader,
-) -> (CodeMemory, usize) {
-    ba.codegen(in_hdr)
+) -> (*const u8, *mut u8, usize) {
+    let (memory, code_hdr) = ba.codegen(in_hdr);
+    let (executable, writable) = memory.into_raw();
+    (executable, writable, code_hdr)
 }
 
 /// `beamasm_get_code(instance, label)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:588-591 (beamasm_get_code), OTP-29.1.1.
-pub fn beamasm_get_code(ba: &BeamModuleAssembler, label: u32) -> Option<usize> {
+pub fn beamasm_get_code(ba: &BeamModuleAssembler, label: u32) -> usize {
     ba.get_code(label)
+        .expect("a bound BEAM label after codegen")
 }
 
 /// `beamasm_get_lambda(instance, index)`: the code of the lambda `index` (its trampoline).
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:593-596 (beamasm_get_lambda), OTP-29.1.1.
-pub fn beamasm_get_lambda(ba: &BeamModuleAssembler, index: u32) -> Option<usize> {
-    ba.asm.get_code(ba.lambda_trampoline(index))
+pub fn beamasm_get_lambda(ba: &BeamModuleAssembler, index: u32) -> usize {
+    ba.asm
+        .get_code(ba.lambda_trampoline(index))
+        .expect("a bound lambda trampoline after codegen")
 }
 
 /// `beamasm_get_header(instance, &hdr)`: the executable code header and the code size.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:642-648 (beamasm_get_header), OTP-29.1.1.
-pub fn beamasm_get_header(ba: &BeamModuleAssembler) -> Option<(usize, usize)> {
-    Some((ba.get_code_header()?, ba.get_code_size()?))
+pub fn beamasm_get_header(ba: &BeamModuleAssembler) -> (usize, usize) {
+    (
+        ba.get_code_header().expect("a module header after codegen"),
+        ba.get_code_size().expect("a placed module after codegen"),
+    )
+}
+
+/// `beamasm_get_rodata(instance, label)`.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:598-601 (beamasm_get_rodata), OTP-29.1.1.
+pub fn beamasm_get_rodata(ba: &BeamModuleAssembler, label: &str) -> usize {
+    ba.get_rodata(label).expect("an embedded section")
 }
 
 /// `beamasm_get_base(instance)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:650-653 (beamasm_get_base), OTP-29.1.1.
-pub fn beamasm_get_base(ba: &BeamModuleAssembler) -> Option<usize> {
-    ba.asm.get_base_address()
+pub fn beamasm_get_base(ba: &BeamModuleAssembler) -> usize {
+    ba.asm
+        .get_base_address()
+        .expect("a placed module after codegen")
 }
 
 /// `beamasm_get_offset(instance)`.
@@ -245,36 +260,31 @@ pub fn beamasm_get_on_load(ba: &BeamModuleAssembler) -> Option<usize> {
 
 /// `beamasm_patch_catches(instance, rw_base)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:665-668 (beamasm_patch_catches), OTP-29.1.1.
-pub fn beamasm_patch_catches(ba: &BeamModuleAssembler, rw: &mut CodeMemory) -> u32 {
+pub fn beamasm_patch_catches(ba: &BeamModuleAssembler, rw: &mut [u8]) -> u32 {
     ba.patch_catches(rw)
 }
 
 /// `beamasm_patch_import(instance, rw_base, index, import)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:670-676 (beamasm_patch_import), OTP-29.1.1.
-pub fn beamasm_patch_import(
-    ba: &BeamModuleAssembler,
-    rw: &mut CodeMemory,
-    index: u32,
-    import: usize,
-) {
+pub fn beamasm_patch_import(ba: &BeamModuleAssembler, rw: &mut [u8], index: u32, import: usize) {
     ba.patch_import(rw, index, import)
 }
 
 /// `beamasm_patch_literal(instance, rw_base, index, lit)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:678-684 (beamasm_patch_literal), OTP-29.1.1.
-pub fn beamasm_patch_literal(ba: &BeamModuleAssembler, rw: &mut CodeMemory, index: i64, lit: u64) {
+pub fn beamasm_patch_literal(ba: &BeamModuleAssembler, rw: &mut [u8], index: i64, lit: u64) {
     ba.patch_literal(rw, index, lit)
 }
 
 /// `beamasm_patch_lambda(instance, rw_base, index, fe)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:686-692 (beamasm_patch_lambda), OTP-29.1.1.
-pub fn beamasm_patch_lambda(ba: &BeamModuleAssembler, rw: &mut CodeMemory, index: u32, fe: usize) {
+pub fn beamasm_patch_lambda(ba: &BeamModuleAssembler, rw: &mut [u8], index: u32, fe: usize) {
     ba.patch_lambda(rw, index, fe)
 }
 
 /// `beamasm_patch_strings(instance, rw_base, string_table)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:694-699 (beamasm_patch_strings), OTP-29.1.1.
-pub fn beamasm_patch_strings(ba: &BeamModuleAssembler, rw: &mut CodeMemory, string_table: usize) {
+pub fn beamasm_patch_strings(ba: &BeamModuleAssembler, rw: &mut [u8], string_table: usize) {
     ba.patch_strings(rw, string_table)
 }
 

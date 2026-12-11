@@ -46,16 +46,14 @@ pub(crate) fn init_dist_dflags_record() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let mut build = arinsal_term::global_literal_allocate(7);
-        let record = arinsal_term::TermBuilder::new(&mut build)
-            .tuple(&[
-                Term::atom(arinsal_term::atoms::ERTS_DFLAGS),
-                integer(node_tables::DFLAG_DIST_DEFAULT),
-                integer(node_tables::DFLAG_DIST_MANDATORY),
-                integer(node_tables::DFLAG_DIST_ADDABLE),
-                integer(node_tables::DFLAG_DIST_REJECTABLE),
-                integer(node_tables::DFLAG_DIST_STRICT_ORDER),
-            ])
-            .expect("dflags literal");
+        let record = arinsal_term::TermBuilder::new(&mut build).tuple(&[
+            Term::atom(arinsal_term::atoms::ERTS_DFLAGS),
+            integer(node_tables::DFLAG_DIST_DEFAULT),
+            integer(node_tables::DFLAG_DIST_MANDATORY),
+            integer(node_tables::DFLAG_DIST_ADDABLE),
+            integer(node_tables::DFLAG_DIST_REJECTABLE),
+            integer(node_tables::DFLAG_DIST_STRICT_ORDER),
+        ]);
         arinsal_term::set_global_dflags_record(build.register(record));
     });
 }
@@ -651,9 +649,7 @@ pub(crate) fn get_data(p: &mut crate::CP<'_>, handle: Term) -> Term {
     reds -= resumed as i64 * ERTS_PORT_REDS_DIST_CMD_RESUMED;
     let result = if sized {
         let size = Term::small(size as i64).expect("a packet size is a small");
-        builder
-            .tuple(&[size, list])
-            .expect("the reserved words hold the {Size, IOVec} tuple")
+        builder.tuple2(size, list)
     } else {
         list
     };
@@ -757,56 +753,62 @@ fn net_message_bytes(
     use arinsal_external::external_dist::{
         ErtsPrepDistExt, erts_decode_dist_ext_size, erts_prepare_dist_ext,
     };
-    use raw::DistFragment;
+    use raw::{DistFragment, DistSeqNode};
     let mut ede_data = ErtsDistExternalData::zeroed();
-    let (fragment, mld) = match erts_prepare_dist_ext(&mut ede_data, bytes, bin, dep, connection_id)
-    {
-        // Connection not alive; ignore signal.
-        ErtsPrepDistExt::Closed => return,
-        ErtsPrepDistExt::Failed => (DistFragment::DataError, None),
-        ErtsPrepDistExt::Success(mut ede) => {
-            let mld = ede.mld();
-            match usize::try_from(erts_decode_dist_ext_size(&mut ede, true, false)) {
-                Err(_) => (DistFragment::DataError, mld),
-                // A non-fragmented message.
-                Ok(ctl_len) if ede.data().seq_id == 0 => {
-                    return erts_net_message(
-                        dep,
-                        connection_id,
-                        DistInput::Stack(ctl_len, ede),
-                        mld.expect("ede.mld of a pending or connected entry"),
-                    );
-                }
-                Ok(ctl_len) => {
-                    let entry = dep.rlock();
-                    let fragment = if entry.state != node_tables::ConnState::Connected
-                        || dep.connection_id() != ede.connection_id
-                    {
-                        DistFragment::DataError
-                    } else {
-                        entry
-                            .rest
-                            .sequences
-                            .with(|sequences| sequences.start(ctl_len, &ede))
-                    };
-                    (fragment, mld)
-                }
-            }
+    let (mut ede, frag_cont) =
+        match erts_prepare_dist_ext(&mut ede_data, bytes, bin, dep, connection_id) {
+            // Connection not alive; ignore signal.
+            ErtsPrepDistExt::Closed => return,
+            ErtsPrepDistExt::Failed => return erts_kill_dist_connection(dep, connection_id),
+            ErtsPrepDistExt::Success(ede) => (ede, false),
+            ErtsPrepDistExt::FragCont(ede) => (ede, true),
+        };
+    let mld = ede.mld();
+    if !frag_cont {
+        let Ok(ctl_len) = usize::try_from(erts_decode_dist_ext_size(&mut ede, true, false)) else {
+            return erts_kill_dist_connection(dep, connection_id);
+        };
+        if ede.data().seq_id == 0 {
+            return erts_net_message(
+                dep,
+                connection_id,
+                DistInput::Stack(ctl_len, ede),
+                mld.expect("ede.mld of a pending or connected entry"),
+            );
         }
-        ErtsPrepDistExt::FragCont(ede) => {
-            let mld = ede.mld();
-            let entry = dep.rlock();
-            let fragment = if entry.state != node_tables::ConnState::Connected
-                || dep.connection_id() != ede.connection_id
-            {
-                DistFragment::DataError
-            } else {
-                entry
-                    .rest
-                    .sequences
-                    .with(|sequences| sequences.finish_fragment(ede.data(), true))
-            };
-            (fragment, mld)
+
+        // dist.c:2114–2133 publishes the node under the read lock, then fills its tail.
+        let Some(seq) = DistSeqNode::allocate(ctl_len, &ede) else {
+            return erts_kill_dist_connection(dep, connection_id);
+        };
+        let entry = dep.rlock();
+        if entry.state != node_tables::ConnState::Connected
+            || dep.connection_id() != ede.connection_id
+            || !entry.rest.sequences.with(|sequences| sequences.insert(seq))
+        {
+            DistSeqNode::free_message_buffer(seq);
+            drop(entry);
+            return erts_kill_dist_connection(dep, connection_id);
+        }
+        drop(entry);
+
+        if DistSeqNode::copy_first_fragment(seq, &ede) {
+            return;
+        }
+        // The first fragment was also the last. Reacquire the lock and look it up.
+    }
+
+    let fragment = {
+        let entry = dep.rlock();
+        if entry.state != node_tables::ConnState::Connected
+            || dep.connection_id() != ede.connection_id
+        {
+            DistFragment::DataError
+        } else {
+            entry
+                .rest
+                .sequences
+                .with(|sequences| sequences.finish_fragment(ede.data(), frag_cont))
         }
     };
     match fragment {
@@ -2716,7 +2718,7 @@ fn handle_spawn_request(
                     Err(CreateError::SystemLimit) => {
                         (None, arinsal_term::atoms::SYSTEM_LIMIT, false, false)
                     }
-                    Err(CreateError::Badarg | CreateError::Init) => return None,
+                    Err(CreateError::Badarg) => return None,
                 }
             }
         };
@@ -2741,8 +2743,7 @@ fn handle_spawn_request(
     }
     // erl_create_process: `schedule_process(p, state, 0)` whatever the reply's outcome.
     if let Some(child) = child_to_schedule {
-        crate::process::schedule_spawn(child)
-            .expect("a spawned child is scheduled on a started scheduler");
+        crate::process::schedule_spawn(child);
     }
     Some(())
 }
@@ -3278,7 +3279,7 @@ pub(crate) fn notify_dist_data(pid: Pid) {
     let _ = scheduler.send(
         Term::atom(arinsal_term::atoms::SYSTEM),
         pid,
-        Message::copy_from_infallible(Term::atom(arinsal_term::atoms::DIST_DATA)),
+        Message::copy_from(Term::atom(arinsal_term::atoms::DIST_DATA)),
     );
 }
 
@@ -3749,9 +3750,7 @@ fn proc_dist_entry_dhandle(
 }
 
 fn tuple(p: &mut crate::CP<'_>, values: Vec<Term>) -> Term {
-    TermBuilder::new(p.heap_mut())
-        .tuple(&values)
-        .expect("a BIF result tuple fits the heap")
+    TermBuilder::new(p.heap_mut()).tuple(&values)
 }
 
 fn boolean(value: bool) -> Term {

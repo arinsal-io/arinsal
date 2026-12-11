@@ -774,14 +774,15 @@ fn concat_regular_byte_binaries<H: HeapAlloc>(
             let right = &right[right_start / 8..right_start / 8 + right_bits / 8];
             let mut builder = TermBuilder::new(heap);
             let term = if total / 8 <= 64 {
-                builder.heap_bitstring_from_parts(left, right, total)
+                builder
+                    .heap_bitstring_from_parts(left, right, total)
+                    .map_err(|error| term_error(error, 1))?
             } else {
                 builder.binary_from_fn(total / 8, |output| {
                     output[..left.len()].copy_from_slice(left);
                     output[left.len()..].copy_from_slice(right);
                 })
-            }
-            .map_err(|error| term_error(error, 1))?;
+            };
             Ok(Some(term))
         }) else {
             return Ok(None);
@@ -925,11 +926,9 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
         // through `erts_current_bin` into the binary `erts_bs_init_*` allocated.
         // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_create_bin), OTP-29.1.1.
         let mut failure = None;
-        let term = TermBuilder::new(heap)
-            .binary_from_fn(size.bits / 8, |destination| {
-                failure = write_segments(segments, destination, 0).err();
-            })
-            .map_err(|e| term_error(e, segments.last().map_or(0, |s| s.index)))?;
+        let term = TermBuilder::new(heap).binary_from_fn(size.bits / 8, |destination| {
+            failure = write_segments(segments, destination, 0).err();
+        });
         return failure.map_or(Ok(term), Err);
     }
     let mut bytes = vec![0u8; size.bits.div_ceil(8)];
