@@ -80,7 +80,7 @@ fn display_string(args: &[Term]) -> Result<(), ()> {
 
     let destination = args[0]
         .as_atom()
-        .and_then(|atom| global_atoms().text(atom))
+        .map(|atom| global_atoms().text(atom))
         .filter(|dest| matches!(*dest, "stdout" | "stderr"))
         .ok_or(())?;
 

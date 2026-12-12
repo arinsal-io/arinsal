@@ -551,15 +551,10 @@ fn erts_free_of_a_fixed_size_type_returns_the_block_to_its_list() {
         assert_eq!(first, second);
         let used = mindirection_used_on_1();
         let address = second.as_ptr() as usize;
-        let (freed, foreign_free_done) = std::sync::mpsc::channel();
-        arinsal_drv::misc_aux_work::schedule_owned(2, move || {
+        run_on_scheduler(2, move || {
             assert_eq!(thread_alloc_ix(), 2);
             erts_free(MIND, NonNull::new(address as *mut u8).unwrap());
-            freed.send(()).unwrap();
         });
-        foreign_free_done
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap();
         // Queued on this owner, still counted as used.
         assert_eq!(mindirection_used_on_1(), used);
         let mut status = DdStatus::default();

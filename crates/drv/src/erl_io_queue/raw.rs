@@ -214,6 +214,12 @@ impl ErtsIOQueue {
         self.size
     }
 
+    /// `q->size = size`: io.c (driver_failure_term) zeroes `prt->ioq.size` so the port exit
+    /// does not wait for the queue to drain; the elements stay for `erts_ioq_clear`.
+    pub fn set_size(self: Pin<&mut Self>, size: usize) {
+        self.record().size = size;
+    }
+
     /// `erts_ioq_clear`: free the arrays and the Binaries still queued. The queue is empty
     /// of storage afterwards, as in erts.
     pub fn clear(self: Pin<&mut Self>) {

@@ -91,9 +91,8 @@ fn queued_dist_external_retains_entry_until_decode_or_discard() {
         let mut msg =
             crate::process::MessageNode::new_dist_message(Term::atom(sysname), Term::NIL, copy);
         drop(dep);
-        let retained = crate::node_tables::find_dist_entry(sysname).unwrap();
-        assert_eq!(std::ptr::from_ref(&*retained), addr);
-        drop(retained);
+        let found = crate::node_tables::find_dist_entry(sysname).unwrap();
+        assert_eq!(found.as_ptr().cast_const(), addr);
         if decode_payload {
             assert!(crate::process::erts_proc_sig_decode_dist(
                 msg.as_ptr(),

@@ -1,6 +1,7 @@
 //! Driver library API test against erl 29.1.1: queue, outputv, term output, process
 //! monitors, threads, locks, system info, time, environment, dynamic library calls,
-//! driver entries, busy ports, driver_create_port and erl_drv_init_ack.
+//! driver entries, busy ports, driver_create_port, erl_drv_init_ack and a driver failing
+//! before its init ack.
 //! Fixtures: crates/drv/tests/fixtures/{lib_drv.c,drv_lib.erl}.
 
 use arinsal_difftest::child::CommandExt as _;
@@ -167,7 +168,7 @@ fn library_api_matches_erl() {
     };
     drop(erl);
     assert!(
-        matches!(&expected, OwnedTerm::Map(entries) if entries.len() == 23),
+        matches!(&expected, OwnedTerm::Map(entries) if entries.len() == 24),
         "erl reference run failed: {}",
         pretty(&expected)
     );

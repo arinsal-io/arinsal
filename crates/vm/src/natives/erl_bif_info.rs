@@ -236,7 +236,7 @@ fn gather_histograms_helper(
     };
     let Some(&allocator) = alloc_term
         .as_atom()
-        .and_then(|atom| global_atoms().text(atom))
+        .map(|atom| global_atoms().text(atom))
         .and_then(|name| ALL_ALLOCATORS.iter().find(|&&candidate| candidate == name))
     else {
         return bif_badarg(c_p);
@@ -393,7 +393,7 @@ pub(crate) extern "C" fn is_process_alive_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
-    if Pid::from_term(arg).is_some() {
+    if let Some(pid) = Pid::from_term(arg) {
         if arg.tagged_word()
             == p.heap()
                 .abi
@@ -403,17 +403,20 @@ pub(crate) extern "C" fn is_process_alive_1(
         {
             return Term::atom(atoms::TRUE);
         }
-        // erts_proc_lookup_raw, then `rp->state`: an exiting process or one with signals in
-        // its queue traps to `is_process_alive_trap`, which orders the answer after them.
-        let found = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-            esdp.is_quiet_word(arg.tagged_word())
+        // `rp = erts_proc_lookup_raw(BIF_ARG_1)`; `state = erts_atomic32_read_acqb(&rp->state)`.
+        let state = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
+            crate::erts_proc_lookup_raw(esdp, pid, |rp| rp.proc_ref().proc_state().read_acqb())
         })
         .flatten();
-        let result = match found {
-            None => atoms::FALSE,
-            Some(true) => atoms::TRUE,
-            Some(false) => return alive_trap_return(p, arg),
+        let Some(state) = state else {
+            return Term::atom(atoms::FALSE);
         };
+        // An exiting process or one with signals in its queue traps to
+        // `is_process_alive_trap`, which orders the answer after them.
+        if state.intersects(crate::psflg::EXITING | crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q) {
+            return alive_trap_return(p, arg);
+        }
+        let result = atoms::TRUE;
         // ERTS_PROC_HAS_INCOMING_SIGNALS(BIF_P): signals from the inspected process to us must
         // be handled before the answer.
         // Port of erts/emulator/beam/erl_bif_info.c:4096-4102

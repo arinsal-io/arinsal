@@ -12,6 +12,7 @@ use crate::TermBuilder;
 use crate::index_table::{
     HashEntry, HashFunctions, IndexEntry, IndexSlot, IndexTable, alloc_entry,
 };
+use crate::raw::rwmtx_data::{RwMtxReadGuard, RwMtxWriteGuard};
 use arinsal_alloc::typed::ErtsAlcType;
 
 #[allow(unsafe_code)]
@@ -122,10 +123,11 @@ struct AtomTemplate<'a> {
 }
 
 /// `HashFunctions` of the atom table (atom.c: atom_hash, atom_cmp, atom_alloc, atom_free).
-/// `atom_space` is the static `atom_space` of atom.c.
-struct AtomFns {
-    atom_space: AtomicU64,
-}
+struct AtomFns;
+
+/// `atom_space`: bytes of atom text, grown by `atom_alloc` under `atom_write_lock`.
+// Port of erts/emulator/beam/atom.c (`static Uint atom_space`), OTP-29.1.1.
+static ATOM_SPACE: AtomicU64 = AtomicU64::new(0);
 
 impl HashFunctions for AtomFns {
     type Entry = AtomRec;
@@ -155,8 +157,7 @@ impl HashFunctions for AtomFns {
                 bin,
             }
         });
-        self.atom_space
-            .fetch_add(tmpl.name.len() as u64, Ordering::Relaxed);
+        ATOM_SPACE.fetch_add(tmpl.name.len() as u64, Ordering::Relaxed);
         obj
     }
 
@@ -167,8 +168,21 @@ impl HashFunctions for AtomFns {
 
 /// Global, append-only atom table.
 pub struct AtomTable {
-    /// `erts_atom_table`, with `atom_table_lock` as its lock.
-    index: IndexTable<AtomFns, crate::raw::rwmtx_data::RwMtxData<crate::Hash>>,
+    /// `erts_atom_table`. Its hash is reached under `atom_table_lock`, which atom.c keeps
+    /// beside it ([`atom_read_lock`], [`atom_write_lock`]).
+    index: IndexTable<AtomFns>,
+}
+
+/// `atom_read_lock()`: `erts_rwmtx_rlock(&atom_table_lock)`.
+// Port of erts/emulator/beam/atom.c (atom_read_lock), OTP-29.1.1.
+fn atom_read_lock() -> RwMtxReadGuard<'static, ()> {
+    crate::raw::atom_table::atom_table_lock().read()
+}
+
+/// `atom_write_lock()`: `erts_rwmtx_rwlock(&atom_table_lock)`.
+// Port of erts/emulator/beam/atom.c (atom_write_lock), OTP-29.1.1.
+fn atom_write_lock() -> RwMtxWriteGuard<'static, ()> {
+    crate::raw::atom_table::atom_table_lock().write()
 }
 
 /// The encoding fields read directly from one stable `atom_tab` entry.
@@ -191,20 +205,12 @@ impl AtomTable {
     pub fn new(limit: usize) -> Self {
         let limit = i32::try_from(limit).unwrap_or(i32::MAX);
         let mut table = Self {
-            index: IndexTable::new_locked(
-                ErtsAlcType::ATOM_TABLE,
-                ATOM_TAB,
-                ATOM_SIZE,
-                limit,
-                AtomFns {
-                    atom_space: AtomicU64::new(0),
-                },
-            ),
+            index: IndexTable::new(ErtsAlcType::ATOM_TABLE, ATOM_TAB, ATOM_SIZE, limit, AtomFns),
         };
         for name in atoms::PREDEFINED {
             // `init_atom_table` puts these before the table is shared, without the lock.
             debug_assert!(name.is_ascii() && name.len() <= MAX_ATOM_CHARACTERS);
-            table.index.put_entry_unshared(&AtomTemplate {
+            table.index.put_entry(&AtomTemplate {
                 name: name.as_bytes(),
                 latin1_chars: i16::try_from(name.len()).unwrap(),
             });
@@ -225,9 +231,9 @@ impl AtomTable {
         let mut atoms = Vec::with_capacity(names.len());
         let mut missing = false;
         {
-            let guard = self.index.read();
+            let _lock = atom_read_lock();
             for name in names.clone() {
-                let found = guard.get(&AtomTemplate {
+                let found = self.index_get(&AtomTemplate {
                     name: name.as_bytes(),
                     latin1_chars: 0,
                 });
@@ -344,15 +350,15 @@ impl AtomTable {
 
     /// Return immutable atom text for a valid index without taking the table lock.
     // Port of erts/emulator/beam/atom.c:107 (erts_atom_get_name), OTP-29.1.1.
-    pub fn text(&self, atom: Atom) -> Option<&str> {
-        self.record(atom).map(|rec| rec.name())
+    pub fn text(&self, atom: Atom) -> &str {
+        self.record(atom).name()
     }
 
     /// The global-literal UTF-8 binary (`Atom.u.bin`).
     ///
     /// `atom_to_binary` with `utf8` returns this term. It is not copied.
-    pub fn utf8_literal(&self, atom: Atom) -> Option<Term> {
-        Some(self.record(atom)?.bin)
+    pub fn utf8_literal(&self, atom: Atom) -> Term {
+        self.record(atom).bin
     }
 
     /// Whether the stored UTF-8 bytes are already the Latin-1 encoding.
@@ -360,7 +366,7 @@ impl AtomTable {
     /// `None` when a character does not fit in Latin-1. `Some(true)` means
     /// `atom_to_binary` with `latin1` returns [`Self::utf8_literal`].
     pub fn latin1_is_stored(&self, atom: Atom) -> Option<bool> {
-        let rec = self.record(atom)?;
+        let rec = self.record(atom);
         if rec.latin1_chars < 0 {
             return None;
         }
@@ -371,21 +377,20 @@ impl AtomTable {
     // Port of atom_tab(atom_val(atom)) in erts/emulator/beam/external.c (enc_atom,
     // encode_atom_size), OTP-29.1.1.
     #[inline(always)]
-    pub fn entry(&self, atom: Atom) -> Option<AtomEntryRef<'_>> {
-        let rec = self.record(atom)?;
-        Some(AtomEntryRef {
+    pub fn entry(&self, atom: Atom) -> AtomEntryRef<'_> {
+        let rec = self.record(atom);
+        AtomEntryRef {
             name: rec.name(),
             len: rec.len as usize,
             latin1_chars: rec.latin1_chars,
-        })
+        }
     }
 
     /// Number of Unicode scalar values in Latin-1 for this atom, or `None` if it is not.
     ///
     /// Port of erts/emulator/beam/atom.h (`Atom.latin1_chars`), OTP-29.1.1.
     pub fn latin1_char_count(&self, atom: Atom) -> Option<usize> {
-        self.record(atom)
-            .and_then(|rec| usize::try_from(rec.latin1_chars).ok())
+        usize::try_from(self.record(atom).latin1_chars).ok()
     }
 
     /// Low 32 bits of the atom's bucket hash.
@@ -399,17 +404,15 @@ impl AtomTable {
         reason = "erts erl_term_hashing.c make_hash2_helper truncates"
     )]
     #[inline(always)]
-    pub fn hash(&self, atom: Atom) -> Option<u32> {
-        self.index
-            .lookup_published(atom.0 as usize)
-            .map(|rec| rec.hvalue() as u32)
+    pub fn hash(&self, atom: Atom) -> u32 {
+        self.record(atom).hvalue() as u32
     }
 
     /// Full bucket hash (`HashValue`, 64-bit on this build).
     ///
     /// ETS `MAKE_HASH` uses this word for atom keys.
-    pub fn hvalue(&self, atom: Atom) -> Option<u64> {
-        self.record(atom).map(|rec| rec.hvalue())
+    pub fn hvalue(&self, atom: Atom) -> u64 {
+        self.record(atom).hvalue()
     }
 
     /// Latin-1 bytes of `atom`, or `None` when a character does not fit in Latin-1.
@@ -417,7 +420,7 @@ impl AtomTable {
     /// Port of `atom_to_binary` when the encoding is `latin1`
     /// (`erts/emulator/beam/erl_unicode.c` atom_to_binary), OTP-29.1.1.
     pub fn latin1_bytes(&self, atom: Atom) -> Option<Vec<u8>> {
-        let rec = self.record(atom)?;
+        let rec = self.record(atom);
         if rec.latin1_chars < 0 {
             return None;
         }
@@ -429,31 +432,24 @@ impl AtomTable {
 
     /// Term order of two atoms. Port of `erl_utils.h:193` (`erts_cmp_atoms`), OTP-29.1.1.
     pub fn cmp_atoms(&self, a: Atom, b: Atom) -> isize {
-        match (self.record(a), self.record(b)) {
-            (Some(left), Some(right)) => cmp_recs(left, right),
-            (left, right) => left.is_some() as isize - right.is_some() as isize,
-        }
+        cmp_recs(self.record(a), self.record(b))
     }
 
     /// `atom_info(to, to_arg)`: the atom table's `index_info`, under the read lock unless
     /// crash dumping.
     // Port of erts/emulator/beam/atom.c (atom_info), OTP-29.1.1.
     pub fn atom_info(&self, to: &mut impl std::io::Write) {
-        if arinsal_thr_progress::erl_init::erts_is_crash_dumping() {
-            self.index
-                .print_index_info(self.index.hash_crash_dumping(), to);
-        } else {
-            let guard = self.index.read();
-            self.index.print_index_info(guard.hash(), to);
-        }
+        let _lock = (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(atom_read_lock);
+        self.index.index_info(to);
     }
 
     /// Port of erts/emulator/beam/hash.c:45 (`hash_get_info`), OTP-29.1.1.
     pub fn hash_info(&self) -> HashInfo {
-        let guard = self.index.read();
-        let stats = guard.hash().stats();
+        let _lock = atom_read_lock();
+        let hash = self.index.hash();
+        let stats = hash.stats();
         HashInfo {
-            name: self.index.name(),
+            name: hash.name(),
             size: stats.size,
             used: stats.used,
             objs: stats.objs,
@@ -463,7 +459,7 @@ impl AtomTable {
 
     /// Port of erts/emulator/beam/index.c:32 (`index_info`) counters, OTP-29.1.1.
     pub fn index_info(&self) -> IndexInfo {
-        let _guard = self.index.read();
+        let _lock = atom_read_lock();
         let (size, limit, entries) = self.index.info();
         IndexInfo {
             size,
@@ -477,15 +473,11 @@ impl AtomTable {
     // and hash.c:101 (hash_table_sz), OTP-29.1.1.
     pub fn table_sz(&self) -> u64 {
         // atom_table_sz: `int lock = !ERTS_IS_CRASH_DUMPING;`.
-        let guard =
-            (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(|| self.index.read());
-        let hash = match &guard {
-            Some(guard) => guard.hash(),
-            None => self.index.hash_crash_dumping(),
-        };
+        let _lock = (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(atom_read_lock);
+        let hash = self.index.hash();
         let slots = self.index.info().0 as usize;
         let buckets = hash.bucket_bytes();
-        let name_len = self.index.name().len() + 1;
+        let name_len = hash.name().len() + 1;
         // `sizeof(IndexTable) - sizeof(Hash) + sizeof(Hash) == sizeof(IndexTable)`.
         (std::mem::size_of_val(&self.index)
             + slots * std::mem::size_of::<usize>()
@@ -496,9 +488,8 @@ impl AtomTable {
     /// Reserved and used bytes of atom text (`atom_space` in `atom.c`).
     // Port of erts/emulator/beam/atom.c:436 (erts_atom_get_text_space_sizes), OTP-29.1.1.
     pub fn text_space_sizes(&self) -> (u64, u64) {
-        let _guard =
-            (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(|| self.index.read());
-        let space = self.index.fun().atom_space.load(Ordering::Relaxed);
+        let _lock = (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(atom_read_lock);
+        let space = ATOM_SPACE.load(Ordering::Relaxed);
         (space, space)
     }
 
@@ -509,9 +500,14 @@ impl AtomTable {
 
     /// Number of atoms currently interned. Port of atom.c:340 (atom_table_size).
     pub fn len(&self) -> usize {
-        let _guard =
-            (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(|| self.index.read());
+        let _lock = (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(atom_read_lock);
         self.index.num_entries() as usize
+    }
+
+    /// `erts_is_atom_index_ok(ix)`: `ix` names a published atom; read without the table lock.
+    // Port of erts/emulator/beam/atom.h (erts_is_atom_index_ok), OTP-29.1.1.
+    pub fn erts_is_atom_index_ok(&self, ix: usize) -> bool {
+        ix < self.index.num_entries() as usize
     }
 
     /// Whether the table is empty.
@@ -525,34 +521,50 @@ impl AtomTable {
     /// The atom free callback is empty, so the records stay allocated; they leave
     /// the hash and `entries` moves back. The atom table itself never calls this.
     pub fn erase_latest_from(&self, from_ix: usize) {
-        self.index.write().erase_latest_from(from_ix);
+        let lock = atom_write_lock();
+        self.erase_latest_from_locked(&lock, from_ix);
+    }
+
+    /// `index_get(&erts_atom_table, tmpl)` under `atom_read_lock`: the index or -1.
+    // Port of erts/emulator/beam/index.c (index_get), OTP-29.1.1.
+    #[inline]
+    fn index_get(&self, tmpl: &AtomTemplate<'_>) -> i32 {
+        self.index.get(tmpl).map_or(-1, |p| p.slot().index())
     }
 
     // Port of atom.c:231 (erts_atom_put_index): `atom_read_lock; index_get; atom_read_unlock`.
     fn lookup(&self, bytes: &[u8]) -> Option<Atom> {
-        let ix = self.index.read().get(&AtomTemplate {
+        let lock = atom_read_lock();
+        let ix = self.index_get(&AtomTemplate {
             name: bytes,
             latin1_chars: 0,
         });
+        drop(lock);
         (ix >= 0).then_some(Atom(ix as u32))
     }
 
     // Port of atom.c:231 (erts_atom_put_index): `atom_write_lock; index_put; atom_write_unlock`.
     fn insert(&self, bytes: &[u8], latin1_chars: i16) -> Result<Atom, AtomError> {
-        let mut guard = self.index.write();
-        let ix = guard
-            .put_entry(&AtomTemplate {
-                name: bytes,
-                latin1_chars,
-            })
+        let lock = atom_write_lock();
+        let ix = self
+            .index_put_locked(
+                &lock,
+                &AtomTemplate {
+                    name: bytes,
+                    latin1_chars,
+                },
+            )
             .slot()
             .index();
+        drop(lock);
         Ok(Atom(ix as u32))
     }
 
+    /// `atom_tab(atom)`.
+    // Port of erts/emulator/beam/atom.h (atom_tab), OTP-29.1.1.
     #[inline(always)]
-    fn record(&self, atom: Atom) -> Option<&AtomRec> {
-        self.index.lookup(atom.0 as usize)
+    fn record(&self, atom: Atom) -> &AtomRec {
+        self.index.erts_index_lookup(atom.0 as usize)
     }
 }
 
@@ -782,27 +794,12 @@ pub fn erts_is_atom_utf8_bytes(text: &[u8], term: Term) -> bool {
     let Some(atom) = term.as_atom() else {
         return false;
     };
-    global_atoms()
-        .text(atom)
-        .is_some_and(|name| name.as_bytes() == text)
+    global_atoms().text(atom).as_bytes() == text
 }
 
 /// Low 32 bits of the atom's bucket hash (`atom_tab(atom_val(term))->slot.bucket.hvalue`).
-///
-/// Unlike [`AtomTable::hash`], callers pass an `Atom` from a live term whose index was already
-/// published into the global atom table, matching `erts_index_lookup` without `entries` bounds
-/// checks on every lookup.
 // Port of erts/emulator/beam/atom.h (`atom_tab`) and index.h:79 (`erts_index_lookup`), OTP-29.1.1.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "erts erl_term_hashing.c make_hash2_helper truncates"
-)]
 #[inline(always)]
 pub(crate) fn global_atom_hvalue(atom: Atom) -> u32 {
-    crate::raw::index_lookup_published::<crate::index_table::IndexSlot>(
-        global_atoms().index.seg_table_ptr(),
-        atom.0 as usize,
-        crate::index_table::INDEX_PAGE_SHIFT,
-    )
-    .hvalue() as u32
+    global_atoms().hash(atom)
 }

@@ -70,7 +70,7 @@ pub(crate) fn erl_sys_late_init() {
         port_watermarks_set: false,
         msgq_watermarks_set: false,
     };
-    let port = crate::port::erts_open_driver(
+    let port = crate::port::io::erts_open_driver(
         crate::drv::io::forker_driver(),
         crate::Pid::from_data(0),
         b"forker".to_vec(),
@@ -102,7 +102,7 @@ fn forker_deq(port: Port, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
     if fds[1] != fds[2] {
         sys::close(fds[2]);
     }
-    port.deq(FORKER_FRAME_LEN).unwrap_or(0)
+    port.driver_deq(FORKER_FRAME_LEN)
 }
 
 /// Port of sys_drivers.c:1713 (forker_sigchld): an asynchronous control of the spawn port
@@ -157,19 +157,23 @@ extern "C" fn forker_ready_output(data: DrvData, event: *mut c_void) {
     let port = crate::drv::drvport2port(data);
     let fd = crate::drv::event_fd(event);
     let mut loops = 10;
-    while port.sizeq() > 0 && {
+    while port.driver_sizeq() > 0 && {
         loops -= 1;
         loops > 0
     } {
-        let mut proto = [0u8; FORKER_FRAME_LEN];
-        port.peek_head(&mut proto);
-        if let Err(errno) = sys::uds_write(fd, &proto, &crate::child_setup::start_fds(&proto)) {
+        let (iov, _) = port.driver_peekq();
+        let proto = crate::drv::mem::deref(iov)
+            .expect("forker queue holds a complete request")
+            .iov_base
+            .cast::<[u8; FORKER_FRAME_LEN]>();
+        let proto = crate::drv::mem::deref(proto).expect("forker request is queued");
+        if let Err(errno) = sys::uds_write(fd, proto, &crate::child_setup::start_fds(proto)) {
             if errno == libc::EAGAIN || errno == libc::EINTR {
                 return;
             } else if errno == libc::EMFILE {
-                forker_sigchld(crate::child_setup::start_port_id(&proto), errno);
-                if forker_deq(port, &proto) == 0 {
-                    port.select(fd, SELECT_WRITE, false);
+                forker_sigchld(crate::child_setup::start_port_id(proto), errno);
+                if forker_deq(port, proto) == 0 {
+                    crate::drv::driver_select(port, fd, SELECT_WRITE, false);
                 }
                 return;
             }
@@ -177,8 +181,8 @@ extern "C" fn forker_ready_output(data: DrvData, event: *mut c_void) {
                 "Failed to write to erl_child_setup: {errno}"
             ));
         }
-        if forker_deq(port, &proto) == 0 {
-            port.select(fd, SELECT_WRITE, false);
+        if forker_deq(port, proto) == 0 {
+            crate::drv::driver_select(port, fd, SELECT_WRITE, false);
         }
     }
 }
@@ -202,15 +206,15 @@ extern "C" fn forker_control(
     };
     if FIRST_CALL.swap(false, Ordering::Relaxed) {
         // Do driver_select here when schedulers and their pollsets have started.
-        port.select(forker_fd, SELECT_READ | SELECT_USE, true);
+        crate::drv::driver_select(port, forker_fd, SELECT_READ | SELECT_USE, true);
     }
-    port.enq(&proto);
-    if port.sizeq() > FORKER_FRAME_LEN {
+    port.driver_enq(&proto);
+    if port.driver_sizeq() > FORKER_FRAME_LEN {
         return 0;
     }
     if let Err(errno) = sys::uds_write(forker_fd, &proto, &crate::child_setup::start_fds(&proto)) {
         if errno == libc::EAGAIN || errno == libc::EINTR {
-            port.select(forker_fd, SELECT_WRITE | SELECT_USE, true);
+            crate::drv::driver_select(port, forker_fd, SELECT_WRITE | SELECT_USE, true);
             return 0;
         } else if errno == libc::EMFILE {
             forker_sigchld(crate::child_setup::start_port_id(&proto), errno);

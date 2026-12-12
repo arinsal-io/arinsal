@@ -18,15 +18,17 @@ pub(crate) trait SigVisitor {
     fn monitor(&mut self, _monitor: crate::proc_create::ProcessMonitorRef<'_>) {}
     /// `lnk_func(lnk, arg, -1)`.
     fn link(&mut self, _link: crate::monitor_link::LinkRef<'_>) {}
-    /// `ext_func(edep, arg)`: the address of `edep->dep`.
-    fn ext(&mut self, _dep: usize) {}
+    /// `ext_func(edep, arg)`: the `DistEntry *` of `edep->dep`.
+    fn ext(&mut self, _dep: &crate::node_tables::DistEntry) {}
 }
 
 /// `oh_func` / `ext_func` of each reference of a message or signal.
-fn visit_refs(visitor: &mut impl SigVisitor, reference: DebugSigRef) {
+fn visit_refs(visitor: &mut impl SigVisitor, reference: DebugSigRef<'_>) {
     match reference {
         DebugSigRef::OffHeap(first) => visitor.off_heap(first),
-        DebugSigRef::DistEntry(dep) => visitor.ext(dep),
+        DebugSigRef::DistEntry(dep) => {
+            visitor.ext(crate::node_tables::raw::dist_entry_of_head(dep));
+        }
     }
 }
 

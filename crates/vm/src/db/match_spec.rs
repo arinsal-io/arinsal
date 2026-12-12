@@ -481,7 +481,7 @@ fn tuple(term: Term) -> Result<Vec<Term>, EtsError> {
 
 fn variable(term: Term) -> Option<usize> {
     // Port of erts/emulator/beam/erl_db_util.c:3896 (db_is_variable), OTP-29.1.1.
-    let text = global_atoms().text(term.as_atom()?)?;
+    let text = global_atoms().text(term.as_atom()?);
     let digits = text.strip_prefix('$')?;
     if digits.is_empty()
         || (digits.starts_with('0') && digits.len() > 1)

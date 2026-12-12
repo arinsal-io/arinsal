@@ -122,9 +122,16 @@ pub fn run_on_normal_scheduler<R: Send + 'static>(f: impl FnOnce() -> R + Send +
 /// Run `f` as misc aux work on normal scheduler `ix` (1-based) and return its result.
 pub fn run_on_scheduler<R: Send + 'static>(ix: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
     start_nif_test_scheduler();
-    let (done, result) = mpsc::channel::<R>();
-    arinsal_drv::misc_aux_work::schedule_owned(ix, move || done.send(f()).unwrap());
-    result.recv_timeout(Duration::from_secs(60)).unwrap()
+    run_on_started_scheduler(ix, f, Duration::from_secs(60))
+}
+
+/// Run a test computation on a scheduler in the runtime the caller already started.
+pub(crate) fn run_on_started_scheduler<R: Send + 'static>(
+    ix: usize,
+    f: impl FnOnce() -> R + Send + 'static,
+    timeout: Duration,
+) -> R {
+    raw::run_on_scheduler(ix, f, timeout)
 }
 
 /// Wait until scheduler 1 has run the thread-progress later ops queued on it before this call,
@@ -138,7 +145,5 @@ pub fn wait_for_thread_progress() {
 
 /// Wait until scheduler 1 processes the aux work already queued by the test thread.
 pub fn wait_for_nif_test_aux_work() {
-    let (reached, processed) = mpsc::channel::<()>();
-    arinsal_drv::misc_aux_work::schedule_owned(1, move || reached.send(()).unwrap());
-    processed.recv_timeout(Duration::from_secs(5)).unwrap();
+    raw::wait_for_aux_work(1);
 }

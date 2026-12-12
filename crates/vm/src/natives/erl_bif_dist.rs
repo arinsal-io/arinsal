@@ -366,6 +366,7 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
             return erts_bif_prep_yield_return(p, result);
         }
         DsigSendRes::Continue => {
+            ctx.own_dist_entry(dep);
             p.set_gc_enabled(false);
             let state = crate::dist::erts_dsend_export_trap_context(p, &mut ctx);
             // Port of erts/emulator/beam/dist.c:6149 (BUMP_ALL_REDS), OTP-29.1.1.

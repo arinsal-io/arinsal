@@ -60,7 +60,7 @@ impl BeamFileRef {
             .iter()
             .chain(file.locals.entries())
             .filter_map(|entry| {
-                let function = atoms.text(entry.function.as_atom()?)?;
+                let function = atoms.text(entry.function.as_atom()?);
                 Some((entry.label as u32, format!("{function}/{}", entry.arity)))
             })
             .collect()

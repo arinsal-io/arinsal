@@ -101,6 +101,19 @@ pub(super) fn erts_pre_nif(
     unsafe { ErlNifEnv::from_process(c_p.cast(), ptr::from_ref(lib).cast(), tracee.cast()) }
 }
 
+/// Invoke the initializer-validated native callback with the same environment pointer
+/// as `esdp->current_nif`.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_call_nif), OTP-29.1.1.
+pub(super) fn call_nif(
+    lib: &arinsal_nif::ErtsModuleNif,
+    env: *mut ErlNifEnv,
+    fptr: arinsal_nif::NifFn,
+    args: (*const Term, usize),
+) -> Term {
+    // SAFETY: the NIF instance holds the library live, and the invocation owns env and argv.
+    unsafe { lib.call(env, fptr, args) }
+}
+
 /// Read `env->proc`, returning null for an independent message environment.
 // Port of erts/emulator/beam/erl_nif.c:180-203 (execution_state), OTP-29.1.1.
 pub(super) fn env_process(env: *const ErlNifEnv) -> *mut crate::Process {
@@ -181,7 +194,7 @@ pub(super) fn prepare_opened_rt(lib: &ModuleNif) {
 /// `code_info_ptr`. `erts_call_nif_early` reads it until the `call_nif` code is in place.
 // Port of erts/emulator/beam/erl_nif.c:4654-4700 (erts_nif_call_tab, erts_nif_call_tab_lock,
 // nif_call_hash, nif_call_cmp), OTP-29.1.1.
-struct NifCallTab(UnsafeCell<Hash>);
+struct NifCallTab(UnsafeCell<Hash<NifCallHashFunctions>>);
 
 /// One pending `call_nif` sequence, with its intrusive hash bucket.
 // Port of erts/emulator/beam/erl_nif.c:4628-4641 (ErtsNifBeamStub), OTP-29.1.1.
@@ -232,6 +245,7 @@ pub(super) fn nif_call_table_init() {
         ErtsAlcType::NIF,
         "nif_call_tab",
         100,
+        NifCallHashFunctions,
     )));
     ERTS_NIF_CALL_TAB.init(table);
 }
@@ -240,7 +254,7 @@ fn erts_nif_call_tab_lock() -> Pin<&'static ErtsRwMtx> {
     arinsal_nif::erts_nif_call_tab_lock()
 }
 
-fn erts_nif_call_tab() -> *mut Hash {
+fn erts_nif_call_tab() -> *mut Hash<NifCallHashFunctions> {
     ERTS_NIF_CALL_TAB.get().0.get()
 }
 
@@ -273,14 +287,14 @@ impl NifCallTabRead {
         // SAFETY: the read lock excludes writers for the guard's lifetime.
         let tab = unsafe { &*erts_nif_call_tab() };
         let stub = tab
-            .get(&NifCallHashFunctions, &(ci, ptr::null_mut()))
+            .get(&(ci, ptr::null_mut()))
             .expect("call_nif_early breakpoint has a hashed stub");
         stub.info.as_ptr().wrapping_add(FUNC_INFO_BYTES) as usize
     }
 }
 
 impl NifCallTabWrite {
-    fn table(&mut self) -> &mut Hash {
+    fn table(&mut self) -> &mut Hash<NifCallHashFunctions> {
         // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
         unsafe { &mut *erts_nif_call_tab() }
     }
@@ -349,7 +363,7 @@ impl ErtsNifFinish {
                 code_info_ptr: ci,
                 info: [0; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
             });
-            if tab.table().put(&NifCallHashFunctions, &(ci, stub)) != stub {
+            if tab.table().put(&(ci, stub)) != stub {
                 return None;
             }
             (*self.0.as_ptr()).nstubs_hashed += 1;
@@ -362,8 +376,7 @@ impl ErtsNifFinish {
     pub(super) fn release(self) {
         let mut tab = nif_call_tab_rwlock();
         for stub in self.stubs() {
-            tab.table()
-                .erase(&NifCallHashFunctions, ptr::from_ref(stub).cast_mut());
+            tab.table().erase(ptr::from_ref(stub).cast_mut());
         }
         drop(tab);
         erts_free(ErtsAlcType::NIF, self.0.cast());

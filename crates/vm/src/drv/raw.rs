@@ -8,16 +8,87 @@ pub(super) mod exports;
 pub(super) mod exports_lib;
 
 use super::{
-    DrvData, DrvPortPtr, ERL_DE_DYNAMIC_ERROR_OFFSET, ERL_DE_ERROR_UNSPECIFIED,
-    ERL_DE_LOAD_ERROR_BAD_NAME, ERL_DE_LOAD_ERROR_FAILED_INIT, ERL_DE_LOAD_ERROR_INCORRECT_VERSION,
-    ERL_DE_LOAD_ERROR_NO_INIT, ERL_DE_NO_ERROR, ErlDrvEntry, ErlIOVec, io, layout, mem,
+    Driver, DrvData, DrvPortPtr, ERL_DE_LOAD_ERROR_BAD_NAME, ERL_DE_LOAD_ERROR_FAILED_INIT,
+    ERL_DE_LOAD_ERROR_INCORRECT_VERSION, ERL_DE_LOAD_ERROR_NO_INIT, ERL_DE_NO_ERROR, ErlDrvEntry,
+    ErlIOVec, io, layout, mem,
 };
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use arinsal_drv::erl_unix_sys_ddll::raw as ddll;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
 // SAFETY: an entry is read-only after it is built; its pointers name static strings and the
 // driver's own functions, as a C `static struct erl_drv_entry` does.
 unsafe impl Sync for ErlDrvEntry {}
+
+// SAFETY: the name and entry stay live with the driver. Only the links are mutated,
+// under the driver list lock, and the driver's own mutex protects its ports.
+unsafe impl Send for Driver {}
+// SAFETY: shared readers use the same list-lock and driver lifetime rules as above.
+unsafe impl Sync for Driver {}
+
+// Port of erts/emulator/beam/io.c (get_current_port), OTP-29.1.1.
+fn get_current_port() -> super::Port {
+    crate::sched_data_key::erts_get_scheduler_data(|esdp| {
+        let ptr = ptr::NonNull::new(esdp.current_port.get().cast_mut())
+            .expect("driver readiness callback has a current port");
+        // SAFETY: the scheduler is executing this locked port task and holds a port reference.
+        unsafe { super::Port::from_ptr(ptr) }
+    })
+    .expect("driver readiness callback runs on a scheduler")
+}
+
+// Port of erts/emulator/beam/io.c (no_output_callback), OTP-29.1.1.
+pub(super) extern "C" fn no_output_callback(_data: DrvData, _buf: *mut c_char, _len: usize) {}
+
+// Port of erts/emulator/beam/io.c (report_missing_drv_callback), OTP-29.1.1.
+fn report_missing_drv_callback(port: super::Port, kind: &str, callback: &str) {
+    let driver = port.driver().name();
+    let name = String::from_utf8_lossy(port.command_name());
+    let command = if name == driver || name.is_empty() {
+        String::new()
+    } else {
+        format!("({name}) ")
+    };
+    crate::utils::erts_send_error_to_logger_nogl(&format!(
+        "#Port<0.{}>: {kind} driver '{driver}' {command}does not implement the {callback} callback!\n",
+        port.number(),
+    ));
+}
+
+// Port of erts/emulator/beam/io.c (no_ready_input_callback), OTP-29.1.1.
+pub(super) extern "C" fn no_ready_input_callback(_data: DrvData, event: *mut c_void) {
+    let port = get_current_port();
+    report_missing_drv_callback(port, "Input", "ready_input()");
+    super::driver_select(
+        port,
+        super::event_fd(event),
+        super::SELECT_READ | super::SELECT_USE_NO_CALLBACK,
+        false,
+    );
+}
+
+// Port of erts/emulator/beam/io.c (no_ready_output_callback), OTP-29.1.1.
+pub(super) extern "C" fn no_ready_output_callback(_data: DrvData, event: *mut c_void) {
+    let port = get_current_port();
+    report_missing_drv_callback(port, "Output", "ready_output()");
+    super::driver_select(
+        port,
+        super::event_fd(event),
+        super::SELECT_WRITE | super::SELECT_USE_NO_CALLBACK,
+        false,
+    );
+}
+
+// Port of erts/emulator/beam/io.c (no_timeout_callback), OTP-29.1.1.
+pub(super) extern "C" fn no_timeout_callback(_data: DrvData) {}
+
+// Port of erts/emulator/beam/io.c (no_stop_select_callback), OTP-29.1.1.
+pub(super) extern "C" fn no_stop_select_callback(event: *mut c_void, private: *mut c_void) {
+    let fd = super::event_fd(event);
+    crate::utils::erts_send_error_to_logger_nogl(&format!(
+        "Driver does not implement stop_select callback (event={fd}, private={private:p})!\n"
+    ));
+}
 
 /// Driver-wide initialization.
 pub(crate) type InitFn = unsafe extern "C" fn() -> c_int;
@@ -65,7 +136,7 @@ pub(crate) fn call2(callback: DrvFn2, first: *mut c_void, second: *mut c_void) {
 
 /// Invoke the start callback with the port locked.
 // Port of erts/emulator/beam/io.c (erts_open_driver), OTP-29.1.1.
-pub(super) fn call_driver_start(
+pub(crate) fn call_driver_start(
     start: StartFn,
     port: DrvPortPtr,
     command: &mut [u8],
@@ -78,21 +149,21 @@ pub(super) fn call_driver_start(
 
 /// Invoke the byte output callback with the port locked.
 // Port of erts/emulator/beam/io.c (call_driver_output), OTP-29.1.1.
-pub(super) fn call_driver_output(output: OutputFn, drv_data: DrvData, data: &mut [u8]) {
+pub(crate) fn call_driver_output(output: OutputFn, drv_data: DrvData, data: &mut [u8]) {
     // SAFETY: data and its trailing guard byte outlive the call; drv_data came from start.
     unsafe { output(drv_data, data.as_mut_ptr().cast(), data.len()) }
 }
 
 /// Invoke the vector output callback with the port locked.
 // Port of erts/emulator/beam/io.c (call_driver_outputv), OTP-29.1.1.
-pub(super) fn call_driver_outputv(outputv: OutputvFn, drv_data: DrvData, ev: &mut ErlIOVec) {
+pub(crate) fn call_driver_outputv(outputv: OutputvFn, drv_data: DrvData, ev: &mut ErlIOVec) {
     // SAFETY: ev, its arrays, and the referenced binaries remain live throughout this call.
     unsafe { outputv(drv_data, ev) }
 }
 
 /// Invoke the control callback with the port locked.
 // Port of erts/emulator/beam/io.c (call_driver_control), OTP-29.1.1.
-pub(super) fn call_driver_control(
+pub(crate) fn call_driver_control(
     control: ControlFn,
     drv_data: DrvData,
     command: c_uint,
@@ -115,7 +186,7 @@ pub(super) fn call_driver_control(
 
 /// Invoke the external-term call callback with the port locked.
 // Port of erts/emulator/beam/io.c (call_driver_call), OTP-29.1.1.
-pub(super) fn call_driver_call(
+pub(crate) fn call_driver_call(
     call: CallFn,
     drv_data: DrvData,
     command: c_uint,
@@ -138,88 +209,43 @@ pub(super) fn call_driver_call(
     }
 }
 
-// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (find_errcode), OTP-29.1.1.
-fn find_errcode(list: &mut io::DriverListWrite, text: &str) -> i32 {
-    ERL_DE_DYNAMIC_ERROR_OFFSET - list.find_errcode(text) as i32
+/// Append the Unix suffix and open under the driver list lock.
+pub(crate) fn dl_open(_list: &mut io::DriverListWrite, path: &[u8], handle: &mut usize) -> i32 {
+    let mut dl_handle = ptr::null_mut();
+    // SAFETY: the driver list write lock serializes access to the error table.
+    let status = unsafe { ddll::erts_sys_ddll_open(path, &mut dl_handle, None) };
+    *handle = dl_handle.expose_provenance();
+    status
 }
 
-fn last_dlerror() -> Option<String> {
-    // SAFETY: dlerror returns null or a NUL-terminated thread-local string.
-    let text = unsafe { libc::dlerror() };
-    mem::cstr(text).map(|text| text.to_string_lossy().into_owned())
-}
-
-/// Write the library handle on success and return the system DDLL status.
-// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_open,
-// erts_sys_ddll_open_noext), OTP-29.1.1.
-pub(crate) fn dl_open(list: &mut io::DriverListWrite, full_name: &[u8], handle: &mut usize) -> i32 {
-    let mut dlname = full_name.to_vec();
-    dlname.extend_from_slice(b".so");
-    let Ok(path) = CString::new(dlname) else {
-        return ERL_DE_ERROR_UNSPECIFIED;
-    };
-    last_dlerror();
-    // SAFETY: path is a NUL-terminated name and the caller holds erts_driver_list_lock.
-    let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    *handle = library as usize;
-    if !library.is_null() {
-        return ERL_DE_NO_ERROR;
-    }
-    let text = last_dlerror().unwrap_or_default();
-    let mut shown = text.as_str();
-    if let Some(rest) = text.strip_prefix(path.to_string_lossy().as_ref()) {
-        let rest = rest.trim_start_matches([':', ' ']);
-        if !rest.is_empty() {
-            shown = rest;
-        }
-    }
-    find_errcode(list, shown)
-}
-
-/// Write the symbol address on success and return the system DDLL status.
-// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_sym2), OTP-29.1.1.
+/// Look up a driver symbol under the driver list lock.
 pub(crate) fn dl_sym(
-    list: &mut io::DriverListWrite,
+    _list: &mut io::DriverListWrite,
     handle: usize,
     name: &CStr,
     function: &mut *mut c_void,
 ) -> i32 {
-    last_dlerror();
-    // SAFETY: handle is a live dlopen handle under the driver list lock, and name is NUL-terminated.
-    let symbol = unsafe { libc::dlsym(handle as *mut c_void, name.as_ptr()) };
-    match last_dlerror() {
-        Some(text) => find_errcode(list, &text),
-        None => {
-            *function = symbol;
-            ERL_DE_NO_ERROR
-        }
+    // SAFETY: the handle is live and the driver list write lock serializes the error table.
+    unsafe {
+        ddll::erts_sys_ddll_sym2(
+            ptr::with_exposed_provenance_mut(handle),
+            name,
+            function,
+            None,
+        )
     }
 }
 
-/// Close the library and return the system DDLL status.
-// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_close2), OTP-29.1.1.
+/// Close a driver library under the driver list lock.
 pub(crate) fn dl_close(list: &mut io::DriverListWrite, handle: usize) -> i32 {
-    last_dlerror();
-    // SAFETY: the handle came from dlopen and no code from it runs any more.
-    if unsafe { libc::dlclose(handle as *mut c_void) } == 0 {
-        return ERL_DE_NO_ERROR;
+    // SAFETY: the driver no longer runs, and the driver list lock serializes the error table.
+    unsafe {
+        ddll::erts_sys_ddll_close2(
+            ptr::with_exposed_provenance_mut(handle),
+            None,
+            Some(&list.lock),
+        )
     }
-    match last_dlerror() {
-        Some(text) => find_errcode(list, &text),
-        None => {
-            find_errcode(list, "unspecified error");
-            ERL_DE_ERROR_UNSPECIFIED
-        }
-    }
-}
-
-// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_call_init), OTP-29.1.1.
-fn call_init(function: *mut c_void) -> *const ErlDrvEntry {
-    // SAFETY: the loader found the DRIVER_INIT symbol in the open library with this signature.
-    let init: unsafe extern "C" fn() -> *const ErlDrvEntry =
-        unsafe { std::mem::transmute(function) };
-    // SAFETY: the library is still loaded; the entry has static lifetime within that library.
-    unsafe { init() }
 }
 
 /// Open the library, validate its driver entry, and close it on failure.
@@ -248,7 +274,8 @@ pub(crate) fn sys_ddll_load(
     if init.is_null() {
         return fail(list, ERL_DE_LOAD_ERROR_NO_INIT);
     }
-    let entry_ptr = call_init(init);
+    // SAFETY: the driver init symbol has the Unix init signature and the handle is live.
+    let entry_ptr = unsafe { ddll::erts_sys_ddll_call_init(init) }.cast::<ErlDrvEntry>();
     let Some(entry) = mem::deref(entry_ptr).copied() else {
         return fail(list, ERL_DE_LOAD_ERROR_FAILED_INIT);
     };

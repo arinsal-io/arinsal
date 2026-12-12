@@ -315,7 +315,7 @@ pub(crate) fn open_port(
     let caller = p.process().self_pid().expect("a port opener has a pid");
     // The opener is virtually scheduled out around erts_open_driver.
     crate::trace::trace_virtual_sched(p, arinsal_term::atoms::OUT);
-    let port = crate::port::erts_open_driver(driver, caller, name, &mut opts);
+    let port = crate::port::io::erts_open_driver(driver, caller, name, &mut opts);
     if let Ok(port) = &port
         && crate::trace::is_port_handle_traced_fl(port, crate::trace::PORTS)
         && let Some(caller) = caller.to_term()
@@ -405,7 +405,7 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
         // Copied from erl_port_task.c.
         let mut refn = [0; 3];
         crate::unique::erts_make_ref_in_array(&mut refn);
-        port.with_cold(|cold| cold.async_open = Some((refn, owner)));
+        port.set_async_open_port(owner, refn);
         // We unconditionally *must* do a receive on a message containing the reference
         // after this.
         crate::port::set_save_end(p);

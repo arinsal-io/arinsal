@@ -303,17 +303,6 @@ pub(super) fn put_tree_term(
     })
 }
 
-impl TreeRoot {
-    /// Release what deletion left before the suffix is reused for `release.data`.
-    // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
-    pub(in crate::db) fn free_suffix(&mut self, counters: &FlxCtr) {
-        if self.static_stack.get_mut().has_array() {
-            let mut reds = isize::MAX;
-            self.free_table_continue(counters, &mut reds);
-        }
-    }
-}
-
 /// Read access to an AVL tree of `TreeDbTerm` blocks.
 pub(super) struct Node;
 
@@ -754,6 +743,18 @@ pub(super) fn db_foreach_offheap_tree_common(root: &Link, func: &mut dyn FnMut(u
         db_foreach_offheap_tree_common(&node.prefix.left, func);
         func(node.data.first_oh());
         db_foreach_offheap_tree_common(&node.prefix.right, func);
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_free_empty_table_tree), OTP-29.1.1.
+pub(super) fn db_free_empty_table_tree(tb: &mut crate::db::TableWriteGuard<'_>) {
+    debug_assert!(tb.tree().root.is_none());
+    loop {
+        let mut reds = isize::MAX;
+        db_free_table_continue_tree(tb, &mut reds);
+        if reds >= 0 {
+            break;
+        }
     }
 }
 

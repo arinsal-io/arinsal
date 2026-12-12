@@ -9,19 +9,17 @@
 //! `HashFunctions` through `erts_alloc`, and are linked by address, exactly as the C objects are
 //! linked by pointer. All raw-address access of the atom table lives in this module.
 //!
-//! Deviation from the C structure: erts keeps the table lock (`atom_table_lock`) beside the
-//! table. Rust cannot hand out `&mut Hash` without a guard type, so the lock owns the `Hash` and
-//! `IndexTable` returns its read and write guards; the lock itself is the same frequent-read
-//! rwmtx.
+//! As in index.c, the table has no lock of its own: its owner keeps one beside it
+//! (`atom_table_lock` in atom.c, the staging lock in erl_code_staged.h) and holds it around
+//! every hash access.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI32, Ordering};
 
+use arinsal_alloc::hash::entry_ref;
 pub use arinsal_alloc::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
-use arinsal_alloc::hash::{alloc_zeroed, entry_ref, free_words};
-use arinsal_alloc::typed::ErtsAlcType;
-
-use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free};
 
 #[allow(unsafe_code)]
 mod raw;
@@ -31,7 +29,8 @@ pub(crate) use raw::alloc_entry;
 pub(crate) const INDEX_PAGE_SHIFT: usize = 10;
 /// `INDEX_PAGE_SIZE` (index.h).
 pub(crate) const INDEX_PAGE_SIZE: usize = 1 << INDEX_PAGE_SHIFT;
-const INDEX_PAGE_MASK: usize = INDEX_PAGE_SIZE - 1;
+/// `INDEX_PAGE_MASK` (index.h).
+pub(crate) const INDEX_PAGE_MASK: usize = INDEX_PAGE_SIZE - 1;
 const WORD: usize = std::mem::size_of::<u64>();
 
 /// `IndexSlot` (index.h): the first member of every entry of an index table.
@@ -80,18 +79,18 @@ pub trait IndexEntry: HashEntry {
     fn slot(&self) -> &IndexSlot;
 }
 
-/// `IndexTable` (index.h). `seg_table` is the address of `ceil(limit / INDEX_PAGE_SIZE)` words,
-/// each the address of a page of `INDEX_PAGE_SIZE` entry addresses.
-pub struct IndexTable<F: HashFunctions, H = UnsafeCell<Hash>> {
-    fun: F,
+/// `IndexTable` (index.h). `seg_table` is the vector of `ceil(limit / INDEX_PAGE_SIZE)` page
+/// pointers, each page `INDEX_PAGE_SIZE` `IndexSlot *`. Lock-free readers load both levels
+/// atomically; `index_put_entry` stores them atomically before it publishes `entries`.
+pub struct IndexTable<F: HashFunctions> {
+    /// `t->htable`, which holds the table's `fun` and `name`; reached under the owner's lock.
+    htable: UnsafeCell<Hash<F>>,
     ty: ErtsAlcType,
-    name: &'static str,
-    htable: H,
     size: AtomicI32,
     limit: i32,
     entries: AtomicI32,
-    seg_table: usize,
-    seg_len: usize,
+    /// `IndexSlot ***seg_table`.
+    seg_table: *mut *mut *mut IndexSlot,
 }
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
@@ -99,43 +98,37 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     pub fn new(ty: ErtsAlcType, name: &'static str, size: i32, limit: i32, fun: F) -> Self {
         Self::init(
             ty,
-            name,
             limit,
-            fun,
-            UnsafeCell::new(Hash::init(ty, name, 3 * size / 4)),
+            UnsafeCell::new(Hash::init(ty, name, 3 * size / 4, fun)),
         )
     }
 
     /// Port of index.c:116 (index_get).
     pub fn get(&self, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
-        self.hash().get(&self.fun, tmpl)
+        self.hash().get(tmpl)
     }
 
     /// Port of index.c:78 (index_put_entry).
     pub fn put_entry(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
-        let obj = self.htable.get_mut().put(&self.fun, tmpl);
-        self.publish_entry(obj)
-    }
-
-    /// Port of index.c:119 (index_erase_latest_from).
-    pub fn erase_latest_from(&mut self, from_ix: usize) {
-        let entries = self.num_entries() as usize;
-        if from_ix < entries {
-            for ix in from_ix..entries {
-                let obj = std::ptr::from_ref(self.lookup(ix).expect("index entry")).cast_mut();
-                self.htable.get_mut().erase(&self.fun, obj);
-            }
-            let from_ix = i32::try_from(from_ix).expect("index below entries");
-            self.entries.store(from_ix, Ordering::Release);
-        } else {
-            debug_assert_eq!(from_ix, entries);
-        }
+        let htable = self.htable.get_mut();
+        let obj = htable.put(tmpl);
+        let name = htable.name();
+        self.publish_entry(name, obj)
     }
 
     /// `index_info(to, arg, t)`: `=hash_table:<name>` then `=index_table:<name>`.
     // Port of erts/emulator/beam/index.c (index_info), OTP-29.1.1.
     pub fn index_info(&self, to: &mut impl std::io::Write) {
-        self.print_index_info(self.hash(), to);
+        let hash = self.hash();
+        hash.hash_info(to);
+        drop(writeln!(to, "=index_table:{}", hash.name()));
+        drop(writeln!(to, "size: {}", self.size.load(Ordering::Relaxed)));
+        drop(writeln!(to, "limit: {}", self.limit));
+        drop(writeln!(
+            to,
+            "entries: {}",
+            self.entries.load(Ordering::Relaxed)
+        ));
     }
 
     /// `hash_info(to, arg, &t->htable)`.
@@ -148,141 +141,51 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
         size_of::<Self>()
             + self.size.load(Ordering::Relaxed) as usize * size_of::<usize>()
             + self.hash().bucket_bytes()
-            + self.name.len()
+            + self.hash().name().len()
             + 1
     }
 }
 
-impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, RwMtxData<Hash>> {
-    /// Port of index.c:52 (erts_index_init). `size` is the expected number of entries.
-    pub(crate) fn new_locked(
-        ty: ErtsAlcType,
-        name: &'static str,
-        size: i32,
-        limit: i32,
-        fun: F,
-    ) -> Self {
-        Self::init(
-            ty,
-            name,
-            limit,
-            fun,
-            RwMtxData::new(Hash::init(ty, name, 3 * size / 4)),
-        )
-    }
-
-    /// `index_put_entry` before the table is shared: `init_atom_table` puts the predefined atoms
-    /// without `atom_write_lock`.
-    // Port of erts/emulator/beam/atom.c (init_atom_table), OTP-29.1.1.
-    pub(crate) fn put_entry_unshared(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
-        let obj = self.htable.get_mut().put(&self.fun, tmpl);
-        self.publish_entry(obj)
-    }
-
-    /// `atom_read_lock`.
-    pub(crate) fn read(&self) -> IndexReadGuard<'_, F> {
-        IndexReadGuard {
-            table: self,
-            hash: self.htable.read(),
-        }
-    }
-
-    /// `atom_write_lock`.
-    pub(crate) fn write(&self) -> IndexWriteGuard<'_, F> {
-        IndexWriteGuard {
-            table: self,
-            hash: self.htable.write(),
-        }
-    }
-}
-
-impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
-    fn init(ty: ErtsAlcType, name: &'static str, limit: i32, fun: F, htable: H) -> Self {
-        let seg_len = (limit as usize).div_ceil(INDEX_PAGE_SIZE);
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
+    // Port of erts/emulator/beam/index.c (erts_index_init), OTP-29.1.1.
+    fn init(ty: ErtsAlcType, limit: i32, htable: UnsafeCell<Hash<F>>) -> Self {
+        let base_size = (limit as usize).div_ceil(INDEX_PAGE_SIZE) * size_of::<*mut IndexSlot>();
         Self {
-            fun,
-            ty,
-            name,
             htable,
+            ty,
             size: AtomicI32::new(0),
             limit,
             entries: AtomicI32::new(0),
-            seg_table: alloc_zeroed(ty, seg_len),
-            seg_len,
+            seg_table: erts_alloc(ty, base_size).as_ptr().cast(),
         }
     }
 
-    /// The table's callbacks.
-    pub fn fun(&self) -> &F {
-        &self.fun
-    }
-
-    /// The table name (`t->htable.name`).
-    pub(crate) fn name(&self) -> &'static str {
-        self.name
-    }
-
-    /// Base pointer of the two-level index segment array (`t->seg_table`).
-    // Port of erts/emulator/beam/index.h:48 (`IndexTable.seg_table`), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn seg_table_ptr(&self) -> *const AtomicUsize {
-        self.seg_table as *const AtomicUsize
-    }
-
-    /// Port of index.h:81 (erts_index_lookup): the entry published at `ix`, without any lock. The
-    /// writer publishes the entry address before it advances `entries`, and pages are zero until
-    /// then, so an index that was never assigned is `None`.
-    #[inline(always)]
-    pub(crate) fn lookup(&self, ix: usize) -> Option<&F::Entry> {
-        let page = self
-            .seg_word(ix >> INDEX_PAGE_SHIFT)?
-            .load(Ordering::Acquire);
-        if page == 0 {
-            return None;
-        }
-        let addr = self.page_slot(page, ix).load(Ordering::Acquire);
-        if addr == 0 {
-            None
-        } else {
-            // `IndexSlot *` of the page; the entry starts with its `HashBucket`.
-            Some(entry_ref::<F::Entry>(addr as *const HashBucket))
-        }
-    }
-
-    /// Look up an already-published entry without checking the segment and slot pointers.
+    /// `erts_index_lookup(t, ix)` for an index below `erts_index_num_entries(t)`, without any
+    /// lock; `None` for an index not published.
     ///
-    /// `entries` is advanced only after `index_put_entry` publishes both pointers, matching
-    /// `erts_index_lookup` for an index carried by a valid atom term.
+    /// `entries` is advanced only after `index_put_entry` publishes both pointers.
+    // Port of erts/emulator/beam/index.h:79 (erts_index_lookup, erts_index_num_entries),
+    // OTP-29.1.1.
     #[inline(always)]
     pub fn lookup_published(&self, ix: usize) -> Option<&F::Entry> {
         if ix >= self.entries.load(Ordering::Acquire) as usize {
             return None;
         }
-        Some(crate::raw::index_lookup_published(
-            self.seg_table as *const AtomicUsize,
-            ix,
-            INDEX_PAGE_SHIFT,
-        ))
+        Some(crate::raw::index_lookup_published(self.seg_table, ix))
+    }
+
+    /// `erts_index_lookup(t, ix)` for an index the caller holds (an atom of a term): no
+    /// bound check, as erts.
+    // Port of erts/emulator/beam/index.h:79 (erts_index_lookup), OTP-29.1.1.
+    #[inline(always)]
+    pub fn erts_index_lookup(&self, ix: usize) -> &F::Entry {
+        debug_assert!(ix < self.entries.load(Ordering::Acquire) as usize);
+        crate::raw::index_lookup_published(self.seg_table, ix)
     }
 
     /// Port of index.h:90 (erts_index_num_entries).
     pub fn num_entries(&self) -> i32 {
         self.entries.load(Ordering::Acquire)
-    }
-
-    /// `index_info` over the table's hash `hash`, read under the caller's lock or while crash
-    /// dumping.
-    // Port of erts/emulator/beam/index.c (index_info), OTP-29.1.1.
-    pub(crate) fn print_index_info(&self, hash: &Hash, to: &mut impl std::io::Write) {
-        hash.hash_info(to);
-        drop(writeln!(to, "=index_table:{}", hash.name()));
-        drop(writeln!(to, "size: {}", self.size.load(Ordering::Relaxed)));
-        drop(writeln!(to, "limit: {}", self.limit));
-        drop(writeln!(
-            to,
-            "entries: {}",
-            self.entries.load(Ordering::Relaxed)
-        ));
     }
 
     /// Port of index.c:32 (`index_info`) counters: `size`, `limit`, `entries`.
@@ -294,7 +197,9 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         )
     }
 
-    fn publish_entry(&self, obj: *mut F::Entry) -> &F::Entry {
+    /// The rest of `index_put_entry` after `hash_put(&t->htable, tmpl)`; `name` is
+    /// `t->htable.name`.
+    fn publish_entry(&self, name: &str, obj: *mut F::Entry) -> &F::Entry {
         let p = entry_ref::<F::Entry>(obj.cast::<HashBucket>());
         if p.slot().index() >= 0 {
             return p;
@@ -302,77 +207,23 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         let ix = self.entries.load(Ordering::Relaxed);
         if ix >= self.size.load(Ordering::Relaxed) {
             if ix >= self.limit {
-                index_exhausted(self.name, self.limit);
+                index_exhausted(name, self.limit);
             }
-            let page = alloc_zeroed(self.ty, INDEX_PAGE_SIZE);
-            self.seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
-                .expect("segment table covers the limit")
+            let sz = INDEX_PAGE_SIZE * size_of::<*mut IndexSlot>();
+            let page = erts_alloc(self.ty, sz).as_ptr().cast::<*mut IndexSlot>();
+            self.seg_slot((ix as usize) >> INDEX_PAGE_SHIFT)
                 .store(page, Ordering::Release);
             self.size
                 .fetch_add(1_i32 << INDEX_PAGE_SHIFT, Ordering::Relaxed);
         }
         p.slot().index.store(ix, Ordering::Relaxed);
         let page = self
-            .seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
-            .expect("segment table covers the limit")
+            .seg_slot((ix as usize) >> INDEX_PAGE_SHIFT)
             .load(Ordering::Relaxed);
         self.page_slot(page, ix as usize)
-            .store(obj as usize, Ordering::Release);
+            .store(obj.cast::<IndexSlot>(), Ordering::Release);
         self.entries.store(ix + 1, Ordering::Release);
         p
-    }
-}
-
-/// Holder of the read side of the table lock.
-pub(crate) struct IndexReadGuard<'a, F: HashFunctions> {
-    table: &'a IndexTable<F, RwMtxData<Hash>>,
-    hash: RwMtxReadGuard<'a, Hash>,
-}
-
-impl<F: HashFunctions<Entry: IndexEntry>> IndexReadGuard<'_, F> {
-    /// Port of index.c:116 (index_get): the index of the matching entry, or -1.
-    #[inline]
-    pub(crate) fn get(&self, tmpl: &F::Template<'_>) -> i32 {
-        match self.hash.get(&self.table.fun, tmpl) {
-            Some(p) => p.slot().index(),
-            None => -1,
-        }
-    }
-
-    /// The hash under the lock.
-    pub(crate) fn hash(&self) -> &Hash {
-        &self.hash
-    }
-}
-
-/// Holder of the write side of the table lock.
-pub(crate) struct IndexWriteGuard<'a, F: HashFunctions> {
-    table: &'a IndexTable<F, RwMtxData<Hash>>,
-    hash: RwMtxWriteGuard<'a, Hash>,
-}
-
-impl<F: HashFunctions<Entry: IndexEntry>> IndexWriteGuard<'_, F> {
-    /// Port of index.c:78 (index_put_entry).
-    pub(crate) fn put_entry(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
-        let t = self.table;
-        let obj = self.hash.put(&t.fun, tmpl);
-        t.publish_entry(obj)
-    }
-
-    /// Port of index.c:119 (index_erase_latest_from).
-    pub(crate) fn erase_latest_from(&mut self, from_ix: usize) {
-        let t = self.table;
-        let entries = t.entries.load(Ordering::Relaxed);
-        if from_ix < entries as usize {
-            for ix in from_ix..entries as usize {
-                let obj = std::ptr::from_ref(t.lookup(ix).expect("index entry")).cast_mut();
-                self.hash.erase(&t.fun, obj);
-            }
-            let from_ix = i32::try_from(from_ix).expect("index below entries");
-            t.entries.store(from_ix, Ordering::Release);
-        } else {
-            debug_assert_eq!(from_ix, entries as usize);
-        }
     }
 }
 
@@ -388,5 +239,5 @@ fn index_exhausted(name: &str, limit: i32) -> ! {
 /// `hash_erase`. The entry has no drop glue to run.
 pub(crate) fn free_entry<T>(ptr: *mut T, ty: ErtsAlcType) {
     const { assert!(!std::mem::needs_drop::<T>()) };
-    free_words(ty, ptr as usize, std::mem::size_of::<T>().div_ceil(WORD));
+    erts_free(ty, NonNull::new(ptr.cast()).expect("a linked entry"));
 }

@@ -1,14 +1,22 @@
 //! Port of erts/emulator/beam/dist.c (dist_seq_rbt_* and sequence cleanup), OTP-29.1.1.
 //! See erts/emulator/beam/dist.h (DistSeqNode) for the inline heap-fragment layout.
 
-use super::{ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData};
+use super::{
+    ErtsConMonLnkSeqCleanup, ErtsConMonLnkSeqCleanupState, ErtsDistExternal, ErtsDistExternalData,
+};
+use crate::Pid;
 use crate::erl_rbtree::raw::{Links, Rbt, YieldState};
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use crate::monitor_link::MonLnkDistPtr;
+use crate::node_tables::{DistEntry, DistEntryRef};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc, erts_free};
 use arinsal_external::external_dist::erts_make_dist_ext_copy;
+use arinsal_term::Term;
 use arinsal_term::dist_ext::{DistExtFragment, ExternalHeader, erts_dist_ext_size};
 use arinsal_term::message::{
-    HFRAG_MEM_OFFSET, NodeFragment, from_message_buffer, into_message_buffer,
+    HFRAG_MEM_OFFSET, InlineHeapAlloc, InlineHeapOwners, NodeFragment, from_message_buffer,
+    into_message_buffer,
 };
+use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 
@@ -134,9 +142,12 @@ impl DistSeqNode {
 
 impl DistSeqTree {
     /// `insert_sequence` of each `DistSeqNode`: its heap fragment's `off_heap.first` and the
-    /// address of the dist entry of its `ErtsDistExternal`. The caller blocks thread progress.
+    /// `DistEntry *` of its `ErtsDistExternal` (`edep->dep`). The caller blocks thread progress.
     // Port of erts/emulator/beam/dist.c (erts_debug_dist_seq_tree_foreach), OTP-29.1.1.
-    pub(crate) fn erts_debug_dist_seq_tree_foreach(&self, mut f: impl FnMut(usize, Option<usize>)) {
+    pub(crate) fn erts_debug_dist_seq_tree_foreach(
+        &self,
+        mut f: impl FnMut(usize, Option<&crate::node_tables::DistEntry>),
+    ) {
         // SAFETY: the caller blocks thread progress, so the entry's tree is intact and no
         // controller changes it; the callback only reads the nodes.
         unsafe {
@@ -148,7 +159,7 @@ impl DistSeqTree {
                 ));
                 f(
                     hfrag.off_heap_first(),
-                    edep.dep().map(|dep| ptr::from_ref(dep) as usize),
+                    edep.dep().map(crate::node_tables::raw::dist_entry_of_head),
                 );
             });
         }
@@ -319,39 +330,113 @@ pub(super) fn erts_dist_seq_tree_foreach_delete_yielding(
     remaining
 }
 
-/// Owner of the `ERTS_ALC_T_CML_CLEANUP` argument to misc aux work.
-pub(super) struct CmlCleanup(AllocBlock);
-
-// SAFETY: the work queue transfers sole ownership, and every field of the argument is Send.
-unsafe impl Send for CmlCleanup {}
-
-impl CmlCleanup {
-    pub(super) fn new(state: ErtsConMonLnkSeqCleanup) -> Self {
-        fn assert_send<T: Send>() {}
-        assert_send::<ErtsConMonLnkSeqCleanup>();
-        let mut block = AllocBlock::new(
-            ErtsAlcType::CML_CLEANUP,
-            size_of::<ErtsConMonLnkSeqCleanup>().div_ceil(size_of::<u64>()),
-        );
-        // SAFETY: the typed allocation is word-aligned, sized for the state and unique.
-        unsafe {
-            block
-                .as_mut_ptr()
-                .cast::<ErtsConMonLnkSeqCleanup>()
-                .write(state)
-        };
-        Self(block)
+/// Allocate the cleanup request and its reason together before handing it to the scheduler.
+// Port of erts/emulator/beam/dist.c:480-548 (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
+pub(super) fn schedule_con_monitor_link_seq_cleanup(
+    dist: Option<MonLnkDistPtr>,
+    seq: DistSeqTree,
+    dep: Option<&DistEntry>,
+    visibility: Term,
+    reason: Term,
+) {
+    if dist.is_none() && dep.is_none() && seq.is_empty() {
+        return;
+    }
+    let reason_words = if reason.is_non_value() || reason.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(reason)
+    };
+    let bytes = size_of::<ErtsConMonLnkSeqCleanup>() + reason_words * size_of::<u64>();
+    let ptr = erts_alloc(ErtsAlcType::CML_CLEANUP, bytes).cast::<ErtsConMonLnkSeqCleanup>();
+    let (state, connection_id) = match &dist {
+        Some(dist) => (
+            ErtsConMonLnkSeqCleanupState::Links(Default::default()),
+            dist.connection_id,
+        ),
+        None => (ErtsConMonLnkSeqCleanupState::NodeMonitors, 0),
+    };
+    let dist = dist.map(MonLnkDistPtr::mark_dead);
+    let nodename = dep.map_or(Term::NON_VALUE, |dep| Term::atom(dep.sysname));
+    let dep = dep.map(DistEntryRef::from_live);
+    // SAFETY: the fresh allocation has room for the header and the trailing reason words.
+    unsafe {
+        ptr.as_ptr().write(ErtsConMonLnkSeqCleanup {
+            state,
+            connection_id,
+            dist,
+            seq,
+            dep,
+            nodename,
+            visibility,
+            reason,
+            oh: InlineHeapOwners::new(),
+            heap: [],
+        });
+        if reason_words != 0 {
+            let words = std::slice::from_raw_parts_mut(
+                (&raw mut (*ptr.as_ptr()).heap).cast(),
+                reason_words,
+            );
+            let mut heap = InlineHeapAlloc::new(words, &mut (*ptr.as_ptr()).oh);
+            (*ptr.as_ptr()).reason = arinsal_term::copy_struct(reason, &mut heap, reason_words);
+        }
     }
 
-    pub(super) fn state_mut(&mut self) -> &mut ErtsConMonLnkSeqCleanup {
-        // SAFETY: the state was initialized at allocation and this borrow is exclusive.
-        unsafe { &mut *self.0.as_mut_ptr().cast::<ErtsConMonLnkSeqCleanup>() }
+    let sid = crate::erts_get_scheduler_id();
+    debug_assert_ne!(sid, 0);
+    // SAFETY: con_monitor_link_seq_cleanup takes sole ownership of the initialized request.
+    unsafe {
+        crate::erts_schedule_misc_aux_work(sid, con_monitor_link_seq_cleanup, ptr.as_ptr().cast())
+    };
+}
+
+// Port of erts/emulator/beam/dist.c:369-477 (con_monitor_link_seq_cleanup), OTP-29.1.1.
+unsafe fn con_monitor_link_seq_cleanup(arg: *mut c_void) {
+    // SAFETY: the scheduler invocation holds the one live CML_CLEANUP allocation.
+    let mut ptr = unsafe { NonNull::new_unchecked(arg.cast::<ErtsConMonLnkSeqCleanup>()) };
+    // SAFETY: only this callback can access the cleanup state until it yields or frees it.
+    if super::cleanup_connection(unsafe { ptr.as_mut() }) {
+        // SAFETY: drop the off-heap lists and other owned fields while the payload is live.
+        unsafe { ptr::drop_in_place(ptr.as_ptr()) };
+        erts_free(ErtsAlcType::CML_CLEANUP, ptr.cast());
+    } else {
+        let sid = crate::erts_get_scheduler_id();
+        debug_assert_ne!(sid, 0);
+        // SAFETY: the callback takes back the same allocation on the next invocation.
+        unsafe { crate::erts_schedule_misc_aux_work(sid, con_monitor_link_seq_cleanup, arg) };
     }
 }
 
-impl Drop for CmlCleanup {
-    fn drop(&mut self) {
-        // SAFETY: the state is still live and will be destroyed only by this owner.
-        unsafe { ptr::drop_in_place(self.state_mut()) };
-    }
+/// `kill_dist_ctrl_proc`: a `kill` exit signal from the init process (`erts_init_process_id`)
+/// to the process controller `pid`; its exit then runs `erts_do_net_exits` for the connection.
+// Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
+fn kill_dist_ctrl_proc(arg: *mut c_void) {
+    let pid = arinsal_term::raw::term_from_bits(arg.addr() as u64);
+    let init = arinsal_term::ptab::erts_init_process_id();
+    crate::erl_process::proc_tab_lookup_raw(Pid::from_internal(init), |init_proc| {
+        crate::process::erts_proc_sig_send_exit(
+            Some(init_proc.ptr()),
+            init,
+            pid,
+            Term::atom(arinsal_term::atoms::KILL),
+            Term::NIL,
+            false,
+            false,
+        );
+    })
+    .expect("init process");
+}
+
+/// `schedule_kill_dist_ctrl_proc`: [`kill_dist_ctrl_proc`] as misc aux work of the calling
+/// normal scheduler (scheduler 1 from any other thread).
+// Port of erts/emulator/beam/dist.c:905-917 (schedule_kill_dist_ctrl_proc), OTP-29.1.1.
+pub(super) fn schedule_kill_dist_ctrl_proc(pid: Pid) {
+    let sched_ix = match crate::erts_get_scheduler_id() {
+        0 => 1,
+        id => id,
+    };
+    let arg = ptr::without_provenance_mut(pid.word() as usize);
+    // SAFETY: the callback decodes the PID word without dereferencing it.
+    unsafe { crate::erts_schedule_misc_aux_work(sched_ix, kill_dist_ctrl_proc, arg) };
 }

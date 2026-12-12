@@ -114,7 +114,7 @@ pub fn erts_programs_dump() -> &'static str {
 }
 
 /// The text of a global atom, as a `TAG_A` [`BeamOpArg`] names one.
-pub fn atom_name(index: u32) -> Option<&'static str> {
+pub fn atom_name(index: u32) -> &'static str {
     arinsal_term::global_atoms().text(arinsal_term::Atom(index))
 }
 

@@ -9,6 +9,7 @@
 mod cq;
 mod raw;
 
+use std::ffi::c_void;
 use std::{cell::Cell, pin::Pin, sync::atomic::Ordering};
 
 #[cfg(test)]
@@ -36,10 +37,10 @@ pub(crate) const PTMR_NONE: u64 = 0;
 /// `ERTS_PTMR_TIMEDOUT`: the timer fired; its owner has not taken the timeout yet.
 pub(crate) const PTMR_TIMEDOUT: u64 = 1;
 
-/// `void (*callback)(void *)` of `erts_start_timer_callback`: called with its `arg` on the
-/// scheduler thread whose wheel the timer expires on. The word carries the opaque `void *arg`.
+/// `void (*callback)(void *)` of `erts_start_timer_callback`: called with its `void *arg` on
+/// the scheduler thread whose wheel the timer expires on.
 // Port of erts/emulator/beam/erl_hl_timer.h (erts_start_timer_callback), OTP-29.1.1.
-pub type TimerCallback = fn(usize);
+pub type TimerCallback = fn(*mut c_void);
 
 const TREE_FLAGS: usize = raw::TIME_RBT_FLAGS;
 const RED: usize = raw::TIME_RBT_RED;
@@ -83,7 +84,7 @@ fn start_callback_timer(
     twt: bool,
     timeout_pos: u64,
     callback: TimerCallback,
-    arg: usize,
+    arg: *mut c_void,
 ) {
     let create_timer: ErtsCreateTimerFunc = if twt {
         create_tw_timer
@@ -104,7 +105,7 @@ fn start_callback_timer(
 /// handle is returned, and a zero timeout is a timer too: it runs from the next bump.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_start_timer_callback,
 // ErtsStartCallbackTimerRequest, scheduled_start_callback_timer), OTP-29.1.1.
-pub(crate) fn erts_start_timer_callback(tmo: u64, callback: TimerCallback, arg: usize) {
+pub(crate) fn erts_start_timer_callback(tmo: u64, callback: TimerCallback, arg: *mut c_void) {
     let now = erl_time_sup::erts_get_monotonic_time_opt(None) as u64;
     let timeout_pos = get_timeout_pos(now, tmo as i64);
     let twt = tmo < TIMER_WHEEL_MSEC as u64;
@@ -116,13 +117,22 @@ pub(crate) fn erts_start_timer_callback(tmo: u64, callback: TimerCallback, arg: 
         normal
     });
     if started != Some(true) {
-        crate::erl_process::misc_aux_work::schedule_owned(1, move || {
-            crate::erts_get_scheduler_data(|esdp| {
-                start_callback_timer(esdp, twt, timeout_pos, callback, arg);
-            })
-            .expect("a callback timer request runs on scheduler 1");
+        raw::schedule_start_callback_timer(raw::ErtsStartCallbackTimerRequest {
+            twt,
+            timeout_pos,
+            callback,
+            arg,
         });
     }
+}
+
+/// The misc aux work of an `ErtsStartCallbackTimerRequest` on scheduler 1.
+// Port of erts/emulator/beam/erl_hl_timer.c (scheduled_start_callback_timer), OTP-29.1.1.
+fn scheduled_start_callback_timer(sctr: raw::ErtsStartCallbackTimerRequest) {
+    crate::erts_get_scheduler_data(|esdp| {
+        start_callback_timer(esdp, sctr.twt, sctr.timeout_pos, sctr.callback, sctr.arg);
+    })
+    .expect("a callback timer request runs on scheduler 1");
 }
 
 /// Sets `prt->common.timer` on the calling scheduler, replacing a set timer. A zero timeout
@@ -1095,7 +1105,7 @@ enum ErtsTmrType<'a> {
     Bif { msg: Term, refn: [u32; 3] },
     Proc(crate::ProcPtr),
     Port(&'a Port),
-    Callback(TimerCallback, usize),
+    Callback(TimerCallback, *mut c_void),
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (ErtsCreateTimerFunc), OTP-29.1.1.
@@ -1558,9 +1568,9 @@ impl TimerService {
         &self,
         wheel: &crate::twheel::TimerWheel,
         tclbk: crate::TimerCallback,
-        func: &mut impl FnMut(u64, usize),
+        func: &mut impl FnMut(u64, *mut c_void),
     ) {
-        let visit_hl = |timer: TimerPtr, func: &mut dyn FnMut(u64, usize)| {
+        let visit_hl = |timer: TimerPtr, func: &mut dyn FnMut(u64, *mut c_void)| {
             if timer.is_callback_timer() {
                 let (callback, arg) = timer.callback();
                 if std::ptr::fn_addr_eq(callback, tclbk) {
@@ -1568,7 +1578,7 @@ impl TimerService {
                 }
             }
         };
-        let hl_timer = |timer: TimerPtr, func: &mut dyn FnMut(u64, usize)| {
+        let hl_timer = |timer: TimerPtr, func: &mut dyn FnMut(u64, *mut c_void)| {
             if let Some(root) = timer.time_same_time() {
                 // `same_time_list_foreach`: a ring that ends back at the root.
                 let mut member = root;
@@ -1965,7 +1975,7 @@ pub(crate) fn erts_destroy_paused_bif_timers(c_p: &crate::Process) {
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_debug_callback_timer_foreach), OTP-29.1.1.
 pub(crate) fn erts_debug_callback_timer_foreach(
     tclbk: crate::TimerCallback,
-    mut func: impl FnMut(u64, usize),
+    mut func: impl FnMut(u64, *mut c_void),
 ) {
     assert!(
         arinsal_thr_progress::erts_thr_progress_is_blocking(),

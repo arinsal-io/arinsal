@@ -12,9 +12,6 @@ pub(crate) use api::retain_exports;
 pub(crate) use raw::{ModuleNifPtr, erts_add_taint, for_each_taint};
 
 use crate::code_ix::erts_active_code_ix;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 use std::time::Duration;
 
@@ -26,7 +23,7 @@ use arinsal_thr_progress::ethread::{
 };
 
 use crate::Process;
-use crate::module::ModuleInstance;
+use crate::module::{Module, ModuleInstance};
 
 /// Initializes the NIF call table.
 // Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init, static_nifs_init),
@@ -90,7 +87,7 @@ pub(crate) fn erts_nif_call_function(
     let c_p = c_p.as_ptr();
     let saved = crate::natives::raw::save_nif_heap(c_p);
     let mut env = raw::erts_pre_nif(c_p, lib, tracee);
-    let value = lib.library.call(&mut env, fun, (argv.as_ptr(), argv.len()));
+    let value = raw::call_nif(&lib.library, &raw mut env, fun, (argv.as_ptr(), argv.len()));
     erts_post_nif(&mut env);
     let exception = env.exception_thrown();
     crate::natives::raw::restore_nif_heap(c_p, saved);
@@ -109,7 +106,7 @@ fn real_process(proc: *mut Process) -> *mut Process {
 /// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread or outside a NIF call.
 pub(super) fn current_nif() -> Option<*const arinsal_nif::ErlNifEnv> {
     let ptr = crate::erts_get_scheduler_data(|esdp| esdp.current_nif.get())?;
-    (!ptr.is_null()).then_some(ptr.cast())
+    (!ptr.is_null()).then_some(ptr)
 }
 
 /// The NIF part of `beam_jit_call_nif`: `fp` of library `nif_mod` with the arguments in `reg`.
@@ -134,14 +131,14 @@ pub(crate) fn beam_jit_call_nif(
     // ERTS_UNREQ_PROC_MAIN_LOCK affects only the lock checker (beam_common.h:103).
     // MAIN stays held as the NIF calls back into runtime operations.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:647-655, OTP-29.1.1.
-    let env_head = env.as_nif_env_head();
+    let env_ptr = &raw mut env;
     crate::erts_get_scheduler_data(|esdp| {
         debug_assert!(esdp.current_nif.get().is_null());
-        esdp.current_nif.set(env_head);
+        esdp.current_nif.set(env_ptr);
     });
-    let result = lib.library.call(&mut env, fptr, (reg, arity));
+    let result = raw::call_nif(&lib.library, env_ptr, fptr, (reg, arity));
     crate::erts_get_scheduler_data(|esdp| {
-        debug_assert_eq!(esdp.current_nif.get(), env_head);
+        debug_assert_eq!(esdp.current_nif.get(), env_ptr);
         esdp.current_nif.set(std::ptr::null());
     });
     erts_post_nif(&mut env);
@@ -169,7 +166,7 @@ pub(crate) fn unload_nif(lib: ModuleNifPtr) {
     crate::trace::erts_tracer_nif_clear();
     release_beam_stubs(&lib);
     lib.library.unload_resource_types();
-    lib.library.clear_module_atom();
+    lib.library.clear_module();
     lib.deref_dynlib();
     lib.deref_nifmod();
 }
@@ -239,11 +236,12 @@ pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a
 }
 
 // Port of erts/emulator/beam/erl_nif.c (load_nif_error), OTP-29.1.1.
-fn load_nif_error(c_p: *mut Process, reason: &str, message: &str) -> Term {
+fn load_nif_error(c_p: *mut Process, reason: &str, message: impl AsRef<[u8]>) -> Term {
+    let message = message.as_ref();
     let heap = crate::natives::raw::load_nif_heap(c_p);
     let mut heap = arinsal_term::HeapReservation::new(heap, 2 * message.len() + 6);
     let mut builder = TermBuilder::new(&mut heap);
-    let list = builder.bytes_to_list(message.as_bytes());
+    let list = builder.bytes_to_list(message);
     let inner = builder.tuple2(crate::atom_cache::put(reason), list);
     builder.tuple2(Term::atom(arinsal_term::atoms::ERROR), inner)
 }
@@ -608,13 +606,13 @@ pub(crate) fn erts_call_dirty_nif<'p>(
     c_p.state()
         .read_band_mb(!(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC));
     let argv = crate::process::erts_dirty_sched_x_reg_array(|reg| reg.as_mut_ptr());
-    let env_head = env.as_nif_env_head();
-    assert!(esdp.current_nif.replace(env_head).is_null());
+    let env_ptr = &raw mut env;
+    assert!(esdp.current_nif.replace(env_ptr).is_null());
     // erts_proc_unlock(c_p, ERTS_PROC_LOCK_MAIN).
     drop(main);
     let library = &lib.library;
     let result = if !library.delays_halt() {
-        library.call(&mut env, dirty_nif, (argv, arity))
+        raw::call_nif(library, env_ptr, dirty_nif, (argv, arity))
     } else {
         let info = &esdp.dirty_nif_halt_info;
         if let Err(flags) = info.compare_exchange(
@@ -629,7 +627,7 @@ pub(crate) fn erts_call_dirty_nif<'p>(
             );
             eternal_sleep();
         }
-        let result = library.call(&mut env, dirty_nif, (argv, arity));
+        let result = raw::call_nif(library, env_ptr, dirty_nif, (argv, arity));
         let flags = info.fetch_and(!ERTS_NIF_HALT_INFO_FLAG_BLOCK, Ordering::Release);
         if flags & ERTS_NIF_HALT_INFO_FLAG_HALTING != 0 {
             debug_assert_eq!(
@@ -643,7 +641,7 @@ pub(crate) fn erts_call_dirty_nif<'p>(
     };
     // erts_proc_lock(c_p, ERTS_PROC_LOCK_MAIN).
     let mut main = process.lock_main();
-    assert_eq!(esdp.current_nif.replace(std::ptr::null()), env_head);
+    assert_eq!(esdp.current_nif.replace(std::ptr::null()), env_ptr);
     let mut c_p = crate::process::CP::new(process, &mut main);
     debug_assert_eq!(real_process(shadow), c_p.as_ptr());
     let exiting = c_p.state().read_acqb().intersects(psflg::EXITING);
@@ -735,30 +733,31 @@ fn handle_halting_unblocked_halt(flags: u32) -> ! {
 
 fn nif_open_error(process: *mut Process, path: &[u8], error: arinsal_nif::NifError) -> Term {
     let message = match error {
-        arinsal_nif::NifError::Link(detail) => {
-            let text = if detail
-                .as_bytes()
-                .windows(path.len())
-                .any(|window| window == path)
-            {
-                format!("Failed to load NIF library: '{detail}'")
+        arinsal_nif::NifError::Link(error) => {
+            let detail = error.text().expect("dlopen diagnostic").to_bytes();
+            let slogan = b"Failed to load NIF library";
+            let text = if path.is_empty() || detail.windows(path.len()).any(|part| part == path) {
+                [slogan.as_slice(), b": '", detail, b"'"].concat()
             } else {
-                format!(
-                    "Failed to load NIF library {}: '{detail}'",
-                    String::from_utf8_lossy(path)
-                )
+                [slogan.as_slice(), b" ", path, b": '", detail, b"'"].concat()
             };
-            return load_nif_error(process, "load_failed", &text);
+            return load_nif_error(process, "load_failed", text);
         }
-        arinsal_nif::NifError::MissingInit(detail) => {
-            format!("Failed to find library init function: '{detail}'")
+        arinsal_nif::NifError::MissingInit(error) => {
+            let detail = error.text().expect("dlsym diagnostic").to_bytes();
+            let text = [
+                b"Failed to find library init function: '".as_slice(),
+                detail,
+                b"'",
+            ];
+            return load_nif_error(process, "bad_lib", text.concat());
         }
         arinsal_nif::NifError::BadLibrary(detail) => detail,
         arinsal_nif::NifError::LoadRejected(code) => {
             return load_nif_error(
                 process,
                 "load",
-                &format!("Library load-call unsuccessful ({code})."),
+                format!("Library load-call unsuccessful ({code})."),
             );
         }
         arinsal_nif::NifError::UpgradeUnsupported => {
@@ -772,7 +771,7 @@ fn nif_open_error(process: *mut Process, path: &[u8], error: arinsal_nif::NifErr
             return load_nif_error(
                 process,
                 "upgrade",
-                &format!("Library upgrade-call unsuccessful ({code})."),
+                format!("Library upgrade-call unsuccessful ({code})."),
             );
         }
     };
@@ -1105,25 +1104,24 @@ fn is_static_nif_module(module: &str) -> Option<&'static ErtsStaticNif> {
 fn load_dynamic(
     process: *mut Process,
     instances: (&ModuleInstance, Option<&ModuleInstance>),
-    (caller, mod_atom): (&str, Term),
+    (caller, module): (&str, &'static Module),
     path: &[u8],
     info: Term,
 ) -> Term {
-    let file = Path::new(OsStr::from_bytes(path));
-    let handle = match arinsal_nif::erts_sys_ddll_open(file) {
+    let mut handle = match arinsal_nif::open_nif_library(path) {
         Ok(handle) => handle,
         Err(error) => return nif_open_error(process, path, error),
     };
-    let init_func = match handle.erts_sys_ddll_load_nif_init() {
+    let init_func = match handle.load_nif_init() {
         Ok(init_func) => init_func,
         Err(error) => return nif_open_error(process, path, error),
     };
-    erts_add_taint(mod_atom);
-    let image = match init_func.erts_sys_ddll_call_nif_init(caller) {
+    erts_add_taint(Term::atom(module.module));
+    let image = match init_func.call_nif_init(caller) {
         Ok(image) => image,
         Err(error) => return nif_open_error(process, path, error),
     };
-    load_image(process, instances, caller, path, image, info)
+    load_image(process, instances, (caller, module), path, image, info)
 }
 
 /// Binds the library `image` to the calling module instance.
@@ -1132,7 +1130,7 @@ fn load_dynamic(
 fn load_image(
     process: *mut Process,
     (instance, previous): (&ModuleInstance, Option<&ModuleInstance>),
-    caller: &str,
+    (caller, module): (&str, &'static Module),
     path: &[u8],
     image: arinsal_nif::NifImage,
     info: Term,
@@ -1141,7 +1139,7 @@ fn load_image(
     // The library resolves `enif_schedule_nif` from this binary's dynamic symbols.
     std::hint::black_box(enif_schedule_nif as *const () as usize);
     let lib = raw::create_lib(ModuleNif {
-        library: image.create_lib(),
+        library: image.create_lib(std::ptr::from_ref(module).cast()),
         finish: raw::NifLoadFinish::new(),
         barrier: crate::code_ix::ErtsCodeBarrier::new(),
         mi_copy: instance.copy(),
@@ -1182,7 +1180,6 @@ pub(crate) fn erts_load_nif(process: *mut Process, i: usize, path: Term, info: T
     if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
         bytes.truncate(end);
     }
-    bytes.extend(b".so");
     // The caller's code (and its native version) may have been loaded by another scheduler.
     // Port of erts/emulator/beam/erl_nif.c:4744-4772 (erts_load_nif), OTP-29.1.1: the library
     // binds to the module whose code called load_nif (`erts_find_function_from_pc`); a pending
@@ -1190,18 +1187,20 @@ pub(crate) fn erts_load_nif(process: *mut Process, i: usize, path: Term, info: T
     let pc = i;
     let function = crate::beam_ranges::erts_find_function_from_pc(pc)
         .expect("load_nif instruction is in a loaded function");
-    let function_module = crate::native_bridge::mfa_names(function).0;
+    let caller = crate::native_bridge::mfa_names(function).0;
     let ix = erts_active_code_ix();
-    let entry = crate::module::erts_get_module(function_module, ix)
+    let entry_atom = function
+        .module
+        .as_atom()
+        .expect("load_nif caller module atom");
+    let entry = crate::module::erts_get_module(&entry_atom, ix)
         .expect("load_nif caller is in the active code index");
-    let caller = function_module.to_owned();
-    let mod_atom = function.module;
     let old = entry.old();
     if old.is_some_and(|old| old.contains_code(pc)) {
         return load_nif_error(
             process,
             "old_code",
-            &format!("Calling load_nif from old module '{caller}' not allowed"),
+            format!("Calling load_nif from old module '{caller}' not allowed"),
         );
     }
     // Port of erts/emulator/beam/erl_nif.c:4758-4772 (erts_load_nif), OTP-29.1.1: `prev_mi` is
@@ -1223,20 +1222,21 @@ pub(crate) fn erts_load_nif(process: *mut Process, i: usize, path: Term, info: T
     }
     // Port of erts/emulator/beam/erl_nif.c:4751-4757 (erts_load_nif: `entry = sne->entry;
     // is_static = 1`), OTP-29.1.1: a static library skips only the dlopen.
-    if let Some(sne) = is_static_nif_module(&caller) {
-        let image = match arinsal_nif::static_nif_image((sne.nif_init)(), &caller) {
+    if let Some(sne) = is_static_nif_module(caller) {
+        let image = match arinsal_nif::static_nif_image((sne.nif_init)(), caller) {
             Ok(image) => image,
             Err(error) => return nif_open_error(process, &bytes, error),
         };
-        return load_image(process, (instance, previous), &caller, &bytes, image, info);
+        return load_image(
+            process,
+            (instance, previous),
+            (caller, entry),
+            &bytes,
+            image,
+            info,
+        );
     }
-    load_dynamic(
-        process,
-        (instance, previous),
-        (&caller, mod_atom),
-        &bytes,
-        info,
-    )
+    load_dynamic(process, (instance, previous), (caller, entry), &bytes, info)
 }
 
 /// `erts_nif_taints(p)`: `system_info(taints)`, the tainting modules oldest first.

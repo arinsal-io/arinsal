@@ -126,23 +126,21 @@ extern "Rust" fn erts_current_alloc_origin(code_atags: bool, default_id: u32) ->
         // SAFETY: each non-null `current_nif` / `current_port` / `current_process` pointer is set
         // on this scheduler thread only while the pointed-to `ErlNifEnv`/`ErtsModuleNif`,
         // `Port`/`erts_driver_t`, or `Process` is live, and cleared before it can be freed or
-        // moved.
+        // moved. A loaded library points to a published module table entry, whose atom is
+        // immutable across code-index changes.
         unsafe {
             let current_nif = esdp.current_nif.get();
             if !current_nif.is_null() {
-                let mod_nif = (*current_nif).mod_nif;
-                if !mod_nif.is_null() {
-                    let mod_atom = (*mod_nif).module_atom.load(Ordering::Relaxed);
-                    if mod_atom != arinsal_erts_process::ERTS_NIF_MOD_UNLOADED {
-                        id = mod_atom;
-                    }
+                let lib = &*arinsal_nif::ErlNifEnv::module(current_nif);
+                let module = lib.erts_nif_get_module().cast::<crate::module::Module>();
+                if let Some(module) = module.as_ref() {
+                    id = module.module.0;
                 }
             }
             let current_port = esdp.current_port.get();
             if !current_port.is_null() {
-                let port = &*current_port;
-                id = (*port.drv_ptr).name_atom;
-                term = port.id.load(Ordering::Relaxed);
+                id = (*current_port).driver.name_atom().0;
+                term = (*current_port).common.id.load(Ordering::Relaxed);
             } else {
                 let current_process = esdp.current_process.get();
                 if !current_process.is_null() {
@@ -169,10 +167,8 @@ const _: arinsal_erts_process::raw::emulator::ErtsCurrentAllocOriginFn = erts_cu
 #[cfg(test)]
 mod tests {
     use super::erts_current_alloc_origin;
-    use arinsal_erts_process::{
-        ERTS_NIF_MOD_UNLOADED, ErtsDriverHead, ErtsNifEnvHead, ErtsNifModHead, ErtsPortHead,
-    };
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::ptr;
+    use std::sync::atomic::Ordering;
 
     const AM_SYSTEM: u32 = 7;
 
@@ -190,19 +186,35 @@ mod tests {
         process.heap.abi.i = arinsal_term::ErtsCodePtr::from_addr(fake_cp as usize);
         let current_process = std::ptr::from_mut::<crate::Process>(&mut process);
         let fake_port_id: u64 = (2u64 << 4) | 7;
-        let fake_drv = ErtsDriverHead { name_atom: 42 };
-        let fake_port = ErtsPortHead {
-            id: AtomicU64::new(fake_port_id),
-            refc: std::sync::atomic::AtomicUsize::new(0),
-            timer: AtomicU64::new(0),
-            u_and_tracee: [0; 7],
-            drv_ptr: &raw const fake_drv,
-        };
-        let fake_nif_mod = ErtsNifModHead {
-            module_atom: AtomicU32::new(99),
-        };
-        let fake_nif_env = ErtsNifEnvHead {
-            mod_nif: &raw const fake_nif_mod,
+        let driver = crate::drv::io::fd_driver();
+        // create_port's block for a port-locked driver without a busy port queue.
+        let size = crate::drv::ports::raw::PORT_SIZE
+            + crate::drv::ports::raw::PORT_MTX_SIZE
+            + b"fd\0".len();
+        let block = crate::drv::ports::raw::PortBlock::alloc_fnf(size).expect("port allocation");
+        let port = crate::drv::ports::raw::NewPort::init(
+            block,
+            0,
+            None,
+            b"fd",
+            driver,
+            crate::Pid::from_pixdata(1),
+        );
+        let port_ptr = port.as_ptr();
+        // SAFETY: the test owns this unpublished port and there are no scheduler threads.
+        unsafe { (*port_ptr).common.id.store(fake_port_id, Ordering::Relaxed) };
+        let atom = arinsal_term::global_atoms().intern("zlib").unwrap();
+        let module = crate::module::erts_put_module(atom);
+        let image =
+            arinsal_nif::static_nif_image(arinsal_nif_zlib::zlib_nif_init(), "zlib").unwrap();
+        let lib = image.create_lib(ptr::from_ref(module).cast());
+        // SAFETY: this test owns the unpublished process, module reference and NIF environment.
+        let mut env = unsafe {
+            arinsal_nif::ErlNifEnv::from_process(
+                current_process.cast(),
+                &raw const lib,
+                ptr::null(),
+            )
         };
 
         // A thread without scheduler data: `am_system`, THE_NON_VALUE.
@@ -215,22 +227,23 @@ mod tests {
             erts_current_alloc_origin(false, AM_SYSTEM),
             (AM_SYSTEM, fake_pid)
         );
-        esdp.current_nif.set(&raw const fake_nif_env);
-        assert_eq!(erts_current_alloc_origin(false, AM_SYSTEM), (99, fake_pid));
-        fake_nif_mod
-            .module_atom
-            .store(ERTS_NIF_MOD_UNLOADED, Ordering::Relaxed);
+        esdp.current_nif.set(&raw mut env);
+        assert_eq!(
+            erts_current_alloc_origin(false, AM_SYSTEM),
+            (atom.0, fake_pid)
+        );
+        esdp.current_port.set(port_ptr.cast_const());
+        assert_eq!(
+            erts_current_alloc_origin(false, AM_SYSTEM),
+            (driver.name_atom().0, fake_port_id)
+        );
+        esdp.current_port.set(std::ptr::null());
+        port.free_unpublished();
+        lib.clear_module();
         assert_eq!(
             erts_current_alloc_origin(false, AM_SYSTEM),
             (AM_SYSTEM, fake_pid)
         );
-        fake_nif_mod.module_atom.store(99, Ordering::Relaxed);
-        esdp.current_port.set(&raw const fake_port);
-        assert_eq!(
-            erts_current_alloc_origin(false, AM_SYSTEM),
-            (42, fake_port_id)
-        );
-        esdp.current_port.set(std::ptr::null());
         esdp.current_nif.set(std::ptr::null());
         assert_eq!(
             erts_current_alloc_origin(true, AM_SYSTEM),

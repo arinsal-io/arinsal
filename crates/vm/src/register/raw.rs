@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 static PROCESS_REG: InitOnceStatic<RegisterHash> = InitOnceStatic::new();
 static REGTAB_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 
-struct RegisterHash(UnsafeCell<Hash>);
+struct RegisterHash(UnsafeCell<Hash<RegHashFunctions>>);
 
 // SAFETY: all registry access holds REGTAB_RWMTX.
 unsafe impl Sync for RegisterHash {}
@@ -35,6 +35,7 @@ pub(crate) fn init_register_table() {
         ErtsAlcType::REG_TABLE,
         "process_reg",
         10,
+        RegHashFunctions,
     ))));
 }
 
@@ -42,7 +43,7 @@ fn regtab_rwmtx() -> Pin<&'static ErtsRwMtx> {
     REGTAB_RWMTX.get()
 }
 
-fn process_reg() -> *mut Hash {
+fn process_reg() -> *mut Hash<RegHashFunctions> {
     PROCESS_REG.get().0.get()
 }
 
@@ -121,14 +122,14 @@ pub(crate) fn erts_whereis_process(
 }
 
 impl RegReadLock {
-    fn hash(&self) -> &Hash {
+    fn hash(&self) -> &Hash<RegHashFunctions> {
         let Self(_held) = self;
         // SAFETY: a writer cannot access process_reg while this read guard is live.
         unsafe { &*process_reg() }
     }
 
     pub(super) fn get(&self, name: Atom) -> Option<&RegProc> {
-        self.hash().get(&RegHashFunctions, &RegTemplate::key(name))
+        self.hash().get(&RegTemplate::key(name))
     }
 
     pub(super) fn count(&self) -> usize {
@@ -141,24 +142,24 @@ impl RegReadLock {
 }
 
 impl RegWriteLock {
-    fn hash(&self) -> &Hash {
+    fn hash(&self) -> &Hash<RegHashFunctions> {
         let Self(_held) = self;
         // SAFETY: this guard excludes all other access to process_reg.
         unsafe { &*process_reg() }
     }
 
-    fn hash_mut(&mut self) -> &mut Hash {
+    fn hash_mut(&mut self) -> &mut Hash<RegHashFunctions> {
         let Self(_held) = self;
         // SAFETY: this guard excludes all other access to process_reg.
         unsafe { &mut *process_reg() }
     }
 
     pub(super) fn get(&self, name: Atom) -> Option<&RegProc> {
-        self.hash().get(&RegHashFunctions, &RegTemplate::key(name))
+        self.hash().get(&RegTemplate::key(name))
     }
 
     pub(super) fn put(&mut self, template: &RegTemplate) -> &RegProc {
-        let entry = self.hash_mut().put(&RegHashFunctions, template);
+        let entry = self.hash_mut().put(template);
         // SAFETY: hash_put linked this entry and the write lock prevents its deletion.
         unsafe { &*entry }
     }
@@ -166,7 +167,7 @@ impl RegWriteLock {
     pub(super) fn erase(&mut self, name: Atom) {
         let entry = self.get(name).expect("registered entry");
         let obj = ptr::from_ref(entry).cast_mut();
-        self.hash_mut().erase(&RegHashFunctions, obj);
+        self.hash_mut().erase(obj);
     }
 
     // Port of register.c (erts_unregister_name, port arm), OTP-29.1.1.

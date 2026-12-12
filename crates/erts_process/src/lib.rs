@@ -28,53 +28,7 @@ pub use aux_work::{
     erts_alloc_ensure_handle_delayed_dealloc_call, erts_alloc_notify_delayed_dealloc,
 };
 
-use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Duration;
-
-/// Sentinel stored in [`ErtsNifModHead::module_atom`] once the owning module has been unloaded
-/// (`erts_nif_get_module(env->mod_nif) == NULL`).
-// Port of erts/emulator/beam/erl_alloc_util.c:824-830 (`set_alloc_tag`), OTP-29.1.1.
-pub const ERTS_NIF_MOD_UNLOADED: u32 = u32::MAX;
-
-/// `struct erl_module_nif` prefix read by `set_alloc_tag` (`erts_nif_get_module(mod_nif)->module`).
-// Port of erts/emulator/beam/erl_nif.c (`struct erl_module_nif`), OTP-29.1.1.
-#[repr(C)]
-pub struct ErtsNifModHead {
-    /// Atom index of the owning module, or [`ERTS_NIF_MOD_UNLOADED`] after unload.
-    pub module_atom: AtomicU32,
-}
-
-/// `struct enif_environment_t` prefix read by `set_alloc_tag` (`env->mod_nif`).
-// Port of erts/emulator/beam/global.h (`struct enif_environment_t`), OTP-29.1.1.
-#[repr(C)]
-pub struct ErtsNifEnvHead {
-    /// `env->mod_nif`.
-    pub mod_nif: *const ErtsNifModHead,
-}
-
-/// `erts_driver_t` prefix read by `set_alloc_tag` (`p->drv_ptr->name_atom`).
-// Port of erts/emulator/beam/global.h (`erts_driver_t`), OTP-29.1.1.
-#[repr(C)]
-pub struct ErtsDriverHead {
-    /// Atom index of `drv->name_atom`.
-    pub name_atom: u32,
-}
-
-/// `Port` prefix read by `set_alloc_tag` (`p->common.id`, `p->drv_ptr`).
-// Port of erts/emulator/beam/erl_port.h (`struct _erl_drv_port`), OTP-29.1.1.
-#[repr(C)]
-pub struct ErtsPortHead {
-    /// `prt->common.id`: tagged internal port term.
-    pub id: AtomicU64,
-    /// `prt->common.refc`.
-    pub refc: std::sync::atomic::AtomicUsize,
-    /// `prt->common.timer`.
-    pub timer: AtomicU64,
-    /// `prt->common.u` and `prt->common.tracee`, which this head never reads.
-    pub u_and_tracee: [u64; 7],
-    /// `prt->drv_ptr`: pointer to the port's `erts_driver_t`.
-    pub drv_ptr: *const ErtsDriverHead,
-}
 
 /// `ERTS_CONTEXT_REDS`.
 pub const CONTEXT_REDS_SYS: u32 = 4000;

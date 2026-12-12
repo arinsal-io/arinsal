@@ -185,14 +185,14 @@ fn access_bif_timer(
         return result;
     }
     // Schedule the access for execution on the remote scheduler.
-    let mut request = BifTimerRequest {
+    let mut request = raw::BifTimerRequest::new(raw::ErtsBifTimerRequest {
         pid: p.proc_ptr().pid(),
         trefn,
         rrefn: [0; 3],
         flags: (u32::from(asynchronous) * BTM_REQ_FLG_ASYNC)
             | (u32::from(cancel) * BTM_REQ_FLG_CANCEL)
             | (u32::from(info) * BTM_REQ_FLG_INFO),
-    };
+    });
     let result = if asynchronous {
         Term::atom(atoms::OK)
     } else {
@@ -201,14 +201,16 @@ fn access_bif_timer(
             crate::natives::erl_bif_unique::erts_sched_make_ref_in_buffer(esdp, p)
         })
         .expect("BIF timer runs on a normal scheduler");
-        request.rrefn = rref
-            .local_ref_numbers()
-            .expect("erts_sched_make_ref_in_buffer returns an ordinary local reference");
+        request.set_reply_ref(
+            rref.local_ref_numbers()
+                .expect("erts_sched_make_ref_in_buffer returns an ordinary local reference"),
+        );
         // erts_msgq_set_save_end: no message with `rref` can be in the queue yet.
         p.msgq_set_save_end();
         erts_bif_prep_trap_ret(p, crate::natives::bif::await_result_export(), &[rref])
     };
-    crate::misc_aux_work::schedule_owned(sid, move || bif_timer_access_request(request));
+    // Port of erts/emulator/beam/erl_hl_timer.c:2326 (access_bif_timer), OTP-29.1.1.
+    request.schedule(sid);
     result
 }
 
@@ -309,37 +311,6 @@ fn try_access_sched_remote_btm(
 const BTM_REQ_FLG_ASYNC: u32 = 1 << 0;
 const BTM_REQ_FLG_CANCEL: u32 = 1 << 1;
 const BTM_REQ_FLG_INFO: u32 = 1 << 2;
-
-/// `ErtsBifTimerRequest`.
-// Port of erts/emulator/beam/erl_hl_timer.c (ErtsBifTimerRequest), OTP-29.1.1.
-#[repr(C)]
-struct BifTimerRequest {
-    pid: Pid,
-    trefn: [u32; 3],
-    /// The reference the synchronous caller waits for.
-    rrefn: [u32; 3],
-    flags: u32,
-}
-
-/// `bif_timer_access_request`: the owning scheduler accesses its timer and answers the
-/// caller, if it still exists.
-// Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_access_request), OTP-29.1.1.
-fn bif_timer_access_request(request: BifTimerRequest) {
-    crate::erts_get_scheduler_data(|esdp| {
-        access_sched_local_btm(
-            esdp,
-            None,
-            request.pid,
-            None,
-            request.trefn,
-            request.rrefn,
-            request.flags & BTM_REQ_FLG_ASYNC != 0,
-            request.flags & BTM_REQ_FLG_CANCEL != 0,
-            request.flags & BTM_REQ_FLG_INFO != 0,
-        );
-    })
-    .expect("a timer access request runs on a scheduler thread");
-}
 
 /// `ERTS_REF_THING_SIZE`.
 const REF_THING_SIZE: usize = 3;

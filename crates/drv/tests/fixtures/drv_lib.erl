@@ -32,6 +32,7 @@ run(Dir) ->
          {entries, entries(P)},
          {create_port, create_port(P)},
          {init_ack, init_ack(Dir)},
+         {init_ack_die, init_ack_die(Dir)},
          {qinfo, qinfo(P)},
          {lock, lock(P)}],
     [port_close(X) || X <- [P, PL, PLine, PLim]],
@@ -178,6 +179,27 @@ init_ack(Dir) ->
     Failed = (catch open_port({spawn_driver, "lib_ack_drv fail"}, [])),
     FailedNorm = case Failed of {'EXIT', {R, _}} -> R; Other -> Other end,
     #{waited => Waited, is_port => IsPort, echo => Echo, failed => FailedNorm, msgs => drain()}.
+
+%% The driver fails before erl_drv_init_ack: what open_port returns and the exit the
+%% trapping opener sees.
+init_ack_die(Dir) ->
+    ok = erl_ddll:load(Dir, "lib_ack_drv"),
+    [{Mode, ack_die(Mode)} || Mode <- [die_atom, die_code, die_eof, die_exit, die_posix]].
+
+ack_die(Mode) ->
+    Self = self(),
+    Pid = spawn(fun() ->
+                        process_flag(trap_exit, true),
+                        Cmd = "lib_ack_drv " ++ atom_to_list(Mode),
+                        Opened = (catch open_port({spawn_driver, Cmd}, [])),
+                        Exit = receive
+                                   {'EXIT', Opened, Reason} -> {exit, Reason}
+                               after 1000 -> no_exit
+                               end,
+                        Info = is_port(Opened) andalso erlang:port_info(Opened),
+                        Self ! {self(), {is_port(Opened), Exit, Info, drain()}}
+                end),
+    receive {Pid, Result} -> Result after 5000 -> open_port_hangs end.
 
 qinfo(P) ->
     [{queue_size, QS}] = [erlang:port_info(P, queue_size)],

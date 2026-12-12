@@ -9,7 +9,7 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{AtomEncoding, AtomError, ErtsCodePtr, Term, TermBuilder, atoms, global_atoms};
 
 fn encoding(term: Term) -> Option<AtomEncoding> {
-    let name = term.as_atom().and_then(|atom| global_atoms().text(atom))?;
+    let name = term.as_atom().map(|atom| global_atoms().text(atom))?;
     match name {
         "utf8" | "unicode" => Some(AtomEncoding::Utf8),
         "latin1" => Some(AtomEncoding::Latin1),
@@ -31,10 +31,10 @@ pub(crate) extern "C" fn atom_to_binary_2(
     };
     let table = global_atoms();
     if encoding == AtomEncoding::Utf8 {
-        return table.utf8_literal(atom).unwrap_or_else(|| bif_badarg(c_p));
+        return table.utf8_literal(atom);
     }
     match table.latin1_is_stored(atom) {
-        Some(true) => table.utf8_literal(atom).unwrap_or_else(|| bif_badarg(c_p)),
+        Some(true) => table.utf8_literal(atom),
         Some(false) => {
             let Some(bytes) = table.latin1_bytes(atom) else {
                 return bif_badarg(c_p);

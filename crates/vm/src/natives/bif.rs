@@ -391,7 +391,7 @@ fn monitor_process_other(
     }
     // `is_external_pid` of another node: the distribution.
     if let Some(dep) = crate::dist::monitor_dist_entry(target) {
-        return crate::dist::monitor_remote(p, target, add_oflags, tag, dep);
+        return crate::dist::monitor_remote(p, target, add_oflags, tag, &dep);
     }
     // `is_tuple(target)`: `{Name, Node}`. A node other than `nonode@nohost` is badarg while this
     // node is not alive, before `erts_find_or_insert_dist_entry` can create its entry.
@@ -401,7 +401,7 @@ fn monitor_process_other(
         }
         let dep = crate::node_tables::find_or_insert_dist_entry(node);
         if !dep.is_this() {
-            return crate::dist::monitor_remote(p, target, add_oflags, tag, dep);
+            return crate::dist::monitor_remote(p, target, add_oflags, tag, &dep);
         }
         // This node: a local name.
         let pid = crate::register::whereis_proc(Some(p.process()), name);
@@ -1214,9 +1214,15 @@ fn do_send(
                 return SEND_BADARG;
             };
             let dep = node_tables::find_dist_entry(node);
-            if !dep.as_ref().is_some_and(node_tables::DistEntryRef::is_this) {
-                let dep = dep.unwrap_or_else(|| node_tables::find_or_insert_dist_entry(node));
-                return remote_send(p, &dep, Term::atom(name), to, msg, return_term, opts, ctxp);
+            if !dep.is_some_and(node_tables::DistEntryPtr::is_this) {
+                let inserted;
+                let dep = if let Some(dep) = dep.as_deref() {
+                    dep
+                } else {
+                    inserted = node_tables::find_or_insert_dist_entry(node);
+                    &inserted
+                };
+                return remote_send(p, dep, Term::atom(name), to, msg, return_term, opts, ctxp);
             }
             if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
                 trace::trace_send(p.as_ptr(), to, msg);
@@ -1364,7 +1370,7 @@ fn do_send(
 #[allow(clippy::too_many_arguments)]
 fn remote_send(
     p: &mut crate::CP<'_>,
-    dep: &crate::node_tables::DistEntryRef,
+    dep: &crate::node_tables::DistEntry,
     remote: Term,
     full_to: Term,
     msg: Term,
@@ -1402,6 +1408,9 @@ fn remote_send(
                 DsigSendRes::Yield => SEND_YIELD_RETURN,
                 DsigSendRes::Continue => {
                     p.set_gc_enabled(false);
+                    if remote.is_atom() {
+                        ctx.ref_dist_entry();
+                    }
                     *ctxp = crate::dist::erts_dsend_export_trap_context(p, &mut ctx);
                     SEND_YIELD_CONTINUE
                 }
@@ -1541,7 +1550,7 @@ pub(crate) fn erts_link_opts(opts: Term) -> Option<bool> {
 /// pid and port arms.
 enum External {
     /// `is_external_pid` (or ref) of another node: the distribution.
-    Remote(crate::node_tables::DistEntryRef),
+    Remote(crate::node_tables::DistEntryPtr),
     /// An id of an old incarnation of this node (`dep == erts_this_dist_entry`).
     ThisNode,
     /// Not an id of this kind.
@@ -1986,7 +1995,7 @@ fn send_exit_signal_bif(
             && id == Term::from(me)
             && (reason == Term::atom(atoms::KILL) || !p.process().trap_exit());
         crate::process::erts_proc_sig_send_exit(
-            Some(p),
+            Some(p.proc_ptr()),
             me.into(),
             id,
             reason,
@@ -2418,7 +2427,7 @@ pub(crate) extern "C" fn atom_to_list_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = bif_args::<1>(reg);
-    let Some(name) = term.as_atom().and_then(|atom| global_atoms().text(atom)) else {
+    let Some(name) = term.as_atom().map(|atom| global_atoms().text(atom)) else {
         return bif_badarg(c_p);
     };
     let count = name.chars().count();

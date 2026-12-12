@@ -1416,7 +1416,7 @@ fn exit_free(
 ) {
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
     if process_flags_word(c_p).intersects(arinsal_term::pflags::F_USING_DDLL) {
-        crate::ddll::proc_dead(crate::erl_process::erts_scheduler(), &process);
+        crate::ddll::erts_ddll_proc_dead(process, crate::ERTS_PROC_LOCK_MAIN);
         set_process_flag(c_p, arinsal_term::pflags::F_USING_DDLL, false);
     }
     if process.registered_atom().is_some() {

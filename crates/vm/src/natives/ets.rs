@@ -3,7 +3,7 @@
 
 use crate::Process;
 pub(crate) use crate::db::TableReadGuard;
-use crate::db::{EtsError, Heir, TableWriteGuard};
+use crate::db::{EtsError, TableWriteGuard};
 use crate::{ERTS_PROC_LOCK_MAIN, Pid};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
@@ -139,34 +139,6 @@ pub(crate) fn db_error_freason(heap: &mut ProcessHeap, error: EtsError) -> u64 {
     }
 }
 
-/// Run `body` on the `ERTS_PSD_ETS_OWNED_TABLES` head of process `pid` (`c_p` or another
-/// one) with that process's ERTS_PROC_LOCK_STATUS held, and store the head back: the lock and
-/// slot erl_db.c save_owned_table / delete_owned_table / GET_OWNED_TABLE use. The table's
-/// intrusive owner links are protected by STATUS directly, as `DbTable.common.owned` is.
-// Port of erts/emulator/beam/erl_db.c:628-680 (save_owned_table, delete_owned_table:
-// erts_proc_lock(p, ERTS_PROC_LOCK_STATUS), erts_psd_get/erts_psd_set), OTP-29.1.1.
-pub(crate) fn with_owned_tables<R>(
-    owner: &crate::Process,
-    body: impl FnOnce(&mut Option<crate::db::DbTablePtr>) -> R,
-) -> R {
-    use crate::proc_create::raw::{
-        ERTS_PSD_ETS_OWNED_TABLES, erts_psd_get_word, erts_psd_set_word,
-    };
-    let _status = owner.lock_status();
-    let psd = owner
-        .erts_psd(ERTS_PSD_ETS_OWNED_TABLES)
-        .expect("VM processes have process-specific data");
-    let word = erts_psd_get_word(psd, ERTS_PSD_ETS_OWNED_TABLES);
-    let mut first = crate::raw::ets::owned_table_from_word(word);
-    let result = body(&mut first);
-    erts_psd_set_word(
-        psd,
-        ERTS_PSD_ETS_OWNED_TABLES,
-        first.map_or(0, |table| table.address()),
-    );
-    result
-}
-
 /// Release a slice of a deleted table, then unlink its owner entry on completion.
 // Port of erts/emulator/beam/erl_db.c (`free_table_continue`, `delete_owned_table`,
 // `table_dec_refc`, `schedule_free_dbtable`), OTP-29.1.1.
@@ -175,14 +147,11 @@ pub(crate) fn free_table_continue(
     deleting: &crate::db::DbTablePtr,
     reds: &mut isize,
 ) {
-    deleting.table().write().free_table_continue(reds);
+    deleting.table().db_free_table_continue(reds);
     if *reds < 0 {
         return;
     }
-    with_owned_tables(owner, |first| {
-        crate::db::Db::delete_owned_table(first, deleting.table())
-    })
-    .expect("a deleting ETS table stays linked until free_table_continue completes");
+    crate::db::Db::delete_owned_table(owner, deleting.table());
     deleting.table().table_dec_refc();
 }
 
@@ -201,7 +170,9 @@ pub(crate) fn with_current_fixed_tables<R>(
     result
 }
 
-/// Return the write guard when the exiting process still owns the table.
+/// Give the table of the exiting owner to its heir. `None`: done, the table is no longer
+/// mine and not locked anymore; `Some`: failed, the table is still mine (`LCK_WRITE`).
+/// The caller has checked that the heir is a pid other than its own.
 // Port of erts/emulator/beam/erl_db.c (give_away_to_heir), OTP-29.1.1.
 pub(crate) fn give_away_to_heir<'a>(
     c_p: crate::ProcPtr,
@@ -210,66 +181,69 @@ pub(crate) fn give_away_to_heir<'a>(
 ) -> Option<crate::db::TableWriteGuard<'a>> {
     use crate::erl_process::process_lock::ERTS_PROC_LOCK_BUSY;
 
-    let owner = c_p.pid().to_term().expect("ETS owner is local");
-    loop {
-        let Some(heir) = table.heir().filter(|heir| heir.pid != owner) else {
-            return Some(table);
-        };
-        let to = Pid::from_term(heir.pid).expect("ETS heir is local");
-        let mut recipient = crate::erts_pid2proc_opt(
-            Some(c_p),
-            ERTS_PROC_LOCK_MAIN,
-            to,
-            ERTS_PROC_LOCK_MAIN,
-            crate::ERTS_P2P_FLG_TRY_LOCK,
-        );
-        if recipient == Some(ERTS_PROC_LOCK_BUSY) {
-            drop(table);
-            recipient =
-                crate::erts_pid2proc(Some(c_p), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN);
-            table = shared.write();
-            if table.owner() != owner {
-                if let Some(recipient) = recipient {
-                    recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-                }
-                return None;
-            }
-            if !table.heir().is_some_and(|current| current.pid == heir.pid) {
-                if let Some(recipient) = recipient {
-                    recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-                }
-                continue;
-            }
+    let me = c_p.pid().to_term().expect("ETS owner is local");
+    debug_assert_eq!(table.owner(), me);
+    debug_assert!(Pid::from_term(table.heir()).is_some());
+    debug_assert_ne!(table.heir(), me);
+    // `erts_pid2proc_opt`/`erts_pid2proc` of a term that is not an internal pid is NULL.
+    let pid2proc = |to_pid: Term, flags| {
+        Pid::from_term(to_pid).and_then(|to| {
+            crate::erts_pid2proc_opt(
+                Some(c_p),
+                ERTS_PROC_LOCK_MAIN,
+                to,
+                ERTS_PROC_LOCK_MAIN,
+                flags,
+            )
+        })
+    };
+    let to_proc = loop {
+        // retry:
+        let to_pid = table.heir();
+        let to_proc = pid2proc(to_pid, crate::ERTS_P2P_FLG_TRY_LOCK);
+        if to_proc != Some(ERTS_PROC_LOCK_BUSY) {
+            break to_proc;
         }
-
-        let Some(recipient) = recipient else {
-            return Some(table);
-        };
-        let heir = table
-            .heir()
-            .expect("table still names the heir whose pid was looked up");
-        let result = transfer_to_heir(&c_p, &recipient, shared, table, heir);
-        recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-        return result;
-    }
-}
-
-// Port of erts/emulator/beam/erl_db.c (give_away_to_heir), OTP-29.1.1.
-fn transfer_to_heir<'a>(
-    c_p: &crate::Process,
-    recipient: &crate::ProcRef,
-    shared: &'a crate::db::DbTable,
-    mut table: crate::db::TableWriteGuard<'a>,
-    heir: Heir,
-) -> Option<crate::db::TableWriteGuard<'a>> {
-    if recipient.started_interval() != heir.started_interval {
+        drop(table);
+        let to_proc = pid2proc(to_pid, 0);
+        table = shared.write();
+        if table.owner() != me {
+            if let Some(to_proc) = to_proc {
+                to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+            }
+            // Ok, someone already gave my table away.
+            return None;
+        }
+        if table.heir() != to_pid {
+            // Someone changed the heir.
+            if let Some(to_proc) = to_proc {
+                to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+            }
+            if to_pid == me || to_pid == Term::atom(arinsal_term::atoms::NONE) {
+                // No real heir, table still mine.
+                return Some(table);
+            }
+            continue;
+        }
+        break to_proc;
+    };
+    let Some(to_proc) = to_proc else {
+        // Heir not alive, table still mine.
+        return Some(table);
+    };
+    if to_proc.started_interval() != table.heir_started_interval() {
+        to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+        // Heir dead and pid reused, table still mine.
         return Some(table);
     }
-    transfer_owned_table_locked(c_p, recipient, shared, &mut table, heir.pid);
+    let to_pid = table.heir();
+    transfer_owned_table_locked(&c_p, &to_proc, shared, &mut table, to_pid);
+    let heir_data = table.heir_data_term();
     drop(table);
-    if heir.transfer {
-        send_ets_transfer_message(c_p, recipient, ERTS_PROC_LOCK_MAIN, shared, heir.data);
+    if !heir_data.is_non_value() {
+        send_ets_transfer_message(&c_p, &to_proc, ERTS_PROC_LOCK_MAIN, shared, heir_data);
     }
+    to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
     None
 }
 
@@ -283,16 +257,10 @@ pub(crate) fn transfer_owned_table_locked(
     to_term: Term,
 ) {
     // db_lock -> source STATUS -> owner update -> target STATUS, with recipient MAIN held.
-    with_owned_tables(from, |first| {
-        crate::db::Db::delete_owned_table(first, table_lock)
-    })
-    .expect("the table is linked to its owner");
+    crate::db::Db::delete_owned_table(from, table_lock);
     to.set_using_db();
     table.set_owner(to_term);
-    with_owned_tables(to, |first| {
-        crate::db::Db::save_owned_table(first, table_lock)
-    })
-    .expect("the recipient can link the table");
+    crate::db::Db::save_owned_table(to, table_lock);
 }
 
 pub(crate) use crate::db::TableGuard;

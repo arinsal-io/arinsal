@@ -280,7 +280,7 @@ fn erts_print_nif_taints(to: &mut LayeredWriter) {
         erts_printf_buf(to, delim);
         let name = module_atom
             .as_atom()
-            .and_then(|atom| arinsal_term::global_atoms().text(atom))
+            .map(|atom| arinsal_term::global_atoms().text(atom))
             .expect("taint entries are atoms");
         erts_printf_buf(to, name.as_bytes());
         delim = b",";
@@ -294,13 +294,12 @@ fn erts_print_nif_taints(to: &mut LayeredWriter) {
 fn dump_atoms(to: &mut LayeredWriter) {
     let atoms = arinsal_term::global_atoms();
     for ix in (0..atoms.len()).rev() {
+        // `if (erts_index_lookup(&erts_atom_table, i))` holds for every published index.
         let atom = arinsal_term::Atom(ix as u32);
-        if atoms.text(atom).is_some() {
-            erts_printf_buf(
-                to,
-                &crate::erl_printf::printf_t(arinsal_term::Term::atom(atom), -1),
-            );
-            erts_printf_buf(to, b"\n");
-        }
+        erts_printf_buf(
+            to,
+            &crate::erl_printf::printf_t(arinsal_term::Term::atom(atom), -1),
+        );
+        erts_printf_buf(to, b"\n");
     }
 }

@@ -33,21 +33,42 @@ struct MagicRefTmpl {
     entry: Option<NonNull<u8>>,
 }
 
-/// `nsched_mreft_hash`, `nsched_mreft_cmp`, `mreft_alloc` and `mreft_free`.
-struct NSchedMreftFunctions;
+/// `HashFunctions` of a magic reference table: `hash` and `cmp` are the pair
+/// `init_magic_ref_tables` sets for the table (`non_nsched_mreft_*` for table 0,
+/// `nsched_mreft_*` for the tables of the schedulers), then `mreft_alloc` and `mreft_free`.
+/// Entries are reached as their common prefix, `ErtsNSchedMagicRefTableEntry`, as the C
+/// functions take `void *`.
+struct MreftFunctions {
+    hash: fn(&MagicRefTmpl) -> HashValue,
+    cmp: fn(&MagicRefTmpl, &ErtsNSchedMagicRefTableEntry) -> bool,
+}
 
-impl HashFunctions for NSchedMreftFunctions {
+impl MreftFunctions {
+    /// Table 0: `non_nsched_mreft_hash`, `non_nsched_mreft_cmp`.
+    const NON_NSCHED: Self = Self {
+        hash: non_nsched_mreft_hash,
+        cmp: non_nsched_mreft_cmp,
+    };
+    /// Tables 1..=`erts_no_schedulers`: `nsched_mreft_hash`, `nsched_mreft_cmp`.
+    const NSCHED: Self = Self {
+        hash: nsched_mreft_hash,
+        cmp: nsched_mreft_cmp,
+    };
+}
+
+impl HashFunctions for MreftFunctions {
     type Entry = ErtsNSchedMagicRefTableEntry;
     type Template<'a> = MagicRefTmpl;
 
     fn hash(&self, tmpl: &MagicRefTmpl) -> HashValue {
-        tmpl.value
+        (self.hash)(tmpl)
     }
 
     fn cmp(&self, tmpl: &MagicRefTmpl, obj: &Self::Entry) -> bool {
-        tmpl.value == obj.value
+        (self.cmp)(tmpl, obj)
     }
 
+    // Port of erts/emulator/beam/erl_bif_unique.c (mreft_alloc), OTP-29.1.1.
     fn alloc(&self, tmpl: &MagicRefTmpl) -> *mut Self::Entry {
         // We allocate the element before hash_put() and pass it as template.
         tmpl.entry
@@ -56,35 +77,32 @@ impl HashFunctions for NSchedMreftFunctions {
             .cast()
     }
 
+    // Port of erts/emulator/beam/erl_bif_unique.c (mreft_free), OTP-29.1.1.
     fn free(&self, _obj: *mut Self::Entry) {
         // We free the element ourselves after hash_remove().
     }
 }
 
-/// `non_nsched_mreft_hash`, `non_nsched_mreft_cmp`, `mreft_alloc` and `mreft_free`.
-struct NonNSchedMreftFunctions;
+// Port of erts/emulator/beam/erl_bif_unique.c (nsched_mreft_hash), OTP-29.1.1.
+fn nsched_mreft_hash(tmpl: &MagicRefTmpl) -> HashValue {
+    tmpl.value
+}
 
-impl HashFunctions for NonNSchedMreftFunctions {
-    type Entry = ErtsMagicRefTableEntry;
-    type Template<'a> = MagicRefTmpl;
+// Port of erts/emulator/beam/erl_bif_unique.c (nsched_mreft_cmp), OTP-29.1.1.
+fn nsched_mreft_cmp(tmpl: &MagicRefTmpl, obj: &ErtsNSchedMagicRefTableEntry) -> bool {
+    tmpl.value == obj.value
+}
 
-    fn hash(&self, tmpl: &MagicRefTmpl) -> HashValue {
-        let h = u64::from(tmpl.thr_id).wrapping_mul(268_440_163);
-        h.wrapping_add(tmpl.value)
-    }
+// Port of erts/emulator/beam/erl_bif_unique.c (non_nsched_mreft_hash), OTP-29.1.1.
+fn non_nsched_mreft_hash(tmpl: &MagicRefTmpl) -> HashValue {
+    let h = u64::from(tmpl.thr_id).wrapping_mul(268_440_163);
+    h.wrapping_add(tmpl.value)
+}
 
-    fn cmp(&self, tmpl: &MagicRefTmpl, obj: &Self::Entry) -> bool {
-        tmpl.value == obj.value && tmpl.thr_id == obj.thr_id
-    }
-
-    fn alloc(&self, tmpl: &MagicRefTmpl) -> *mut Self::Entry {
-        tmpl.entry
-            .expect("hash_put of a preallocated entry")
-            .as_ptr()
-            .cast()
-    }
-
-    fn free(&self, _obj: *mut Self::Entry) {}
+// Port of erts/emulator/beam/erl_bif_unique.c (non_nsched_mreft_cmp), OTP-29.1.1.
+fn non_nsched_mreft_cmp(tmpl: &MagicRefTmpl, obj: &ErtsNSchedMagicRefTableEntry) -> bool {
+    let obj = raw::magic_ref_table_entry(obj);
+    tmpl.value == obj.value && tmpl.thr_id == obj.thr_id
 }
 
 /// `init_magic_ref_tables`, run once by `erts_bif_unique_init` from `erl_init`.
@@ -120,13 +138,9 @@ fn magic_ref_table(thr_id: u32) -> (&'static ErtsMagicRefTable, bool) {
     }
 }
 
-/// `hash_get` on the entry type `table0` selects: the magic binary of `tmpl`.
-fn hash_get_mb(hash: &Hash, table0: bool, tmpl: &MagicRefTmpl) -> Option<usize> {
-    if table0 {
-        hash.get(&NonNSchedMreftFunctions, tmpl).map(|tep| tep.mb)
-    } else {
-        hash.get(&NSchedMreftFunctions, tmpl).map(|tep| tep.mb)
-    }
+/// `hash_get(&tblp->hash, &tmpl)`: the magic binary of `tmpl`.
+fn hash_get_mb(hash: &Hash<MreftFunctions>, tmpl: &MagicRefTmpl) -> Option<usize> {
+    hash.get(tmpl).map(|tep| tep.mb)
 }
 
 /// `erts_magic_ref_lookup_bin__`: run `retain` on the block saved under `refn` while the read
@@ -140,9 +154,9 @@ pub fn erts_magic_ref_lookup_bin<R>(
         thr_id: ref_numbers_thr_id(refn),
         entry: None,
     };
-    let (tblp, table0) = magic_ref_table(tmpl.thr_id);
+    let (tblp, _) = magic_ref_table(tmpl.thr_id);
     let table = tblp.read();
-    hash_get_mb(table.hash, table0, &tmpl).and_then(retain)
+    hash_get_mb(table.hash, &tmpl).and_then(retain)
 }
 
 /// `erts_magic_ref_save_bin__`: make the reference numbers `refn` resolve to the magic binary
@@ -154,7 +168,7 @@ pub fn erts_magic_ref_save_bin(refn: [u32; 3], block: usize) {
         entry: None,
     };
     let (tblp, table0) = magic_ref_table(tmpl.thr_id);
-    let found = hash_get_mb(tblp.read().hash, table0, &tmpl).is_some();
+    let found = hash_get_mb(tblp.read().hash, &tmpl).is_some();
     if found {
         return;
     }
@@ -190,11 +204,7 @@ pub fn erts_magic_ref_save_bin(refn: [u32; 3], block: usize) {
     };
     let used_tep = {
         let table = tblp.write();
-        if table0 {
-            table.hash.put(&NonNSchedMreftFunctions, &tmpl).cast::<u8>()
-        } else {
-            table.hash.put(&NSchedMreftFunctions, &tmpl).cast::<u8>()
-        }
+        table.hash.put(&tmpl).cast::<u8>()
     };
     if used_tep != tep.as_ptr().cast::<u8>() {
         erts_free(ty, tep);
@@ -210,23 +220,13 @@ pub fn erts_magic_ref_remove_bin(refn: [u32; 3]) {
         entry: None,
     };
     let (tblp, table0) = magic_ref_table(tmpl.thr_id);
-    let found = hash_get_mb(tblp.read().hash, table0, &tmpl).is_some();
+    let found = hash_get_mb(tblp.read().hash, &tmpl).is_some();
     if !found {
         return;
     }
     let tep = {
         let table = tblp.write();
-        if table0 {
-            table
-                .hash
-                .remove(&NonNSchedMreftFunctions, &tmpl)
-                .map(NonNull::cast::<u8>)
-        } else {
-            table
-                .hash
-                .remove(&NSchedMreftFunctions, &tmpl)
-                .map(NonNull::cast::<u8>)
-        }
+        table.hash.remove(&tmpl).map(NonNull::cast::<u8>)
     }
     .expect("the entry found under the read lock is still saved");
     erts_free(

@@ -263,6 +263,17 @@ impl MagicRef {
         self.refc.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// `erts_refc_inc_if(&bin->intern.refc, 0, 0)` renews a pending table deletion.
+    // Port of erts/emulator/beam/sys.h (erts_refc_inc_if), OTP-29.1.1.
+    pub fn inc_refc_if_zero(&self) {
+        if self.refc.load(Ordering::Relaxed) == 0 {
+            // A racing lookup or retain can already have renewed it.
+            let _renewed = self
+                .refc
+                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
     /// `erts_refc_dectest(&bin->intern.refc, min)` as signed `erts_aint_t`, without freeing.
     // Port of erts/emulator/beam/erl_node_tables.c (de_refc_dec_read), OTP-29.1.1.
     pub fn dec_refc_read(&self) -> isize {

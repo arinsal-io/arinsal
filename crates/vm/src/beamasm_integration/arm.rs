@@ -381,9 +381,7 @@ pub(crate) fn compile(
     line_breakpoints: bool,
 ) -> Result<(), arinsal_beamops::LoadCodeError> {
     let ga = bga();
-    let module_name = global_atoms()
-        .text(state.beam.module_atom())
-        .unwrap_or_default();
+    let module_name = global_atoms().text(state.beam.module_atom());
     // Port of erts/emulator/beam/jit/asm_load.c:50-53 (beam_load_prepare_emit:
     // `erts_jit_asm_dump` names the listing `<module>.asm`), OTP-29.1.1.
     let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);

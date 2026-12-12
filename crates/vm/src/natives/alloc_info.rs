@@ -186,7 +186,7 @@ fn validate_request(
     }
     let mut names = Vec::new();
     arinsal_term::erl_term::for_each_list_term(allocators, |item| {
-        let name = item.as_atom().and_then(|atom| global_atoms().text(atom));
+        let name = item.as_atom().map(|atom| global_atoms().text(atom));
         let name = arinsal_alloc::typed::allocator_names()
             .iter()
             .copied()

@@ -18,6 +18,7 @@ use crate::natives::bif::bif_badarg;
 use crate::natives::bif::bif_trap_export;
 use crate::natives::bif::bump_all_reds;
 use crate::natives::bif::erts_bif_prep_trap;
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::erl_bits::with_aligned_bytes;
@@ -1476,57 +1477,101 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
 
 // ---- filename conversion --------------------------------------------------------------------
 
-fn valid_cp(cp: u32) -> bool {
-    cp <= 0x10ffff && !(0xd800..=0xdfff).contains(&cp)
-}
-
-/// `erts_native_filename_need` and the copy of `erts_convert_filename_to_native`: the bytes of a
-/// name given as a (deep) list of code points; `None` when it is not a valid name.
-// Port of erts/emulator/beam/erl_unicode.c (erts_native_filename_need), OTP-29.1.1.
-fn filename_list_bytes(root: Term, encoding: i32) -> Option<Vec<u8>> {
-    if root != Term::NIL && Cons::try_from(root).is_err() {
-        return None;
-    }
-    let mut result = Vec::new();
-    let mut stack = Vec::new();
+// Port of erts/emulator/beam/erl_unicode.c (erts_native_filename_need,
+// erts_native_filename_put), OTP-29.1.1.
+fn walk_filename_list(root: Term, encoding: i32, mut visit: impl FnMut(char)) -> Option<()> {
+    let mut default = [MaybeUninit::uninit(); 16];
+    let mut stack = ErtsEStack::new(&mut default);
     let mut current = root;
     loop {
         if current == Term::NIL {
-            match stack.pop() {
-                Some(next) => current = next,
-                None => break,
+            if stack.is_empty() {
+                return Some(());
             }
+            current = stack.pop();
             continue;
         }
-        let cell = Cons::try_from(current).ok()?;
-        let (head, tail) = cell.pair();
-        if head == Term::NIL {
-            current = tail;
-        } else if Cons::try_from(head).is_ok() {
+        let (head, tail) = Cons::try_from(current).ok()?.pair();
+        if Cons::try_from(head).is_ok() {
             stack.push(tail);
             current = head;
-        } else {
+            continue;
+        }
+        if head != Term::NIL {
             let cp = head.as_small().and_then(|n| u32::try_from(n).ok())?;
-            if cp == 0 || !valid_cp(cp) {
+            if cp == 0 {
                 return None;
             }
+            let ch = char::from_u32(cp)?;
             match encoding {
-                ERL_FILENAME_LATIN1 => result.push(u8::try_from(cp).ok()?),
-                ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => {
-                    let mut buffer = [0; 4];
-                    result.extend_from_slice(
-                        char::from_u32(cp)
-                            .expect("a valid code point")
-                            .encode_utf8(&mut buffer)
-                            .as_bytes(),
-                    );
-                }
+                ERL_FILENAME_LATIN1 if cp <= 255 => visit(ch),
+                ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => visit(ch),
                 _ => return None,
             }
-            current = tail;
         }
+        current = tail;
     }
-    Some(result)
+}
+
+// Port of erts/emulator/beam/erl_unicode.c (erts_native_filename_need), OTP-29.1.1.
+fn erts_native_filename_need(name: Term, encoding: i32) -> Option<usize> {
+    let mut need = 0;
+    walk_filename_list(name, encoding, |ch| {
+        need += if encoding == ERL_FILENAME_LATIN1 {
+            1
+        } else {
+            ch.len_utf8()
+        };
+    })?;
+    Some(need)
+}
+
+// Port of erts/emulator/beam/erl_unicode.c (erts_native_filename_put), OTP-29.1.1.
+fn erts_native_filename_put(name: Term, encoding: i32, mut output: &mut [MaybeUninit<u8>]) {
+    walk_filename_list(name, encoding, |ch| {
+        if encoding == ERL_FILENAME_LATIN1 {
+            output[0].write(ch as u8);
+            output = std::mem::take(&mut output).split_at_mut(1).1;
+        } else {
+            let mut bytes = [0; 4];
+            let encoded = ch.encode_utf8(&mut bytes).as_bytes();
+            let (dst, rest) = std::mem::take(&mut output).split_at_mut(encoded.len());
+            dst.write_copy_of_slice(encoded);
+            output = rest;
+        }
+    })
+    .expect("erts_native_filename_need validated the name");
+    debug_assert!(output.is_empty());
+}
+
+/// Convert a DDLL path (a native filename list or binary, including empty paths) and
+/// reserve extra bytes in the same allocation for the slash and driver name.
+// Port of erts/emulator/beam/erl_unicode.c (erts_convert_filename_to_encoding), OTP-29.1.1.
+pub(crate) fn erts_convert_filename_to_encoding(
+    name: Term,
+    allocation_type: ErtsAlcType,
+    extra: usize,
+) -> Option<raw::NativeFilename> {
+    if is_bitstring(name) {
+        return with_aligned_bytes(name, |bytes| {
+            raw::NativeFilename::from_binary(bytes, allocation_type, extra)
+        });
+    }
+    let encoding = erts_get_native_filename_encoding();
+    raw::NativeFilename::from_list(name, encoding, allocation_type, extra)
+}
+
+fn filename_list_bytes(name: Term, encoding: i32) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    walk_filename_list(name, encoding, |ch| {
+        if encoding == ERL_FILENAME_LATIN1 {
+            bytes.push(ch as u8);
+        } else {
+            let mut buffer = [0; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+        }
+    })?;
+    Some(bytes)
 }
 
 /// `erts_native_filename_need` and `erts_native_filename_put` in the runtime's native file name
@@ -1544,7 +1589,7 @@ pub(crate) fn native_filename_bytes(name: Term) -> Option<Vec<u8>> {
 // Port of erts/emulator/beam/erl_unicode.c:2222,2400 (erts_native_filename_need,
 // erts_native_filename_put: is_atom), OTP-29.1.1.
 pub(crate) fn native_atom_bytes(atom: arinsal_term::Atom) -> Option<Vec<u8>> {
-    let text = arinsal_term::global_atoms().text(atom)?;
+    let text = arinsal_term::global_atoms().text(atom);
     if text.contains('\0') {
         return None;
     }

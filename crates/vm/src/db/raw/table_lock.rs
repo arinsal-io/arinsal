@@ -92,6 +92,21 @@ impl DbTable {
         f(&view)
     }
 
+    /// Exclusive backend access before publication or after `DB_DELETE` revokes access.
+    // Port of erts/emulator/beam/erl_db.c (ets_new_2, free_table_continue), OTP-29.1.1.
+    pub(in crate::db) fn with_exclusive_access<R>(
+        &self,
+        f: impl FnOnce(&mut TableWriteGuard<'_>) -> R,
+    ) -> R {
+        let mut view = ManuallyDrop::new(TableWriteGuard {
+            table: ManuallyDrop::new(TableReadGuard {
+                table: self,
+                on_locking_thread: PhantomData,
+            }),
+        });
+        f(&mut view)
+    }
+
     /// Take the exclusive table lock.
     #[inline]
     pub fn write(&self) -> TableWriteGuard<'_> {
@@ -187,8 +202,8 @@ impl<'a> TableWriteGuard<'a> {
             self.db_table().is_hash_table(),
             "db_hash method on a hash table"
         );
-        // SAFETY: the exclusive guard is the only access to the backend member, and `&mut self`
-        // keeps every shared view of this guard dead while the result lives.
+        // SAFETY: the write lock or the table's lifecycle gives this guard exclusive access.
+        // `&mut self` excludes every shared view of this guard while the result lives.
         unsafe { &mut *self.table.table.hash_ptr() }
     }
 

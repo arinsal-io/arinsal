@@ -115,7 +115,7 @@ pub(crate) fn erl_sys_late_init_sigpipe() {
 
 /// Port of `erts_set_signal` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
 pub(crate) fn erts_set_signal(signal: Term, action: Term) -> bool {
-    let Some(name) = signal.as_atom().and_then(|atom| global_atoms().text(atom)) else {
+    let Some(name) = signal.as_atom().map(|atom| global_atoms().text(atom)) else {
         return false;
     };
     let Some(signum) = signal_name_to_signum(name) else {

@@ -158,13 +158,13 @@ fn esdp_of(vesdp: *mut c_void) -> &'static super::ErtsSchedulerData {
 // Port of erts/emulator/beam/erl_process.c (erts_print_scheduler_info: "Current Port"),
 // OTP-29.1.1.
 pub(crate) fn current_port_id(esdp: &crate::ErtsSchedulerData) -> Option<arinsal_term::Term> {
-    let head = esdp.current_port.get();
-    // SAFETY: `esdp->current_port` points at the prefix of a live port while the scheduler
+    let port = esdp.current_port.get();
+    // SAFETY: `esdp->current_port` points at a live port while the scheduler
     // executes it; the crash dump reads it with the schedulers stopped by the fatal block.
     // The slot holds the port's immediate identifier.
-    Some(unsafe {
+    (!port.is_null()).then(|| unsafe {
         arinsal_term::Term::from_raw_bits(
-            head.as_ref()?.id.load(std::sync::atomic::Ordering::Relaxed),
+            (*port).common.id.load(std::sync::atomic::Ordering::Relaxed),
         )
     })
 }

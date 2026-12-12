@@ -17,6 +17,7 @@ enum LockId {
     ProcBtm,
     ProcStatus,
     ProcTrace,
+    PortSchedLock,
 }
 
 /// The `id` and `extra` fields of the checker descriptor identify a held lock.
@@ -59,7 +60,17 @@ impl ErtsLcMtx {
         }
     }
 
-    /// Set `extra` before the port mutex is first acquired and published.
+    /// The lock class of `prt->sched.mtx` before `erts_port_task_init_sched` assigns its ID.
+    // Port of erts/emulator/beam/erl_port_task.h (erts_port_task_init_sched), OTP-29.1.1.
+    pub(crate) fn port_sched() -> Self {
+        Self {
+            id: LockId::PortSchedLock,
+            extra: arinsal_term::Term::NON_VALUE.tagged_word().into(),
+        }
+    }
+
+    /// Set `extra` (the port id) before the port mutex or the port's `sched.mtx` is first
+    /// acquired and published.
     // Port of erts/emulator/beam/io.c:241 (port_init_instr), OTP-29.1.1.
     pub(crate) fn init_port(&self, id: arinsal_term::Term) {
         self.extra

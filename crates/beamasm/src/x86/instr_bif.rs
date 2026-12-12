@@ -600,7 +600,7 @@ impl BeamModuleAssembler {
             .expect("call_bif_mfa of a function that is not a BIF");
         if self.asm.a.has_logger() {
             let atoms = arinsal_term::global_atoms();
-            let text = |atom| atoms.text(atom).unwrap_or_default();
+            let text = |atom| atoms.text(atom);
             let line = format!("HBIF: {}:{}/{}", text(m), text(f), a.get());
             self.asm.a.comment(&line);
         }
@@ -651,12 +651,9 @@ impl BeamModuleAssembler {
             let atoms = arinsal_term::global_atoms();
             let module = atoms.text(import.module.as_atom().expect("import module atom"));
             let function = atoms.text(import.function.as_atom().expect("import function atom"));
-            self.asm.a.comment(&format!(
-                "BIF: {}:{}/{}",
-                module.unwrap_or_default(),
-                function.unwrap_or_default(),
-                import.arity
-            ));
+            self.asm
+                .a
+                .comment(&format!("BIF: {}:{}/{}", module, function, import.arity));
         }
         let fragment = self.ga_get(GlobalLabels::CallLightBifShared);
         self.asm.fragment_call_abs(fragment)

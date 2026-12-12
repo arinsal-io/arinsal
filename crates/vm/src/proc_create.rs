@@ -274,12 +274,6 @@ impl Process {
         adjustment + self.heap.words_since_high_water() as i64 + info.mbuf_size as i64
     }
 
-    /// The process's code address, erts `c_p->i`.
-    // Port of erts/emulator/beam/erl_process.h (`Process.i`), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn native_pc(&self) -> Option<usize> {
-        self.heap.abi.i.non_null_addr()
-    }
     /// `p->u.initial` in the allocated process block.
     // Port of erts/emulator/beam/erl_process.h:1116 (struct process.u), OTP-29.1.1.
     pub(crate) fn initial_mfa(&self) -> arinsal_term::ErtsCodeMfa {

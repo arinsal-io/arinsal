@@ -63,7 +63,7 @@ fn atom_hash_low_32_matches_make_hash2() {
         let atom = table
             .get(name)
             .unwrap_or_else(|| table.intern(name).unwrap());
-        similar_asserts::assert_eq!(table.hash(atom), Some(hash));
+        similar_asserts::assert_eq!(table.hash(atom), hash);
     }
 }
 
@@ -95,7 +95,7 @@ fn latin1_round_trip_and_limits_match_erl() {
     let atom = table
         .put(&[0, 127, 128, 255], AtomEncoding::Latin1, false)
         .unwrap();
-    let stored: Vec<u8> = table.text(atom).unwrap().bytes().collect();
+    let stored: Vec<u8> = table.text(atom).bytes().collect();
     similar_asserts::assert_eq!(
         format!("{stored:?}").replace(' ', ""),
         utf8.replace(' ', "")

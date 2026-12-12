@@ -3,10 +3,12 @@
 use crate::Pid;
 use crate::Process;
 use crate::code_ix::{ErtsCodeBarrier, erts_active_code_ix};
+use crate::erl_process::process_lock::{ERTS_PROC_LOCK_MAIN, erts_proc_safelock};
 use crate::module::ModuleInstance;
 use crate::natives::bif::{
     bif_error, erts_bif_prep_error, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
+use crate::psflg;
 use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms, exc, size_object};
 use std::collections::BTreeMap;
 
@@ -637,64 +639,56 @@ fn result_error_pair(p: &mut crate::CP<'_>, error_type: Term, error_source: Term
     builder.tuple2(Term::atom(atoms::ERROR), inner)
 }
 
-struct StackFrameSpan {
-    address: usize,
-    is_return: bool,
-    slot_start: usize,
-    slot_end: usize,
-}
-
 // Port of erts/emulator/beam/erl_debugger.c:754-855 (erl_debugger_stack_frames_2), OTP-29.1.1.
 fn stack_frames(p: &mut crate::CP<'_>, pid_term: Term, max_size: Term) -> Term {
     let (Some(pid), Some(max_size)) = (inspect_pid(p.process(), pid_term), nonnegative(max_size))
     else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(result) = crate::process::inspect_suspended(pid, |target| {
-        let (frames, reached_exit) = collect_stack_frames(target);
-        let am_code = crate::atom_cache::put("code");
-        let am_slots = crate::atom_cache::put("slots");
-        let mut result = Term::NIL;
-        let mut frame_no = 0i64;
-        if !reached_exit {
-            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-            let mut builder = TermBuilder::new(&mut heap);
-            let frame_info_map = builder
-                .flatmap_from_pairs(&[(am_code, Term::make_small(1)), (am_slots, Term::NIL)])
-                .expect("frame info map fits on process heap");
-            let this_frame = builder.tuple3(
-                Term::make_small(frame_no),
-                crate::atom_cache::put("<terminate process normally>"),
-                frame_info_map,
-            );
-            result = builder.cons(this_frame, result);
-            frame_no += 1;
-        }
-        for frame in frames.iter().rev() {
-            let mut slots = Term::NIL;
-            for slot_index in (frame.slot_start..frame.slot_end).rev() {
-                let word = target
-                    .stack_get(slot_index)
-                    .expect("stack slot index within frame span");
-                let slot_term = build_stack_slot(p, word, max_size);
-                let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-                slots = TermBuilder::new(&mut heap).cons(slot_term, slots);
-            }
-            let info = stack_frame_fun_info(p, frame.address, Some(target), frame.is_return);
-            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-            let mut builder = TermBuilder::new(&mut heap);
-            let code_term = builder.int_from_u64(frame.address as u64);
-            let frame_info_map = builder
-                .flatmap_from_pairs(&[(am_code, code_term), (am_slots, slots)])
-                .expect("frame info map fits on process heap");
-            let this_frame = builder.tuple3(Term::make_small(frame_no), info, frame_info_map);
-            result = builder.cons(this_frame, result);
-            frame_no += 1;
-        }
-        result
-    }) else {
+    let Some(rp) = suspended_proc_lock(p, pid, ERTS_PROC_LOCK_MAIN) else {
         return Term::atom(atoms::RUNNING);
     };
+    let target = rp.process();
+    let fp_words =
+        usize::from(arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa);
+    let am_code = Term::atom(atoms::CODE);
+    let am_slots = Term::atom(atoms::SLOTS);
+    let mut result = Term::NIL;
+    let mut yregs = Term::NIL;
+    let mut frame_no = 0;
+    // sp counts from stop, with zero denoting the last iteration past the live stack.
+    let mut sp = target.heap.stack_words();
+    loop {
+        let is_return = sp != 0;
+        let x = if is_return {
+            target.stack_get(sp - 1).unwrap()
+        } else {
+            target.heap.abi.i.make_cp()
+        };
+        if arinsal_term::is_cp(x.word()) {
+            let address = arinsal_term::cp_val(x).addr();
+            let addr = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
+                .int_from_u64(address as u64);
+            let info = stack_frame_fun_info(p, address, Some(target), is_return);
+            let (map, hp) = p.heap_mut().halloc(8 + 4 + 2).split_at(8);
+            let (frame, cell) = hp.split_at(4);
+            let frame_info_map = map.map2_at(am_code, addr, am_slots, yregs);
+            let this_frame = frame.tuple3_at(Term::make_small(frame_no), info, frame_info_map);
+            result = cell.cons_at(this_frame, result);
+            if !is_return {
+                break;
+            }
+            frame_no += 1;
+            yregs = Term::NIL;
+            sp -= fp_words;
+        } else {
+            let yreg_info = build_stack_slot(p, x, max_size);
+            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+            yregs = TermBuilder::new(&mut heap).cons(yreg_info, yregs);
+        }
+        sp -= 1;
+    }
+    rp.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
     result
 }
 
@@ -715,23 +709,41 @@ fn peek_stack_frame_slot(
     ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(result) = crate::process::inspect_suspended(pid, |target| {
-        let (frames, reached_exit) = collect_stack_frames(target);
-        let total = frames.len() + usize::from(!reached_exit);
-        if frame >= total || (!reached_exit && frame == 0) {
-            return Term::atom(atoms::UNDEFINED);
-        }
-        let span = &frames[total - 1 - frame];
-        if slot >= span.slot_end - span.slot_start {
-            return Term::atom(atoms::UNDEFINED);
-        }
-        let word = target
-            .stack_get(span.slot_start + slot)
-            .expect("stack slot index within frame span");
-        build_stack_slot(p, word, max_size)
-    }) else {
+    let Some(rp) = suspended_proc_lock(p, pid, ERTS_PROC_LOCK_MAIN) else {
         return Term::atom(atoms::RUNNING);
     };
+    let target = rp.process();
+    let fp_words =
+        usize::from(arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa);
+    let mut current_frame = 0;
+    let mut yreg_count = 0;
+    let mut sp = target.heap.stack_words();
+    let result = loop {
+        let is_return = sp != 0;
+        let x = if is_return {
+            target.stack_get(sp - 1).unwrap()
+        } else {
+            target.heap.abi.i.make_cp()
+        };
+        if !arinsal_term::is_cp(x.word()) {
+            yreg_count += 1;
+        } else if current_frame == frame {
+            break if slot < yreg_count {
+                build_stack_slot(p, target.stack_get(sp + slot).unwrap(), max_size)
+            } else {
+                Term::atom(atoms::UNDEFINED)
+            };
+        } else {
+            if !is_return {
+                break Term::atom(atoms::UNDEFINED);
+            }
+            current_frame += 1;
+            yreg_count = 0;
+            sp -= fp_words;
+        }
+        sp -= 1;
+    };
+    rp.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
     result
 }
 
@@ -740,10 +752,11 @@ fn xregs_count(p: &mut crate::CP<'_>, pid_term: Term) -> Term {
     let Some(pid) = inspect_pid(p.process(), pid_term) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(count) = crate::process::inspect_suspended(pid, crate::process::switched_out_live)
-    else {
+    let Some(rp) = suspended_proc_lock(p, pid, ERTS_PROC_LOCK_MAIN) else {
         return Term::atom(atoms::RUNNING);
     };
+    let count = crate::process::switched_out_live(rp.process());
+    rp.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
     Term::small(count as i64).unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))
 }
 
@@ -761,16 +774,60 @@ fn peek_xreg(
     ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(result) = crate::process::inspect_suspended(pid, |target| {
-        if register >= crate::process::switched_out_live(target) {
-            Term::atom(atoms::UNDEFINED)
-        } else {
-            make_value_or_too_large_tuple(p, target.arg_reg()[register], max_size)
-        }
-    }) else {
+    let Some(rp) = suspended_proc_lock(p, pid, ERTS_PROC_LOCK_MAIN) else {
         return Term::atom(atoms::RUNNING);
     };
+    let target = rp.process();
+    let result = if register >= crate::process::switched_out_live(target) {
+        Term::atom(atoms::UNDEFINED)
+    } else {
+        make_value_or_too_large_tuple(p, target.arg_reg()[register], max_size)
+    };
+    rp.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
     result
+}
+
+/// `rp` of `pid` with `locks` taken, while it is suspended and not running; `None` otherwise.
+/// The pointer is not counted: the BIF runs on a managed scheduler thread, which passes no
+/// thread progress before it unlocks `rp`.
+// Port of erts/emulator/beam/erl_debugger.c:634-662 (suspended_proc_lock), OTP-29.1.1.
+fn suspended_proc_lock(
+    c_p: &mut crate::CP<'_>,
+    pid: Pid,
+    locks: crate::ErtsProcLocks,
+) -> Option<crate::ProcPtr> {
+    let fail_state = psflg::FREE | psflg::RUNNING;
+    let rp = crate::erts_proc_sched_data_ref(c_p.process(), |esdp| {
+        crate::erts_proc_lookup_raw(esdp, pid, |rp| rp.proc_ref().ptr())
+    })
+    .flatten()?;
+
+    let state = rp.proc_state().read_nob();
+    if state.intersects(fail_state) {
+        return None;
+    }
+
+    if !state.intersects(psflg::SUSPENDED) {
+        return None;
+    }
+
+    erts_proc_safelock(
+        Some(c_p.proc_ptr()),
+        ERTS_PROC_LOCK_MAIN,
+        ERTS_PROC_LOCK_MAIN,
+        rp,
+        0,
+        locks,
+    );
+
+    let state = rp.proc_state().read_nob();
+
+    if !state.intersects(psflg::SUSPENDED) {
+        rp.erts_proc_unlock(locks);
+        return None;
+    }
+
+    Some(rp)
 }
 
 fn inspect_pid(process: &Process, term: Term) -> Option<Pid> {
@@ -790,55 +847,6 @@ fn inspect_pid(process: &Process, term: Term) -> Option<Pid> {
 fn nonnegative(term: Term) -> Option<usize> {
     let value = term.as_small()? as i32;
     usize::try_from(value).ok()
-}
-
-fn collect_stack_frames(process: &Process) -> (Vec<StackFrameSpan>, bool) {
-    let mut frames = Vec::new();
-    // erts `c_p->i`.
-    let mut current = process.native_pc().unwrap_or(0);
-    // Only the top frame, the current pc, is not a return address.
-    let mut current_is_return = false;
-    let mut slot_start = 0usize;
-    let mut slot_end = 0usize;
-    let mut stack_index = 0usize;
-    // The bottom frame's return address is `beam_normal_exit` (erl_create_process).
-    let mut reached_exit = false;
-    while let Some(word) = process.stack_get(stack_index) {
-        stack_index += 1;
-        let mut raw = word.tagged_word() as usize;
-        if arinsal_term::is_cp(raw as u64) {
-            // Under FP_RA, the first CP word is the saved frame pointer and the return address
-            // follows immediately at `stack_index`.
-            if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
-                let Some(ra) = process.stack_get(stack_index) else {
-                    break;
-                };
-                stack_index += 1;
-                raw = ra.tagged_word() as usize;
-            }
-            let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
-            reached_exit |= normal_exit;
-            frames.push(StackFrameSpan {
-                address: current,
-                is_return: current_is_return,
-                slot_start,
-                slot_end,
-            });
-            slot_start = stack_index;
-            slot_end = stack_index;
-            current = raw;
-            current_is_return = true;
-            continue;
-        }
-        slot_end = stack_index;
-    }
-    frames.push(StackFrameSpan {
-        address: current,
-        is_return: current_is_return,
-        slot_start,
-        slot_end,
-    });
-    (frames, reached_exit)
 }
 
 fn build_stack_slot(p: &mut crate::CP<'_>, word: Term, max_size: usize) -> Term {
@@ -905,15 +913,14 @@ fn fun_info_term(p: &mut crate::CP<'_>, fi: &crate::beam_ranges::FunctionInfo) -
     } else {
         Term::make_small(i64::from(crate::beam_ranges::loc_line(fi.loc())))
     };
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    let mut builder = TermBuilder::new(&mut heap);
-    let mfa_tuple = builder.tuple3(module, function, arity);
-    builder
-        .flatmap_from_pairs(&[
-            (crate::atom_cache::put("function"), mfa_tuple),
-            (crate::atom_cache::put("line"), line),
-        ])
-        .expect("fun_info map fits on process heap")
+    let (tuple, map) = p.heap_mut().halloc(4 + 8).split_at(4);
+    let mfa_tuple = tuple.tuple3_at(module, function, arity);
+    map.map2_at(
+        Term::atom(atoms::FUNCTION),
+        mfa_tuple,
+        Term::atom(atoms::LINE),
+        line,
+    )
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:718-731 (make_value_or_too_large_tuple), OTP-29.1.1.

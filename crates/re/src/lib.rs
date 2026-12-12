@@ -445,7 +445,7 @@ pub fn parse_options_term(value: Term) -> Result<Options, TermError> {
 }
 
 fn term_atom_name(term: Term) -> Option<&'static str> {
-    global_atoms().text(term.as_atom()?)
+    Some(global_atoms().text(term.as_atom()?))
 }
 
 fn term_number(term: Term) -> Option<i64> {

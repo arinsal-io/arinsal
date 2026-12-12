@@ -40,7 +40,7 @@ impl SchedulerTables {
     }
 
     // Port of erts/emulator/beam/erl_db.c (save_sched_table), OTP-29.1.1.
-    pub(in crate::db) fn save_sched_table(&self, table: &DbTable) {
+    pub(crate) fn save_sched_table(&self, table: &DbTable) {
         self.count.fetch_add(1, Ordering::Relaxed);
         raw::table_inc_refc(table);
         if let Some(first) = self.first.read() {
@@ -103,7 +103,6 @@ impl SchedulerTables {
                 self.first.store(Some(next));
             }
         }
-        table.common().all.clear();
     }
 
     /// Begin `ets_all_reply` at the tail so inserts during a yield do not extend the scan.
@@ -176,24 +175,6 @@ impl SchedulerTables {
             }
         }
     }
-
-    /// Free the ring's tables after the scheduler has stopped executing processes and
-    /// auxiliary work, so no owner list or deletion can reach them any more.
-    pub fn shutdown(&self) {
-        let mut cursor = EtsAllCursor::default();
-        while let Some(table) = self.first.read() {
-            let shared = SharedTable::from_magic(table.common().btid.clone());
-            // A live named table still owns its `meta_name_tab` entry; a deleting one has
-            // already removed it. Retire removed bucket vectors through thread progress.
-            if shared.is_live() && table.is_named() {
-                assert!(raw::remove_named_tab(table.name()));
-            }
-            shared.clear_table_pointer();
-            table.common().owned.clear();
-            self.unlink_sched_table(table, &mut cursor);
-            raw::free_stopped_table(table);
-        }
-    }
 }
 
 // Port of erts/emulator/beam/erl_db.c (is_table_alive), OTP-29.1.1.
@@ -207,12 +188,6 @@ fn is_table_alive(table: &DbTable) -> bool {
         .pointer();
     debug_assert!(referent.is_none_or(|ptr| std::ptr::eq(ptr.as_ptr(), table)));
     referent.is_some()
-}
-
-impl Drop for SchedulerTables {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 impl DbTable {

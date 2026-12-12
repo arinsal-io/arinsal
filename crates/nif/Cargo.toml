@@ -17,7 +17,6 @@ arinsal_arith.workspace = true
 arinsal_external = { path = "../external" }
 arinsal_maps.workspace = true
 arinsal_alloc = { path = "../alloc" }
-libloading = "0.8.9"
 libc = "0.2.175"
 num-traits.workspace = true
 

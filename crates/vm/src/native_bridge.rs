@@ -111,11 +111,7 @@ pub(crate) fn update_perf_map(code_hdr: usize, code_end: usize) {
         let start = ci + std::mem::size_of::<arinsal_term::ErtsCodeInfo>();
         let end = functions.get(index + 1).copied().unwrap_or(code_end);
         let mfa = crate::natives::raw::code_info(ci).mfa;
-        let text = |term: Term| {
-            term.as_atom()
-                .and_then(|atom| atoms.text(atom))
-                .unwrap_or("?")
-        };
+        let text = |term: Term| term.as_atom().map(|atom| atoms.text(atom)).unwrap_or("?");
         drop(writeln!(
             file,
             "{start:#x} {:x} ${}:{}/{}",
@@ -245,11 +241,7 @@ pub unsafe extern "C" fn arinsal_native_raise(
 /// `module:function/arity` texts of an `ErtsCodeMfa`, for diagnostics.
 pub(crate) fn mfa_names(mfa: &arinsal_term::ErtsCodeMfa) -> (&'static str, &'static str, usize) {
     let atoms = arinsal_term::global_atoms();
-    let text = |term: Term| {
-        term.as_atom()
-            .and_then(|atom| atoms.text(atom))
-            .unwrap_or("?")
-    };
+    let text = |term: Term| term.as_atom().map(|atom| atoms.text(atom)).unwrap_or("?");
     (text(mfa.module), text(mfa.function), mfa.arity)
 }
 

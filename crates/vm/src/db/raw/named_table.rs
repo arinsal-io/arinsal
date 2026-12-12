@@ -210,7 +210,7 @@ pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<crate::db::DbTablePtr> 
 }
 
 // Port of erts/emulator/beam/erl_db.c:1000 (insert_named_tab), OTP-29.1.1.
-pub(in crate::db) fn insert_named_tab(name: Atom, table: &DbTable, have_lock: bool) -> bool {
+pub(crate) fn insert_named_tab(name: Atom, table: &DbTable, have_lock: bool) -> bool {
     debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
     let (bucket, _) = meta_name_tab_bucket(name);
     let _lock = (!have_lock && !db_lock_free()).then(|| meta_name_tab_lock(name).lock());

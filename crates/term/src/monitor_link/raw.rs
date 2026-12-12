@@ -414,7 +414,7 @@ pub type ErtsScheduleThrPrgrLaterCleanupOpFn =
 // SAFETY: the definition in erl_process supplies the same Rust ABI and signature. Only
 // the normal scheduler dropping the final reference calls it with an unqueued embedded lop.
 unsafe extern "Rust" {
-    safe fn erts_schedule_thr_prgr_later_cleanup_op(
+    pub(crate) safe fn erts_schedule_thr_prgr_later_cleanup_op(
         later_func: fn(*mut ()),
         later_data: *mut (),
         lop: *mut ErtsThrPrgrLaterOp,

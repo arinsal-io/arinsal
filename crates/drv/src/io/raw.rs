@@ -1,13 +1,35 @@
-//! Port of erts/emulator/beam/io.c (monitor reference copies and comparison), OTP-29.1.1.
+//! Port of erts/emulator/beam/io.c, OTP-29.1.1.
 
 use super::ErlDrvMonitor;
+use arinsal_alloc::ethread::{
+    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexType,
+};
 use arinsal_term::{Term, raw::ERTS_REF_THING_SIZE};
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
+use std::pin::Pin;
 use std::ptr;
 
 const REF_THING_BYTES: usize = ERTS_REF_THING_SIZE * size_of::<Term>();
 const _: () = assert!(REF_THING_BYTES <= size_of::<ErlDrvMonitor>());
+
+static ERTS_DRIVER_LIST_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+
+/// Initialize the driver-list lock during I/O startup.
+// Port of erts/emulator/beam/io.c (erts_init_io), OTP-29.1.1.
+pub fn init_driver_list_lock() {
+    ERTS_DRIVER_LIST_LOCK.init(EthrRwMutexOptions {
+        kind: EthrRwMutexType::ExtremelyFrequentRead,
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+}
+
+/// The driver-list lock initialized by `erts_init_io`.
+// Port of erts/emulator/beam/io.c (erts_driver_list_lock), OTP-29.1.1.
+pub fn erts_driver_list_lock() -> Pin<&'static ErtsRwMtx> {
+    ERTS_DRIVER_LIST_LOCK.get()
+}
 
 /// Copy the live ordinary reference thing into the C buffer, preserving the unused bytes.
 // Port of erts/emulator/beam/io.c (erts_ref_to_driver_monitor), OTP-29.1.1.

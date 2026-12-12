@@ -51,8 +51,18 @@ static int init(void) { return 0; }
 /* erl_drv_init_ack is not thread-safe (erl_driver docs): the delayed acknowledgment runs
    from the driver's timeout callback, on an emulator thread with the port locked. */
 static int ack_fail;
+/* "die_*" commands end the port before any erl_drv_init_ack: driver_failure_term answers the
+   waiting open_port with the port itself. */
+static int ack_die;
 static void ack_timeout(ErlDrvData data) {
     State *st = (State *)data;
+    switch (ack_die) {
+    case 1: driver_failure_atom(st->port, "drv_died"); return;
+    case 2: driver_failure(st->port, 7); return;
+    case 3: driver_failure_eof(st->port); return;
+    case 4: driver_exit(st->port, EIO); return;
+    case 5: driver_failure_posix(st->port, ENOSPC); return;
+    }
     if (ack_fail) {
         errno = EACCES;
         erl_drv_init_ack(st->port, ERL_DRV_ERROR_ERRNO);
@@ -72,6 +82,12 @@ static ErlDrvData start(ErlDrvPort port, char *command) {
     st->stash = driver_mk_term_nil();
 #ifdef ACK_DRV
     ack_fail = strstr(command, "fail") != NULL;
+    ack_die = strstr(command, "die_atom") ? 1
+            : strstr(command, "die_code") ? 2
+            : strstr(command, "die_eof") ? 3
+            : strstr(command, "die_exit") ? 4
+            : strstr(command, "die_posix") ? 5
+            : 0;
     driver_set_timer(port, 100);
 #endif
     return (ErlDrvData)st;

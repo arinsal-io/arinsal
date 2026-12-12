@@ -1,10 +1,13 @@
 //! Port of erts/emulator/beam/erl_unicode.c (do_build_utf8 output pointer,
 //! characters_to_utf8_trap, mk_utf8_result_bin), OTP-29.1.1.
 
-use super::{BuildState, do_build_utf8};
+use super::{BuildState, do_build_utf8, erts_native_filename_need, erts_native_filename_put};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free};
 use arinsal_term::Term;
 use arinsal_term::raw::{binary_payload, erts_shrink_binary_term};
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 
 /// Fill the BIF's unshared output at the pointer returned by `erts_new_binary` or the
 /// temporary UTF-8 buffer of `characters_to_list`.
@@ -86,5 +89,98 @@ pub(super) fn put_utf8_codepoint(
         } else {
             0
         }
+    }
+}
+
+/// The dynamic buffer returned by `erts_convert_filename_to_encoding`, including room
+/// for `extra` bytes after the initial terminator.
+pub(crate) struct NativeFilename {
+    ptr: NonNull<u8>,
+    len: usize,
+    capacity: usize,
+    allocation_type: ErtsAlcType,
+}
+
+impl NativeFilename {
+    // Port of erl_unicode.c (erts_convert_filename_to_encoding), OTP-29.1.1.
+    fn alloc(len: usize, allocation_type: ErtsAlcType, extra: usize) -> Self {
+        let capacity = len + 1 + extra;
+        Self {
+            ptr: erts_alloc(allocation_type, capacity),
+            len,
+            capacity,
+            allocation_type,
+        }
+    }
+
+    // Port of erl_unicode.c (erts_convert_filename_to_encoding), OTP-29.1.1.
+    pub(super) fn from_list(
+        name: Term,
+        encoding: i32,
+        allocation_type: ErtsAlcType,
+        extra: usize,
+    ) -> Option<Self> {
+        let len = erts_native_filename_need(name, encoding)?;
+        let path = Self::alloc(len, allocation_type, extra);
+        // SAFETY: The fresh block holds len bytes followed by a terminator. The length
+        // returned by erts_native_filename_need bounds the identical walk in put.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(path.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len + 1)
+        };
+        erts_native_filename_put(name, encoding, &mut dst[..len]);
+        dst[len].write(0);
+        Some(path)
+    }
+
+    // Port of erl_unicode.c (erts_convert_filename_to_encoding), OTP-29.1.1.
+    pub(super) fn from_binary(bytes: &[u8], allocation_type: ErtsAlcType, extra: usize) -> Self {
+        let path = Self::alloc(bytes.len(), allocation_type, extra);
+        // SAFETY: The fresh block can hold bytes plus the terminator and cannot overlap bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), path.ptr.as_ptr(), bytes.len());
+            path.ptr.as_ptr().add(bytes.len()).write(0);
+        }
+        path
+    }
+
+    /// The initialized native filename bytes, before its trailing terminator.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: Construction and replace_suffix initialize the full prefix of length len.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// Replace the end of the filename inside the space reserved by the conversion.
+    // Port of erl_bif_ddll.c (erl_ddll_try_load_3), OTP-29.1.1.
+    pub(crate) fn replace_suffix(&mut self, start: usize, parts: &[&[u8]]) {
+        let end = start + parts.iter().map(|part| part.len()).sum::<usize>();
+        assert!(start <= self.len && end < self.capacity);
+        let mut len = start;
+        // SAFETY: The block is exclusive and holds capacity bytes. MaybeUninit allows the
+        // spare bytes to be uninitialized. This tail starts inside the initialized prefix.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr.as_ptr().cast::<MaybeUninit<u8>>(),
+                self.capacity,
+            )
+        };
+        for part in parts {
+            let end = len + part.len();
+            dst[len..end].write_copy_of_slice(part);
+            len = end;
+        }
+        dst[len].write(0);
+        self.len = len;
+    }
+
+    /// The filename as the system loader sees it, ending at the first NUL.
+    pub(crate) fn as_c_str(&self) -> &CStr {
+        // SAFETY: The initialized prefix has a trailing NUL and lives through this borrow.
+        unsafe { CStr::from_ptr(self.ptr.as_ptr().cast()) }
+    }
+}
+
+impl Drop for NativeFilename {
+    fn drop(&mut self) {
+        erts_free(self.allocation_type, self.ptr);
     }
 }

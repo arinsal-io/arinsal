@@ -721,11 +721,7 @@ impl fmt::Debug for Term {
             return write!(f, "{n}");
         }
         if let Some(atom) = self.as_atom() {
-            return write!(
-                f,
-                "{}",
-                global_atoms().text(atom).unwrap_or("<unknown atom>")
-            );
+            return write!(f, "{}", global_atoms().text(atom));
         }
         if *self == Term::NIL {
             return write!(f, "[]");

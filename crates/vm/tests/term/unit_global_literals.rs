@@ -13,7 +13,7 @@ fn slots_live_in_the_literal_range_and_atom_names_point_into_it() {
     let (start, end) = global_literal_iterate_area(None).unwrap();
     assert!(start < end);
     let name = global_atoms().intern("global_literals_probe_atom").unwrap();
-    let bin = global_atoms().utf8_literal(name).unwrap();
+    let bin = global_atoms().utf8_literal(name);
     let bytes = arinsal_term::raw::BinRef::try_from(bin)
         .unwrap()
         .bytes()

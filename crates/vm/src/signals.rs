@@ -206,7 +206,7 @@ pub(crate) fn monitor_port(
     let mut target_half = Some(target_half);
     let registered = port_id.and_then(|id| {
         crate::port::port_tab_lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-            crate::port::drv_sig::monitor(
+            crate::port::io::drv_sig::monitor(
                 p,
                 me,
                 handle,
@@ -1033,9 +1033,10 @@ live() ->
             // The test thread is not a managed thread: as any such caller of
             // erts_proc_lookup_raw, it delays thread progress around the lookup.
             let _delay = crate::erts_thr_progress_unmanaged_delay();
-            scheduler
-                .with_proc_state(pid, |state| state.read_bor_relb(psflg::EXITING))
-                .unwrap();
+            crate::erl_process::proc_tab_lookup_raw(pid, |rp| {
+                rp.proc_state().read_bor_relb(psflg::EXITING)
+            })
+            .unwrap();
         }
         assert!({
             let _delay = crate::erts_thr_progress_unmanaged_delay();
@@ -1053,26 +1054,30 @@ live() ->
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let sender_pid = sender.pid();
-        let (tx, rx) = std::sync::mpsc::channel();
-        scheduler.erts_schedule_misc_aux_work(1, move || {
-            crate::erts_get_scheduler_data(|esdp| {
-                let alloc_calls = |name| {
-                    arinsal_alloc::typed::allocator_info(name, esdp.no(), false)
-                        .unwrap()
-                        .calls
-                        .alloc
-                };
-                let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
-                crate::erl_process::proc_tab_lookup_raw(sender_pid, |sender| {
-                    crate::erl_proc_sig_queue::reply_request_failure(esdp, sender, &request);
+        // Exercise erl_proc_sig_queue.c:5376-5415 (handle_process_info) on the scheduler
+        // that owns the allocator instances sampled by this test.
+        let (before, after) = crate::nif_test_support::run_on_started_scheduler(
+            1,
+            move || {
+                crate::erts_get_scheduler_data(|esdp| {
+                    let alloc_calls = |name| {
+                        arinsal_alloc::typed::allocator_info(name, esdp.no(), false)
+                            .unwrap()
+                            .calls
+                            .alloc
+                    };
+                    let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
+                    crate::erl_process::proc_tab_lookup_raw(sender_pid, |sender| {
+                        crate::erl_proc_sig_queue::reply_request_failure(esdp, sender, &request);
+                    })
+                    .unwrap();
+                    let after = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
+                    (before, after)
                 })
-                .unwrap();
-                let after = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
-                tx.send((before, after)).unwrap();
-            })
-            .unwrap();
-        });
-        let (before, after) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                .unwrap()
+            },
+            Duration::from_secs(10),
+        );
         similar_asserts::assert_eq!(before, after);
     }
 

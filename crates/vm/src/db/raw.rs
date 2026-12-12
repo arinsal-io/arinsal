@@ -1,9 +1,6 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
-use crate::db::{
-    Db, DbTable, DbTableCommon, DbTablePtr, EtsAllCursor, EtsError, InsertListInfo,
-    SchedulerTables, SharedTable, StoredTerm, TableOptions, Tid,
-};
+use crate::db::{DbTable, DbTableCommon, DbTablePtr, InsertListInfo, StoredTerm};
 use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{Atom, MagicBin, Term};
@@ -24,8 +21,9 @@ pub(in crate::db) use fixdel::{FixedDeletionState, FixedDeletions};
 pub(crate) use hash_table::erts_ets_hash_sizeof_ext_segtab;
 mod suffix;
 mod table_lock;
+pub(crate) use named_table::insert_named_tab;
 pub use named_table::{RenameNameLocks, init_db, meta_name_tab_lookup};
-pub(in crate::db) use named_table::{insert_named_tab, meta_name_tab_lock, remove_named_tab};
+pub(in crate::db) use named_table::{meta_name_tab_lock, remove_named_tab};
 pub(in crate::db) use suffix::DbTableSuffix;
 pub(super) use table_lock::db_init_rwlock;
 pub use table_lock::{TableGuard, TableReadGuard, TableWriteGuard};
@@ -35,48 +33,6 @@ pub(in crate::db) fn load_name(name: &AtomicU64) -> Atom {
     unsafe { Term::from_raw_bits(name.load(Ordering::Relaxed)) }
         .as_atom()
         .expect("common.the_name is an atom")
-}
-
-impl Db {
-    /// Create a table with scheduler reference numbers and link it into its owner's list before
-    /// publishing its name. The owner callback unlinks the table when name publication fails.
-    ///
-    /// # Safety
-    /// The caller must be a normal scheduler. The callback must maintain the owner's list
-    /// under its status lock and confine all access to this table to normal schedulers.
-    // Port of erts/emulator/beam/erl_db.c (db_create_table) and erl_binary.h
-    // (erts_create_magic_binary_x), OTP-29.1.1.
-    pub unsafe fn create_with_magic_ref_numbers(
-        &self,
-        tables: &SchedulerTables,
-        cursor: &mut EtsAllCursor,
-        options: TableOptions,
-        refn: [u32; 3],
-        mut owner_tables: impl FnMut(&DbTable, bool) -> Result<(), EtsError>,
-    ) -> Result<Tid, EtsError> {
-        debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
-        let (shared, tb) = SharedTable::new(options, Some(refn))?;
-        let table = tb.table();
-        tables.save_sched_table(table);
-        let tid = Tid(shared);
-        let unlink = |tables: &SchedulerTables, cursor: &mut EtsAllCursor| {
-            // tid_clear: this scheduler created the table, so it removes it from its list.
-            table.tid_clear().expect("a new table is published");
-            tables.remove_sched_table(table, cursor);
-        };
-        if let Err(error) = owner_tables(table, true) {
-            unlink(tables, cursor);
-            table.table_dec_refc();
-            return Err(error);
-        }
-        if options.named_table && !insert_named_tab(options.name, table, false) {
-            unlink(tables, cursor);
-            owner_tables(table, false)?;
-            table.table_dec_refc();
-            return Err(EtsError::NameTaken);
-        }
-        Ok(tid)
-    }
 }
 
 impl StoredTerm {
@@ -142,11 +98,12 @@ pub(in crate::db) fn table_dec_refc(table: &DbTable, min_val: isize) {
 // Port of erts/emulator/beam/erl_db.c (schedule_free_dbtable), OTP-29.1.1.
 fn schedule_free_dbtable(table: &DbTable) {
     debug_assert_eq!(table.common().refc.load(Ordering::Relaxed), 0);
+    debug_assert_eq!(table.common().fix_count.load(Ordering::Relaxed), 0);
     let tb = std::ptr::from_ref(table).cast_mut();
     erts_schedule_thr_prgr_later_cleanup_op(
         free_dbtable,
         tb.cast(),
-        table.release_suffix(),
+        table.release_data(),
         size_of::<DbTable>(),
     );
 }
@@ -202,13 +159,6 @@ impl Drop for InsertListContinuation {
     fn drop(&mut self) {
         self.clear();
     }
-}
-
-/// Free a table of a stopped scheduler's list at emulator teardown, when no thread can reach it.
-pub(in crate::db) fn free_stopped_table(table: &DbTable) {
-    table.common().refc.store(0, Ordering::Relaxed);
-    table.release_suffix();
-    free_dbtable(std::ptr::from_ref(table).cast_mut().cast());
 }
 
 /// Allocate a `DbTable` (`erts_db_alloc(ERTS_ALC_T_DB_TABLE, ...)`), write its common part and
@@ -335,12 +285,6 @@ impl TableListLinks {
 
     pub(in crate::db) fn set_next(&self, table: Option<&DbTable>) {
         self.next.store(link(table), Ordering::Release);
-    }
-
-    /// Unlink both edges (`remove_sched_table`, `delete_owned_table`).
-    pub(in crate::db) fn clear(&self) {
-        self.prev.store(std::ptr::null_mut(), Ordering::Release);
-        self.next.store(std::ptr::null_mut(), Ordering::Release);
     }
 }
 

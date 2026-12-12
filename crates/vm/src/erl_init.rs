@@ -285,7 +285,7 @@ pub(crate) fn erl_init(
     // Port of erl_init.c (erl_init: erl_drv_thr_init), OTP-29.1.1.
     arinsal_drv::erl_drv_thread::erl_drv_thr_init();
     crate::drv::erts_init_async(workers.max(1));
-    crate::port::erts_init_io(
+    crate::port::io::erts_init_io(
         port_tab_sz,
         port_tab_sz_ignore_files,
         legacy_port_tab,

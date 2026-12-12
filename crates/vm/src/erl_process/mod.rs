@@ -5,23 +5,25 @@
 //! `Process *`; the scheduler data, run queues and timers link `Process *` directly.
 //! Process-table lookups index `erts_proc`. Thread progress protects the published
 //! process, and its tagged identifier distinguishes incarnations of the same slot.
-//! The listing lock orders inserts, deletes, and scans. Producers publish both
-//! messages and signals through one MPSC head. Worker-local slabs batch events
-//! by recipient; the receiver splices them into its inner queue.
-//! Sends from one logical process must be serialized to preserve sender order.
+//! Senders enqueue signals and messages in the receiver's signal in-queue (`sig_inq`, or a
+//! `sig_inq_buffers` slot), which the receiver fetches into its private queue
+//! (`erts_proc_sig_fetch`).
 //!
-//! The real scheduler gives each worker a run queue (a Chase-Lev deque fed by a
-//! queue for submissions from other threads) and steals from other run queues when idle.
-//! The scheduler accounts for reductions. A task that leaves `ERTS_PSFLG_ACTIVE` set in its
-//! state receives a fresh budget.
+//! Each scheduler has a run queue (`ErtsRunQueue`) with one process list per priority; an idle
+//! scheduler steals from the others and the balancer migrates work between them.
 //!
-//! Wake protocol: a process is QUEUED, RUNNING, WAITING, or EXITED. A sender
-//! publishes its mailbox node before attempting WAITING -> QUEUED; only the
-//! successful claimant enqueues it. A RUNNING receiver stores WAITING, probes
-//! the mailbox, and claims WAITING -> QUEUED if input arrived. Mailbox publish
-//! and probe, the WAITING store, and the sender's claim are SeqCst. Thus a
-//! sender that misses WAITING must have published before the receiver's probe;
-//! a receiver that misses the message leaves WAITING visible to the sender.
+//! Run state is the `ERTS_PSFLG_*` bits of the atomic `p->state`, changed by
+//! compare-and-swap. `ACTIVE` (or `ACTIVE_SYS` for system tasks): the process has work;
+//! `IN_RUNQ` with an `IN_PRQ_*` bit: it has an entry in that priority list; `RUNNING` (or
+//! `RUNNING_SYS`, `DIRTY_RUNNING`): a scheduler executes it; `SUSPENDED`, `EXITING`, `FREE`.
+//! A sender enqueues its signal first, then `erts_proc_notify_new_message` ->
+//! `schedule_process` sets `ACTIVE`; `change_proc_schedule_state` makes a run-queue entry
+//! only when the new state is `ACTIVE` and neither `SUSPENDED`, running nor `IN_RUNQ`, so
+//! exactly one setter enqueues. A process that finds no message in `receive` clears `ACTIVE`
+//! (`beam_jit_wait_locked`) under `ERTS_PROC_LOCKS_MSG_RECEIVE` after its last fetch; a
+//! sender that enqueues after that fetch sets `ACTIVE` again. At schedule-out `erts_schedule` clears `RUNNING` and enqueues the process again
+//! when `ACTIVE`/`ACTIVE_SYS` is still set, so a signal that arrived while it ran is not lost.
+//! The scheduler accounts for reductions.
 //!
 //! Scheduling-statistics port: `erts/emulator/beam/erl_process.c`
 //! (`erts_sched_stat`, `schedule`, and `erts_sched_stat_modify`), OTP-29.1.1.
@@ -83,7 +85,6 @@ use crate::drv::port_task::erts_port_task_outstanding_io_tasks;
 pub(crate) use arinsal_drv::misc_aux_work;
 pub use arinsal_drv::misc_aux_work::{
     ErtsMiscAuxWorkFunction, erts_schedule_misc_aux_work, erts_schedule_multi_misc_aux_work,
-    schedule_owned,
 };
 use arinsal_erts_process::erl_poll::{
     ERTS_POLL_INF_TIMEOUT, ERTS_POLL_NO_TIMEOUT, erts_create_pollset_thread,
@@ -185,8 +186,7 @@ pub use ptab::{
 pub(crate) use ptab::{
     erts_debug_process_foreach, erts_init_process, erts_pix2proc_foreach, erts_proc,
     erts_proc_lookup_raw_inc_refc, erts_proc_ptab_initialized, erts_ptab_delete_element,
-    proc_tab_index, proc_tab_lookup, proc_tab_lookup_raw, proc_tab_lookup_raw_word,
-    proc_tab_with_slot_range,
+    proc_tab_index, proc_tab_lookup, proc_tab_lookup_raw, proc_tab_with_slot_range,
 };
 mod run_queue_ops;
 pub(crate) use run_queue_ops::{
@@ -203,9 +203,9 @@ use run_queue_ops::{
 };
 mod run_state;
 pub use run_state::{DirtyKind, ErtsTracerRefOwners, ErtsTracerRefs, Priority};
-use run_state::{Enqueue, QUEUED, StateChange, WAITING, in_dirty_state};
+use run_state::{Enqueue, StateChange, in_dirty_state};
 #[cfg(test)]
-use run_state::{RUN_STATE_MASK, RunStateWord, check_enqueue, run_state_of};
+use run_state::{RUN_STATE_MASK, RunStateWord, check_enqueue};
 pub(crate) use run_state::{in_dirty_state_word, need_dirty_sig_handling};
 mod sys_task;
 pub(crate) use sys_task::schedule_generic_sys_task_inner;
@@ -1091,16 +1091,18 @@ mod proxy_requeue_tests {
         assert_eq!(psflg::ACT_PRIO_MASK.bits(), 0b0011);
         let scheduler = crate::boot::test_scheduler_unstarted(1);
         let pid = scheduler.spawn().unwrap();
-        assert_eq!(scheduler.is_quiet(pid), Some(true));
-        {
-            // The test thread is not a managed thread: as any such caller of
-            // erts_proc_lookup_raw, it delays thread progress around the lookup.
+        // The test thread is not a managed thread: as any such caller of
+        // erts_proc_lookup_raw, it delays thread progress around the lookup.
+        let state = || {
             let _delay = crate::erts_thr_progress_unmanaged_delay();
-            scheduler
-                .with_proc_state(pid, |state| state.read_bor_mb(psflg::EXITING))
-                .unwrap();
+            proc_tab_lookup_raw(pid, |rp| rp.proc_state().read_acqb()).unwrap()
+        };
+        assert!(!state().intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q));
+        {
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            proc_tab_lookup_raw(pid, |rp| rp.proc_state().read_bor_mb(psflg::EXITING)).unwrap();
         }
-        assert_eq!(scheduler.is_quiet(pid), Some(false));
+        assert!(state().intersects(psflg::EXITING));
         let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         assert_eq!(
             process.proc_state().read_nob() & psflg::OFF_HEAP_MSGQ,
@@ -1129,11 +1131,7 @@ mod proxy_requeue_tests {
         {
             // Unmanaged caller of erts_proc_lookup_raw.
             let _delay = crate::erts_thr_progress_unmanaged_delay();
-            scheduler
-                .with_proc_state(pid, |state| {
-                    state.read_bor_relb(psflg::EXITING);
-                })
-                .unwrap();
+            proc_tab_lookup_raw(pid, |rp| rp.proc_state().read_bor_relb(psflg::EXITING)).unwrap();
         }
         assert!({
             let _delay = crate::erts_thr_progress_unmanaged_delay();
@@ -1158,15 +1156,14 @@ mod rq_double_enqueue_tests {
             run_state.schedule_out_process(state.read_nob(), psflg::RUNNING);
         assert_eq!(dirty, None);
         similar_asserts::assert_eq!(enqueue, Enqueue::Real);
-        similar_asserts::assert_eq!(run_state_of(queued), QUEUED);
+        // `is_active` and not `is_running` (erl_process.c erts_schedule).
+        assert!(queued.intersects(psflg::ACTIVE));
+        assert!(!queued.intersects(psflg::RUNNING | psflg::RUNNING_SYS));
 
         let band_mask = !(psflg::IN_RUNQ | psflg::in_prq(psflg::prq_prio(queued)));
         let (runs, running) = run_state.claim(queued, band_mask, None);
         assert!(runs);
-        similar_asserts::assert_eq!(
-            run_state_of(running),
-            crate::erl_process::run_state::RUNNING
-        );
+        assert!(running.intersects(psflg::RUNNING));
         similar_asserts::assert_eq!(
             running & (psflg::FREE | psflg::EXITING),
             psflg::FREE | psflg::EXITING

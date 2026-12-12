@@ -1,49 +1,53 @@
 //! Hash access for the owner-synchronized IndexTable of index.c, OTP-29.1.1.
 
-use super::{Hash, HashFunctions, INDEX_PAGE_MASK, IndexEntry, IndexTable, WORD};
-use crate::raw::rwmtx_data::RwMtxData;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use std::sync::atomic::AtomicUsize;
+use super::{Hash, HashFunctions, INDEX_PAGE_MASK, IndexEntry, IndexSlot, IndexTable, WORD};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc};
+use std::sync::atomic::AtomicPtr;
 
-impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
-    // Port of erts/emulator/beam/index.h (erts_index_lookup), OTP-29.1.1.
-    pub(super) fn seg_word(&self, seg: usize) -> Option<&AtomicUsize> {
-        if seg >= self.seg_len {
-            return None;
-        }
-        // SAFETY: the live segment table has seg_len aligned atomic words.
-        let slot = unsafe { (self.seg_table as *mut usize).add(seg) };
-        // SAFETY: the slot stays live and is accessed atomically while the table is borrowed.
-        Some(unsafe { AtomicUsize::from_ptr(slot) })
+// SAFETY: the table owns its `seg_table` vector and pages, as index.c's `IndexTable` does. They
+// are written only by `index_put_entry` under the owner's write lock and read atomically.
+unsafe impl<F: HashFunctions + Send> Send for IndexTable<F> {}
+
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
+    /// `t->seg_table[seg]` of a writer below `limit`.
+    // Port of erts/emulator/beam/index.c (index_put_entry), OTP-29.1.1.
+    pub(super) fn seg_slot(&self, seg: usize) -> &AtomicPtr<*mut IndexSlot> {
+        debug_assert!(seg < (self.limit as usize).div_ceil(super::INDEX_PAGE_SIZE));
+        // SAFETY: `index_put_entry` exits before `entries` reaches `limit`, so `seg` lies in the
+        // live `seg_table` vector; every access to the slot is atomic.
+        unsafe { AtomicPtr::from_ptr(self.seg_table.wrapping_add(seg)) }
     }
 
-    // Port of erts/emulator/beam/index.h (erts_index_lookup) and index.c (index_put_entry),
-    // OTP-29.1.1.
-    pub(super) fn page_slot(&self, page: usize, ix: usize) -> &AtomicUsize {
-        // SAFETY: the mask bounds the index to the published page's aligned atomic slots.
-        let slot = unsafe { (page as *mut usize).add(ix & INDEX_PAGE_MASK) };
-        // SAFETY: the slot stays live and is accessed atomically while the table is borrowed.
-        unsafe { AtomicUsize::from_ptr(slot) }
+    /// `page[ix & INDEX_PAGE_MASK]` of a page `index_put_entry` allocated.
+    // Port of erts/emulator/beam/index.c (index_put_entry), OTP-29.1.1.
+    pub(super) fn page_slot(&self, page: *mut *mut IndexSlot, ix: usize) -> &AtomicPtr<IndexSlot> {
+        // SAFETY: the mask bounds the index to the page's `INDEX_PAGE_SIZE` slots; every access
+        // to the slot is atomic.
+        unsafe { AtomicPtr::from_ptr(page.wrapping_add(ix & INDEX_PAGE_MASK)) }
     }
 }
 
-/// Allocate an index entry and initialize it before publication.
+/// `erts_alloc(type, sizeof(T))`, then the entry initialized before publication.
 // Port of erts/emulator/beam/atom.c (atom_alloc) and erl_node_tables.c (node_table_alloc),
 // OTP-29.1.1.
 pub(crate) fn alloc_entry<T>(ty: ErtsAlcType, init: impl FnOnce() -> T) -> *mut T {
     const { assert!(std::mem::align_of::<T>() <= WORD) };
-    let words = std::mem::size_of::<T>().div_ceil(WORD);
-    let block = AllocBlock::new(ty, words);
+    let ptr = erts_alloc(ty, std::mem::size_of::<T>())
+        .cast::<T>()
+        .as_ptr();
     let value = init();
-    let ptr = block.into_raw().as_ptr().cast::<T>();
-    // SAFETY: the allocation is sized and aligned for T and has yet to be published.
+    // SAFETY: the allocator's blocks are word aligned and this one is sized for T; it has yet
+    // to be published.
     unsafe { ptr.write(value) };
     ptr
 }
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
-    pub(super) fn hash(&self) -> &Hash {
-        // SAFETY: this table is !Sync. The staged owner synchronizes access to its hash.
+    /// `&t->htable` for a reader.
+    pub(crate) fn hash(&self) -> &Hash<F> {
+        // SAFETY: this table is !Sync. Its owner shares it only with the lock it keeps beside
+        // the table held around hash access (`atom_table_lock`, the staging lock), or with
+        // every other thread suspended (crash dump), so no writer runs while this lives.
         unsafe { &*self.htable.get() }
     }
 
@@ -54,17 +58,39 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     /// The caller excludes structural readers and all other writers of the hash.
     pub(crate) unsafe fn put_entry_shared(&self, tmpl: &F::Template<'_>) -> &F::Entry {
         // SAFETY: the caller holds the lock for this hash and leaves the index shared.
-        let obj = unsafe { &mut *self.htable.get() }.put(&self.fun, tmpl);
-        self.publish_entry(obj)
+        let htable = unsafe { &mut *self.htable.get() };
+        let obj = htable.put(tmpl);
+        self.publish_entry(htable.name(), obj)
     }
 }
 
-impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, RwMtxData<Hash>> {
-    /// The hash without the table lock: `atom_info` skips `atom_read_lock` while crash dumping.
-    pub(crate) fn hash_crash_dumping(&self) -> &Hash {
-        // SAFETY: the caller is the crash-dumping thread; every other scheduler and thread is
-        // suspended (erl_crash_dump.c sys_thr_suspend scheme), so no writer changes the hash
-        // while this shared reference lives, as erts reads `erts_atom_table` unlocked then.
-        unsafe { &*self.htable.data_ptr() }
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
+    /// Port of index.c (index_erase_latest_from) for a writer of a shared table.
+    ///
+    /// # Safety
+    /// The caller holds the owner's write lock, which excludes every other reader and writer
+    /// of the hash.
+    pub(crate) unsafe fn erase_latest_from_shared(&self, from_ix: usize) {
+        // SAFETY: the caller holds the owner's write lock.
+        let htable = unsafe { &mut *self.htable.get() };
+        let entries = self.num_entries() as usize;
+        if from_ix < entries {
+            for ix in from_ix..entries {
+                let obj =
+                    std::ptr::from_ref(self.lookup_published(ix).expect("index entry")).cast_mut();
+                htable.erase(obj);
+            }
+            let from_ix = i32::try_from(from_ix).expect("index below entries");
+            self.entries
+                .store(from_ix, std::sync::atomic::Ordering::Release);
+        } else {
+            debug_assert_eq!(from_ix, entries);
+        }
+    }
+
+    /// Port of index.c:119 (index_erase_latest_from) for the table's only user.
+    pub fn erase_latest_from(&mut self, from_ix: usize) {
+        // SAFETY: `&mut self` excludes every other reader and writer of the hash.
+        unsafe { self.erase_latest_from_shared(from_ix) }
     }
 }

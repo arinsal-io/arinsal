@@ -15,7 +15,8 @@ const MAX_CACHED_ERRNO: i32 = if cfg!(debug_assertions) { 5 } else { 1000 };
 const UNKNOWN_ERRNO_BUF_SZ: usize = 30;
 
 struct ErrnoMap {
-    addr: usize,
+    /// `char **errno_map`.
+    errno_map: *const *const std::ffi::c_char,
     max_errno: i32,
     used_before_init: bool,
 }
@@ -75,9 +76,9 @@ fn init_map(used_before_init: bool) {
             unknown_sz += write_unknown_errno(&mut scratch, eno).len() + 1;
         }
     }
-    let addr = raw::make_map(max_errno, string_bytes, used_before_init);
+    let errno_map = raw::make_map(max_errno, string_bytes, used_before_init);
     ERRNO_MAP.init(ErrnoMap {
-        addr,
+        errno_map,
         max_errno,
         used_before_init,
     });
@@ -86,17 +87,17 @@ fn init_map(used_before_init: bool) {
 
 // Port of erts/emulator/beam/erl_errno_str.c:183 (init_hash_table), OTP-29.1.1.
 fn init_hash_table(used_before_init: bool) {
-    raw::with_table_write(|slot| {
-        slot.get_or_insert_with(|| {
-            raw::init_hash(used_before_init, || {
+    raw::with_table_write(|errno_table| {
+        if errno_table.is_none() {
+            *errno_table = Some(raw::init_hash(used_before_init, || {
                 let ty = ErtsAlcType::ENO_TAB_BKTS;
                 if used_before_init {
-                    Hash::init_malloc(ty, "errno_table", 1)
+                    Hash::init_malloc(ty, "errno_table", 1, raw::ErrnoHash)
                 } else {
-                    Hash::init(ty, "errno_table", 1)
+                    Hash::init(ty, "errno_table", 1, raw::ErrnoHash)
                 }
-            })
-        });
+            }));
+        }
     });
 }
 
@@ -119,7 +120,7 @@ pub fn erl_errno_id(eno: i32) -> &'static CStr {
         Some(existing) => existing,
         None => {
             init_hash_table(map.used_before_init);
-            raw::with_table_read(|table| raw::hash_get(table.unwrap(), eno))
+            raw::with_table_read(|table| raw::hash_get(table.expect("hash_initialized"), eno))
         }
     };
     if let Some(entry) = existing {
@@ -130,7 +131,11 @@ pub fn erl_errno_id(eno: i32) -> &'static CStr {
     let name = errno_name(eno).unwrap_or_else(|| write_unknown_errno(&mut scratch, eno));
     let entry = raw::make_errno_entry(eno, name, map.used_before_init);
     let entry = raw::with_table_write(|table| {
-        raw::hash_put(table.as_mut().unwrap(), entry, map.used_before_init)
+        raw::hash_put(
+            table.as_deref_mut().expect("hash_initialized"),
+            entry,
+            map.used_before_init,
+        )
     });
     raw::entry_name(entry)
 }

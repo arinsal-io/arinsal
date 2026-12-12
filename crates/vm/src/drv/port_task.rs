@@ -236,7 +236,7 @@ impl ImmCall<'_> {
         debug_assert_eq!(self.with_c_p, c_p.is_some());
         let reds = self.finalize_port();
         let reds_left_in = self.reds_left_in;
-        let port = self.port.as_port_head();
+        let port = self.port.as_ptr().cast_const();
         // erts_port_release(prt).
         drop(self);
         if let Some(c_p) = c_p {
@@ -268,20 +268,18 @@ fn trace_imm_drv_call_proc(c_p: &crate::CP<'_>, what: arinsal_term::Atom, active
     }
 }
 
-/// `prt->suspended`.
+/// The type of `prt->suspended`, a direct port field under `sched.mtx`.
 // Port of erts/emulator/beam/erl_port.h (`ErtsProcList *suspended` in `struct _erl_drv_port`),
 // OTP-29.1.1.
 pub type SuspendedProcs = crate::ErtsProcList;
 
-/// What `sched.mtx` guards: `taskq.in`, `taskq.local.busy.nosuspend` and `prt->suspended`.
+/// The `prt->sched` fields `sched.mtx` guards: `taskq.in` and `taskq.local.busy.nosuspend`.
 #[derive(Default)]
 pub(crate) struct PortTaskInQueue {
     /// `taskq.in.first` / `last`.
     incoming: TaskQueue,
     /// `taskq.local.busy.nosuspend`: handles of scheduled nosuspend tasks, newest first.
     nosuspend: Option<HandleListPtr>,
-    /// `prt->suspended`: processes suspended on the busy port.
-    suspended: SuspendedProcs,
 }
 
 /// `taskq.local`: the queues of the thread that executes the port's tasks, under the port
@@ -328,8 +326,8 @@ impl ErtsPortTaskBusyPortQ {
     /// `erts_port_task_pre_init_sched`: the default limits and an empty queue.
     pub(crate) fn new() -> Self {
         Self {
-            high: AtomicUsize::new(crate::drv::ext::MSGQ_LIMITS_DEFAULT.high),
-            low: AtomicUsize::new(crate::drv::ext::MSGQ_LIMITS_DEFAULT.low),
+            high: AtomicUsize::new(crate::port::io::driver_api::MSGQ_LIMITS_DEFAULT.high),
+            low: AtomicUsize::new(crate::port::io::driver_api::MSGQ_LIMITS_DEFAULT.low),
             size: AtomicUsize::new(0),
         }
     }
@@ -355,11 +353,6 @@ impl Port {
 }
 
 impl Port {
-    /// `prt->suspended` while every managed thread is blocked (print_port_info).
-    pub(crate) fn suspended_blocked<R>(&self, f: impl FnOnce(&SuspendedProcs) -> R) -> R {
-        self.f_sched_mtx().suspended_blocked(f)
-    }
-
     /// `pp->sched.flags`.
     pub fn sched_flags(&self) -> u32 {
         self.sched_flags_acq()
@@ -378,14 +371,14 @@ impl Port {
     fn check_unset_busy_port_q(&self, mut flags: u32) -> u32 {
         let mut resume = SuspendedProcs::default();
         {
-            let mut inq = self.sched_queues();
+            let _sched = self.sched_queues();
             let qsize = self.bpq_size().load(Ordering::Acquire);
             let low = self.msgq_limits().low;
             if qsize < low {
                 let old = self.sched_and_not(PTS_FLG_CHK_UNSET_BUSY_PORT_Q | PTS_FLG_BUSY_PORT_Q);
                 flags = old & !(PTS_FLG_CHK_UNSET_BUSY_PORT_Q | PTS_FLG_BUSY_PORT_Q);
                 if old & PTS_FLGS_BUSY == PTS_FLG_BUSY_PORT_Q {
-                    resume = inq.suspended.fetch();
+                    resume = self.locked_suspended(self.f_sched_mtx().is_locked(), |s| s.fetch());
                 }
             } else if flags & PTS_FLG_CHK_UNSET_BUSY_PORT_Q != 0 {
                 flags = self.sched_and_not(PTS_FLG_CHK_UNSET_BUSY_PORT_Q)
@@ -463,10 +456,10 @@ impl Port {
     }
 
     /// The busy port message queue was disabled under `sched.mtx` (erl_port_task.c:791).
-    pub(crate) fn bpq_disabled_locked(&self, inq: &mut PortTaskInQueue) -> SuspendedProcs {
+    pub(crate) fn bpq_disabled_locked(&self) -> SuspendedProcs {
         let old = self.sched_and_not(PTS_FLG_BUSY_PORT_Q | PTS_FLG_CHK_UNSET_BUSY_PORT_Q);
         if old & PTS_FLGS_BUSY == PTS_FLG_BUSY_PORT_Q {
-            inq.suspended.fetch()
+            self.locked_suspended(self.f_sched_mtx().is_locked(), |s| s.fetch())
         } else {
             SuspendedProcs::default()
         }
@@ -751,13 +744,15 @@ impl Port {
             if flags & PTS_FLG_HAVE_NS_TASKS != 0 {
                 self.abort_nosuspend_tasks();
             }
-            crate::port::io::set_busy(self, true);
         } else {
             let flags = self.sched_and_not(PTS_FLG_BUSY_PORT);
             if flags & PTS_FLG_BUSY_PORT == 0 {
                 return;
             }
-            crate::port::io::set_busy(self, false);
+            // Distribution keeps its suspended senders on the dist entry.
+            if self.dist_entry().is_some() {
+                crate::dist::erts_dist_port_not_busy(self);
+            }
             if flags & PTS_FLG_BUSY_PORT_Q == 0 {
                 self.resume_procs();
             }
@@ -766,7 +761,10 @@ impl Port {
 
     /// Port of erts/emulator/beam/io.c:5261 (erts_port_resume_procs).
     fn resume_procs(&self) {
-        let list = self.sched_queues().suspended.fetch();
+        let list = {
+            let _sched = self.sched_queues();
+            self.locked_suspended(self.f_sched_mtx().is_locked(), |s| s.fetch())
+        };
         if !list.is_empty() {
             self.scheduler().erts_resume_processes(list);
         }
@@ -776,11 +774,11 @@ impl Port {
     /// element `create` makes for the process (`erts_proclist_create(process)`) last on
     /// `prt->suspended`; `false` when the port is no longer busy.
     pub fn save_suspend_process(&self, create: impl FnOnce() -> crate::ErtsProcListEntry) -> bool {
-        let mut inq = self.sched_queues();
+        let _sched = self.sched_queues();
         let flags = self.sched_flags_acq();
         let saved = flags & PTS_FLGS_BUSY != 0 && flags & PTS_FLG_EXIT == 0;
         if saved {
-            inq.suspended.store_last(create());
+            self.locked_suspended(self.f_sched_mtx().is_locked(), |s| s.store_last(create()));
         }
         saved
     }
@@ -841,7 +839,7 @@ impl Port {
                 // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
                 erts_proc_sched_data_addr(c_p.process().scheduler_data().addr(), |esdp| {
                     debug_assert!(esdp.current_port.get().is_null());
-                    esdp.current_port.set(self.as_port_head());
+                    esdp.current_port.set(self.as_ptr().cast_const());
                 });
                 reds_left_in
             }
@@ -928,7 +926,10 @@ impl Port {
             // Cleanup nosuspend handles.
             let free_nshp = get_free_nosuspend_handles(*self, &mut inq);
             debug_assert!(inq.nosuspend.is_none());
-            (free_nshp, inq.suspended.fetch())
+            (
+                free_nshp,
+                self.locked_suspended(self.f_sched_mtx().is_locked(), |s| s.fetch()),
+            )
         };
         free_nosuspend_handles(free_nshp);
         if !suspended.is_empty() {
@@ -1193,17 +1194,11 @@ impl Port {
 /// port's tasks until it runs out of tasks or reductions. The scheduler re-enqueues the
 /// port when it is still active and accounts the returned reductions.
 fn execute(port: Port, scheduler_id: usize) -> PortExecution {
-    // erts_port_task_execute reads and writes ERTS_PRTSD_SCHED_ID before preparing tasks.
+    // erl_port_task.c:1706-1717: `ERTS_PORT_SCHED_ID(pp, esdp->no)` before preparing tasks.
     if crate::drv::sched_stat::enabled() {
-        let psd = port
-            .f_psd()
-            .get_or_init(|| Box::new(super::PortSpecificData::new()));
-        let current_scheduler = scheduler_id + 1;
-        let previous_scheduler =
-            psd.data[super::PRTSD_SCHED_ID].swap(current_scheduler, Ordering::AcqRel);
-        crate::drv::sched_stat::record_port_execution(
-            previous_scheduler != 0 && previous_scheduler != current_scheduler,
-        );
+        let no = scheduler_id + 1;
+        let old = port.erts_port_sched_id(no);
+        crate::drv::sched_stat::record_port_execution(old != 0 && old != no);
     }
     prepare_exec(port);
     let guard = port.guard();
@@ -1247,10 +1242,7 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
                         .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
                     if port.live() {
                         crate::port::io::trace_timeout(&port);
-                        // A driver without `timeout` has no_timeout_callback (io.c).
-                        if let Some(callback) = port.f_driver().callbacks.timeout {
-                            crate::drv::task::call1(callback, port.data());
-                        }
+                        crate::drv::task::call1(port.f_driver().timeout, port.data());
                     }
                     crate::drv::REDS_TIMEOUT
                 };

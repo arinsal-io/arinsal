@@ -8,6 +8,7 @@ use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::NonNull;
 
+use super::MreftFunctions;
 use crate::ethread::{ErtsRwMtx, EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
 use crate::hash::{Hash, HashBucket};
 use crate::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
@@ -30,7 +31,7 @@ pub(crate) const NSCHED_PID_REF_ENTRY_SIZE: usize =
     size_of::<HashBucket>() + size_of::<u64>() + size_of::<u64>();
 
 /// `ErtsMagicRefTableEntry`: an entry of table 0, which tells equal values of different
-/// `thr_id`s apart.
+/// `thr_id`s apart. It starts with the fields of `ErtsNSchedMagicRefTableEntry`.
 #[repr(C)]
 pub(super) struct ErtsMagicRefTableEntry {
     pub(super) hash: HashBucket,
@@ -39,12 +40,14 @@ pub(super) struct ErtsMagicRefTableEntry {
     pub(super) thr_id: u32,
 }
 
-/// `ErtsAlignedMagicRefTable`: an `ErtsMagicRefTable` (`rwmtx` around `hash`) padded to a
-/// cache line.
+/// `ErtsAlignedMagicRefTable`: an `ErtsMagicRefTable` (`rwmtx` around `hash`, and the
+/// `name` buffer `hash` names) padded to a cache line.
 #[repr(C, align(64))]
 pub(super) struct ErtsMagicRefTable {
     rwmtx: ErtsRwMtx,
-    hash: UnsafeCell<Hash>,
+    hash: UnsafeCell<Hash<MreftFunctions>>,
+    /// `char name[32]`: "magic_ref_table_%d", NUL terminated.
+    name: [u8; 32],
 }
 
 // SAFETY: `hash` is read only under `rwmtx` read and written only under `rwmtx` write.
@@ -52,13 +55,13 @@ unsafe impl Sync for ErtsMagicRefTable {}
 
 /// `erts_rwmtx_rlock(&tblp->rwmtx)` with the `hash` it protects.
 pub(super) struct MagicRefTableRead<'a> {
-    pub(super) hash: &'a Hash,
+    pub(super) hash: &'a Hash<MreftFunctions>,
     _lock: EthrRwMutexReadGuard<'a>,
 }
 
 /// `erts_rwmtx_rwlock(&tblp->rwmtx)` with the `hash` it protects.
 pub(super) struct MagicRefTableWrite<'a> {
-    pub(super) hash: &'a mut Hash,
+    pub(super) hash: &'a mut Hash<MreftFunctions>,
     _lock: EthrRwMutexWriteGuard<'a>,
 }
 
@@ -104,15 +107,32 @@ pub(super) fn init_tables(erts_no_schedulers: usize) {
         .wrapping_add(base.align_offset(align))
         .cast::<ErtsMagicRefTable>();
     for ix in 0..count {
-        // `tblp->name`: "magic_ref_table_%d", as permanent as the table that names it.
-        let name: &'static str = String::leak(format!("magic_ref_table_{ix}"));
-        // SAFETY: rounding the base up leaves room for `count` aligned tables. Each is
-        // initialized once before the array is published, and the block is permanent.
+        // Rounding the base up leaves room for `count` aligned tables.
+        let tblp = tables.wrapping_add(ix);
+        // `erts_snprintf(&tblp->name[0], sizeof(tblp->name), "magic_ref_table_%d", i)`.
+        let mut name = [0_u8; 32];
+        let len = {
+            use std::io::Write;
+            let mut buf = &mut name[..31];
+            drop(write!(buf, "magic_ref_table_{ix}"));
+            31 - buf.len()
+        };
+        // SAFETY: the table's fields are written once, in place, before the array is
+        // published; the block is permanent, so the name `hash` keeps lives as long as it.
         unsafe {
-            tables.add(ix).write(ErtsMagicRefTable {
-                rwmtx: ErtsRwMtx::new(),
-                hash: UnsafeCell::new(Hash::init(ErtsAlcType::MREF_TAB_BKTS, name, 1)),
-            });
+            (&raw mut (*tblp).name).write(name);
+            let name: &'static str = std::str::from_utf8_unchecked(&(&(*tblp).name)[..len]);
+            (&raw mut (*tblp).rwmtx).write(ErtsRwMtx::new());
+            (&raw mut (*tblp).hash).write(UnsafeCell::new(Hash::init(
+                ErtsAlcType::MREF_TAB_BKTS,
+                name,
+                1,
+                if ix == 0 {
+                    MreftFunctions::NON_NSCHED
+                } else {
+                    MreftFunctions::NSCHED
+                },
+            )));
         }
     }
     // SAFETY: all `count` tables are initialized and never move or free.
@@ -128,4 +148,23 @@ pub(super) fn alloc_entry<E>(ty: ErtsAlcType, entry: E) -> NonNull<u8> {
     // SAFETY: `tep` is a fresh block of the size of the entry.
     unsafe { tep.cast::<E>().write(entry) };
     tep
+}
+
+/// `(ErtsMagicRefTableEntry *) ve` of `non_nsched_mreft_cmp`: an entry of table 0.
+// Port of erts/emulator/beam/erl_bif_unique.c (non_nsched_mreft_cmp), OTP-29.1.1.
+pub(super) fn magic_ref_table_entry(obj: &ErtsNSchedMagicRefTableEntry) -> &ErtsMagicRefTableEntry {
+    const {
+        assert!(
+            std::mem::offset_of!(ErtsMagicRefTableEntry, mb)
+                == std::mem::offset_of!(ErtsNSchedMagicRefTableEntry, mb)
+        );
+        assert!(
+            std::mem::offset_of!(ErtsMagicRefTableEntry, value)
+                == std::mem::offset_of!(ErtsNSchedMagicRefTableEntry, value)
+        );
+    };
+    // SAFETY: table 0 holds only `MREF_ENT` blocks of `ErtsMagicRefTableEntry`, whose leading
+    // fields are an `ErtsNSchedMagicRefTableEntry`; `hash_get` reached `obj` through the
+    // entry's own address.
+    unsafe { &*std::ptr::from_ref(obj).cast::<ErtsMagicRefTableEntry>() }
 }

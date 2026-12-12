@@ -4,12 +4,13 @@
 //! erl_time_sup.c named in each doc comment (OTP-29.1.1).
 
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
-use std::sync::atomic::Ordering;
 
-use crate::drv::binary::{self, ErlDrvBinary};
+use crate::drv::binary::ErlDrvBinary;
 use crate::drv::exports::driver_output2;
 use crate::drv::termspec::{self, NIL};
-use crate::drv::{ErlDrvMonitor, ErlIOVec, Port, SysIOVec, VecPart, layout, mem, port_of, threads};
+use crate::drv::{
+    ErlDrvMonitor, ErlIOVec, Port, SysIOVec, VecPart, erts_drvport2port, layout, mem, threads,
+};
 use arinsal_drv::erl_drv_thread::{
     self, ErlDrvCond, ErlDrvMutex, ErlDrvRWLock, ErlDrvThreadFunc, ErlDrvThreadOpts, ErlDrvTid,
 };
@@ -64,35 +65,6 @@ fn parts_after(ev: &ErlIOVec, skip: usize) -> Vec<VecPart<'_>> {
             )
         })
         .collect()
-}
-
-/// Enqueue `len` bytes of `bin` at `offs` (driver_enq_bin, driver_pushq_bin).
-fn enq_one(
-    port: *mut c_void,
-    bin: *mut ErlDrvBinary,
-    offs: usize,
-    len: usize,
-    front: bool,
-) -> c_int {
-    let Some(port) = port_of(port) else {
-        return -1;
-    };
-    port.driver_enq_bin(bin, offs, len, front)
-}
-
-/// Copy `buf` into a fresh binary and queue it (driver_enq, driver_pushq).
-fn enq_copy(port: *mut c_void, buf: *mut c_char, len: usize, front: bool) -> c_int {
-    let Some(port) = port_of(port) else {
-        return -1;
-    };
-    port.driver_enq(mem::slice(buf.cast::<u8>(), len), front)
-}
-
-fn enq_vec(port: *mut c_void, ev: *mut ErlIOVec, skip: usize, front: bool) -> c_int {
-    let (Some(port), Some(ev)) = (port_of(port), mem::deref(ev.cast_const())) else {
-        return -1;
-    };
-    port.driver_enqv(ev, skip, front)
 }
 
 /// `ErlDrvSysInfo` (erl_drv_nif.h).
@@ -184,11 +156,11 @@ fn system_info(sip: *mut ErlDrvSysInfo, si_size: usize) {
 export! {
     /// Port of erl_port_task.c:772 (erl_drv_busy_msgq_limits).
     fn erl_drv_busy_msgq_limits(port: *mut c_void, lowp: *mut usize, highp: *mut usize) {
-        match port_of(port) {
+        match erts_drvport2port(port) {
             Some(port) => port.busy_msgq_limits(mem::deref_mut(lowp), mem::deref_mut(highp)),
             None => {
                 for limit in [mem::deref_mut(lowp), mem::deref_mut(highp)].into_iter().flatten() {
-                    *limit = crate::drv::ext::BUSY_MSGQ_DISABLED;
+                    *limit = crate::port::io::driver_api::BUSY_MSGQ_DISABLED;
                 }
             }
         }
@@ -203,11 +175,10 @@ export! {
         offs: usize,
         len: usize,
     ) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
-        let bytes = mem::slice(binary::bytes_ptr(bin).wrapping_add(offs), len);
-        port.output_drv_binary(mem::slice(hbuf.cast::<u8>(), hlen), bin, bytes)
+        port.driver_output_binary(mem::slice(hbuf.cast::<u8>(), hlen), bin, offs, len)
     }
 
     /// Port of io.c:6442 (driver_outputv).
@@ -224,7 +195,7 @@ export! {
         if ev.size <= skip {
             return driver_output2(port, hbuf, hlen, std::ptr::null_mut(), 0);
         }
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
         port.output_vec(
@@ -257,7 +228,7 @@ export! {
 
     /// Port of io.c:6711 (driver_pdl_create).
     fn driver_pdl_create(port: *mut c_void) -> *mut c_void {
-        port_of(port)
+        erts_drvport2port(port)
             .and_then(|port| port.driver_pdl_create())
             .map_or(std::ptr::null_mut(), |pdl| pdl.cast())
     }
@@ -318,58 +289,49 @@ export! {
 
     /// Port of io.c:5203 (set_busy_port).
     fn set_busy_port(port: *mut c_void, on: c_int) {
-        if let Some(port) = port_of(port) {
+        if let Some(port) = erts_drvport2port(port) {
             port.set_busy_port(on != 0);
         }
     }
 
     /// Port of io.c:5319 (get_port_flags).
     fn get_port_flags(port: *mut c_void) -> c_int {
-        port_of(port).map_or(0, |port| port.port_flags())
+        erts_drvport2port(port).map_or(0, |port| port.port_flags())
     }
 
     /// Port of io.c:6852 (driver_enq).
     fn driver_enq(port: *mut c_void, buf: *mut c_char, len: usize) -> c_int {
-        enq_copy(port, buf, len, false)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_enq(mem::slice(buf.cast::<u8>(), len)))
     }
 
     /// Port of io.c:6886 (driver_pushq).
     fn driver_pushq(port: *mut c_void, buf: *mut c_char, len: usize) -> c_int {
-        enq_copy(port, buf, len, true)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_pushq(mem::slice(buf.cast::<u8>(), len)))
     }
 
     /// Port of io.c:6801 (driver_deq): the bytes left, `-1` for too many bytes.
     fn driver_deq(port: *mut c_void, size: usize) -> usize {
-        let Some(port) = port_of(port) else {
-            return usize::MAX;
-        };
-        port.with_ioq(|mut queue| {
-            if queue.as_mut().deq(size) == -1 {
-                usize::MAX
-            } else {
-                queue.size()
-            }
-        })
+        erts_drvport2port(port).map_or(usize::MAX, |port| port.driver_deq(size))
     }
 
     /// Port of io.c:6821 (driver_sizeq).
     fn driver_sizeq(port: *mut c_void) -> usize {
-        port_of(port).map_or(usize::MAX, |port| port.ioq_size())
+        erts_drvport2port(port).map_or(usize::MAX, |port| port.driver_sizeq())
     }
 
     /// Port of io.c:6834 (driver_enq_bin).
     fn driver_enq_bin(port: *mut c_void, bin: *mut ErlDrvBinary, offs: usize, len: usize) -> c_int {
-        enq_one(port, bin, offs, len, false)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_enq_bin(bin, offs, len))
     }
 
     /// Port of io.c:6868 (driver_pushq_bin).
     fn driver_pushq_bin(port: *mut c_void, bin: *mut ErlDrvBinary, offs: usize, len: usize) -> c_int {
-        enq_one(port, bin, offs, len, true)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_pushq_bin(bin, offs, len))
     }
 
     /// Port of io.c:6810 (driver_peekqv).
     fn driver_peekqv(port: *mut c_void, ev: *mut ErlIOVec) -> usize {
-        let (Some(port), Some(ev)) = (port_of(port), mem::deref_mut(ev)) else {
+        let (Some(port), Some(ev)) = (erts_drvport2port(port), mem::deref_mut(ev)) else {
             return usize::MAX;
         };
         port.with_ioq(|queue| {
@@ -387,13 +349,13 @@ export! {
 
     /// Port of io.c:6815 (driver_peekq).
     fn driver_peekq(port: *mut c_void, vlen: *mut c_int) -> *mut SysIOVec {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             if let Some(vlen) = mem::deref_mut(vlen) {
                 *vlen = -1;
             }
             return std::ptr::null_mut();
         };
-        let (iov, count) = port.with_ioq(|queue| queue.peekq());
+        let (iov, count) = port.driver_peekq();
         if let Some(vlen) = mem::deref_mut(vlen) {
             *vlen = count;
         }
@@ -402,12 +364,18 @@ export! {
 
     /// Port of io.c:6784 (driver_enqv).
     fn driver_enqv(port: *mut c_void, ev: *mut ErlIOVec, skip: usize) -> c_int {
-        enq_vec(port, ev, skip, false)
+        let (Some(port), Some(ev)) = (erts_drvport2port(port), mem::deref(ev.cast_const())) else {
+            return -1;
+        };
+        port.driver_enqv(ev, skip)
     }
 
     /// Port of io.c:6791 (driver_pushqv).
     fn driver_pushqv(port: *mut c_void, ev: *mut ErlIOVec, skip: usize) -> c_int {
-        enq_vec(port, ev, skip, true)
+        let (Some(port), Some(ev)) = (erts_drvport2port(port), mem::deref(ev.cast_const())) else {
+            return -1;
+        };
+        port.driver_pushqv(ev, skip)
     }
 
     /// Port of io.c:7438 (driver_system_info).
@@ -614,17 +582,17 @@ export! {
 
     /// Port of io.c:7289 (driver_mk_port).
     fn driver_mk_port(port: *mut c_void) -> usize {
-        port_of(port).map_or(NIL, |port| port.id().tagged_word() as usize)
+        erts_drvport2port(port).map_or(NIL, |port| port.id().tagged_word() as usize)
     }
 
     /// Port of io.c:7298 (driver_connected).
     fn driver_connected(port: *mut c_void) -> usize {
-        port_of(port).map_or(NIL, |port| port.connected_word())
+        erts_drvport2port(port).map_or(NIL, |port| port.connected_word())
     }
 
     /// Port of io.c:7308 (driver_caller).
     fn driver_caller(port: *mut c_void) -> usize {
-        port_of(port).map_or(NIL, |port| port.caller_word())
+        erts_drvport2port(port).map_or(NIL, |port| port.caller_word())
     }
 
     /// Port of io.c:5522 (driver_mk_term_nil).
@@ -640,18 +608,22 @@ export! {
         drv_data: *mut c_void,
     ) -> *mut c_void {
         let (Some(creator), Some(owner), Some(name)) =
-            (port_of(creator), termspec::pid_data(owner), mem::cstr(name))
+            (erts_drvport2port(creator), termspec::pid_data(owner), mem::cstr(name))
         else {
             return usize::MAX as *mut c_void;
         };
-        creator
-            .create_port(owner, &name.to_string_lossy(), drv_data as usize)
-            .map_or(usize::MAX as *mut c_void, |port| port.handle())
+        crate::port::io::driver_create_port(
+            creator,
+            crate::Pid::from_data(owner),
+            name.to_bytes(),
+            drv_data as usize,
+        )
+        .map_or(usize::MAX as *mut c_void, |port| port.handle())
     }
 
     /// Port of io.c:6265 (driver_output_term).
     fn driver_output_term(port: *mut c_void, data: *mut usize, len: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
         if port.closing() {
@@ -662,7 +634,7 @@ export! {
 
     /// Port of io.c:6301 (driver_send_term).
     fn driver_send_term(port: *mut c_void, to: usize, data: *mut usize, len: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
         if port.closing() {
@@ -695,7 +667,7 @@ export! {
 
     /// Port of io.c:7318 (driver_lock_driver).
     fn driver_lock_driver(port: *mut c_void) -> c_int {
-        match port_of(port) {
+        match erts_drvport2port(port) {
             Some(port) if crate::port::io::lock_driver(&port) => 0,
             _ => -1,
         }
@@ -768,15 +740,15 @@ export! {
 
     /// Port of io.c:2927 (erl_drv_init_ack).
     fn erl_drv_init_ack(port: *mut c_void, result: *mut c_void) {
-        if let Some(port) = port_of(port) {
-            port.init_ack(result as isize);
+        if let Some(port) = erts_drvport2port(port) {
+            port.erl_drv_init_ack(result);
         }
     }
 
     /// Port of io.c:2965 (erl_drv_set_os_pid).
     fn erl_drv_set_os_pid(port: *mut c_void, pid: isize) {
-        if let Some(port) = port_of(port) {
-            port.f_os_pid().store(pid as i64, Ordering::Release);
+        if let Some(port) = erts_drvport2port(port) {
+            port.erl_drv_set_os_pid(pid as i64);
         }
     }
 }

@@ -178,7 +178,7 @@ pub(crate) fn trampoline_mfa(
     }
     let mfa = &nfunc_trap_wrapper(psd)?.trampoline.info.mfa;
     let atoms = arinsal_term::global_atoms();
-    let module = atoms.text(mfa.module.as_atom()?)?;
-    let function = atoms.text(mfa.function.as_atom()?)?;
+    let module = atoms.text(mfa.module.as_atom()?);
+    let function = atoms.text(mfa.function.as_atom()?);
     Some((module, function, mfa.arity as u32))
 }

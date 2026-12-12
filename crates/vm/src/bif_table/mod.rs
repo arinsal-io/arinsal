@@ -852,7 +852,7 @@ mod tests {
             let hidden = super::trap_export(number);
             similar_asserts::assert_eq!(
                 (atoms.text(module), atoms.text(name), arity),
-                (Some(spec.module), Some(spec.name), u32::from(spec.arity))
+                (spec.module, spec.name, u32::from(spec.arity))
             );
             similar_asserts::assert_eq!(public.bif_number(), i32::from(spec.index));
             let hidden_mfa = hidden.mfa();

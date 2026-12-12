@@ -2046,7 +2046,7 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     }
 
     pub fn name(self) -> Option<&'static str> {
-        Some(arinsal_term::global_atoms().entry(self.port_name()?)?.name)
+        Some(arinsal_term::global_atoms().entry(self.port_name()?).name)
     }
 
     /// The connection pointer held by this extended monitor.

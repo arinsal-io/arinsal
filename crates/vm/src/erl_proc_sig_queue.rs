@@ -9,6 +9,7 @@ pub(crate) mod mailbox;
 #[path = "erl_proc_sig_queue/process_info/raw.rs"]
 mod process_info_raw;
 pub(crate) mod queues;
+mod raw;
 pub(crate) mod receive;
 mod requests;
 pub(crate) use requests::{erts_proc_sig_check_wait_dirty_handle_signals, wake_handle_signals};

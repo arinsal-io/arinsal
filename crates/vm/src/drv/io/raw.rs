@@ -3,30 +3,20 @@
 //! pointers they carry, and the fields protected by `erts_driver_list_lock`.
 
 use std::cell::UnsafeCell;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::num::NonZeroUsize;
-use std::ops::Deref;
-use std::pin::Pin;
-use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
 
-use arinsal_alloc::ethread::{
-    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
-    EthrRwMutexType, EthrRwMutexWriteGuard,
-};
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
+use arinsal_alloc::ethread::EthrRwMutexReadGuard;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free};
+use arinsal_drv::io::{self as driver_io, DriverListWriteGuard, erts_driver_list_lock};
 use arinsal_thr_progress::InitOnceStatic;
 use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 
-use super::{DeHandle, HandleState, Status};
+use super::{DeHandle, HandleState, ProcEntry, Status};
+use crate::drv::ports::raw::PortMtx;
 use crate::drv::{Driver, ERL_DE_ERROR_UNSPECIFIED, InitFn, ddll_error, dl_close, dl_open, dl_sym};
-
-/// The address of a boxed value, its provenance exposed so that the pointer can be
-/// shared between threads as `erts_alloc` memory is.
-fn expose<T>(value: T) -> NonZeroUsize {
-    let ptr = Box::into_raw(Box::new(value));
-    NonZeroUsize::new(ptr.expose_provenance()).expect("a box is not at address zero")
-}
 
 /// `erts_driver_t *`: a driver on `driver_list`, or one of the static drivers of
 /// `erts_init_io`. A dynamically loaded driver is freed only by `ddll_no_more_references`
@@ -34,6 +24,7 @@ fn expose<T>(value: T) -> NonZeroUsize {
 /// `erts_open_driver` until `erts_port_free`. A driver added with `add_driver_entry` is freed
 /// by `remove_driver_entry`, which its own driver calls when no port uses it.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct DriverPtr(NonZeroUsize);
 
 impl DriverPtr {
@@ -41,7 +32,17 @@ impl DriverPtr {
     /// sets.
     // Port of io.c (erts_add_driver_entry, init_driver), OTP-29.1.1.
     pub(super) fn alloc(driver: Driver) -> Self {
-        Self(expose(driver))
+        const { assert!(align_of::<Driver>() <= align_of::<usize>()) };
+        let allocation = erts_alloc(ErtsAlcType::DRIVER, size_of::<Driver>()).cast::<Driver>();
+        // SAFETY: The allocator returned a fresh, word-aligned block of the driver's size.
+        unsafe { allocation.write(driver) };
+        Self(NonZeroUsize::new(allocation.as_ptr().expose_provenance()).unwrap())
+    }
+
+    /// A file-static driver initialized by `erts_init_io`.
+    // Port of io.c (erts_init_io), OTP-29.1.1.
+    pub(super) fn from_static(driver: &'static Driver) -> Self {
+        Self(NonZeroUsize::new(ptr::from_ref(driver).expose_provenance()).unwrap())
     }
 
     /// Address identity, as erts compares `erts_driver_t *`.
@@ -64,10 +65,45 @@ impl Deref for DriverPtr {
 /// `erts_destroy_driver`: free a driver that is no longer on the list.
 // Port of io.c (erts_destroy_driver), OTP-29.1.1.
 pub(super) fn erts_destroy_driver(driver: DriverPtr) {
+    let allocation = NonNull::new(driver.as_ptr().cast_mut()).expect("live driver");
     // SAFETY: The caller unlinked the driver under the write lock, and no port or job holds
     // it: a dynamic driver's handle has no references, and a driver removed with
     // `remove_driver_entry` is no longer used by its own driver.
-    drop(unsafe { Box::from_raw(driver.as_ptr().cast_mut()) });
+    let driver = unsafe { allocation.read() };
+    if let Some(lock) = driver.lock {
+        lock.destroy();
+    }
+    erts_free(ErtsAlcType::DRIVER, allocation.cast());
+}
+
+/// `drv->lock`, owned by the driver and borrowed by all its ports.
+#[repr(transparent)]
+pub(crate) struct DriverLock(NonZeroUsize);
+
+impl DriverLock {
+    // Port of io.c (init_driver), OTP-29.1.1.
+    pub(crate) fn alloc(name: arinsal_term::Atom) -> Self {
+        const { assert!(align_of::<PortMtx>() <= align_of::<usize>()) };
+        let allocation =
+            erts_alloc(ErtsAlcType::DRIVER_LOCK, size_of::<PortMtx>()).cast::<PortMtx>();
+        // SAFETY: The fresh, word-aligned block has room for the mutex, which stays pinned.
+        unsafe { allocation.write(PortMtx::new_driver(name)) };
+        Self(NonZeroUsize::new(allocation.as_ptr().expose_provenance()).unwrap())
+    }
+
+    /// Address installed in `prt->lock` for a port that borrows its driver's mutex.
+    // Port of io.c (create_port), OTP-29.1.1.
+    pub(crate) fn as_ptr(&self) -> NonNull<PortMtx> {
+        NonNull::new(ptr::with_exposed_provenance_mut(self.0.get())).unwrap()
+    }
+
+    // Port of io.c (erts_destroy_driver), OTP-29.1.1.
+    fn destroy(self) {
+        let allocation = self.as_ptr();
+        // SAFETY: The owning driver is unlinked and no port or callback can use its mutex.
+        unsafe { allocation.drop_in_place() };
+        erts_free(ErtsAlcType::DRIVER_LOCK, allocation.cast());
+    }
 }
 
 /// `DE_Handle *` of a dynamically loaded driver. It is allocated by `load_driver_entry`
@@ -79,7 +115,12 @@ impl HandlePtr {
     /// `erts_alloc(ERTS_ALC_T_DDLL_HANDLE, sizeof(DE_Handle))`.
     // Port of erl_bif_ddll.c (load_driver_entry), OTP-29.1.1.
     pub(crate) fn alloc(handle: DeHandle) -> Self {
-        Self(expose(handle))
+        const { assert!(align_of::<DeHandle>() <= align_of::<usize>()) };
+        let allocation =
+            erts_alloc(ErtsAlcType::DDLL_HANDLE, size_of::<DeHandle>()).cast::<DeHandle>();
+        // SAFETY: the allocator returned a fresh, word-aligned block of the handle's size.
+        unsafe { allocation.write(handle) };
+        Self(NonZeroUsize::new(allocation.as_ptr().expose_provenance()).unwrap())
     }
 
     /// The allocation, for `erts_free(ERTS_ALC_T_DDLL_HANDLE, dh)`.
@@ -109,6 +150,46 @@ impl Deref for HandlePtr {
     }
 }
 
+/// Owning `DE_ProcEntry *` link in the driver handle's process list.
+pub struct ProcEntryPtr(NonNull<ProcEntry>);
+
+impl ProcEntryPtr {
+    // Port of erts/emulator/beam/erl_bif_ddll.c (add_proc_loaded, add_monitor), OTP-29.1.1.
+    pub(crate) fn alloc(entry: ProcEntry) -> Self {
+        const { assert!(align_of::<ProcEntry>() <= align_of::<usize>()) };
+        let allocation =
+            erts_alloc(ErtsAlcType::DDLL_PROCESS, size_of::<ProcEntry>()).cast::<ProcEntry>();
+        // SAFETY: the allocator returned a fresh, word-aligned block of the entry's size.
+        unsafe { allocation.write(entry) };
+        Self(allocation)
+    }
+}
+
+impl Deref for ProcEntryPtr {
+    type Target = ProcEntry;
+
+    fn deref(&self) -> &ProcEntry {
+        // SAFETY: this link owns the initialized entry for the duration of the borrow.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl DerefMut for ProcEntryPtr {
+    fn deref_mut(&mut self) -> &mut ProcEntry {
+        // SAFETY: exclusive access to the owning link gives exclusive access to the entry.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for ProcEntryPtr {
+    // Port of erts/emulator/beam/erl_bif_ddll.c (notify_all, erts_ddll_proc_dead), OTP-29.1.1.
+    fn drop(&mut self) {
+        // SAFETY: the link owns this entry and releases it once.
+        unsafe { self.0.drop_in_place() };
+        erts_free(ErtsAlcType::DDLL_PROCESS, self.0.cast());
+    }
+}
+
 // Port of io.c (init_driver), OTP-29.1.1.
 pub(super) fn call_init(init: InitFn) -> i32 {
     // SAFETY: The newly listed entry is valid and its driver library is loaded.
@@ -118,33 +199,10 @@ pub(super) fn call_init(init: InitFn) -> i32 {
 impl Driver {
     // Port of erl_bif_ddll.c (do_unload_driver_entry), OTP-29.1.1.
     pub(super) fn finish(&self) {
-        if let Some(finish) = self.callbacks.finish {
+        if let Some(finish) = self.finish {
             // SAFETY: The library is still loaded and all running callbacks have ended.
             unsafe { finish() };
         }
-    }
-}
-
-/// `erts_driver_t fd_driver`, `spawn_driver` and `forker_driver` of io.c: set up by
-/// `erts_init_io` and never on `driver_list`.
-pub(crate) struct StaticDriver(AtomicUsize);
-
-impl StaticDriver {
-    pub(crate) const fn new() -> Self {
-        Self(AtomicUsize::new(0))
-    }
-
-    pub(super) fn set(&self, driver: DriverPtr) {
-        let old = self.0.swap(driver.0.get(), Ordering::Release);
-        assert_eq!(old, 0, "erts_init_io sets each static driver once");
-    }
-
-    /// The driver, after `erts_init_io`.
-    pub(crate) fn get(&self) -> DriverPtr {
-        DriverPtr(
-            NonZeroUsize::new(self.0.load(Ordering::Acquire))
-                .expect("erts_init_io has initialized the static drivers"),
-        )
     }
 }
 
@@ -178,16 +236,12 @@ unsafe impl<T: Send + Sync> Sync for ListCell<T> {}
 
 /// `erts_driver_t.next` and `.prev`.
 #[derive(Default, Clone, Copy)]
+#[repr(C)]
 pub(crate) struct DriverLinks {
     next: Option<DriverPtr>,
     prev: Option<DriverPtr>,
 }
 
-static ERTS_DRIVER_LIST_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-/// `errcodes` / `num_errcodes` of erl_unix_sys_ddll.c. The DDLL BIFs take the driver-list
-/// lock. The legacy driver ABI's `maybe_lock_driver_list` can bypass acquisition.
-/// The strings have program lifetime, as the `my_strdup` strings do.
-static DDLL_ERRCODES: ListCell<Vec<&'static CStr>> = ListCell::new(Vec::new());
 /// `driver_list`: all drivers, static and dynamic.
 static DRIVER_LIST: ListCell<Option<DriverPtr>> = ListCell::new(None);
 
@@ -197,17 +251,9 @@ static DRIVER_LIST_LAST_ERROR_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::
 /// Initializes `erts_driver_list_lock` before the static drivers are listed.
 // Port of io.c (erts_init_io: erts_rwmtx_init_opt of erts_driver_list_lock), OTP-29.1.1.
 pub(crate) fn init_driver_list_lock() {
-    ERTS_DRIVER_LIST_LOCK.init(EthrRwMutexOptions {
-        kind: EthrRwMutexType::ExtremelyFrequentRead,
-        lived: EthrRwMutexLived::Long,
-        ..Default::default()
-    });
+    driver_io::init_driver_list_lock();
     DRIVER_LIST_LOCK_STATUS_KEY.init(erts_tsd_key_create("erts_driver_list_lock_status_key"));
     DRIVER_LIST_LAST_ERROR_KEY.init(erts_tsd_key_create("erts_driver_list_last_error_key"));
-}
-
-fn erts_driver_list_lock() -> Pin<&'static ErtsRwMtx> {
-    ERTS_DRIVER_LIST_LOCK.get()
 }
 
 /// Shared access to the driver list.
@@ -218,7 +264,7 @@ pub struct DriverListRead {
 /// Exclusive access to the driver list. `None` represents the native driver ABI's
 /// non-null status key, for which the caller must supply serialization.
 pub struct DriverListWrite {
-    _lock: Option<EthrRwMutexWriteGuard<'static>>,
+    pub(in crate::drv) lock: DriverListWriteGuard,
 }
 
 /// Acquire `erts_driver_list_lock` for reading.
@@ -231,7 +277,7 @@ pub fn driver_list_read() -> DriverListRead {
 /// Acquire `erts_driver_list_lock` for writing.
 pub fn driver_list_write() -> DriverListWrite {
     DriverListWrite {
-        _lock: Some(erts_driver_list_lock().write()),
+        lock: Some(erts_driver_list_lock().write()),
     }
 }
 
@@ -246,14 +292,14 @@ pub(super) fn maybe_lock_driver_list() -> DriverListWrite {
     if erts_tsd_get(*DRIVER_LIST_LOCK_STATUS_KEY.get()).is_null() {
         driver_list_write()
     } else {
-        DriverListWrite { _lock: None }
+        DriverListWrite { lock: None }
     }
 }
 
 // Port of io.c:7626 (add_driver_entry), OTP-29.1.1.
 pub(super) fn locked_driver_list() -> Option<DriverListWrite> {
     (!erts_tsd_get(*DRIVER_LIST_LOCK_STATUS_KEY.get()).is_null())
-        .then_some(DriverListWrite { _lock: None })
+        .then_some(DriverListWrite { lock: None })
 }
 
 // Port of io.c:7351 (maybe_unlock_driver_list), OTP-29.1.1.
@@ -286,9 +332,7 @@ pub unsafe extern "C" fn remove_driver_entry(entry: *mut c_void) -> c_int {
 // Port of io.c:7382 and :7402 (driver_dl_open, driver_dl_sym), OTP-29.1.1.
 fn set_ddll_error(key: ErtsTsdKey, mut error: *mut c_int, code: c_int) {
     if error.is_null() {
-        let size = size_of::<c_int>();
-        error = erts_alloc_fnf(ErtsAlcType::DDLL_ERRCODES, size)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DDLL_ERRCODES, size))
+        error = erts_alloc(ErtsAlcType::DDLL_ERRCODES, size_of::<c_int>())
             .cast::<c_int>()
             .as_ptr();
         erts_tsd_set(key, error.cast());
@@ -411,25 +455,17 @@ impl DriverListRead {
 }
 
 impl DriverListWrite {
-    /// Index of `text` in `errcodes`, appended when new.
-    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (find_errcode), OTP-29.1.1.
-    pub(crate) fn find_errcode(&mut self, text: &str) -> usize {
-        // SAFETY: The acquired lock or the legacy caller's serialization gives exclusive
-        // access. No other reference to `errcodes` is live.
-        let codes = unsafe { &mut *DDLL_ERRCODES.0.get() };
-        if let Some(index) = codes.iter().position(|s| s.to_bytes() == text.as_bytes()) {
-            return index;
-        }
-        let text = CString::new(text).expect("dlerror text has no NUL");
-        codes.push(Box::leak(text.into_boxed_c_str()));
-        codes.len() - 1
+    /// Index of `text` in the Unix DDLL error table, appended when new.
+    #[cfg(test)]
+    fn find_errcode(&mut self, text: &CStr) -> c_int {
+        // SAFETY: the driver list write lock serializes access to the error table.
+        unsafe { arinsal_drv::erl_unix_sys_ddll::raw::find_errcode(text, None) }
     }
 
-    /// `errcodes[index]`, or `None` past `num_errcodes`.
-    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_error), OTP-29.1.1.
+    /// The Unix loader's error string at `index`.
     pub(crate) fn errcode(&self, index: usize) -> Option<&'static CStr> {
-        // SAFETY: The lock or the legacy caller's serialization excludes writers.
-        unsafe { &*DDLL_ERRCODES.0.get() }.get(index).copied()
+        // SAFETY: the driver list write lock serializes access to the error table.
+        unsafe { arinsal_drv::erl_unix_sys_ddll::raw::errcode(index) }
     }
 
     /// Current head of the driver list.
@@ -486,12 +522,14 @@ impl DriverListWrite {
     /// `driver_list = dp->next` after the `init` of `dp` failed: the entries that `init`
     /// added in front of it leave the list with it.
     // Port of io.c (erts_add_driver_entry), OTP-29.1.1.
-    pub(super) fn pop_through(&mut self, driver: DriverPtr) {
-        while let Some(head) = self.first() {
-            self.unlink(head);
-            if head == driver {
-                break;
-            }
+    pub(super) fn restore_head_after_failed_init(&mut self, driver: DriverPtr) {
+        let next = self.next(driver);
+        DRIVER_LIST.write(next);
+        if let Some(next) = next {
+            next.links.write(DriverLinks {
+                prev: None,
+                ..next.links.read()
+            });
         }
     }
 
@@ -511,5 +549,32 @@ impl DriverListWrite {
                 ..next.links.read()
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::driver_list_write;
+    use std::ffi::CString;
+
+    // Port of erl_unix_sys_ddll.c (find_errcode, erts_sys_ddll_error), OTP-29.1.1.
+    #[test]
+    fn driver_ddll_error_table_preserves_bytes_and_indices_after_growth() {
+        let _scheduler = crate::boot::test_scheduler_unstarted(1);
+        let mut list = driver_list_write();
+        let first = c"loader error \xff";
+        let index = list.find_errcode(first);
+        let original = list.errcode(index as usize).expect("stored error");
+        for number in 1..=12 {
+            let text = CString::new(format!("loader error {number}")).unwrap();
+            assert_eq!(list.find_errcode(&text), index + number);
+            assert_eq!(
+                list.errcode((index + number) as usize),
+                Some(text.as_c_str())
+            );
+        }
+        assert_eq!(original, first);
+        assert_eq!(list.find_errcode(first), index);
+        assert_eq!(list.errcode((index + 13) as usize), None);
     }
 }

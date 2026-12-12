@@ -473,7 +473,7 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
     let mut name_heap =
         TemporaryHeapFactory::tmp_init(&mut default_name_buf, ErtsAlcType::LOADER_TMP);
     let name = TermBuilder::new(&mut name_heap).string_to_list_with_tail(
-        global_atoms().text(module).expect("module atom text"),
+        global_atoms().text(module),
         arinsal_term::global_erl_file_suffix(),
     );
     let default = beamfile_add_literal(beam, name, true);

@@ -68,6 +68,102 @@ fn compile_beam(erl: &RefErl, dir: &Path, module: &str, source: &str) {
 }
 
 #[test]
+fn nif_ddll_open_and_symbol_diagnostics_match_erts() {
+    let erl = RefErl::start().expect("start OTP reference node");
+    let dir = work_dir("ddll-diagnostics");
+    let helper = compile_so(
+        &dir,
+        "nif_ddll_helper",
+        r#"
+        #include <erl_nif.h>
+
+        static int initialized;
+
+        ErlNifEntry *_nif_init(void) {
+            initialized++;
+            return NULL;
+        }
+
+        int nif_ddll_initialized(void) {
+            return initialized;
+        }
+        "#,
+    );
+    let module = "nif_ddll_probe";
+    let library = compile_so(
+        &dir,
+        module,
+        r#"
+        #include <dlfcn.h>
+        #include <erl_nif.h>
+
+        struct diagnostic {
+            ErlNifEnv *env;
+            ERL_NIF_TERM text;
+            int calls;
+        };
+
+        static void report(void *arg, const char *text) {
+            struct diagnostic *diag = arg;
+            diag->calls++;
+            diag->text = enif_make_string(diag->env, text, ERL_NIF_LATIN1);
+        }
+
+        static ERL_NIF_TERM probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            (void)argc;
+            char base[4096], suffixed[4096];
+            if (!enif_get_string(env, argv[0], base, sizeof(base), ERL_NIF_LATIN1) ||
+                !enif_get_string(env, argv[1], suffixed, sizeof(suffixed), ERL_NIF_LATIN1))
+                return enif_make_badarg(env);
+
+            struct diagnostic success = {env, enif_make_list(env, 0), 0};
+            struct diagnostic open_error = success, symbol_error = success;
+            void *handle = enif_dlopen(base, report, &success);
+            if (!handle) return enif_make_badarg(env);
+
+            int (*initialized)(void) = enif_dlsym(handle, "nif_ddll_initialized", report, &success);
+            int init_calls = initialized ? initialized() : 0;
+            /* dyld includes the process-local handle in this diagnostic. */
+            dlerror();
+            dlsym(handle, "nif_ddll_missing_symbol");
+            ERL_NIF_TERM native_error = enif_make_string(env, dlerror(), ERL_NIF_LATIN1);
+            void *missing = enif_dlsym(handle, "nif_ddll_missing_symbol", report, &symbol_error);
+            dlclose(handle);
+
+            void *bad_path = enif_dlopen(suffixed, report, &open_error);
+            if (bad_path) dlclose(bad_path);
+
+            return enif_make_tuple7(env, enif_make_int(env, init_calls),
+                enif_make_int(env, success.calls),
+                enif_make_int(env, bad_path == NULL ? open_error.calls : -1), open_error.text,
+                enif_make_int(env, missing == NULL ? symbol_error.calls : -1), symbol_error.text,
+                native_error);
+        }
+
+        static ErlNifFunc funcs[] = {{"probe", 2, probe, 0}};
+        ERL_NIF_INIT(nif_ddll_probe, funcs, NULL, NULL, NULL, NULL)
+        "#,
+    );
+    let source = format!(
+        r#"
+        -module(nif_ddll_probe).
+        -export([run/0]).
+        run() ->
+            ok = erlang:load_nif("{library}", 0),
+            {{1, 0, 1, [_|_] = Open, 1, [_|_] = Symbol, Symbol}} =
+                probe("{helper}", "{helper}.so"),
+            Open.
+        probe(_, _) -> erlang:nif_error(nif_not_loaded).
+        "#,
+        library = library.display(),
+        helper = helper.display(),
+    );
+    compile_beam(&erl, &dir, module, &source);
+    let expected = reference(&erl, module);
+    assert_eq!(scheduled_cli(&dir, module), expected);
+}
+
+#[test]
 fn binary_alloc_byte_sizes_match_erts() {
     let flags = ["+S", "1:1", "+MBsbct", "4", "+MBrsbcmt", "0"];
     let erl = RefErl::start_with_erl_args(&flags).expect("start OTP reference node");
@@ -1294,6 +1390,56 @@ fn nif_resource_keeps_purged_library_until_destructor_and_thread_unload() {
         ])
     );
     assert_eq!(scheduled(&dir, module), expected);
+}
+
+#[test]
+fn load_nif_ddll_error_terms_match_erts() {
+    let erl = RefErl::start().expect("start OTP reference node");
+    let dir = work_dir("ddll-errors");
+    let no_init = compile_so(&dir, "no_init", "int not_a_nif;\n");
+    let old_abi = compile_so(
+        &dir,
+        "old_abi",
+        r#"
+        #include <erl_nif.h>
+        static ErlNifEntry entry = {.major = 1, .minor = 9};
+        ErlNifEntry *nif_init(void) { return &entry; }
+        "#,
+    );
+    let new_abi = compile_so(
+        &dir,
+        "new_abi",
+        r#"
+        #include <erl_nif.h>
+        static ErlNifEntry entry = {.major = ERL_NIF_MAJOR_VERSION,
+                                    .minor = ERL_NIF_MINOR_VERSION + 1,
+                                    .min_erts = "erts-next"};
+        ErlNifEntry *nif_init(void) { return &entry; }
+        "#,
+    );
+
+    for (module, path) in [
+        (
+            "nif_no_library",
+            format!(r#"<<"{}/missing-", 255>>"#, dir.display()),
+        ),
+        ("nif_missing_init", format!(r#""{}""#, no_init.display())),
+        ("nif_old_abi", format!(r#""{}""#, old_abi.display())),
+        ("nif_new_abi", format!(r#""{}""#, new_abi.display())),
+    ] {
+        let source = format!(
+            "-module({module}).\n-export([run/0]).\nrun() -> erlang:load_nif({path}, []).\n"
+        );
+        compile_beam(&erl, &dir, module, &source);
+        let expected = reference(&erl, module);
+        let actual = scheduled(&dir, module);
+        if cfg!(target_os = "macos") && module == "nif_missing_init" {
+            // dyld puts the process-local dlsym handle into the diagnostic.
+            assert_eq!(normalize(&actual), normalize(&expected), "{module}");
+        } else {
+            assert_eq!(actual, expected, "{module}");
+        }
+    }
 }
 
 #[test]

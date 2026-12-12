@@ -145,7 +145,7 @@ impl SysDriverData {
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DRV_TAB, size));
         SYS_MISC_MEM_SZ.fetch_add(size, Ordering::Relaxed);
         let dd = Self(block.cast());
-        port.set_os_pid(i64::from(pid));
+        port.erl_drv_set_os_pid(i64::from(pid));
         // SAFETY: DRV_TAB is a fresh word-aligned block with room for this header
         // followed by exactly the fd records selected above.
         let mut next = unsafe {
@@ -168,7 +168,7 @@ impl SysDriverData {
         if read {
             dd.put_ifd(Some(FdData::init(next, ifd)));
             next = next.wrapping_add(1);
-            port.select(ifd, SELECT_READ | SELECT_USE, true);
+            crate::drv::driver_select(port, ifd, SELECT_READ | SELECT_USE, true);
         }
         if write {
             dd.put_ofd(if shared_output {
@@ -352,7 +352,7 @@ impl FdData {
     pub(super) fn output_packet(self, port: Port) {
         // SAFETY: ready_input only outputs the packet once the final read filled its buffer.
         let packet = unsafe { std::slice::from_raw_parts(self.buf(), self.sz() as usize) };
-        port.driver_output(packet);
+        port.driver_output(Some(packet));
         self.clear();
     }
 
@@ -399,7 +399,7 @@ impl Blocking {
                 pdl,
                 res: 0,
                 err: 0,
-                pkey: port.async_port_key(),
+                pkey: crate::drv::driver_async_port_key(port),
             });
         }
         blocking

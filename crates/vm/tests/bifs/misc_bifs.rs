@@ -60,6 +60,25 @@ fn misc_bifs_ddll_static_driver_results_match_erts() {
 }
 
 #[test]
+fn misc_bifs_ddll_native_path_and_iolist_name_match_erts() {
+    compare_peer(
+        r#"-module(misc_bifs_ddll_native_path). -export([run/0]).
+        run() ->
+            Bin = <<"/unused">>,
+            Size = byte_size(Bin),
+            <<_:3, Unaligned:Size/binary>> = <<0:3, Bin/binary>>,
+            Paths = [[], <<>>, ["/", ["/unused", [47, 92]]],
+                     Unaligned, <<"/unused", 0, "ignored">>,
+                     invalid_atom, ["/unused", 0], ["unused" | improper], <<1:1>>],
+            [try erl_ddll:try_load(Path, ["tcp", <<"_inet">>, [0, $x]], []) of
+                 Result -> Result
+             catch error:Reason -> Reason end || Path <- Paths]."#,
+        "misc_bifs_ddll_native_path",
+        "run",
+    );
+}
+
+#[test]
 fn misc_bifs_ddll_demonitor_cancels_pending_driver_monitor_match_erts() {
     compare_peer(
         r#"-module(misc_bifs_ddll_demonitor). -export([run/0]).

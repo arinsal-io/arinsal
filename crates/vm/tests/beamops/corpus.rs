@@ -46,9 +46,9 @@ fn otp_and_elixir_corpus_loads() {
         arinsal_beamops::beamfile_read(&bytes, &mut beam)
             .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
         assert!(
-            arinsal_term::global_atoms()
+            !arinsal_term::global_atoms()
                 .text(beam.module_atom())
-                .is_some(),
+                .is_empty(),
             "module atom of {}",
             path.display()
         );

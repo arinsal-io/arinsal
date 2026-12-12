@@ -132,23 +132,6 @@ pub unsafe fn erts_schedule_multi_misc_aux_work(
     }
 }
 
-/// Run owned one-shot work whose data is transferred to its executing thread.
-pub fn schedule_owned(tid: usize, work: impl FnOnce() + Send + 'static) {
-    fn schedule<F: FnOnce() + Send + 'static>(tid: usize, work: F) {
-        let arg = Box::into_raw(Box::new(work)).cast();
-        // SAFETY: the callback consumes this allocation of exactly F once on the selected thread.
-        unsafe { erts_schedule_misc_aux_work(tid, invoke_owned::<F>, arg) };
-    }
-
-    schedule(tid, work);
-}
-
-unsafe fn invoke_owned<F: FnOnce()>(arg: *mut c_void) {
-    // SAFETY: schedule_owned transfers the unique allocation of F to this invocation.
-    let work = unsafe { Box::from_raw(arg.cast::<F>()) };
-    work();
-}
-
 /// Clear the work flag, invoke and free each record, then clean the queue.
 ///
 /// # Safety

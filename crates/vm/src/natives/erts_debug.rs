@@ -4,6 +4,8 @@
 // (erts_debug_get_internal_state_1, erts_debug_set_internal_state_2), and erl_trace.c
 // (system monitor event producers), OTP-29.1.1.
 
+mod raw;
+
 use crate::Process;
 use crate::erl_trace::enqueue_sysmon;
 use crate::erl_trace::system_monitor::{
@@ -383,7 +385,7 @@ pub(crate) fn monitor_busy_dist_port(sender: Pid, cid: Term) {
 }
 
 fn arg_name(term: Term) -> Option<&'static str> {
-    global_atoms().text(term.as_atom()?)
+    Some(global_atoms().text(term.as_atom()?))
 }
 
 /// Heap words required by `erts_bld_uint` / `erts_bld_uword` for an unsigned 64-bit value.
@@ -730,6 +732,7 @@ pub(crate) fn erts_alcu_gather_alloc_histograms(
     let proc = crate::erts_get_scheduler_data(crate::erts_current_proc_ref)
         .expect("gather_alloc_histograms runs on a scheduler");
     let scanner = Box::new(BlockscanScanner {
+        scanner_queue: None,
         blockscan,
         iref,
         proc,
@@ -742,7 +745,7 @@ pub(crate) fn erts_alcu_gather_alloc_histograms(
             finish: None,
         }),
     });
-    blockscan_dispatch(scanner, aux_work_tid);
+    raw::blockscan_dispatch(scanner, aux_work_tid);
     1
 }
 
@@ -764,6 +767,7 @@ pub(crate) fn erts_alcu_gather_carrier_info(
         .expect("gather_carrier_info runs on a scheduler");
     let allocator_atom = crate::atom_cache::put(allocator);
     let scanner = Box::new(BlockscanScanner {
+        scanner_queue: None,
         blockscan,
         iref,
         proc,
@@ -776,7 +780,7 @@ pub(crate) fn erts_alcu_gather_carrier_info(
             finish: None,
         }),
     });
-    blockscan_dispatch(scanner, aux_work_tid);
+    raw::blockscan_dispatch(scanner, aux_work_tid);
     1
 }
 
@@ -833,6 +837,7 @@ enum BlockscanKind {
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7093-7126 (`blockscan_t`), OTP-29.1.1.
 struct BlockscanScanner {
+    scanner_queue: Option<std::ptr::NonNull<Self>>,
     blockscan: arinsal_alloc::typed::BlockscanState,
     iref: crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     proc: crate::ProcRef,
@@ -849,18 +854,11 @@ impl BlockscanScanner {
     }
 }
 
-#[derive(Default)]
-struct BlockscanYieldQueue {
-    current: Option<Box<BlockscanScanner>>,
-    pending_next_op: Option<arinsal_alloc::BlockscanOp>,
-    waiting: std::collections::VecDeque<Box<BlockscanScanner>>,
-}
-
 /// Per-aux-work-thread yielding allocator blockscan queue (`awdp->yield.alcu_blockscan`).
 // Port of erts/emulator/beam/erl_alloc_util.h:269-274 (`ErtsAlcuBlockscanYieldData`), OTP-29.1.1.
 pub(crate) struct ErtsAlcuBlockscanYieldData {
     later_op: std::cell::UnsafeCell<arinsal_thr_progress::ErtsThrPrgrLaterOp>,
-    queue: std::cell::RefCell<BlockscanYieldQueue>,
+    queue: std::cell::RefCell<raw::BlockscanYieldQueue>,
 }
 
 impl ErtsAlcuBlockscanYieldData {
@@ -868,30 +866,9 @@ impl ErtsAlcuBlockscanYieldData {
     pub(crate) fn new() -> Self {
         Self {
             later_op: std::cell::UnsafeCell::new(arinsal_thr_progress::ErtsThrPrgrLaterOp::new()),
-            queue: std::cell::RefCell::new(BlockscanYieldQueue::default()),
+            queue: std::cell::RefCell::new(raw::BlockscanYieldQueue::default()),
         }
     }
-}
-
-// Port of erts/emulator/beam/erl_alloc_util.c:7443-7474 (`blockscan_dispatch`), OTP-29.1.1.
-fn blockscan_dispatch(scanner: Box<BlockscanScanner>, aux_work_tid: usize) {
-    crate::erl_process::erts_scheduler().erts_schedule_misc_aux_work(aux_work_tid, move || {
-        blockscan_sched_trampoline(scanner);
-    });
-}
-
-// Port of erts/emulator/beam/erl_alloc_util.c:7419-7441 (`blockscan_sched_trampoline`), OTP-29.1.1.
-fn blockscan_sched_trampoline(scanner: Box<BlockscanScanner>) {
-    crate::erl_process::with_current_alcu_blockscan(|aux_work_data, yield_data| {
-        let mut queue = yield_data.queue.borrow_mut();
-        if queue.current.is_some() {
-            queue.waiting.push_back(scanner);
-        } else {
-            queue.current = Some(scanner);
-        }
-        drop(queue);
-        crate::erl_process::erts_more_yield_aux_work(aux_work_data);
-    });
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7476-7489 (`continue_scan_after_thr_prgr`), OTP-29.1.1.
@@ -899,7 +876,7 @@ fn continue_scan_after_thr_prgr(_arg: *mut ()) {
     crate::erl_process::with_current_alcu_blockscan(|aux_work_data, yield_data| {
         let mut queue = yield_data.queue.borrow_mut();
         let next_op = queue.pending_next_op.take();
-        if let Some(scanner) = queue.current.as_mut() {
+        if let Some(scanner) = queue.current_mut() {
             scanner.blockscan.set_next_op(next_op);
         }
         drop(queue);
@@ -910,12 +887,7 @@ fn continue_scan_after_thr_prgr(_arg: *mut ()) {
 // Port of erts/emulator/beam/erl_alloc_util.c:7491-7515 (`next_scanner_after_thr_prgr`), OTP-29.1.1.
 fn next_scanner_after_thr_prgr(_arg: *mut ()) {
     crate::erl_process::with_current_alcu_blockscan(|aux_work_data, yield_data| {
-        let finished = {
-            let mut queue = yield_data.queue.borrow_mut();
-            let finished = queue.current.take();
-            queue.current = queue.waiting.pop_front();
-            finished
-        };
+        let finished = yield_data.queue.borrow_mut().advance();
         drop(finished);
         crate::erl_process::erts_more_yield_aux_work(aux_work_data);
     });
@@ -931,7 +903,7 @@ pub(crate) fn erts_handle_yielded_alcu_blockscan(
     yield_data: &ErtsAlcuBlockscanYieldData,
 ) -> bool {
     let mut queue = yield_data.queue.borrow_mut();
-    let Some(scanner) = queue.current.as_mut() else {
+    let Some(scanner) = queue.current_mut() else {
         return false;
     };
     let Some(next_op) = scanner.blockscan.next_op() else {
@@ -992,9 +964,8 @@ pub(crate) fn erts_handle_yielded_alcu_blockscan(
         false
     } else {
         if esdp.is_none() {
-            let finished = queue.current.take();
-            queue.current = queue.waiting.pop_front();
-            let has_next = queue.current.is_some();
+            let finished = queue.advance();
+            let has_next = queue.current_mut().is_some();
             drop(queue);
             drop(finished);
             return has_next;
@@ -1382,17 +1353,14 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4609-4625 ({connection_id, Node}), OTP-29.1.1.
         "connection_id" => {
-            let Some(node) = value.as_atom() else {
-                return Some(erts_bif_prep_error(p, EXC_BADARG));
-            };
-            let Some(dep) = crate::node_tables::find_dist_entry(node) else {
+            let dep = value
+                .as_atom()
+                .and_then(crate::node_tables::erts_sysname_to_connected_dist_entry);
+            let Some(dep) = dep else {
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             };
             let con_id = {
                 let _entry = dep.rlock();
-                if dep.cid() == Term::NIL {
-                    return Some(erts_bif_prep_error(p, EXC_BADARG));
-                }
                 u64::from(dep.connection_id())
             };
             Some(TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(con_id))
@@ -1409,7 +1377,9 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
         // Port of erts/emulator/beam/erl_bif_info.c:4602-4608 ({process_status, Pid}), OTP-29.1.1.
         "process_status" => {
             let pid = crate::Pid::from_term(value)?;
-            Some(crate::process::erts_process_status(pid))
+            crate::erts_proc_sched_data_ref(p.process(), |esdp| {
+                crate::process::erts_process_status(esdp, pid)
+            })
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4626-4664 ({link_list, Pid}), OTP-29.1.1.
         "link_list" => {
@@ -1448,30 +1418,22 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
             }
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4751-4761 ({channel_number, Node}), OTP-29.1.1.
-        "channel_number" => match value.as_atom() {
-            Some(atoms::NONAME) => Some(Term::make_small(0)),
-            Some(node) => {
-                let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
-                    let _entry = dep.rlock();
-                    (dep.cid() != Term::NIL).then_some(u64::from(dep.connection_id()))
+        "channel_number" => {
+            let channel = value
+                .as_atom()
+                .and_then(crate::node_tables::find_dist_entry)
+                .map_or(Term::atom(atoms::UNDEFINED), |dep| {
+                    Term::make_small(i64::from(dep.channel_no()))
                 });
-                match channel {
-                    Some(channel) => Some(
-                        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-                            .int_from_u64(channel),
-                    ),
-                    None => Some(Term::atom(atoms::UNDEFINED)),
-                }
-            }
-            None => Some(Term::atom(atoms::UNDEFINED)),
-        },
+            Some(channel)
+        }
         // Port of erts/emulator/beam/erl_bif_info.c:4802-4812 ({dist_ctrl, Node}), OTP-29.1.1.
         "dist_ctrl" => {
             let controller = value.as_atom().and_then(|node| {
-                let dep = crate::node_tables::find_dist_entry(node)?;
-                let _entry = dep.rwlock();
+                let dep = crate::node_tables::erts_sysname_to_connected_dist_entry(node)?;
+                let _entry = dep.rlock();
                 let cid = dep.cid();
-                (cid != Term::NIL).then_some(cid)
+                (cid.is_pid() || cid.is_port()).then_some(cid)
             });
             Some(controller.unwrap_or_else(|| Term::atom(atoms::UNDEFINED)))
         }
@@ -2159,7 +2121,7 @@ pub(crate) fn internal_state_set(
             crate::erl_process::timer::erts_start_timer_callback(
                 timeout.max(0) as u64,
                 test_multizero_timeout_in_timeout,
-                p.proc_ptr().inc_refc().into_raw() as usize,
+                p.proc_ptr().inc_refc().into_raw().cast(),
             );
             return Term::atom(atoms::OK);
         }
@@ -2382,14 +2344,11 @@ pub(crate) fn internal_state_set(
             let Some(node) = value.as_atom() else {
                 return Term::atom(atoms::FALSE);
             };
-            let Some(dep) = crate::node_tables::find_dist_entry(node) else {
+            let Some(dep) = crate::node_tables::erts_sysname_to_connected_dist_entry(node) else {
                 return Term::atom(atoms::FALSE);
             };
             let connection_id = {
                 let _entry = dep.rlock();
-                if dep.cid() == Term::NIL {
-                    return Term::atom(atoms::FALSE);
-                }
                 dep.connection_id()
             };
             crate::dist::erts_kill_dist_connection(&dep, connection_id);
@@ -2617,7 +2576,7 @@ arinsal_term::magic_payload!(EmptyMagicRef => empty_magic_ref_destructor);
 
 // Port of erts/emulator/beam/erl_bif_info.c:4976-4996 (test_multizero_timeout_in_timeout,
 // test_multizero_timeout_in_timeout2, test_multizero_timeout_in_timeout3), OTP-29.1.1.
-fn test_multizero_timeout_in_timeout(vproc: usize) {
+fn test_multizero_timeout_in_timeout(vproc: *mut std::ffi::c_void) {
     crate::erl_process::timer::erts_start_timer_callback(
         0,
         test_multizero_timeout_in_timeout2,
@@ -2625,7 +2584,7 @@ fn test_multizero_timeout_in_timeout(vproc: usize) {
     );
 }
 
-fn test_multizero_timeout_in_timeout2(vproc: usize) {
+fn test_multizero_timeout_in_timeout2(vproc: *mut std::ffi::c_void) {
     crate::erl_process::timer::erts_start_timer_callback(
         0,
         test_multizero_timeout_in_timeout3,
@@ -2633,8 +2592,8 @@ fn test_multizero_timeout_in_timeout2(vproc: usize) {
     );
 }
 
-fn test_multizero_timeout_in_timeout3(vproc: usize) {
-    let proc = crate::erl_process::erts_proc_take_callback_refc(vproc as *mut ());
+fn test_multizero_timeout_in_timeout3(vproc: *mut std::ffi::c_void) {
+    let proc = crate::erl_process::erts_proc_take_callback_refc(vproc.cast());
     let mp = crate::erts_alloc_message(0);
     let msg = crate::atom_cache::put("multizero_timeout_in_timeout_done");
     crate::erts_queue_message(

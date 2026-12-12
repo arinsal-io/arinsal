@@ -2,19 +2,18 @@
 
 use super::{
     CONTEXT_REDS_SYS, CP, DirtyKind, ERTS_POLL_NO_TIMEOUT, ERTS_SSI_FLG_SUSPENDED, Enqueue,
-    ErtsSchedulerData, HeldMainLock, MsaccState, PendingSlot, Pid, Priority, ProcPtr, ProcRef,
-    Process, PsFlg, QUEUED, SchedDataAddr, Scheduler, SchedulerType, Stolen, WAITING, aux_work_tmo,
-    balance, context_reds, dirty_run_queue, erl_process_psd, erl_time_sup,
-    erts_aux_work_timeout_late_init, erts_check_io, erts_create_pollset_thread,
-    erts_create_timer_wheel, erts_io_clear_nif_select_handles, erts_msacc_init_thread,
-    erts_msacc_push_and_set_state, erts_port_task_outstanding_io_tasks, erts_proc_sig_send_pending,
-    erts_sched_chk_cpu_bind_flag, erts_sched_init_check_cpu_bind, erts_sched_poll_enabled,
-    erts_sched_set_wakeup_other_threshold, erts_sched_set_wakeup_other_type,
-    erts_sched_wall_time_change, erts_time2reds, erts_tse_fetch, erts_tse_prepare_timed,
-    erts_tse_return, erts_tse_wait, handle_aux_work, have_dirty_work, immigrate,
-    need_dirty_sig_handling, port_ref, proc_ref, psflg, run_queue, runq_check_wakeup_other,
-    sched_active, sched_data_key, sched_stat, sched_waiting, ssi, suspend_scheduler, thr_progress,
-    timer, try_steal_task, twheel,
+    ErtsSchedulerData, HeldMainLock, MsaccState, PendingSlot, Priority, ProcPtr, ProcRef, Process,
+    PsFlg, SchedDataAddr, SchedulerType, Stolen, aux_work_tmo, balance, context_reds,
+    dirty_run_queue, erl_process_psd, erl_time_sup, erts_aux_work_timeout_late_init, erts_check_io,
+    erts_create_pollset_thread, erts_create_timer_wheel, erts_io_clear_nif_select_handles,
+    erts_msacc_init_thread, erts_msacc_push_and_set_state, erts_port_task_outstanding_io_tasks,
+    erts_proc_sig_send_pending, erts_sched_chk_cpu_bind_flag, erts_sched_init_check_cpu_bind,
+    erts_sched_poll_enabled, erts_sched_set_wakeup_other_threshold,
+    erts_sched_set_wakeup_other_type, erts_sched_wall_time_change, erts_time2reds, erts_tse_fetch,
+    erts_tse_prepare_timed, erts_tse_return, erts_tse_wait, handle_aux_work, have_dirty_work,
+    immigrate, need_dirty_sig_handling, port_ref, proc_ref, psflg, run_queue,
+    runq_check_wakeup_other, sched_active, sched_data_key, sched_stat, sched_waiting, ssi,
+    suspend_scheduler, thr_progress, timer, try_steal_task, twheel,
 };
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::thread;
@@ -193,12 +192,12 @@ fn execute_port(esdp: &ErtsSchedulerData, rq: &mut run_queue::RqHold<'_>) {
     // Port of erts/emulator/beam/erl_port_task.c:1704 (`*curr_port_pp = pp`), OTP-29.1.1.
     let pp = port_ref(&port);
     debug_assert!(esdp.current_port.get().is_null());
-    esdp.current_port.set(pp.as_port_head());
+    esdp.current_port.set(pp.as_ptr().cast_const());
     crate::msacc::erts_msacc_set_state(MsaccState::Port);
     let crate::drv::ports::PortExecution { active, reds } = pp.execute(id);
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
     // Port of erts/emulator/beam/erl_port_task.c:1881 (`*curr_port_pp = NULL`), OTP-29.1.1.
-    debug_assert_eq!(esdp.current_port.get(), pp.as_port_head());
+    debug_assert_eq!(esdp.current_port.get(), pp.as_ptr().cast_const());
     esdp.current_port.set(std::ptr::null());
     rq.lock();
     if active {
@@ -1330,31 +1329,5 @@ fn erts_dirty_process_main(esdp: &ErtsSchedulerData) -> ! {
         let (held, reds) = run_slice(esdp, &item, held, start_time);
         c_p = Some((item, held));
         calls = reds;
-    }
-}
-
-impl Scheduler {
-    /// Inspect a process only while it is not running, holding its main process lock.
-    ///
-    /// `ERTS_PROC_LOCK_MAIN` excludes a scheduler executing the process while the callback
-    /// reads it; the state is checked again after taking the lock.
-    /// Port of erts/emulator/beam/erl_debugger.c:570-600, OTP-29.1.1.
-    pub fn inspect_waiting<R>(
-        &self,
-        pid: Pid,
-        inspect: impl FnOnce(&crate::Process) -> R,
-    ) -> Option<R> {
-        // A suspended process may still sit in a run queue (erts: not RUNNING); a scheduler
-        // that selects it sets RUNNING before it takes the main lock.
-        // `rp = erts_proc_lookup_raw(pid)` of suspended_proc_lock.
-        let inspectable = |state| state == WAITING || state == QUEUED;
-        crate::erl_process::proc_tab_lookup_raw(pid, |process| {
-            if !inspectable(process.run_state().read_acqb()) {
-                return None;
-            }
-            let _main = process.lock_main();
-            inspectable(process.run_state().read_acqb()).then(|| inspect(process))
-        })
-        .flatten()
     }
 }

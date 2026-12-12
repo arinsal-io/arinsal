@@ -8,22 +8,24 @@ use crate::res_monitor::ResourceMonitor;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
 use crate::{
-    ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT, EnvHeap, EnvOptions, ErlNifEnv,
-    ErlNifMonitor, ErtsModuleNif, ErtsNifOnHaltData, Library, NifError, NifFunction, NifImage,
-    NifLibrary, NifMessageEnv,
+    DdllHandle, ERTS_MOD_NIF_FLG_DELAY_HALT, ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT,
+    EnvHeap, EnvOptions, ErlNifEntry, ErlNifEnv, ErlNifMonitor, ErtsModuleNif, ErtsNifOnHaltData,
+    NifError, NifFunction, NifImage, NifInitFunc, NifLibrary, NifMessageEnv,
 };
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::raw::{BinaryView, OwnedBinaryRef};
 use arinsal_alloc::typed::BinaryBlock;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_drv::erl_unix_sys_ddll::{ERL_DE_NO_ERROR, raw as ddll};
 use arinsal_drv::io::erts_driver_monitor_to_ref;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::raw::{BinRef, Cons, ERTS_REF_THING_SIZE};
 use arinsal_term::{
     ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder, ZeroCountMagicBin,
 };
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::mem::MaybeUninit;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -651,10 +653,7 @@ impl ErtsModuleNif {
             // SAFETY: no other reference can access the library after the last decrement.
             unsafe {
                 debug_assert!((*lib).handle.load(Ordering::Relaxed).is_null());
-                debug_assert_eq!(
-                    (*lib).head.module_atom.load(Ordering::Relaxed),
-                    arinsal_erts_process::ERTS_NIF_MOD_UNLOADED
-                );
+                debug_assert!((*lib).erts_nif_get_module().is_null());
                 free_lib(lib);
             }
         }
@@ -686,17 +685,122 @@ impl ErtsModuleNif {
         drop(handle);
     }
 
-    // Port of erts/emulator/beam/erl_nif.c:2611-2614 (really_close_dynlib), OTP-29.1.1.
-    fn take_handle(&self) -> Option<Library> {
-        let handle = self.handle.swap(ptr::null_mut(), Ordering::Relaxed);
-        // SAFETY: the unique non-null handle comes from Library::into_raw.
-        (!handle.is_null()).then(|| unsafe { Library::from_raw(handle) })
+    // Port of erts/emulator/beam/erl_nif.c (erts_load_nif error cleanup), OTP-29.1.1.
+    fn take_handle(&self) -> DdllHandle {
+        DdllHandle(self.handle.swap(ptr::null_mut(), Ordering::Relaxed))
     }
 }
 
 impl Drop for ErtsModuleNif {
     fn drop(&mut self) {
         drop(self.take_handle());
+    }
+}
+
+type DdllErrorHandler = unsafe extern "C" fn(*mut c_void, *const c_char);
+
+// Port of erts/emulator/beam/erl_nif.c (enif_dlopen), OTP-29.1.1.
+#[unsafe(no_mangle)]
+extern "C" fn enif_dlopen(
+    library: *const c_char,
+    err_handler: Option<DdllErrorHandler>,
+    err_arg: *mut c_void,
+) -> *mut c_void {
+    let mut err = ddll::ErtsSysDdllError::default();
+    let mut handle = ptr::null_mut();
+    let mut init = ptr::null_mut();
+    // SAFETY: the C caller supplies a terminated path and a valid callback and context,
+    // if present. DDLL uses a private diagnostic and the opened reference keeps init live.
+    unsafe {
+        if ddll::erts_sys_ddll_open(cstr(library).to_bytes(), &mut handle, Some(&mut err))
+            == ERL_DE_NO_ERROR
+        {
+            if ddll::erts_sys_ddll_load_nif_init(handle, &mut init, &mut err) == ERL_DE_NO_ERROR {
+                ddll::erts_sys_ddll_call_init(init);
+            }
+        } else if let Some(handler) = err_handler {
+            handler(err_arg, err.text().map_or(ptr::null(), CStr::as_ptr));
+        }
+    }
+    handle
+}
+
+// Port of erts/emulator/beam/erl_nif.c (enif_dlsym), OTP-29.1.1.
+#[unsafe(no_mangle)]
+extern "C" fn enif_dlsym(
+    handle: *mut c_void,
+    symbol: *const c_char,
+    err_handler: Option<DdllErrorHandler>,
+    err_arg: *mut c_void,
+) -> *mut c_void {
+    let mut err = ddll::ErtsSysDdllError::default();
+    let mut address = ptr::null_mut();
+    // SAFETY: the caller keeps the handle live, passes a terminated name, and supplies
+    // a valid callback and context if present. The descriptor lives through the callback.
+    unsafe {
+        if ddll::erts_sys_ddll_sym2(handle, cstr(symbol), &mut address, Some(&mut err))
+            != ERL_DE_NO_ERROR
+            && let Some(handler) = err_handler
+        {
+            handler(err_arg, err.text().map_or(ptr::null(), CStr::as_ptr));
+        }
+    }
+    address
+}
+
+pub(crate) fn retain_exports() {
+    std::hint::black_box([enif_dlopen as *const (), enif_dlsym as *const ()]);
+}
+
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
+pub(crate) fn open_nif_library(path: &[u8]) -> Result<DdllHandle, NifError> {
+    let mut handle = ptr::null_mut();
+    let mut err = ddll::ErtsSysDdllError::default();
+    // SAFETY: this load owns its diagnostic and does not access the driver's error table.
+    let status = unsafe { ddll::erts_sys_ddll_open(path, &mut handle, Some(&mut err)) };
+    if status != ERL_DE_NO_ERROR {
+        return Err(NifError::Link(err));
+    }
+    Ok(DdllHandle(handle))
+}
+
+pub(crate) fn open_nif_library_noext(path: &Path) -> Result<DdllHandle, NifError> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| NifError::BadLibrary("library path contains a NUL byte".into()))?;
+    let mut handle = ptr::null_mut();
+    let mut err = ddll::ErtsSysDdllError::default();
+    // SAFETY: this load owns its diagnostic and does not access the driver's error table.
+    let status = unsafe { ddll::erts_sys_ddll_open_noext(&path, &mut handle, Some(&mut err)) };
+    if status != ERL_DE_NO_ERROR {
+        return Err(NifError::Link(err));
+    }
+    Ok(DdllHandle(handle))
+}
+
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
+pub(crate) fn load_nif_init(handle: &DdllHandle) -> Result<*mut c_void, NifError> {
+    let mut init = ptr::null_mut();
+    let mut err = ddll::ErtsSysDdllError::default();
+    // SAFETY: the owner keeps the library open through both symbol lookups.
+    let status = unsafe { ddll::erts_sys_ddll_load_nif_init(handle.0, &mut init, &mut err) };
+    if status != ERL_DE_NO_ERROR {
+        return Err(NifError::MissingInit(err));
+    }
+    debug_assert!(!init.is_null());
+    Ok(init)
+}
+
+// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_call_nif_init), OTP-29.1.1.
+pub(crate) fn call_nif_init(init: &NifInitFunc<'_>) -> *const ErlNifEntry {
+    // SAFETY: the initializer has the NIF ABI and its library is owned by init.
+    unsafe { ddll::erts_sys_ddll_call_init(init.init) }.cast()
+}
+
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif error, really_close_dynlib), OTP-29.1.1.
+pub(crate) fn close_dynlib_handle(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: the caller transfers a live reference and no code relies on it after close.
+        unsafe { ddll::erts_sys_ddll_close2(handle, None, None) };
     }
 }
 
@@ -777,10 +881,59 @@ fn really_close_dynlib(lib: *mut ErtsModuleNif) {
     // last unload job owns the handle and the native code's structure reference.
     unsafe {
         (*lib).call_unload();
-        drop((*lib).take_handle());
+        close_dynlib_handle((*lib).handle.load(Ordering::Relaxed));
+        (*lib).handle.store(ptr::null_mut(), Ordering::Relaxed);
         erts_release_code_mod_permission();
         ErtsModuleNif::deref_nifmod(lib);
     }
+}
+
+type NifOptionCallback = extern "C" fn(*mut c_void);
+
+unsafe extern "C" {
+    fn enif_option_callback(args: *mut c_void) -> Option<NifOptionCallback>;
+}
+
+const ERL_NIF_OPT_DELAY_HALT: c_int = 1;
+const ERL_NIF_OPT_ON_HALT: c_int = 2;
+const ERL_NIF_OPT_ON_UNLOAD_THREAD: c_int = 3;
+
+// Port of erts/emulator/beam/erl_nif.c (enif_set_option), OTP-29.1.1.
+#[unsafe(no_mangle)]
+extern "C" fn enif_set_option_v(env: *const ErlNifEnv, option: c_int, args: *mut c_void) -> c_int {
+    // SAFETY: the C entry point supplies a live environment or NULL.
+    let Some(lib) = (unsafe { env.as_ref() }).and_then(ErlNifEnv::module_nif) else {
+        return libc::EINVAL;
+    };
+    if option_flags(lib) & ERTS_MOD_NIF_FLG_LOADING == 0 {
+        return libc::EINVAL;
+    }
+
+    // SAFETY: only the load or upgrade callback can mutate its unpublished library's options.
+    let options = unsafe { &mut *lib.options.get() };
+    match option {
+        ERL_NIF_OPT_DELAY_HALT if options.flags & ERTS_MOD_NIF_FLG_DELAY_HALT == 0 => {
+            options.flags |= ERTS_MOD_NIF_FLG_DELAY_HALT;
+        }
+        ERL_NIF_OPT_ON_HALT if options.flags & ERTS_MOD_NIF_FLG_ON_HALT == 0 => {
+            // SAFETY: the variadic ABI for this option supplies an ErlNifOnHaltCallback pointer.
+            let Some(callback) = (unsafe { enif_option_callback(args) }) else {
+                return libc::EINVAL;
+            };
+            debug_assert!(options.on_halt.callback.is_none());
+            options.on_halt.callback = Some(callback);
+            options.flags |= ERTS_MOD_NIF_FLG_ON_HALT;
+        }
+        ERL_NIF_OPT_ON_UNLOAD_THREAD if options.on_unload_thread.is_none() => {
+            // SAFETY: the variadic ABI supplies the unload callback of the same signature.
+            let Some(callback) = (unsafe { enif_option_callback(args) }) else {
+                return libc::EINVAL;
+            };
+            options.on_unload_thread = Some(callback);
+        }
+        _ => return libc::EINVAL,
+    }
+    0
 }
 
 pub(crate) fn option_flags(lib: &ErtsModuleNif) -> c_int {
@@ -891,13 +1044,29 @@ pub(crate) fn pre_nif_standalone(
     unsafe { ErlNifEnv::from_process(std::ptr::from_mut(proc), lib, std::ptr::null()) }
 }
 
+impl ErtsModuleNif {
+    /// Invoke a function of this library in its live NIF environment.
+    ///
+    /// # Safety
+    /// The callback accepts this env and the argv pointer has argc live terms.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_call_nif), OTP-29.1.1.
+    pub unsafe fn call(
+        &self,
+        env: *mut ErlNifEnv,
+        fptr: crate::NifFn,
+        args: (*const Term, usize),
+    ) -> Term {
+        call_fptr(env, fptr, args)
+    }
+}
+
 /// `(*fp)(&env, argc, argv)`.
 pub(crate) fn call_fptr(
-    env: &mut ErlNifEnv,
+    env: *mut ErlNifEnv,
     fptr: crate::NifFn,
     (argv, argc): (*const Term, usize),
 ) -> Term {
-    // SAFETY: the pointer belongs to a loaded library and argv holds argc live terms.
+    // SAFETY: the owner keeps the callback, environment and argc argument terms live.
     unsafe { fptr(env, argc as c_int, argv) }
 }
 
@@ -915,7 +1084,7 @@ pub(crate) fn load_standalone(
     let ptr = erts_alloc_fnf(ErtsAlcType::NIF, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::NIF, bytes))
         .cast::<ErtsModuleNif>();
-    let mut lib = image.create_lib();
+    let mut lib = image.create_lib(ptr::null());
     for function in &mut lib.functions {
         function.standalone = ptr.as_ptr();
     }
@@ -1006,7 +1175,6 @@ pub(crate) fn standalone_module(function: &NifFunction) -> &ErtsModuleNif {
 
 pub(crate) fn unload_standalone(lib: &mut NifLibrary) {
     lib.unload_resource_types();
-    lib.clear_module_atom();
     // SAFETY: dropping lib consumes the standalone instance's two references.
     unsafe {
         ErtsModuleNif::deref_dynlib(lib.0.as_ptr());
@@ -1058,7 +1226,9 @@ impl ErlNifEnv {
     /// # Safety
     /// The environment is live and was initialized by `erts_pre_nif`.
     pub unsafe fn module(env: *const Self) -> *const ErtsModuleNif {
-        deref(env).mod_nif
+        // SAFETY: env is live, and this place read does not borrow the environment through
+        // a reference while the native callback is using its raw pointer.
+        unsafe { (&raw const (*env).mod_nif).read() }
     }
 
     /// Return the process address for VM operations, or null for a phony process or null env.

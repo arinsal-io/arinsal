@@ -37,7 +37,7 @@ fn coverage_mode_atom(mode: CoverageMode) -> Term {
 }
 
 pub(crate) fn coverage_mode_from(term: Term) -> Option<CoverageMode> {
-    let text = global_atoms().text(term.as_atom()?)?;
+    let text = global_atoms().text(term.as_atom()?);
     match text {
         "none" => Some(CoverageMode::None),
         "function" => Some(CoverageMode::Function),
@@ -51,7 +51,7 @@ pub(crate) fn coverage_mode_from(term: Term) -> Option<CoverageMode> {
 /// `modp->curr.code_hdr` of `erts_get_module(module)`.
 // Port of erts/emulator/beam/erl_bif_coverage.c:133-141, OTP-29.1.1.
 fn coverage_version(module: Term) -> Option<&'static crate::module::ModuleInstance> {
-    let name = global_atoms().text(module.as_atom()?)?;
+    let name = global_atoms().text(module.as_atom()?);
     let instance = crate::module::erts_get_module(name, erts_active_code_ix())
         .and_then(crate::module::Module::curr)?;
     let version = instance;
@@ -276,7 +276,7 @@ pub(crate) extern "C" fn code_get_coverage_2(
         get_function_coverage(p, hdr)
     } else if kind == atoms::LINE {
         get_line_coverage(p, hdr)
-    } else if global_atoms().text(kind) == Some("cover_id_line") {
+    } else if global_atoms().text(kind) == "cover_id_line" {
         get_cover_id_line(p, hdr)
     } else {
         bif_badarg(c_p)

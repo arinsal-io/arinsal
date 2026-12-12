@@ -2,7 +2,8 @@
 //! OTP-29.1.1: the backend members that follow `DbTableCommon` in one table allocation.
 
 use super::super::{
-    CATree, DB_CA_ORDERED_SET, DB_ORDERED_SET, DbTable, DbTableCommon, HashStorage, TreeRoot,
+    CATree, DB_CA_ORDERED_SET, DB_FINE_LOCKED_AUTO, DB_ORDERED_SET, DbTable, DbTableCommon,
+    HashStorage, TreeRoot,
 };
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -80,16 +81,16 @@ impl DbTable {
         self.suffix.get()
     }
 
-    /// `&tb->hash` of a hash table, for the lock-free `lock_array_resize_state` read.
-    pub(in crate::db) fn hash_suffix(&self) -> Option<&DbTableHash> {
-        if self.common().r#type & (DB_ORDERED_SET | DB_CA_ORDERED_SET) != 0 {
-            return None;
-        }
-        // SAFETY: `common.type` says the hash member is live. Only its atomic word is shared
-        // without the table lock; the storage after it is reached through the lock guards.
-        // A reader that loaded the pointer before `tid_clear` may read this word after
-        // `schedule_free_dbtable` overlaid `release`, as `DB_HASH_ADAPT_NUMBER_OF_LOCKS` does.
-        Some(unsafe { &*std::ptr::addr_of!((*self.suffix_ptr()).hash).cast::<DbTableHash>() })
+    /// The hash resize word can be read before acquiring the table lock.
+    #[inline(always)]
+    pub(in crate::db) fn hash_resize_state(&self) -> Option<&AtomicUsize> {
+        (self.common().r#type & (DB_ORDERED_SET | DB_CA_ORDERED_SET | DB_FINE_LOCKED_AUTO)
+            == DB_FINE_LOCKED_AUTO)
+            .then(|| {
+                // SAFETY: this word is initialized for a hash table and remains atomic when
+                // enqueue_later_op writes the overlaid release.data.later.
+                unsafe { &*self.suffix_ptr().cast::<AtomicUsize>() }
+            })
     }
 
     /// `IS_HASH_TABLE(tb->common.type)`: the `hash` member is the live one.
@@ -132,31 +133,16 @@ impl DbTable {
         self.suffix_ptr().cast()
     }
 
-    /// Drop the backend member and overlay `release.data` on it. Only the common prefix stays
-    /// accessible afterwards.
-    // Port of erts/emulator/beam/erl_db.c (schedule_free_dbtable: &tb->release.data), OTP-29.1.1.
-    pub(in crate::db) fn release_suffix(&self) -> *mut ErtsThrPrgrLaterOp {
-        let suffix = self.suffix_ptr();
-        let r#type = self.common().r#type;
-        let counters = &self.common().counters;
-        // SAFETY: the refc reached zero: no guard or deletion uses the backend any more, and
-        // readers that may still hold the pointer access only the common prefix. The member
-        // selected by `common.type` is live, freed and dropped once here.
+    /// `&tb->release.data`: the backend has already released its allocations.
+    // Port of erts/emulator/beam/erl_db.c (schedule_free_dbtable), OTP-29.1.1.
+    pub(in crate::db) fn release_data(&self) -> *mut ErtsThrPrgrLaterOp {
+        // SAFETY: refc is zero, and only the hash's first atomic word can still be read
+        // by a lookup in progress. For ordered tables initialize the later-op's atomic.
         unsafe {
-            if r#type & DB_ORDERED_SET != 0 {
-                (*std::ptr::addr_of_mut!((*suffix).tree).cast::<TreeRoot>()).free_suffix(counters);
-                ManuallyDrop::drop(&mut (*suffix).tree);
-            } else if r#type & DB_CA_ORDERED_SET != 0 {
-                (*std::ptr::addr_of_mut!((*suffix).catree).cast::<CATree>())
-                    .free_suffix(self.common());
-                ManuallyDrop::drop(&mut (*suffix).catree);
-            } else {
-                let hash = std::ptr::addr_of_mut!((*suffix).hash).cast::<DbTableHash>();
-                (*hash).storage.free_suffix(counters);
-                std::ptr::drop_in_place(std::ptr::addr_of_mut!((*hash).storage));
+            let release = (&raw mut (*self.suffix_ptr()).release).cast::<ErtsThrPrgrLaterOp>();
+            if !self.is_hash_table() {
+                release.write(ErtsThrPrgrLaterOp::new());
             }
-            let release = std::ptr::addr_of_mut!((*suffix).release).cast::<ErtsThrPrgrLaterOp>();
-            release.write(ErtsThrPrgrLaterOp::new());
             release
         }
     }

@@ -307,11 +307,11 @@ fn write_command_payload(
             if res >= seg.len() {
                 res -= seg.len();
             } else {
-                port.enq(&seg[res..]);
+                port.driver_enq(&seg[res..]);
                 res = 0;
             }
         }
-        port.select(ofd, SELECT_WRITE | SELECT_USE, true);
+        crate::drv::driver_select(port, ofd, SELECT_WRITE | SELECT_USE, true);
     }
     Ok(())
 }
@@ -329,7 +329,7 @@ fn spawn_control(port: Port, dd: SysDriverData, command: u32, buf: &[u8]) -> isi
     };
     dd.set_exit_status(status);
     if let Some(ofd) = dd.ofd() {
-        port.select(ofd.fd().abs(), SELECT_WRITE | SELECT_USE, true);
+        crate::drv::driver_select(port, ofd.fd().abs(), SELECT_WRITE | SELECT_USE, true);
     }
     // erts calls ready_input directly: not every poll set reports an input event again on a
     // descriptor that already reported EOF.
@@ -361,11 +361,11 @@ mod spawn_entry {
         let port = dd.port();
         if let Some(ifd) = dd.ifd() {
             nbio_stop_fd(ifd);
-            port.select(ifd.fd().abs(), SELECT_USE, false);
+            crate::drv::driver_select(port, ifd.fd().abs(), SELECT_USE, false);
         }
         if let Some(ofd) = dd.ofd().filter(|&ofd| Some(ofd) != dd.ifd()) {
             nbio_stop_fd(ofd);
-            port.select(ofd.fd().abs(), SELECT_USE, false);
+            crate::drv::driver_select(port, ofd.fd().abs(), SELECT_USE, false);
         }
         dd.free();
     }
@@ -414,41 +414,42 @@ mod spawn_entry {
 
 /// Port of sys_drivers.c:1448 (ready_output).
 fn ready_output(port: Port, dd: SysDriverData, fd: i32) {
-    if port.sizeq() == 0 {
+    let (iov, vsize) = port.driver_peekq();
+    if iov.is_null() {
         if dd.is_busy() {
             dd.set_busy(false);
-            port.set_busy(false);
+            port.set_busy_port(false);
         }
-        port.select(fd, SELECT_WRITE, false);
+        crate::drv::driver_select(port, fd, SELECT_WRITE, false);
         if dd.pid() > 0 && dd.ofd().is_some_and(|ofd| ofd.fd() < 0) {
             // Opened with `in`: the output pipe closes once the command was sent.
-            port.select(fd, SELECT_WRITE | SELECT_USE, false);
+            crate::drv::driver_select(port, fd, SELECT_WRITE | SELECT_USE, false);
             dd.detach_output();
         }
         if dd.terminating() != 0 {
-            port.failure_atom("normal");
+            port.driver_failure_atom(b"normal");
         }
         return;
     }
-    match port.writev_queue(fd, MAX_VSIZE) {
-        Ok(n) if n > 0 => match port.deq(n) {
-            Some(left) => {
-                if dd.is_busy() && left < dd.low_watermark() {
-                    dd.set_busy(false);
-                    port.set_busy(false);
-                }
-            }
-            None => {
-                port.failure_posix(libc::EINVAL);
-            }
-        },
-        Ok(_) => {}
-        Err(error) => {
-            let errno = error.raw_os_error().unwrap_or(libc::EIO);
-            if errno != libc::EAGAIN && errno != libc::EINTR {
-                port.select(fd, SELECT_WRITE, false);
-                port.failure_posix(errno);
-            }
+    let iov = crate::drv::mem::slice(iov, (vsize as usize).min(MAX_VSIZE));
+    let n = crate::drv::mem::writev(fd, iov);
+    if n > 0 {
+        let left = port.driver_deq(n as usize);
+        if left == usize::MAX {
+            port.driver_failure_posix(libc::EINVAL);
+            return;
+        }
+        if dd.is_busy() && left < dd.low_watermark() {
+            dd.set_busy(false);
+            port.set_busy_port(false);
+        }
+    } else if n < 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if errno != libc::EAGAIN && errno != libc::EINTR {
+            crate::drv::driver_select(port, fd, SELECT_WRITE, false);
+            port.driver_failure_posix(errno);
         }
     }
 }
@@ -469,15 +470,15 @@ fn output(port: Port, dd: SysDriverData, buf: &[u8]) {
     let pb = dd.packet_size();
     let len = buf.len();
     if (pb == 2 && len > 0xffff) || (pb == 1 && len > 0xff) || dd.pid() == 0 {
-        port.failure_posix(libc::EINVAL);
+        port.driver_failure_posix(libc::EINVAL);
         return;
     }
     let header = packet_header(len, pb);
     let ofd = dd.ofd().map_or(-1, FdData::fd);
-    let qsz = port.sizeq();
+    let qsz = port.driver_sizeq();
     let qsz = if qsz != 0 {
-        port.enq(&header);
-        port.enq(buf);
+        port.driver_enq(&header);
+        port.driver_enq(buf);
         qsz + len + pb
     } else {
         let n = match sys::writev(
@@ -488,22 +489,22 @@ fn output(port: Port, dd: SysDriverData, buf: &[u8]) {
             Ok(n) => n,
             Err(errno) if errno == libc::EINTR || errno == libc::EAGAIN => 0,
             Err(errno) => {
-                port.failure_posix(errno);
+                port.driver_failure_posix(errno);
                 return;
             }
         };
         if n < pb {
-            port.enq(&header[n..]);
-            port.enq(buf);
+            port.driver_enq(&header[n..]);
+            port.driver_enq(buf);
         } else {
-            port.enq(&buf[n - pb..]);
+            port.driver_enq(&buf[n - pb..]);
         }
-        port.select(ofd, SELECT_WRITE | SELECT_USE, true);
+        crate::drv::driver_select(port, ofd, SELECT_WRITE | SELECT_USE, true);
         pb + len - n
     };
     if !dd.is_busy() && qsz >= dd.high_watermark() {
         dd.set_busy(true);
-        port.set_busy(true);
+        port.set_busy_port(true);
     }
 }
 
@@ -511,13 +512,13 @@ fn output(port: Port, dd: SysDriverData, buf: &[u8]) {
 /// error `err`. A failure can run `stop` and free the driver data before returning.
 fn port_inp_failure(port: Port, dd: SysDriverData, res: i32, err: i32) {
     if let Some(ifd) = dd.ifd() {
-        port.select(ifd.fd(), SELECT_READ | SELECT_WRITE, false);
+        crate::drv::driver_select(port, ifd.fd(), SELECT_READ | SELECT_WRITE, false);
         ifd.clear();
     }
     // sys_drivers.c:1217: the queue size under dd->blocking->pdl.
     if dd.blocking().is_some_and(|blocking| {
         let _pdl = blocking.pdl().lock();
-        port.sizeq() > 0
+        port.driver_sizeq() > 0
     }) {
         // Output is still being written by the async thread: fd_ready_async ends the port.
         dd.set_termination(if res == 0 { 2 } else { -err });
@@ -536,19 +537,20 @@ fn port_inp_failure(port: Port, dd: SysDriverData, res: i32, err: i32) {
                 };
                 report_exit(port, i64::from(status));
             }
-            port.failure_eof();
+            port.driver_failure_eof();
         }
     } else if dd.ifd().is_some() {
-        let errno = if dd.alive() == -1 { dd.status() } else { err };
-        port.init_ack_errno(errno);
+        // `errno` is still `err` from the failed read unless the child's status replaces it.
+        crate::sys_unix::set_errno(if dd.alive() == -1 { dd.status() } else { err });
+        port.erl_drv_init_ack(crate::drv::ERL_DRV_ERROR_ERRNO);
     } else {
-        port.failure_posix(err);
+        port.driver_failure_posix(err);
     }
 }
 
 /// `driver_report_exit(port, status)` (io.c:5181).
 fn report_exit(port: Port, status: i64) {
-    crate::port::driver_report_exit(port, port.id(), status);
+    crate::port::io::driver_report_exit(port, port.id(), status);
 }
 
 /// Port of sys_drivers.c:1267 (ready_input).
@@ -592,24 +594,24 @@ fn ready_input(port: Port, dd: SysDriverData, ready_fd: RawFd) {
         }
         let ack = crate::child_setup::ack_frame();
         let ofd = dd.ofd().expect("output pipe for handshake").fd();
-        if port.sizeq() > 0 {
-            port.enq(&ack);
+        if port.driver_sizeq() > 0 {
+            port.driver_enq(&ack);
         } else if let Err(errno) = sys::write(ofd.abs(), &ack)
             && (errno == libc::EAGAIN || errno == libc::EINTR)
         {
-            port.enq(&ack);
+            port.driver_enq(&ack);
         }
         if ifd.fd() < 0 {
-            port.select(ready_fd, SELECT_READ | SELECT_USE, false);
+            crate::drv::driver_select(port, ready_fd, SELECT_READ | SELECT_USE, false);
             dd.detach_input();
         }
-        if ofd < 0 || port.sizeq() > 0 {
+        if ofd < 0 || port.driver_sizeq() > 0 {
             // Select to close the descriptor, or to write the queue.
-            port.select(ofd.abs(), SELECT_WRITE | SELECT_USE, true);
+            crate::drv::driver_select(port, ofd.abs(), SELECT_WRITE | SELECT_USE, true);
         }
-        port.set_os_pid(i64::from(dd.pid()));
+        port.erl_drv_set_os_pid(i64::from(dd.pid()));
         // erl_drv_init_ack(port_num, (ErlDrvData)dd).
-        port.init_ack_opened(dd.drv_data());
+        port.erl_drv_init_ack(dd.drv_data());
         return;
     }
     let remain = ifd.remain();
@@ -618,7 +620,9 @@ fn ready_input(port: Port, dd: SysDriverData, ready_fd: RawFd) {
             Err(errno) if errno == libc::EAGAIN || errno == libc::EINTR => {}
             Err(errno) => port_inp_failure(port, dd, -1, errno),
             Ok([]) => port_inp_failure(port, dd, 0, 0),
-            Ok(bytes) => port.driver_output(bytes),
+            Ok(bytes) => {
+                port.driver_output(Some(bytes));
+            }
         });
     } else if remain > 0 {
         // Read the rest of a split packet.
@@ -675,7 +679,7 @@ fn ready_input_packets(
             _ => u32::from_be_bytes(header) as usize,
         };
         if len <= bytes.len() {
-            port.driver_output(&bytes[..len]);
+            port.driver_output(Some(&bytes[..len]));
             bytes = &bytes[len..];
         } else {
             if !ifd.start_packet(len, bytes) {
@@ -763,7 +767,8 @@ mod fd_entry {
         let port = dd.port();
         let blocking_size = dd.free_blocking();
         if let Some(ifd) = dd.ifd() {
-            port.select(
+            crate::drv::driver_select(
+                port,
                 ifd.fd().abs(),
                 crate::drv::SELECT_USE_NO_CALLBACK | SELECT_READ | SELECT_WRITE,
                 false,
@@ -771,7 +776,8 @@ mod fd_entry {
             nbio_stop_fd(ifd);
         }
         if let Some(ofd) = dd.ofd().filter(|&ofd| Some(ofd) != dd.ifd()) {
-            port.select(
+            crate::drv::driver_select(
+                port,
                 ofd.fd().abs(),
                 crate::drv::SELECT_USE_NO_CALLBACK | SELECT_WRITE,
                 false,
@@ -844,23 +850,30 @@ mod fd_entry {
             n if n > 0 => {
                 // sys_drivers.c:1545-1554: driver_deq under dd->blocking->pdl.
                 let pdl = blocking.pdl().lock();
-                let Some(left) = port.deq(n as usize) else {
+                let left = port.driver_deq(n as usize);
+                if left == usize::MAX {
                     drop(pdl);
-                    port.failure_posix(libc::EINVAL);
+                    port.driver_failure_posix(libc::EINVAL);
                     return;
-                };
+                }
                 if dd.is_busy() && left < dd.low_watermark() {
                     dd.set_busy(false);
-                    port.set_busy(false);
+                    port.set_busy_port(false);
                 }
                 drop(pdl);
                 if left == 0 {
                     let terminating = dd.terminating();
                     match terminating {
                         // Ordered to terminate by fd_flush or port_inp_failure.
-                        1 => port.failure_atom("normal"),
-                        2 => port.failure_eof(),
-                        errno if errno < 0 => port.failure_posix(-errno),
+                        1 => {
+                            port.driver_failure_atom(b"normal");
+                        }
+                        2 => {
+                            port.driver_failure_eof();
+                        }
+                        errno if errno < 0 => {
+                            port.driver_failure_posix(-errno);
+                        }
                         _ => {}
                     }
                 } else {
@@ -873,7 +886,7 @@ mod fd_entry {
                 crate::raw::spawn_drv_async::submit(port, dd);
             }
             _ => {
-                port.failure_posix(err);
+                port.driver_failure_posix(err);
             }
         }
     }
@@ -887,7 +900,7 @@ fn fd_outputv(port: Port, dd: SysDriverData, ev: &mut crate::drv::ErlIOVec) {
     let pb = dd.packet_size();
     let len = ev.size;
     if (pb == 2 && len > 0xffff) || (pb == 1 && len > 0xff) {
-        port.failure_posix(libc::EINVAL);
+        port.driver_failure_posix(libc::EINVAL);
         return;
     }
     // Handles 0 <= pb <= 4 only.
@@ -896,13 +909,13 @@ fn fd_outputv(port: Port, dd: SysDriverData, ev: &mut crate::drv::ErlIOVec) {
     crate::drv::mem::iovec_with_header(ev, &header, move |ev| {
         let blocking = dd.blocking();
         let pdl = blocking.map(|blocking| blocking.pdl().lock());
-        let qsz = port.sizeq();
+        let qsz = port.driver_sizeq();
         if qsz != 0 {
-            port.driver_enqv(ev, 0, false);
+            port.driver_enqv(ev, 0);
             let qsz = qsz + ev.size;
             if !dd.is_busy() && qsz >= dd.high_watermark() {
                 dd.set_busy(true);
-                port.set_busy(true);
+                port.set_busy_port(true);
             }
             drop(pdl);
         } else if blocking.is_none() {
@@ -915,23 +928,23 @@ fn fd_outputv(port: Port, dd: SysDriverData, ev: &mut crate::drv::ErlIOVec) {
                 Ok(n) => n,
                 Err(errno) if errno == libc::EINTR || errno == libc::EAGAIN => 0,
                 Err(errno) => {
-                    port.failure_posix(errno);
+                    port.driver_failure_posix(errno);
                     return;
                 }
             };
             // n is the skip value.
-            port.driver_enqv(ev, n, false);
+            port.driver_enqv(ev, n);
             let qsz = ev.size - n;
             if !dd.is_busy() && qsz >= dd.high_watermark() {
                 dd.set_busy(true);
-                port.set_busy(true);
+                port.set_busy_port(true);
             }
-            port.select(ofd, SELECT_WRITE | SELECT_USE, true);
+            crate::drv::driver_select(port, ofd, SELECT_WRITE | SELECT_USE, true);
         } else if ev.size != 0 {
-            port.driver_enqv(ev, 0, false);
+            port.driver_enqv(ev, 0);
             if !dd.is_busy() && ev.size >= dd.high_watermark() {
                 dd.set_busy(true);
-                port.set_busy(true);
+                port.set_busy_port(true);
             }
             drop(pdl);
             crate::raw::spawn_drv_async::submit(port, dd);

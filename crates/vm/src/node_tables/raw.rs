@@ -1,6 +1,6 @@
 //! Raw `DistEntry *` operations from erl_node_tables.c.
 
-use super::{DeList, DistEntry, DistEntryRef, find_or_insert_dist_entry};
+use super::{DeList, DistEntry, DistEntryPtr, DistEntryRef, find_or_insert_dist_entry};
 use arinsal_alloc::ethread::{
     ErtsMtx, ErtsRwMtx, ErtsRwMtxStatic, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions,
     EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard,
@@ -63,16 +63,16 @@ pub(crate) fn erts_processes_monitoring_nodes(p: &mut crate::CP<'_>) -> Term {
 }
 
 /// Borrow the entry for no longer than its counted reference.
-pub(super) fn dist_entry_ref(dep: &DistEntryRef) -> &DistEntry {
-    // SAFETY: a `DistEntryRef` owns one erts reference, so the table cannot remove this entry.
-    unsafe { dep.0.as_ref() }
+pub(super) fn dist_entry_ref(dep: &NonNull<DistEntry>) -> &DistEntry {
+    // SAFETY: a counted owner, the source term, or thread progress keeps the entry live.
+    unsafe { dep.as_ref() }
 }
 
-// SAFETY: a `DistEntryRef` is a count on a `DistEntry`, which erts shares between threads as
-// `DistEntry *`; its fields are atomics or guarded by `dep->rwmtx` and the dist table lock.
-unsafe impl Send for DistEntryRef {}
-// SAFETY: as `Send`: shared borrows only reach the entry's atomics and lock-guarded fields.
-unsafe impl Sync for DistEntryRef {}
+// SAFETY: entries have atomic or lock-guarded fields. Sending a pointer does not extend its
+// lifetime. The count in DistEntryRef or the live source term in an exported send context does.
+unsafe impl Send for DistEntryPtr {}
+// SAFETY: with that lifetime protection, shared access reaches only atomic or lock-guarded fields.
+unsafe impl Sync for DistEntryPtr {}
 
 const _: () = assert!(std::mem::offset_of!(DistEntry, head) == 0);
 
@@ -85,14 +85,17 @@ pub(crate) fn dist_entry_of_head(head: &arinsal_term::DistEntryHead) -> &DistEnt
     head.outer::<DistEntry>()
 }
 
-/// Access an entry while the caller's table lock or timer callback keeps its allocation live.
+/// Access an entry while the caller's table lock, timer callback or reference keeps its
+/// allocation live.
 pub(super) fn with_dist_entry<R>(
     dep: *mut DistEntry,
     f: impl for<'a> FnOnce(&'a DistEntry) -> R,
 ) -> R {
     // SAFETY: table lookups and the `erts_*_dist_entries` list walks call this while holding
     // `erts_dist_table_rwmtx`; the delete callback calls it before it can remove the entry,
-    // while the hash table still owns the allocation.
+    // while the hash table still owns the allocation. `erts_this_dist_entry` holds a reference
+    // of its own, which `erts_set_this_node` releases only under a thread-progress block,
+    // and the entry is freed through a thread-progress later op after that.
     f(unsafe { &*dep })
 }
 
@@ -137,6 +140,10 @@ pub(super) fn de_refc_inc_read(dep: &DistEntry) -> isize {
 
 pub(super) fn de_refc_inc(dep: &DistEntry) {
     counted_bin(NonNull::from(dep)).inc_refc();
+}
+
+pub(super) fn de_refc_inc_if_zero(dep: &DistEntry) {
+    counted_bin(NonNull::from(dep)).inc_refc_if_zero();
 }
 
 pub(super) fn de_refc_dec_read(dep: &DistEntry) -> isize {
@@ -187,7 +194,23 @@ pub(crate) fn dist_entry_into_raw(dep: DistEntryRef) -> *mut DistEntry {
 }
 
 pub(crate) fn dist_entry_from_raw(dep: *mut DistEntry) -> DistEntryRef {
-    DistEntryRef(NonNull::new(dep).expect("a counted DistEntry *"))
+    DistEntryRef(DistEntryPtr::from_ptr(dep).expect("a counted DistEntry *"))
+}
+
+/// `(DistEntry *) erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`: the entry a distribution port
+/// controls, NULL for other ports. Read without a count, as erts does: the slot owns one,
+/// released by `erts_deliver_port_exit` under `prt->lock`, and a dropped last count frees the
+/// entry only after thread progress.
+// Port of erts/emulator/beam/erl_port.h (erts_prtsd_get), dist.c (erts_dist_command), and
+// io.c (erts_deliver_port_exit), OTP-29.1.1.
+pub(crate) fn port_dist_entry(port: &crate::drv::Port) -> Option<&DistEntry> {
+    let dep = port
+        .erts_prtsd_get(crate::drv::ERTS_PRTSD_DIST_ENTRY)
+        .cast::<DistEntry>();
+    // SAFETY: a non-NULL slot holds a counted `DistEntry *` (`setnode_3`); its count is
+    // released only by the port's exit under `prt->lock`, and the entry's memory outlives the
+    // caller's port task or lock through the thread-progress delayed delete.
+    unsafe { dep.as_ref() }
 }
 
 /// Clone the entry reference held by `erts_this_node`, an external term, or a port; `None`
@@ -207,6 +230,7 @@ pub extern "Rust" fn erts_find_or_insert_dist_entry(sysname: u64) -> NonNull<Dis
     // `DistEntry` starts with its head.
     ManuallyDrop::new(find_or_insert_dist_entry(sysname))
         .0
+        .0
         .cast()
 }
 const _: arinsal_term::raw::ErtsFindOrInsertDistEntryFn = erts_find_or_insert_dist_entry;
@@ -217,7 +241,7 @@ const _: arinsal_term::raw::ErtsFindOrInsertDistEntryFn = erts_find_or_insert_di
 /// `dep` is a live `DistEntry` and the caller owns one reference to it, which this releases.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn erts_deref_dist_entry(dep: NonNull<DistEntryHead>) {
-    drop(DistEntryRef(dep.cast()));
+    drop(DistEntryRef(DistEntryPtr(dep.cast())));
 }
 const _: arinsal_term::raw::ErtsDerefDistEntryFn = erts_deref_dist_entry;
 
@@ -242,7 +266,7 @@ const _: arinsal_term::raw::ErtsRefDistEntryFn = erts_ref_dist_entry;
 // erts_{hidden,visible,pending,not_connected}_dist_entries, erts_no_of_*_dist_entries),
 // OTP-29.1.1.
 pub(crate) struct DistTables {
-    pub(super) hash: arinsal_term::Hash,
+    pub(super) hash: arinsal_term::Hash<super::DistTableFunctions>,
     /// List heads, indexed by `DeList`; relaxed atomics written under the write lock.
     heads: [std::sync::atomic::AtomicPtr<DistEntry>; 4],
     /// `erts_no_of_*_dist_entries`, indexed by `DeList`.
@@ -266,7 +290,12 @@ pub(super) fn init_dist_table() {
         ..Default::default()
     });
     let table = DistTables {
-        hash: arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, "dist_table", 11),
+        hash: arinsal_term::Hash::init(
+            ErtsAlcType::DIST_TABLE,
+            "dist_table",
+            11,
+            super::DistTableFunctions,
+        ),
         heads: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
         counts: [0; 4],
     };
@@ -533,4 +562,47 @@ impl DistEntry {
         };
         f(cache, finalized_out_queue)
     }
+}
+
+/// `erts_schedule_misc_aux_work(1, (void (*)(void *))schedule_delete_dist_entry, (void *) dep)`.
+// Port of erts/emulator/beam/erl_node_tables.c (schedule_delete_dist_entry), OTP-29.1.1.
+pub(super) fn schedule_delete_dist_entry_on_scheduler_1(dep: *mut DistEntry) {
+    // SAFETY: the entry's refc reached zero and its deletion is pending, so it stays allocated
+    // until `schedule_delete_dist_entry` runs on scheduler 1, which takes the same `dep`.
+    unsafe { crate::erts_schedule_misc_aux_work(1, schedule_delete_dist_entry, dep.cast()) };
+}
+
+// Port of erts/emulator/beam/erl_node_tables.c (schedule_delete_dist_entry), OTP-29.1.1.
+unsafe fn schedule_delete_dist_entry(vdep: *mut std::ffi::c_void) {
+    super::erts_schedule_delete_dist_entry(vdep.cast());
+}
+
+/// Schedule the local node shutdown on the scheduler that dropped the last node reference.
+// Port of erts/emulator/beam/dist.c:881 (dec_no_nodes), OTP-29.1.1.
+pub(super) fn schedule_set_node_not_alive(tid: usize) {
+    // SAFETY: set_node_not_alive ignores the NULL argument.
+    unsafe { crate::erts_schedule_misc_aux_work(tid, set_node_not_alive, std::ptr::null_mut()) };
+}
+
+/// Port of erts/emulator/beam/dist.c:854 (set_node_not_alive), OTP-29.1.1: the node goes back
+/// to `nonode@nohost` under the thread-progress block and its nodes monitors get nodedown.
+fn set_node_not_alive(_arg: *mut std::ffi::c_void) {
+    // SAFETY: this normal scheduler passes no progress point before reading the current
+    // entry's sysname. The local node keeps the entry referenced until thread progress blocks.
+    let dep = unsafe { &*super::erts_this_dist_entry() };
+    let nodename = Term::atom(dep.sysname);
+    debug_assert_eq!(super::NO_NODES.load(Ordering::Relaxed), 0);
+    crate::thr_progress::erts_thr_progress_block();
+    super::set_this_node(arinsal_term::atoms::NONAME, 0);
+    super::set_alive(false);
+    super::send_nodes_mon_msgs(
+        Term::atom(arinsal_term::atoms::NODEDOWN),
+        nodename,
+        u32::MAX,
+        Term::atom(arinsal_term::atoms::VISIBLE),
+        super::NODEDOWN.term(),
+    );
+    let (_, fragment) = super::NODEDOWN.take();
+    crate::thr_progress::erts_thr_progress_unblock();
+    drop(fragment);
 }

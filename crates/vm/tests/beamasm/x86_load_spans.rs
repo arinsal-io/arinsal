@@ -79,10 +79,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
         CoverageMode::None,
     )
     .map_err(|error| error.to_string())?;
-    let module = global_atoms()
-        .text(stp.module_atom())
-        .unwrap_or("?")
-        .to_owned();
+    let module = global_atoms().text(stp.module_atom()).to_owned();
     let mut function = String::new();
     let mut lc = LoadCode::new(stp, bytes);
     let spans = &mut loaded.spans;
@@ -109,7 +106,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 if name.starts_with("i_func_info") {
                     let name = Term::from_immed_word(stp.function)
                         .and_then(Term::as_atom)
-                        .and_then(|atom| global_atoms().text(atom))
+                        .map(|atom| global_atoms().text(atom))
                         .unwrap_or("?");
                     function = format!("{module}:{name}/{}", stp.arity);
                 }

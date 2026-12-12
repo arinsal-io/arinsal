@@ -28,15 +28,6 @@ pub(crate) use raw::{activate, release};
 const ACTIVE: usize = 1 << (usize::BITS - 1);
 const COUNT_MASK: usize = ACTIVE - 1;
 
-/// Whether `pid` is suspended, read from its state bit (cross-thread safe).
-pub(crate) fn suspended_bit(pid: Pid) -> bool {
-    crate::erl_process::erts_scheduler_if_started()
-        .and_then(|scheduler| {
-            scheduler.with_proc_state(pid, |state| state.read_acqb().intersects(psflg::SUSPENDED))
-        })
-        .unwrap_or(false)
-}
-
 /// What `erts_internal_suspend_process_2` decided (erl_process.c:9013-9163).
 pub(crate) struct SuspendOutcome {
     /// The suspend count of this process changed (`res` is `true`).
@@ -251,10 +242,4 @@ pub(crate) fn erts_resume_kept(p: crate::ProcRef) {
     if !p.proc_state().read_nob().intersects(psflg::EXITING) {
         crate::erl_process::erts_scheduler().erts_resume_process_locked(&p, &mut status);
     }
-}
-
-/// `1` while `pid` is suspended and `0` otherwise: callers test for zero, as erts tests the
-/// state bit (`ERTS_PSFLG_SUSPENDED`); the count itself lives on the suspended process.
-pub(crate) fn suspend_total_of(pid: Pid) -> u32 {
-    u32::from(suspended_bit(pid))
 }

@@ -117,7 +117,7 @@ fn intern_erts_boot_atoms_once() {
     let table = global_atoms();
     let start = table.len();
     let differing = (0..start.min(names.len()))
-        .filter(|&at| table.text(arinsal_term::Atom(at as u32)) != Some(names[at].as_str()))
+        .filter(|&at| table.text(arinsal_term::Atom(at as u32)) != names[at].as_str())
         .collect::<Vec<_>>();
     if let Some(&first) = differing.first() {
         panic!(
@@ -787,12 +787,7 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
     {
         let t = global_atoms();
         let text = (0..t.len())
-            .map(|i| {
-                t.text(arinsal_term::Atom(i as u32))
-                    .unwrap_or("?")
-                    .to_owned()
-                    + "\n"
-            })
+            .map(|i| t.text(arinsal_term::Atom(i as u32)).to_owned() + "\n")
             .collect::<String>();
         std::fs::write(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp/node_atoms.txt"),

@@ -5,36 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
-#include <dlfcn.h>
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
 #include <stdint.h>
-
-typedef void ErlNifOnHaltCallback(void *);
-/* Port of erts/emulator/beam/erl_nif.c (ErtsNifOnHaltData), OTP-29.1.1. */
-struct ErtsNifOnHaltData {
-    struct ErtsNifOnHaltData *next;
-    struct ErtsNifOnHaltData *prev;
-    ErlNifOnHaltCallback *callback;
-};
-#define ERTS_MOD_NIF_FLG_LOADING    (1 << 0)
-#define ERTS_MOD_NIF_FLG_DELAY_HALT (1 << 1)
-#define ERTS_MOD_NIF_FLG_ON_HALT    (1 << 2)
-
-struct erl_module_nif {
-    uint32_t module_atom;
-    uint32_t _pad;
-    int flags;
-    struct ErtsNifOnHaltData on_halt;
-    ErlNifOnHaltCallback *on_unload_thread;
-};
-_Static_assert(__builtin_offsetof(struct erl_module_nif, flags) == 8,
-               "struct erl_module_nif.flags offset must match ErtsModuleNif.options");
-struct enif_environment_t {
-    struct erl_module_nif *mod_nif;
-};
 
 extern ERL_NIF_TERM arinsal_nif_tuple(ErlNifEnv *, const ERL_NIF_TERM *, unsigned);
 extern ERL_NIF_TERM arinsal_nif_list(ErlNifEnv *, const ERL_NIF_TERM *, unsigned);
@@ -248,62 +223,20 @@ int enif_printf(const char *format, ...) {
     va_end(args);
     return n;
 }
-/* Port of erts/emulator/beam/erl_nif.c:5496-5560, OTP-29.1.1. */
-int enif_set_option(ErlNifEnv *env, ErlNifOption option, ...) {
-    if (!env || !env->mod_nif || !(env->mod_nif->flags & ERTS_MOD_NIF_FLG_LOADING)) return EINVAL;
-    struct erl_module_nif *lib = env->mod_nif;
-    va_list args;
-    switch (option) {
-    case ERL_NIF_OPT_DELAY_HALT:
-        if (lib->flags & ERTS_MOD_NIF_FLG_DELAY_HALT) return EINVAL;
-        lib->flags |= ERTS_MOD_NIF_FLG_DELAY_HALT;
-        return 0;
-    case ERL_NIF_OPT_ON_HALT: {
-        va_start(args, option);
-        ErlNifOnHaltCallback *callback = va_arg(args, ErlNifOnHaltCallback *);
-        va_end(args);
-        if (!callback || (lib->flags & ERTS_MOD_NIF_FLG_ON_HALT)) return EINVAL;
-        lib->on_halt.callback = callback;
-        lib->flags |= ERTS_MOD_NIF_FLG_ON_HALT;
-        return 0;
-    }
-    case ERL_NIF_OPT_ON_UNLOAD_THREAD: {
-        va_start(args, option);
-        ErlNifOnHaltCallback *callback = va_arg(args, ErlNifOnHaltCallback *);
-        va_end(args);
-        if (!callback || lib->on_unload_thread) return EINVAL;
-        lib->on_unload_thread = callback;
-        return 0;
-    }
-    default:
-        return EINVAL;
-    }
-}
-void *enif_dlopen(const char *library, void (*error_handler)(void *, const char *), void *error_arg) {
-    void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        size_t len = strlen(library);
-        char *path = malloc(len + 4);
-        if (path) {
-            memcpy(path, library, len);
-            memcpy(path + len, ".so", 4);
-            handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-            free(path);
-        }
-    }
-    if (!handle && error_handler) error_handler(error_arg, dlerror());
-    if (handle) {
-        ErlNifEntry *(*init)(void) = dlsym(handle, "nif_init");
-        if (init) (void)init();
-    }
-    return handle;
-}
-void *enif_dlsym(void *handle, const char *symbol, void (*error_handler)(void *, const char *), void *error_arg) {
-    void *address = dlsym(handle, symbol);
-    if (!address && error_handler) error_handler(error_arg, dlerror());
-    return address;
+/* Port of erts/emulator/beam/erl_nif.c (enif_set_option), OTP-29.1.1. */
+extern int enif_set_option_v(ErlNifEnv *, ErlNifOption, void *);
+
+ErlNifOnHaltCallback *enif_option_callback(void *args) {
+    return va_arg(*(va_list *)args, ErlNifOnHaltCallback *);
 }
 
+int enif_set_option(ErlNifEnv *env, ErlNifOption option, ...) {
+    va_list args;
+    va_start(args, option);
+    int status = enif_set_option_v(env, option, &args);
+    va_end(args);
+    return status;
+}
 void enif_system_info(ErlNifSysInfo *info, size_t size) {
     ErlNifSysInfo full = {0};
     full.driver_major_version = 3;

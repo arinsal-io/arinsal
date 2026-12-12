@@ -356,10 +356,6 @@ impl DbTreeStack {
         );
     }
 
-    pub(in crate::db) fn has_array(&self) -> bool {
-        self.entries.0.is_some()
-    }
-
     // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree,
     // do_free_tree_continue), OTP-29.1.1.
     pub(in crate::db) fn free_table_continue(

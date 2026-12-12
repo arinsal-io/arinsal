@@ -8,7 +8,6 @@ use crate::proc_ref::raw::MsgqLock;
 use crate::process_lock::ERTS_PROC_LOCK_MSGQ;
 #[cfg(test)]
 use crate::sig_queue::OwnedSignal;
-use crate::thr_progress::raw as thr_progress_raw;
 use crate::{ErtsProcLocks, Event, ProcRef, Process};
 use arinsal_term::erl_proc_sig_queue::{ErtsSignalInQueue, ErtsSignalRun};
 use arinsal_term::{ErtsPsState, PsFlg};
@@ -612,31 +611,10 @@ pub(crate) fn erts_proc_sig_queue_flush_and_deinstall_buffers(
     });
     // "Release the buffer array through thread progress, as a managed thread may be holding
     // a reference to it."
-    if let Some(args) = deinstalled {
-        schedule_sigq_buffer_array_refc_dec(args);
-    }
-}
-
-/// Release a deinstalled buffer array through thread progress, as a managed thread may still
-/// hold a reference to it: on a normal scheduler directly, else from scheduler 1.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:10646-10656
-// (erts_proc_sig_queue_flush_and_deinstall_buffers) and :10588
-// (schedule_sigq_buffer_array_refc_dec), OTP-29.1.1.
-fn schedule_sigq_buffer_array_refc_dec(args: thr_progress_raw::LaterOpArgs) {
-    let normal = crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
-        !esdp.sched_type.is_dirty()
-    }) == Some(true);
-    if normal {
-        crate::erts_schedule_thr_prgr_later_cleanup_op(args.func, args.data, args.lop, args.size);
-    } else {
-        // "We can't issue cleanup jobs on anything other than normal schedulers, so we move to
-        // the first scheduler if required."
-        crate::erl_process::misc_aux_work::schedule_owned(1, move || {
-            let args = args;
-            crate::erts_schedule_thr_prgr_later_cleanup_op(
-                args.func, args.data, args.lop, args.size,
-            );
-        });
+    if let Some(buffers) = deinstalled {
+        // Port of erts/emulator/beam/erl_proc_sig_queue.c:10646
+        // (erts_proc_sig_queue_flush_and_deinstall_buffers), OTP-29.1.1.
+        super::raw::retire_signal_buffers(buffers);
     }
 }
 

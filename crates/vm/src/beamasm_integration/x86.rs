@@ -275,9 +275,7 @@ pub(crate) fn compile(
     input: &[u8],
     line_breakpoints: bool,
 ) -> Result<(), arinsal_beamops::LoadCodeError> {
-    let module_name = global_atoms()
-        .text(state.beam.module_atom())
-        .unwrap_or_default();
+    let module_name = global_atoms().text(state.beam.module_atom());
     let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);
     let asm_path = asm_dump.then(|| format!("{module_name}.asm"));
     arinsal_beamjit::beam_load_prepare_emit(

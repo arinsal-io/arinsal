@@ -9,12 +9,18 @@
 
 mod raw;
 
+use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use crate::typed::{AllocBlock, ErtsAlcType};
+use crate::typed::ErtsAlcType;
+pub use raw::entry_ref;
 use raw::matches_hash;
-pub use raw::{entry_ref, free_words};
+
+/// `HMALLOC_FUN` (hash.h): `void *(*)(int, size_t)`, the bucket array allocator.
+pub type HmallocFun = fn(ErtsAlcType, usize) -> *mut c_void;
+/// `HMFREE_FUN` (hash.h): `void (*)(int, void *)`, the bucket array free.
+pub type HmfreeFun = fn(ErtsAlcType, *mut c_void);
 
 /// `HashValue` of this 64-bit build.
 pub type HashValue = u64;
@@ -58,8 +64,8 @@ impl Default for HashBucket {
 /// or through an `IndexSlot`), so the address of the entry is the address of its bucket.
 pub trait HashEntry {}
 
-/// `HashFunctions` (hash.h), minus the meta allocator callbacks: the table allocates its own
-/// bucket arrays from the type given to [`Hash::init`].
+/// `HashFunctions` (hash.h) `hash`, `cmp`, `alloc` and `free`, kept in `Hash.fun`;
+/// `meta_alloc`/`meta_free` are the [`HmallocFun`]/[`HmfreeFun`] its init function chose.
 pub trait HashFunctions {
     /// The stored object.
     type Entry: HashEntry;
@@ -84,24 +90,30 @@ pub struct HashStats {
     pub depth: i32,
 }
 
-/// `Hash` (hash.h). `bucket` is the address of `1 << (MAX_SHIFT - shift)` chain heads
-/// (`HashBucket *`) allocated from `ty`.
-pub struct Hash {
-    meta_alloc: fn(ErtsAlcType, usize) -> usize,
-    meta_free: fn(ErtsAlcType, usize, usize),
-    ty: ErtsAlcType,
+/// `Hash` (hash.h). `bucket` is the vector of `1 << (MAX_SHIFT - shift)` chain heads
+/// allocated by `meta_alloc` from `meta_alloc_type`.
+pub struct Hash<F> {
+    /// `Hash.fun`: `hash`, `cmp`, `alloc` and `free`.
+    fun: F,
+    /// `Hash.fun.meta_alloc`.
+    meta_alloc: HmallocFun,
+    /// `Hash.fun.meta_free`.
+    meta_free: HmfreeFun,
+    /// `Hash.meta_alloc_type`: the argument passed to `meta_alloc` and `meta_free`.
+    meta_alloc_type: ErtsAlcType,
     /// `Hash.name` (hash.h): printed by `hash_info`.
     name: &'static str,
     /// `Hash.shift` (hash.h): how far the hash value is shifted to index the bucket array.
     pub shift: i32,
     max_shift: i32,
-    grow_threshold: i32,
     shrink_threshold: i32,
+    grow_threshold: i32,
     nobjs: i32,
-    bucket: usize,
+    /// `HashBucket **bucket`.
+    bucket: *mut *mut HashBucket,
 }
 
-impl Hash {
+impl<F: HashFunctions> Hash<F> {
     fn slots_for(shift: i32) -> usize {
         // Port of hash.c:41 (hash_get_slots).
         1_usize << (MAX_SHIFT - shift)
@@ -127,14 +139,24 @@ impl Hash {
         };
     }
 
-    /// Port of hash.c:121 (hash_init), with the typed allocator for the buckets.
-    pub fn init(ty: ErtsAlcType, name: &'static str, size: i32) -> Self {
-        Self::init_with_meta_allocator(ty, name, size, alloc_zeroed, free_words)
+    /// Port of hash.c:121 (hash_init) with `meta_alloc = erts_alloc`, `meta_free = erts_free`,
+    /// as atom.c, index.c users and erl_node_tables.c set them.
+    pub fn init(ty: ErtsAlcType, name: &'static str, size: i32, fun: F) -> Self {
+        Self::init_with_meta_allocator(
+            ty,
+            name,
+            size,
+            fun,
+            raw::hash_erts_alloc,
+            raw::hash_erts_free,
+        )
     }
 
     /// `hash_init` with malloc and free for errno lookups before `erts_alloc_init`.
-    pub fn init_malloc(ty: ErtsAlcType, name: &'static str, size: i32) -> Self {
-        Self::init_with_meta_allocator(ty, name, size, raw::alloc_buckets, raw::free_buckets)
+    // Port of erts/emulator/beam/erl_errno_str.c (errno_meta_alloc, errno_meta_free with
+    // `used_before_init`), OTP-29.1.1.
+    pub fn init_malloc(ty: ErtsAlcType, name: &'static str, size: i32, fun: F) -> Self {
+        Self::init_with_meta_allocator(ty, name, size, fun, raw::alloc_buckets, raw::free_buckets)
     }
 
     // Port of hash.c:121 (hash_init), HashFunctions.meta_alloc and meta_free.
@@ -142,8 +164,9 @@ impl Hash {
         ty: ErtsAlcType,
         name: &'static str,
         size: i32,
-        meta_alloc: fn(ErtsAlcType, usize) -> usize,
-        meta_free: fn(ErtsAlcType, usize, usize),
+        fun: F,
+        meta_alloc: HmallocFun,
+        meta_free: HmfreeFun,
     ) -> Self {
         let mut shift = 1;
         while (1_i64 << shift) < i64::from(size) {
@@ -151,20 +174,30 @@ impl Hash {
         }
         let shift = MAX_SHIFT - shift;
         let mut hash = Self {
-            ty,
+            fun,
             meta_alloc,
             meta_free,
+            meta_alloc_type: ty,
             name,
             shift,
             max_shift: shift,
-            grow_threshold: 0,
             shrink_threshold: -1,
+            grow_threshold: 0,
             nobjs: 0,
-            bucket: 0,
+            bucket: std::ptr::null_mut(),
         };
         hash.set_thresholds();
-        hash.bucket = (meta_alloc)(ty, hash.slots());
+        hash.bucket = hash.alloc_bucket();
         hash
+    }
+
+    /// `meta_alloc(meta_alloc_type, sz)` and `memzero` of a bucket vector of `hash_get_slots`.
+    // Port of hash.c (hash_init, rehash), OTP-29.1.1.
+    fn alloc_bucket(&self) -> *mut *mut HashBucket {
+        let sz = self.slots() * size_of::<*mut HashBucket>();
+        let bucket = (self.meta_alloc)(self.meta_alloc_type, sz).cast::<*mut HashBucket>();
+        raw::memzero(bucket, self.slots());
+        bucket
     }
 
     #[inline(always)]
@@ -216,6 +249,11 @@ impl Hash {
         self.name
     }
 
+    /// `h->fun`.
+    pub fn fun(&self) -> &F {
+        &self.fun
+    }
+
     /// `hash_info(to, arg, h)`: the `=hash_table:<name>` section of a crash dump.
     // Port of erts/emulator/beam/hash.c (hash_info), OTP-29.1.1.
     pub fn hash_info(&self, to: &mut impl std::io::Write) {
@@ -228,12 +266,12 @@ impl Hash {
     }
 
     /// Port of hash.c:300 (hash_foreach): `f` on every object.
-    pub fn foreach<E: HashEntry>(&self, mut f: impl FnMut(&E)) {
+    pub fn foreach(&self, mut f: impl FnMut(&F::Entry)) {
         for ix in 0..self.slots() {
             let mut b = self.head(ix);
             while !b.is_null() {
                 let next = bucket_ref(b).next.load(Ordering::Relaxed);
-                f(entry_ref::<E>(b));
+                f(entry_ref::<F::Entry>(b));
                 b = next;
             }
         }
@@ -255,7 +293,7 @@ impl Hash {
             }
             self.shift += 1;
         }
-        let new_bucket = (self.meta_alloc)(self.ty, self.slots());
+        let new_bucket = self.alloc_bucket();
         let old_bucket = std::mem::replace(&mut self.bucket, new_bucket);
         for ix in 0..old_size {
             let mut b = raw::head(old_bucket, ix);
@@ -268,13 +306,14 @@ impl Hash {
                 b = b_next;
             }
         }
-        (self.meta_free)(self.ty, old_bucket, old_size);
+        (self.meta_free)(self.meta_alloc_type, old_bucket.cast());
         self.set_thresholds();
     }
 
     /// Port of hash.h:133 (hash_fetch) / hash.c:226 (hash_get).
     #[inline]
-    pub fn get<F: HashFunctions>(&self, fun: &F, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
+    pub fn get(&self, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
+        let fun = &self.fun;
         let hval = fun.hash(tmpl);
         let mut b = self.head(self.slot_of(hval));
         while !b.is_null() {
@@ -292,18 +331,18 @@ impl Hash {
 
     /// Port of hash.c:235 (hash_put): the object matching `tmpl`, made by `fun.alloc` when
     /// there is none.
-    pub fn put<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> *mut F::Entry {
-        let hval = fun.hash(tmpl);
+    pub fn put(&mut self, tmpl: &F::Template<'_>) -> *mut F::Entry {
+        let hval = self.fun.hash(tmpl);
         let ix = self.slot_of(hval);
         let mut b = self.head(ix);
         while !b.is_null() {
             let bucket = bucket_ref(b);
-            if bucket.hvalue() == hval && fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
+            if bucket.hvalue() == hval && self.fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
                 return b.cast();
             }
             b = bucket.next.load(Ordering::Relaxed);
         }
-        let obj = fun.alloc(tmpl);
+        let obj = self.fun.alloc(tmpl);
         // `b = (HashBucket*) h->fun.alloc(tmpl)`: the entry starts with its bucket.
         let b = obj.cast::<HashBucket>();
         let bucket = bucket_ref(b);
@@ -318,33 +357,29 @@ impl Hash {
     }
 
     /// Port of hash.c (hash_delete): free every object through `fun`, then the bucket array.
-    pub fn delete<F: HashFunctions>(self, fun: &F) {
+    pub fn delete(self) {
         for ix in 0..self.slots() {
             let mut b = self.head(ix);
             while !b.is_null() {
                 let next = bucket_ref(b).next.load(Ordering::Relaxed);
-                fun.free(b.cast());
+                self.fun.free(b.cast());
                 b = next;
             }
         }
-        (self.meta_free)(self.ty, self.bucket, self.slots());
+        (self.meta_free)(self.meta_alloc_type, self.bucket.cast());
     }
 
     /// Port of hash.c (hash_remove): unlink the object matching `tmpl` and return it, without
     /// calling `HashFunctions.free`.
-    pub fn remove<F: HashFunctions>(
-        &mut self,
-        fun: &F,
-        tmpl: &F::Template<'_>,
-    ) -> Option<NonNull<F::Entry>> {
-        let hval = fun.hash(tmpl);
+    pub fn remove(&mut self, tmpl: &F::Template<'_>) -> Option<NonNull<F::Entry>> {
+        let hval = self.fun.hash(tmpl);
         let ix = self.slot_of(hval);
         let mut b = self.head(ix);
         let mut prev: *mut HashBucket = std::ptr::null_mut();
         while !b.is_null() {
             let bucket = bucket_ref(b);
             let next = bucket.next.load(Ordering::Relaxed);
-            if bucket.hvalue() == hval && fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
+            if bucket.hvalue() == hval && self.fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
                 if !prev.is_null() {
                     bucket_ref(prev).next.store(next, Ordering::Relaxed);
                 } else {
@@ -364,7 +399,7 @@ impl Hash {
 
     /// Port of hash.c:262 (hash_erase). The entry is its own template: the object is found by
     /// its pointer, which is what `cmp(obj, obj)` establishes for unique keys.
-    pub fn erase<F: HashFunctions>(&mut self, fun: &F, obj: *mut F::Entry) {
+    pub fn erase(&mut self, obj: *mut F::Entry) {
         let target = obj.cast::<HashBucket>();
         let ix = self.slot_of(bucket_ref(target).hvalue());
         let mut b = self.head(ix);
@@ -377,7 +412,7 @@ impl Hash {
                 } else {
                     self.set_head(ix, next);
                 }
-                fun.free(obj);
+                self.fun.free(obj);
                 self.nobjs -= 1;
                 if self.nobjs < self.shrink_threshold {
                     self.rehash(false);
@@ -388,14 +423,6 @@ impl Hash {
             b = next;
         }
     }
-}
-
-/// `erts_alloc(type, words * 8)` followed by `memzero`; returns the address. `erts_alloc` exits
-/// the emulator when memory is exhausted, as `expect` does here.
-pub fn alloc_zeroed(ty: ErtsAlcType, words: usize) -> usize {
-    let mut block = AllocBlock::new(ty, words);
-    block.as_mut_slice().fill(0);
-    block.into_raw().as_ptr() as usize
 }
 
 #[inline(always)]

@@ -1,7 +1,7 @@
 # entries process_main=0 process_exit=472 context_switch=412 context_switch_simplified=432 do_schedule=452
 0000: a9bf7bfd stp x29, x30, [sp, #-16]!
 0004: 910003e8 mov x8, sp
-0008: d2882009 mov x9, #0x4100 // #16640
+0008: d2881a09 mov x9, #0x40d0 // #16592
 000c: cb090108 sub x8, x8, x9
 0010: 927ae508 and x8, x8, #0xffffffffffffffc0
 0014: 9100011f mov sp, x8

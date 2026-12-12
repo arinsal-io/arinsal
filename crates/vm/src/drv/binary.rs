@@ -48,12 +48,6 @@ pub(crate) fn driver_binary(header: *const u64) -> *mut ErlDrvBinary {
         .cast()
 }
 
-/// `Binary2ErlDrvBinary` of a driver binary the runtime holds as a `RefcBinary`: the
-/// `ErlDrvBinary` whose `orig_bytes` is the payload.
-pub(crate) fn of_refc(bin: &arinsal_term::RefcBinary) -> *mut ErlDrvBinary {
-    bin.as_ptr().wrapping_sub(DATA_OFFSET).cast_mut().cast()
-}
-
 /// Port of erts/emulator/beam/io.c (driver_alloc_binary), OTP-29.1.1.
 pub fn alloc_binary(size: usize) -> *mut ErlDrvBinary {
     match BinaryBlock::drv_alloc_fnf(size) {

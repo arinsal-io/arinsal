@@ -1704,21 +1704,6 @@ fn exec(lop: *mut ErtsThrPrgrLaterOp) {
     }
 }
 
-/// The arguments of one `erts_schedule_thr_prgr_later_cleanup_op` call, which a dirty or
-/// non-scheduler caller moves to scheduler 1 with `erts_schedule_misc_aux_work`
-/// (erl_proc_sig_queue.c erts_proc_sig_queue_flush_and_deinstall_buffers).
-#[derive(Debug)]
-pub struct LaterOpArgs {
-    pub func: fn(*mut ()),
-    pub data: *mut (),
-    pub lop: *mut ErtsThrPrgrLaterOp,
-    pub size: usize,
-}
-
-// SAFETY: the pointers are the same caller-owned node and `data` erts passes through
-// `erts_schedule_misc_aux_work` onto a normal scheduler, which then enqueues them.
-unsafe impl Send for LaterOpArgs {}
-
 #[cfg(all(test, target_os = "macos"))]
 mod darwin_event_tests {
     use super::{DarwinEvent, EVENT_OFF_WAITER_SELECT};

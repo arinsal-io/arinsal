@@ -29,3 +29,42 @@ fn thread_progress_reached(data: *mut ()) {
     let wait = unsafe { Box::from_raw(data.cast::<ThreadProgressWait>()) };
     wait.done.send(()).unwrap();
 }
+
+/// Run an existing test computation on the selected scheduler and return its result.
+pub(super) fn run_on_scheduler<F, R>(tid: usize, work: F, timeout: std::time::Duration) -> R
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (done, result) = mpsc::channel();
+    let arg = Box::into_raw(Box::new((work, done))).cast();
+    // SAFETY: this test transfers one owned computation and reply sender to its scheduler.
+    unsafe { crate::erts_schedule_misc_aux_work(tid, complete_test_call::<F, R>, arg) };
+    result.recv_timeout(timeout).unwrap()
+}
+
+unsafe fn complete_test_call<F, R>(arg: *mut std::ffi::c_void)
+where
+    F: FnOnce() -> R,
+{
+    // SAFETY: run_on_scheduler allocated exactly this payload, owned by this invocation.
+    let (work, done) = *unsafe { Box::from_raw(arg.cast::<(F, mpsc::Sender<R>)>()) };
+    done.send(work()).unwrap();
+}
+
+/// Wait for a FIFO marker on a started scheduler's misc aux work queue.
+pub(super) fn wait_for_aux_work(tid: usize) {
+    let (done, reached) = mpsc::channel::<()>();
+    let arg = Box::into_raw(Box::new(done)).cast();
+    // SAFETY: the marker callback owns the sender transferred by this submission.
+    unsafe { crate::erts_schedule_misc_aux_work(tid, aux_work_reached, arg) };
+    reached
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+}
+
+unsafe fn aux_work_reached(arg: *mut std::ffi::c_void) {
+    // SAFETY: wait_for_aux_work transfers this unique sender to the callback.
+    let done = unsafe { Box::from_raw(arg.cast::<mpsc::Sender<()>>()) };
+    done.send(()).unwrap();
+}

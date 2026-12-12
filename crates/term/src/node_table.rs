@@ -11,8 +11,7 @@
 //! An `ExternalThing` holds the address of its `ErlNode` in its node word and one counted
 //! reference on it; the reference is released when the thing's off-heap list is swept.
 
-use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
-use arinsal_thr_progress::InitOnceStatic;
+use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 
@@ -24,7 +23,7 @@ use crate::index_table::{
     Hash, HashBucket, HashEntry, HashFunctions, HashValue, alloc_entry, free_entry,
 };
 use crate::monitor_link::MonLnkDistPtr;
-use crate::raw::node_table::DeOwned;
+use crate::raw::node_table::{DeOwned, node_table_read, node_table_rlock, node_table_rwlock};
 use crate::{Atom, Term, atoms};
 
 /// `ErlNode` (erl_node_tables.h).
@@ -260,7 +259,7 @@ impl DistEntryHead {
 const PRIME0: HashValue = 268_438_039;
 
 /// `HashFunctions` of `erts_node_table`.
-struct NodeTableFunctions;
+pub(crate) struct NodeTableFunctions;
 
 impl HashFunctions for NodeTableFunctions {
     type Entry = ErlNode;
@@ -268,7 +267,7 @@ impl HashFunctions for NodeTableFunctions {
 
     // Port of erl_node_tables.c (node_table_hash).
     fn hash(&self, &(sysname, creation): &(Atom, u32)) -> HashValue {
-        let h = crate::global_atoms().hvalue(sysname).unwrap_or(0);
+        let h = crate::global_atoms().hvalue(sysname);
         h.wrapping_add(HashValue::from(creation))
             .wrapping_mul(PRIME0)
     }
@@ -319,22 +318,19 @@ static ERTS_THIS_NODE: AtomicPtr<ErlNode> = AtomicPtr::new(std::ptr::null_mut())
 /// `DistEntry *erts_this_dist_entry`, retaining the additional current-node reference.
 static ERTS_THIS_DIST_ENTRY: AtomicPtr<DistEntryHead> = AtomicPtr::new(std::ptr::null_mut());
 
-/// `erts_node_table` and `erts_node_table_rwmtx`, built by [`erts_init_node_table`].
-static ERTS_NODE_TABLE: InitOnceStatic<RwMtxData<Hash>> = InitOnceStatic::new();
-
-/// `erts_node_table` under `erts_node_table_rwmtx`, a frequent-read, long-lived rwmtx
-/// (erl_node_tables.c erts_init_node_tables: `ERTS_RWMTX_TYPE_FREQUENT_READ`).
-fn node_table() -> &'static RwMtxData<Hash> {
-    ERTS_NODE_TABLE.get()
-}
-
 /// The node part of `erts_init_node_tables`: the table and `erts_this_node` for
 /// `nonode@nohost` with creation 0, referenced once by `erts_this_node`. Runs after the dist
 /// table exists, as `node_table_alloc` finds or inserts the dist entry.
 // Port of erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
 pub fn erts_init_node_table() {
-    let mut table = Hash::init(ErtsAlcType::NODE_TABLE, "node_table", 11);
-    let np = table.put(&NodeTableFunctions, &(atoms::NONAME, 0));
+    crate::raw::node_table::init_node_table_rwmtx();
+    let mut table = Hash::init(
+        ErtsAlcType::NODE_TABLE,
+        "node_table",
+        11,
+        NodeTableFunctions,
+    );
+    let np = table.put(&(atoms::NONAME, 0));
     // +1 for erts_this_node (`erts_init_node_entry(erts_this_node, 1)`).
     let entry = crate::raw::node_entry(np);
     entry.refc.store(1, Ordering::Release);
@@ -342,7 +338,7 @@ pub fn erts_init_node_table() {
     crate::raw::ref_dist_entry(dist_entry);
     ERTS_THIS_DIST_ENTRY.store(dist_entry.as_ptr(), Ordering::Release);
     ERTS_THIS_NODE.store(np, Ordering::Release);
-    ERTS_NODE_TABLE.init(RwMtxData::new(table));
+    crate::raw::node_table::init_node_table(table);
 }
 
 /// `erts_node_table_info(to, to_arg)`: `hash_info` of `erts_node_table`, under the read lock
@@ -350,27 +346,8 @@ pub fn erts_init_node_table() {
 // Port of erts/emulator/beam/erl_node_tables.c (erts_node_table_info), OTP-29.1.1.
 pub fn erts_node_table_info(to: &mut impl std::io::Write) {
     let lock = !arinsal_thr_progress::erl_init::erts_is_crash_dumping();
-    with_node_table(lock, |table| table.hash_info(to));
-}
-
-/// `if (lock) erts_rwmtx_rlock(&erts_node_table_rwmtx)`: `f` on the table, under the read lock
-/// only when `lock` (erts passes `!ERTS_IS_CRASH_DUMPING`).
-fn with_node_table<R>(lock: bool, f: impl FnOnce(&Hash) -> R) -> R {
-    if lock {
-        f(&read_table())
-    } else {
-        f(crate::raw::node_table::node_table_crash_dumping(
-            node_table(),
-        ))
-    }
-}
-
-fn read_table() -> RwMtxReadGuard<'static, Hash> {
-    node_table().read()
-}
-
-fn write_table() -> RwMtxWriteGuard<'static, Hash> {
-    node_table().write()
+    let table = node_table_read(lock);
+    table.hash_info(to);
 }
 
 /// Reference count of the existing entry for `(sysname, creation)`, without taking a node
@@ -378,9 +355,8 @@ fn write_table() -> RwMtxWriteGuard<'static, Hash> {
 // Port of erts/emulator/beam/erl_node_tables.c (erts_find_node) and erl_node_tables.h
 // (erts_node_refc), OTP-29.1.1.
 pub fn find_node_refc(sysname: Atom, creation: u32) -> Option<isize> {
-    read_table()
-        .get(&NodeTableFunctions, &(sysname, creation))
-        .map(ErlNode::refc)
+    let table = node_table_rlock();
+    table.get(&(sysname, creation)).map(ErlNode::refc)
 }
 
 /// One counted reference on a node table entry (`ErlNode *` plus one `erts_ref_node_entry`).
@@ -397,8 +373,8 @@ impl Node {
     pub fn new(sysname: Atom, creation: u32) -> Self {
         let tmpl = (sysname, creation);
         {
-            let table = read_table();
-            if let Some(res) = table.get(&NodeTableFunctions, &tmpl) {
+            let table = node_table_rlock();
+            if let Some(res) = table.get(&tmpl) {
                 if res.ref_entry(1) < 2 {
                     // Pending delete: the scheduled `try_delete_node` releases one count.
                     res.ref_entry(1);
@@ -406,8 +382,8 @@ impl Node {
                 return Self(NonNull::from(res));
             }
         }
-        let mut table = write_table();
-        let res = crate::raw::node_entry(table.put(&NodeTableFunctions, &tmpl));
+        let mut table = node_table_rwlock();
+        let res = crate::raw::node_entry(table.hash().put(&tmpl));
         if res.ref_entry(0) < 2 {
             // New (refc was -1) or pending delete.
             res.ref_entry(1);
@@ -487,37 +463,34 @@ impl Drop for Node {
 // Port of erl_node_tables.c (erts_schedule_delete_node), OTP-29.1.1.
 fn schedule_delete_node(enp: *mut ErlNode) {
     let delay = node_tab_delete_delay();
-    // `(void *) enp`: the callback argument.
-    let venp = enp as usize;
     if delay == 0 {
-        try_delete_node(venp);
+        try_delete_node(enp.cast());
     } else if delay > 0 {
-        crate::raw::start_timer_callback(delay as u64, try_delete_node, venp);
+        crate::raw::start_timer_callback(delay as u64, try_delete_node, enp.cast());
     }
 }
 
 /// `(enp->sysname, enp->creation)` of a node entry a delayed-delete timer holds.
 // Port of erts/emulator/beam/erl_node_tables.c (insert_delayed_delete_node: `insert_node` by
 // the entry's address), OTP-29.1.1.
-pub fn node_entry_identity(enp: usize) -> (Atom, u32) {
-    let np = crate::raw::node_entry(enp as *const ErlNode);
+pub fn node_entry_identity(vnode: *mut c_void) -> (Atom, u32) {
+    let np = crate::raw::node_entry(vnode.cast::<ErlNode>());
     (np.sysname(), np.creation)
 }
 
 /// `try_delete_node`: the callback of the delayed-delete timer `erts_schedule_delete_node`
 /// starts, which `erts_debug_callback_timer_foreach` looks the timers up by.
 // Port of erl_node_tables.c (try_delete_node), OTP-29.1.1.
-pub fn try_delete_node(venp: usize) {
-    // `ErlNode *enp = (ErlNode *) venp`.
-    let enp = venp as *mut ErlNode;
+pub fn try_delete_node(venp: *mut c_void) {
+    let enp = venp.cast::<ErlNode>();
     let refc = {
-        let mut table = write_table();
+        let mut table = node_table_rwlock();
         // Another thread may have looked the node up after refc became zero; it then took two
         // counts, one of which is this thread's to release.
         let entry = crate::raw::node_entry(enp);
         let refc = entry.refc.fetch_sub(1, Ordering::AcqRel) - 1;
         if refc == -1 {
-            table.erase(&NodeTableFunctions, enp);
+            table.hash().erase(enp);
         }
         refc
     };
@@ -561,7 +534,7 @@ pub fn set_this_node(sysname: Atom, creation: u32) {
         - 1
         == 0
     {
-        try_delete_node(old as usize);
+        try_delete_node(old.cast());
     }
     // `erts_deref_dist_entry(erts_this_dist_entry); erts_this_dist_entry = NULL`.
     let old_dist_entry = ERTS_THIS_DIST_ENTRY.swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -581,11 +554,10 @@ pub fn set_this_node(sysname: Atom, creation: u32) {
 // Port of erts/emulator/beam/erl_node_tables.c (erts_print_node_info), OTP-29.1.1.
 pub fn node_table_entries() -> Vec<(Atom, u32)> {
     let lock = !arinsal_thr_progress::erl_init::erts_is_crash_dumping();
-    with_node_table(lock, |table| {
-        let mut entries = Vec::new();
-        table.foreach::<ErlNode>(|enp| entries.push((enp.sysname(), enp.creation)));
-        entries
-    })
+    let table = node_table_read(lock);
+    let mut entries = Vec::new();
+    table.foreach(|enp| entries.push((enp.sysname(), enp.creation)));
+    entries
 }
 
 /// `(sysname, creation, dist_entry)` of every entry of `erts_node_table`: the fields
@@ -594,19 +566,16 @@ pub fn node_table_entries() -> Vec<(Atom, u32)> {
 // OTP-29.1.1.
 pub fn node_table_dist_entries() -> Vec<(Atom, u32, NonNull<DistEntryHead>)> {
     let lock = !arinsal_thr_progress::erl_init::erts_is_crash_dumping();
-    with_node_table(lock, |table| {
-        let mut entries = Vec::new();
-        table.foreach::<ErlNode>(|enp| {
-            entries.push((enp.sysname(), enp.creation, enp.dist_entry()))
-        });
-        entries
-    })
+    let table = node_table_read(lock);
+    let mut entries = Vec::new();
+    table.foreach(|enp| entries.push((enp.sysname(), enp.creation, enp.dist_entry())));
+    entries
 }
 
 /// `erts_node_table_size`-style count of entries (`node_entries`).
+// Port of erts/emulator/beam/erl_node_tables.c (erts_node_table_size), OTP-29.1.1.
 pub fn node_table_len() -> usize {
-    let table = read_table();
-    let mut n = 0;
-    table.foreach::<ErlNode>(|_| n += 1);
-    n
+    let lock = !arinsal_thr_progress::erl_init::erts_is_crash_dumping();
+    let table = node_table_read(lock);
+    table.num_objects()
 }

@@ -151,7 +151,7 @@ impl ErtsAtomCacheMap {
         let min_sz = (2 + 4) * sz;
         for i in 0..sz {
             let atom = Atom(self.atom[self.cix[i].load(Relaxed) as usize].load(Relaxed));
-            let len = table.text(atom).map_or(0, str::len);
+            let len = table.text(atom).len();
             if len > 255 {
                 long_atoms = true;
             }
@@ -1034,7 +1034,7 @@ pub fn erts_encode_ext_dist_header_finalize(
             let atom = Atom(u32::from_be_bytes([instr[2], instr[3], instr[4], instr[5]]));
             wire_len += 1;
             if cache.out(cix) != Some(atom) {
-                let len = table.text(atom).map_or(0, str::len);
+                let len = table.text(atom).len();
                 wire_len += if long_atoms { 2 } else { 1 } + len;
             }
         }
@@ -1052,7 +1052,7 @@ pub fn erts_encode_ext_dist_header_finalize(
             let new = cache.out(cix) != Some(atom);
             if new {
                 cache.set_out(cix, atom);
-                let name = table.text(atom).unwrap_or_default();
+                let name = table.text(atom);
                 ep -= name.len();
                 wire[ep..ep + name.len()].copy_from_slice(name.as_bytes());
                 if long_atoms {

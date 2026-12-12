@@ -4,9 +4,8 @@ use super::{
     DirtyKind, DirtySchedulerWallTime, ErtsAuxWorkData, ErtsSchedulerSleepInfo, PendingSlot, Pid,
     ProcPtr, ProcRef, Process, SchedWallTime, Scheduler, SchedulerType, SchedulerWallTimeData,
     Term, TimerService, balance, dirty_run_queue, erts_dirty_cpu_schedulers,
-    erts_dirty_io_schedulers, erts_thr_progress_unmanaged_delay, psflg, raw, run_queue, runq,
-    sched_data_key, set_aux_work_flags_wakeup_tid, ssi, ssi_aux_work_flags, thr_progress, twheel,
-    unique,
+    erts_dirty_io_schedulers, raw, run_queue, runq, sched_data_key, set_aux_work_flags_wakeup_tid,
+    ssi, ssi_aux_work_flags, thr_progress, twheel, unique,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -72,10 +71,10 @@ pub struct ErtsSchedulerData {
     pub flxctr_slot_no: Cell<u32>,
     /// `esdp->current_nif`: the NIF environment running on this scheduler (`NULL` when none).
     // Port of erts/emulator/beam/erl_process.h:703 (`ErtsSchedulerData_.current_nif`), OTP-29.1.1.
-    pub current_nif: Cell<*const arinsal_erts_process::ErtsNifEnvHead>,
+    pub current_nif: Cell<*const arinsal_nif::ErlNifEnv>,
     /// `esdp->current_port`: the port executing on this scheduler (`NULL` when none).
     // Port of erts/emulator/beam/erl_process.h:705 (`ErtsSchedulerData_.current_port`), OTP-29.1.1.
-    pub current_port: Cell<*const arinsal_erts_process::ErtsPortHead>,
+    pub current_port: Cell<*const crate::drv::PortStruct>,
     /// `esdp->run_queue`: this scheduler's own run queue in `erts_aligned_run_queues`.
     // Port of erts/emulator/beam/erl_process.h:706 (`ErtsSchedulerData_.run_queue`), OTP-29.1.1.
     pub(super) run_queue: &'static run_queue::ErtsRunQueue,
@@ -252,25 +251,6 @@ impl ErtsSchedulerData {
     #[inline(always)]
     pub fn next_unique_integer(&self, positive: bool) -> i128 {
         self.ref_unique.bump_unique(positive)
-    }
-
-    /// `erts_proc_lookup_raw` followed by the state read in `is_process_alive_1`.
-    // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.
-    #[inline(always)]
-    pub fn is_quiet_word(&self, word: u64) -> Option<bool> {
-        let check = |process: &ProcRef| {
-            !process
-                .proc_state()
-                .read_acqb()
-                .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-        };
-        if !self.sched_type.is_dirty() {
-            crate::erl_process::proc_tab_lookup_raw_word(word, check)
-        } else {
-            // A dirty scheduler delays thread progress for the lookup.
-            let _dhndl = erts_thr_progress_unmanaged_delay();
-            crate::erl_process::proc_tab_lookup_raw_word(word, check)
-        }
     }
 
     /// `esdp->virtual_reds`: the reductions of the running slice that were given up without

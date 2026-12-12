@@ -204,7 +204,7 @@ pub fn beamasm_emit_call_nif(
                 .mfa
                 .module
                 .as_atom()
-                .and_then(|atom| atoms.text(atom))
+                .map(|atom| atoms.text(atom))
                 .unwrap_or_default();
             std::path::PathBuf::from(format!("{name}.asm"))
         });
@@ -803,7 +803,7 @@ impl BeamModuleAssembler {
         });
         if self.has_logger() {
             let atoms = arinsal_term::global_atoms();
-            let text = |atom| atoms.text(atom).unwrap_or_default();
+            let text = |atom| atoms.text(atom);
             let line = format!("HBIF: {}:{}/{}", text(m), text(f), arity);
             self.comment(&line);
         }

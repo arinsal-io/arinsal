@@ -8,7 +8,7 @@ use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(ets_memctr_diff).
--export([matrix/0, mechanisms/0, fixers/0, revival/0]).
+-export([matrix/0, mechanisms/0, fixers/0, revival/0, name_taken/0]).
 
 types() -> [set, bag, duplicate_bag, ordered_set].
 opts() ->
@@ -165,6 +165,31 @@ fixers() ->
      {Type, {E1, E2}, {delta(MFixed, M0), delta(MExited, M0), delta(M3, M0)}}
    end || Type <- [set, bag, ordered_set]].
 
+%% A failed named creation frees its own backend and leaves the existing table intact.
+name_taken() ->
+  setup(),
+  [begin
+     settle(),
+     M0 = mem(),
+     T = ets:new(t, [named_table, Type | Opts]),
+     true = ets:insert(T, {a, existing}),
+     Words = ets:info(T, memory),
+     M1 = mem(),
+     already_exists = try ets:new(T, [named_table, Type | Opts])
+                      catch error:badarg -> already_exists end,
+     [{a, existing}] = ets:lookup(T, a),
+     Words = ets:info(T, memory),
+     settle(),
+     M2 = mem(),
+     true = ets:delete(T),
+     settle(),
+     M3 = mem(),
+     {{Type, Opts}, Words, {delta(M2, M1), delta(M3, M0)}}
+   end || {Type, Opts} <- [{set, []},
+                           {set, [{write_concurrency, auto}, {read_concurrency, true}]},
+                           {ordered_set, []},
+                           {ordered_set, [{write_concurrency, true}]}]].
+
 %% Deleting and re-inserting keys of a fixed table revives the pseudo-deleted records (db_put_hash,
 %% db_put_dbterm_hash): `info(memory)` after every step of a seeded op sequence.
 revival() ->
@@ -287,7 +312,7 @@ fn ets_table_memory_counter_matches_otp_29() {
     let beam = reference
         .compile_named("ets_memctr_diff", SOURCE, &[])
         .unwrap();
-    for function in ["matrix", "mechanisms", "fixers"] {
+    for function in ["matrix", "mechanisms", "fixers", "name_taken"] {
         let expr = format!("ets_memctr_diff:{function}()");
         let expected = reference_eval(&beam, &expr);
         let actual = crate::common::peer_eval(FLAGS, &[&beam], &expr);

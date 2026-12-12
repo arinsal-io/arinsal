@@ -405,9 +405,9 @@ impl crate::erl_proc_sig_queue::handle::debug::SigVisitor for SignalVisitor<'_> 
     }
 
     // erl_node_tables.c (insert_sig_ext).
-    fn ext(&mut self, dep: usize) {
+    fn ext(&mut self, dep: &DistEntry) {
         self.table
-            .insert_dist_entry(dep as *const DistEntry, self.kind, self.id, 0);
+            .insert_dist_entry(std::ptr::from_ref(dep), self.kind, self.id, 0);
     }
 }
 
@@ -466,7 +466,7 @@ fn setup_reference_table() -> ReferenceTable {
             // insert_delayed_delete_dist_entry.
             // The timer's `void *arg`.
             table.insert_dist_entry(
-                dep as *const DistEntry,
+                dep.cast::<DistEntry>(),
                 RefType::System,
                 &delayed_delete_timer,
                 0,
@@ -540,10 +540,11 @@ fn setup_reference_table() -> ReferenceTable {
             table.insert_offheap(first, RefType::Heap, &id);
         }
         // Insert controller.
-        let dep = port.prtsd_get(crate::drv::PRTSD_DIST_ENTRY);
-        if dep != 0 {
-            // `erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`, a `void *` slot.
-            table.insert_dist_entry(dep as *const DistEntry, RefType::Ctrl, &id, 0);
+        let dep = port
+            .erts_prtsd_get(crate::drv::ERTS_PRTSD_DIST_ENTRY)
+            .cast::<DistEntry>();
+        if !dep.is_null() {
+            table.insert_dist_entry(dep, RefType::Ctrl, &id, 0);
         }
     });
 
@@ -582,15 +583,10 @@ fn setup_reference_table() -> ReferenceTable {
             }
             // insert_dist_sequences.
             dep.rlock().rest.sequences.with(|sequences| {
-                sequences.erts_debug_dist_seq_tree_foreach(|first, edep| {
+                sequences.erts_debug_dist_seq_tree_foreach(|first, edep_dep| {
                     table.insert_offheap(first, RefType::Sequence, &id);
-                    if let Some(edep) = edep {
-                        table.insert_dist_entry(
-                            edep as *const DistEntry,
-                            RefType::Sequence,
-                            &id,
-                            0,
-                        );
+                    if let Some(dep) = edep_dep {
+                        table.insert_dist_entry(std::ptr::from_ref(dep), RefType::Sequence, &id, 0);
                     }
                 })
             });

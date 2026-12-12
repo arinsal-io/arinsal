@@ -51,9 +51,7 @@ fn setnode(
     let Some(sysname) = name_term.as_atom() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(name) = global_atoms().text(sysname) else {
-        return erts_bif_prep_error(p, exc::EXC_BADARG);
-    };
+    let name = global_atoms().text(sysname);
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
@@ -116,10 +114,12 @@ fn setnode(
             // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits on its dist
             // entry, the new erts_this_dist_entry.
             net_kernel.heap_mut().set_flag(pflags::F_DISTRIBUTION, true);
+            // `erts_ref_dist_entry(erts_this_dist_entry)`;
+            // `ERTS_PROC_SET_DIST_ENTRY(net_kernel, erts_this_dist_entry)`.
             crate::proc_create::raw::erts_psd_set_dist_entry(
                 net_kernel.psd_mut(),
                 crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
-                node_tables::erts_this_dist_entry(),
+                node_tables::raw::dist_entry_ref_from_ptr(node_tables::erts_this_dist_entry()),
             );
         });
     });
@@ -554,7 +554,7 @@ fn combined_flush_timeout(option: Option<u32>) -> Option<u64> {
 }
 
 /// `erts_halt_flush_timeout_callback(arg)`.
-fn halt_flush_timeout_callback(_arg: usize) {
+fn halt_flush_timeout_callback(_arg: *mut std::ffi::c_void) {
     // Port of erts/emulator/beam/erl_init.c:2771 (flush-timeout exit), OTP-29.1.1.
     crate::erts_exit(255);
 }

@@ -175,7 +175,7 @@ fn packet_inet_stop(port: Port, inner: &mut UdpDescriptor) {
 // Port of erts/emulator/drivers/common/inet_drv.c:15341 (packet_inet_drv_output), OTP-29.1.1.
 fn packet_inet_drv_output(port: Port, desc: &mut inet_drv::InetDescriptor) {
     inet_drv::sock_select(port, desc, FD_WRITE | inet_drv::FD_CLOSE, false);
-    port.set_busy(false);
+    port.set_busy_port(false);
     inet_drv::inet_reply_ok(port, desc);
 }
 
@@ -184,7 +184,7 @@ fn packet_inet_drv_output(port: Port, desc: &mut inet_drv::InetDescriptor) {
 // Port of erts/emulator/drivers/common/inet_drv.c:15037 (packet_inet_command), OTP-29.1.1.
 fn packet_inet_command(port: Port, inner: &mut UdpDescriptor, caller: Option<Pid>, buf: &[u8]) {
     let Some(buf) = init_caller(&mut inner.inet, caller, buf) else {
-        port.failure_posix(libc::EINVAL);
+        port.driver_failure_posix(libc::EINVAL);
         return;
     };
     match send_command(inner, buf) {
@@ -652,11 +652,14 @@ fn packet_reply_binary_data(
         return inet_async_binary_data(handle, desc, hsz, (bin, offs, len), anc);
     }
     // INET_ACTIVE or INET_ONCE.
-    if desc.deliver == INET_DELIVER_PORT {
+    let code = if desc.deliver == INET_DELIVER_PORT {
         let mode = (desc.mode == inet_drv::INET_MODE_BINARY, desc.hsz as usize);
-        inet_drv::inet_port_binary_data(handle, mode, bin, offs, len);
+        inet_drv::inet_port_binary_data(handle, mode, bin, offs, len)
     } else {
-        packet_binary_message(handle, desc, (bin, offs, len), anc);
+        packet_binary_message(handle, desc, (bin, offs, len), anc)
+    };
+    if code < 0 {
+        return code;
     }
     // INET_CHECK_ACTIVE_TO_PASSIVE
     if desc.active == inet_drv::INET_ONCE {
@@ -668,7 +671,7 @@ fn packet_reply_binary_data(
         desc.active = INET_PASSIVE;
         inet_drv::packet_passive_message(handle, desc);
     }
-    0
+    code
 }
 
 /// `{inet_async, S, Ref, {ok, Data}}` (`{ok, {Data, AncData}}` with ancillary data) to the
@@ -755,7 +758,7 @@ fn packet_error(handle: Port, inner: &mut UdpDescriptor, err: i32) -> i32 {
     if inner.inet.active == INET_PASSIVE {
         inet_drv::async_error(handle, &mut inner.inet, err);
     }
-    handle.failure_posix(err);
+    handle.driver_failure_posix(err);
     -1
 }
 

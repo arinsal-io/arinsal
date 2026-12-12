@@ -1,15 +1,19 @@
 //! Raw access to the `struct dist_entry_` fields below the runtime: the `rwmtx`-protected
 //! cells, the entry allocation that keeps `DistEntryHead` first in its entry, and the cast
-//! from `edep->dep` back to that entry.
+//! from `edep->dep` back to that entry. Also holds `erts_node_table` and its separate lock.
 //!
 //! Port of erts/emulator/beam/erl_node_tables.h (`struct dist_entry_`: `rwmtx` and the fields
 //! it protects), erl_node_tables.c (`dist_table_alloc`) and dist.h (`erts_de_rlock`,
 //! `erts_de_rwlock`), OTP-29.1.1. All `unsafe` for those fields lives here.
 
-use crate::node_table::{DistEntryHead, DistEntryRw, ErtsDistCache};
-use crate::{Atom, MagicBin, MagicPayload};
-use arinsal_alloc::ethread::{EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
+use crate::node_table::{DistEntryHead, DistEntryRw, ErtsDistCache, NodeTableFunctions};
+use crate::{Atom, Hash, MagicBin, MagicPayload};
+use arinsal_alloc::ethread::{
+    ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
+    EthrRwMutexWriteGuard,
+};
 use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -261,16 +265,84 @@ impl DistEntryHead {
     }
 }
 
-/// `erts_node_table` without `erts_node_table_rwmtx`, as erl_node_tables.c reads it while
-/// crash dumping (`int lock = !ERTS_IS_CRASH_DUMPING`).
-// Port of erts/emulator/beam/erl_node_tables.c (erts_node_table_info, erts_print_node_info),
+// Port of erts/emulator/beam/erl_node_tables.c (erts_node_table, erts_node_table_rwmtx,
+// erts_init_node_tables), OTP-29.1.1.
+struct NodeTable(UnsafeCell<Hash<NodeTableFunctions>>);
+
+// SAFETY: the hash is initialized before sharing and is subsequently reached only under
+// ERTS_NODE_TABLE_RWMTX or by the crash-dumping thread with the writers suspended.
+unsafe impl Sync for NodeTable {}
+
+static ERTS_NODE_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+static ERTS_NODE_TABLE: InitOnceStatic<NodeTable> = InitOnceStatic::new();
+
+/// `erts_rwmtx_init_opt(&erts_node_table_rwmtx, ...)`.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
+pub(crate) fn init_node_table_rwmtx() {
+    ERTS_NODE_TABLE_RWMTX.init(EthrRwMutexOptions {
+        kind: EthrRwMutexType::FrequentRead,
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+}
+
+/// Publish the hash initialized by `erts_init_node_tables`.
+pub(crate) fn init_node_table(table: Hash<NodeTableFunctions>) {
+    ERTS_NODE_TABLE.init(NodeTable(UnsafeCell::new(table)));
+}
+
+/// `erts_node_table` under the read lock, or unlocked on the crash-dumping thread.
+#[must_use]
+pub(crate) struct NodeTableRead {
+    _held: Option<EthrRwMutexReadGuard<'static>>,
+}
+
+/// `erts_node_table` under the write lock.
+#[must_use]
+pub(crate) struct NodeTableWrite {
+    _held: EthrRwMutexWriteGuard<'static>,
+}
+
+/// `erts_rwmtx_rlock(&erts_node_table_rwmtx)` for a lookup.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_find_node, erts_find_or_insert_node),
 // OTP-29.1.1.
-pub(crate) fn node_table_crash_dumping(
-    table: &crate::raw::rwmtx_data::RwMtxData<crate::Hash>,
-) -> &crate::Hash {
-    debug_assert!(arinsal_thr_progress::erl_init::erts_is_crash_dumping());
-    // SAFETY: the crash-dumping thread has blocked every other managed thread
-    // (erts_thr_progress_fatal_error_block), each writer of the table among them, so the hash
-    // does not change while this shared reference lives.
-    unsafe { &*table.data_ptr() }
+pub(crate) fn node_table_rlock() -> NodeTableRead {
+    node_table_read(true)
+}
+
+/// Take the read lock unless the crash-dumping thread has suspended the writers.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_node_table_size, erts_node_table_info,
+// erts_print_node_info), OTP-29.1.1.
+pub(crate) fn node_table_read(lock: bool) -> NodeTableRead {
+    debug_assert!(lock || arinsal_thr_progress::erl_init::erts_is_crash_dumping());
+    NodeTableRead {
+        _held: lock.then(|| ERTS_NODE_TABLE_RWMTX.get().read()),
+    }
+}
+
+/// `erts_rwmtx_rwlock(&erts_node_table_rwmtx)` for insertion or deletion.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_find_or_insert_node, try_delete_node),
+// OTP-29.1.1.
+pub(crate) fn node_table_rwlock() -> NodeTableWrite {
+    NodeTableWrite {
+        _held: ERTS_NODE_TABLE_RWMTX.get().write(),
+    }
+}
+
+impl Deref for NodeTableRead {
+    type Target = Hash<NodeTableFunctions>;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the read lock excludes writers. With no lock, the crash-dumping thread
+        // has suspended the writers through erts_thr_progress_fatal_error_block.
+        unsafe { &*ERTS_NODE_TABLE.get().0.get() }
+    }
+}
+
+impl NodeTableWrite {
+    /// The hash stays exclusively borrowed until this borrow of the write guard ends.
+    pub(crate) fn hash(&mut self) -> &mut Hash<NodeTableFunctions> {
+        // SAFETY: the write lock and exclusive guard borrow make this the only reference.
+        unsafe { &mut *ERTS_NODE_TABLE.get().0.get() }
+    }
 }

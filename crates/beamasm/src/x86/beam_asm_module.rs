@@ -243,7 +243,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
             .load(core::sync::atomic::Ordering::Relaxed)
             .then(|| {
                 let atoms = arinsal_term::global_atoms();
-                let name = module.and_then(|atom| atoms.text(atom)).unwrap_or_default();
+                let name = module.map(|atom| atoms.text(atom)).unwrap_or_default();
                 format!("{name}.asm")
             });
         let mut ba = BeamModuleAssembler::new_with_label_names(

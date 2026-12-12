@@ -226,9 +226,7 @@ fn beamasm_compile_time_per_module() {
                 .collect();
             offsets.sort();
             offsets.hash(&mut layout_hash);
-            let name = arinsal_term::global_atoms()
-                .text(stp.beam.module_atom())
-                .unwrap_or_default();
+            let name = arinsal_term::global_atoms().text(stp.beam.module_atom());
             if let Some(dump) = std::env::var_os("ARINSAL_BENCH_DUMP") {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new()

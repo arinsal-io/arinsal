@@ -6,11 +6,6 @@ use super::{
     erts_schedule_thr_prgr_later_cleanup_op, proc_ref, process_lock, psflg,
 };
 
-pub(super) const QUEUED: u8 = 0;
-pub(super) const RUNNING: u8 = 1;
-pub(super) const WAITING: u8 = 2;
-const EXITED: u8 = 3;
-
 /// The `ERTS_PSFLG_*` bits that hold the scheduler's run state. `IN_RUNQ` and the `IN_PRQ_*` bits
 /// are not part of it: they say which queue entries of the process exist, and outlive the
 /// state (a process that ran from a proxy entry may wait while its own entry is still queued).
@@ -30,20 +25,6 @@ const ANY_RUNNING: PsFlg = psflg::RUNNING
 /// `ERTS_PSFLG_ACTIVE | ERTS_PSFLG_ACTIVE_SYS`: has Erlang work or system work (signals,
 /// system tasks) to do on a normal scheduler (erl_process.c `is_active`).
 const ANY_ACTIVE: PsFlg = psflg::ACTIVE.union(psflg::ACTIVE_SYS);
-
-// `ERTS_PSFLG_RUNNING_SYS` is running and `ERTS_PSFLG_ACTIVE_SYS` active, as erts_schedule's
-// `is_running` / `is_active` tests read them (erl_process.c:10070-10090), OTP-29.1.1.
-pub(super) const fn run_state_of(word: PsFlg) -> u8 {
-    if word.bits() & psflg::ACTIVE.union(psflg::FREE).bits() == psflg::FREE.bits() {
-        EXITED
-    } else if word.intersects(ANY_RUNNING) {
-        RUNNING
-    } else if word.intersects(ANY_ACTIVE) {
-        QUEUED
-    } else {
-        WAITING
-    }
-}
 
 /// What `check_enqueue_in_prio_queue` decides for a process that becomes runnable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,10 +175,6 @@ impl StateChange {
 pub(super) struct RunStateWord<'a>(pub(super) &'a ErtsPsState);
 
 impl RunStateWord<'_> {
-    pub(super) fn read_acqb(&self) -> u8 {
-        run_state_of(self.0.read_acqb())
-    }
-
     /// The inactivation of ERTS_CONTINUE_EXIT_DONE: the process becomes `EXITED`. A real entry
     /// still queued (the process ran through a proxy) gets a reference of its own, which the
     /// dequeue that finds it free takes over ([`execute_process`]).

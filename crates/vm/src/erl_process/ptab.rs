@@ -3,10 +3,10 @@
 #[cfg(debug_assertions)]
 use super::thr_progress;
 use super::{
-    CP, ErtsPsState, ErtsRunQueueHead, ErtsSchedulerData, ErtsTracerRefs, HeldMainLock, MainLock,
-    MessageNode, Priority, ProcPtr, ProcRef, Process, PsFlg, Scheduler, creator_run_queue,
-    erts_no_schedulers, erts_proc_trylock_main, erts_thr_progress_unmanaged_delay, in_dirty_state,
-    normal_run_queues, proc_ref, process_lock, psflg, run_queue, runq, runq_word,
+    CP, ErtsRunQueueHead, ErtsSchedulerData, ErtsTracerRefs, HeldMainLock, MainLock, MessageNode,
+    Priority, ProcPtr, ProcRef, Process, PsFlg, Scheduler, creator_run_queue, erts_no_schedulers,
+    erts_proc_trylock_main, erts_thr_progress_unmanaged_delay, in_dirty_state, normal_run_queues,
+    proc_ref, process_lock, psflg, run_queue, runq, runq_word,
 };
 use arinsal_term::ptab::{ERTS_PROC, ErtsPTab};
 use std::fmt;
@@ -618,41 +618,6 @@ pub(crate) fn erts_ptab_delete_element(pid: Pid) {
     // One delete: the free-id ring hands the slot to the next spawn, and a second
     // delete of the same pix would destroy that process.
     erts_proc().erts_ptab_delete_element(pid.id);
-}
-
-impl Scheduler {
-    /// Run `f` on the state word (`p->state`, [`psflg`]) of `pid`.
-    // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw) followed by a
-    // read or cmpxchg of `rp->state`, OTP-29.1.1.
-    pub fn with_proc_state<R>(&self, pid: Pid, f: impl FnOnce(&ErtsPsState) -> R) -> Option<R> {
-        proc_tab_lookup_raw(pid, |process| f(process.proc_state()))
-    }
-    /// Whether `pid` is alive with no exit started and no signals queued: the state word has none of
-    /// `ERTS_PSFLG_EXITING | SIG_Q | MSG_SIG_IN_Q | NMSG_SIG_IN_Q`. `None` when the process is gone.
-    // Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_1: the state test before BIF_TRAP1),
-    // OTP-29.1.1.
-    // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw: the thread-progress delay
-    // only on an unmanaged thread, erts_thr_progress_is_managed_thread), OTP-29.1.1.
-    pub fn is_quiet(&self, pid: Pid) -> Option<bool> {
-        let check = |process: &ProcRef| {
-            !process
-                .proc_state()
-                .read_acqb()
-                .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-        };
-        let _dhndl = erts_thr_progress_unmanaged_delay();
-        proc_tab_lookup_raw(pid, check)
-    }
-    /// [`Scheduler::is_quiet`] of a managed caller, by the tagged pid word
-    /// (`erts_proc_lookup_raw(pid)` followed by the state test of `is_process_alive_1`).
-    pub fn is_quiet_word(&self, word: u64) -> Option<bool> {
-        proc_tab_lookup_raw_word(word, |process| {
-            !process
-                .proc_state()
-                .read_acqb()
-                .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-        })
-    }
 }
 
 impl Scheduler {

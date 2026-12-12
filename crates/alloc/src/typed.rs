@@ -210,6 +210,8 @@ impl ErtsAlcType {
     pub const FD_ENTRY_BUF: Self = Self::named("FD_ENTRY_BUF");
     /// Temporary input buffer of a sys driver (`ERTS_ALC_T_SYS_READ_BUF`).
     pub const SYS_READ_BUF: Self = Self::named("SYS_READ_BUF");
+    /// Temporary iovec copy for an async fd write (`ERTS_ALC_T_SYS_WRITE_BUF`).
+    pub const SYS_WRITE_BUF: Self = Self::named("SYS_WRITE_BUF");
     /// Port I/O queue arrays (`ERTS_ALC_T_IOQ`).
     pub const IOQ: Self = Self::named("IOQ");
     /// NIF-owned allocations, `enif_alloc` and NIF I/O queues (`ERTS_ALC_T_NIF`).
@@ -224,9 +226,17 @@ impl ErtsAlcType {
     pub const BUSY_CALLER: Self = Self::named("BUSY_CALLER");
     /// Driver instances (`ERTS_ALC_T_DRIVER`).
     pub const DRIVER: Self = Self::named("DRIVER");
+    /// Shared driver mutex (`ERTS_ALC_T_DRIVER_LOCK`).
+    pub const DRIVER_LOCK: Self = Self::named("DRIVER_LOCK");
 
+    /// Driver dynamic-loader handle (`ERTS_ALC_T_DDLL_HANDLE`, std_alloc).
+    pub const DDLL_HANDLE: Self = Self::named("DDLL_HANDLE");
+    /// Driver dynamic-loader process entry (`ERTS_ALC_T_DDLL_PROCESS`, std_alloc).
+    pub const DDLL_PROCESS: Self = Self::named("DDLL_PROCESS");
     /// Driver dynamic-loader error codes (`ERTS_ALC_T_DDLL_ERRCODES`).
     pub const DDLL_ERRCODES: Self = Self::named("DDLL_ERRCODES");
+    /// Temporary driver names, filenames and process information (`ERTS_ALC_T_DDLL_TMP_BUF`).
+    pub const DDLL_TMP_BUF: Self = Self::named("DDLL_TMP_BUF");
     /// Extra ports locked by a driver callback (`ERTS_ALC_T_XPORTS_LIST`).
     pub const XPORTS_LIST: Self = Self::named("XPORTS_LIST");
     /// Driver binary payloads (`ERTS_ALC_T_DRV_BINARY`).
@@ -251,6 +261,8 @@ impl ErtsAlcType {
     pub const DRV_TSD: Self = Self::named("DRV_TSD");
     /// Port data locks (`ERTS_ALC_T_PORT_DATA_LOCK`).
     pub const PORT_DATA_LOCK: Self = Self::named("PORT_DATA_LOCK");
+    /// Port-specific data, `ErtsPrtSD` (`ERTS_ALC_T_PRTSD`).
+    pub const PRTSD: Self = Self::named("PRTSD");
     /// Loaded module entries (`ERTS_ALC_T_MODULE`).
     pub const MODULE: Self = Self::named("MODULE");
     /// Module table indexes and hash buckets (`ERTS_ALC_T_MODULE_TABLE`).
@@ -365,6 +377,8 @@ impl ErtsAlcType {
     pub const MISC_AUX_WORK: Self = Self::named("MISC_AUX_WORK");
     /// The permanent array of misc auxiliary thread queues.
     pub const MISC_AUX_WORK_Q: Self = Self::named("MISC_AUX_WORK_Q");
+    /// `ErtsStartCallbackTimerRequest` sent to scheduler 1 (`ERTS_ALC_T_TIMER_REQUEST`).
+    pub const TIMER_REQUEST: Self = Self::named("TIMER_REQUEST");
     /// Receive, port and callback wheel timers (`ERTS_ALC_T_LL_PTIMER`), served by fix_alloc.
     pub const LL_PTIMER: Self = Self::named("LL_PTIMER");
     /// The same too far ahead for the wheel (`ERTS_ALC_T_HL_PTIMER`), served by fix_alloc.

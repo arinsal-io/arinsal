@@ -805,7 +805,7 @@ fn inet_subscribe(
         if code != 1 {
             return -1;
         }
-        let val = port.sizeq();
+        let val = port.driver_sizeq();
         if val > 0 && !save_subscriber(&mut desc.empty_out_q_subs, caller) {
             return 0;
         }

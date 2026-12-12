@@ -189,7 +189,7 @@ mod boot_loop1_shared_tests {
         let code = entry.curr().unwrap();
         assert_eq!(
             arinsal_term::global_atoms().text(entry.module),
-            Some("boot_loop1_shared")
+            "boot_loop1_shared"
         );
         assert_ne!(code.code_hdr(), 0);
     }

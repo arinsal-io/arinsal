@@ -11,6 +11,9 @@ run(Dir, ReloadDir) ->
     badarg = open_error(Name, [{busy_limits_port, {8, 16}}]),
     {ok, WithDriver} = erl_ddll:loaded_drivers(),
     {ok, already_loaded} = erl_ddll:try_load(Dir, Name, []),
+    LoadedPath = iolist_to_binary([Dir, "/smoke_drv", 0, "ignored"]),
+    {ok, already_loaded} = erl_ddll:try_load(LoadedPath, Name, []),
+    {ok, pending_process} = erl_ddll:try_unload(Name, []),
     [{Self, 2}] = erl_ddll:info(Name, processes),
     {ok, pending_process} = erl_ddll:try_unload(Name, [{monitor, pending_driver}]),
     Port = open_port({spawn_driver, Name}, []),
@@ -22,8 +25,9 @@ run(Dir, ReloadDir) ->
     receive {'UP', Cancelled, driver, Name, unload_cancelled} -> ok after 10000 -> error(cancel) end,
     [{Self, 1}] = erl_ddll:info(Name, awaiting_unload),
 
+    ReloadPath = iolist_to_binary([ReloadDir, "/smoke_drv", 0, "ignored"]),
     {ok, pending_driver, Reloaded} =
-        erl_ddll:try_load(ReloadDir, Name, [{reload, pending_driver}, {monitor, pending_driver}]),
+        erl_ddll:try_load(ReloadPath, Name, [{reload, pending_driver}, {monitor, pending_driver}]),
     Removed = erl_ddll:monitor(driver, {Name, loaded}),
     true = erl_ddll:demonitor(Removed),
     [{Self, 1}] = erl_ddll:info(Name, awaiting_load),

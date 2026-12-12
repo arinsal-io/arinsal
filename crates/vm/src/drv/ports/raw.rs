@@ -158,12 +158,11 @@ impl<T> PortField<'_, T> {
 
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::sspa::SspaPool;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 
 /// `prt->xports`, owned by the creator while its driver callback runs.
 // Port of erts/emulator/beam/io.c (driver_create_port, erts_port_handle_xports), OTP-29.1.1.
@@ -301,6 +300,14 @@ impl LockedPort {
         std::mem::forget(guard);
         Self(port.0)
     }
+
+    /// The `Port *` whose lock the creator keeps: no `erts_port_release` here; the lock is
+    /// released by `erts_port_handle_xports` after the creating callback.
+    pub(crate) fn keep_locked(self) -> Port {
+        let port = self.0;
+        std::mem::forget(self);
+        port
+    }
 }
 
 impl std::ops::Deref for LockedPort {
@@ -382,7 +389,7 @@ impl Port {
     /// The `Port *` of a live port block.
     ///
     /// # Safety
-    /// `ptr` is a port block from [`NewPort::create`] that stays allocated while the handle
+    /// `ptr` is a port block from [`NewPort::init`] that stays allocated while the handle
     /// is used (a count, the port lock or a thread progress delay keeps it).
     pub(crate) unsafe fn from_ptr(ptr: NonNull<PortStruct>) -> Self {
         Self(ptr)
@@ -393,12 +400,138 @@ impl Port {
         self.0.as_ptr()
     }
 
+    /// `(ErtsPrtSD *) erts_atomic_read_nob(&prt->psd)` with
+    /// `ERTS_THR_DATA_DEPENDENCY_READ_MEMORY_BARRIER`: NULL until the first non-NULL set.
+    // Port of erts/emulator/beam/erl_port.h (erts_prtsd_get, erts_prtsd_set), OTP-29.1.1.
+    fn prtsd(&self, psd: *mut crate::drv::ErtsPrtSD) -> Option<&crate::drv::ErtsPrtSD> {
+        // SAFETY: a non-NULL `prt->psd` is this port's `ERTS_ALC_T_PRTSD` block, written once
+        // before its address is published and freed only by `terminate_port`, after which
+        // the port is not used for port-specific data.
+        unsafe { psd.as_ref() }
+    }
+
+    /// `erts_prtsd_get(prt, ix)`: read without `prt->lock`.
+    // Port of erts/emulator/beam/erl_port.h (erts_prtsd_get), OTP-29.1.1.
+    pub(crate) fn erts_prtsd_get(&self, ix: usize) -> *mut std::ffi::c_void {
+        match self.prtsd(self.f_psd().load(std::sync::atomic::Ordering::Acquire)) {
+            None => std::ptr::null_mut(),
+            Some(psd) => psd.data[ix].load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    /// `erts_prtsd_set(prt, ix, data)`: the previous value. The first non-NULL value
+    /// allocates the `ErtsPrtSD` (`erts_atomic_cmpxchg_mb` against a racing set).
+    // Port of erts/emulator/beam/erl_port.h (erts_prtsd_set), OTP-29.1.1.
+    pub(crate) fn erts_prtsd_set(
+        &self,
+        ix: usize,
+        data: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        let mut psd = self.f_psd().load(Ordering::Acquire);
+        if psd.is_null() {
+            if data.is_null() {
+                return std::ptr::null_mut();
+            }
+            let new_psd = erts_alloc(
+                ErtsAlcType::PRTSD,
+                std::mem::size_of::<crate::drv::ErtsPrtSD>(),
+            )
+            .cast::<crate::drv::ErtsPrtSD>();
+            // SAFETY: the fresh block has the size of an `ErtsPrtSD` and the allocator's word
+            // alignment; it is initialized before the cmpxchg publishes it.
+            unsafe {
+                new_psd.as_ptr().write(crate::drv::ErtsPrtSD {
+                    data: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+                });
+            }
+            psd = match self.f_psd().compare_exchange(
+                std::ptr::null_mut(),
+                new_psd.as_ptr(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => new_psd.as_ptr(),
+                Err(psd) => {
+                    erts_free(ErtsAlcType::PRTSD, new_psd.cast());
+                    psd
+                }
+            };
+        }
+        self.prtsd(psd).expect("prt->psd is set").data[ix].swap(data, Ordering::AcqRel)
+    }
+
+    /// `ERTS_PORT_SCHED_ID(prt, id)`: the scheduler that last executed the port.
+    // Port of erts/emulator/beam/erl_port.h (ERTS_PORT_SCHED_ID), OTP-29.1.1.
+    pub(crate) fn erts_port_sched_id(&self, id: usize) -> usize {
+        self.erts_prtsd_set(
+            crate::drv::ERTS_PRTSD_SCHED_ID,
+            std::ptr::without_provenance_mut(id),
+        )
+        .addr()
+    }
+
+    /// `terminate_port`: `erts_free(ERTS_ALC_T_PRTSD, psd)` of a port whose dist entry slot
+    /// is already NULL.
+    // Port of erts/emulator/beam/io.c:3770-3774 (terminate_port), OTP-29.1.1.
+    pub(crate) fn erts_free_prtsd(&self) {
+        debug_assert!(
+            self.erts_prtsd_get(crate::drv::ERTS_PRTSD_DIST_ENTRY)
+                .is_null()
+        );
+        let psd = self.f_psd().load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(psd) = NonNull::new(psd) {
+            erts_free(ErtsAlcType::PRTSD, psd.cast());
+        }
+    }
+
+    /// `port->async_open_port = erts_alloc(ERTS_ALC_T_PRTSD, ...)` filled with the opener and
+    /// its reply reference. The caller holds `prt->lock`.
+    // Port of erts/emulator/beam/erl_bif_port.c (erts_internal_open_port_2), OTP-29.1.1.
+    pub(crate) fn set_async_open_port(&self, to: crate::Pid, r#ref: [u32; 3]) {
+        let block = erts_alloc(
+            ErtsAlcType::PRTSD,
+            std::mem::size_of::<crate::drv::AsyncOpenPort>(),
+        )
+        .cast::<crate::drv::AsyncOpenPort>();
+        // SAFETY: the fresh block has the size of an `AsyncOpenPort` and word alignment.
+        unsafe {
+            block
+                .as_ptr()
+                .write(crate::drv::AsyncOpenPort { to, r#ref })
+        };
+        self.locked_async_open_port(self.lock().is_locked(), |field| {
+            debug_assert!(field.is_null());
+            *field = block.as_ptr();
+        });
+    }
+
+    /// `port->async_open_port != NULL`. The caller holds `prt->lock`.
+    pub(crate) fn has_async_open_port(&self) -> bool {
+        self.locked_async_open_port(self.lock().is_locked(), |field| !field.is_null())
+    }
+
+    /// The opener and reference of `port->async_open_port`, then
+    /// `erts_free(ERTS_ALC_T_PRTSD, port->async_open_port); port->async_open_port = NULL`.
+    /// The caller holds `prt->lock`.
+    // Port of erts/emulator/beam/io.c (init_ack_send_reply), OTP-29.1.1.
+    pub(crate) fn take_async_open_port(&self) -> Option<(crate::Pid, [u32; 3])> {
+        let block = self.locked_async_open_port(self.lock().is_locked(), |field| {
+            NonNull::new(std::mem::replace(field, std::ptr::null_mut()))
+        })?;
+        // SAFETY: a non-NULL `async_open_port` is this port's block from
+        // `set_async_open_port`, unshared and freed only here or by `erts_port_free`.
+        let crate::drv::AsyncOpenPort { to, r#ref } = unsafe { block.as_ptr().read() };
+        erts_free(ErtsAlcType::PRTSD, block.cast());
+        Some((to, r#ref))
+    }
+
     /// `pp->sched.taskq.bpq`: the busy port queue in the port's block, `None` when disabled.
     pub(crate) fn bpq(&self) -> Option<&crate::drv::port_task::ErtsPortTaskBusyPortQ> {
         let bpq = self
             .f_sched_bpq()
             .load(std::sync::atomic::Ordering::Acquire);
-        // SAFETY: a non-null `bpq` points into this port's block (`NewPort::create`), freed
+        // SAFETY: a non-null `bpq` points into this port's block (`NewPort::init`), freed
         // with the port.
         unsafe { bpq.as_ref() }
     }
@@ -429,6 +562,12 @@ impl Port {
         f(unsafe { Pin::new_unchecked((*self.0.as_ptr()).queue.assume_init_mut()) })
     }
 
+    /// Retain the port past the lifetime of the lock or lookup that exposes it.
+    // Port of erts/emulator/beam/erl_port.h (erts_port_inc_refc), OTP-29.1.1.
+    pub fn arc(&self) -> PortRef {
+        inc_refc(*self)
+    }
+
     /// `ERTS_ErlDrvPort2Port(port)`: the live pointer protected by the callback lock or PDL.
     /// A null or `ERTS_INVALID_ERL_DRV_PORT` handle has no port.
     // Port of erts/emulator/beam/erl_port.h (ERTS_ErlDrvPort2Port), OTP-29.1.1.
@@ -457,9 +596,9 @@ macro_rules! port_fields {
     };
 }
 
-/// The plain fields `prt->lock` (or, for `prt->ioq`, the port data lock) protects, reached as
-/// places: `f` gets the field while this thread holds its lock, as C code writes
-/// `prt->field` between lock and unlock.
+/// The plain fields `prt->lock` (or, for `prt->ioq`, the port data lock, and for
+/// `prt->suspended`, `sched.mtx`) protects, reached as places: `f` gets the field while this
+/// thread holds its lock, as C code writes `prt->field` between lock and unlock.
 macro_rules! port_locked_fields {
     ($($get:ident => $($field:ident).+: $ty:ty;)*) => {
         impl Port {
@@ -478,8 +617,10 @@ macro_rules! port_locked_fields {
 }
 
 port_locked_fields! {
-    locked_cold => cold: Option<Box<crate::drv::PortCold>>;
+    locked_linebuf => linebuf: Option<crate::drv::linebuf::LineBufPtr>;
+    locked_async_open_port => async_open_port: *mut crate::drv::AsyncOpenPort;
     locked_taskq_local => sched.local: crate::drv::port_task::PortTaskLocal;
+    locked_suspended => suspended: crate::drv::port_task::SuspendedProcs;
 }
 
 port_fields! {
@@ -502,27 +643,22 @@ port_fields! {
     f_state => state: std::sync::atomic::AtomicU32;
     f_control_flags => control_flags: std::sync::atomic::AtomicI32;
     f_pdl => pdl: std::sync::atomic::AtomicUsize;
-    f_psd => psd: OnceLock<Box<crate::drv::PortSpecificData>>;
+    f_psd => psd: std::sync::atomic::AtomicPtr<crate::drv::ErtsPrtSD>;
     f_reds => reds: std::sync::atomic::AtomicI32;
 }
 
 impl Port {
     /// `prt->lock`: the driver lock, or the port's own lock in the port's block.
     pub(crate) fn lock(&self) -> Pin<&PortMtx> {
-        // SAFETY: `create` points `lock` at the driver's pinned lock, alive while the port
+        // SAFETY: `NewPort::init` points `lock` at the driver's pinned lock, alive while the port
         // holds its driver, or at the mutex in the port's block, freed with the port; neither
         // moves.
         unsafe { Pin::new_unchecked((*self.0.as_ptr()).lock.as_ref()) }
     }
 
-    /// `ERTS_PORT_SFLG_PORT_SPECIFIC_LOCK`: `prt->lock` is the mutex in the port's block.
-    pub(crate) fn has_port_specific_lock(&self) -> bool {
-        self.f_driver().lock.is_none()
-    }
-
     /// The `open_port` name (`prt->name`).
     pub fn command_name(&self) -> &[u8] {
-        // SAFETY: `create` copied `name_len` bytes to `name`, inside the port's block.
+        // SAFETY: `NewPort::init` copied `name_len` bytes to `name`, inside the port's block.
         unsafe {
             let prt = self.0.as_ptr();
             std::slice::from_raw_parts((*prt).name.as_ptr(), (*prt).name_len)
@@ -543,15 +679,15 @@ pub(crate) fn port_id(port: Port) -> arinsal_term::Term {
 impl Port {
     /// Add the locked child to `creator_port->xports` for `erts_port_handle_xports`.
     // Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
-    pub(crate) fn add_xport(&self, port: Port, lock: PortLockGuard<'_>) {
+    pub(crate) fn add_xport(&self, port: LockedPort) {
         debug_assert!(self.lock().is_locked());
+        let port = port.keep_locked();
         // SAFETY: this callback holds the creator's mutex exclusively.
         let list = unsafe { &mut *self.f_xports().0.get() };
         *list = Some(xports_list_alloc(XPort {
             port,
             next: list.take(),
         }));
-        std::mem::forget(lock);
     }
 
     // Port of erts/emulator/beam/io.c:867 (erts_port_handle_xports), OTP-29.1.1.
@@ -575,7 +711,7 @@ impl Port {
             let port = &port;
             reds += port.erts_port_handle_xports();
             if port.closing() && port.queue_len() == 0 {
-                crate::port::io::terminate_port(port);
+                crate::port::io::terminate_port(*port);
                 reds += crate::drv::CONTEXT_REDS / 50;
             }
             // SAFETY: this child entered xports with its own mutex locked by this thread.
@@ -615,99 +751,119 @@ unsafe impl Sync for PortRef {}
 /// `Port *prt` of `create_port`: allocated (`erts_alloc(ERTS_ALC_T_PORT)`), and holding no
 /// reference. `erts_ptab_new_element` sets the table's `refc` 1 when the port is published; the
 /// creator keeps using the pointer under the port lock, as erts does.
-// Port of erts/emulator/beam/io.c:352 (create_port), OTP-29.1.1.
+// Port of erts/emulator/beam/io.c:291 (create_port), OTP-29.1.1.
 pub(crate) struct NewPort(Port);
 
 /// `ERTS_ALC_DATA_ALIGN_SIZE(sizeof(ErtsPortTaskBusyPortQ))`.
-const BPQ_SIZE: usize = std::mem::size_of::<crate::drv::port_task::ErtsPortTaskBusyPortQ>()
-    .next_multiple_of(std::mem::align_of::<u64>());
+pub(crate) const BPQ_SIZE: usize =
+    std::mem::size_of::<crate::drv::port_task::ErtsPortTaskBusyPortQ>()
+        .next_multiple_of(std::mem::align_of::<u64>());
 
 /// `ERTS_ALC_DATA_ALIGN_SIZE(sizeof(Port))`: the offset of what follows the struct.
-const PORT_SIZE: usize =
+pub(crate) const PORT_SIZE: usize =
     std::mem::size_of::<PortStruct>().next_multiple_of(std::mem::align_of::<u64>());
 
+/// `sizeof(erts_mtx_t)` of the port-specific lock placed after the busy port queue.
+pub(crate) const PORT_MTX_SIZE: usize = std::mem::size_of::<PortMtx>();
+
+const _: () = {
+    assert!(std::mem::align_of::<PortStruct>() <= std::mem::align_of::<u64>());
+    assert!(std::mem::align_of::<PortMtx>() <= std::mem::align_of::<u64>());
+    assert!(PORT_MTX_SIZE.is_multiple_of(std::mem::align_of::<u64>()));
+};
+
+/// `p = erts_alloc_fnf(ERTS_ALC_T_PORT, size)` of `create_port`: the fresh block that
+/// [`NewPort::init`] carves into the port, its busy port queue, lock and name.
+// Port of erts/emulator/beam/io.c:291 (create_port), OTP-29.1.1.
+pub(crate) struct PortBlock {
+    p: NonNull<u8>,
+    size: usize,
+}
+
+impl PortBlock {
+    /// `erts_alloc_fnf(ERTS_ALC_T_PORT, size)`; `None` is its NULL.
+    pub(crate) fn alloc_fnf(size: usize) -> Option<Self> {
+        let p = erts_alloc_fnf(ErtsAlcType::PORT, size).ok()?;
+        Some(Self { p, size })
+    }
+}
+
 impl NewPort {
-    /// One `erts_alloc_fnf(ERTS_ALC_T_PORT, size)` block holding the port struct, its own
-    /// `erts_mtx_t` when `driver` has no driver lock, and the NUL-terminated `name`, each
-    /// initialized in place; `None` when the allocation fails (`create_port` returns NULL with
-    /// `*enop = ENOMEM`).
-    // Port of erts/emulator/beam/io.c:352 (create_port: size, erts_alloc_fnf, prt->lock,
-    // prt->name), OTP-29.1.1.
-    pub(crate) fn create(
-        driver: crate::drv::io::DriverPtr,
+    /// Carve `block` as `create_port` does: the port struct, then `busy_port_queue_size`
+    /// bytes of `ErtsPortTaskBusyPortQ` (none when 0), then the port's own `erts_mtx_t` when
+    /// `driver_lock` is `None`, then the NUL-terminated `name`. `prt->lock` is `driver_lock`
+    /// or the mutex in the block; the fields get their `create_port` values.
+    // Port of erts/emulator/beam/io.c:291 (create_port: busy_port_queue, prt->lock,
+    // prt->name and the field init), OTP-29.1.1.
+    pub(crate) fn init(
+        block: PortBlock,
+        busy_port_queue_size: usize,
+        driver_lock: Option<NonNull<PortMtx>>,
         name: &[u8],
-        owner: crate::Pid,
-    ) -> Option<Self> {
-        const {
-            assert!(std::mem::align_of::<PortStruct>() <= std::mem::align_of::<u64>());
-            assert!(std::mem::align_of::<PortMtx>() <= std::mem::align_of::<u64>());
-            assert!(std::mem::size_of::<PortMtx>().is_multiple_of(std::mem::align_of::<u64>()));
-        };
-        let own_lock = driver.lock.is_none();
-        let bpq_size = if driver.flags() & crate::drv::ERL_DRV_FLAG_NO_BUSY_MSGQ != 0 {
-            0
+        driver: crate::drv::io::DriverPtr,
+        pid: crate::Pid,
+    ) -> Self {
+        let lock_size = if driver_lock.is_none() {
+            PORT_MTX_SIZE
         } else {
-            BPQ_SIZE
+            0
         };
-        let mut size = PORT_SIZE + bpq_size;
-        if own_lock {
-            size += std::mem::size_of::<PortMtx>();
-        }
-        size += name.len() + 1;
-        let block = erts_alloc_fnf(ErtsAlcType::PORT, size).ok()?;
-        let base = block.as_ptr();
-        // SAFETY: `size` bytes from `base` are the fresh block, aligned to a machine word;
-        // the busy port queue follows the word-aligned struct, then the lock, then the name,
-        // all inside the block, and each part is written once before the port is published.
+        assert!(busy_port_queue_size == 0 || busy_port_queue_size == BPQ_SIZE);
+        assert_eq!(
+            block.size,
+            PORT_SIZE + busy_port_queue_size + lock_size + name.len() + 1
+        );
+        // SAFETY: `block.size` bytes from `block.p` are the fresh ERTS_ALC_T_PORT block, aligned
+        // to a machine word and laid out as checked above: the word-aligned struct, the busy
+        // port queue, the lock, then the name, each written once before the port is published.
         let port = unsafe {
-            let mut p = base.add(PORT_SIZE);
-            let bpq = if bpq_size == 0 {
+            let mut p = block.p.as_ptr().add(PORT_SIZE);
+            let busy_port_queue = if busy_port_queue_size == 0 {
                 std::ptr::null_mut()
             } else {
-                let bpq = p.cast::<crate::drv::port_task::ErtsPortTaskBusyPortQ>();
-                bpq.write(crate::drv::port_task::ErtsPortTaskBusyPortQ::new());
-                p = p.add(bpq_size);
-                bpq
+                let busy_port_queue = p.cast::<crate::drv::port_task::ErtsPortTaskBusyPortQ>();
+                busy_port_queue.write(crate::drv::port_task::ErtsPortTaskBusyPortQ::new());
+                p = p.add(busy_port_queue_size);
+                busy_port_queue
             };
-            let lock = if own_lock {
-                let lock = p.cast::<PortMtx>();
-                lock.write(PortMtx::new());
-                p = p.add(std::mem::size_of::<PortMtx>());
-                NonNull::new_unchecked(lock)
-            } else {
-                let lock = driver.lock.as_ref().expect("a driver without a port lock");
-                NonNull::from(&**lock)
+            let lock = match driver_lock {
+                Some(driver_lock) => driver_lock,
+                None => {
+                    let lock = p.cast::<PortMtx>();
+                    lock.write(PortMtx::new());
+                    p = p.add(PORT_MTX_SIZE);
+                    NonNull::new_unchecked(lock)
+                }
             };
             std::ptr::copy_nonoverlapping(name.as_ptr(), p, name.len());
             p.add(name.len()).write(0);
-            let port = base.cast::<PortStruct>();
-            port.write(PortStruct::new(
+            let prt = block.p.cast::<PortStruct>();
+            prt.write(PortStruct::new(
                 driver,
                 lock,
-                bpq,
+                busy_port_queue,
                 (NonNull::new_unchecked(p), name.len()),
-                owner,
+                pid,
             ));
-            Port(NonNull::new_unchecked(port))
+            Port(prt)
         };
-        Some(Self(port))
+        Self(port)
     }
 
-    /// Hold a shared driver lock before assigning the port its table identifier.
-    // Port of erts/emulator/beam/io.c:342 (create_port), OTP-29.1.1.
-    pub(crate) fn lock_driver(&self) -> Option<PortLockGuard<'_>> {
-        (!self.has_port_specific_lock()).then(|| self.lock().lock())
-    }
-
-    /// Initialize and acquire an individual port lock once its table ID is known.
+    /// Initialize and acquire an individual port lock, and name the port's `sched.mtx`, once
+    /// its table ID is known.
     // Port of erts/emulator/beam/io.c:241 (port_init_instr), OTP-29.1.1.
-    pub(crate) fn port_init_instr(&self, _id: arinsal_term::Term) -> Option<PortLockGuard<'_>> {
-        self.has_port_specific_lock().then(|| {
+    pub(crate) fn port_init_instr(&self, id: arinsal_term::Term) -> Option<PortLockGuard<'_>> {
+        // !prt->drv_ptr->lock: the state flags are set only when create_port returns.
+        let guard = self.f_driver().lock.is_none().then(|| {
             let lock = self.lock();
             #[cfg(debug_assertions)]
-            lock.lc.init_port(_id);
+            lock.lc.init_port(id);
             lock.lock()
-        })
+        });
+        // erts_port_task_init_sched(&prt->sched, id).
+        self.f_sched_mtx().init_instr(id);
+        guard
     }
 
     /// `&prt->common`, the element address `erts_ptab_new_element` stores in the table slot:
@@ -725,7 +881,8 @@ impl NewPort {
         let prt = port.as_ptr();
         // SAFETY: the unpublished port is exclusively owned by its creator and unlocked.
         unsafe {
-            if port.has_port_specific_lock() {
+            // port_init_instr_abort: !prt->drv_ptr->lock.
+            if port.f_driver().lock.is_none() {
                 (*prt).lock.as_ptr().drop_in_place();
             }
             prt.drop_in_place();
@@ -737,7 +894,7 @@ impl NewPort {
 impl std::ops::Deref for NewPort {
     type Target = Port;
     fn deref(&self) -> &Port {
-        // Allocated by `create`; freed only by `free_unpublished` or after the table's
+        // Carved by `init`; freed only by `free_unpublished` or after the table's
         // reference was released.
         &self.0
     }
@@ -787,20 +944,32 @@ impl Drop for PortRef {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             // erl_port.h (erts_port_dec_refc) calls erts_port_free (io.c): no reference is
             // left, so no thread can reach the port.
+            let state = port.f_state().load(std::sync::atomic::Ordering::Relaxed);
+            debug_assert!(state & crate::drv::SFLGS_DEAD != 0);
+            #[cfg(debug_assertions)]
+            debug_assert!(state & crate::drv::SFLG_PORT_DEBUG != 0);
             let driver = port.drv_ptr();
-            let scheduler = port.scheduler();
             port.free_tracee();
             let prt = port.as_ptr();
-            // SAFETY: the port was allocated by `NewPort::create` and this was its last count.
+            // io.c (erts_port_free): the reply block of an init ack that never came.
+            // SAFETY: no reference is left, so this thread is the port's only user.
+            let async_open_port = unsafe { (*prt).async_open_port };
+            if let Some(block) = NonNull::new(async_open_port) {
+                erts_free(ErtsAlcType::PRTSD, block.cast());
+            }
+            // SAFETY: the port was allocated by `create_port` (`NewPort::init`) and this was its last count.
             unsafe {
-                let lock = port.has_port_specific_lock().then_some((*prt).lock);
+                let lock =
+                    (state & crate::drv::SFLG_PORT_SPECIFIC_LOCK != 0).then_some((*prt).lock);
                 prt.drop_in_place();
                 if let Some(lock) = lock {
                     lock.as_ptr().drop_in_place();
                 }
             }
-            // The final driver dereference can let DDLL unload it on a scheduler.
-            crate::ddll::port_freed(scheduler, &driver);
+            // Not before here: the driver lock may still be in use by others.
+            if let Some(handle) = driver.handle() {
+                crate::ddll::erts_ddll_dereference_driver(handle);
+            }
             erts_free(ErtsAlcType::PORT, port.0.cast());
         }
     }

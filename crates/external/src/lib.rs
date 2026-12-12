@@ -453,7 +453,7 @@ fn enc_atom(atoms: Atoms<'_>, atom: Atom, mut ep: Ep, dflags: u64) -> Result<Ep,
     {
         return Ok(ep.put(&[82, iix]));
     }
-    let entry = atoms.table.entry(atom).ok_or(EncodeError::BadArg)?;
+    let entry = atoms.table.entry(atom);
     let name = entry.name;
     if dflags & DFLAG_UTF8_ATOMS == 0 && entry.latin1_chars >= 0 {
         let chars = entry.latin1_chars as usize;
@@ -490,7 +490,7 @@ fn atom_size_in(atoms: Atoms<'_>, atom: Atom, dflags: u64) -> Result<usize, Enco
     if dflags & DFLAG_ETS_COMPRESSED != 0 {
         return Ok(3 + usize::from(atom.0 >= 1 << 16));
     }
-    let entry = atoms.table.entry(atom).ok_or(EncodeError::BadArg)?;
+    let entry = atoms.table.entry(atom);
     // Port of external.c (encode_atom_size): the full size is counted and the atom is
     // entered in the cache map (insert_acache_map).
     if let Some(acmp) = atoms.acmp {

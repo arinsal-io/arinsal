@@ -8,15 +8,19 @@ mod raw;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
 use arinsal_term::Term;
+use arinsal_thr_progress::InitOnceStatic;
 
+use crate::ddll::DdllString;
 use crate::drv::{Driver, DriverEntry, ERL_DE_LOAD_ERROR_FAILED_INIT, dl_close};
-pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock};
+pub(crate) use raw::{DriverLinks, DriverLock, ListCell, init_driver_list_lock};
 pub use raw::{
-    DriverListRead, DriverListWrite, DriverPtr, HandlePtr, driver_list_read, driver_list_write,
+    DriverListRead, DriverListWrite, DriverPtr, HandlePtr, ProcEntryPtr, driver_list_read,
+    driver_list_write,
 };
 
 /// `ERL_DE_*` (global.h).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i32)]
 pub enum Status {
     /// Loaded and available.
     Ok,
@@ -47,8 +51,9 @@ pub enum Awaiting {
 
 /// `DE_ProcEntry` (global.h), allocated individually and linked head first.
 pub struct ProcEntry {
-    /// Internal pid identifying the process.
-    pub pid: Term,
+    /// `proc`: the process. Valid while the entry is listed: `erts_ddll_proc_dead` removes
+    /// every entry of a process before its struct is freed.
+    pub(crate) proc: crate::ProcPtr,
     /// The process's use of the driver.
     pub awaiting: Awaiting,
     /// Its counted reference was released for a pending reload.
@@ -56,7 +61,7 @@ pub struct ProcEntry {
     /// Reference stored inline in the monitor record.
     pub reference: u64,
     /// Next process entry.
-    pub next: Option<Box<Self>>,
+    pub next: Option<ProcEntryPtr>,
 }
 
 /// Fields of `DE_Handle` protected by the driver list lock (global.h).
@@ -64,15 +69,19 @@ pub struct HandleState {
     /// `dh->handle`: the library from `erts_sys_ddll_open`.
     library: usize,
     /// Load users and monitor waiters in insertion order, newest first.
-    pub procs: Option<Box<ProcEntry>>,
+    pub procs: Option<ProcEntryPtr>,
     /// Driver load options.
-    pub flags: u32,
+    pub flags: usize,
     /// Current unload or reload state.
     pub status: Status,
     /// Path of the loaded library, excluding its extension.
-    pub full_path: Option<Vec<u8>>,
-    /// Path, name and flags for a pending reload.
-    pub reload: Option<(Vec<u8>, Vec<u8>, u32)>,
+    pub(crate) full_path: Option<DdllString>,
+    /// Path of the library requested for reload.
+    pub(crate) reload_full_path: Option<DdllString>,
+    /// Driver name requested for reload.
+    pub(crate) reload_driver_name: Option<DdllString>,
+    /// Driver load options requested for reload.
+    pub(crate) reload_flags: usize,
 }
 
 /// `DE_Handle` (global.h). It stays alive across a reload; `ddll_no_more_references`
@@ -97,7 +106,9 @@ impl DeHandle {
                 flags: 0,
                 status: Status::Ok,
                 full_path: None,
-                reload: None,
+                reload_full_path: None,
+                reload_driver_name: None,
+                reload_flags: 0,
             }),
             refc: AtomicIsize::new(0),
             port_count: AtomicI32::new(0),
@@ -183,25 +194,25 @@ fn driver_tab() -> [ErtsStaticDriver; 2] {
 }
 
 /// `fd_driver` of io.c.
-static FD_DRIVER: raw::StaticDriver = raw::StaticDriver::new();
+static FD_DRIVER: InitOnceStatic<Driver> = InitOnceStatic::new();
 /// `spawn_driver` of io.c.
-static SPAWN_DRIVER: raw::StaticDriver = raw::StaticDriver::new();
+static SPAWN_DRIVER: InitOnceStatic<Driver> = InitOnceStatic::new();
 /// `forker_driver` of io.c.
-static FORKER_DRIVER: raw::StaticDriver = raw::StaticDriver::new();
+static FORKER_DRIVER: InitOnceStatic<Driver> = InitOnceStatic::new();
 
 /// `&fd_driver`.
 pub(crate) fn fd_driver() -> DriverPtr {
-    FD_DRIVER.get()
+    DriverPtr::from_static(FD_DRIVER.get())
 }
 
 /// `&spawn_driver`.
 pub(crate) fn spawn_driver() -> DriverPtr {
-    SPAWN_DRIVER.get()
+    DriverPtr::from_static(SPAWN_DRIVER.get())
 }
 
 /// `&forker_driver`.
 pub(crate) fn forker_driver() -> DriverPtr {
-    FORKER_DRIVER.get()
+    DriverPtr::from_static(FORKER_DRIVER.get())
 }
 
 /// Set up `fd_driver`, `spawn_driver` and `forker_driver`, then add the drivers of
@@ -219,7 +230,7 @@ pub(crate) fn init_static_drivers() {
         ),
     ] {
         let (driver, init) = Driver::init_driver(de, None).expect("static driver entry");
-        slot.set(DriverPtr::alloc(driver));
+        slot.init(driver);
         if let Some(init) = init {
             call_c_init(init);
         }
@@ -265,7 +276,7 @@ fn erts_add_driver_entry(
         crate::natives::erl_nif::erts_add_taint(Term::atom(name_atom));
     }
     if err != 0 {
-        list.pop_through(dp);
+        list.restore_head_after_failed_init(dp);
         raw::erts_destroy_driver(dp);
     }
     if locked_here {
@@ -285,9 +296,8 @@ pub(crate) fn add_driver_entry(de: DriverEntry) {
 /// dynamically loaded driver.
 // Port of erts/emulator/beam/io.c (remove_driver_entry), OTP-29.1.1.
 pub(crate) fn remove_driver_entry(de: DriverEntry) -> i32 {
-    let entry = de as usize;
     let mut list = raw::maybe_lock_driver_list();
-    let Some(dp) = list.find(|driver| driver.entry_addr() == entry) else {
+    let Some(dp) = list.find(|driver| driver.entry() == de) else {
         return 0;
     };
     if dp.handle().is_some() {
@@ -326,7 +336,7 @@ impl DriverListWrite {
         handle.port_count.store(0, Ordering::Relaxed);
         let state = self.state_mut(handle);
         state.library = library;
-        state.full_path = Some(path.to_owned());
+        state.full_path = Some(DdllString::alloc(path));
         state.flags = 0;
         state.status = Status::Ok;
 
@@ -364,7 +374,7 @@ pub(crate) fn async_ready(p: &crate::drv::Port, data: *mut std::ffi::c_void) -> 
     use arinsal_erts_process::MsaccState;
     use arinsal_erts_process::msacc::erts_msacc_push_and_set_state;
     let mut need_free = true;
-    if let Some(ready_async) = p.f_driver().callbacks.ready_async {
+    if let Some(ready_async) = p.f_driver().ready_async {
         let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         crate::drv::task::call2(ready_async, p.data(), data);
         need_free = false;

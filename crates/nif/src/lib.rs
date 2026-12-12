@@ -80,8 +80,6 @@ pub const C_SHIM_EXPORTS: &[&str] = &[
     "enif_make_tuple",
     "enif_make_list",
     "enif_set_option",
-    "enif_dlopen",
-    "enif_dlsym",
     "enif_mutex_create",
     "enif_mutex_destroy",
     "enif_mutex_trylock",
@@ -133,9 +131,9 @@ pub const C_SHIM_EXPORTS: &[&str] = &[
 ];
 
 use crate::raw::{cstr, deref, deref_mut};
+use arinsal_drv::erl_unix_sys_ddll::raw::ErtsSysDdllError;
 use arinsal_term::exc::ExcFields;
 use arinsal_term::{HeapAlloc, MagicBin, Node, ProcessHeap, Term};
-pub(crate) use libloading::os::unix::Library;
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::mem::ManuallyDrop;
@@ -551,18 +549,7 @@ pub struct ErlNifEnv {
     pub exiting: bool,
 }
 
-const _: () = assert!(
-    std::mem::offset_of!(ErlNifEnv, mod_nif)
-        == std::mem::offset_of!(arinsal_erts_process::ErtsNifEnvHead, mod_nif)
-);
-
 impl ErlNifEnv {
-    /// Pointer to this environment's `ErtsNifEnvHead` prefix for `esdp->current_nif`.
-    #[inline(always)]
-    pub fn as_nif_env_head(&self) -> *const arinsal_erts_process::ErtsNifEnvHead {
-        std::ptr::from_ref(self).cast()
-    }
-
     /// Process identifier associated with this environment, if it belongs to a process call.
     pub fn process_pid(&self) -> Option<Term> {
         self.heap.process_pid()
@@ -753,10 +740,10 @@ pub struct LoadInfo<'a> {
 /// Checked NIF load or call failure.
 #[derive(Debug)]
 pub enum NifError {
-    /// `dlopen` failed. The string is `dlerror()`.
-    Link(String),
-    /// `nif_init` / `_nif_init` was not found. The string is `dlerror()`.
-    MissingInit(String),
+    /// `dlopen` failed with a caller-owned DDLL diagnostic.
+    Link(ErtsSysDdllError),
+    /// `nif_init` / `_nif_init` was not found.
+    MissingInit(ErtsSysDdllError),
     /// Entry metadata is incompatible with OTP 29.1.1.
     /// The string is the `bad_lib` text erts would return.
     BadLibrary(String),
@@ -795,7 +782,7 @@ impl NifFunction {
         }
         let lib = raw::standalone_module(self);
         let mut env = raw::pre_nif_standalone(lib, p);
-        let result = lib.call(&mut env, self.fptr, (args.as_ptr(), args.len()));
+        let result = call_fptr(&raw mut env, self.fptr, (args.as_ptr(), args.len()));
         if env.post_nif() {
             return Term::NON_VALUE;
         }
@@ -827,8 +814,6 @@ pub const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
 // Port of erts/emulator/beam/erl_nif.c (struct erl_module_nif), OTP-29.1.1.
 #[repr(C)]
 pub struct ErtsModuleNif {
-    /// Prefix read by `set_alloc_tag` (`erts_nif_get_module(env->mod_nif)->module`).
-    head: arinsal_erts_process::ErtsNifModHead,
     /// Flags and halt callbacks set by `enif_set_option` during load.
     options: UnsafeCell<EnvOptions>,
     /// References from the code instance, native code, load finisher and resource types.
@@ -840,6 +825,9 @@ pub struct ErtsModuleNif {
     /// The `dlopen` handle is cleared by `really_close_dynlib` before dropping its reference.
     handle: AtomicPtr<c_void>,
     unload_thr_counter: AtomicIsize,
+    /// `mod`: the emulator's owning `Module *`, opaque to the C NIF API.
+    /// Purge clears it before native resources can outlive the Erlang instance.
+    r#mod: AtomicPtr<c_void>,
     module: String,
     functions: Vec<NifFunction>,
     load: Option<LoadFn>,
@@ -850,9 +838,6 @@ pub struct ErtsModuleNif {
     /// Resource types opened during this load (`opened_rt_list`).
     opened_rt_list: Mutex<Vec<resources::OpenedType>>,
 }
-
-const _: () = assert!(std::mem::offset_of!(ErtsModuleNif, head) == 0);
-const _: () = assert!(std::mem::offset_of!(ErtsModuleNif, options) == 8);
 
 impl ErtsModuleNif {
     /// Retain the module structure independently of the mapped library.
@@ -868,13 +853,17 @@ impl ErtsModuleNif {
         self.dynlib_refc.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Clear the owning module atom once the module instance is unloaded (`nif->mod = NULL`).
-    // Port of erts/emulator/beam/erl_nif.c:5350 (`erts_unload_nif`), OTP-29.1.1.
-    pub fn clear_module_atom(&self) {
-        self.head.module_atom.store(
-            arinsal_erts_process::ERTS_NIF_MOD_UNLOADED,
-            Ordering::Release,
-        );
+    /// The emulator's owning module, or NULL after purge.
+    // Port of erts/emulator/beam/erl_nif.c (erts_nif_get_module), OTP-29.1.1.
+    #[inline]
+    pub fn erts_nif_get_module(&self) -> *const c_void {
+        self.r#mod.load(Ordering::Relaxed)
+    }
+
+    /// Clear `lib->mod` before dropping the Erlang instance's native-code reference.
+    // Port of erts/emulator/beam/erl_nif.c (erts_unload_nif), OTP-29.1.1.
+    pub fn clear_module(&self) {
+        self.r#mod.store(ptr::null_mut(), Ordering::Relaxed);
     }
 
     /// Discard the resource types the load callback opened (a load that fails after the
@@ -888,12 +877,13 @@ impl ErtsModuleNif {
     pub fn unload_resource_types(&self) {
         resources::unload_types(self);
     }
-    /// `make_atom(env->mod_nif->mod->module)`: the atom of the module this library is loaded
-    /// for.
+    /// Resource types use the library's module name, including in standalone loads.
     pub(crate) fn module_atom(&self) -> Term {
-        Term::atom(arinsal_term::Atom(
-            self.head.module_atom.load(Ordering::Relaxed),
-        ))
+        Term::atom(
+            arinsal_term::global_atoms()
+                .intern(&self.module)
+                .expect("NIF module atom"),
+        )
     }
     /// Module name exported by this NIF library.
     pub fn module_name(&self) -> &str {
@@ -942,12 +932,6 @@ impl ErtsModuleNif {
     pub fn function(&self, index: usize) -> Option<&NifFunction> {
         self.functions.get(index)
     }
-    /// Invoke a function of this library or a scheduled function in its prepared environment.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:653 (beam_jit_call_nif), OTP-29.1.1.
-    pub fn call(&self, env: &mut ErlNifEnv, fptr: NifFn, args: (*const Term, usize)) -> Term {
-        call_fptr(env, fptr, args)
-    }
-
     /// Whether a dirty call of this module blocks halt until its native function returns.
     // Port of erts/emulator/beam/erl_nif.c:468-500 (erts_call_dirty_nif), OTP-29.1.1.
     pub fn delays_halt(&self) -> bool {
@@ -985,7 +969,7 @@ impl ErtsModuleNif {
 /// Dropping it closes the dynamic library without calling `unload`.
 pub struct NifImage {
     /// The `dlopen` handle; `None` for a static library linked into the executable.
-    library: Option<Library>,
+    library: Option<DdllHandle>,
     module: String,
     functions: Vec<NifFunction>,
     load: Option<LoadFn>,
@@ -998,21 +982,17 @@ impl NifImage {
         &self.functions
     }
     /// Initialize the library before resolving its stubs and calling its load callback.
+    /// `module` is the published emulator module pointer, or NULL for a standalone library.
     // Port of erts/emulator/beam/erl_nif.c (create_lib), OTP-29.1.1.
-    pub fn create_lib(self) -> ErtsModuleNif {
-        let module_atom = arinsal_term::global_atoms()
-            .intern(&self.module)
-            .map_or(arinsal_erts_process::ERTS_NIF_MOD_UNLOADED, |atom| atom.0);
+    pub fn create_lib(self, module: *const c_void) -> ErtsModuleNif {
         ErtsModuleNif {
-            head: arinsal_erts_process::ErtsNifModHead {
-                module_atom: std::sync::atomic::AtomicU32::new(module_atom),
-            },
             options: UnsafeCell::new(EnvOptions::default()),
             refc: AtomicIsize::new(2),
             dynlib_refc: AtomicIsize::new(1),
             load_mtx: arinsal_alloc::ethread::ErtsMtx::new(),
-            handle: AtomicPtr::new(self.library.map_or(ptr::null_mut(), Library::into_raw)),
+            handle: AtomicPtr::new(self.library.map_or(ptr::null_mut(), DdllHandle::into_raw)),
             unload_thr_counter: AtomicIsize::new(-1),
+            r#mod: AtomicPtr::new(module.cast_mut()),
             module: self.module,
             functions: self.functions,
             load: self.load,
@@ -1061,89 +1041,76 @@ impl Drop for NifLibrary {
         raw::unload_standalone(self);
     }
 }
-/// A library opened by `dlopen`, before its init function is looked up.
-pub struct DdllHandle {
-    library: Library,
-}
-
-/// A library whose `nif_init` function was found but not yet called.
-pub struct NifInitFunc {
-    library: Library,
-    init: unsafe extern "C" fn() -> *const EntryVersion,
-}
-
-/// `dlopen` uses `RTLD_NOW | RTLD_LOCAL` (flags `0x6` on macOS), matching OTP 29.1.1.
-// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_open), OTP-29.1.1.
-pub fn erts_sys_ddll_open(path: &Path) -> Result<DdllHandle, NifError> {
-    ensure_exports();
-    // SAFETY: the opened code remains loaded in the returned handle.
-    let library = unsafe {
-        Library::open(
-            Some(path),
-            libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
-        )
-    }
-    .map_err(|error| NifError::Link(error.to_string()))?;
-    Ok(DdllHandle { library })
-}
+/// An owned Unix DDLL reference.
+pub struct DdllHandle(*mut c_void);
 
 impl DdllHandle {
-    /// Symbol lookup tries `nif_init` and then `_nif_init`.
-    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_load_nif_init),
-    // OTP-29.1.1.
-    pub fn erts_sys_ddll_load_nif_init(self) -> Result<NifInitFunc, NifError> {
-        // SAFETY: Unix NIFs export this fixed-signature entry function; `self.library` keeps
-        // the code loaded, and the copied function pointer is held with it in `NifInitFunc`.
-        let init = unsafe {
-            *self
-                .library
-                .get::<unsafe extern "C" fn() -> *const EntryVersion>(b"nif_init\0")
-                .or_else(|_| self.library.get(b"_nif_init\0"))
-                .map_err(|error| NifError::MissingInit(error.to_string()))?
-        };
+    fn into_raw(mut self) -> *mut c_void {
+        std::mem::replace(&mut self.0, ptr::null_mut())
+    }
+
+    /// Looks up the NIF initializer while keeping its library open.
+    // Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
+    pub fn load_nif_init(&mut self) -> Result<NifInitFunc<'_>, NifError> {
+        let init = raw::load_nif_init(self)?;
         Ok(NifInitFunc {
-            library: self.library,
+            library: self,
             init,
         })
     }
 }
 
-impl NifInitFunc {
-    /// Calls `nif_init` and checks the entry it returns: the library's image before its load
-    /// callback.
-    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_call_nif_init) and the
-    // entry checks of erl_nif.c:4794-4880 (erts_load_nif), OTP-29.1.1.
-    pub fn erts_sys_ddll_call_nif_init(self, module: &str) -> Result<NifImage, NifError> {
-        // SAFETY: the init function returns its library's static entry or NULL.
-        let entry = unsafe { (self.init)() };
-        nif_image(entry.cast(), Some(self.library), module)
+impl Drop for DdllHandle {
+    fn drop(&mut self) {
+        raw::close_dynlib_handle(self.0);
     }
 }
 
-/// Open `path`, check the OTP 29 entry, and return it before the load callback.
-///
-/// For libraries loaded outside a module instance: there is no taint to add between the
-/// steps, so they run back to back.
+/// A library whose initializer was found and is kept mapped by its DDLL reference.
+pub struct NifInitFunc<'a> {
+    library: &'a mut DdllHandle,
+    init: *mut c_void,
+}
+
+/// Open the Unix library for the extensionless filename passed to `erlang:load_nif/2`.
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
+pub fn open_nif_library(path: &[u8]) -> Result<DdllHandle, NifError> {
+    ensure_exports();
+    raw::open_nif_library(path)
+}
+
+impl NifInitFunc<'_> {
+    /// Calls the initializer and validates the entry before invoking the load callback.
+    // Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
+    pub fn call_nif_init(self, module: &str) -> Result<NifImage, NifError> {
+        let entry = raw::call_nif_init(&self);
+        let mut image = nif_image(entry, module)?;
+        image.library = Some(DdllHandle(std::mem::replace(
+            &mut self.library.0,
+            ptr::null_mut(),
+        )));
+        Ok(image)
+    }
+}
+
+/// Open an explicit library path for a standalone caller.
 pub fn open_nif(path: &Path, module: &str) -> Result<NifImage, NifError> {
-    erts_sys_ddll_open(path)?
-        .erts_sys_ddll_load_nif_init()?
-        .erts_sys_ddll_call_nif_init(module)
+    ensure_exports();
+    raw::open_nif_library_noext(path)?
+        .load_nif_init()?
+        .call_nif_init(module)
 }
 /// The image of the static library whose `nif_init` returned `entry`.
 // Port of erts/emulator/beam/erl_nif.c:4751-4757 (erts_load_nif, static branch:
 // `entry = sne->entry; is_static = 1`), OTP-29.1.1: a static library takes the same checks,
 // create_lib and load callback as a dynamic one; only the dlopen is skipped.
 pub fn static_nif_image(entry: &'static ErlNifEntry, module: &str) -> Result<NifImage, NifError> {
-    nif_image(entry, None, module)
+    nif_image(entry, module)
 }
 /// Checks `entry` and builds its image.
 // Port of erts/emulator/beam/erl_nif.c:4775-4880 (erts_load_nif: init-call result, version
 // checks, create_lib, function table checks), OTP-29.1.1.
-fn nif_image(
-    entry: *const ErlNifEntry,
-    library: Option<Library>,
-    module: &str,
-) -> Result<NifImage, NifError> {
+fn nif_image(entry: *const ErlNifEntry, module: &str) -> Result<NifImage, NifError> {
     // SAFETY: a non-null entry points to static data while the library stays loaded.
     let version = unsafe { entry.cast::<EntryVersion>().as_ref() }
         .ok_or_else(|| NifError::BadLibrary("Library init-call unsuccessful".into()))?;
@@ -1248,7 +1215,7 @@ fn nif_image(
         });
     }
     Ok(NifImage {
-        library,
+        library: None,
         module: module.to_owned(),
         functions,
         load: entry.load,
@@ -1280,6 +1247,7 @@ pub fn ensure_exports() {
     // SAFETY: the anchor has no arguments or side effects.
     unsafe { arinsal_nif_shim_anchor() };
     terms::retain_exports();
+    raw::retain_exports();
     resources::retain_exports();
     extras::retain_exports();
     iterators::retain_exports();

@@ -51,7 +51,7 @@ pub(crate) fn cstr<'a>(ptr: *const c_char) -> Option<&'a CStr> {
 /// Write the supplied queue segments while their binary references remain live.
 // Port of erts/emulator/sys/unix/sys_drivers.c (ready_output), OTP-29.1.1.
 pub(crate) fn writev(fd: i32, iov: &[SysIOVec]) -> isize {
-    // SAFETY: SysIOVec has the libc iovec layout and the locked queue owns each segment.
+    // SAFETY: SysIOVec has the libc iovec layout and the queue keeps each segment live for the write.
     unsafe { libc::writev(fd, iov.as_ptr().cast(), iov.len() as c_int) }
 }
 

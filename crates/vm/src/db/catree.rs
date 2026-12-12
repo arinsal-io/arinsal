@@ -1450,13 +1450,6 @@ impl DbTableCATree {
             self.nr_of_deleted_items = 0;
         }
     }
-
-    /// Release what deletion left before the suffix is reused for `release.data`.
-    // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_catree), OTP-29.1.1.
-    pub(in crate::db) fn free_suffix(&mut self, common: &DbTableCommon) {
-        let mut reds = isize::MAX;
-        self.free_table_continue(common, &mut reds);
-    }
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_copy_key_and_object_tree), OTP-29.1.1.
@@ -1758,13 +1751,29 @@ pub(super) fn db_foreach_offheap_catree(tb: &TableReadGuard<'_>, func: &mut dyn 
     raw::do_for_route_nodes(root, func);
 }
 
+// Port of erts/emulator/beam/erl_db_catree.c (db_free_table_catree), OTP-29.1.1.
+pub(super) fn db_free_table_catree(tb: &mut crate::db::TableWriteGuard<'_>) {
+    loop {
+        let mut reds = isize::MAX;
+        db_free_table_continue_catree(tb, &mut reds);
+        if reds >= 0 {
+            break;
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
 pub(super) fn db_free_table_continue_catree(
     tb: &mut crate::db::TableWriteGuard<'_>,
     reds: &mut isize,
 ) {
     let common = tb.common();
-    tb.catree_mut().free_table_continue(common, reds);
+    let catree = tb.catree_mut();
+    catree.free_table_continue(common, reds);
+    if *reds >= 0 {
+        // An exiting owner can leave an interrupted delete_all_objects behind.
+        drop(catree.nr_of_deleted_items_wb.take());
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_delete_all_objects_catree), OTP-29.1.1.
@@ -1797,7 +1806,6 @@ mod tests {
             keypos: 1,
             protection: Protection::Public,
             owner: Term::NIL,
-            heir: None,
             read_concurrency: false,
             write_concurrency: WriteConcurrency::Enabled,
             decentralized_counters: false,
@@ -1809,7 +1817,7 @@ mod tests {
             },
             None,
         );
-        let (common, _) = DbTable::ets_new_common(options, btid).unwrap();
+        let (common, _) = DbTable::ets_new_common(options, btid);
         assert!(common.r#type & crate::db::DB_CA_ORDERED_SET != 0);
         ManuallyDrop::new(common)
     }
@@ -1823,7 +1831,9 @@ mod tests {
             tree.adjust_contention(&common, key, 30_000);
             assert_eq!(tree.stats().0, 1);
             assert!(tree.validate(&common));
-            tree.free_suffix(&common);
+            let mut reds = isize::MAX;
+            tree.free_table_continue(&common, &mut reds);
+            assert!(reds >= 0);
         });
     }
 
@@ -1849,7 +1859,9 @@ mod tests {
             assert_eq!(tree.stats().0, 1);
             assert!(tree.validate(&common));
             assert_eq!(tree.count(&common), 3000);
-            tree.free_suffix(&common);
+            let mut reds = isize::MAX;
+            tree.free_table_continue(&common, &mut reds);
+            assert!(reds >= 0);
         });
     }
 

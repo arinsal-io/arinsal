@@ -388,7 +388,7 @@ pub(crate) fn erts_seq_trace(
     let mut old_value = Term::atom(arinsal_term::atoms::TRUE);
     let Some(name) = arg1
         .as_atom()
-        .and_then(|atom| arinsal_term::global_atoms().text(atom))
+        .map(|atom| arinsal_term::global_atoms().text(atom))
     else {
         return Term::NON_VALUE;
     };
@@ -478,7 +478,7 @@ fn flag_bit(name: &str) -> Option<u64> {
 pub(crate) fn info(p: &mut crate::CP<'_>, component: Term) -> Term {
     let Some(name) = component
         .as_atom()
-        .and_then(|atom| arinsal_term::global_atoms().text(atom))
+        .map(|atom| arinsal_term::global_atoms().text(atom))
     else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };

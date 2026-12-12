@@ -61,9 +61,6 @@ impl<'a> Reader<'a> {
     pub(super) fn cur_skip(&mut self, n: usize) {
         self.cur.skip(n);
     }
-    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], TermError> {
-        Ok(self.cur.take(n))
-    }
     pub(super) fn u8(&mut self) -> Result<u8, TermError> {
         Ok(self.cur.u8())
     }
@@ -106,17 +103,16 @@ impl<'a> Reader<'a> {
             .ok_or(TermError::BadArg)
     }
 
-    // Port of erts/emulator/beam/external.c (dec_atom, ATOM_INTERNAL_REF), OTP-29.1.1.
-    fn dec_atom_internal_ref(&mut self, tag: u8) -> Result<Term, TermError> {
-        let n = if tag == crate::ATOM_INTERNAL_REF2 {
-            u32::from(self.u16()?)
+    /// `n = get_int16(ep)` / `get_int24(ep)` of an `ATOM_INTERNAL_REF2`/`3` tag.
+    // Port of erts/emulator/beam/external.c (dec_atom, dec_term: ATOM_INTERNAL_REF2,
+    // ATOM_INTERNAL_REF3), OTP-29.1.1.
+    fn get_atom_internal_ref(&mut self, tag: u8) -> u32 {
+        if tag == crate::ATOM_INTERNAL_REF2 {
+            u32::from(self.cur.u16())
         } else {
-            let b = self.take(3)?;
+            let b = self.cur.take(3);
             u32::from_be_bytes([0, b[0], b[1], b[2]])
-        };
-        let atom = Atom(n);
-        global_atoms().text(atom).ok_or(TermError::BadArg)?;
-        Ok(Term::atom(atom))
+        }
     }
 
     // Port of erts/emulator/beam/external.c (dec_term, STRING_EXT and B2TDecodeString),
@@ -147,7 +143,13 @@ impl<'a> Reader<'a> {
             crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3
                 if self.validated.internal_tags() =>
             {
-                return self.dec_atom_internal_ref(tag);
+                // dec_atom: the index is checked against `atom_table_size()`, read under the
+                // atom table lock.
+                let n = self.get_atom_internal_ref(tag);
+                if n as usize >= global_atoms().len() {
+                    return Err(TermError::BadArg);
+                }
+                return Ok(Term::atom(Atom(n)));
             }
             _ => return Err(TermError::BadArg),
         };
@@ -557,7 +559,12 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             }
         }
         crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3 => {
-            objp.write(r.dec_atom_internal_ref(tag)?.word());
+            // dec_term: `erts_is_atom_index_ok(n)`, read without the atom table lock.
+            let n = r.get_atom_internal_ref(tag);
+            if !global_atoms().erts_is_atom_index_ok(n as usize) {
+                return Err(TermError::BadArg);
+            }
+            objp.write(Term::atom(Atom(n)).word());
         }
         crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF
             if r.validated.internal_tags() =>
@@ -1570,7 +1577,7 @@ mod tests {
         }
         // 7: local NEWER_REFERENCE_EXT
         let (this_atom, this_cre) = arinsal_term::this_node();
-        let this_name = global_atoms().text(this_atom).unwrap();
+        let this_name = global_atoms().text(this_atom);
         bytes.push(90);
         bytes.extend_from_slice(&3u16.to_be_bytes());
         push_atom(&mut bytes, this_name);

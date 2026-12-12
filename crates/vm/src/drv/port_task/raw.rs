@@ -990,29 +990,29 @@ fn free_port_task_handle_list(pthlp: *mut ()) {
     }));
 }
 
-impl PortSchedMtx {
-    /// `prt->suspended` read without `sched.mtx`, as print_port_info reads it while every
-    /// managed thread is blocked (crash dump, `system_info(procs)`).
-    // Port of erts/emulator/beam/io.c (print_port_info: `p->suspended`), OTP-29.1.1.
-    pub(super) fn suspended_blocked<R>(&self, f: impl FnOnce(&super::SuspendedProcs) -> R) -> R {
-        debug_assert!(
-            crate::erl_crash_dump::erts_is_crash_dumping()
-                || arinsal_thr_progress::erts_thr_progress_is_blocking()
-        );
-        // SAFETY: the threads that take `sched.mtx` to change the list are blocked, so the
-        // list is not written while it is read.
-        f(unsafe { &(*self.queues.get()).suspended })
-    }
-}
-
-/// `ErtsPortTaskSched.mtx` with the fields it guards (`taskq.in`, `taskq.local.busy.nosuspend`
-/// and `prt->suspended`).
+/// `ErtsPortTaskSched.mtx` with the `prt->sched` fields it guards (`taskq.in` and
+/// `taskq.local.busy.nosuspend`); `prt->suspended`, a port field it also guards, is reached
+/// while [`PortSchedMtx::is_locked`] ([`crate::drv::Port::locked_suspended`]).
 // Port of erts/emulator/beam/erl_port_task.h (ErtsPortTaskSched: `erts_mtx_t mtx`,
 // erts_port_task_sched_lock/unlock), OTP-29.1.1.
-#[derive(Default)]
 pub(crate) struct PortSchedMtx {
     mtx: ErtsMtx,
     queues: UnsafeCell<PortTaskInQueue>,
+    #[cfg(debug_assertions)]
+    lc: crate::erl_lock_check::ErtsLcMtx,
+}
+
+impl Default for PortSchedMtx {
+    /// `erts_mtx_init(&ptsp->mtx, "port_sched_lock", ...)`, its checker ID assigned later
+    /// ([`PortSchedMtx::init_instr`]).
+    fn default() -> Self {
+        Self {
+            mtx: ErtsMtx::new(),
+            queues: UnsafeCell::default(),
+            #[cfg(debug_assertions)]
+            lc: crate::erl_lock_check::ErtsLcMtx::port_sched(),
+        }
+    }
 }
 
 // SAFETY: `queues` is reached only through `PortSchedGuard`, which holds `mtx`.
@@ -1021,19 +1021,54 @@ unsafe impl Sync for PortSchedMtx where PortTaskInQueue: Send {}
 /// An acquisition of `sched.mtx`; dropping it is `erts_port_task_sched_unlock`.
 #[must_use]
 pub(crate) struct PortSchedGuard<'a> {
-    queues: &'a UnsafeCell<PortTaskInQueue>,
+    sched: &'a PortSchedMtx,
     _guard: EthrMutexGuard<'a>,
 }
 
+impl Drop for PortSchedGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        crate::erl_lock_check::erts_lc_unlock(
+            self.sched.lc.get(),
+            "port sched lock released by another thread",
+        );
+    }
+}
+
 impl PortSchedMtx {
+    /// The port id half of `erts_port_task_init_sched`: the lock checker names the mutex by
+    /// the port's id.
+    // Port of erts/emulator/beam/erl_port_task.h (erts_port_task_init_sched), OTP-29.1.1.
+    pub(crate) fn init_instr(&self, _id: arinsal_term::Term) {
+        #[cfg(debug_assertions)]
+        self.lc.init_port(_id);
+    }
+
     /// `erts_port_task_sched_lock`.
     pub(super) fn lock(&self) -> PortSchedGuard<'_> {
         // SAFETY: the mutex is a field of a `Port`, which lives in an `Arc` and is never moved
         // once shared; it is not locked before the port is shared.
         let mtx = unsafe { Pin::new_unchecked(&self.mtx) };
+        let guard = mtx.lock();
+        #[cfg(debug_assertions)]
+        crate::erl_lock_check::erts_lc_lock(self.lc.get());
         PortSchedGuard {
-            _guard: mtx.lock(),
-            queues: &self.queues,
+            _guard: guard,
+            sched: self,
+        }
+    }
+
+    /// `erts_port_task_sched_lock_is_locked`: always true without the lock checker.
+    // Port of erts/emulator/beam/erl_port_task.h (erts_port_task_sched_lock_is_locked),
+    // OTP-29.1.1.
+    pub(crate) fn is_locked(&self) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            crate::erl_lock_check::erts_lc_have_locks([self.lc.get()])[0]
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            true
         }
     }
 }
@@ -1043,13 +1078,13 @@ impl std::ops::Deref for PortSchedGuard<'_> {
 
     fn deref(&self) -> &PortTaskInQueue {
         // SAFETY: `_guard` holds `sched.mtx`, the only way to reach `queues`.
-        unsafe { &*self.queues.get() }
+        unsafe { &*self.sched.queues.get() }
     }
 }
 
 impl std::ops::DerefMut for PortSchedGuard<'_> {
     fn deref_mut(&mut self) -> &mut PortTaskInQueue {
         // SAFETY: as for `deref`; `&mut self` makes this the only reference.
-        unsafe { &mut *self.queues.get() }
+        unsafe { &mut *self.sched.queues.get() }
     }
 }

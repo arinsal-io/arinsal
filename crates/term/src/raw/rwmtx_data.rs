@@ -1,6 +1,6 @@
 //! A frequent-read `erts_rwmtx_t` together with the table it guards.
-// Port of erts/emulator/beam/atom.c (atom_table_lock), erl_node_tables.c (erts_node_table_rwmtx)
-// and erl_code_staged.h (`<prefix>_staging_lock`): each is an `erts_rwmtx_t` created with
+// Port of erts/emulator/beam/atom.c (atom_table_lock) and erl_code_staged.h
+// (`<prefix>_staging_lock`): each is an `erts_rwmtx_t` created with
 // `ERTS_RWMTX_TYPE_FREQUENT_READ` and `ERTS_RWMTX_LONG_LIVED` next to the data it protects,
 // OTP-29.1.1.
 
@@ -19,7 +19,7 @@ pub struct RwMtxData<T> {
 }
 
 // SAFETY: `data` is reached only through the guards, which hold `rwmtx` shared (read-only access)
-// or exclusive (read-write access), or through `data_ptr` whose caller owns the exclusion.
+// or exclusive (read-write access).
 unsafe impl<T: Send + Sync> Sync for RwMtxData<T> {}
 
 /// `erts_rwmtx_rlock` held; dropping it is `erts_rwmtx_runlock`.
@@ -53,9 +53,8 @@ impl<T> RwMtxData<T> {
     }
 
     fn rwmtx(&self) -> Pin<&ErtsRwMtx> {
-        // SAFETY: every owner of a `RwMtxData` (the atom table, the node table, the staged
-        // tables) lives in a static and is never moved once it is reachable by a locker; the lock
-        // is not used before that.
+        // SAFETY: each owner (the atom lock and staging locks) lives in a static and is never
+        // moved once it is reachable by a locker. The lock is used only after initialization.
         unsafe { Pin::new_unchecked(&self.rwmtx) }
     }
 
@@ -73,18 +72,6 @@ impl<T> RwMtxData<T> {
             _guard: self.rwmtx().write(),
             data: &self.data,
         }
-    }
-
-    /// The guarded value of a lock nobody can hold yet, as C touches the table of a lock it
-    /// has only initialized.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
-    /// The guarded value's address, for a reader that may not take the lock: a crash dump reads
-    /// tables unlocked (`!ERTS_IS_CRASH_DUMPING`) while every other thread is suspended.
-    pub fn data_ptr(&self) -> *mut T {
-        self.data.get()
     }
 }
 

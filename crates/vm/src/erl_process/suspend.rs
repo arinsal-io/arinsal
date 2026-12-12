@@ -485,10 +485,18 @@ impl SuspendedProcess {
         }
     }
 
-    /// `erts_resume(proc, 0)` on the stored pointer.
-    // Port of erts/emulator/beam/erl_process.c:9402 (erts_resume), OTP-29.1.1.
+    /// Resume the nodeup waiter under STATUS if it is still live.
+    // Port of erts/emulator/beam/dist.c:455-462 (con_monitor_link_seq_cleanup), OTP-29.1.1.
     pub fn erts_resume(self) {
-        resume_process(&self.process);
+        let mut status = self.process.lock_status();
+        if !self
+            .process
+            .proc_state()
+            .read_nob()
+            .intersects(psflg::EXITING)
+        {
+            self.process.erts_resume_locked(&mut status);
+        }
     }
 }
 

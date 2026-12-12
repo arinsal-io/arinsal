@@ -34,7 +34,7 @@ pub const WRITE: c_int = layout::ERL_DRV_WRITE as c_int;
 /// `ERL_DRV_USE`.
 pub const USE: c_int = layout::ERL_DRV_USE as c_int;
 /// `ERL_DRV_USE_NO_CALLBACK`.
-pub(crate) const USE_NO_CALLBACK: c_int = layout::ERL_DRV_USE_NO_CALLBACK as c_int;
+pub const USE_NO_CALLBACK: c_int = layout::ERL_DRV_USE_NO_CALLBACK as c_int;
 
 const DIRS: [c_int; 2] = [READ, WRITE];
 const DIR_EVS: [u32; 2] = [ERTS_POLL_EV_IN, ERTS_POLL_EV_OUT];
@@ -1008,8 +1008,10 @@ pub(crate) fn driver_select(port: Port, fd: i32, mut mode: c_int, on: bool) -> c
             if io_state.sel.ty == EventStateType::StopUse {
                 let cleanup = io_state.check_fd_cleanup();
                 drop(io_state);
-                if let Some(drv) = deref_drv {
-                    ddll_dereference_driver(drv);
+                if let Some(drv) = deref_drv
+                    && let Some(handle) = drv.handle()
+                {
+                    crate::ddll::erts_ddll_dereference_driver(handle);
                 }
                 drop(cleanup);
                 return 0;
@@ -1165,7 +1167,9 @@ pub(crate) fn driver_select(port: Port, fd: i32, mut mode: c_int, on: bool) -> c
                 // Not safe to close fd, postpone stop_select callback (erl_check_io.c:1192-1198).
                 io_state.sel.ty = EventStateType::StopUse;
                 io_state.sel.stop = StopTarget::Driver(drv_ptr);
-                crate::ddll::reference_referenced(&drv_ptr);
+                if let Some(handle) = drv_ptr.handle() {
+                    crate::ddll::erts_ddll_reference_referenced_driver(handle);
+                }
             }
         }
     }
@@ -1175,8 +1179,10 @@ pub(crate) fn driver_select(port: Port, fd: i32, mut mode: c_int, on: bool) -> c
     if let Some(resource) = released_res {
         resource.release();
     }
-    if let Some(drv) = deref_drv {
-        ddll_dereference_driver(drv);
+    if let Some(drv) = deref_drv
+        && let Some(handle) = drv.handle()
+    {
+        crate::ddll::erts_ddll_dereference_driver(handle);
     }
     if let Some(drv) = stop_select_drv {
         call_driver_stop_select(&drv, fd);
@@ -1392,8 +1398,10 @@ pub(crate) fn nif_select(
         if let Some(res) = released_res {
             res.release();
         }
-        if let Some(drv) = deref_drv {
-            ddll_dereference_driver(drv);
+        if let Some(drv) = deref_drv
+            && let Some(handle) = drv.handle()
+        {
+            crate::ddll::erts_ddll_dereference_driver(handle);
         }
         drop(cleanup);
         return i32::MIN | FAILED;
@@ -1536,8 +1544,10 @@ pub(crate) fn nif_select(
     if let Some(res) = released_res {
         res.release();
     }
-    if let Some(drv) = deref_drv {
-        ddll_dereference_driver(drv);
+    if let Some(drv) = deref_drv
+        && let Some(handle) = drv.handle()
+    {
+        crate::ddll::erts_ddll_dereference_driver(handle);
     }
     drop(cleanup);
     ret
@@ -1578,7 +1588,9 @@ impl CheckEventOutcome {
         }
         if let Some(drv) = self.stop_drv {
             call_driver_stop_select(&drv, fd);
-            ddll_dereference_driver(drv);
+            if let Some(handle) = drv.handle() {
+                crate::ddll::erts_ddll_dereference_driver(handle);
+            }
         }
         if let Some(resource) = self.stop_nif {
             resource.stop(fd, false);
@@ -1762,19 +1774,7 @@ pub(crate) fn stale_io_task(port: Port, fd: i32, dir: usize) {
 
 /// Invoke `drv_ptr->stop_select(fd, NULL)` (io.c:7541 when the driver has no callback).
 pub(crate) fn call_driver_stop_select(driver: &Driver, fd: i32) {
-    match driver.callbacks.stop_select {
-        Some(callback) => call2(callback, event_of(fd), std::ptr::null_mut()),
-        None => crate::utils::erts_send_error_to_logger_nogl(&format!(
-            "Driver does not implement stop_select callback (event={fd}, private=0x0)!\n"
-        )),
-    }
-}
-
-/// `erts_ddll_dereference_driver(drv_ptr->handle)` after `stop_select` or `steal_pending_stop_use`.
-fn ddll_dereference_driver(driver: DriverPtr) {
-    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
-        crate::ddll::dereference_referenced(scheduler, &driver);
-    }
+    call2(driver.stop_select, event_of(fd), std::ptr::null_mut());
 }
 
 impl Port {
@@ -1783,36 +1783,11 @@ impl Port {
     /// The port task executor already holds the port lock and claimed the task.
     pub(crate) fn run_io(&self, dir: usize, fd: i32) {
         let callback = if dir == 0 {
-            self.f_driver().callbacks.ready_input
+            self.f_driver().ready_input
         } else {
-            self.f_driver().callbacks.ready_output
+            self.f_driver().ready_output
         };
-        match callback {
-            Some(callback) => {
-                call2(callback, self.data(), event_of(fd));
-            }
-            None => {
-                let (kind, callback, bit) = if dir == 0 {
-                    ("Input", "ready_input()", READ)
-                } else {
-                    ("Output", "ready_output()", WRITE)
-                };
-                crate::utils::erts_send_error_to_logger_nogl(&format!(
-                    "#Port<0.{}>: {kind} driver '{}' {}does not implement the {callback} callback!\n",
-                    self.number(),
-                    self.f_driver().name(),
-                    {
-                        let name = String::from_utf8_lossy(self.command_name());
-                        if name == self.f_driver().name() || name.is_empty() {
-                            String::new()
-                        } else {
-                            format!("({name}) ")
-                        }
-                    },
-                ));
-                driver_select(*self, fd, bit | USE_NO_CALLBACK, false);
-            }
-        }
+        call2(callback, self.data(), event_of(fd));
     }
 
     /// Call `stop_select(event, NULL)` of the driver (io.c:7541 when it has none).

@@ -35,14 +35,11 @@ fn unlink_id_term(id: u64, big_heap: &mut [u64; ERTS_MAX_UINT64_HEAP_SIZE]) -> T
 // Port of erts/emulator/beam/dist.c (erts_dsig_prepare callers with `proc == NULL`), OTP-29.1.1.
 pub(super) fn dsig_prepare_no_proc(
     ctx: &mut ErtsDSigSendContext,
-    nodename: u32,
+    dep: &node_tables::DistEntry,
     connection_id: u32,
     pending: bool,
 ) -> bool {
-    let Some(dep) = node_tables::find_dist_entry(arinsal_term::Atom(nodename)) else {
-        return false;
-    };
-    let (code, _) = erts_dsig_prepare(ctx, &dep, None, DspLock::NoLock, true, true, false);
+    let (code, _) = erts_dsig_prepare(ctx, dep, None, DspLock::NoLock, true, true, false);
     (code == DsigPrep::Connected || (pending && code == DsigPrep::Pending))
         && ctx.connection_id == connection_id
 }
@@ -117,7 +114,12 @@ pub(super) fn erts_dsig_send_exit_tt(
 /// dist half into the connection and queue its proc half to the local process; an old
 /// incarnation of this node or a dead process gets a `noproc` exit back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_LINK), OTP-29.1.1.
-pub(super) fn incoming_link(mld: MonLnkDistPtr, remote: Term, to: Term) -> Option<()> {
+pub(super) fn incoming_link(
+    dep: &node_tables::DistEntry,
+    mld: MonLnkDistPtr,
+    remote: Term,
+    to: Term,
+) -> Option<()> {
     let connection_id = mld.connection_id;
     if let Some(to) = Pid::from_term(to) {
         let (proc_half, dist_half) =
@@ -144,7 +146,7 @@ pub(super) fn incoming_link(mld: MonLnkDistPtr, remote: Term, to: Term) -> Optio
     }
     // Failed to send signal or old incarnation: reply noproc.
     let mut ctx = ErtsDSigSendContext::default();
-    if dsig_prepare_no_proc(&mut ctx, mld.nodename(), connection_id, false) {
+    if dsig_prepare_no_proc(&mut ctx, dep, connection_id, false) {
         let code = erts_dsig_send_exit(
             &mut ctx,
             None,
@@ -237,12 +239,17 @@ pub(crate) fn reply_dist_unlink_ack(op: &crate::DistUnlinkOp) {
     if op.id == 0 {
         return;
     }
+    let remote = op.remote.term();
+    let dep = node_tables::external_dist_entry(remote).expect("unlink ack has an external pid");
+    if dep.is_this() || dep.sysname.0 != op.nodename {
+        return;
+    }
     // erts_dsig_send_unlink_ack: {DOP_UNLINK_ID_ACK, Id, Local, Remote}.
     let mut big_heap = [0; ERTS_MAX_UINT64_HEAP_SIZE];
     let id = unlink_id_term(op.id, &mut big_heap);
     let mut ctx = ErtsDSigSendContext::default();
-    if dsig_prepare_no_proc(&mut ctx, op.nodename, op.connection_id, true) {
-        ctx.set_ctl(36, &[id, local_pid_term(op.local), op.remote.term()]);
+    if dsig_prepare_no_proc(&mut ctx, &dep, op.connection_id, true) {
+        ctx.set_ctl(36, &[id, local_pid_term(op.local), remote]);
         let code = dsig_send_ctl(&mut ctx, None);
         debug_assert_eq!(code, DsigSendRes::Ok);
     }
@@ -341,7 +348,7 @@ pub(super) fn proc_exit_send_exit_tt(
 // Port of erts/emulator/beam/bif.c:136-365 (link_opt: is_external_pid), OTP-29.1.1.
 pub(super) fn link_external(
     p: &mut crate::CP<'_>,
-    dep: &node_tables::DistEntryRef,
+    dep: &node_tables::DistEntry,
     target: Term,
     priority: bool,
 ) -> Term {
@@ -485,7 +492,7 @@ fn replace_proc_half(p: &mut crate::CP<'_>, remote: Term, proc_half: Link, delet
 // Port of erts/emulator/beam/bif.c (unlink_1, ERTS_LNK_TYPE_DIST_PROC), OTP-29.1.1.
 pub(super) fn unlink_external(
     p: &mut crate::CP<'_>,
-    dep: &node_tables::DistEntryRef,
+    dep: &node_tables::DistEntry,
     target: Term,
 ) -> Term {
     let (id, connection_id, was_priority) = {

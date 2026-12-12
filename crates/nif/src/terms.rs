@@ -27,7 +27,7 @@ fn integer(t: Term) -> Option<i128> {
     arinsal_term::raw::bignum_to_i128(t)
 }
 fn atom_text(t: Term) -> Option<&'static str> {
-    global_atoms().text(t.as_atom()?)
+    Some(global_atoms().text(t.as_atom()?))
 }
 fn decode(bytes: &[u8], encoding: c_int) -> Option<String> {
     match encoding {

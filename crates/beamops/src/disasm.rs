@@ -40,9 +40,7 @@ impl Disassembly {
 
     /// The module name.
     pub fn module(&self) -> &'static str {
-        global_atoms()
-            .text(self.beam.module_atom())
-            .expect("module atom text")
+        global_atoms().text(self.beam.module_atom())
     }
 
     /// The atom of atom table entry `index` (one-based).
@@ -52,12 +50,12 @@ impl Disassembly {
 
     /// The text of atom table entry `index` (one-based).
     pub fn atom(&self, index: u32) -> Option<&'static str> {
-        global_atoms().text(self.atom_term(index)?)
+        Some(global_atoms().text(self.atom_term(index)?))
     }
 
     /// The text of an atom term of a table entry (an import, export or lambda).
     pub fn atom_text(&self, term: arinsal_term::Term) -> Option<&'static str> {
-        global_atoms().text(term.as_atom()?)
+        Some(global_atoms().text(term.as_atom()?))
     }
 
     /// Static literal `index` as an owned term.

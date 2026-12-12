@@ -547,7 +547,7 @@ fn tcp_close_check(handle: Port, inner: &mut TcpDescriptor) {
 // Port of erts/emulator/drivers/common/inet_drv.c:12629 (tcp_inet_command), OTP-29.1.1.
 fn tcp_inet_command(handle: Port, inner: &mut TcpDescriptor, caller: Option<Pid>, buf: &[u8]) {
     let Some(buf) = init_caller(&mut inner.inet, caller, buf) else {
-        handle.failure_posix(libc::EINVAL);
+        handle.driver_failure_posix(libc::EINVAL);
         return;
     };
     if !is_connected(&inner.inet) {
@@ -567,7 +567,7 @@ fn tcp_inet_commandv(
     ev: &mut ErlIOVec,
 ) {
     if !init_caller_iov(&mut inner.inet, caller, ev) {
-        handle.failure_posix(libc::EINVAL);
+        handle.driver_failure_posix(libc::EINVAL);
         return;
     }
     if !is_connected(&inner.inet) {
@@ -659,9 +659,9 @@ fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 
     let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     inet_output_count(&mut inner.inet, len + h_len);
     crate::drv::mem::iovec_with_header(ev, &buf[..h_len], |ev| {
-        let sz = handle.sizeq();
+        let sz = handle.driver_sizeq();
         if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 || sz > 0 {
-            handle.driver_enqv(ev, 0, false);
+            handle.driver_enqv(ev, 0);
             return tcp_check_high(handle, inner, sz + ev.size);
         }
         // Shortcut for an empty send.
@@ -672,7 +672,7 @@ fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 
             inner.inet.flags |= INET_IGNORE_WRITE;
             0
         } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
-            handle.driver_enqv(ev, 0, false);
+            handle.driver_enqv(ev, 0);
             add_multi_timer(
                 handle,
                 inner,
@@ -696,7 +696,7 @@ fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 
                 n as usize
             }
         };
-        handle.driver_enqv(ev, n, false);
+        handle.driver_enqv(ev, n);
         if !inet_ignored(&inner.inet) {
             sock_select(handle, &mut inner.inet, FD_WRITE | FD_CLOSE, true);
         }
@@ -711,12 +711,12 @@ fn tcp_send(handle: Port, inner: &mut TcpDescriptor, ptr: &[u8]) -> i32 {
     let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     let buf = &buf[..h_len];
     inet_output_count(&mut inner.inet, len + h_len);
-    let sz = handle.sizeq();
+    let sz = handle.driver_sizeq();
     if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 || sz > 0 {
         if h_len > 0 {
-            handle.enq(buf);
+            handle.driver_enq(buf);
         }
-        handle.enq(ptr);
+        handle.driver_enq(ptr);
         return tcp_check_high(handle, inner, sz + h_len + len);
     }
     // Shortcut for an empty send.
@@ -755,10 +755,10 @@ fn tcp_send(handle: Port, inner: &mut TcpDescriptor, ptr: &[u8]) -> i32 {
         }
     };
     if n < h_len {
-        handle.enq(&buf[n..]);
-        handle.enq(ptr);
+        handle.driver_enq(&buf[n..]);
+        handle.driver_enq(ptr);
     } else {
-        handle.enq(&ptr[n - h_len..]);
+        handle.driver_enq(&ptr[n - h_len..]);
     }
     if !inet_ignored(&inner.inet) {
         sock_select(handle, &mut inner.inet, FD_WRITE | FD_CLOSE, true);
@@ -1385,7 +1385,8 @@ fn tcp_inet_copy(
         & (TCP_ADDF_SHOW_ECONNRESET | TCP_ADDF_LINGER_ZERO | TCP_ADDF_NO_READ_AHEAD);
 
     let ty = arinsal_alloc::typed::ErtsAlcType::DRV;
-    let Some(port) = handle.create_port(owner.data(), "tcp_inet", desc as usize) else {
+    let Some(port) = crate::port::io::driver_create_port(handle, owner, b"tcp_inet", desc as usize)
+    else {
         crate::drv::drv_data_free::<TcpDescriptor>(ty, desc);
         return Err(());
     };
@@ -1416,7 +1417,7 @@ fn inet_fill_stat(port: Port, desc: &InetDescriptor, data: &[u8], dst: *mut c_ch
             5 => desc.send_cnt,
             6 => desc.send_max,
             7 => desc.send_avg as u64,
-            8 => port.sizeq() as u64,
+            8 => port.driver_sizeq() as u64,
             9 | 10 => {
                 let val = if op == 9 {
                     desc.recv_oct
@@ -1681,7 +1682,7 @@ fn shutdown_sock(
         return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let how = i32::from(data[0]);
-    if how != libc::SHUT_RD && port.sizeq() > 0 {
+    if how != libc::SHUT_RD && port.driver_sizeq() > 0 {
         if how == libc::SHUT_WR {
             inner.tcp_add_flags |= TCP_ADDF_PENDING_SHUT_WR;
         } else if how == libc::SHUT_RDWR {
@@ -1773,14 +1774,12 @@ fn max_vsize() -> usize {
 // Port of erts/emulator/drivers/common/inet_drv.c (static int iov_max), OTP-29.1.1.
 static IOV_MAX: InitOnceStatic<usize> = InitOnceStatic::new();
 
-/// The send queue of a socket (`ErtsIOQueue`, allocated on first queued byte; an idle
-/// connection holds only the pointer, matching `prt->ioq` in erts).
 /// The queue dropped to the low watermark: a busy sender is released and gets `ok`.
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c:14350-14360 (tcp_inet_output) and
 /// :14006-14021 (tcp_sendfile_completed), OTP-29.1.1.
-fn release_unbusy(handle: Port, inner: &mut TcpDescriptor) {
-    if is_busy(&inner.inet) && handle.sizeq() <= inner.low.max(0) as usize {
+fn release_unbusy(handle: Port, inner: &mut TcpDescriptor, queued: usize) {
+    if is_busy(&inner.inet) && queued <= inner.low.max(0) as usize {
         inner.inet.state &= !INET_F_BUSY;
         handle.set_busy_port(false);
         // If we have a timer then cancel it, and send ok to the client.
@@ -1831,7 +1830,7 @@ fn sendfile_req(
     let offset = u64::from_be_bytes(data[4..12].try_into().unwrap());
     let length = u64::from_be_bytes(data[12..20].try_into().unwrap());
     inner.sendfile = Sendfile {
-        ioq_skip: handle.sizeq(),
+        ioq_skip: handle.driver_sizeq(),
         dup_file_fd: Some(dup_file_fd),
         bytes_sent: 0,
         offset,
@@ -1879,19 +1878,17 @@ fn tcp_inet_sendfile(port: Port, inner: &mut TcpDescriptor) -> i32 {
         // first. Busy status is not cleared until the file is sent.
         while sf.ioq_skip > 0 {
             assert!(
-                port.sizeq() >= sf.ioq_skip,
+                port.driver_sizeq() >= sf.ioq_skip,
                 "ioq smaller than sendfile.ioq_skip"
             );
-            let n = port.with_ioq(|queue| {
-                let Some(head) = queue.head_bytes() else {
-                    panic!("ioq empty when sendfile.ioq_skip > 0");
-                };
-                let bytes_to_send = sf.ioq_skip.min(head.len());
-                raw::sock_send(s, &head[..bytes_to_send])
-            });
+            let (iov, _) = port.driver_peekq();
+            let head = crate::drv::mem::deref(iov).expect("ioq empty when sendfile.ioq_skip > 0");
+            let bytes_to_send = sf.ioq_skip.min(head.iov_len);
+            let bytes = crate::drv::mem::slice(head.iov_base.cast::<u8>(), bytes_to_send);
+            let n = raw::sock_send(s, bytes);
             if n >= 0 {
                 sf.ioq_skip -= n as usize;
-                port.deq(n as usize);
+                port.driver_deq(n as usize);
             } else {
                 let err = last_errno();
                 if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
@@ -1952,8 +1949,9 @@ fn tcp_sendfile_completed(handle: Port, inner: &mut TcpDescriptor) -> i32 {
     inner.tcp_add_flags &= !TCP_ADDF_SENDFILE;
     drop(inner.sendfile.dup_file_fd.take());
     // Busy status was deferred until now; more data may have been queued meanwhile.
-    release_unbusy(handle, inner);
-    if handle.sizeq() == 0 {
+    let queued = handle.driver_sizeq();
+    release_unbusy(handle, inner, queued);
+    if queued == 0 {
         sock_select(handle, &mut inner.inet, FD_WRITE, false);
         send_empty_out_q_msgs(handle, inner);
         // tcp_shutdown_async
@@ -3204,7 +3202,8 @@ fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
         return 0;
     }
     loop {
-        if handle.sizeq() == 0 {
+        let (iov, vsize) = handle.driver_peekq();
+        if iov.is_null() {
             sock_select(handle, &mut inner.inet, FD_WRITE, false);
             send_empty_out_q_msgs(handle, inner);
             if inner.tcp_add_flags & TCP_ADDF_PENDING_SHUTDOWN != 0 {
@@ -3212,22 +3211,20 @@ fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             }
             return 0;
         }
-        let n = handle.with_ioq(|queue| {
-            let iov = queue.peekq_iov(max_vsize());
-            let n = sock_sendv(fd, iov);
-            if n != 0 {
-                return n;
-            }
+        let iov =
+            crate::drv::mem::slice(iov.cast::<libc::iovec>(), (vsize as usize).min(max_vsize()));
+        let mut n = sock_sendv(fd, iov);
+        if n == 0 {
             // inet_drv.c:14331-14346: some kernels return 0 for sizes over the 32-bit
             // signed maximum; send the first non-empty entry with `sock_send`.
-            iov.iter().find(|iov| iov.iov_len != 0).map_or(0, |first| {
+            n = iov.iter().find(|iov| iov.iov_len != 0).map_or(0, |first| {
                 let one = libc::iovec {
                     iov_base: first.iov_base,
                     iov_len: first.iov_len.min(0x7FFF_FFFF),
                 };
                 sock_sendv(fd, std::slice::from_ref(&one))
-            })
-        });
+            });
+        }
         if n < 0 {
             let err = last_errno();
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
@@ -3240,8 +3237,8 @@ fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             }
             return 0;
         }
-        handle.deq(n as usize);
-        release_unbusy(handle, inner);
+        let queued = handle.driver_deq(n as usize);
+        release_unbusy(handle, inner, queued);
     }
 }
 
@@ -3500,7 +3497,7 @@ fn tcp_closed_message(handle: Port, inner: &mut TcpDescriptor) {
 /// `tcp_clear_output`: the output queue is dropped and its empty-queue subscribers told.
 // Port of erts/emulator/drivers/common/inet_drv.c:11718 (tcp_clear_output), OTP-29.1.1.
 fn tcp_clear_output(handle: Port, inner: &mut TcpDescriptor) {
-    handle.deq(handle.sizeq());
+    handle.driver_deq(handle.driver_sizeq());
     send_empty_out_q_msgs(handle, inner);
 }
 
@@ -3522,8 +3519,7 @@ fn desc_close_read(handle: Port, inner: &mut TcpDescriptor) {
 }
 
 /// Deliver all ready packets; with `len == 0`, first check for a ready packet. Returns the
-/// number of packets delivered, `< 0` on a packet error or when a passive socket has no
-/// receive to answer (`deq_async` fails).
+/// number of packets delivered or a negative status from framing or delivery.
 // Port of erts/emulator/drivers/common/inet_drv.c:13042 (tcp_deliver), OTP-29.1.1.
 fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
     let mut count = 0;
@@ -3544,10 +3540,9 @@ fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
         }
     }
     while len > 0 {
-        let active = inner.inet.active != INET_PASSIVE;
         // tcp_reply_data: deliver = port goes to the owner; a passive socket answers the
         // queued receive (deq_async).
-        let who = if active || inner.inet.deliver == DELIVER_PORT {
+        let who = if inner.inet.active != INET_PASSIVE || inner.inet.deliver == DELIVER_PORT {
             DataWho::Active
         } else {
             // inet_async_data: deq_async.
@@ -3559,8 +3554,12 @@ fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
         inet_input_count(&mut inner.inet, len);
         let orig_size = inner.i_buf.as_ref().map_or(0, |bin| bin.len());
         // Deliver binary? (>= 75% of the buffer.)
-        if len >= orig_size - (orig_size >> 2) {
-            tcp_reply_data(handle, inner, who, len, true);
+        let binary = len >= orig_size - (orig_size >> 2);
+        let code = tcp_reply_data(handle, inner, who, len, binary);
+        if code < 0 {
+            return code;
+        }
+        if binary {
             let ptr_end = inner.i_ptr_start.wrapping_add(len);
             if ptr_end == inner.i_ptr {
                 // Nothing after it.
@@ -3583,16 +3582,12 @@ fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
                 inner.i_remain = 0;
             }
         } else {
-            tcp_reply_data(handle, inner, who, len, false);
             inner.i_ptr_start = inner.i_ptr_start.wrapping_add(len);
             if inner.i_ptr_start == inner.i_ptr {
                 tcp_clear_input(inner);
             } else {
                 inner.i_remain = 0;
             }
-        }
-        if active {
-            note_active(handle, inner);
         }
         count += 1;
         if inner.inet.active == INET_PASSIVE {
@@ -3630,7 +3625,13 @@ enum DataWho {
 /// no parsing. `binary` is `tcp_reply_binary_data`: the body is a sub-binary of `i_buf`.
 // Port of erts/emulator/drivers/common/inet_drv.c:4279 (tcp_reply_data) and :4305
 // (tcp_reply_binary_data), OTP-29.1.1.
-fn tcp_reply_data(handle: Port, inner: &mut TcpDescriptor, who: DataWho, len: usize, binary: bool) {
+fn tcp_reply_data(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    who: DataWho,
+    len: usize,
+    binary: bool,
+) -> i32 {
     let ty = packet_type(inner.inet.htype).expect("tcp_remain found a packet");
     let bin = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
     let start = inner.i_ptr_start.addr() - bin.bytes_ptr().addr();
@@ -3642,43 +3643,52 @@ fn tcp_reply_data(handle: Port, inner: &mut TcpDescriptor, who: DataWho, len: us
             body.len(),
         )
     };
-    if inner.inet.deliver == DELIVER_PORT {
+    let code = if inner.inet.deliver == DELIVER_PORT {
         if binary {
             let mode = (inner.inet.mode == INET_MODE_BINARY, inner.inet.hsz as usize);
-            inet_port_binary_data(handle, mode, bin, offs, bodylen);
+            inet_port_binary_data(handle, mode, bin, offs, bodylen)
         } else {
-            inet_port_data(handle, inner, bin.bytes(offs..offs + bodylen));
+            inet_port_data(handle, inner, bin.bytes(offs..offs + bodylen))
         }
-        return;
-    }
-    let code = {
+    } else {
         let mut desc = TcpPacketCallbacks {
             handle,
             who,
             string_as_bin: matches!(ty, PacketType::HttpBin | PacketType::HttphBin),
         };
-        packet_parse(
+        let parsed = packet_parse(
             ty,
             bin.bytes(start..start + len),
             &mut inner.http_state,
             &mut desc,
-        )
+        );
+        if parsed == 0 {
+            let code = tcp_message(handle, inner, who, offs, bodylen, binary);
+            if matches!(who, DataWho::Async(..)) {
+                return code;
+            }
+            code
+        } else {
+            parsed
+        }
     };
-    if code == 0 {
-        // No body parsing, return raw data.
-        tcp_message(handle, inner, who, offs, bodylen, binary);
+    if code >= 0 {
+        note_active(handle, inner);
     }
+    code
 }
 
 /// `inet_port_data`: `driver_output2` of the body, the first `hsz` bytes as list header
 /// (all of it in list mode or when shorter).
 // Port of erts/emulator/drivers/common/inet_drv.c:2753 (inet_port_data), OTP-29.1.1.
-fn inet_port_data(handle: Port, inner: &TcpDescriptor, buf: &[u8]) {
+fn inet_port_data(handle: Port, inner: &TcpDescriptor, buf: &[u8]) -> i32 {
     let hsz = inner.inet.hsz as usize;
     if inner.inet.mode != INET_MODE_BINARY || hsz > buf.len() {
-        handle.driver_output2(buf, None);
+        handle.driver_output2(buf, None)
+    } else if hsz > 0 {
+        handle.driver_output2(&buf[..hsz], Some(&buf[hsz..]))
     } else {
-        handle.driver_output2(&buf[..hsz], Some(&buf[hsz..]));
+        handle.driver_output(Some(buf))
     }
 }
 
@@ -3691,12 +3701,12 @@ pub(crate) fn inet_port_binary_data(
     bin: &DrvBinary,
     offs: usize,
     len: usize,
-) {
+) -> i32 {
     let buf = bin.bytes(offs..offs + len);
     if !binary || hsz > len {
-        handle.driver_output2(buf, None);
+        handle.driver_output2(buf, None)
     } else {
-        handle.output_drv_binary(&buf[..hsz], bin.as_ptr(), &buf[hsz..]);
+        handle.driver_output_binary(&buf[..hsz], bin.as_ptr(), offs + hsz, len - hsz)
     }
 }
 
@@ -3713,7 +3723,7 @@ fn tcp_message(
     offs: usize,
     len: usize,
     binary: bool,
-) {
+) -> i32 {
     let bin = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
     let buf = bin.bytes(offs..offs + len);
     let source = binary.then_some((bin, offs));
@@ -3730,7 +3740,7 @@ fn tcp_message(
                 hsz,
             );
             spec.tuple(3);
-            erl_drv_output_term(handle, &spec);
+            erl_drv_output_term(handle, &spec)
         }
         DataWho::Async(caller, aref) => {
             spec.atom(am().inet_async)
@@ -3745,7 +3755,7 @@ fn tcp_message(
                 hsz,
             );
             spec.tuple(2).tuple(4);
-            erl_drv_send_term(handle, caller, &spec);
+            erl_drv_send_term(handle, caller, &spec)
         }
     }
 }
@@ -4263,7 +4273,7 @@ pub(crate) fn sock_select(port: Port, desc: &mut InetDescriptor, flags: i32, on:
     } else {
         flags
     };
-    port.select(desc.event as RawFd, mode, on);
+    crate::drv::driver_select(port, desc.event as RawFd, mode, on);
 }
 
 /// Close the socket: deselect it with `ERL_DRV_USE` (the stop_select callback closes it),
@@ -4274,7 +4284,7 @@ pub(crate) fn desc_close(port: Port, desc: &mut InetDescriptor) {
     if desc.s.as_raw_fd() != -1 {
         // We should close the fd here, but the other driver might still be selecting on it.
         if !inet_ignored(desc) {
-            port.select(desc.event as RawFd, crate::drv::SELECT_USE, false);
+            crate::drv::driver_select(port, desc.event as RawFd, crate::drv::SELECT_USE, false);
         } else {
             inet_stop_select(desc.event as RawFd);
         }

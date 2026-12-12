@@ -384,7 +384,7 @@ struct Dmc<'a> {
 
 fn atom_is(term: Term, text: &str) -> bool {
     term.as_atom()
-        .is_some_and(|atom| global_atoms().text(atom) == Some(text))
+        .is_some_and(|atom| global_atoms().text(atom) == text)
 }
 
 fn fail<T>() -> DmcResult<T> {
@@ -982,7 +982,7 @@ impl Dmc<'_> {
         let a = p.len();
         let name = p[0]
             .as_atom()
-            .and_then(|atom| global_atoms().text(atom))
+            .map(|atom| global_atoms().text(atom))
             .ok_or(DmcFail::Fail)?;
         const WRONG: &str = "wrong number of arguments";
         // Special forms.

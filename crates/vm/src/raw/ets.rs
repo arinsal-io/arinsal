@@ -328,22 +328,6 @@ pub(crate) fn btid2tab(tid: &crate::db::Tid) -> Option<crate::db::DbTablePtr> {
     tid.table_pointer()
 }
 
-/// Create and link a table on the scheduler of its owner.
-// Port of erts/emulator/beam/erl_db.c (ets_new_2, db_create_table), OTP-29.1.1.
-pub(crate) fn db_create_table(
-    tables: &crate::db::SchedulerTables,
-    cursor: &mut crate::db::EtsAllCursor,
-    options: crate::db::TableOptions,
-    refn: [u32; 3],
-    owner_tables: impl FnMut(&crate::db::DbTable, bool) -> Result<(), crate::db::EtsError>,
-) -> Result<crate::db::Tid, crate::db::EtsError> {
-    // SAFETY: ets_new_2 runs on a normal scheduler. It links the table under the owner's
-    // STATUS lock; only ETS work on normal schedulers can reach the table.
-    unsafe {
-        crate::db::Db.create_with_magic_ref_numbers(tables, cursor, options, refn, owner_tables)
-    }
-}
-
 /// Take the name-bucket locks in the order required by `ets_rename_2`.
 // Port of erts/emulator/beam/erl_db.c (ets_rename_2), OTP-29.1.1.
 pub(crate) fn lock_rename_names(

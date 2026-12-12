@@ -312,15 +312,6 @@ fn bounce_rejected_monitor(
         arinsal_term::Term::atom(arinsal_term::atoms::NOPROC),
     );
 }
-/// `ErtsSchedSignalNotify`: what a fetch that lost a race with a sender-buffer insert asks
-/// `sched_sig_notify` to do for process `pid`.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1312-1316 (ErtsSchedSignalNotify), OTP-29.1.1.
-struct ErtsSchedSignalNotify {
-    pid: Pid,
-    msig: bool,
-    nmsig: bool,
-}
-
 /// The tail of `erts_proc_sig_fetch__`: when the fetch set an in-queue bit again on a process
 /// missing the matching active flag, schedule `sched_sig_notify` as misc aux work, since the
 /// locks the fetcher holds are unknown there. `pid` is read only then.
@@ -335,69 +326,16 @@ pub fn erts_schedule_sched_sig_notify(pid: impl FnOnce() -> Pid, notify: SigNoti
         0 => 1,
         no => no,
     };
-    let ssnp = ErtsSchedSignalNotify {
-        pid: pid(),
-        msig: notify.msig,
-        nmsig: notify.nmsig,
-    };
-    misc_aux_work::schedule_owned(tid, move || sched_sig_notify(ssnp));
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1498 (erts_proc_sig_fetch__), OTP-29.1.1.
+    super::raw::schedule_sched_sig_notify(tid, pid(), notify);
 }
 
-/// `sched_sig_notify`: notify the process unless the flags it was asked about are handled or
-/// another thread set the active flag meanwhile.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1528-1564 (sched_sig_notify), OTP-29.1.1.
-fn sched_sig_notify(ssnp: ErtsSchedSignalNotify) {
-    sched_data_key::erts_get_scheduler_data(|esdp| {
-        erts_proc_lookup_raw(esdp, ssnp.pid, |proc| {
-            let state = proc.proc_ref().proc_state().read_acqb();
-            let mut nmsig = ssnp.nmsig;
-            let mut msig = ssnp.msig;
-            if nmsig
-                && (!state.intersects(psflg::SIG_Q | psflg::NMSG_SIG_IN_Q)
-                    || state.intersects(psflg::ACTIVE_SYS))
-            {
-                // Either already handled or someone else set the active-sys flag.
-                nmsig = false;
-            }
-            if msig && state.intersects(psflg::ACTIVE) {
-                // Someone else set the active flag.
-                msig = false;
-            }
-            if nmsig {
-                let enable = if msig { psflg::ACTIVE } else { PsFlg::EMPTY };
-                proc.proc_ref().erts_proc_notify_new_sig(state, enable);
-            } else if msig {
-                proc.proc_ref().erts_proc_notify_new_message(0);
-            }
-        })
-    });
-}
 /// Notify a receiver with the process locks already held by the caller.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message), OTP-29.1.1.
 pub fn erts_proc_notify_new_message(process: &ProcRef, locks: ErtsProcLocks) {
     process.erts_proc_notify_new_message(locks);
 }
 
-/// Deferred notification when a held minor lock prevents sending to the dirty signal handler.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1009 (ErtsDirtySignalHandlerNotification),
-// OTP-29.1.1.
-struct ErtsDirtySignalHandlerNotification {
-    pid: Pid,
-    priority: Option<Priority>,
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1016 (delayed_notify_dirty_signal_handler),
-// OTP-29.1.1.
-fn delayed_notify_dirty_signal_handler(notification: ErtsDirtySignalHandlerNotification) {
-    sched_data_key::erts_get_scheduler_data(|esdp| {
-        erts_proc_lookup(esdp, notification.pid, |proc| {
-            let state = proc.proc_ref().proc_state().read_acqb();
-            if need_dirty_sig_handling(state) {
-                notify_dirty_signal_handler(notification.pid, state, notification.priority);
-            }
-        });
-    });
-}
 /// Handle pending signals for a process running on a dirty scheduler; the result is the
 /// atom `erts_internal:dirty_process_handle_signals/1` returns.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
@@ -480,7 +418,11 @@ impl ProcRef {
 
 /// Send the target pid to the dirty sys process for its priority.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:979 (notify_dirty_signal_handler), OTP-29.1.1.
-fn notify_dirty_signal_handler(pid: Pid, state: arinsal_term::PsFlg, priority: Option<Priority>) {
+pub(super) fn notify_dirty_signal_handler(
+    pid: Pid,
+    state: arinsal_term::PsFlg,
+    priority: Option<Priority>,
+) {
     debug_assert!(state.intersects(psflg::DIRTY_WORK | psflg::DIRTY_RUNNING));
     let Some(handlers) = raw::dirty_signal_handlers() else {
         return;
@@ -511,12 +453,9 @@ impl Process {
             notify_dirty_signal_handler(pid, state, priority);
         } else {
             let tid = sched_data_key::erts_get_scheduler_id().max(1);
-            misc_aux_work::schedule_owned(tid, move || {
-                delayed_notify_dirty_signal_handler(ErtsDirtySignalHandlerNotification {
-                    pid,
-                    priority,
-                });
-            });
+            // Port of erts/emulator/beam/erl_proc_sig_queue.c:1063
+            // (erts_ensure_dirty_proc_signals_handled), OTP-29.1.1.
+            super::raw::schedule_dirty_signal_handler_notification(tid, pid, priority);
         }
     }
 }

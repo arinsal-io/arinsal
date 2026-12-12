@@ -7,8 +7,8 @@ use super::{
     dirty_run_queue, erl_time_sup, erts_break_requested, erts_check_io, erts_create_pollset_thread,
     erts_current_proc_ref, erts_dirty_cpu_schedulers, erts_dirty_io_schedulers,
     erts_get_scheduler_data, erts_msacc_init_thread, erts_no_schedulers, erts_normal_schedulers,
-    erts_sched_poll_enabled, misc_aux_work, msacc_request_raw, resume_process, sched_data_key, ssi,
-    thr_progress, thr_queue, timer, twheel,
+    erts_sched_poll_enabled, msacc_request_raw, resume_process, sched_data_key, ssi, thr_progress,
+    thr_queue, timer, twheel,
 };
 use super::{
     ERTS_POLL_INF_TIMEOUT, ERTS_PROC_LOCK_MAIN, erts_tse_fetch, erts_tse_return, erts_tse_wait,
@@ -181,15 +181,6 @@ fn aux_work_flags_tid(tid: usize) -> &'static AtomicU32 {
     &ssi::aligned_sched_sleep_info()[tid].aux_work
 }
 
-/// Queue one callback for `tid` and poke its SSI after the queue publication.
-// Port of erts/emulator/beam/erl_process.c:1922-1944, OTP-29.1.1.
-fn schedule_misc_aux_work_fn<F>(tid: usize, callback: F)
-where
-    F: FnOnce() + Send + 'static,
-{
-    misc_aux_work::schedule_owned(tid, callback);
-}
-
 /// Start the aux-work timer if there were requests before scheduler 1 created its wheel.
 // Port of erts/emulator/beam/erl_process.c (erts_aux_work_timeout_late_init), OTP-29.1.1.
 pub(super) fn erts_aux_work_timeout_late_init(esdp: &ErtsSchedulerData) {
@@ -344,7 +335,7 @@ fn begin_halt(code: i32, timeout: Option<(u64, TimerCallback)>) {
     }
     // erts_halt: erts_start_timer_callback(tmo, erts_halt_flush_timeout_callback, NULL).
     if let Some((ms, callback)) = timeout {
-        timer::erts_start_timer_callback(ms, callback, 0);
+        timer::erts_start_timer_callback(ms, callback, std::ptr::null_mut());
     }
     notify_reap_ports_relb();
     for kind in [DirtyKind::Cpu, DirtyKind::Io] {
@@ -384,7 +375,7 @@ fn handle_reap_ports(esdp: &ErtsSchedulerData, aux_work: u32) -> u32 {
                         != Some(arinsal_term::Term::atom(arinsal_term::atoms::HEART_PORT))
                         && port.set_halt()
                     {
-                        crate::port::erts_deliver_port_exit(
+                        crate::port::io::erts_deliver_port_exit(
                             handle,
                             handle.id(),
                             arinsal_term::Term::atom(arinsal_term::atoms::KILLED),
@@ -1105,19 +1096,6 @@ impl Scheduler {
     // Port of erts/emulator/beam/erl_nif.c (erts_nif_wait_calls), OTP-29.1.1.
     pub(crate) fn dirty_nif_halt_info(&self) -> impl Iterator<Item = &'static AtomicU32> {
         dirty_nif_halt_info()
-    }
-}
-
-impl Scheduler {
-    /// Run `work` on aux work tid `sched_id` at its next auxiliary work point: `0` is the
-    /// standard aux thread and `1..=N` are normal schedulers.
-    // Port of erts/emulator/beam/erl_process.c:1940-1945, OTP-29.1.1.
-    pub fn erts_schedule_misc_aux_work(
-        &self,
-        sched_id: usize,
-        work: impl FnOnce() + Send + 'static,
-    ) {
-        schedule_misc_aux_work_fn(sched_id, work);
     }
 }
 

@@ -289,6 +289,15 @@ fn otp_eval_with_dist_buffer(
     expression: &str,
     busy_limit_kb: Option<&str>,
 ) -> String {
+    otp_eval_with(cookie, expression, busy_limit_kb, &[])
+}
+
+fn otp_eval_with(
+    cookie: &str,
+    expression: &str,
+    busy_limit_kb: Option<&str>,
+    extra: &[&str],
+) -> String {
     let id = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
     let node = format!("dm_o{}", unique_suffix(id));
     let local_node = format!("{node}@localhost");
@@ -310,6 +319,7 @@ fn otp_eval_with_dist_buffer(
     if let Some(limit) = busy_limit_kb {
         command.args(["+zdbbl", limit]);
     }
+    command.args(extra);
     let output = command
         .args(["-eval", &format!("{expression}, halt().")])
         .process_group(0)
@@ -1545,6 +1555,40 @@ fn dist_mixed_process_controller_large_send() {
         &extra,
     );
     drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn dist_mixed_process_controller_copies_boxed_nodedown_reason() {
+    // dist.c (schedule_con_monitor_link_seq_cleanup) copies the reason and retains its
+    // off-heap references until the scheduled work sends nodedown.
+    let _serial = serial_test();
+    let dir = gen_tcp_dist_dir();
+    let extra = ["-proto_dist", "gen_tcp", "-pa", dir.to_str().unwrap()];
+    let (_erl, node, cookie, host) = start_erl_with(&extra);
+    let node = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={node}, pong=net_adm:ping(N), ",
+            "[Ctrl]=[C || {{Nd,C}} <- erlang:system_info(dist_ctrl), Nd=:=N], ",
+            "true=is_pid(Ctrl), ok=net_kernel:monitor_nodes(true,[nodedown_reason]), ",
+            "true=exit(Ctrl,{{shutdown,{{cleanup_reason,binary:copy(<<1,2,3>>,256)}}}}), ",
+            "receive {{nodedown,N,[{{nodedown_reason,{{cleanup_reason,Bin}}}}]}} -> ",
+            "true=(Bin=:=binary:copy(<<1,2,3>>,256)), ",
+            "io:format(\"DIST_MIXED_OK boxed nodedown reason~n\") ",
+            "after 20000 -> exit(no_boxed_nodedown_reason) end"
+        ),
+        node = node
+    );
+    let otp = otp_eval_with(&cookie, &expression, None, &extra);
+    let patch = arinsal_eval_with(&cookie, &host, &expression, None, &extra);
+    let result = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(result(&patch), result(&otp));
 }
 
 #[test]

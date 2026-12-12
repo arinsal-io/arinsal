@@ -13,37 +13,35 @@
 pub(crate) mod binary;
 pub mod check_io;
 mod erl_async;
-mod ext;
 pub mod halt;
 pub mod io;
-mod linebuf;
+pub(crate) mod linebuf;
 mod native;
 pub(crate) use mem::{drv_data_alloc, drv_data_free, drv_data_mut};
-pub(crate) use native::{
-    control_bytes, ctl_reply, drvport2port, event_fd, output_bytes, outputv_ev,
-};
+pub(crate) use native::{control_bytes, ctl_reply, drvport2port, output_bytes, outputv_ev};
+pub(crate) use task::fd_of as event_fd;
 pub mod port_task;
 pub mod ports;
 mod ram_file_drv;
 #[allow(unsafe_code)]
-mod raw;
+pub(crate) mod raw;
 use raw::{CallFn, VoidFn};
 pub(crate) use raw::{ControlFn, DrvFn1, DrvFn2, InitFn, OutputFn, OutputvFn, StartFn};
 pub(crate) use raw::{dl_close, dl_open, dl_sym, sys_ddll_load};
 use raw::{exports, exports_lib};
 pub mod sched_stat;
 mod select;
-mod task;
+pub(crate) mod task;
 
-pub(crate) use erl_async::erts_async_max_threads;
 pub use erl_async::{
     AsyncReadyClean, ERTS_DEFAULT_NO_ASYNC_THREADS, ERTS_MAX_NO_OF_ASYNC_THREADS,
     erts_async_ready_clean, erts_check_async_ready, erts_exit_flush_async,
     erts_get_async_ready_queue, erts_init_async, set_async_thread_stack_size, set_async_threads,
 };
+pub(crate) use erl_async::{driver_async, driver_async_port_key, erts_async_max_threads};
 pub(crate) mod mem;
 pub mod termspec;
-mod threads;
+pub(crate) mod threads;
 
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
 use arinsal_drv::{errno_id, thr_queue};
@@ -71,17 +69,21 @@ pub mod layout {
     include!(concat!(env!("OUT_DIR"), "/drv_layout.rs"));
 }
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::mem::offset_of;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
+pub use crate::port::io::driver_api::{BUSY_MSGQ_DISABLED, ErlDrvMonitor};
+pub(crate) use crate::port::io::driver_api::{BUSY_MSGQ_LIM_MAX, BUSY_MSGQ_LIM_MIN};
 pub use binary::ErlDrvBinary;
-pub use ext::{BUSY_MSGQ_DISABLED, ErlDrvMonitor, InitAck};
-pub(crate) use ext::{BUSY_MSGQ_LIM_MAX, BUSY_MSGQ_LIM_MIN};
-use linebuf::LineBuf;
-pub use native::{SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE};
-pub(crate) use select::{ErtsResource, nif_select};
+use linebuf::LineBufPtr;
+pub(crate) use select::{ErtsResource, driver_select, nif_select};
+pub use select::{
+    READ as SELECT_READ, USE as SELECT_USE, USE_NO_CALLBACK as SELECT_USE_NO_CALLBACK,
+    WRITE as SELECT_WRITE,
+};
 pub(crate) use threads::PdlRef;
 
 // Port of erts/emulator/beam/global.h:172-181 (ERL_DE_* load error codes), OTP-29.1.1.
@@ -108,10 +110,11 @@ pub const ERL_DE_DYNAMIC_ERROR_OFFSET: i32 = -10;
 
 /// `PORT_CONTROL_FLAG_BINARY`.
 pub const PORT_CONTROL_FLAG_BINARY: i32 = layout::PORT_CONTROL_FLAG_BINARY as i32;
-const ERL_DRV_FLAG_USE_PORT_LOCKING: i32 = layout::ERL_DRV_FLAG_USE_PORT_LOCKING as i32;
+/// `ERL_DRV_FLAG_USE_PORT_LOCKING` (erl_driver.h).
+pub(crate) const ERL_DRV_FLAG_USE_PORT_LOCKING: i32 = layout::ERL_DRV_FLAG_USE_PORT_LOCKING as i32;
 /// `ERL_DRV_FLAG_NO_BUSY_MSGQ` (erl_driver.h).
 pub(crate) const ERL_DRV_FLAG_NO_BUSY_MSGQ: i32 = 1 << 2;
-const DRIVER_CALL_KEEP_BUFFER: c_uint = layout::DRIVER_CALL_KEEP_BUFFER as c_uint;
+pub(crate) const DRIVER_CALL_KEEP_BUFFER: c_uint = layout::DRIVER_CALL_KEEP_BUFFER as c_uint;
 /// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h): binaries above it are reference counted.
 pub const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
 // Port of erts/emulator/beam/io.c:106-107, OTP-29.1.1.
@@ -132,6 +135,8 @@ pub(crate) type DrvData = *mut c_void;
 pub(crate) const ERL_DRV_ERROR_GENERAL: DrvData = std::ptr::without_provenance_mut(usize::MAX);
 /// `ERL_DRV_ERROR_ERRNO`: `start` failed with `errno`.
 pub(crate) const ERL_DRV_ERROR_ERRNO: DrvData = std::ptr::without_provenance_mut(usize::MAX - 1);
+/// `ERL_DRV_ERROR_BADARG`: `start` failed with `badarg`.
+pub(crate) const ERL_DRV_ERROR_BADARG: DrvData = std::ptr::without_provenance_mut(usize::MAX - 2);
 pub(crate) type DrvPortPtr = *mut c_void;
 
 /// `struct erl_drv_entry` from erl_driver.h as erts compiles it (`ERL_SYS_DRV`: `start`
@@ -246,44 +251,41 @@ const _: () = assert!(size_of::<SysIOVec>() == layout::SIZE_SysIOVec);
 const _: () = assert!(size_of::<ErlIOVec>() == layout::SIZE_ErlIOVec);
 const _: () = assert!(offset_of!(ErlIOVec, binv) == layout::OFF_ErlIOVec_binv);
 
-/// Callbacks of a loaded entry (`erts_driver_t`, io.c:7554 init_driver).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Callbacks {
-    start: Option<StartFn>,
-    stop: Option<DrvFn1>,
-    finish: Option<VoidFn>,
-    output: Option<OutputFn>,
-    outputv: Option<OutputvFn>,
-    control: Option<ControlFn>,
-    call: Option<CallFn>,
-    pub(crate) ready_input: Option<DrvFn2>,
-    pub(crate) ready_output: Option<DrvFn2>,
-    pub(crate) timeout: Option<DrvFn1>,
-    pub(crate) ready_async: Option<DrvFn2>,
-    pub(crate) flush: Option<DrvFn1>,
-    pub(crate) stop_select: Option<DrvFn2>,
-    pub(crate) process_exit: Option<extern "C" fn(DrvData, *mut ErlDrvMonitor)>,
-    emergency_close: Option<DrvFn1>,
-}
-
 /// `erts_driver_t` (global.h): a linked-in or dynamically loaded driver on `driver_list`,
 /// or one of the static drivers of `erts_init_io`. Drivers are allocated by
 /// `erts_add_driver_entry` and freed by `remove_driver_entry` or, for a dynamically loaded
 /// driver, by `ddll_no_more_references`; ports refer to them through [`io::DriverPtr`].
+// Port of erts/emulator/beam/global.h (struct erts_driver_t_), OTP-29.1.1.
 #[repr(C)]
 pub struct Driver {
-    name_atom: arinsal_term::Atom,
     /// `next` and `prev`, protected by `erts_driver_list_lock`.
     links: io::ListCell<io::DriverLinks>,
-    name: Box<[u8]>,
+    name_atom: arinsal_term::Term,
+    /// `drv->name` points into the live driver's entry.
+    name: *const c_char,
+    version: [i32; 2],
     flags: i32,
-    pub(crate) callbacks: Callbacks,
     handle: Option<io::HandlePtr>,
     /// `drv->lock`: the driver lock of drivers without `ERL_DRV_FLAG_USE_PORT_LOCKING`
     /// (io.c:7567), allocated apart from the driver as `ERTS_ALC_T_DRIVER_LOCK`.
-    lock: Option<std::pin::Pin<Box<ports::raw::PortMtx>>>,
-    /// Address of the entry (`erts_driver_t.entry`), to match `remove_driver_entry`.
-    entry_addr: usize,
+    pub(crate) lock: Option<io::DriverLock>,
+    /// `drv->entry`, matched by `remove_driver_entry`.
+    entry: DriverEntry,
+    pub(crate) start: Option<StartFn>,
+    pub(crate) stop: Option<DrvFn1>,
+    finish: Option<VoidFn>,
+    pub(crate) flush: Option<DrvFn1>,
+    pub(crate) output: OutputFn,
+    pub(crate) outputv: Option<OutputvFn>,
+    pub(crate) control: Option<ControlFn>,
+    pub(crate) call: Option<CallFn>,
+    pub(crate) ready_input: DrvFn2,
+    pub(crate) ready_output: DrvFn2,
+    pub(crate) timeout: DrvFn1,
+    pub(crate) ready_async: Option<DrvFn2>,
+    pub(crate) process_exit: Option<extern "C" fn(DrvData, *mut ErlDrvMonitor)>,
+    pub(crate) stop_select: DrvFn2,
+    pub(crate) emergency_close: Option<DrvFn1>,
 }
 
 /// `ErlDrvEntry *de` as `init_driver` and `remove_driver_entry` take it.
@@ -312,6 +314,11 @@ pub fn ddll_error(list: &io::DriverListWrite, code: i32) -> &'static CStr {
 }
 
 impl Driver {
+    /// Whether this driver supplies the optional `erts_driver_t.outputv` callback.
+    pub fn has_outputv(&self) -> bool {
+        self.outputv.is_some()
+    }
+
     /// The fields `init_driver` sets from the entry, and the entry's `init` for the
     /// caller to run once the driver is listed. `None` for a C entry that cannot be read.
     // Port of erts/emulator/beam/io.c:7554 (init_driver), OTP-29.1.1.
@@ -321,35 +328,38 @@ impl Driver {
     ) -> Option<(Self, Option<InitFn>)> {
         let entry = mem::deref(de).copied()?;
         let name = mem::cstr(entry.driver_name)?.to_bytes();
-        let callbacks = Callbacks {
-            start: entry.start,
-            stop: entry.stop,
-            finish: entry.finish,
-            output: entry.output,
-            outputv: entry.outputv,
-            control: entry.control,
-            call: entry.call,
-            ready_input: entry.ready_input,
-            ready_output: entry.ready_output,
-            timeout: entry.timeout,
-            ready_async: entry.ready_async,
-            flush: entry.flush,
-            stop_select: entry.stop_select,
-            process_exit: entry.process_exit,
-            emergency_close: entry.emergency_close,
-        };
+        let version = [entry.major_version, entry.minor_version];
         let flags = entry.driver_flags;
         let name_atom = io::driver_name_atom(name);
         let driver = Self {
             links: io::ListCell::new(io::DriverLinks::default()),
-            name_atom,
-            name: name.into(),
+            name_atom: arinsal_term::Term::atom(name_atom),
+            name: entry.driver_name,
+            version,
             flags,
-            callbacks,
             handle,
             lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0)
-                .then(|| Box::pin(ports::raw::PortMtx::new_driver(name_atom))),
-            entry_addr: de as usize,
+                .then(|| io::DriverLock::alloc(name_atom)),
+            entry: de,
+            start: entry.start,
+            stop: entry.stop,
+            finish: entry.finish,
+            flush: entry.flush,
+            output: entry.output.unwrap_or(raw::no_output_callback),
+            outputv: entry.outputv,
+            control: entry.control,
+            call: entry.call,
+            ready_input: entry.ready_input.unwrap_or(raw::no_ready_input_callback),
+            ready_output: entry.ready_output.unwrap_or(raw::no_ready_output_callback),
+            timeout: entry.timeout.unwrap_or(raw::no_timeout_callback),
+            ready_async: entry.ready_async,
+            process_exit: entry.process_exit,
+            stop_select: entry.stop_select.unwrap_or(raw::no_stop_select_callback),
+            emergency_close: if version >= [3, 2] {
+                entry.emergency_close
+            } else {
+                None
+            },
         };
         Some((driver, entry.init))
     }
@@ -359,52 +369,32 @@ impl Driver {
         self.handle
     }
 
-    /// Address of the driver's entry, to match `remove_driver_entry`.
-    pub fn entry_addr(&self) -> usize {
-        self.entry_addr
+    /// The entry compared by `remove_driver_entry`.
+    pub(crate) fn entry(&self) -> DriverEntry {
+        self.entry
     }
 
     /// `drv->name_atom`.
     pub fn name_atom(&self) -> arinsal_term::Atom {
-        self.name_atom
+        arinsal_term::Atom(self.name_atom.atom_val() as u32)
     }
 
     /// Driver name for diagnostics.
     pub fn name(&self) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(&self.name)
+        String::from_utf8_lossy(self.name_bytes())
     }
 
     /// The entry's C name for bytewise lookup.
     pub fn name_bytes(&self) -> &[u8] {
-        &self.name
+        mem::cstr(self.name)
+            .expect("live driver entry name")
+            .to_bytes()
     }
 
     /// `driver_flags` of the entry.
     pub fn flags(&self) -> i32 {
         self.flags
     }
-}
-
-/// Exit reason given to `crate::port::io::exit` (`driver_failure_term`, io.c:7191).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExitReason {
-    /// `normal`.
-    Normal,
-    /// An integer reason from `driver_failure`.
-    Code(i32),
-    /// An atom reason.
-    Atom(String),
-}
-
-/// Error from the `start` callback (io.c:542 erts_open_driver error types).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartError {
-    /// `ERL_DRV_ERROR_GENERAL`: `open_port` fails with `einval`.
-    General,
-    /// `ERL_DRV_ERROR_ERRNO`: `open_port` fails with the errno atom.
-    Errno(i32),
-    /// `ERL_DRV_ERROR_BADARG`.
-    Badarg,
 }
 
 /// Result of a `control` callback (io.c:4100 write_port_control_result).
@@ -458,6 +448,10 @@ pub const SFLG_HALT: u32 = 1 << 12;
 /// `ERTS_PORT_SFLG_CHECK_FD_CLEANUP`: `driver_select` deselected a scheduler-pollset fd while
 /// its `ready_input` task was executing (erl_check_io.c:1173, erl_port_task.c:595).
 pub const SFLG_CHECK_FD_CLEANUP: u32 = 1 << 13;
+/// `ERTS_PORT_SFLG_PORT_DEBUG` (DEBUG builds only): set by `create_port` and asserted by
+/// `erts_port_free`, so no state update clears the flags unintentionally.
+#[cfg(debug_assertions)]
+pub const SFLG_PORT_DEBUG: u32 = 1 << 31;
 
 /// `ERTS_PORT_SFLGS_DEAD`.
 pub const SFLGS_DEAD: u32 = SFLG_FREE | SFLG_INITIALIZING;
@@ -481,14 +475,14 @@ pub struct PortStruct {
     /// the port, and `tracee` the tracer references.
     pub(crate) common: arinsal_term::ptab::ErtsPTabElementCommon,
     /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
-    driver: io::DriverPtr,
+    pub(crate) driver: io::DriverPtr,
     // --- Port ---
     /// `prt->sched`: the port's task queues and scheduling flags.
     sched: port_task::PortSched,
     /// `prt->timeout_task`.
     pub(crate) timeout_task: port_task::ErtsPortTaskHandle,
     /// `prt->lock`: `drv->lock`, or the port's own `erts_mtx_t` placed after the struct in
-    /// the same `ERTS_ALC_T_PORT` block ([`ports::raw::NewPort::create`]).
+    /// the same `ERTS_ALC_T_PORT` block ([`ports::raw::NewPort::init`]).
     lock: std::ptr::NonNull<ports::raw::PortMtx>,
     /// `prt->xports`: newly created ports locked by the current callback.
     xports: ports::raw::XPorts,
@@ -511,114 +505,74 @@ pub struct PortStruct {
     name_len: usize,
     drv_data: AtomicUsize,
     os_pid: AtomicI64,
+    /// `prt->suspended`: processes suspended on the busy port; under `sched.mtx`
+    /// ([`Port::locked_suspended`]).
+    suspended: port_task::SuspendedProcs,
+    /// `prt->linebuf`: the `{line, N}` buffer, NULL until `open_port` allocates it; under
+    /// `prt->lock`.
+    linebuf: Option<LineBufPtr>,
     state: AtomicU32,
     control_flags: AtomicI32,
     /// `prt->port_data_lock` (a `threads::PortDataLock`), zero when none.
     pdl: AtomicUsize,
-    /// `prt->psd` (`ERTS_PRTSD_SCHED_ID`): lazily allocated port-specific data.
-    // Port of erts/emulator/beam/erl_port.h:116-123, OTP-29.1.1.
-    psd: OnceLock<Box<PortSpecificData>>,
+    /// `prt->psd`: the `ErtsPrtSD *` allocated by the first non-NULL `erts_prtsd_set`.
+    // Port of erts/emulator/beam/erl_port.h (struct _erl_drv_port: psd), OTP-29.1.1.
+    psd: AtomicPtr<ErtsPrtSD>,
     /// `prt->reds`: reductions used by the running task (`erl_drv_consume_timeslice`).
     reds: AtomicI32,
-    /// Rarely used state, allocated on first use: `prt->async_open_port`, `prt->linebuf`,
-    /// the driver-monitor tree and the dist entry, which erts keeps as
-    /// null pointers until set.
-    cold: Option<Box<PortCold>>,
+    /// `prt->async_open_port`: the `ERTS_ALC_T_PRTSD` block of an `open_port` waiting for
+    /// `erl_drv_init_ack`, NULL otherwise; under `prt->lock`.
+    async_open_port: *mut AsyncOpenPort,
+}
+
+/// The block behind `prt->async_open_port`: the opener and the reference of its
+/// `{Ref, Result}` reply.
+// Port of erts/emulator/beam/erl_port.h (struct _erl_drv_port: async_open_port), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct AsyncOpenPort {
+    pub(crate) to: crate::Pid,
+    pub(crate) r#ref: [u32; 3],
 }
 
 const _: () = {
-    assert!(
-        std::mem::offset_of!(Driver, name_atom)
-            == std::mem::offset_of!(arinsal_erts_process::ErtsDriverHead, name_atom)
-    );
-    assert!(
-        std::mem::offset_of!(PortStruct, common.id)
-            == std::mem::offset_of!(arinsal_erts_process::ErtsPortHead, id)
-    );
-    assert!(
-        std::mem::offset_of!(PortStruct, driver)
-            == std::mem::offset_of!(arinsal_erts_process::ErtsPortHead, drv_ptr)
-    );
+    assert!(offset_of!(Driver, name_atom) == 2 * size_of::<*const Driver>());
+    assert!(offset_of!(Driver, start) == 9 * size_of::<usize>());
+    assert!(size_of::<Driver>() == 24 * size_of::<usize>());
     assert!(std::mem::size_of::<io::DriverPtr>() == std::mem::size_of::<*const ()>());
     assert!(std::mem::size_of::<crate::trace::TracerRefs>() == std::mem::size_of::<*mut ()>());
 };
 
-/// `ErtsPrtSD`, allocated only when a port-specific value is first set.
-// Port of erts/emulator/beam/erl_port.h:116-123, OTP-29.1.1.
-pub(crate) struct PortSpecificData {
-    data: [AtomicUsize; 3],
+/// `ErtsPrtSD`: port-specific data for very rarely used values, one `ERTS_ALC_T_PRTSD`
+/// block. Slots are written under `prt->lock` and read without it.
+// Port of erts/emulator/beam/erl_port.h:116-124 (ErtsPrtSD), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsPrtSD {
+    data: [AtomicPtr<std::ffi::c_void>; ERTS_PRTSD_SIZE],
 }
 
 /// `ERTS_PRTSD_SCHED_ID`.
-const PRTSD_SCHED_ID: usize = 0;
+pub(crate) const ERTS_PRTSD_SCHED_ID: usize = 0;
 /// `ERTS_PRTSD_DIST_ENTRY`.
-pub(crate) const PRTSD_DIST_ENTRY: usize = 1;
-/// `ERTS_PRTSD_CONN_ID`: the connection id of the entry in `ERTS_PRTSD_DIST_ENTRY`.
-pub(crate) const PRTSD_CONN_ID: usize = 2;
-
-impl PortSpecificData {
-    fn new() -> Self {
-        Self {
-            data: std::array::from_fn(|_| AtomicUsize::new(0)),
-        }
-    }
-}
+pub(crate) const ERTS_PRTSD_DIST_ENTRY: usize = 1;
+/// `ERTS_PRTSD_CONN_ID`.
+pub(crate) const ERTS_PRTSD_CONN_ID: usize = 2;
+/// `ERTS_PRTSD_SIZE`.
+const ERTS_PRTSD_SIZE: usize = 3;
 
 pub use ports::raw::{Port, PortRef};
 
-/// The parts of a [`Port`] most ports never use.
-#[derive(Default)]
-pub(crate) struct PortCold {
-    linebuf: Option<LineBuf>,
-    /// `prt->async_open_port`: the `open_port` reference numbers and opener waiting for
-    /// `erl_drv_init_ack`.
-    pub(crate) async_open: Option<([u32; 3], crate::Pid)>,
-}
-
 impl Port {
-    /// Runs `f` on the cold state, allocating it first. The caller holds `prt->lock`.
-    pub(crate) fn with_cold<R>(&self, f: impl FnOnce(&mut PortCold) -> R) -> R {
-        self.locked_cold(self.lock().is_locked(), |cold| {
-            f(cold.get_or_insert_with(Default::default))
-        })
-    }
-
-    /// Runs `f` on the cold state when it exists. The caller holds `prt->lock`.
-    pub(crate) fn peek_cold<R>(&self, f: impl FnOnce(&mut PortCold) -> R) -> Option<R> {
-        self.locked_cold(self.lock().is_locked(), |cold| cold.as_deref_mut().map(f))
-    }
-
-    /// `erts_prtsd_get(prt, ix)`: a port-specific data word, read without the port lock.
-    // Port of erts/emulator/beam/erl_port.h (erts_prtsd_get), OTP-29.1.1.
-    pub(crate) fn prtsd_get(&self, ix: usize) -> usize {
-        self.f_psd()
-            .get()
-            .map_or(0, |psd| psd.data[ix].load(Ordering::Acquire))
-    }
-
-    /// `erts_prtsd_set(prt, ix, data)`: the previous word. The caller holds `prt->lock`.
-    // Port of erts/emulator/beam/erl_port.h (erts_prtsd_set), OTP-29.1.1.
-    pub(crate) fn prtsd_set(&self, ix: usize, data: usize) -> usize {
-        if data == 0 && self.f_psd().get().is_none() {
-            return 0;
-        }
-        self.f_psd()
-            .get_or_init(|| Box::new(PortSpecificData::new()))
-            .data[ix]
-            .swap(data, Ordering::AcqRel)
-    }
-
     /// The busy message queue limits (`prt->bpq` limits): the defaults until set.
-    pub(crate) fn msgq_limits(&self) -> ext::MsgqLimits {
+    pub(crate) fn msgq_limits(&self) -> crate::port::io::driver_api::MsgqLimits {
         match self.bpq() {
-            Some(bpq) => ext::MsgqLimits {
+            Some(bpq) => crate::port::io::driver_api::MsgqLimits {
                 low: bpq.low.load(Ordering::Acquire),
                 high: bpq.high.load(Ordering::Acquire),
                 enabled: true,
             },
-            None => ext::MsgqLimits {
+            None => crate::port::io::driver_api::MsgqLimits {
                 enabled: false,
-                ..ext::MSGQ_LIMITS_DEFAULT
+                ..crate::port::io::driver_api::MSGQ_LIMITS_DEFAULT
             },
         }
     }
@@ -627,12 +581,14 @@ impl Port {
 /// Set in `Port::caller` while a callback has a caller (pid data 0 is a valid pid).
 const CALLER_SET: u64 = 1 << 63;
 
-/// Live port for a driver-side handle (`erts_drvport2port`).
-pub(crate) fn port_of(handle: DrvPortPtr) -> Option<PortRef> {
-    // erl_port.h (ERTS_ErlDrvPort2Port): the calling driver holds the port or a PDL
-    // while it uses this handle.
-    let port = Port::from_drv_port(handle)?;
-    port.is_valid().then(|| port.arc())
+/// The port of a driver-side handle, `None` (`ERTS_INVALID_ERL_DRV_PORT`) once a driver
+/// callback terminated it. The calling driver holds the port lock or its PDL, so the port
+/// stays allocated without a reference.
+// Port of erts/emulator/beam/erl_port.h (erts_drvport2port, erts_drvport2port_state),
+// OTP-29.1.1.
+pub(crate) fn erts_drvport2port(drvport: DrvPortPtr) -> Option<Port> {
+    let prt = Port::from_drv_port(drvport)?;
+    prt.is_valid().then_some(prt)
 }
 
 impl PortStruct {
@@ -679,12 +635,15 @@ impl PortStruct {
             driver,
             drv_data: AtomicUsize::new(0),
             os_pid: AtomicI64::new(-1),
+            // io.c (create_port): `prt->suspended = NULL`.
+            suspended: port_task::SuspendedProcs::default(),
+            linebuf: None,
             state: AtomicU32::new(0),
             control_flags: AtomicI32::new(0),
             pdl: AtomicUsize::new(0),
-            psd: OnceLock::new(),
+            psd: AtomicPtr::new(std::ptr::null_mut()),
             reds: AtomicI32::new(0),
-            cold: None,
+            async_open_port: std::ptr::null_mut(),
         }
     }
 }
@@ -714,27 +673,6 @@ impl Port {
         self.f_state().store(SFLG_INITIALIZING, Ordering::Release);
     }
 
-    /// Account driver output to the connected process while holding the port lock:
-    /// `prt->bytes_in` and the scheduler's `esdp->io.in`.
-    // Port of erts/emulator/beam/io.c (driver_output2, driver_output_binary, driver_outputv),
-    // OTP-29.1.1.
-    fn add_bytes_in(&self, count: usize) {
-        let total = self.f_bytes_in().load(Ordering::Relaxed);
-        self.f_bytes_in()
-            .store(total.wrapping_add(count as u64), Ordering::Relaxed);
-        crate::port::io::erts_io_bytes_in(count);
-    }
-
-    /// Account command data sent to the driver while holding the port lock:
-    /// `prt->bytes_out` and the scheduler's `esdp->io.out`.
-    // Port of erts/emulator/beam/io.c (call_driver_output, call_driver_outputv), OTP-29.1.1.
-    fn add_bytes_out(&self, count: usize) {
-        let total = self.f_bytes_out().load(Ordering::Relaxed);
-        self.f_bytes_out()
-            .store(total.wrapping_add(count as u64), Ordering::Relaxed);
-        crate::port::io::erts_io_bytes_out(count);
-    }
-
     /// `prt->bytes_in` as read by `port_info` under the port lock.
     pub fn bytes_in(&self) -> u64 {
         self.f_bytes_in().load(Ordering::Relaxed)
@@ -762,15 +700,6 @@ impl Port {
             .fetch_and(!SFLG_CHECK_FD_CLEANUP, Ordering::Relaxed);
     }
 
-    /// Consume the pending close acknowledgement before termination removes the port.
-    // Port of erts/emulator/beam/io.c (terminate_port), OTP-29.1.1.
-    pub fn take_send_closed(&self) -> bool {
-        self.f_state()
-            .fetch_and(!SFLG_SEND_CLOSED, Ordering::Relaxed)
-            & SFLG_SEND_CLOSED
-            != 0
-    }
-
     /// `internal_port_number(prt->common.id)`, as `#Port<0.N>` prints it.
     // Port of erts/emulator/beam/erl_node_container_utils.h:205 (internal_port_number),
     // OTP-29.1.1.
@@ -788,13 +717,6 @@ impl Port {
         *self.f_driver()
     }
 
-    /// Pointer to this port's `ErtsPortHead` prefix for `esdp->current_port`.
-    // Port of erts/emulator/beam/erl_process.h:705 (`ErtsSchedulerData_.current_port`), OTP-29.1.1.
-    #[inline(always)]
-    pub fn as_port_head(&self) -> *const arinsal_erts_process::ErtsPortHead {
-        self.as_ptr().cast_const().cast()
-    }
-
     /// Caller during a callback as pid data, zero otherwise (`prt->caller`).
     pub fn caller(&self) -> u64 {
         self.caller_data().unwrap_or(0)
@@ -806,7 +728,8 @@ impl Port {
         (caller & CALLER_SET != 0).then_some(caller & !CALLER_SET)
     }
 
-    fn set_caller(&self, caller: u64) {
+    /// `prt->caller = pid`.
+    pub(crate) fn set_caller(&self, caller: u64) {
         self.f_caller()
             .store(caller | CALLER_SET, Ordering::Release);
     }
@@ -890,14 +813,10 @@ impl Port {
         self.f_state().fetch_or(flags, Ordering::SeqCst)
     }
 
-    /// The tail of `create_port`: the port leaves `ERTS_PORT_SFLG_INITIALIZING` once it is in
-    /// the table, still locked by its creator, before the driver's `start` runs.
-    // Port of erts/emulator/beam/io.c:300, :349 and :452 (create_port), OTP-29.1.1.
-    pub(crate) fn create_port_state(&self) {
-        let mut state = SFLG_CONNECTED;
-        if self.has_port_specific_lock() {
-            state |= SFLG_PORT_SPECIFIC_LOCK;
-        }
+    /// `erts_atomic32_set_relb(&prt->state, state)`: `create_port` takes the port out of
+    /// `ERTS_PORT_SFLG_INITIALIZING` once it is in the table, still locked by its creator.
+    // Port of erts/emulator/beam/io.c:452 (create_port), OTP-29.1.1.
+    pub(crate) fn state_set_relb(&self, state: u32) {
         self.f_state().store(state, Ordering::Release);
     }
 
@@ -914,50 +833,6 @@ impl Port {
         }
     }
 
-    /// Port of io.c:542 (erts_open_driver, the `start` call under the port lock): `opts` is
-    /// the `SysDriverOpts*` handed to `(*driver->start)(port, name, opts)`.
-    pub fn start(&self, caller: u64, opts: *mut c_void) -> Result<(), StartError> {
-        let command = self.command_name();
-        let c_command = CString::new(command).map_err(|_| StartError::Badarg)?;
-        let mut command = c_command.into_bytes_with_nul();
-        let Some(start) = self.f_driver().callbacks.start else {
-            return Ok(());
-        };
-        self.set_caller(caller);
-        let data = raw::call_driver_start(start, self.handle(), &mut command, opts);
-        // erts saves errno right after `start` for ERL_DRV_ERROR_ERRNO.
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        self.clear_caller();
-        self.erts_port_handle_xports();
-        match data as isize {
-            -1 => Err(StartError::General),
-            -2 => Err(StartError::Errno(errno)),
-            -3 => Err(StartError::Badarg),
-            _ => {
-                self.f_drv_data().store(data as usize, Ordering::Release);
-                Ok(())
-            }
-        }
-    }
-
-    /// `port->drv_ptr->emergency_close((ErlDrvData) port->drv_data)` of
-    /// erts_emergency_close_ports, for a port that is alive or undead.
-    // Port of erts/emulator/beam/io.c:7785 (erts_emergency_close_ports), OTP-29.1.1.
-    pub(crate) fn emergency_close(&self) {
-        if self.f_state().load(Ordering::Relaxed) & SFLGS_INVALID_DRIVER_LOOKUP != 0 {
-            return;
-        }
-        if let Some(emergency_close) = self.f_driver().callbacks.emergency_close {
-            task::call1(emergency_close, self.data());
-        }
-    }
-
-    /// Clean up a port whose `start` failed before `kill_port` (io.c:747).
-    pub fn cleanup_failed_start(&self) {
-        crate::erl_process::timer::erts_cancel_port_timer(*self);
-        self.cleanup_io();
-    }
-
     /// `erts_link_tree_insert(&ERTS_P_LINKS(port), port_lnk)`: the port's half of its opener's
     /// link, under the port lock the opener holds.
     // Port of erts/emulator/beam/erl_bif_port.c:100 (erts_internal_open_port_2), OTP-29.1.1.
@@ -970,10 +845,10 @@ impl Port {
     /// `prt->linebuf = allocate_linebuf(size)` when the port has none; whether it was allocated.
     // Port of erts/emulator/beam/erl_bif_port.c:1136 (open_port), OTP-29.1.1.
     pub(crate) fn allocate_linebuf(&self, size: usize) -> bool {
-        self.with_cold(|cold| {
-            let absent = cold.linebuf.is_none();
+        self.locked_linebuf(self.lock().is_locked(), |linebuf| {
+            let absent = linebuf.is_none();
             if absent {
-                cold.linebuf = Some(LineBuf::new(size));
+                *linebuf = Some(LineBufPtr::allocate_linebuf(size));
             }
             absent
         })
@@ -987,146 +862,9 @@ impl Port {
     /// `sizeof(LineBuf) + prt->linebuf->ovsiz` when `{line, N}` is active, else 0.
     // Port of erts/emulator/beam/erl_bif_info.c:3840-3841 (erts_bld_port_info), OTP-29.1.1.
     pub(crate) fn linebuf_memory(&self) -> u64 {
-        self.peek_cold(|cold| cold.linebuf.as_ref().map_or(0, LineBuf::memory_bytes))
-            .unwrap_or(0)
-    }
-
-    /// Run `output` with the port lock held. The caller checked the port state
-    /// (port_sig_output / try_imm_drv_call); the callback runs unconditionally.
-    ///
-    /// Port of erts/emulator/beam/io.c:1468 (call_driver_output), OTP-29.1.1.
-    pub fn output(&self, data: &mut [u8], caller: u64) {
-        let size = data.len();
-        self.set_caller(caller);
-        self.call_output(data);
-        self.clear_caller();
-        self.add_bytes_out(size);
-    }
-
-    /// Hand `data` to the `output` callback of a port the caller has locked, with no calling
-    /// process.
-    // Port of erts/emulator/beam/io.c (erts_raw_port_command), OTP-29.1.1.
-    pub(crate) fn erts_raw_port_command(&self, data: &mut [u8]) {
-        self.clear_caller();
-        self.call_output(data);
-    }
-
-    /// `(*prt->drv_ptr->output)(prt->drv_data, data, size)`. `data` is followed by the one
-    /// guard byte the callback's buffer has.
-    pub(crate) fn call_output(&self, data: &mut [u8]) {
-        if let Some(output) = self.f_driver().callbacks.output {
-            raw::call_driver_output(output, self.data(), data);
-        }
-    }
-
-    /// Run `outputv` with the port lock held. The caller checked the port state
-    /// (port_sig_outputv / try_imm_drv_call); the callback runs unconditionally.
-    ///
-    /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv), OTP-29.1.1.
-    pub fn outputv(&self, ev: &mut ErlIOVec, caller: u64) {
-        let size = ev.size;
-        self.set_caller(caller);
-        self.call_outputv(ev);
-        self.clear_caller();
-        self.add_bytes_out(size);
-    }
-
-    /// `(*prt->drv_ptr->outputv)(prt->drv_data, ev)`.
-    pub(crate) fn call_outputv(&self, ev: &mut ErlIOVec) {
-        if let Some(outputv) = self.f_driver().callbacks.outputv {
-            raw::call_driver_outputv(outputv, self.data(), ev);
-        }
-    }
-
-    /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).
-    /// The caller holds the port lock and supplies the writable input buffer. `None` is `badarg`.
-    pub fn control(&self, command: u32, data: &mut [u8], caller: u64) -> Option<ControlReply> {
-        let control = self.f_driver().callbacks.control?;
-        let mut resp_buf = [0u8; ERL_ONHEAP_BINARY_LIMIT];
-        let pre: *mut c_char = resp_buf.as_mut_ptr().cast();
-        let mut rbuf = pre;
-        self.set_caller(caller);
-        let cres = raw::call_driver_control(
-            control,
-            self.data(),
-            command,
-            data,
-            &mut rbuf,
-            resp_buf.len(),
-        );
-        self.clear_caller();
-        if cres < 0 {
-            return None;
-        }
-        let size = cres as usize;
-        if rbuf.is_null() {
-            return Some(ControlReply::Nil);
-        }
-        // Port of io.c:4100 (write_port_control_result).
-        let reply = if self.control_flags() & PORT_CONTROL_FLAG_BINARY != 0 {
-            if rbuf == pre {
-                ControlReply::Binary(ControlBytes::from_slice(
-                    &resp_buf[..size.min(resp_buf.len())],
-                ))
-            } else {
-                ControlReply::DriverBinary(binary::take_binary(rbuf.cast()))
-            }
-        } else if rbuf == pre {
-            ControlReply::List(ControlBytes::from_slice(
-                &resp_buf[..size.min(resp_buf.len())],
-            ))
-        } else {
-            let bytes = mem::slice(rbuf.cast::<u8>(), size).to_vec();
-            binary::free(rbuf.cast());
-            ControlReply::List(bytes.into())
-        };
-        Some(reply)
-    }
-
-    /// Port of io.c:4460 (call_driver_call). The caller holds the port lock and runs
-    /// the driver callback epilogue. The argument and reply use external term format.
-    /// `None` is `badarg`.
-    pub fn call(&self, command: u32, data: &[u8], caller: u64) -> Option<Vec<u8>> {
-        let call = self.f_driver().callbacks.call?;
-        let mut input = data.to_vec();
-        let mut resp_buf = [0u8; 255];
-        let pre: *mut c_char = resp_buf.as_mut_ptr().cast();
-        let mut rbuf = pre;
-        let mut ret_flags: c_uint = 0;
-        self.set_caller(caller);
-        let cres = raw::call_driver_call(
-            call,
-            self.data(),
-            command,
-            &mut input,
-            &mut rbuf,
-            resp_buf.len(),
-            &mut ret_flags,
-        );
-        self.clear_caller();
-        let reply = if cres <= 0 || rbuf.is_null() {
-            None
-        } else if rbuf == pre {
-            Some(resp_buf[..(cres as usize).min(resp_buf.len())].to_vec())
-        } else {
-            Some(mem::slice(rbuf.cast::<u8>(), cres as usize).to_vec())
-        };
-        if rbuf != pre && !rbuf.is_null() && ret_flags & DRIVER_CALL_KEEP_BUFFER == 0 {
-            binary::free(rbuf.cast());
-        }
-        reply.filter(|bytes| bytes.first() == Some(&131))
-    }
-
-    /// Port of io.c:3725 (terminate_port): cancel the timer before the driver's stop callback.
-    pub fn stop(&self) {
-        if self.f_common().timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_NONE {
-            crate::erl_process::timer::erts_cancel_port_timer(*self);
-        }
-        debug_assert!(self.live());
-        if let Some(stop) = self.f_driver().callbacks.stop {
-            task::call1(stop, self.data());
-        }
-        self.erts_port_handle_xports();
+        self.locked_linebuf(self.lock().is_locked(), |linebuf| {
+            linebuf.as_ref().map_or(0, LineBufPtr::memory_bytes)
+        })
     }
 
     /// Whether this port has been counted by `handle_reap_ports`.
@@ -1154,22 +892,10 @@ impl Port {
         state & (SFLG_EXITING | SFLG_CLOSING) == 0
     }
 
-    /// Port of io.c:3653 (flush_port).
-    /// The driver can terminate the port recursively during the flush callback.
-    pub fn flush_port(&self) {
-        if let Some(flush) = self.f_driver().callbacks.flush {
-            crate::drv::task::call1(flush, self.data());
-        }
-        self.erts_port_handle_xports();
-        if self.live() && self.queue_len() == 0 {
-            crate::port::io::terminate_port(self);
-        }
-    }
-
     // Port of erts/emulator/beam/erl_port.h (erts_port_driver_callback_epilogue), OTP-29.1.1.
     fn driver_callback_epilogue(&self) -> i32 {
         let reds = if self.closing() && self.queue_len() == 0 {
-            crate::port::io::terminate_port(self);
+            crate::port::io::erts_terminate_port(self);
             CONTEXT_REDS / 50
         } else {
             0
@@ -1184,76 +910,7 @@ impl Port {
     pub(crate) fn fail_driver_unloaded(&self, handle: io::HandlePtr) {
         let _guard = self.guard();
         if self.live() && self.f_driver().handle() == Some(handle) {
-            self.failure(ExitReason::Atom("driver_unloaded".to_owned()), false);
+            self.driver_failure_atom(b"driver_unloaded");
         }
-    }
-
-    /// Port of io.c:6381 (driver_output2).
-    fn output2(&self, header: &[u8], data: Option<&[u8]>) -> c_int {
-        let state = self.f_state().load(Ordering::Acquire);
-        if state & SFLG_CLOSING != 0 {
-            // io.c:6394: a closing port delivers nothing.
-            return 0;
-        }
-        self.add_bytes_in(header.len() + data.map_or(0, <[u8]>::len));
-        if state & SFLG_DISTRIBUTION != 0 {
-            // io.c:6402 (`ERTS_PORT_SFLG_DISTRIBUTION`): erts_net_message with
-            // ERTS_PRTSD_DIST_ENTRY and ERTS_PRTSD_CONN_ID over the caller's buffer (`bin`
-            // NULL), `hbuf` itself when there is no `buf`.
-            let dep = self
-                .dist_entry()
-                .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
-            let buf = match data {
-                Some(buf) if !buf.is_empty() => buf,
-                _ => header,
-            };
-            crate::dist::ingest_port_data(&dep, self.dist_conn_id(), None, buf);
-            return 0;
-        }
-        let binary = state & SFLG_BINARY_IO != 0;
-        if state & SFLG_LINEBUF_IO != 0 {
-            // Port of io.c:3460 (deliver_linebuf_message).
-            let lines = self
-                .peek_cold(|cold| {
-                    cold.linebuf
-                        .as_mut()
-                        .map(|linebuf| linebuf.read(data.unwrap_or_default()))
-                })
-                .flatten()
-                .unwrap_or_default();
-            for (line, eol) in lines {
-                crate::port::io::deliver_data(self, header, Some(&line), binary, Some(eol));
-            }
-        } else {
-            crate::port::io::deliver_data(self, header, data, binary, None);
-        }
-        0
-    }
-
-    /// Port of io.c:7191 (driver_failure_term).
-    fn failure(&self, reason: ExitReason, eof: bool) -> c_int {
-        let state = self.f_state().load(Ordering::Acquire);
-        if eof && state & SFLG_LINEBUF_IO != 0 {
-            // Port of io.c:3478 (flush_linebuf_messages).
-            let lines = self
-                .peek_cold(|cold| cold.linebuf.as_mut().map(|linebuf| linebuf.flush()))
-                .flatten()
-                .unwrap_or_default();
-            let binary = state & SFLG_BINARY_IO != 0;
-            for (line, eol) in lines {
-                crate::port::io::deliver_data(self, &[], Some(&line), binary, Some(eol));
-            }
-        }
-        if state & SFLG_CLOSING != 0 {
-            // Port of io.c:7206: a closing port's failure ends its limbo.
-            crate::port::io::terminate_port(self);
-            return 0;
-        }
-        if eof && state & SFLG_SOFT_EOF != 0 {
-            crate::port::io::deliver_eof(self);
-        } else {
-            crate::port::io::exit(self, if eof { ExitReason::Normal } else { reason });
-        }
-        0
     }
 }

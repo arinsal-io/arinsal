@@ -113,7 +113,7 @@ fn match_traverse(
 pub(super) fn ets_hash(term: Term) -> u64 {
     if let Some(atom) = term.as_atom() {
         // Port of erl_db_hash.c (MAKE_HASH atom fast path), OTP-29.1.1.
-        return global_atoms().hvalue(atom).unwrap() >> 1;
+        return global_atoms().hvalue(atom) >> 1;
     }
     if term.as_small().is_some() {
         // Port of crates/term/src/internal_hash.rs:74-75 fast path, OTP-29.1.1.
@@ -2038,20 +2038,6 @@ impl HashStorage {
     }
 }
 
-impl HashStorage {
-    /// Release what deletion left: the fixed-deletion records and the remaining segments,
-    /// before the suffix is reused for `release.data`.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
-    pub(in crate::db) fn free_suffix(&mut self, counters: &FlxCtr) {
-        drop(self.fixdel.detach(counters));
-        let mut nslots = *self.nslots.get_mut();
-        while nslots > FIRST_SEGMENT {
-            self.segtab.remove_seg(nslots).dealloc(counters, false);
-            nslots -= EXT_SEGMENT;
-        }
-    }
-}
-
 /// Insert a preallocated row, returning the growth estimate only for `Lnew`.
 // Port of erts/emulator/beam/erl_db_hash.c (db_put_dbterm_hash), OTP-29.1.1.
 fn put_in_bucket(
@@ -2777,6 +2763,18 @@ pub(super) fn db_foreach_offheap_hash(tb: &TableReadGuard<'_>, func: &mut dyn Fn
         while let Some(node) = row {
             func(node.data.first_oh());
             row = node.prefix.next.as_deref();
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_free_empty_table_hash), OTP-29.1.1.
+pub(super) fn db_free_empty_table_hash(tb: &mut crate::db::TableWriteGuard<'_>) {
+    debug_assert_eq!(tb.hash().count_items_exclusive(&tb.common().counters), 0);
+    loop {
+        let mut reds = isize::MAX;
+        db_free_table_continue_hash(tb, &mut reds);
+        if reds >= 0 {
+            break;
         }
     }
 }

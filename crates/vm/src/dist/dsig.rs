@@ -100,8 +100,10 @@ pub(crate) struct ErtsDSigSendContext {
     /// `ctx->return_term`: a process-heap term, kept valid by disabling garbage collection
     /// while the send is parked.
     pub(crate) return_term: Term,
-    /// `ctx->dep`, kept referenced while the send is parked.
-    dep: Option<node_tables::DistEntryRef>,
+    /// `ctx->dep`, protected by the sending thread or the source term.
+    dep: Option<node_tables::DistEntryPtr>,
+    /// `ctx->deref_dep`: the exported context owns the entry for a named send or remote spawn.
+    deref_dep: bool,
     /// `ctx->connection_id`: the connection `erts_dsig_prepare` saw.
     pub(crate) connection_id: u32,
     phase: DsigSendPhase,
@@ -153,6 +155,7 @@ impl Default for ErtsDSigSendContext {
             ctl_heap: [0; 8],
             return_term: Term::NIL,
             dep: None,
+            deref_dep: false,
             connection_id: 0,
             phase: DsigSendPhase::Init,
             reds: 0,
@@ -185,7 +188,41 @@ impl ErtsDSigSendContext {
     /// `ctx->dep` when `ctx->deref_dep`: the entry the context keeps referenced.
     // Port of erts/emulator/beam/erl_node_tables.c (insert_offheap: IsSendCtxBinary), OTP-29.1.1.
     pub(crate) fn dist_entry(&self) -> Option<*mut node_tables::DistEntry> {
-        self.dep.as_ref().map(node_tables::DistEntryRef::as_ptr)
+        self.dep
+            .filter(|_| self.deref_dep)
+            .map(node_tables::DistEntryPtr::as_ptr)
+    }
+
+    /// Keep a named destination's entry alive over the send continuation.
+    // Port of erts/emulator/beam/bif.c (remote_send), OTP-29.1.1.
+    pub(crate) fn ref_dist_entry(&mut self) {
+        let dep = self
+            .dep
+            .as_deref()
+            .expect("a prepared context has its entry");
+        self.own_dist_entry(node_tables::DistEntryRef::from_live(dep));
+    }
+
+    /// Transfer the spawn request's existing entry reference to the continuation.
+    // Port of erts/emulator/beam/dist.c (erts_internal_dist_spawn_request_4), OTP-29.1.1.
+    pub(crate) fn own_dist_entry(&mut self, dep: node_tables::DistEntryRef) {
+        debug_assert_eq!(
+            self.dep.map(node_tables::DistEntryPtr::as_ptr),
+            Some(dep.as_ptr())
+        );
+        debug_assert!(!self.deref_dep);
+        self.deref_dep = true;
+        std::mem::forget(dep);
+    }
+}
+
+impl Drop for ErtsDSigSendContext {
+    // Port of erts/emulator/beam/dist.c (erts_dsend_context_dtor), OTP-29.1.1.
+    fn drop(&mut self) {
+        if self.deref_dep {
+            let dep = self.dep.expect("an owning context has its entry");
+            drop(node_tables::raw::dist_entry_from_raw(dep.as_ptr()));
+        }
     }
 }
 
@@ -209,7 +246,9 @@ impl ErtsDSigSendContext {
     /// `erts_kill_dist_connection(ctx->dep, ctx->connection_id)`.
     pub(crate) fn kill_connection(&self) {
         super::erts_kill_dist_connection(
-            self.dep.as_ref().expect("a prepared context has its entry"),
+            self.dep
+                .as_deref()
+                .expect("a prepared context has its entry"),
             self.connection_id,
         );
     }
@@ -231,7 +270,7 @@ fn dsig_from(sender: Option<Pid>) -> u64 {
 // Port of erts/emulator/beam/dist.c (erts_dsig_prepare), OTP-29.1.1.
 pub(crate) fn erts_dsig_prepare<'d>(
     ctx: &mut ErtsDSigSendContext,
-    dep: &'d node_tables::DistEntryRef,
+    dep: &'d node_tables::DistEntry,
     mut proc: Option<&mut crate::CP<'_>>,
     dspl: DspLock,
     no_suspend: bool,
@@ -275,7 +314,7 @@ pub(crate) fn erts_dsig_prepare<'d>(
         return (DsigPrep::WouldSuspend, None);
     }
     ctx.c_p = proc.is_some();
-    ctx.dep = Some(dep.clone());
+    ctx.dep = Some(node_tables::DistEntryPtr::from_entry(dep));
     ctx.connection_id = dep.connection_id();
     ctx.no_suspend = no_suspend;
     ctx.no_trap = no_trap;
@@ -569,7 +608,7 @@ fn dsig_send_phase_send(
 ) -> DsigSendRes {
     use arinsal_term::pflags::F_FRAGMENTED_SEND;
 
-    let dep = ctx.dep.clone().expect("a prepared context has its entry");
+    let dep = ctx.dep.expect("a prepared context has its entry");
     let entry = dep.rlock();
     if entry.state == node_tables::ConnState::Exiting
         || entry.state == node_tables::ConnState::Idle

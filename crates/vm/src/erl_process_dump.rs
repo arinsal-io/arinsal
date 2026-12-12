@@ -494,7 +494,7 @@ fn dump_element(to: &mut impl std::io::Write, x: u64) {
     } else if is_immed(x) {
         let t = raw::term(x);
         if let Some(atom) = t.as_atom() {
-            let name = arinsal_term::global_atoms().text(atom).unwrap_or_default();
+            let name = arinsal_term::global_atoms().text(atom);
             erts_print!(to, "A{:X}:", name.len());
             erts_printf_buf(to, name.as_bytes());
         } else if t.as_small().is_some() {

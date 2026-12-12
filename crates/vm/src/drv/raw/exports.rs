@@ -4,16 +4,16 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::task::fd_of;
-use crate::drv::{DrvFn1, ExitReason, erl_async, errno_id, mem, port_of, select};
-
-fn c_string(ptr: *const c_char) -> String {
-    mem::cstr(ptr).map_or_else(String::new, |text| text.to_string_lossy().into_owned())
-}
+use crate::drv::{DrvFn1, erl_async, erts_drvport2port, mem, select};
 
 export! {
     /// Port of erts/emulator/beam/io.c:6436 (driver_output), OTP-29.1.1.
     fn driver_output(port: *mut c_void, buf: *mut c_char, len: usize) -> c_int {
-        driver_output2(port, std::ptr::null_mut(), 0, buf, len)
+        let Some(port) = erts_drvport2port(port) else {
+            return -1;
+        };
+        let data = (!buf.is_null()).then(|| mem::slice(buf.cast::<u8>(), len));
+        port.driver_output(data)
     }
 
     /// Port of io.c:6381 (driver_output2).
@@ -24,63 +24,44 @@ export! {
         buf: *mut c_char,
         len: usize,
     ) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
         let data = (!buf.is_null()).then(|| mem::slice(buf.cast::<u8>(), len));
-        port.output2(mem::slice(hbuf.cast::<u8>(), hlen), data)
+        port.driver_output2(mem::slice(hbuf.cast::<u8>(), hlen), data)
     }
 
     /// Port of io.c:7252 (driver_failure).
     fn driver_failure(port: *mut c_void, code: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
-            return -1;
-        };
-        port.failure(ExitReason::Code(code), code == 0)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_failure(code))
     }
 
     /// Port of io.c:7257 (driver_failure_atom).
     fn driver_failure_atom(port: *mut c_void, string: *mut c_char) -> c_int {
-        let Some(port) = port_of(port) else {
-            return -1;
-        };
-        port.failure(ExitReason::Atom(c_string(string)), false)
+        erts_drvport2port(port).map_or(-1, |port| {
+            port.driver_failure_atom(mem::cstr(string).map_or(&[][..], std::ffi::CStr::to_bytes))
+        })
     }
 
     /// Port of io.c:7267 (driver_failure_posix).
     fn driver_failure_posix(port: *mut c_void, err: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
-            return -1;
-        };
-        port.failure(ExitReason::Atom(errno_id(err)), false)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_failure_posix(err))
     }
 
     /// Port of io.c:7272 (driver_failure_eof).
     fn driver_failure_eof(port: *mut c_void) -> c_int {
-        let Some(port) = port_of(port) else {
-            return -1;
-        };
-        port.failure(ExitReason::Normal, true)
+        erts_drvport2port(port).map_or(-1, |port| port.driver_failure_eof())
     }
 
-    /// Port of io.c:7230 (driver_exit): unlink the connected process, then fail.
+    /// Port of io.c:7230 (driver_exit).
     fn driver_exit(port: *mut c_void, err: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
-            return -1;
-        };
-        crate::port::io::unlink_connected(&port);
-        if err == 0 {
-            port.failure(ExitReason::Normal, false)
-        } else {
-            port.failure(ExitReason::Atom(errno_id(err)), false)
-        }
+        erts_drvport2port(port).map_or(-1, |port| port.driver_exit(err))
     }
 
     /// Port of io.c:5312 (set_port_control_flags).
     fn set_port_control_flags(port: *mut c_void, flags: c_int) {
-        if let Some(port) = port_of(port) {
-            port.f_control_flags()
-                .store(flags, std::sync::atomic::Ordering::Release);
+        if let Some(port) = erts_drvport2port(port) {
+            port.set_port_control_flags(flags);
         }
     }
 
@@ -137,34 +118,32 @@ export! {
 
     /// Port of erts/emulator/sys/common/erl_check_io.c:988 (driver_select), OTP-29.1.1.
     fn driver_select(port: *mut c_void, event: *mut c_void, mode: c_int, on: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
-        select::driver_select(*port, fd_of(event), mode, on != 0)
+        select::driver_select(port, fd_of(event), mode, on != 0)
     }
 
     /// Port of io.c:6900 (driver_set_timer). A driver without `timeout` gets the default
     /// no-op callback of io.c:7535, so this never fails for a valid port.
     fn driver_set_timer(port: *mut c_void, time: c_ulong) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
-        crate::port::io::driver_set_timer(&port, time);
-        0
+        crate::port::io::driver_set_timer(&port, time)
     }
 
     /// Port of io.c:6919 (driver_cancel_timer).
     fn driver_cancel_timer(port: *mut c_void) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
-        crate::port::io::driver_cancel_timer(&port);
-        0
+        crate::port::io::driver_cancel_timer(&port)
     }
 
     /// Port of io.c:6930 (driver_read_timer).
     fn driver_read_timer(port: *mut c_void, time_left: *mut c_ulong) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
         if let Some(out) = mem::deref_mut(time_left) {
@@ -175,7 +154,7 @@ export! {
 
     /// Port of erl_port_task.c:1282 (erl_drv_consume_timeslice).
     fn erl_drv_consume_timeslice(port: *mut c_void, percent: c_int) -> c_int {
-        let Some(port) = port_of(port) else {
+        let Some(port) = erts_drvport2port(port) else {
             return -1;
         };
         c_int::from(port.consume_timeslice(percent))
@@ -184,7 +163,7 @@ export! {
     /// Port of erl_async.c:518 (driver_async_port_key): `internal_port_data` of the id
     /// spreads ports over the async queues.
     fn driver_async_port_key(port: *mut c_void) -> c_uint {
-        port_of(port).map_or(0, |port| erl_async::driver_async_port_key(*port))
+        erts_drvport2port(port).map_or(0, erl_async::driver_async_port_key)
     }
 
     /// Port of erl_async.c:541 (driver_async).
@@ -195,9 +174,9 @@ export! {
         async_data: *mut c_void,
         async_free: Option<DrvFn1>,
     ) -> c_long {
-        let (Some(port), Some(invoke)) = (port_of(port), async_invoke) else {
+        let (Some(port), Some(invoke)) = (erts_drvport2port(port), async_invoke) else {
             return -1;
         };
-        erl_async::driver_async(*port, mem::deref_mut(key), invoke, async_data, async_free)
+        erl_async::driver_async(port, mem::deref_mut(key), invoke, async_data, async_free)
     }
 }

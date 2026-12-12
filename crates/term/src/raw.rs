@@ -681,28 +681,30 @@ impl Phash2TrapBuf {
     }
 }
 
-/// Load an entry from a published index slot as `erts_index_lookup` does.
+/// `t->seg_table[ix>>INDEX_PAGE_SHIFT][ix&INDEX_PAGE_MASK]`: the entry of a published index.
 ///
-/// The caller checks the table's published entry count first. The index table publishes a page
-/// and its entry pointer before increasing that count with release ordering, so both atomic words
-/// are initialized and nonzero for every accepted index.
+/// The caller checks the table's published entry count first (or holds an atom of a live term).
+/// `index_put_entry` stores the page and the slot before it increases that count with release
+/// ordering, so both pointers are initialized for every accepted index.
 // Port of erts/emulator/beam/index.h:79 (erts_index_lookup), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn index_lookup_published<'a, E>(
-    seg_table: *const std::sync::atomic::AtomicUsize,
-    index: usize,
-    page_shift: usize,
+    seg_table: *mut *mut *mut crate::index_table::IndexSlot,
+    ix: usize,
 ) -> &'a E {
-    // SAFETY: the published index is within the live segment table.
-    let page = unsafe { &*seg_table.wrapping_add(index >> page_shift) }.load(Ordering::Acquire);
-    // SAFETY: a published entry count implies the page and slot were initialized first.
-    let slot = unsafe {
-        &*(page as *const std::sync::atomic::AtomicUsize)
-            .wrapping_add(index & ((1 << page_shift) - 1))
-    };
-    let entry = slot.load(Ordering::Acquire) as *const E;
-    // SAFETY: the append-only table keeps the published non-null entry live for the borrow.
-    unsafe { &*entry }
+    use crate::index_table::{INDEX_PAGE_MASK, INDEX_PAGE_SHIFT};
+    use std::sync::atomic::AtomicPtr;
+    // SAFETY: a published index is below `limit`, so its page pointer lies in the live
+    // `seg_table` vector; the writer stores it atomically before publishing the index.
+    let page = unsafe { AtomicPtr::from_ptr(seg_table.wrapping_add(ix >> INDEX_PAGE_SHIFT)) }
+        .load(Ordering::Acquire);
+    // SAFETY: a published index implies its page and slot were stored first; the slot is
+    // written atomically by `index_put_entry` only.
+    let slot = unsafe { AtomicPtr::from_ptr(page.wrapping_add(ix & INDEX_PAGE_MASK)) }
+        .load(Ordering::Acquire);
+    // SAFETY: the slot is the leading `IndexSlot` of an entry `E`; the append-only table keeps
+    // a published entry live for the borrow.
+    unsafe { &*slot.cast::<E>() }
 }
 
 static COPY_LITERAL_AREA: std::sync::atomic::AtomicPtr<crate::ErtsLiteralArea> =
@@ -763,7 +765,11 @@ pub(crate) fn copy_literal_area() -> (usize, usize) {
 // reference calls stay unsafe: they act on a `DistEntry` reference the caller must hold.
 unsafe extern "Rust" {
     #[link_name = "erts_start_timer_callback"]
-    safe fn start_timer_callback_ffi(timeout_ms: u64, callback: fn(usize), arg: usize);
+    safe fn start_timer_callback_ffi(
+        timeout_ms: u64,
+        callback: fn(*mut core::ffi::c_void),
+        arg: *mut core::ffi::c_void,
+    );
     #[link_name = "erts_find_or_insert_dist_entry"]
     safe fn find_or_insert_dist_entry_ffi(sysname: u64) -> NonNull<crate::DistEntryHead>;
     #[link_name = "erts_deref_dist_entry"]
@@ -775,7 +781,7 @@ unsafe extern "Rust" {
 // Signatures of the declarations above, checked against the same alias at each definition so
 // a mismatch fails the build instead of linking a wrong Rust ABI.
 /// Signature of `erts_start_timer_callback`.
-pub type ErtsStartTimerCallbackFn = fn(u64, fn(usize), usize);
+pub type ErtsStartTimerCallbackFn = fn(u64, fn(*mut core::ffi::c_void), *mut core::ffi::c_void);
 /// Signature of `erts_find_or_insert_dist_entry`.
 pub type ErtsFindOrInsertDistEntryFn = fn(u64) -> NonNull<crate::DistEntryHead>;
 /// Signature of `erts_deref_dist_entry`.
@@ -789,7 +795,11 @@ const _: ErtsDerefDistEntryFn = deref_dist_entry_ffi;
 const _: ErtsRefDistEntryFn = ref_dist_entry_ffi;
 
 /// Start the erts timer callback for a node-table entry.
-pub(crate) fn start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
+pub(crate) fn start_timer_callback(
+    timeout_ms: u64,
+    callback: fn(*mut core::ffi::c_void),
+    arg: *mut core::ffi::c_void,
+) {
     start_timer_callback_ffi(timeout_ms, callback, arg)
 }
 

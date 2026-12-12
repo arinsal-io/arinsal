@@ -14,7 +14,6 @@ use arinsal_vm::nif_test_support::{
 };
 use similar_asserts::assert_eq;
 use std::ptr::NonNull;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// The fix_alloc types the tests free through one queue, each with its payload size.
@@ -33,12 +32,7 @@ fn fix_used_on_1() -> Vec<usize> {
 
 /// Run `free` on scheduler `ix` and wait for it, from a job of another scheduler.
 fn free_on(ix: usize, free: impl FnOnce() + Send + 'static) {
-    let (done, freed) = mpsc::channel();
-    arinsal_drv::misc_aux_work::schedule_owned(ix, move || {
-        free();
-        done.send(()).unwrap();
-    });
-    freed.recv_timeout(Duration::from_secs(60)).unwrap();
+    run_on_scheduler(ix, free);
 }
 
 /// Wait until scheduler 1's fix lists are back to `used`: its delayed-dealloc aux work handled
@@ -140,20 +134,12 @@ fn concurrent_producers_lose_nothing() {
         }
     };
     let mut batches = batches.into_iter();
-    let mut done = Vec::new();
-    for ix in 2..=4 {
-        let (sent, finished) = mpsc::channel();
-        let free = free_all(batches.next().unwrap());
-        arinsal_drv::misc_aux_work::schedule_owned(ix, move || {
-            free();
-            sent.send(()).unwrap();
-        });
-        done.push(finished);
-    }
-    let unmanaged = std::thread::spawn(free_all(batches.next().unwrap()));
-    for finished in done {
-        finished.recv_timeout(Duration::from_secs(60)).unwrap();
-    }
-    unmanaged.join().unwrap();
+    std::thread::scope(|scope| {
+        for ix in 2..=4 {
+            let free = free_all(batches.next().unwrap());
+            scope.spawn(move || run_on_scheduler(ix, free));
+        }
+        scope.spawn(free_all(batches.next().unwrap()));
+    });
     wait_for_fix_used_on_1(&used);
 }

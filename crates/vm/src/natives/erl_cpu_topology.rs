@@ -553,7 +553,7 @@ fn get_cpu_topology_term(
 /// the internal form, `THE_NON_VALUE` for any other `which`.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1619 (erts_get_cpu_topology_term), OTP-29.1.1.
 pub(crate) fn erts_get_cpu_topology_term(p: &mut crate::CP<'_>, which: Term) -> Term {
-    let type_ = match which.as_atom().and_then(|atom| global_atoms().text(atom)) {
+    let type_ = match which.as_atom().map(|atom| global_atoms().text(atom)) {
         Some("used") => ErtsGetCpuTopology::Used,
         Some("detected") => ErtsGetCpuTopology::Detected,
         Some("defined") => ErtsGetCpuTopology::Defined,

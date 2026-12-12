@@ -195,13 +195,15 @@ fn catch_tags_are_counted_on_the_scheduled_process() {
         panic!("expected the waiting child's pid, got {child:?}");
     };
     let pid = crate::erl_process::Pid::new(id, serial);
-    let scheduler = crate::erl_process::erts_scheduler();
     let catches = || {
         // The test thread is unmanaged: it delays thread progress around erts_proc_lookup_raw.
+        // MAIN excludes a scheduler running the child while it is read.
         let _delay = crate::erts_thr_progress_unmanaged_delay();
-        scheduler
-            .inspect_waiting(pid, |process| process.heap.abi.catches)
-            .expect("the child is waiting on receive")
+        crate::erl_process::proc_tab_lookup_raw(pid, |process| {
+            let _main = process.lock_main();
+            process.heap.abi.catches
+        })
+        .expect("the child is alive")
     };
     assert_eq!(catches(), 1);
     let result = vm

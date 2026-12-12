@@ -183,9 +183,8 @@ fn pending_purge_lambda(
     fun: Term,
     arity: u32,
 ) -> usize {
-    if let Some(name) = arinsal_term::global_atoms().text(module)
-        && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(p, name)
-    {
+    let name = arinsal_term::global_atoms().text(module);
+    if crate::natives::code::erts_purge_state().suspend_on_pending_lambda(p, name) {
         // Port of erts/emulator/beam/beam_bif_load.c:2004 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
         crate::bif_traps::vbump_all_reds(p);
     }

@@ -9,7 +9,7 @@ use crate::message::{ErtsMessageRef as Sig, OwnedSignal, SignalHost};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
-use arinsal_thr_progress::raw::{ErtsThrPrgrLaterOp, LaterOpArgs};
+use arinsal_thr_progress::raw::ErtsThrPrgrLaterOp;
 use std::cell::UnsafeCell;
 use std::mem::{MaybeUninit, align_of, size_of};
 use std::ops::{Deref, DerefMut};
@@ -303,7 +303,10 @@ impl BufferArraySlot {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_queue_flush_and_deinstall_buffers,
     // schedule_sigq_buffer_array_refc_dec), OTP-29.1.1.
-    pub fn deinstall_locked(&self, drain: impl FnOnce(&SignalBuffers)) -> Option<LaterOpArgs> {
+    pub fn deinstall_locked(
+        &self,
+        drain: impl FnOnce(&SignalBuffers),
+    ) -> Option<DeinstalledSignalBuffers> {
         let buffers = NonNull::new(array_at(self.0.load(Ordering::Acquire)))?;
         // SAFETY: MSGQ excludes another removal and serializes stats access. The slot owns
         // the array until it hands that reference to the embedded later operation.
@@ -312,13 +315,37 @@ impl BufferArraySlot {
         unsafe { (*array.tail.stats.get()).alive = 0 };
         drain(array);
         self.0.store(0, Ordering::SeqCst);
-        Some(LaterOpArgs {
-            func: release_array,
-            data: buffers.as_ptr().cast(),
-            lop: array.tail.free_item.get(),
-            size: size_of::<SignalBuffers>(),
-        })
+        Some(DeinstalledSignalBuffers(buffers))
     }
+}
+
+/// The installed reference to a detached `ErtsSignalInQueueBufferArray`.
+#[must_use]
+pub struct DeinstalledSignalBuffers(NonNull<SignalBuffers>);
+
+impl DeinstalledSignalBuffers {
+    /// Transfer the installed reference to the scheduler that will enqueue its later op.
+    pub fn into_raw(self) -> NonNull<SignalBuffers> {
+        self.0
+    }
+}
+
+/// Queue the unget operation using the detached buffer array's own later-op link.
+///
+/// # Safety
+/// `arg` must hold the installed reference returned by deinstallation, transferred once to a
+/// normal scheduler. No other thread may queue the array's embedded later op.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (schedule_sigq_buffer_array_refc_dec), OTP-29.1.1.
+pub unsafe fn schedule_sigq_buffer_array_refc_dec(arg: *mut std::ffi::c_void) {
+    let buffers = arg.cast::<SignalBuffers>();
+    // SAFETY: the installed reference keeps the array live, and this is its sole cleanup.
+    let free_item = unsafe { (*buffers).tail.free_item.get() };
+    crate::monitor_link::raw::erts_schedule_thr_prgr_later_cleanup_op(
+        sigq_buffer_array_refc_dec,
+        buffers.cast(),
+        free_item,
+        size_of::<SignalBuffers>(),
+    );
 }
 
 /// `(ErtsSignalInQueueBufferArray *) erts_atomic_read_*(&p->sig_inq_buffers)`: the array an
@@ -331,13 +358,13 @@ struct DirtyBufferReader(*mut SignalBuffers);
 
 impl Drop for DirtyBufferReader {
     fn drop(&mut self) {
-        release_array(self.0.cast());
+        sigq_buffer_array_refc_dec(self.0.cast());
     }
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_queue_unget_buffers) and
 // erl_proc_sig_queue.c (sigq_buffer_array_refc_dec), OTP-29.1.1.
-fn release_array(data: *mut ()) {
+fn sigq_buffer_array_refc_dec(data: *mut ()) {
     let buffers = data.cast::<SignalBuffers>();
     // SAFETY: the caller owns one reference to this live array.
     let last = unsafe { (*buffers).tail.dirty_refc.fetch_sub(1, Ordering::AcqRel) == 1 };

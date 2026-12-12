@@ -956,7 +956,7 @@ pub(crate) fn erts_proc_sig_new_unlink_id(mut uniq: Option<&mut i64>) -> u64 {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1627-1841 (send_gen_exit_signal), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
 fn send_gen_exit_signal(
-    mut sender: Option<&mut crate::CP<'_>>,
+    sender: Option<crate::ProcPtr>,
     from_tag: Term,
     from: Term,
     from_type: Term,
@@ -1007,9 +1007,9 @@ fn send_gen_exit_signal(
         0
     };
 
-    let seq_trace = sender.is_some() && has_token;
-    if seq_trace && let Some(c_p) = sender.as_deref_mut() {
-        crate::seq_trace::update_serial(c_p.as_ptr());
+    let seq_tracer = sender.filter(|_| has_token && from.is_pid());
+    if let Some(c_p) = seq_tracer {
+        crate::seq_trace::update_serial(c_p.as_non_null().as_ptr());
     }
 
     let from_words = if from.is_immed() {
@@ -1112,14 +1112,14 @@ fn send_gen_exit_signal(
         _ => {}
     }
 
-    if seq_trace && let Some(c_p) = sender.as_deref() {
+    if let Some(c_p) = seq_tracer {
         crate::seq_trace::do_seq_trace_output(c_p.process(), pid, to, s_token, s_message);
     }
 
     // erl_proc_sig_queue.c:1833-1840: ensure we're ordered relative to the sender process if
     // one exists, and not `from` as it may be a name instead of a pid. A signal whose order
     // key is not a pid or port (a monitored `{Name, Node}`) flushes the signal buffers.
-    let sender_ref = sender.as_deref().map(|c_p| c_p.process());
+    let sender_ref = sender.as_ref().map(crate::ProcPtr::process);
     let order_by = sender_ref.map_or(from, |c_p| c_p.pid().into());
     let force_flush = !matches!(
         order_by.classify(),
@@ -1132,7 +1132,7 @@ fn send_gen_exit_signal(
 /// Send an `ERTS_SIG_Q_OP_EXIT` signal from `from` to `to` (internal pid or alias ref).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2515-2538 (erts_proc_sig_send_exit), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_exit(
-    sender: Option<&mut crate::CP<'_>>,
+    sender: Option<crate::ProcPtr>,
     from: Term,
     to: Term,
     reason: Term,
@@ -1140,11 +1140,7 @@ pub(crate) fn erts_proc_sig_send_exit(
     normal_kills: bool,
     prio: bool,
 ) {
-    debug_assert!(
-        sender
-            .as_deref()
-            .is_none_or(|c_p| Term::from(c_p.pid()) == from)
-    );
+    debug_assert!(sender.is_none_or(|c_p| c_p.id() == from));
     let (from_tag, from_type) = if from.is_immed() {
         debug_assert!(from.is_pid() || from.is_port());
         let from_type = if from.is_port() {
@@ -1281,7 +1277,7 @@ pub(crate) fn erts_proc_sig_send_link_exit_to(
         Term::atom(arinsal_term::atoms::PROCESS)
     };
     send_gen_exit_signal(
-        sender,
+        sender.map(|c_p| c_p.proc_ptr()),
         from,
         from,
         from_type,
@@ -1407,7 +1403,7 @@ pub(crate) fn erts_proc_sig_send_monitor_down(
         arinsal_term::raw::Uninit::from(&mut scratch[..]).tuple2_at(Term::atom(name), node)
     });
     send_gen_exit_signal(
-        sender,
+        sender.map(|c_p| c_p.proc_ptr()),
         from,
         monitored,
         from_type,

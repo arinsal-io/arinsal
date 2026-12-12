@@ -10,6 +10,7 @@ use arinsal_vm as _;
 pub mod erl_drv_thread;
 mod erl_errno_str;
 pub mod erl_io_queue;
+pub mod erl_unix_sys_ddll;
 pub mod io;
 pub mod misc_aux_work;
 pub mod thr_queue;

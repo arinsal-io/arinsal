@@ -170,7 +170,7 @@ pub(super) const TIME_RBT_NOT_IN_TABLE: usize = usize::MAX;
 #[repr(C)]
 #[derive(Clone, Copy)]
 union TimerData {
-    arg: usize,
+    arg: *mut std::ffi::c_void,
     next: *mut (),
 }
 
@@ -203,7 +203,9 @@ impl TimerHead {
         Self {
             roflgs: Cell::new(0),
             refc: AtomicU32::new(0),
-            u: UnsafeCell::new(TimerData { arg: 0 }),
+            u: UnsafeCell::new(TimerData {
+                arg: std::ptr::null_mut(),
+            }),
             receiver: Cell::new(TimerReceiver {
                 proc_: std::ptr::null_mut(),
             }),
@@ -276,14 +278,14 @@ impl TimerHead {
             .expect("timer name is an atom")
     }
 
-    fn callback(&self) -> (TimerCallback, usize) {
+    fn callback(&self) -> (TimerCallback, *mut std::ffi::c_void) {
         debug_assert!(self.has(ERTS_TMR_ROFLG_CALLBACK));
         // SAFETY: `ERTS_TMR_ROFLG_CALLBACK` names the `callback` member and `u.arg`; a
         // callback timer is never queued, so `u` still holds its argument.
         unsafe { (self.receiver.get().callback, (*self.u.get()).arg) }
     }
 
-    pub(super) fn set_arg(&self, arg: usize) {
+    pub(super) fn set_arg(&self, arg: *mut std::ffi::c_void) {
         // SAFETY: written only while the timer is unpublished.
         unsafe { *self.u.get() = TimerData { arg } };
     }
@@ -320,6 +322,44 @@ impl TimerHead {
         // linked. A timer's non-queue `u` member is never read or written during that interval.
         unsafe { AtomicPtr::from_ptr(self.u.get().cast::<*mut ()>()) }
     }
+}
+
+/// `ErtsStartCallbackTimerRequest`: a callback timer that a thread without a normal scheduler
+/// asks scheduler 1 to create.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsStartCallbackTimerRequest), OTP-29.1.1.
+#[repr(C)]
+pub(super) struct ErtsStartCallbackTimerRequest {
+    pub(super) twt: bool,
+    pub(super) timeout_pos: u64,
+    pub(super) callback: TimerCallback,
+    pub(super) arg: *mut std::ffi::c_void,
+}
+
+/// `erts_alloc(ERTS_ALC_T_TIMER_REQUEST)` of the request, then
+/// `erts_schedule_misc_aux_work(1, scheduled_start_callback_timer, sctr)`.
+// Port of erts/emulator/beam/erl_hl_timer.c (erts_start_timer_callback), OTP-29.1.1.
+pub(super) fn schedule_start_callback_timer(request: ErtsStartCallbackTimerRequest) {
+    let sctr = arinsal_alloc::typed::erts_alloc(
+        ErtsAlcType::TIMER_REQUEST,
+        size_of::<ErtsStartCallbackTimerRequest>(),
+    )
+    .cast::<ErtsStartCallbackTimerRequest>();
+    // SAFETY: erts_alloc returned an unshared block sized and word-aligned for the request.
+    unsafe { sctr.as_ptr().write(request) };
+    // SAFETY: `scheduled_start_callback_timer` takes this request and frees it once.
+    unsafe {
+        crate::erts_schedule_misc_aux_work(1, scheduled_start_callback_timer, sctr.as_ptr().cast())
+    };
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (scheduled_start_callback_timer), OTP-29.1.1.
+unsafe fn scheduled_start_callback_timer(vsctr: *mut std::ffi::c_void) {
+    let sctr = NonNull::new(vsctr.cast::<ErtsStartCallbackTimerRequest>())
+        .expect("a scheduled callback timer request");
+    // SAFETY: `schedule_start_callback_timer` wrote the request and hands it to this one call.
+    let request = unsafe { sctr.as_ptr().read() };
+    super::scheduled_start_callback_timer(request);
+    arinsal_alloc::typed::erts_free(ErtsAlcType::TIMER_REQUEST, sctr.cast());
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (hlt_service_timeout), OTP-29.1.1.
@@ -652,7 +692,7 @@ impl TimerPtr {
         callback(arg);
     }
 
-    pub(super) fn callback(self) -> (TimerCallback, usize) {
+    pub(super) fn callback(self) -> (TimerCallback, *mut std::ffi::c_void) {
         self.get().callback()
     }
 

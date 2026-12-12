@@ -338,6 +338,12 @@ run() ->
         {debugger_event, Session, {breakpoint, Worker, {erl_debugger_active_fixture, hit, 2}, Line, Resume}} ->
             true = erlang:suspend_process(Worker),
             Frames = erl_debugger:stack_frames(Worker, 10),
+            lists:foreach(fun({No, _, #{slots := Slots}}) ->
+                Slots = [erl_debugger:peek_stack_frame_slot(Worker, No, I, 10)
+                         || I <- lists:seq(0, length(Slots) - 1)],
+                undefined = erl_debugger:peek_stack_frame_slot(Worker, No, length(Slots), 10)
+            end, Frames),
+            undefined = erl_debugger:peek_stack_frame_slot(Worker, length(Frames), 0, 10),
             XCount = erl_debugger:xregs_count(Worker),
             X0 = erl_debugger:peek_xreg(Worker, 0, 10),
             X0Wide = erl_debugger:peek_xreg(Worker, 4294967296, 10),

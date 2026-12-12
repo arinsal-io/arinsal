@@ -3,44 +3,68 @@
 //! Port of erts/emulator/beam/hash.c (the bucket array and chain links as raw memory),
 //! OTP-29.1.1.
 
-use super::{HashBucket, HashValue};
-use crate::typed::{AllocBlock, ErtsAlcType};
+use std::ffi::c_void;
+use std::ptr::NonNull;
 
-/// The chain head `h->bucket[ix]` of the bucket array at `bucket`.
+use super::{Hash, HashBucket, HashValue};
+use crate::typed::{ErtsAlcType, erts_alloc, erts_free};
+
+// SAFETY: a `Hash` owns its bucket vector (`HashBucket **bucket`), as the C struct does. Shared
+// access only reads it (`hash_get`, `hash_foreach`); `rehash`, `hash_put` and `hash_erase` take
+// `&mut Hash`, which the owner hands out under the table's write lock.
+unsafe impl<F: Send> Send for Hash<F> {}
+// SAFETY: as for `Send`: readers through `&Hash` never write the vector or a chain link.
+unsafe impl<F: Sync> Sync for Hash<F> {}
+
+/// The chain head `h->bucket[ix]`.
 #[inline(always)]
-pub(super) fn head(bucket: usize, ix: usize) -> *mut HashBucket {
-    // SAFETY: `bucket` is a live array of at least `ix + 1` `HashBucket *`, replaced only by
+pub(super) fn head(bucket: *mut *mut HashBucket, ix: usize) -> *mut HashBucket {
+    // SAFETY: `bucket` is a live vector of at least `ix + 1` `HashBucket *`, replaced only by
     // `rehash` under the write lock, and this is reached only through a guard of that lock.
-    unsafe { (bucket as *const *mut HashBucket).add(ix).read() }
+    unsafe { bucket.add(ix).read() }
 }
 
 /// Link `b` as the chain head at `ix`; the caller holds the write lock.
-pub(super) fn set_head(bucket: usize, ix: usize, b: *mut HashBucket) {
-    // SAFETY: as `head`; the caller is the write guard.
-    unsafe { (bucket as *mut *mut HashBucket).add(ix).write(b) }
+pub(super) fn set_head(bucket: *mut *mut HashBucket, ix: usize, b: *mut HashBucket) {
+    // SAFETY: as `head`; the caller is the write guard, or `hash_init`/`rehash` zeroing a
+    // vector `meta_alloc` just returned that nothing else references yet.
+    unsafe { bucket.add(ix).write(b) }
 }
 
-/// `erts_free` of a block `alloc_zeroed` returned.
-pub fn free_words(ty: ErtsAlcType, addr: usize, words: usize) {
-    let ptr = std::ptr::NonNull::new(addr as *mut u8).expect("live block address");
-    // SAFETY: `addr` and `words` describe a block `alloc_zeroed` made with type `ty` and nothing
-    // else owns or reads it: the caller holds the write lock that guards every reader of bucket
-    // arrays.
-    drop(unsafe { AllocBlock::from_raw(ptr, ty, words) });
+/// `memzero(bucket, slots * sizeof(HashBucket *))` of a vector `meta_alloc` just returned.
+// Port of hash.c (hash_init, rehash), OTP-29.1.1.
+pub(super) fn memzero(bucket: *mut *mut HashBucket, slots: usize) {
+    for ix in 0..slots {
+        set_head(bucket, ix, std::ptr::null_mut());
+    }
 }
 
-// Port of erts/emulator/beam/erl_errno_str.c (errno_meta_alloc), OTP-29.1.1.
-pub(super) fn alloc_buckets(_ty: ErtsAlcType, words: usize) -> usize {
-    // SAFETY: calloc initializes a suitably aligned array of `words` bucket heads.
-    let array = unsafe { libc::calloc(words, size_of::<usize>()) };
+/// `HMALLOC_FUN` `erts_alloc`.
+// Port of erts/emulator/beam/atom.c (init_atom_table: `f.meta_alloc = erts_alloc`), OTP-29.1.1.
+pub(super) fn hash_erts_alloc(ty: ErtsAlcType, size: usize) -> *mut c_void {
+    erts_alloc(ty, size).as_ptr().cast()
+}
+
+/// `HMFREE_FUN` `erts_free`.
+// Port of erts/emulator/beam/atom.c (init_atom_table: `f.meta_free = erts_free`), OTP-29.1.1.
+pub(super) fn hash_erts_free(ty: ErtsAlcType, ptr: *mut c_void) {
+    erts_free(ty, NonNull::new(ptr.cast()).expect("a live bucket vector"));
+}
+
+// Port of erts/emulator/beam/erl_errno_str.c (errno_meta_alloc, alloc: `malloc` when
+// `used_before_init`), OTP-29.1.1.
+pub(super) fn alloc_buckets(_ty: ErtsAlcType, size: usize) -> *mut c_void {
+    // SAFETY: malloc has no precondition; the result is checked below.
+    let array = unsafe { libc::malloc(size) };
     assert!(!array.is_null(), "allocate errno hash buckets");
-    array as usize
+    array
 }
 
-// Port of erts/emulator/beam/erl_errno_str.c (errno_meta_free), OTP-29.1.1.
-pub(super) fn free_buckets(_ty: ErtsAlcType, addr: usize, _words: usize) {
+// Port of erts/emulator/beam/erl_errno_str.c (errno_meta_free, dealloc: `free` when
+// `used_before_init`), OTP-29.1.1.
+pub(super) fn free_buckets(_ty: ErtsAlcType, ptr: *mut c_void) {
     // SAFETY: the hash owns the old bucket allocation from alloc_buckets.
-    unsafe { libc::free(addr as *mut libc::c_void) };
+    unsafe { libc::free(ptr) };
 }
 
 /// The entry whose first field is the linked bucket `b`.

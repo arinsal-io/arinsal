@@ -1234,7 +1234,7 @@ impl<T> StaticRwMtx<T> {
 
 /// `static Hash *tracer_hash` (`None` is `NULL`) under `static erts_rwmtx_t tracer_mtx`.
 // Port of erts/emulator/beam/erl_trace.c (tracer_hash, tracer_mtx), OTP-29.1.1.
-static TRACER: StaticRwMtx<Option<Hash>> = StaticRwMtx::new(None);
+static TRACER: StaticRwMtx<Option<Hash<TracerHashFunctions>>> = StaticRwMtx::new(None);
 
 /// `erts_rwmtx_init_opt(&tracer_mtx, ...)`.
 // Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.
@@ -1251,12 +1251,10 @@ pub(super) fn tracer_hash_get(module: Atom) -> Option<TracerNifRef> {
     let delay = crate::erts_thr_progress_unmanaged_delay();
     let tmpl = TracerTmpl { module, load: None };
     TRACER.with_read(|hash| {
-        hash.as_ref()?
-            .get(&TracerHashFunctions, &tmpl)
-            .map(|entry| TracerNifRef {
-                tnif: NonNull::from(entry),
-                _delay: delay,
-            })
+        hash.as_ref()?.get(&tmpl).map(|entry| TracerNifRef {
+            tnif: NonNull::from(entry),
+            _delay: delay,
+        })
     })
 }
 
@@ -1269,7 +1267,7 @@ pub(super) fn tracer_hash_put(module: Atom, nif_mod: ModuleNifPtr, tracers: &Tra
     TRACER.with_write(|hash| {
         hash.as_mut()
             .expect("init_tracer_nif made tracer_hash")
-            .put(&TracerHashFunctions, &tmpl);
+            .put(&tmpl);
     });
 }
 
@@ -1281,9 +1279,14 @@ pub(super) fn tracer_hash_clear() {
     }
     TRACER.with_write(|hash| {
         if let Some(hash) = hash.take() {
-            hash.delete(&TracerHashFunctions);
+            hash.delete();
         }
-        *hash = Some(Hash::init(ErtsAlcType::TRACER_NIF, "tracer_hash", 10));
+        *hash = Some(Hash::init(
+            ErtsAlcType::TRACER_NIF,
+            "tracer_hash",
+            10,
+            TracerHashFunctions,
+        ));
     });
 }
 

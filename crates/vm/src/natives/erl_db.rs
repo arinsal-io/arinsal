@@ -9,8 +9,8 @@ use crate::bif_table::bif_args;
 use crate::db::IterSafety;
 use crate::db::match_spec::{MatchDialect, MatchProgram};
 use crate::db::{
-    DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, Heir, HeirUpdate, InsertListInfo, Protection,
-    TableOptions, TableType, TableWriteGuard, Tid, WriteConcurrency,
+    DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, InsertListInfo, Protection, TableOptions,
+    TableType, TableWriteGuard, Tid, WriteConcurrency,
 };
 use crate::erl_time_sup;
 use crate::natives::ets;
@@ -1197,7 +1197,6 @@ pub(crate) extern "C" fn ets_new_2(
                 keypos: 1,
                 protection: Protection::Protected,
                 owner,
-                heir: None,
                 read_concurrency: false,
                 write_concurrency: WriteConcurrency::Disabled,
                 decentralized_counters: false,
@@ -1205,7 +1204,8 @@ pub(crate) extern "C" fn ets_new_2(
                     .load(std::sync::atomic::Ordering::Relaxed),
             };
             let mut decentralized_counters = None;
-            let mut heir = None;
+            let mut heir = Term::atom(atoms::NONE);
+            let mut heir_data = Term::atom(atoms::UNDEFINED);
             while let Some((option, tail)) = ets::list_next(options) {
                 match option.as_atom() {
                     Some(atoms::NAMED_TABLE) => opts.named_table = true,
@@ -1271,19 +1271,26 @@ pub(crate) extern "C" fn ets_new_2(
                                     }
                                 };
                             }
-                            [key, value] if key.as_atom() == Some(atoms::HEIR) => {
-                                heir = if *value == Term::atom(atoms::NONE) {
-                                    None
-                                } else {
-                                    Some((some!('new, crate::Pid::from_term(*value)), *value, None))
-                                };
+                            [key, value]
+                                if key.as_atom() == Some(atoms::HEIR)
+                                    && *value == Term::atom(atoms::NONE) =>
+                            {
+                                heir = Term::atom(atoms::NONE);
+                                heir_data = Term::atom(atoms::UNDEFINED);
                             }
-                            [key, value, gift] if key.as_atom() == Some(atoms::HEIR) => {
-                                heir = Some((
-                                    some!('new, crate::Pid::from_term(*value)),
-                                    *value,
-                                    Some(*gift),
-                                ));
+                            [key, value]
+                                if key.as_atom() == Some(atoms::HEIR)
+                                    && crate::Pid::from_term(*value).is_some() =>
+                            {
+                                heir = *value;
+                                heir_data = Term::NON_VALUE;
+                            }
+                            [key, value, data]
+                                if key.as_atom() == Some(atoms::HEIR)
+                                    && crate::Pid::from_term(*value).is_some() =>
+                            {
+                                heir = *value;
+                                heir_data = *data;
                             }
                             [key, value]
                                 if key.as_atom() == Some(atoms::DECENTRALIZED_COUNTERS) =>
@@ -1302,58 +1309,39 @@ pub(crate) extern "C" fn ets_new_2(
             if let Some(enabled) = decentralized_counters {
                 opts.decentralized_counters = enabled;
             }
-            if let Some((heir_pid, pid, gift)) = heir
-                // set_heir: `heir_proc = erts_proc_lookup(heir)`, then
-                // `erts_ensure_later_proc_interval(heir_proc->common.u.alive.started_interval)`.
-                && let Some(started_interval) =
-                    crate::erl_process::proc_tab_lookup(heir_pid, |heir_proc| {
-                        let started = heir_proc.started_interval();
-                        crate::erl_process::erts_proc().ensure_later_interval_nob(started);
-                        started
-                    })
-            {
-                opts.heir = Some(Heir {
-                    started_interval,
-                    pid,
-                    data: gift.unwrap_or(Term::atom(atoms::UNDEFINED)),
-                    transfer: gift.is_some(),
-                });
+            if let Err(error) = opts.normalize_erts_lock_flags() {
+                break 'new Err(error);
             }
-
-            let data = crate::erts_sched_registers(esdp);
-            let mut state = data.ets_all.borrow_mut();
             let mut refn = [0; 3];
             esdp.erts_sched_make_magic_ref_in_array(&mut refn);
-            let owner = p.process();
-            let created = crate::raw::ets::db_create_table(
-                &data.ets_tables,
-                &mut state.tab,
-                opts,
-                refn,
-                |table, save| {
-                    ets::with_owned_tables(owner, |first| {
-                        if save {
-                            crate::db::Db::save_owned_table(first, table)
-                        } else {
-                            crate::db::Db::delete_owned_table(first, table)
-                        }
-                    })
-                },
-            );
-            let tid = match created {
-                Ok(tid) => tid,
-                Err(EtsError::NameTaken) => {
-                    break 'new Err(EtsError::BadArgCause(atoms::ALREADY_EXISTS));
-                }
-                Err(error) => break 'new Err(error),
+            let new = crate::db::NewTable::new(opts, refn);
+            new.with_write(|tb| set_heir(p.process(), tb, heir, heir_data));
+            let tb = new.into_table().table();
+            let ret = if opts.named_table {
+                name
+            } else {
+                tb.common().tid_term(&mut ProcessHeapHandle(p.heap_mut()))
             };
+            crate::erts_sched_registers(esdp)
+                .ets_tables
+                .save_sched_table(tb);
+            crate::db::Db::save_owned_table(p.process(), tb);
+            if opts.named_table && !crate::db::raw::insert_named_tab(opts.name, tb, false) {
+                tid_clear(esdp, tb);
+                crate::db::Db::delete_owned_table(p.process(), tb);
+                {
+                    let mut tb = tb.write();
+                    tb.free_heir_data();
+                    tb.db_free_empty_table();
+                    tb.unlock();
+                }
+                tb.table_dec_refc();
+                break 'new Err(EtsError::BadArgCause(atoms::ALREADY_EXISTS));
+            }
+            // So we can remove tb if p dies.
             p.heap_mut()
                 .set_flag(arinsal_term::pflags::F_USING_DB, true);
-            if opts.named_table {
-                Ok(name)
-            } else {
-                Ok(tid.to_term(&mut ProcessHeapHandle(p.heap_mut())))
-            }
+            Ok(ret)
         };
         db_switch_cret(c_p, cret, BIF_IX)
     })
@@ -1382,22 +1370,18 @@ pub(crate) extern "C" fn ets_delete_1(
         let owner = crate::Pid::from_term(table.owner()).expect("a table owner is a local pid");
         if owner != caller_pid {
             crate::erts_proc_lookup_raw(esdp, owner, |owner| {
-                ets::with_owned_tables(owner.proc_ref(), |first| {
-                    crate::db::Db::delete_owned_table(first, shared)
-                })
+                crate::db::Db::delete_owned_table(owner.proc_ref(), shared)
             })
-            .expect("the owner stays in the process table while its table is locked")
-            .expect("the table is linked to its owner");
+            .expect("the owner stays in the process table while its table is locked");
             p.heap_mut()
                 .set_flag(arinsal_term::pflags::F_USING_DB, true);
             table.set_owner(caller);
-            ets::with_owned_tables(p.process(), |first| {
-                crate::db::Db::save_owned_table(first, shared)
-            })
-            .expect("the deleting process can link the table");
+            crate::db::Db::save_owned_table(p.process(), shared);
         }
         let mut table = crate::db::Db::remove_named_tab(shared, table);
+        // Disable inheritance.
         table.free_heir_data();
+        table.set_heir_term(Term::atom(atoms::NONE));
         reds -= free_fixations_locked(p.process().psd(), esdp, caller_pid, &mut table) as isize;
         tid_clear(esdp, shared);
         let deleting = shared.deleting_table();
@@ -1879,7 +1863,9 @@ pub(crate) extern "C" fn ets_setopts_2(
         options
     };
     let mut protection = None;
-    let mut heir = HeirUpdate::Unchanged;
+    let mut heir = Term::NON_VALUE;
+    let mut heir_data = Term::NON_VALUE;
+    let mut do_update_heir = false;
     let cret: Result<(), EtsError> = 'parse: {
         while let Some((option, rest)) = ets::list_next(tail) {
             tail = rest;
@@ -1892,7 +1878,22 @@ pub(crate) extern "C" fn ets_setopts_2(
             let Some(value) = tuple.get(1) else {
                 break 'parse Err(EtsError::BadArg);
             };
-            if name == atoms::PROTECTION {
+            if name == atoms::HEIR {
+                if heir != Term::NON_VALUE {
+                    break 'parse Err(EtsError::BadArg);
+                }
+                heir = value;
+                if tuple.arity() == 2 && heir == Term::atom(atoms::NONE) {
+                    heir_data = Term::atom(atoms::UNDEFINED);
+                } else if tuple.arity() == 2 && crate::Pid::from_term(heir).is_some() {
+                    heir_data = Term::NON_VALUE;
+                } else if tuple.arity() == 3 && crate::Pid::from_term(heir).is_some() {
+                    heir_data = tuple.get(2).expect("a 3-tuple has a third element");
+                } else {
+                    break 'parse Err(EtsError::BadArg);
+                }
+                do_update_heir = true;
+            } else if name == atoms::PROTECTION {
                 if tuple.arity() != 2 || protection.is_some() {
                     break 'parse Err(EtsError::BadArg);
                 }
@@ -1902,23 +1903,6 @@ pub(crate) extern "C" fn ets_setopts_2(
                     Some(atoms::PUBLIC) => Protection::Public,
                     _ => break 'parse Err(EtsError::BadArg),
                 });
-            } else if name == atoms::HEIR {
-                if !matches!(heir, HeirUpdate::Unchanged) {
-                    break 'parse Err(EtsError::BadArg);
-                }
-                if tuple.arity() == 2 && value.as_atom() == Some(atoms::NONE) {
-                    heir = HeirUpdate::Clear;
-                } else if (2..=3).contains(&tuple.arity()) {
-                    let Some(pid) = crate::Pid::from_term(value) else {
-                        break 'parse Err(EtsError::BadArg);
-                    };
-                    heir = HeirUpdate::Set {
-                        pid,
-                        data: tuple.get(2).unwrap_or(Term::NON_VALUE),
-                    };
-                } else {
-                    break 'parse Err(EtsError::BadArg);
-                }
             } else {
                 break 'parse Err(EtsError::BadArg);
             }
@@ -1926,11 +1910,47 @@ pub(crate) extern "C" fn ets_setopts_2(
         if tail != Term::NIL || ets::direct_caller(p.process()) != Some(tb.owner()) {
             break 'parse Err(EtsError::BadArg);
         }
-        tb.write_guard().set_access_options(protection, heir);
+        let table = tb.write_guard();
+        if do_update_heir {
+            table.free_heir_data();
+            set_heir(p.process(), table, heir, heir_data);
+        }
+        if let Some(protection) = protection {
+            table.set_protection(protection);
+        }
         Ok(())
     };
     db_unlock(tb);
     db_switch_cret(c_p, cret.map(|()| Term::atom(atoms::TRUE)), BIF_IX)
+}
+
+/// Name `heir` (an internal pid or `none`) as the table's heir with its gift `heir_data`
+/// (`THE_NON_VALUE`: no `'ETS-TRANSFER'`). A heir pid that names no live process leaves
+/// `none`, yet the gift is still copied, as erts does.
+// Port of erts/emulator/beam/erl_db.c (set_heir), OTP-29.1.1.
+fn set_heir(me: &crate::Process, tb: &mut TableWriteGuard<'_>, heir: Term, heir_data: Term) {
+    tb.set_heir_term(heir);
+    if heir == Term::atom(atoms::NONE) {
+        return;
+    }
+    if heir == me.id() {
+        crate::erl_process::erts_proc().ensure_later_interval_nob(me.started_interval());
+        tb.set_heir_started_interval(me.started_interval());
+    } else {
+        let heir_pid = crate::Pid::from_term(heir).expect("set_heir names an internal pid");
+        // `heir_proc = erts_proc_lookup(heir)`: ETS BIFs run on a normal scheduler, a managed
+        // thread.
+        match crate::erl_process::proc_tab_lookup(heir_pid, |heir_proc| {
+            heir_proc.started_interval()
+        }) {
+            Some(started_interval) => {
+                crate::erl_process::erts_proc().ensure_later_interval_nob(started_interval);
+                tb.set_heir_started_interval(started_interval);
+            }
+            None => tb.set_heir_term(Term::atom(atoms::NONE)),
+        }
+    }
+    tb.set_heir_data(heir_data);
 }
 
 /// The `ErtsFlxCtrSnapshotResult` of `erts_flxctr_snapshot(&tb->common.counters, ..)`: the

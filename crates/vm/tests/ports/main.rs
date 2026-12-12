@@ -8,6 +8,7 @@ mod drv_lib;
 mod drv_smoke;
 mod halt_reap_differential;
 mod msgq_port;
+mod open_port_errors_differential;
 mod open_port_filename_differential;
 mod open_port_options_differential;
 mod pid_port_follow_differential;

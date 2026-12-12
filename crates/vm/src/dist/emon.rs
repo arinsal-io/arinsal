@@ -41,6 +41,7 @@ fn watched_process(watched: Term) -> Option<(Option<Pid>, Term)> {
 /// process; a process that is not there gets a `noproc` `DOP_MONITOR_P_EXIT` back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_MONITOR_P), OTP-29.1.1.
 pub(super) fn incoming_monitor(
+    dep: &crate::node_tables::DistEntry,
     mld: MonLnkDistPtr,
     remote: Term,
     watched: Term,
@@ -73,7 +74,7 @@ pub(super) fn incoming_monitor(
         }
     }
     let mut ctx = ErtsDSigSendContext::default();
-    if dsig_prepare_no_proc(&mut ctx, mld.nodename(), connection_id, false) {
+    if dsig_prepare_no_proc(&mut ctx, dep, connection_id, false) {
         let code = erts_dsig_send_m_exit(
             &mut ctx,
             None,
@@ -461,7 +462,7 @@ pub(crate) fn demonitor_dist_proc(p: &mut crate::CP<'_>, origin: ProcessMonitor)
 // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_dist_demonitor), OTP-29.1.1.
 pub(crate) fn erts_proc_exit_dist_demonitor(
     c_p: &crate::Process,
-    dep: Option<&crate::node_tables::DistEntryRef>,
+    dep: Option<&crate::node_tables::DistEntry>,
     conn_id: u32,
     reference: Term,
     watched: Term,
@@ -498,7 +499,7 @@ pub(crate) fn dist_demonitor_origin(c_p: &crate::Process, origin: ProcessMonitor
         };
         erts_proc_exit_dist_demonitor(
             c_p,
-            dep.as_ref(),
+            dep.as_deref(),
             dist.connection_id,
             mon.reference_term(),
             watched,

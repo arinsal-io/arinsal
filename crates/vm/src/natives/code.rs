@@ -595,9 +595,7 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
 }
 
 fn module_name(term: Term) -> Option<String> {
-    global_atoms()
-        .text(term.as_atom()?)
-        .map(|name| name.to_string())
+    Some(global_atoms().text(term.as_atom()?).to_string())
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:232-264 (erts_internal_prepare_loading_2),
@@ -1381,17 +1379,15 @@ pub(crate) fn erts_block_release_literal_area() -> u32 {
 // Port of erts/emulator/beam/beam_bif_load.c:1693 (erts_unblock_release_literal_area), OTP-29.1.1.
 pub(crate) fn erts_unblock_release_literal_area(sched_block_ix: u32) {
     if arinsal_pterm::global_store().unblock_release(sched_block_ix) {
-        let scheduler = crate::erl_process::erts_scheduler();
-        let sched_id = match crate::erts_get_scheduler_id() {
-            0 => 1,
-            id => id,
-        };
-        scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
+        let sched_id = crate::erts_get_scheduler_id().max(1);
+        // Port of erts/emulator/beam/beam_bif_load.c:1720 (erts_unblock_release_literal_area),
+        // OTP-29.1.1.
+        raw::schedule_wakeup_literal_area_collector(sched_id);
     }
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1683 (wakeup_literal_area_collector), OTP-29.1.1.
-fn wakeup_literal_area_collector() {
+fn wakeup_literal_area_collector(_arg: *mut std::ffi::c_void) {
     let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
         .expect("the system collector");

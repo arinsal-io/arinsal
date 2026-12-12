@@ -98,9 +98,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 } if ids.len() <= 5
                     && ((*node == "nonode@nohost" && *creation == 0)
                         || (crate::node_table::this_node().1 == *creation
-                            && global_atoms()
-                                .text(crate::node_table::this_node().0)
-                                .is_some_and(|local| local == node))) =>
+                            && global_atoms().text(crate::node_table::this_node().0) == node)) =>
                 {
                     // Port of erts/emulator/beam/external.c (dec_term, NEWER_REFERENCE_EXT),
                     // OTP-29.1.1: numbers of a saved magic reference give that reference.
@@ -307,10 +305,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     }
                 }
                 TermKind::Atom => values.push(OwnedTerm::Atom(
-                    global_atoms()
-                        .text(term.as_atom().unwrap())
-                        .ok_or(TermError::BadArg)?
-                        .to_string(),
+                    global_atoms().text(term.as_atom().unwrap()).to_string(),
                 )),
                 TermKind::Nil => values.push(OwnedTerm::Nil),
                 TermKind::Pid | TermKind::Port | TermKind::Ref => {
@@ -321,19 +316,13 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                             index,
                             serial,
                         } => values.push(OwnedTerm::Pid {
-                            node: global_atoms()
-                                .text(node)
-                                .ok_or(TermError::BadArg)?
-                                .to_string(),
+                            node: global_atoms().text(node).to_string(),
                             id: index,
                             serial,
                             creation,
                         }),
                         Identity::Port { node, creation, id } => values.push(OwnedTerm::Port {
-                            node: global_atoms()
-                                .text(node)
-                                .ok_or(TermError::BadArg)?
-                                .to_string(),
+                            node: global_atoms().text(node).to_string(),
                             id,
                             creation,
                         }),
@@ -353,10 +342,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                                     (ref_node, ref_creation)
                                 };
                             values.push(OwnedTerm::Ref {
-                                node: global_atoms()
-                                    .text(node)
-                                    .ok_or(TermError::BadArg)?
-                                    .to_string(),
+                                node: global_atoms().text(node).to_string(),
                                 creation,
                                 ids: ids.to_vec(),
                             });
@@ -389,14 +375,8 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                 TermKind::Fun => {
                     match crate::raw::fun_view(&term).unwrap() {
                         FunRef::Export { entry } => values.push(OwnedTerm::Export {
-                            module: global_atoms()
-                                .text(entry.module())
-                                .ok_or(TermError::BadArg)?
-                                .to_string(),
-                            function: global_atoms()
-                                .text(entry.function())
-                                .ok_or(TermError::BadArg)?
-                                .to_string(),
+                            module: global_atoms().text(entry.module()).to_string(),
+                            function: global_atoms().text(entry.function()).to_string(),
                             arity: entry.arity(),
                         }),
                         FunRef::Local { entry, free_vars } => {
@@ -412,24 +392,13 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                 TermKind::Record => {
                     // Port of erts/emulator/beam/external.c:4018, OTP-29.1.1.
                     let snapshot = term.record_snapshot().ok_or(TermError::BadArg)?;
-                    let module = global_atoms()
-                        .text(snapshot.module)
-                        .ok_or(TermError::BadArg)?
-                        .to_string();
-                    let name = global_atoms()
-                        .text(snapshot.name)
-                        .ok_or(TermError::BadArg)?
-                        .to_string();
+                    let module = global_atoms().text(snapshot.module).to_string();
+                    let name = global_atoms().text(snapshot.name).to_string();
                     let fields = snapshot
                         .fields
                         .iter()
-                        .map(|field| {
-                            global_atoms()
-                                .text(*field)
-                                .map(|name| name.to_string())
-                                .ok_or(TermError::BadArg)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                        .map(|field| global_atoms().text(*field).to_string())
+                        .collect::<Vec<_>>();
                     let mut ordered_values = vec![Term::NIL; fields.len()];
                     let mut order: Vec<_> = snapshot.fields.iter().copied().enumerate().collect();
                     order.sort_by_key(|(_, field)| field.0);
@@ -485,10 +454,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     arity: entry.arity,
                     uniq: entry.uniq,
                     index: entry.index,
-                    module: global_atoms()
-                        .text(entry.module)
-                        .ok_or(TermError::BadArg)?
-                        .to_string(),
+                    module: global_atoms().text(entry.module).to_string(),
                     old_index: entry.old_index,
                     old_uniq: entry.old_uniq,
                     pid,

@@ -32,16 +32,23 @@ impl Process {
         loop {
             state = match state {
                 DbCleanup::GetOwnedTable => {
-                    match crate::natives::ets::with_owned_tables(&c_p, |first| *first) {
+                    match crate::db::Db::get_owned_table(&c_p) {
                         // Done with owned tables; now fixations.
                         None => DbCleanup::UnfixTables,
                         Some(owned_table) => {
                             let shared = owned_table.table();
                             let table = shared.write();
-                            if table.owner() == owner
-                                && let Some(mut table) =
-                                    crate::natives::ets::give_away_to_heir(c_p, shared, table)
+                            // Ownership may have changed since we looked up the table.
+                            let table = if table.owner() != owner {
+                                None
+                            } else if table.heir() != Term::atom(arinsal_term::atoms::NONE)
+                                && table.heir() != owner
                             {
+                                crate::natives::ets::give_away_to_heir(c_p, shared, table)
+                            } else {
+                                Some(table)
+                            };
+                            if let Some(mut table) = table {
                                 table.mark_deleted();
                                 let mut table = crate::db::Db::remove_named_tab(shared, table);
                                 table.free_heir_data();

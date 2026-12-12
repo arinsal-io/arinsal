@@ -1,8 +1,11 @@
-//! Port operations the driver code calls directly: message delivery, exit, links and
-//! monitors, driver timers, busy state and scheduling of a port (`Port` side of io.c and
-//! erl_port_task.c).
+//! The io.c module: message delivery, driver exit, links and monitors, driver timers, busy
+//! state and scheduling of a port here; opening (`open`), exit and connection (`exit`), the
+//! driver callback calls (`call_driver`), the driver API on a port (`driver_api`), process to
+//! port signals (`drv_sig`), driver term output (`drv_term`) and port information (`info`) in
+//! the submodules.
 // Port of erts/emulator/beam/io.c and erl_port_task.c, OTP-29.1.1.
 use super::*;
+use crate::drv::linebuf::{LINEBUF_EMPTY, LINEBUF_EOL, LineBufContext};
 use crate::drv::{ErlDrvMonitor, mem, termspec};
 use arinsal_erts_process::MsaccState;
 use arinsal_erts_process::msacc::{erts_msacc_push_state, erts_msacc_set_state};
@@ -69,20 +72,25 @@ pub(crate) fn with_port_receiver<R>(
     }
 }
 
+/// Deliver `{Port, {data, Data}}` to `to`: `hbuf` as a byte list in front of `buf` (a
+/// binary under `ERTS_PORT_SFLG_BINARY_IO`), wrapped in `{eol | noeol, ..}` under
+/// `ERTS_PORT_SFLG_LINEBUF_IO`.
 // Port of erts/emulator/beam/io.c:3357 (deliver_read_message), OTP-29.1.1.
-pub(crate) fn deliver_data(
-    port: &crate::drv::Port,
-    header: &[u8],
-    data: Option<&[u8]>,
-    binary: bool,
-    line: Option<bool>,
+pub(crate) fn deliver_read_message(
+    prt: &crate::drv::Port,
+    state: u32,
+    to: Pid,
+    hbuf: &[u8],
+    buf: Option<&[u8]>,
+    eol: bool,
 ) {
-    let port_term = port.id();
-    let owner = port.owner_pid();
-    let trace_send = crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
+    let port_term = prt.id();
+    let binary = state & crate::drv::SFLG_BINARY_IO != 0;
+    let linebuf_io = state & crate::drv::SFLG_LINEBUF_IO != 0;
+    let trace_send = crate::trace::is_port_handle_traced_fl(prt, crate::trace::SEND);
 
-    let mut need = 3 + 3 + 2 * header.len() + 3 * usize::from(line.is_some());
-    if let Some(bytes) = data {
+    let mut need = 3 + 3 + 2 * hbuf.len() + 3 * usize::from(linebuf_io);
+    if let Some(bytes) = buf {
         need += if binary {
             drv_term::binary_need(bytes.len())
         } else {
@@ -90,16 +98,16 @@ pub(crate) fn deliver_data(
         };
     }
 
-    with_port_receiver(owner, |receiver| {
+    with_port_receiver(to, |receiver| {
         let build = |heap: &mut MessageHeapBuilder<'_>| {
             let mut builder = TermBuilder::new(heap);
-            let mut list = match data {
+            let mut list = match buf {
                 Some(bytes) if binary => builder.new_binary_from_data(bytes),
                 Some(bytes) => builder.bytes_to_list(bytes),
                 None => Term::NIL,
             };
-            list = builder.bytes_to_list_with_tail(header, list);
-            if let Some(eol) = line {
+            list = builder.bytes_to_list_with_tail(hbuf, list);
+            if linebuf_io {
                 list = builder.tuple2(
                     Term::atom(if eol {
                         arinsal_term::atoms::EOL
@@ -122,10 +130,63 @@ pub(crate) fn deliver_data(
         };
         let msg = hp.build(&mut mp, need, build);
         if trace_send {
-            trace_port_send(*port, owner, msg, true);
+            trace_port_send(*prt, to, msg, true);
         }
         crate::erts_queue_message(receiver, rp_locks, mp, msg, port_term, None);
         drop(hp);
+    });
+}
+
+/// Deliver every line `buf` completes in `prt->linebuf`, each straight from the buffer.
+// Port of erts/emulator/beam/io.c:3448 (deliver_linebuf_message), OTP-29.1.1.
+pub(crate) fn deliver_linebuf_message(
+    prt: &crate::drv::Port,
+    state: u32,
+    to: Pid,
+    hbuf: &[u8],
+    buf: &[u8],
+) {
+    prt.locked_linebuf(prt.lock().is_locked(), |linebuf| {
+        let linebuf = linebuf
+            .as_mut()
+            .expect("an ERTS_PORT_SFLG_LINEBUF_IO port has prt->linebuf");
+        let mut lc = LineBufContext::init_linebuf_context(linebuf, buf);
+        loop {
+            let ret = lc.read_linebuf();
+            if ret <= LINEBUF_EMPTY {
+                break;
+            }
+            deliver_read_message(prt, state, to, hbuf, Some(lc.data()), ret == LINEBUF_EOL);
+        }
+    });
+}
+
+/// Deliver the non-terminated lines left in `prt->linebuf` before the port is closed; called
+/// before `terminate_port`.
+// Port of erts/emulator/beam/io.c:3469 (flush_linebuf_messages), OTP-29.1.1.
+pub(crate) fn flush_linebuf_messages(prt: &crate::drv::Port, state: u32) {
+    if state & crate::drv::SFLG_LINEBUF_IO == 0 {
+        return;
+    }
+    prt.locked_linebuf(prt.lock().is_locked(), |linebuf| {
+        let linebuf = linebuf
+            .as_mut()
+            .expect("an ERTS_PORT_SFLG_LINEBUF_IO port has prt->linebuf");
+        let mut lc = LineBufContext::init_linebuf_context(linebuf, &[]);
+        loop {
+            let ret = lc.flush_linebuf();
+            if ret <= LINEBUF_EMPTY {
+                break;
+            }
+            deliver_read_message(
+                prt,
+                state,
+                prt.owner_pid(),
+                &[],
+                Some(lc.data()),
+                ret == LINEBUF_EOL,
+            );
+        }
     });
 }
 
@@ -141,29 +202,10 @@ pub(crate) fn deliver_eof(port: &crate::drv::Port) {
     }
 }
 
-// Port of erts/emulator/beam/io.c:7191 (driver_failure_term), OTP-29.1.1.
-pub(crate) fn exit(port: &crate::drv::Port, reason: crate::drv::ExitReason) {
-    let reason = match reason {
-        crate::drv::ExitReason::Normal => Term::atom(arinsal_term::atoms::NORMAL),
-        crate::drv::ExitReason::Code(code) => {
-            Term::small(i64::from(code)).unwrap_or_else(|| Term::atom(arinsal_term::atoms::NORMAL))
-        }
-        crate::drv::ExitReason::Atom(name) => atom_dyn(&name),
-    };
-    let handle = port;
-    erts_deliver_port_exit(*handle, handle.id(), reason, false, false);
-}
-
+/// `terminate_port` for callers outside io.c (`erts_port_driver_callback_epilogue`).
 // Port of erts/emulator/beam/io.c:3792 (erts_terminate_port), OTP-29.1.1.
-pub(crate) fn terminate_port(port: &crate::drv::Port) {
-    super::terminate_port(*port);
-}
-
-pub(crate) fn unlink_connected(port: &crate::drv::Port) {
-    {
-        let handle = port;
-        unlink_proc(*handle, handle.owner_pid());
-    }
+pub(crate) fn erts_terminate_port(port: &crate::drv::Port) {
+    terminate_port(*port);
 }
 
 // Port of erts/emulator/beam/io.c:3496 (deliver_vec_message), OTP-29.1.1.
@@ -298,15 +340,6 @@ pub(crate) fn trace_timeout(port: &crate::drv::Port) {
     );
 }
 
-// Port of erts/emulator/beam/io.c:5203 (set_busy_port), OTP-29.1.1.
-pub(crate) fn set_busy(port: &crate::drv::Port, on: bool) {
-    let handle = port;
-    // Processes suspended on distribution ports are normally queued on the dist entry.
-    if !on && handle.dist_entry().is_some() {
-        crate::dist::erts_dist_port_not_busy(port);
-    }
-}
-
 // Port of erts/emulator/beam/erl_port_task.c:107 (profile_runnable_port), OTP-29.1.1.
 pub(crate) fn profile_runnable_port(port: &crate::drv::Port, active: bool) {
     if !crate::natives::misc::profile_ports_enabled() {
@@ -318,13 +351,15 @@ pub(crate) fn profile_runnable_port(port: &crate::drv::Port, active: bool) {
 /// `driver_set_timer`: `time` in milliseconds. Every driver has a `timeout` callback in erts
 /// (`no_timeout_callback` by default), so a valid port never fails.
 // Port of erts/emulator/beam/io.c (driver_set_timer), OTP-29.1.1.
-pub(crate) fn driver_set_timer(prt: &crate::drv::Port, time: u64) {
+pub(crate) fn driver_set_timer(prt: &crate::drv::Port, time: u64) -> i32 {
     crate::erl_process::timer::erts_set_port_timer(*prt, time as i64);
+    0
 }
 
 // Port of erts/emulator/beam/io.c (driver_cancel_timer), OTP-29.1.1.
-pub(crate) fn driver_cancel_timer(prt: &crate::drv::Port) {
+pub(crate) fn driver_cancel_timer(prt: &crate::drv::Port) -> i32 {
     crate::erl_process::timer::erts_cancel_port_timer(*prt);
+    0
 }
 
 /// `driver_read_timer`: the milliseconds left, 0 without a timer.
@@ -347,7 +382,7 @@ pub(crate) fn do_driver_monitor_process(
     process: usize,
     monitor: &mut ErlDrvMonitor,
 ) -> i32 {
-    if port.f_driver().callbacks.process_exit.is_none() {
+    if port.f_driver().process_exit.is_none() {
         return -1;
     }
     let Some(pid) = termspec::pid_data(process) else {
@@ -430,7 +465,6 @@ pub(crate) fn erts_fire_port_monitor(
         tmon.down_origin()?;
         let callback = prt
             .f_driver()
-            .callbacks
             .process_exit
             .expect("a monitoring driver has process_exit");
         mem::erts_ref_to_driver_monitor(tmon.view().reference_term(), &mut drv_monitor);
@@ -454,81 +488,16 @@ pub(crate) fn lock_driver(port: &crate::drv::Port) -> bool {
     crate::ddll::lock_driver(port.driver())
 }
 
-// Port of erts/emulator/beam/io.c:2912 (init_ack_send_reply), OTP-29.1.1.
-pub(crate) fn init_ack(port: &crate::drv::Port, reply: crate::drv::InitAck) {
-    let handle = port;
-    let result = match reply {
-        crate::drv::InitAck::Opened => Ok(()),
-        crate::drv::InitAck::Failed(error) => Err(atom_dyn(&match error {
-            crate::drv::StartError::General => "einval".to_owned(),
-            crate::drv::StartError::Errno(errno) => arinsal_drv::errno_id(errno),
-            crate::drv::StartError::Badarg => "badarg".to_owned(),
-        })),
-    };
-    send_open_reply(*handle, result);
-}
-
-/// `driver_create_port(creator, owner, name, drv_data)`: a port of the creator's driver owned
-/// by and linked to `owner`, locked by this thread until the creator's callback returns
-/// (`erts_port_handle_xports`).
-// Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
-pub(crate) fn driver_create_port(
-    creator: &crate::drv::Port,
-    owner: u64,
-    name: &str,
-    drv_data: usize,
-) -> Option<crate::drv::PortRef> {
-    if arinsal_erts_process::erts_get_scheduler_id() == 0 {
-        return None;
-    }
-    let scheduler = crate::erl_process::erts_scheduler();
-    let owner = Pid::from_data(owner);
-    let driver = creator.drv_ptr();
-    let list = crate::drv::io::driver_list_read();
-    if !list.driver_ok(&driver) {
-        return None;
-    }
-    if let Some(handle) = driver.handle() {
-        handle.increment_port_count();
-        handle.reference_referenced();
-    }
-    drop(list);
-    let parallelism = creator.sched_flags() & crate::drv::port_task::PTS_FLG_PARALLELISM != 0;
-    let Some(handle) = make_driver_handle(owner, name.as_bytes(), driver) else {
-        crate::ddll::port_closed(&driver);
-        crate::ddll::dereference_referenced(scheduler, &driver);
-        return None;
-    };
-    let drv_port: Port = *handle;
-    let Some((port_id, guard)) = create_port(&handle, parallelism) else {
-        handle.free_unpublished();
-        crate::ddll::port_closed(&driver);
-        crate::ddll::dereference_referenced(scheduler, &driver);
-        return None;
-    };
-    // io.c:838 (driver_create_port): the port's half of the owner link, inserted once the
-    // port is in the table.
-    drv_port.links().with(drv_port, |links| {
-        links.insert(crate::proc_create::port_peer_link(owner));
-    });
-    // A failed link releases the port's driver reference through erts_port_free.
-    let proc_lnk =
-        crate::proc_create::ProcessMonitorData::link_signal(crate::proc_create::port_link(port_id));
-    if crate::erts_proc_sig_send_link(None, port_id, owner, proc_lnk).is_err() {
-        drv_port
-            .links()
-            .with(drv_port, |links| links.remove(owner.into()));
-        crate::ddll::port_closed(&driver);
-        kill_port(drv_port);
-        return None;
-    }
-    if let Some(guard) = guard {
-        creator.add_xport(drv_port, guard);
-    }
-    drv_port.adopt(drv_data);
-    Some(drv_port.arc())
-}
-
+mod call_driver;
+pub(crate) mod drv_sig;
+mod drv_term;
+mod exit;
+mod info;
+mod open;
+pub(crate) use exit::*;
+pub(crate) use info::*;
+pub(crate) use open::*;
+pub(crate) mod driver_api;
 mod io_bytes_raw;
 
 /// `bytes_in`: driver input bytes counted on threads without scheduler data; the requesting

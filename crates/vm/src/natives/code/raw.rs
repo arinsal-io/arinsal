@@ -71,3 +71,16 @@ impl super::CommitterState {
         unsafe { crate::ProcRef::from_raw(stager) }
     }
 }
+
+/// Defer the literal collector wakeup when the caller's lock set is unknown.
+// Port of erts/emulator/beam/beam_bif_load.c:1720 (erts_unblock_release_literal_area), OTP-29.1.1.
+pub(super) fn schedule_wakeup_literal_area_collector(sid: usize) {
+    // SAFETY: wakeup_literal_area_collector ignores the NULL argument.
+    unsafe {
+        crate::erts_schedule_misc_aux_work(
+            sid,
+            super::wakeup_literal_area_collector,
+            std::ptr::null_mut(),
+        )
+    };
+}

@@ -21,7 +21,7 @@ fn intern_all_matches_intern_and_keeps_the_order_of_new_atoms() {
     assert_eq!(atoms[0], atoms[3]);
     for (atom, name) in atoms.iter().zip(names) {
         assert_eq!(table.intern(name).unwrap(), *atom, "{name}");
-        assert_eq!(table.text(*atom), Some(name));
+        assert_eq!(table.text(*atom), name);
     }
     // New atoms get consecutive indexes in the order of first appearance.
     assert_eq!(atoms[2].0, atoms[0].0 + 1);

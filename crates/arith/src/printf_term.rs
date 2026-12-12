@@ -101,10 +101,9 @@ fn is_printable_ascii(bytes: &[u8], bytesize: usize, bitoffs: usize) -> bool {
 /// Print an atom, quoting it if necessary. The budget is charged the atom's byte length.
 // Port of erts/emulator/beam/erl_printf_term.c (print_atom_name), OTP-29.1.1.
 fn print_atom_name(out: &mut Vec<u8>, atom: Atom, dcount: &mut i64) {
-    let Some(text) = global_atoms().text(atom) else {
-        out.extend_from_slice(format!("<bad atom index: {}>", atom.0).as_bytes());
-        return;
-    };
+    // `(index > 0) || (index <= atom_table_size())` holds for every index, so erts always
+    // takes `atom_tab(index)`.
+    let text = global_atoms().text(atom);
     *dcount -= text.len() as i64;
     let mut chars = text.chars().map(u32::from);
     let Some(first) = chars.next() else {
@@ -551,7 +550,7 @@ fn print_bitstring(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) -> bool {
 fn print_fun(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) -> bool {
     match raw::fun_view(&obj) {
         Some(FunRef::Local { entry, .. }) => {
-            let module = global_atoms().text(entry.module).unwrap_or_default();
+            let module = global_atoms().text(entry.module);
             out.extend_from_slice(b"#Fun<");
             out.extend_from_slice(module.as_bytes());
             out.extend_from_slice(
