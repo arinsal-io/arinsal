@@ -1746,7 +1746,9 @@ impl ProcessHeap {
         ygen_usage: usize,
     ) -> (MaxHeapCollectionCheck, Option<MaxHeapCollectionCheck>) {
         let source_words = ygen_usage;
-        let young_free = self.stop_index().saturating_sub(self.htop_index());
+        // `HEAP_END(p) - HEAP_TOP(p)`: the stack and the free gap size the new young heap,
+        // but unlike `major_collection` the minor total does not count them.
+        let stack_and_gap = self.capacity_words() - self.htop_index();
         if self.collection_is_major() {
             return (self.major_max_heap_check(source_words), None);
         }
@@ -1764,12 +1766,12 @@ impl ProcessHeap {
         };
         let need = min_free + s_reserved();
         let young_capacity = next_heap_size(
-            young_free + source_words.max(need),
+            stack_and_gap + source_words.max(need),
             0,
             self.abi.min_heap_size,
         );
         let minor = MaxHeapCollectionCheck {
-            total_heap_size: source_words + young_free + old_heap_capacity + young_capacity,
+            total_heap_size: source_words + old_heap_capacity + young_capacity,
             extra_heap_size: young_capacity,
             extra_old_heap_size,
         };

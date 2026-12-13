@@ -524,11 +524,12 @@ impl Term {
         }
     }
 
-    // atom.h MAX_ATOM_TABLE_SIZE bounds the nonnegative IndexSlot.index on ARCH_64.
+    // atom.h MAX_ATOM_TABLE_SIZE bounds the nonnegative IndexSlot.index on ARCH_64. As
+    // atom_val, no release check: `Atom` is any `u32`, so a truncated index stays sound.
     #[inline]
     pub(crate) const fn atom_index(self) -> Atom {
         let index = self.atom_val();
-        assert!(index <= u32::MAX as u64);
+        debug_assert!(index <= u32::MAX as u64);
         Atom(u32::from_le_bytes(
             *index.to_le_bytes().first_chunk().unwrap(),
         ))
@@ -584,6 +585,12 @@ impl Term {
     #[inline]
     pub const fn is_immed(self) -> bool {
         self.0 & 3 == 3
+    }
+    /// Whether this is a cons pointer (primary tag 1).
+    // Port of erts/emulator/beam/erl_term.h (is_list), OTP-29.1.1.
+    #[inline]
+    pub const fn is_list(self) -> bool {
+        self.0 & 3 == 1
     }
     /// Whether this is a heap pointer, including a cons pointer.
     #[inline]

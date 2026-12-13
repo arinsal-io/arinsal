@@ -219,6 +219,16 @@ impl<'h> From<&'h mut arinsal_alloc::typed::AllocBlock> for Uninit<'h> {
     }
 }
 
+/// A term writer asked for more words than its `HAlloc` reservation holds.
+///
+/// Out of line and argument-free: the bound check in [`Uninit::take`] and [`Uninit::into_ptr`]
+/// stays a compare and branch, with no formatting or panic location in the caller.
+#[cold]
+#[inline(never)]
+fn heap_reservation_overrun() -> ! {
+    panic!("term size differs from its heap reservation")
+}
+
 impl<'h> Uninit<'h> {
     /// Consume the reservation as uninitialized words and its starting heap pointer.
     // Port of HAlloc in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
@@ -243,12 +253,15 @@ impl<'h> Uninit<'h> {
     }
 
     /// Consume the reservation for the writer of all `words` words.
+    ///
+    /// erts sizes `HAlloc` for the `TUPLEn`/`CONS` written at `hp` and checks it only in
+    /// DEBUG builds. This safe API keeps the bound in release as one compare and a branch to
+    /// a cold out-of-line panic, so the caller's register allocation stays as without it.
     #[inline(always)]
     pub(crate) fn into_ptr(self, words: usize) -> *mut u64 {
-        assert_eq!(
-            words, self.words,
-            "term size differs from its heap reservation"
-        );
+        if words != self.words {
+            heap_reservation_overrun();
+        }
         self.hp.0.as_ptr()
     }
 
@@ -261,11 +274,18 @@ impl<'h> Uninit<'h> {
     }
 
     /// Take the prefix and advance the remaining reservation.
+    ///
+    /// erts sizes its `HAlloc` for the `hp += size` steps that follow and checks them only in
+    /// DEBUG builds. This safe API keeps the bound in release as one compare and a branch to
+    /// a cold out-of-line panic, so the caller's register allocation stays as without it.
     // Port of `hp += size` after TUPLE/CONS, erts/emulator/beam/erl_term.h, OTP-29.1.1.
     #[inline(always)]
     pub fn take(&mut self, words: usize) -> Self {
-        assert!(words <= self.words);
-        // SAFETY: the split stays within the allocation or at its one-past-end cursor.
+        if words > self.words {
+            heap_reservation_overrun();
+        }
+        // SAFETY: the bound above keeps the split within the allocation or at its
+        // one-past-end cursor.
         let next = unsafe { self.hp.0.add(words) };
         let hp = std::mem::replace(&mut self.hp, Hp(next, PhantomData));
         self.words -= words;

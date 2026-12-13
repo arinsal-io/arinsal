@@ -3,7 +3,29 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(proc_max_heap_diff).
--export([run/0, flags/0]).
+-export([run/0, flags/0, decode_sweep/0]).
+
+%% Decoding a large JSON document crosses many minor and major collections; the size at
+%% which max_heap_size kills it depends on what each collection counts.
+decode_sweep() ->
+    Doc = json_doc(),
+    [{Size, decode_under(Doc, Size)} || Size <- lists:seq(100000, 1500000, 10000)].
+
+json_doc() ->
+    Users = [#{<<"id">> => I * 7919, <<"name">> => <<"user_", (integer_to_binary(I))/binary>>,
+               <<"text">> => binary:copy(<<"lorem ipsum \\u00e9 ">>, 1 + I rem 9),
+               <<"score">> => I / 3,
+               <<"tags">> => [<<"t", (integer_to_binary(J))/binary>> || J <- lists:seq(1, I rem 6)],
+               <<"flags">> => [true, false, null],
+               <<"geo">> => #{<<"lat">> => I * 1.5, <<"lon">> => -I}}
+             || I <- lists:seq(1, 2500)],
+    iolist_to_binary(json:encode(#{<<"statuses">> => Users, <<"count">> => 2500})).
+
+decode_under(Doc, Size) ->
+    {Pid, Ref} = spawn_opt(fun() -> _ = json:decode(Doc), exit(done) end,
+                           [monitor, {max_heap_size, #{size => Size, kill => true,
+                                                       error_logger => false}}]),
+    receive {'DOWN', Ref, process, Pid, Reason} -> Reason end.
 
 flags() ->
     Changed = #{size => 0, kill => false, error_logger => false,
@@ -276,4 +298,25 @@ fn max_heap_flags_follow_system_defaults_and_accept_large_maps() {
         .term;
 
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "max heap flags");
+}
+
+#[test]
+fn max_heap_size_sweep_over_json_decode() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping max heap decode sweep differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("proc_max_heap_diff", SOURCE, &[])
+        .expect("compile max heap decode sweep differential");
+    reference
+        .load("proc_max_heap_diff", &beam)
+        .expect("load max heap decode sweep differential");
+    let expected = reference.call("proc_max_heap_diff", "decode_sweep", &[]);
+    let actual = crate::common::peer_eval(
+        &["+S", "1:1"],
+        &[&beam],
+        "proc_max_heap_diff:decode_sweep()",
+    );
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

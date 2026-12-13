@@ -279,19 +279,20 @@ pub(super) fn erts_build_mfa_item(
 ) -> Term {
     let loc = fi.loc();
     if loc != crate::beam_ranges::LINE_INVALID_LOCATION {
-        let line = Term::small(i64::from(crate::beam_ranges::loc_line(loc)))
-            .expect("line number fits a small integer");
+        let line = Term::make_small(i64::from(crate::beam_ranges::loc_line(loc)));
         let file = fi.file();
-        let tuple = hp.take(3).tuple2_at(Term::atom(atoms::LINE), line);
-        location = hp.take(2).cons_at(tuple, location);
-        let tuple = hp.take(3).tuple2_at(Term::atom(atoms::FILE), file);
-        location = hp.take(2).cons_at(tuple, location);
+        // The `3+2+3+2` words erts_lookup_function_info adds to `fi->needed` for a location.
+        let mut lhp = hp.take(3 + 2 + 3 + 2);
+        let tuple = lhp.take(3).tuple2_at(Term::atom(atoms::LINE), line);
+        location = lhp.take(2).cons_at(tuple, location);
+        let tuple = lhp.take(3).tuple2_at(Term::atom(atoms::FILE), file);
+        location = lhp.cons_at(tuple, location);
     }
     let mfa = fi.mfa();
-    let arity_or_args = if matches!(args.classify(), TermKind::List | TermKind::Nil) {
+    let arity_or_args = if args.is_list() || args == Term::NIL {
         args
     } else {
-        Term::small(mfa.arity as i64).expect("arity fits a small integer")
+        Term::make_small(mfa.arity as i64)
     };
     hp.take(5)
         .tuple4_at(mfa.module, mfa.function, arity_or_args, location)

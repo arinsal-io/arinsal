@@ -1298,6 +1298,7 @@ impl HamtCursor {
 
 /// Merge exactly ordered leaves after all hash bits have been used.
 // Port of erts/emulator/beam/erl_map.c:1510-1555 (merge_collision_node), OTP-29.1.1.
+#[inline(never)]
 pub(crate) fn merge_collision_node<H: HeapAlloc + ?Sized>(
     mut src_a: HamtCursor,
     mut sz_a: usize,
@@ -1467,7 +1468,11 @@ impl HashmapMergeFrame {
         use crate::merge::{HALLOC_EXTRA, HEAD_ARRAY, HEAD_BITMAP, NODE_BITMAP};
 
         let (abm, bbm) = self.bitmaps();
-        let bitmap = u16::try_from(abm | bbm).unwrap();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "erl_map.h MAKE_MAP_HEADER casts the Uint32 abm | bbm union to Uint16"
+        )]
+        let bitmap = (abm | bbm) as u16;
         // SAFETY: start_children initialized ix before the merge appended the children.
         let count = unsafe { self.ix.assume_init() } as usize;
         debug_assert_eq!(count, bitmap.count_ones() as usize);

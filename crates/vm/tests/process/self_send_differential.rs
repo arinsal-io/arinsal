@@ -5,7 +5,7 @@ use arinsal_term::Term;
 const MODULE: &str = "self_send_probe";
 const SOURCE: &str = r#"
 -module(self_send_probe).
--export([run/1, worker/2]).
+-export([run/1, worker/2, self_and_peer/0]).
 
 literal() -> [{literal, 1, 2, 3, 4, 5, 6, 7, 8}, <<"literal binary kept in the literal area">>, #{1 => a, 2 => b}].
 
@@ -102,6 +102,33 @@ selective(N, Acc) ->
 
 flush() ->
     receive M -> [M | flush()] after 0 -> [] end.
+
+%% The sender holds its own main lock for every send; only the send to itself shares the
+%% term, the peer gets a copy, and the peer's echo is copied back.
+self_and_peer() ->
+    Self = self(),
+    Peer = spawn(fun() -> peer(Self, 0) end),
+    List = lists:seq(1, 200),
+    Tuple = {List, <<"bin">>, #{k => List}},
+    Sum = self_and_peer(300, Peer, Tuple, 0),
+    Peer ! stop,
+    receive {peer_done, Peer, Count} -> {Sum, Count, flush()} end.
+
+self_and_peer(0, _Peer, _Tuple, Sum) -> Sum;
+self_and_peer(N, Peer, Tuple, Sum) ->
+    Peer ! {N, Tuple},
+    self() ! {N, Tuple},
+    Own = receive {N, T} when T =:= Tuple -> T end,
+    Back = receive {echo, N, B} when B =:= Tuple -> B end,
+    {L, _, _} = Own,
+    {L, _, _} = Back,
+    self_and_peer(N - 1, Peer, Tuple, Sum + length(L)).
+
+peer(Parent, Count) ->
+    receive
+        stop -> Parent ! {peer_done, self(), Count};
+        {N, T} -> Parent ! {echo, N, T}, peer(Parent, Count + 1)
+    end.
 "#;
 
 const KINDS: [(i64, &str); 11] = [
@@ -129,6 +156,27 @@ fn self_send_matches_otp() {
 #[test]
 fn self_send_off_heap_queue_matches_otp() {
     run_kinds(&[(6, "off-heap queue")]);
+}
+
+/// A process that sends to itself and to another process, as `erts_send_message` decides
+/// by `receiver == sender`, gets the same messages in the same order as on OTP.
+#[test]
+fn self_and_peer_send_matches_otp() {
+    let reference = RefErl::start().expect("start OTP 29.1.1");
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile self send probe");
+    reference.load(MODULE, &beam).expect("load self send probe");
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load probe into Arinsal");
+    let expected = match reference.call(MODULE, "self_and_peer", &[]) {
+        CallResult::Ok(term) => term,
+        other => panic!("OTP self_and_peer failed: {other:?}"),
+    };
+    let outcome = vm
+        .eval_scheduled(MODULE, "self_and_peer", &[], 1)
+        .unwrap_or_else(|error| panic!("Arinsal self_and_peer failed: {error:?}"));
+    similar_asserts::assert_eq!(expected, outcome.term, "self and peer send");
 }
 
 fn run_kinds(kinds: &[(i64, &str)]) {

@@ -18,7 +18,9 @@ impl crate::CP<'_> {
         receiver_locks: ErtsProcLocks,
         value: Term,
     ) {
-        let (token, token_words) = if crate::seq_trace::has_token(self.process()) {
+        let mut state = receiver.state();
+        let has_token = crate::seq_trace::has_token(self.process());
+        let (token, token_words) = if has_token {
             std::hint::cold_path();
             let stoken =
                 crate::seq_trace::on_send(self.as_ptr(), receiver.proc_ref().pid().into(), value);
@@ -40,16 +42,16 @@ impl crate::CP<'_> {
             );
             arinsal_term::validate::check_deep_if_active(self.heap(), value, "send_counted value");
         }
-        // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1: a process
-        // that sends to itself, with no sequential trace token and an on-heap message queue,
-        // queues the term itself. It is neither sized nor copied, and no reductions are bumped
-        // for its size.
-        let mut state = receiver.state();
+        // The no-token branch of erts_send_message: `receiver == sender &&
+        // !(receiver_state & ERTS_PSFLG_OFF_HEAP_MSGQ)` queues the sender's own term. It is
+        // neither sized nor copied, and no reductions are bumped for its size.
         let mut receiver_locks = receiver_locks;
-        let shares_own_term = receiver_locks & ERTS_PROC_LOCK_MAIN != 0
-            && token == Term::NIL
-            && !state.intersects(crate::psflg::OFF_HEAP_MSGQ);
-        if shares_own_term {
+        if !has_token
+            && std::ptr::eq(self.process(), &**receiver.proc_ref())
+            && !state.intersects(crate::psflg::OFF_HEAP_MSGQ)
+        {
+            // erts: ASSERT((*receiver_locks) & ERTS_PROC_LOCK_MAIN) under lock checking.
+            debug_assert!(receiver_locks & ERTS_PROC_LOCK_MAIN != 0);
             let mut mp = crate::erts_alloc_message(0);
             mp.message_words_mut().set_token(Term::NIL);
             crate::erts_queue_proc_message(
