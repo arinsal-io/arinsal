@@ -10,5 +10,7 @@ Reference documentation for Arinsal, for users and contributors.
    1. [What Arinsal replaces](scope.md)
    2. [Versioning](versions.md)
    3. [Compatibility status](status.md)
-3. Contributing
+3. Benchmarks
+   1. [Library function benchmarks](benchmarks/README.md)
+4. Contributing
    1. [Development setup and testing](contributing/testing.md)
