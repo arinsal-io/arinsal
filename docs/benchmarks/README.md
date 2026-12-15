@@ -88,6 +88,7 @@ JSON document whose encoding is at least 1024 bytes. The exact inputs are the
 | flags | `+S 1:1` (one scheduler, one dirty CPU scheduler) on both runtimes, `-noshell`; nothing else |
 | pinning | both runtimes run under `taskset -c 4,12` (the two hardware threads of one physical core) |
 | machine load | `run.py` reads `/proc/loadavg` before each case and records the maximum 1-min load. The benchmark's own VM keeps one CPU busy and adds 1.0 to the 1-min load, so the limit is 2.0: 1.0 for other work plus 1.0 for the benchmark. Above it `run.py` warns and `results.md` says the numbers are not publishable. Published tables are taken within the limit |
+| one run at a time | `run.py` takes an exclusive lock (`arinsal_bench_modules.lock` in the system temp directory) before it starts any VM; a second `run.py` on the same machine waits until the first one exits, so two runs never share CPUs |
 
 CPU time and RSS are read from Linux `/proc` files; on other operating systems
 those columns are empty and no pinning is applied.

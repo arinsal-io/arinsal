@@ -12,6 +12,7 @@ See docs/benchmarks/README.md for the method.
 """
 import argparse
 import datetime
+import fcntl
 import json
 import math
 import os
@@ -21,6 +22,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -57,6 +59,8 @@ SECTIONS = [
 ]
 
 LINUX = sys.platform.startswith("linux")
+# One measuring run per machine: two runs at once share CPUs and spoil each other's numbers.
+LOCK = os.path.join(tempfile.gettempdir(), "arinsal_bench_modules.lock")
 
 
 def die(msg):
@@ -93,6 +97,17 @@ def run_vm(args, erl, mode_args):
         tail = " ".join((p.stderr.strip().splitlines() or lines or [""])[-2:])
         return False, lines, err or f"exit status {p.returncode}: {tail}"[:300]
     return True, lines, None
+
+
+def take_machine_lock():
+    """Wait for any other run.py measuring on this machine; the lock is held until exit."""
+    f = open(LOCK, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"waiting for another benchmark run to finish ({LOCK})", flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
 
 
 def compile_bench(args):
@@ -487,6 +502,7 @@ def main():
     if not os.path.exists(os.path.join(args.elixir_ebin, "Elixir.Enum.beam")):
         die(f"no Elixir ebin at {args.elixir_ebin}: pass --elixir-ebin")
 
+    lock = take_machine_lock() if not args.cases_md else None  # noqa: F841 (held until exit)
     compile_bench(args)
     cases = list_cases(args)
     if args.cases_md:
