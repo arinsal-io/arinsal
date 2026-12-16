@@ -6,7 +6,7 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "float_format_differential";
 const SOURCE: &str = r#"
 -module(float_format_differential).
--export([formats/1]).
+-export([formats/1, unaligned/0]).
 
 capture(Fun) ->
     try Fun() of
@@ -45,6 +45,23 @@ formats(Values) ->
       capture(fun() -> float_to_list(F) end),
       [{capture(fun() -> float_to_binary(F, O) end),
         capture(fun() -> float_to_list(F, O) end)} || O <- Options]} || F <- Values].
+
+%% binary_to_float/1 of sub-binaries that start inside a byte (heap and off-heap sizes),
+%% with a NUL after the number, and with tail bits.
+unaligned() ->
+    Texts = [<<"1.5">>, <<"1.5", 0>>, <<"-2.25e3", 0, "junk">>, <<"1,5">>, <<"1.5x">>],
+    Pads = [0, 76, 200],
+    [{Off, size(T) + Pad,
+      capture(fun() ->
+          P = <<T/binary, (binary:copy(<<"x">>, Pad))/binary>>,
+          N = size(P),
+          <<_:Off, S:N/binary, _/bitstring>> = <<0:Off, P/binary, 0:8>>,
+          binary_to_float(S)
+      end),
+      capture(fun() ->
+          <<_:Off, S:12/bitstring, _/bitstring>> = <<0:Off, "1.5", 0:8>>,
+          binary_to_float(S)
+      end)} || T <- Texts, Pad <- Pads, Off <- [0, 1, 3, 7]].
 "#;
 
 #[test]
@@ -106,4 +123,18 @@ fn float_format_bifs_match_erts() {
         let actual = vm.eval_scheduled(MODULE, "formats", &[input], 1).unwrap();
         assert_eq!(actual.term, expected, "inputs: {batch:?}");
     }
+}
+
+#[test]
+fn binary_to_float_of_unaligned_sub_binaries_matches_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(MODULE, "unaligned", &[]) else {
+        panic!("OTP unaligned binary_to_float failed");
+    };
+    let actual = vm.eval_scheduled(MODULE, "unaligned", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
 }

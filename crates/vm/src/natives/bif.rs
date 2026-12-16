@@ -2753,9 +2753,22 @@ pub(crate) extern "C" fn binary_to_float(
         .ok()
         .and_then(|binary| binary.bytes())
     else {
-        return bif_badarg(c_p);
+        return binary_to_float_copied(c_p, p, binary);
     };
     parse_float(c_p, p, bytes)
+}
+
+/// The rest of `erts_get_aligned_binary_bytes` for `binary_to_float_1`: a binary that starts
+/// inside a byte is parsed from an aligned copy; tail bits and other terms are badarg.
+#[cold]
+#[inline(never)]
+fn binary_to_float_copied(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, binary: Term) -> Term {
+    let Some(Ok(value)) =
+        arinsal_term::erl_bits::with_aligned_bytes(binary, arinsal_float::list_to_float)
+    else {
+        return bif_badarg(c_p);
+    };
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).float(value)
 }
 
 fn parse_float(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
