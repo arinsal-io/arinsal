@@ -293,7 +293,7 @@ fn heap_test_args(block: &[String]) -> Option<(u64, u64)> {
         let (base, disp) = parse_mem(rhs)?;
         (base == "r15" && line.starts_with("lea rdx, ")).then_some(u64::try_from(disp).ok()?)
     })?;
-    Some((bytes / 8 - arinsal_term::S_RESERVED as u64, live))
+    Some((bytes / 8 - arinsal_term::s_reserved() as u64, live))
 }
 
 fn source_for_register(block: &[String], register: &str) -> Option<ArgVal> {

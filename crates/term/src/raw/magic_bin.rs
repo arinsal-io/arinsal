@@ -179,15 +179,26 @@ impl MagicRef {
     #[inline]
     // Port of erl_db.c (tid2tab: `ERTS_MAGIC_BIN_DESTRUCTOR(btid) != db_table_tid_destructor`).
     pub fn downcast_ref<T: MagicPayload>(&self) -> Option<&T> {
-        if !std::ptr::fn_addr_eq(self.destructor, T::DESTRUCTOR) {
+        // SAFETY: the live magic binary stays rooted for the returned borrow.
+        let payload = unsafe { Self::data_ptr::<T>(NonNull::from(self))? };
+        // SAFETY: the destructor check identified T and the binary is borrowed for its lifetime.
+        Some(unsafe { payload.as_ref() })
+    }
+
+    /// `ERTS_MAGIC_BIN_DATA` after checking `ERTS_MAGIC_BIN_DESTRUCTOR`.
+    ///
+    /// # Safety
+    /// `bin` must point to a live magic binary for the call and any use of the result.
+    // Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_DATA), OTP-29.1.1.
+    #[inline]
+    pub unsafe fn data_ptr<T: MagicPayload>(bin: NonNull<Self>) -> Option<NonNull<T>> {
+        // SAFETY: the caller keeps the binary header live.
+        let destructor = unsafe { bin.as_ref() }.destructor;
+        if !std::ptr::fn_addr_eq(destructor, T::DESTRUCTOR) {
             return None;
         }
-        let payload = std::ptr::from_ref(self)
-            .cast::<u8>()
-            .wrapping_add(data_offset::<T>())
-            .cast::<T>();
-        // SAFETY: the matching destructor identifies the T payload in this counted block.
-        Some(unsafe { &*payload })
+        // SAFETY: the matching destructor identifies the aligned T payload in this block.
+        Some(unsafe { bin.byte_add(data_offset::<T>()) }.cast())
     }
 
     /// Mutates the inline payload of a process-exclusive trap reference.
@@ -297,6 +308,40 @@ const _: () =
 unsafe impl Send for ZeroCountMagicBin {}
 
 impl ZeroCountMagicBin {
+    /// Allocate a magic binary before its first reference is made.
+    // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1.
+    pub fn create<T: MagicPayload>(payload: T, trailing: usize) -> (Self, NonNull<T>) {
+        let (mut block, data) = MagicBin::create_x_block(
+            ErtsAlcType::BINARY,
+            payload,
+            trailing,
+            1,
+            MAGIC_BIN_DATA_OFFSET + size_of::<T>() + trailing,
+            [0; 3],
+            false,
+            0,
+        );
+        // SAFETY: this new binary has not been published and the creator owns its header.
+        arinsal_erts_process::unique::erts_make_magic_ref_in_array(unsafe {
+            &mut block.as_mut().refn
+        });
+        (Self(block), data)
+    }
+
+    /// Take the first count for the heap's magic reference.
+    // Port of erts/emulator/beam/erl_bif_unique.h (erts_mk_magic_ref_get_refc), OTP-29.1.1.
+    pub fn into_ref(self) -> MagicBin {
+        self.header().refc.fetch_add(1, Ordering::Relaxed);
+        MagicBin(self.0.as_ptr() as usize)
+    }
+
+    /// Dispose of a magic binary whose first reference was never made.
+    // Port of erts/emulator/beam/erl_binary.h (erts_bin_free), OTP-29.1.1.
+    pub fn bin_free(self) {
+        // SAFETY: this token owns disposal of the zero-count magic binary.
+        unsafe { MagicBin::bin_free(self.0) };
+    }
+
     /// Transfer the destructor's disposal authority as the opaque `Binary *`.
     pub fn into_raw(self) -> NonNull<MagicRef> {
         self.0
@@ -623,7 +668,23 @@ impl MagicBin {
     pub fn payload_ptr<T: MagicPayload>(&self) -> Option<NonNull<T>> {
         self.downcast_ref::<T>()?;
         // SAFETY: this block has a live T at the known payload offset.
-        Some(unsafe { self.block().byte_add(data_offset::<T>()).cast() })
+        Some(unsafe { self.payload_ptr_unchecked::<T>() })
+    }
+
+    /// Address the payload of a magic binary whose type is already known.
+    ///
+    /// # Safety
+    /// The caller must own a live binary with an initialized payload of type `T`.
+    // Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_UNALIGNED_DATA), OTP-29.1.1.
+    #[inline(always)]
+    pub unsafe fn payload_ptr_unchecked<T: MagicPayload>(&self) -> NonNull<T> {
+        let payload = Self::as_ptr(self)
+            .cast::<u8>()
+            .wrapping_add(data_offset::<T>())
+            .cast_mut()
+            .cast::<T>();
+        // SAFETY: the live binary contains the validated payload at this offset.
+        unsafe { NonNull::new_unchecked(payload) }
     }
 
     /// Transfers this count to the NIF C owner and returns its trailing data pointer.
@@ -902,9 +963,23 @@ impl crate::Term {
     ///
     /// # Safety
     /// The term's heap and its off-heap owners must stay live for the borrow.
-    // Port of erts/emulator/beam/erl_bif_unique.c (erts_magic_ref2bin), OTP-29.1.1.
     pub unsafe fn magic_ref<'a>(self) -> Option<&'a MagicRef> {
-        Some(thing_block(self.magic_word()?))
+        // SAFETY: the caller keeps the term and its magic binary live for the borrow.
+        let bin = unsafe { self.magic_ref2bin()? };
+        // SAFETY: the live magic reference roots the binary for the returned lifetime.
+        Some(unsafe { bin.as_ref() })
+    }
+
+    /// The allocation pointer in a live `ErtsMRefThing`.
+    ///
+    /// # Safety
+    /// The term's heap and its off-heap owners must stay live for any use of the pointer.
+    // Port of erts/emulator/beam/erl_bif_unique.h (erts_magic_ref2bin), OTP-29.1.1.
+    #[inline]
+    pub unsafe fn magic_ref2bin(self) -> Option<NonNull<MagicRef>> {
+        let word = self.magic_word()?;
+        // SAFETY: a live magic reference holds the nonnull allocation pointer.
+        Some(unsafe { NonNull::new_unchecked(word as *mut MagicRef) })
     }
 }
 

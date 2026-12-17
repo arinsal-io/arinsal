@@ -180,12 +180,12 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
             arity
         };
         (
-            p.collect_heap_roots_objv(live_hf_end, &mut regs[..live], &mut [], 0),
+            p.collect_heap_roots_objv(live_hf_end, &mut regs[..live], 0),
             Term::NON_VALUE,
         )
     } else {
         let mut val = [result];
-        let stats = p.collect_heap_roots_objv(live_hf_end, &mut [], &mut val, 0);
+        let stats = p.collect_heap_roots_objv(live_hf_end, &mut val, 0);
         let result = if p.process().erts_c_p_state_exiting() {
             Term::NON_VALUE
         } else {

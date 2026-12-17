@@ -287,7 +287,7 @@ fn maps_build(c_p: *mut ProcessHeader, reg: *mut Term, bif_number: usize, from_k
         let [list, fill] = crate::bif_table::bif_args::<2>(reg);
         (list, fill)
     } else {
-        (crate::bif_table::bif_args::<1>(reg)[0], Term::NIL)
+        (crate::bif_table::bif_args::<1>(reg)[0], Term::NON_VALUE)
     };
     let init = ycf_reds(p, FROM_LIST_ITERATIONS_PER_RED);
     let mut reds = init;
@@ -308,39 +308,36 @@ fn maps_build(c_p: *mut ProcessHeader, reg: *mut Term, bif_number: usize, from_k
             Some(step)
         })
     });
-    let step = match resumed.flatten() {
-        Some(Some(step)) => {
-            ycf_bump_reds(p, init, reds, FROM_LIST_ITERATIONS_PER_RED);
-            match step {
-                Ok(Some(value)) => return value,
-                Ok(None) => {
-                    p.set_gc_enabled(false);
-                    return ycf_trap(p, reg, bif_number, arity, list);
-                }
-                Err(error) => return map_error(c_p, error),
+    if let Some(Some(step)) = resumed.flatten() {
+        ycf_bump_reds(p, init, reds, FROM_LIST_ITERATIONS_PER_RED);
+        return match step {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                p.set_gc_enabled(false);
+                ycf_trap(p, reg, bif_number, arity, list)
             }
-        }
-        // A spent state (its holder has no trap state) starts a new call, as erts does.
-        _ => {
-            let mut walk = if from_keys {
-                MapBuildWalk::from_keys(list, fill)
-            } else {
-                MapBuildWalk::from_list(list)
-            };
-            let step = {
-                let mut heap = ProcessHeapHandle(p.heap_mut());
-                let mut random = || crate::erts_sched_local_random(0);
-                walk.step(&mut heap, &mut reds, &mut random)
-            };
-            (walk, step)
-        }
+            Err(error) => map_error(c_p, error),
+        };
+    }
+
+    let mut trap_state = None;
+    let result = {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
+        let mut random = || crate::erts_sched_local_random(0);
+        MapBuildWalk::start(
+            list,
+            fill,
+            &mut heap,
+            &mut reds,
+            &mut random,
+            &mut trap_state,
+        )
     };
-    let (walk, step) = step;
     ycf_bump_reds(p, init, reds, FROM_LIST_ITERATIONS_PER_RED);
-    match step {
-        Ok(Some(value)) => value,
-        Ok(None) => build_first_trap(p, reg, bif_number, arity, walk),
-        Err(error) => map_error(c_p, error),
+    if let Some(walk) = trap_state {
+        build_first_trap(p, reg, bif_number, arity, walk)
+    } else {
+        result.unwrap_or_else(|error| map_error(c_p, error))
     }
 }
 

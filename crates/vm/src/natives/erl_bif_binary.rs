@@ -7,18 +7,25 @@
 //! runs out of reductions is exported into a magic binary (`bf_context_export`), disables GC
 //! and `BIF_TRAP3`s to the hidden `erlang:binary_find_trap/3` export.
 
+use crate::big::erts_make_integer;
 use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export, bump_reds};
 use crate::natives::erl_bif_lists::bif_reds_left;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{BinRef, Cons, Tuple};
+use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{
-    ErtsCodePtr, HeapFactory, HeapReservation, MagicBin, Term, TermBuilder, atoms,
-    erts_extracted_bitstring_size,
+    ErtsCodePtr, HeapFactory, HeapReservation, MagicBin, Term, TermBuilder, ZeroCountMagicBin,
+    atoms,
 };
 
 mod raw;
-use raw::{AhoCorasick, BoyerMoore, NodePtr};
+pub(crate) use raw::erts_binary_part;
+use raw::{
+    AhoCorasick, BinaryFindAllData, BinaryFindData, BinaryFindFirstData, BoyerMoore,
+    FindallDataPtr, NodePtr, ac_find_all_non_overlapping, ac_find_first_match,
+    bm_find_all_non_overlapping, bm_find_first_match, do_split_single_result,
+};
+use std::mem::MaybeUninit;
 
 static BINARY_FIND_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 static BINARY_LONGEST_PREFIX_TRAP_EXPORT: crate::export::ExportStatic =
@@ -81,24 +88,9 @@ fn binary_copy_trap_export() -> &'static arinsal_term::ExportEntry {
 /// `ALPHABET_SIZE`.
 const ALPHABET_SIZE: usize = 256;
 
-/// `FindallData`.
-#[derive(Clone, Copy)]
-struct FindallData {
-    pos: usize,
-    len: usize,
-    epos: Term,
-    elen: Term,
-}
-
-/// An unused `FindallData` slot of `erts_alloc`/`erts_realloc`.
-const FINDALL_DATA_UNUSED: FindallData = FindallData {
-    pos: 0,
-    len: 0,
-    epos: Term::NIL,
-    elen: Term::NIL,
-};
-
 /// `ACFindAllState`.
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct ACFindAllState {
     q: NodePtr,
     pos: usize,
@@ -106,29 +98,35 @@ struct ACFindAllState {
     m: usize,
     allocated: usize,
     /// `out`: `allocated` slots, freed by `ac_clean_find_all`.
-    out: Vec<FindallData>,
+    out: FindallDataPtr,
 }
 
 /// `ACFindFirstState`.
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct ACFindFirstState {
     q: NodePtr,
     pos: usize,
     len: usize,
-    candidate: Option<NodePtr>,
+    candidate: NodePtr,
     candidate_start: usize,
 }
 
 /// `BMFindAllState`.
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct BMFindAllState {
     pos: isize,
     len: isize,
     m: usize,
     allocated: usize,
     /// `out`: `allocated` slots, freed by `bm_clean_find_all`.
-    out: Vec<FindallData>,
+    out: FindallDataPtr,
 }
 
 /// `BMFindFirstState`.
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct BMFindFirstState {
     pos: isize,
     len: isize,
@@ -143,29 +141,29 @@ enum BFReturn {
     Ok,
 }
 
-/// `BinaryFindAllContext`; the `d` union is the `ac` and `bm` fields, of which the search
-/// in `ctx->search` uses one. `fa->data` is the `out` of that state (`fa_data`).
+/// `BinaryFindAllContext`.
+#[repr(C)]
 struct BinaryFindAllContext {
-    /// `factory`, set by `erts_factory_proc_prealloc_init` when the result phase starts.
-    factory: Option<HeapFactory>,
+    factory: MaybeUninit<HeapFactory>,
     term: Term,
     head: isize,
     tail: isize,
     end_pos: usize,
     size: usize,
-    ac: ACFindAllState,
-    bm: BMFindAllState,
+    data: FindallDataPtr,
+    d: BinaryFindAllData,
 }
 
-/// `BinaryFindFirstContext`; the `d` union as in [`BinaryFindAllContext`].
+/// `BinaryFindFirstContext`.
+#[repr(C)]
 struct BinaryFindFirstContext {
-    pos: usize,
-    len: usize,
-    ac: ACFindFirstState,
-    bm: BMFindFirstState,
+    pos: MaybeUninit<usize>,
+    len: MaybeUninit<usize>,
+    d: BinaryFindFirstData,
 }
 
 /// `BinaryFindSearch`.
+#[repr(C)]
 struct BinaryFindSearch {
     init: fn(&mut BinaryFindContext),
     find: fn(&mut BinaryFindContext, &[u8]) -> BFReturn,
@@ -176,6 +174,7 @@ struct BinaryFindSearch {
 type BinaryFindResult = fn(&mut crate::CP<'_>, Term, &mut &mut BinaryFindContext) -> Term;
 
 /// `BinaryFindState`.
+#[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BinaryFindState {
     /// `BFSearch`.
@@ -186,30 +185,31 @@ enum BinaryFindState {
     Done,
 }
 
-/// `struct _binary_find_context`; the `u` union is the `fa` and `ff` fields, of which
-/// `BF_FLAG_GLOBAL` selects one.
+/// `struct _binary_find_context` and its active first-match or find-all state.
+#[repr(C)]
 pub(super) struct BinaryFindContext {
     pat_type: Term,
     pat_term: Term,
     /// `Binary *pat_bin` as its address, 0 for `NULL`.
     pat_bin: usize,
-    flags: u32,
+    flags: usize,
     hsstart: usize,
     hsend: usize,
-    loop_factor: usize,
-    exported: bool,
+    loop_factor: i32,
+    exported: i32,
     reds: usize,
     state: BinaryFindState,
     trap_term: Term,
     search: &'static BinaryFindSearch,
     not_found: BinaryFindResult,
     found: BinaryFindResult,
-    fa: BinaryFindAllContext,
-    ff: BinaryFindFirstContext,
+    u: MaybeUninit<BinaryFindData>,
 }
 
-/// `sizeof(BinaryFindContext)` on a 64-bit build: the context magic binary's `orig_size`.
-const ERTS_BINARY_FIND_CONTEXT_SIZE: usize = 312;
+const _: () = {
+    assert!(size_of::<BinaryFindContext>() == 312);
+    assert!(std::mem::offset_of!(BinaryFindContext, u) == 104);
+};
 
 /// `bf_context_destructor`.
 // Port of erts/emulator/beam/erl_bif_binary.c (bf_context_destructor), OTP-29.1.1.
@@ -226,498 +226,110 @@ fn bf_context_finalize(_: &arinsal_term::MagicRef, ctx: &mut BinaryFindContext) 
 arinsal_term::magic_payload!(BinaryFindContext => bf_context_destructor, bf_context_finalize);
 arinsal_term::exclusive_magic_payload!(BinaryFindContext);
 
-impl BinaryFindContext {
-    /// The `BinaryFindContext c_buff` of `binary_match`/`binary_split` before its fields are
-    /// set, and what `sys_memcpy` leaves of the source in `bf_context_export`.
-    fn c_buff() -> Self {
+impl BinaryFindAllContext {
+    // Port of erts/emulator/beam/erl_bif_binary.c (ac_init_find_all, bm_init_find_all),
+    // OTP-29.1.1. The heap factory is initialized if a result build starts.
+    fn new(d: BinaryFindAllData) -> Self {
         Self {
-            pat_type: Term::NON_VALUE,
-            pat_term: Term::NON_VALUE,
-            pat_bin: 0,
-            flags: 0,
-            hsstart: 0,
-            hsend: 0,
-            loop_factor: 1,
-            exported: false,
-            reds: 0,
-            state: BinaryFindState::Done,
-            trap_term: Term::NON_VALUE,
-            search: &BF_SEARCH_BM_SINGLE,
-            not_found: do_match_not_found_result,
-            found: do_match_not_found_result,
-            fa: BinaryFindAllContext {
-                factory: None,
-                term: Term::NIL,
-                head: 0,
-                tail: 0,
-                end_pos: 0,
-                size: 0,
-                ac: ACFindAllState {
-                    q: NodePtr::NULL,
-                    pos: 0,
-                    len: 0,
-                    m: 0,
-                    allocated: 0,
-                    out: Vec::new(),
-                },
-                bm: BMFindAllState {
-                    pos: 0,
-                    len: 0,
-                    m: 0,
-                    allocated: 0,
-                    out: Vec::new(),
-                },
-            },
-            ff: BinaryFindFirstContext {
-                pos: 0,
-                len: 0,
-                ac: ACFindFirstState {
-                    q: NodePtr::NULL,
-                    pos: 0,
-                    len: 0,
-                    candidate: None,
-                    candidate_start: 0,
-                },
-                bm: BMFindFirstState { pos: 0, len: 0 },
-            },
+            factory: MaybeUninit::uninit(),
+            term: Term::NIL,
+            head: 0,
+            tail: 0,
+            end_pos: 0,
+            size: 0,
+            data: FindallDataPtr::NULL,
+            d,
         }
-    }
-}
-
-/// `MYALIGN`-free `erts_alloc`/`erts_realloc` growth of a find-all `out` array: 10 slots, then
-/// doubling.
-#[inline]
-fn grow_findall_data(out: &mut Vec<FindallData>, allocated: &mut usize) {
-    if *allocated == 0 {
-        *allocated = 10;
-    } else {
-        *allocated *= 2;
-    }
-    out.resize(*allocated, FINDALL_DATA_UNUSED);
-}
-
-// ---- Boyer-Moore tables ------------------------------------------------------------------
-
-/// `compute_badshifts`.
-// Port of erts/emulator/beam/erl_bif_binary.c (compute_badshifts), OTP-29.1.1.
-fn compute_badshifts(x: &[u8], badshift: &mut [isize]) {
-    let m = x.len() as isize;
-    for shift in badshift.iter_mut() {
-        *shift = m;
-    }
-    for i in 0..(m - 1) as usize {
-        badshift[x[i] as usize] = m - i as isize - 1;
-    }
-}
-
-/// `compute_suffixes`.
-// Port of erts/emulator/beam/erl_bif_binary.c (compute_suffixes), OTP-29.1.1.
-fn compute_suffixes(x: &[u8], m: isize, suffixes: &mut [isize]) {
-    suffixes[(m - 1) as usize] = m;
-    let mut f = 0;
-    let mut g = m - 1;
-    let mut i = m - 2;
-    while i >= 0 {
-        if i > g && suffixes[(i + m - 1 - f) as usize] < i - g {
-            suffixes[i as usize] = suffixes[(i + m - 1 - f) as usize];
-        } else {
-            if i < g {
-                g = i;
-            }
-            f = i;
-            while g >= 0 && x[g as usize] == x[(g + m - 1 - f) as usize] {
-                g -= 1;
-            }
-            suffixes[i as usize] = f - g;
-        }
-        i -= 1;
-    }
-}
-
-/// `compute_goodshifts`.
-// Port of erts/emulator/beam/erl_bif_binary.c (compute_goodshifts), OTP-29.1.1.
-fn compute_goodshifts(x: &[u8], goodshift: &mut [isize]) {
-    let m = x.len() as isize;
-    let mut suffixes = vec![0; x.len()];
-    compute_suffixes(x, m, &mut suffixes);
-    for shift in goodshift.iter_mut() {
-        *shift = m;
-    }
-    let mut j = 0;
-    let mut i = m - 1;
-    while i >= -1 {
-        if i == -1 || suffixes[i as usize] == i + 1 {
-            while j < m - 1 - i {
-                if goodshift[j as usize] == m {
-                    goodshift[j as usize] = m - 1 - i;
-                }
-                j += 1;
-            }
-        }
-        i -= 1;
-    }
-    for i in 0..m - 1 {
-        goodshift[(m - 1 - suffixes[i as usize]) as usize] = m - 1 - i;
     }
 }
 
 // ---- Aho-Corasick search -----------------------------------------------------------------
 
 /// `AC_LOOP_FACTOR`.
-const AC_LOOP_FACTOR: usize = 10;
+const AC_LOOP_FACTOR: i32 = 10;
 
 /// The `ACTrie` of `ctx->pat_bin`.
 #[inline(always)]
 fn ac_data<'a>(pat_bin: usize) -> &'a AhoCorasick {
-    raw::pat_bin_data::<AhoCorasick>(pat_bin).expect("pat_type == am_ac")
+    raw::pat_bin_data(pat_bin)
 }
 
 /// The `BMData` of `ctx->pat_bin`.
 #[inline(always)]
 fn bm_data<'a>(pat_bin: usize) -> &'a BoyerMoore {
-    raw::pat_bin_data::<BoyerMoore>(pat_bin).expect("pat_type == am_bm")
+    raw::pat_bin_data(pat_bin)
 }
 
 /// `ac_init_find_first_match`.
 // Port of erts/emulator/beam/erl_bif_binary.c (ac_init_find_first_match), OTP-29.1.1.
 fn ac_init_find_first_match(ctx: &mut BinaryFindContext) {
     let act = ac_data(ctx.pat_bin);
-    let state = &mut ctx.ff.ac;
-    state.q = act.root();
-    state.pos = ctx.hsstart;
-    state.len = ctx.hsend;
-    state.candidate = None;
-    state.candidate_start = 0;
-}
-
-/// `ac_find_first_match`: the match that starts first, and of those the one that ends last.
-// Port of erts/emulator/beam/erl_bif_binary.c (ac_find_first_match), OTP-29.1.1.
-fn ac_find_first_match(ctx: &mut BinaryFindContext, haystack: &[u8]) -> BFReturn {
-    let state = &mut ctx.ff.ac;
-    let mut q = state.q;
-    let mut i = state.pos;
-    let mut candidate = state.candidate;
-    let len = state.len;
-    let mut candidate_start = state.candidate_start;
-    let mut reds = ctx.reds;
-
-    while i < len {
-        if reds == 0 {
-            state.q = q;
-            state.pos = i;
-            state.len = len;
-            state.candidate = candidate;
-            state.candidate_start = candidate_start;
-            return BFReturn::Restart;
-        }
-        reds -= 1;
-        let c = haystack[i];
-        while q.edge(c).is_none() && q.failure() != q {
-            q = q.failure();
-        }
-        if let Some(g) = q.edge(c) {
-            q = g;
-        }
-        i += 1;
-        if candidate.is_some() && (i - q.depth()) > candidate_start {
-            break;
-        }
-        if q.final_pattern() != 0 {
-            let mut r = q;
-            while r.final_pattern() < 0 {
-                r = r.failure();
-            }
-            let rstart = i - r.depth();
-            if candidate.is_none_or(|candidate| {
-                rstart < candidate_start
-                    || (rstart == candidate_start && candidate.depth() < q.depth())
-            }) {
-                candidate_start = rstart;
-                candidate = Some(r);
-            }
-        }
-    }
-    ctx.reds = reds;
-    let Some(candidate) = candidate else {
-        return BFReturn::NotFound;
-    };
-    ctx.ff.pos = candidate_start;
-    ctx.ff.len = candidate.depth();
-    BFReturn::Ok
+    ctx.init_ff(BinaryFindFirstData {
+        ac: ACFindFirstState {
+            q: act.root(),
+            pos: ctx.hsstart,
+            len: ctx.hsend,
+            candidate: NodePtr::NULL,
+            candidate_start: 0,
+        },
+    });
 }
 
 /// `ac_init_find_all`.
 // Port of erts/emulator/beam/erl_bif_binary.c (ac_init_find_all), OTP-29.1.1.
 fn ac_init_find_all(ctx: &mut BinaryFindContext) {
     let act = ac_data(ctx.pat_bin);
-    let state = &mut ctx.fa.ac;
-    state.q = act.root();
-    state.pos = ctx.hsstart;
-    state.len = ctx.hsend;
-    state.m = 0;
-    state.allocated = 0;
-    state.out = Vec::new();
+    ctx.init_fa(BinaryFindAllData {
+        ac: ACFindAllState {
+            q: act.root(),
+            pos: ctx.hsstart,
+            len: ctx.hsend,
+            m: 0,
+            allocated: 0,
+            out: FindallDataPtr::NULL,
+        },
+    });
 }
 
 /// `ac_clean_find_all`.
 // Port of erts/emulator/beam/erl_bif_binary.c (ac_clean_find_all), OTP-29.1.1.
 fn ac_clean_find_all(ctx: &mut BinaryFindContext) {
-    ctx.fa.ac.out = Vec::new();
-}
-
-/// `ac_find_all_non_overlapping`: like `ac_find_first_match`, but every match is kept in the
-/// state.
-// Port of erts/emulator/beam/erl_bif_binary.c (ac_find_all_non_overlapping), OTP-29.1.1.
-fn ac_find_all_non_overlapping(ctx: &mut BinaryFindContext, haystack: &[u8]) -> BFReturn {
-    let state = &mut ctx.fa.ac;
-    let mut q = state.q;
-    let mut i = state.pos;
-    let len = state.len;
-    let mut m = state.m;
-    let mut allocated = state.allocated;
-    let mut out = std::mem::take(&mut state.out);
-    let mut reds = ctx.reds;
-
-    while i < len {
-        reds = reds.wrapping_sub(1);
-        if reds == 0 {
-            state.q = q;
-            state.pos = i;
-            state.len = len;
-            state.m = m;
-            state.allocated = allocated;
-            state.out = out;
-            return BFReturn::Restart;
-        }
-        let c = haystack[i];
-        while q.edge(c).is_none() && q.failure() != q {
-            q = q.failure();
-        }
-        if let Some(g) = q.edge(c) {
-            q = g;
-        }
-        i += 1;
-        if q.final_pattern() != 0 {
-            let mut r = q;
-            while r.final_pattern() != 0 {
-                while r.final_pattern() < 0 {
-                    r = r.failure();
-                }
-                let rstart = i - r.depth();
-                let save_m = m;
-                while m > 0
-                    && (out[m - 1].pos > rstart
-                        || (out[m - 1].pos == rstart && out[m - 1].len < r.depth()))
-                {
-                    m -= 1;
-                }
-                if m == 0 || out[m - 1].pos + out[m - 1].len <= rstart {
-                    if m >= allocated {
-                        grow_findall_data(&mut out, &mut allocated);
-                    }
-                    out[m].pos = rstart;
-                    out[m].len = r.depth();
-                    m += 1;
-                } else {
-                    m = save_m;
-                }
-                r = r.failure();
-            }
-        }
-    }
-    ctx.reds = reds;
-    state.m = m;
-    state.allocated = allocated;
-    state.out = out;
-    if m == 0 {
-        BFReturn::NotFound
-    } else {
-        BFReturn::Ok
-    }
+    ctx.fa_mut().d.ac_mut().out.free();
 }
 
 // ---- Boyer-Moore search ------------------------------------------------------------------
 
 /// `BM_LOOP_FACTOR`.
-const BM_LOOP_FACTOR: usize = 10;
-/// `MC_LOOP_FACTOR`: the bytes `memchr` scans per reduction.
-const MC_LOOP_FACTOR: usize = 8;
-
-/// `memchr(&haystack[from], c, mem_read)` as an offset from `from`.
-#[inline(always)]
-fn memchr_from(haystack: &[u8], from: usize, c: u8, mem_read: usize) -> Option<usize> {
-    memchr::memchr(c, &haystack[from..from + mem_read])
-}
-
+const BM_LOOP_FACTOR: i32 = 10;
 /// `bm_init_find_first_match`.
 // Port of erts/emulator/beam/erl_bif_binary.c (bm_init_find_first_match), OTP-29.1.1.
 fn bm_init_find_first_match(ctx: &mut BinaryFindContext) {
-    let state = &mut ctx.ff.bm;
-    state.pos = ctx.hsstart as isize;
-    state.len = ctx.hsend as isize;
-}
-
-/// `bm_find_first_match`.
-// Port of erts/emulator/beam/erl_bif_binary.c (bm_find_first_match), OTP-29.1.1.
-fn bm_find_first_match(ctx: &mut BinaryFindContext, haystack: &[u8]) -> BFReturn {
-    let bmd = bm_data(ctx.pat_bin);
-    let state = &mut ctx.ff.bm;
-    let blen = bmd.len as isize;
-    let len = state.len;
-    let (needle, gs, bs) = bmd.tables();
-    let mut j = state.pos;
-    let mut reds = ctx.reds;
-    let needle_last = blen - 1;
-    let mut mem_read = len - needle_last - j;
-
-    if mem_read <= 0 {
-        return BFReturn::NotFound;
-    }
-    // Save at least one reduction for the loop below.
-    let mem_read_limit = 1usize.wrapping_add(reds.wrapping_sub(1).wrapping_mul(MC_LOOP_FACTOR));
-    mem_read = (mem_read as usize).min(mem_read_limit) as isize;
-
-    match memchr_from(
-        haystack,
-        (j + needle_last) as usize,
-        needle[needle_last as usize],
-        mem_read as usize,
-    ) {
-        None => {
-            reds = reds.wrapping_sub(mem_read as usize / MC_LOOP_FACTOR);
-            j += mem_read;
-        }
-        Some(found) => {
-            // `pos_pointer - &haystack[j]`.
-            reds = reds.wrapping_sub((needle_last as usize + found) / MC_LOOP_FACTOR);
-            j += found as isize;
-        }
-    }
-
-    loop {
-        if j > len - blen {
-            ctx.reds = reds;
-            return BFReturn::NotFound;
-        }
-        reds = reds.wrapping_sub(1);
-        if reds == 0 {
-            state.pos = j;
-            return BFReturn::Restart;
-        }
-        let mut i = needle_last;
-        while i >= 0 && needle[i as usize] == haystack[(i + j) as usize] {
-            i -= 1;
-        }
-        if i < 0 {
-            // found
-            ctx.reds = reds;
-            ctx.ff.pos = j as usize;
-            ctx.ff.len = blen as usize;
-            return BFReturn::Ok;
-        }
-        j += gs[i as usize].max(bs[haystack[(i + j) as usize] as usize] - blen + 1 + i);
-    }
+    ctx.init_ff(BinaryFindFirstData {
+        bm: BMFindFirstState {
+            pos: ctx.hsstart as isize,
+            len: ctx.hsend as isize,
+        },
+    });
 }
 
 /// `bm_init_find_all`.
 // Port of erts/emulator/beam/erl_bif_binary.c (bm_init_find_all), OTP-29.1.1.
 fn bm_init_find_all(ctx: &mut BinaryFindContext) {
-    let state = &mut ctx.fa.bm;
-    state.pos = ctx.hsstart as isize;
-    state.len = ctx.hsend as isize;
-    state.m = 0;
-    state.allocated = 0;
-    state.out = Vec::new();
+    ctx.init_fa(BinaryFindAllData {
+        bm: BMFindAllState {
+            pos: ctx.hsstart as isize,
+            len: ctx.hsend as isize,
+            m: 0,
+            allocated: 0,
+            out: FindallDataPtr::NULL,
+        },
+    });
 }
 
 /// `bm_clean_find_all`.
 // Port of erts/emulator/beam/erl_bif_binary.c (bm_clean_find_all), OTP-29.1.1.
 fn bm_clean_find_all(ctx: &mut BinaryFindContext) {
-    ctx.fa.bm.out = Vec::new();
-}
-
-/// `bm_find_all_non_overlapping`: like `bm_find_first_match`, but every match is kept in the
-/// state.
-// Port of erts/emulator/beam/erl_bif_binary.c (bm_find_all_non_overlapping), OTP-29.1.1.
-fn bm_find_all_non_overlapping(ctx: &mut BinaryFindContext, haystack: &[u8]) -> BFReturn {
-    let bmd = bm_data(ctx.pat_bin);
-    let state = &mut ctx.fa.bm;
-    let blen = bmd.len as isize;
-    let len = state.len;
-    let (needle, gs, bs) = bmd.tables();
-    // Use memchr on start and on every match.
-    let mut i: isize = -1;
-    let mut j = state.pos;
-    let mut m = state.m;
-    let mut allocated = state.allocated;
-    let mut out = std::mem::take(&mut state.out);
-    let mut reds = ctx.reds;
-    let needle_last = blen - 1;
-
-    loop {
-        if i < 0 {
-            let mut mem_read = len - needle_last - j;
-            if mem_read <= 0 {
-                break;
-            }
-            // Save at least one reduction for the loop below.
-            let mem_read_limit =
-                1usize.wrapping_add(reds.wrapping_sub(1).wrapping_mul(MC_LOOP_FACTOR));
-            mem_read = (mem_read as usize).min(mem_read_limit) as isize;
-            match memchr_from(
-                haystack,
-                (j + needle_last) as usize,
-                needle[needle_last as usize],
-                mem_read as usize,
-            ) {
-                None => {
-                    reds = reds.wrapping_sub(mem_read as usize / MC_LOOP_FACTOR);
-                    j += mem_read;
-                }
-                Some(found) => {
-                    reds = reds.wrapping_sub((needle_last as usize + found) / MC_LOOP_FACTOR);
-                    j += found as isize;
-                }
-            }
-        }
-        if j > len - blen {
-            break;
-        }
-        reds = reds.wrapping_sub(1);
-        if reds == 0 {
-            state.pos = j;
-            state.m = m;
-            state.allocated = allocated;
-            state.out = out;
-            return BFReturn::Restart;
-        }
-        i = needle_last;
-        while i >= 0 && needle[i as usize] == haystack[(i + j) as usize] {
-            i -= 1;
-        }
-        if i < 0 {
-            // found
-            if m >= allocated {
-                grow_findall_data(&mut out, &mut allocated);
-            }
-            out[m].pos = j as usize;
-            out[m].len = blen as usize;
-            m += 1;
-            j += blen;
-        } else {
-            j += gs[i as usize].max(bs[haystack[(i + j) as usize] as usize] - blen + 1 + i);
-        }
-    }
-    // done:
-    state.m = m;
-    state.allocated = allocated;
-    state.out = out;
-    ctx.reds = reds;
-    if m == 0 {
-        BFReturn::NotFound
-    } else {
-        BFReturn::Ok
-    }
+    ctx.fa_mut().d.bm_mut().out.free();
 }
 
 // ---- Search functionality interfaces -----------------------------------------------------
@@ -725,7 +337,7 @@ fn bm_find_all_non_overlapping(ctx: &mut BinaryFindContext, haystack: &[u8]) -> 
 /// `do_binary_match_compile`: the `am_bm`/`am_ac` tag and the new pattern binary, or `None`
 /// for badarg.
 // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_match_compile), OTP-29.1.1.
-fn do_binary_match_compile(argument: Term) -> Option<(Term, MagicBin)> {
+fn do_binary_match_compile(argument: Term) -> Option<(Term, ZeroCountMagicBin)> {
     let mut characters = 0usize;
     let mut words = 0usize;
     let mut comp_term = Term::NIL;
@@ -735,7 +347,7 @@ fn do_binary_match_compile(argument: Term) -> Option<(Term, MagicBin)> {
         while let Ok(cell) = Cons::try_from(t) {
             let (b, tail) = cell.pair();
             t = tail;
-            let (_, _, size) = arinsal_term::raw::erts_get_bitstring(b)?;
+            let (_, size) = arinsal_term::raw::bitstring_extent(b)?;
             if size == 0 || size % 8 != 0 {
                 return None;
             }
@@ -746,7 +358,7 @@ fn do_binary_match_compile(argument: Term) -> Option<(Term, MagicBin)> {
             return None;
         }
         comp_term = if words > 1 { argument } else { cell.pair().0 };
-    } else if let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(argument) {
+    } else if let Some((_, size)) = arinsal_term::raw::bitstring_extent(argument) {
         if size == 0 || size % 8 != 0 {
             return None;
         }
@@ -785,16 +397,16 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
         return bif_badarg(c_p);
     };
     let mut heap = HeapReservation::new(p.heap_mut(), 6);
-    let ret = TermBuilder::new(&mut heap).magic_ref(bin);
+    let ret = TermBuilder::new(&mut heap).magic_ref(bin.into_ref());
     heap.take(3).tuple2_at(tag, ret)
 }
 
 /// `BF_FLAG_GLOBAL`.
-const BF_FLAG_GLOBAL: u32 = 0x01;
+const BF_FLAG_GLOBAL: usize = 0x01;
 /// `BF_FLAG_SPLIT_TRIM`.
-const BF_FLAG_SPLIT_TRIM: u32 = 0x02;
+const BF_FLAG_SPLIT_TRIM: usize = 0x02;
 /// `BF_FLAG_SPLIT_TRIM_ALL`.
-const BF_FLAG_SPLIT_TRIM_ALL: u32 = 0x04;
+const BF_FLAG_SPLIT_TRIM_ALL: usize = 0x04;
 
 /// `bf_search_ac_global`.
 static BF_SEARCH_AC_GLOBAL: BinaryFindSearch = BinaryFindSearch {
@@ -827,37 +439,46 @@ static BF_SEARCH_BM_SINGLE: BinaryFindSearch = BinaryFindSearch {
 /// `bf_context_init`.
 // Port of erts/emulator/beam/erl_bif_binary.c (bf_context_init), OTP-29.1.1.
 fn bf_context_init(
-    ctx: &mut BinaryFindContext,
-    not_found: BinaryFindResult,
-    single: BinaryFindResult,
-    global: BinaryFindResult,
+    c_buff: &mut MaybeUninit<BinaryFindContext>,
+    pat_type: Term,
+    pat_term: Term,
     pat_bin: usize,
-) {
-    ctx.exported = false;
-    ctx.state = BinaryFindState::Search;
-    ctx.not_found = not_found;
-    if ctx.flags & BF_FLAG_GLOBAL != 0 {
-        ctx.found = global;
-        if ctx.pat_type == Term::atom(atoms::BM) {
-            ctx.search = &BF_SEARCH_BM_GLOBAL;
-            ctx.loop_factor = BM_LOOP_FACTOR;
-        } else if ctx.pat_type == Term::atom(atoms::AC) {
-            ctx.search = &BF_SEARCH_AC_GLOBAL;
-            ctx.loop_factor = AC_LOOP_FACTOR;
+    flags: usize,
+    (hsstart, hsend): (usize, usize),
+    (not_found, single, global): (BinaryFindResult, BinaryFindResult, BinaryFindResult),
+) -> &mut BinaryFindContext {
+    let bm = pat_type == Term::atom(atoms::BM);
+    debug_assert!(bm || pat_type == Term::atom(atoms::AC));
+    let (search, loop_factor, found) = if flags & BF_FLAG_GLOBAL != 0 {
+        if bm {
+            (&BF_SEARCH_BM_GLOBAL, BM_LOOP_FACTOR, global)
+        } else {
+            (&BF_SEARCH_AC_GLOBAL, AC_LOOP_FACTOR, global)
         }
+    } else if bm {
+        (&BF_SEARCH_BM_SINGLE, BM_LOOP_FACTOR, single)
     } else {
-        ctx.found = single;
-        if ctx.pat_type == Term::atom(atoms::BM) {
-            ctx.search = &BF_SEARCH_BM_SINGLE;
-            ctx.loop_factor = BM_LOOP_FACTOR;
-        } else if ctx.pat_type == Term::atom(atoms::AC) {
-            ctx.search = &BF_SEARCH_AC_SINGLE;
-            ctx.loop_factor = AC_LOOP_FACTOR;
-        }
-    }
-    ctx.trap_term = Term::NON_VALUE;
-    ctx.pat_bin = pat_bin;
+        (&BF_SEARCH_AC_SINGLE, AC_LOOP_FACTOR, single)
+    };
+    let ctx = c_buff.write(BinaryFindContext {
+        pat_type,
+        pat_term,
+        pat_bin,
+        flags,
+        hsstart,
+        hsend,
+        loop_factor,
+        exported: 0,
+        reds: 0,
+        state: BinaryFindState::Search,
+        trap_term: Term::NON_VALUE,
+        search,
+        not_found,
+        found,
+        u: MaybeUninit::uninit(),
+    });
     (ctx.search.init)(ctx);
+    ctx
 }
 
 /// `bf_context_export`: move the context into a new magic binary, with references to it and,
@@ -867,25 +488,25 @@ fn bf_context_export<'a>(
     p: &mut crate::CP<'_>,
     src: &mut BinaryFindContext,
 ) -> &'a mut BinaryFindContext {
-    debug_assert!(!src.exported);
-    let ctx = std::mem::replace(src, BinaryFindContext::c_buff());
+    debug_assert_eq!(src.exported, 0);
+    let ctx = raw::bf_context_copy(src);
     let pat_bin = ctx.pat_bin;
     let make_pat_term = pat_bin != 0 && ctx.pat_term == Term::NON_VALUE;
     let ctx_bin = MagicBin::with_erts_payload_size_and_refn(
         ctx,
-        ERTS_BINARY_FIND_CONTEXT_SIZE,
+        size_of::<BinaryFindContext>(),
         crate::unique::next_ref_words(),
     );
-    let mut heap = ProcessHeapHandle(p.heap_mut());
+    let mut heap = HeapReservation::new(p.heap_mut(), if make_pat_term { 6 } else { 3 });
     let mut builder = TermBuilder::new(&mut heap);
-    let pat_term = make_pat_term.then(|| builder.magic_ref(raw::pat_bin_take(pat_bin)));
+    let pat_term = make_pat_term.then(|| builder.magic_ref(raw::pat_bin_take(pat_bin).into_ref()));
     let trap_term = builder.magic_ref(ctx_bin);
     let ctx = raw::bf_context_data(trap_term);
     if let Some(pat_term) = pat_term {
         ctx.pat_term = pat_term;
     }
     ctx.trap_term = trap_term;
-    ctx.exported = true;
+    ctx.exported = 1;
     ctx
 }
 
@@ -894,11 +515,12 @@ fn bf_context_export<'a>(
 /// `THE_NON_VALUE`).
 // Port of erts/emulator/beam/erl_bif_binary.c (maybe_binary_match_compile), OTP-29.1.1.
 fn maybe_binary_match_compile(
-    ctx: &mut BinaryFindContext,
     arg: Term,
+    pat_type: &mut Term,
+    pat_term: &mut Term,
     pat_bin: &mut usize,
 ) -> BFReturn {
-    ctx.pat_term = Term::NON_VALUE;
+    *pat_term = Term::NON_VALUE;
     if let Ok(tp) = Tuple::try_from(arg) {
         if tp.arity() != 2 {
             return BFReturn::Badarg;
@@ -907,12 +529,12 @@ fn maybe_binary_match_compile(
         if tag.as_atom().is_none() {
             return BFReturn::Badarg;
         }
-        let Some(bin) = raw::magic_ref(mref) else {
-            return BFReturn::Badarg;
-        };
         if (tag != Term::atom(atoms::BM)) && (tag != Term::atom(atoms::AC)) {
             return BFReturn::Badarg;
         }
+        let Some(bin) = raw::magic_ref(mref) else {
+            return BFReturn::Badarg;
+        };
         if (tag == Term::atom(atoms::BM) && bin.downcast_ref::<BoyerMoore>().is_none())
             || (tag == Term::atom(atoms::AC) && bin.downcast_ref::<AhoCorasick>().is_none())
         {
@@ -920,13 +542,13 @@ fn maybe_binary_match_compile(
             return BFReturn::Badarg;
         }
         *pat_bin = std::ptr::from_ref(bin) as usize;
-        ctx.pat_type = tag;
-        ctx.pat_term = mref;
+        *pat_type = tag;
+        *pat_term = mref;
     } else {
         let Some((tag, bin)) = do_binary_match_compile(arg) else {
             return BFReturn::Badarg;
         };
-        ctx.pat_type = tag;
+        *pat_type = tag;
         *pat_bin = raw::pat_bin_give(bin);
     }
     BFReturn::Ok
@@ -982,10 +604,9 @@ fn parse_scope_opt(t: Term, bin_size: usize) -> Option<(usize, usize)> {
 /// `parse_match_opts_list`: `true` for badarg.
 // Port of erts/emulator/beam/erl_bif_binary.c (parse_match_opts_list), OTP-29.1.1.
 fn parse_match_opts_list(l: Term, bin: Term, posp: &mut usize, endp: &mut usize) -> bool {
-    let (_, _, bin_size) =
-        arinsal_term::raw::erts_get_bitstring(bin).expect("ASSERT(is_bitstring(bin))");
+    let (_, bin_size) =
+        arinsal_term::raw::bitstring_extent(bin).expect("ASSERT(is_bitstring(bin))");
     let badarg = |posp: &mut usize, endp: &mut usize| {
-        // Ensure initialization.
         *posp = 0;
         *endp = 0;
         true
@@ -1024,10 +645,10 @@ fn parse_split_opts_list(
     bin: Term,
     posp: &mut usize,
     endp: &mut usize,
-    optp: &mut u32,
+    optp: &mut usize,
 ) -> bool {
-    let (_, _, bin_size) =
-        arinsal_term::raw::erts_get_bitstring(bin).expect("ASSERT(is_bitstring(bin))");
+    let (_, bin_size) =
+        arinsal_term::raw::bitstring_extent(bin).expect("ASSERT(is_bitstring(bin))");
     if bin_size % 8 != 0 {
         return true;
     }
@@ -1085,28 +706,30 @@ fn do_binary_find(
         ctxp.pat_bin = pat_bin;
     }
 
-    let initial_reds = get_reds(p, ctxp.loop_factor);
+    let initial_reds = get_reds(p, ctxp.loop_factor as usize);
     ctxp.reds = initial_reds;
 
     match ctxp.state {
         BinaryFindState::Search => {
-            let ctx = &mut **ctxp;
             let Some(runres) = arinsal_term::erl_bits::with_aligned_bytes(subject, |bytes| {
-                (ctx.search.find)(ctx, bytes)
+                let runres = (ctxp.search.find)(ctxp, bytes);
+                if runres == BFReturn::NotFound {
+                    *res_term = (ctxp.not_found)(p, subject, ctxp);
+                } else if runres == BFReturn::Restart {
+                    if is_first_call {
+                        *ctxp = bf_context_export(p, ctxp);
+                        p.set_gc_enabled(false);
+                    }
+                    *res_term = Term::NON_VALUE;
+                } else {
+                    *res_term = (ctxp.found)(p, subject, ctxp);
+                }
+                runres
             }) else {
                 return do_binary_find_badarg(p, ctxp, is_first_call);
             };
-            if runres == BFReturn::NotFound {
-                *res_term = (ctxp.not_found)(p, subject, ctxp);
-            } else if runres == BFReturn::Restart {
-                if is_first_call {
-                    *ctxp = bf_context_export(p, ctxp);
-                    p.set_gc_enabled(false);
-                }
-                *res_term = Term::NON_VALUE;
+            if runres == BFReturn::Restart {
                 return BFReturn::Restart;
-            } else {
-                *res_term = (ctxp.found)(p, subject, ctxp);
             }
         }
         BinaryFindState::Result => {
@@ -1132,7 +755,7 @@ fn do_binary_find(
     }
     bump_reds(
         p,
-        (initial_reds.wrapping_sub(ctxp.reds) / ctxp.loop_factor) as i32,
+        (initial_reds.wrapping_sub(ctxp.reds) / ctxp.loop_factor as usize) as i32,
     );
     BFReturn::Ok
 }
@@ -1155,32 +778,39 @@ fn do_binary_find_badarg(
 
 /// `binary_match`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_match), OTP-29.1.1.
-fn binary_match(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term, flags: u32) -> Term {
+fn binary_match(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term, flags: usize) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     if !arg1.is_bitstring() {
         return bif_badarg(c_p);
     }
-    let mut c_buff = BinaryFindContext::c_buff();
-    let mut ctx = &mut c_buff;
-    ctx.flags = flags;
-    if parse_match_opts_list(arg3, arg1, &mut ctx.hsstart, &mut ctx.hsend) {
+    let (mut hsstart, mut hsend) = (0, 0);
+    if parse_match_opts_list(arg3, arg1, &mut hsstart, &mut hsend) {
         return bif_badarg(c_p);
     }
+    let (mut pat_type, mut pat_term) = (Term::NON_VALUE, Term::NON_VALUE);
     let mut pat_bin = 0;
-    if maybe_binary_match_compile(ctx, arg2, &mut pat_bin) != BFReturn::Ok {
+    if maybe_binary_match_compile(arg2, &mut pat_type, &mut pat_term, &mut pat_bin) != BFReturn::Ok
+    {
         return bif_badarg(c_p);
     }
-    bf_context_init(
-        ctx,
-        do_match_not_found_result,
-        do_match_single_result,
-        do_match_global_result,
+    let mut c_buff = MaybeUninit::uninit();
+    let mut ctx = bf_context_init(
+        &mut c_buff,
+        pat_type,
+        pat_term,
         pat_bin,
+        flags,
+        (hsstart, hsend),
+        (
+            do_match_not_found_result,
+            do_match_single_result,
+            do_match_global_result,
+        ),
     );
     let mut result = Term::NON_VALUE;
     let runres = do_binary_find(p, arg1, &mut ctx, pat_bin, None, &mut result);
     if runres == BFReturn::Ok && ctx.pat_term == Term::NON_VALUE {
-        drop(raw::pat_bin_take(pat_bin));
+        raw::pat_bin_take(pat_bin).bin_free();
     }
     match runres {
         BFReturn::Ok => result,
@@ -1247,26 +877,34 @@ fn binary_split(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term) -> 
     if !arg1.is_bitstring() {
         return bif_badarg(c_p);
     }
-    let mut c_buff = BinaryFindContext::c_buff();
-    let mut ctx = &mut c_buff;
-    if parse_split_opts_list(arg3, arg1, &mut ctx.hsstart, &mut ctx.hsend, &mut ctx.flags) {
+    let (mut hsstart, mut hsend, mut flags) = (0, 0, 0);
+    if parse_split_opts_list(arg3, arg1, &mut hsstart, &mut hsend, &mut flags) {
         return bif_badarg(c_p);
     }
+    let (mut pat_type, mut pat_term) = (Term::NON_VALUE, Term::NON_VALUE);
     let mut pat_bin = 0;
-    if maybe_binary_match_compile(ctx, arg2, &mut pat_bin) != BFReturn::Ok {
+    if maybe_binary_match_compile(arg2, &mut pat_type, &mut pat_term, &mut pat_bin) != BFReturn::Ok
+    {
         return bif_badarg(c_p);
     }
-    bf_context_init(
-        ctx,
-        do_split_not_found_result,
-        do_split_single_result,
-        do_split_global_result,
+    let mut c_buff = MaybeUninit::uninit();
+    let mut ctx = bf_context_init(
+        &mut c_buff,
+        pat_type,
+        pat_term,
         pat_bin,
+        flags,
+        (hsstart, hsend),
+        (
+            do_split_not_found_result,
+            do_split_single_result,
+            do_split_global_result,
+        ),
     );
     let mut result = Term::NON_VALUE;
     let runres = do_binary_find(p, arg1, &mut ctx, pat_bin, None, &mut result);
     if runres == BFReturn::Ok && ctx.pat_term == Term::NON_VALUE {
-        drop(raw::pat_bin_take(pat_bin));
+        raw::pat_bin_take(pat_bin).bin_free();
     }
     match runres {
         BFReturn::Ok => result,
@@ -1328,20 +966,27 @@ fn do_match_single_result(
     _subject: Term,
     ctxp: &mut &mut BinaryFindContext,
 ) -> Term {
-    let ff = &ctxp.ff;
-    let erlen = erts_make_integer(ff.len, p);
-    let ret = erts_make_integer(ff.pos, p);
+    let (pos, len) = ctxp.ff_mut().position();
+    let erlen = erts_make_integer(len, p.as_ptr().cast());
+    let ret = erts_make_integer(pos, p.as_ptr().cast());
     p.heap_mut().halloc(3).tuple2_at(ret, erlen)
 }
 
-/// The `fa->data = fa->d.{ac,bm}.out` and `fa->size = fa->d.{ac,bm}.m` of a result phase.
+/// Record the search output when the result phase starts.
+// Port of erts/emulator/beam/erl_bif_binary.c (do_match_global_result,
+// do_split_global_result), OTP-29.1.1.
 #[inline(always)]
-fn fa_data(ctx: &mut BinaryFindContext) -> (&mut [FindallData], usize) {
-    if ctx.pat_type == Term::atom(atoms::AC) {
-        (&mut ctx.fa.ac.out, ctx.fa.ac.m)
+fn fa_result_init(ctx: &mut BinaryFindContext) -> &mut BinaryFindAllContext {
+    let ac = ctx.pat_type == Term::atom(atoms::AC);
+    let fa = ctx.fa_mut();
+    (fa.data, fa.size) = if ac {
+        let state = fa.d.ac_mut();
+        (state.out, state.m)
     } else {
-        (&mut ctx.fa.bm.out, ctx.fa.bm.m)
-    }
+        let state = fa.d.bm_mut();
+        (state.out, state.m)
+    };
+    fa
 }
 
 /// `do_match_global_result`: the `[{Pos, Len}]` list, built over as many calls as the
@@ -1355,80 +1000,61 @@ fn do_match_global_result(
     let mut reds = ctxp.reds;
 
     if ctxp.state == BinaryFindState::Search {
-        let (_, size) = fa_data(ctxp);
-        let fa = &mut ctxp.fa;
-        fa.size = size;
+        let exported = ctxp.exported;
+        let fa = fa_result_init(ctxp);
         fa.tail = fa.size as isize - 1;
         fa.head = 0;
         fa.end_pos = 0;
         fa.term = Term::NIL;
-        if !ctxp.exported && (ctxp.fa.size * 2) >= reds {
+        if exported == 0 && (fa.size * 2) >= reds {
             *ctxp = bf_context_export(p, ctxp);
         }
-        ctxp.fa.factory = Some(HeapFactory::proc_prealloc_init(
-            p.heap_mut(),
-            ctxp.fa.size * (3 + 2),
-        ));
+        let fa = ctxp.fa_mut();
+        fa.factory
+            .write(HeapFactory::proc_prealloc_init(p.heap_mut(), fa.size * 5));
         ctxp.state = BinaryFindState::Result;
     }
 
     let ctx = &mut **ctxp;
-    if ctx.fa.end_pos == 0 {
-        let size = ctx.fa.size;
-        let mut i = ctx.fa.head as usize;
-        while i < size {
+    let exported = ctx.exported;
+    let fa = ctx.fa_mut();
+    let mut fad = fa.data;
+    if fa.end_pos == 0 {
+        for i in fa.head as usize..fa.size {
             reds = reds.wrapping_sub(1);
             if reds == 0 {
-                debug_assert!(ctx.exported);
-                ctx.fa.head = i as isize;
+                debug_assert_ne!(exported, 0);
+                fa.head = i as isize;
                 ctx.reds = reds;
                 return Term::NON_VALUE;
             }
-            let (pos, len) = {
-                let fad = &fa_data(ctx).0[i];
-                (fad.pos, fad.len)
-            };
-            let epos = erts_make_integer(pos, p);
-            let elen = erts_make_integer(len, p);
-            let fad = &mut fa_data(ctx).0[i];
-            fad.epos = epos;
-            fad.elen = elen;
-            i += 1;
+            let entry = fad.result_entry(i);
+            let epos = erts_make_integer(entry.pos, p.as_ptr().cast());
+            let elen = erts_make_integer(entry.len, p.as_ptr().cast());
+            entry.set_terms(epos, elen);
         }
-        ctx.fa.end_pos = 1;
-        ctx.fa.head = ctx.fa.tail;
+        fa.end_pos = 1;
+        fa.head = fa.tail;
     }
 
-    let mut factory = ctx
-        .fa
-        .factory
-        .take()
-        .expect("erts_factory_proc_prealloc_init");
-    let mut block = factory.open(p.heap_mut());
-    let mut term = ctx.fa.term;
-    let mut i = ctx.fa.head;
-    let (fad, _) = fa_data(ctx);
+    let factory = raw::result_factory(&mut fa.factory);
+    let mut i = fa.head;
     while i >= 0 {
         reds = reds.wrapping_sub(1);
         if reds == 0 {
-            break;
+            debug_assert_ne!(exported, 0);
+            fa.head = i;
+            ctx.reds = reds;
+            return Term::NON_VALUE;
         }
-        let (tpl, cell) = block.take(5).split_at(3);
-        let FindallData { epos, elen, .. } = fad[i as usize];
-        term = cell.cons_at(tpl.tuple2_at(epos, elen), term);
+        fa.term = raw::match_result_cons(factory, fad.result_entry(i as usize), fa.term);
         i -= 1;
     }
-    factory.park(block);
-    ctx.fa.term = term;
     ctx.reds = reds;
-    if i >= 0 {
-        debug_assert!(ctx.exported);
-        ctx.fa.head = i;
-        ctx.fa.factory = Some(factory);
-        return Term::NON_VALUE;
-    }
-    factory.close(p.heap_mut());
-    term
+    let fa = ctx.fa_mut();
+    let factory = raw::result_factory(&mut fa.factory);
+    factory.erts_factory_close();
+    fa.term
 }
 
 /// `do_split_not_found_result`.
@@ -1439,7 +1065,7 @@ fn do_split_not_found_result(
     ctxp: &mut &mut BinaryFindContext,
 ) -> Term {
     if ctxp.flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL) != 0
-        && arinsal_term::raw::erts_get_bitstring(subject).map(|(_, _, size)| size) == Some(0)
+        && arinsal_term::raw::bitstring_extent(subject).map(|(_, size)| size) == Some(0)
     {
         return Term::NIL;
     }
@@ -1450,53 +1076,6 @@ fn do_split_not_found_result(
 #[inline(always)]
 const fn nbits(x: usize) -> usize {
     x * 8
-}
-
-/// `do_split_single_result`.
-// Port of erts/emulator/beam/erl_bif_binary.c (do_split_single_result), OTP-29.1.1.
-fn do_split_single_result(
-    p: &mut crate::CP<'_>,
-    subject: Term,
-    ctxp: &mut &mut BinaryFindContext,
-) -> Term {
-    let ctx = &**ctxp;
-    let pos = ctx.ff.pos;
-    let len = ctx.ff.len;
-    let source = BinRef::try_from(subject).expect("is_bitstring(subject)");
-    let size = source.bit_len();
-
-    if ctx.flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL) != 0 && size == nbits(pos + len) {
-        if pos > 0 {
-            let words = erts_extracted_bitstring_size(nbits(pos));
-            let (extracted, cell) = p.heap_mut().halloc(words + 2).split_at(words);
-            let extracted = extracted.build_sub_bitstring(source, 0, nbits(pos));
-            cell.cons_at(extracted, Term::NIL)
-        } else {
-            Term::NIL
-        }
-    } else {
-        let hp_need = (BUILD_SUB_BITSTRING_HEAP_NEED + 2) * 2;
-        let mut heap = HeapReservation::new(p.heap_mut(), hp_need);
-
-        let first = if ctx.flags & BF_FLAG_SPLIT_TRIM_ALL != 0 && pos == 0 {
-            Term::NIL
-        } else {
-            let size = nbits(pos);
-            heap.take(erts_extracted_bitstring_size(size))
-                .build_sub_bitstring(source, 0, size)
-        };
-        let offset = nbits(pos + len);
-        let size = size - offset;
-        let rest = heap
-            .take(erts_extracted_bitstring_size(size))
-            .build_sub_bitstring(source, offset, size);
-        let mut ret = heap.take(2).cons_at(rest, Term::NIL);
-        if first != Term::NIL {
-            ret = heap.take(2).cons_at(first, ret);
-        }
-        heap.finish();
-        ret
-    }
 }
 
 /// `do_split_global_result`: the pieces from the last match backwards, built over as many
@@ -1510,90 +1089,71 @@ fn do_split_global_result(
     let mut reds = ctxp.reds;
 
     if ctxp.state == BinaryFindState::Search {
-        let (_, size) = fa_data(ctxp);
-        let fa = &mut ctxp.fa;
-        fa.size = size;
+        let exported = ctxp.exported;
+        let fa = fa_result_init(ctxp);
         fa.tail = fa.size as isize - 1;
         fa.head = fa.tail;
-        let (_, _, subject_size) =
-            arinsal_term::raw::erts_get_bitstring(subject).expect("is_bitstring(subject)");
+        let (_, subject_size) =
+            arinsal_term::raw::bitstring_extent(subject).expect("is_bitstring(subject)");
         fa.end_pos = subject_size / 8;
         fa.term = Term::NIL;
-        if !ctxp.exported && (ctxp.fa.head + 1) as usize >= reds {
+        if exported == 0 && (fa.head + 1) as usize >= reds {
             *ctxp = bf_context_export(p, ctxp);
         }
-        ctxp.fa.factory = Some(HeapFactory::proc_prealloc_init(
+        let fa = ctxp.fa_mut();
+        fa.factory.write(HeapFactory::proc_prealloc_init(
             p.heap_mut(),
-            (ctxp.fa.size + 1) * (BUILD_SUB_BITSTRING_HEAP_NEED + 2),
+            (fa.size + 1) * (BUILD_SUB_BITSTRING_HEAP_NEED + 2),
         ));
         ctxp.state = BinaryFindState::Result;
     }
 
-    let source = BinRef::try_from(subject).expect("is_bitstring(subject)");
-    debug_assert!(source.bit_len().is_multiple_of(8));
+    let source = arinsal_term::raw::erts_get_bitstring_ref(subject).expect("is_bitstring(subject)");
+    debug_assert!(source.size.is_multiple_of(8));
 
     let ctx = &mut **ctxp;
-    let mut do_trim = ctx.flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL);
-    let mut factory = ctx
-        .fa
-        .factory
-        .take()
-        .expect("erts_factory_proc_prealloc_init");
-    let mut block = factory.open(p.heap_mut());
-    let mut term = ctx.fa.term;
-    let mut end_pos = ctx.fa.end_pos;
-    let mut i = ctx.fa.head;
-    let mut flags = ctx.flags;
-    let (fad, _) = fa_data(ctx);
-    let mut trapped = false;
+    let flags = ctx.flags;
+    let exported = ctx.exported;
+    let mut do_trim = flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL);
+    let fa = ctx.fa_mut();
+    let factory = raw::result_factory(&mut fa.factory);
+    let fad = fa.data;
+    let mut i = fa.head;
 
     while i >= 0 {
         reds = reds.wrapping_sub(1);
         if reds == 0 {
+            debug_assert_ne!(exported, 0);
+            fa.head = i;
+            ctx.reds = reds;
             if do_trim == 0 && (flags & BF_FLAG_SPLIT_TRIM) != 0 {
-                flags &= !BF_FLAG_SPLIT_TRIM;
+                ctx.flags &= !BF_FLAG_SPLIT_TRIM;
             }
-            trapped = true;
-            break;
+            return Term::NON_VALUE;
         }
-        let FindallData { pos, len, .. } = fad[i as usize];
-        let extracted_offset = nbits(pos + len);
-        let extracted_size = nbits(end_pos - (pos + len));
+        let (pos, len) = fad.position(i as usize);
+        let extracted_offset = source.offset + nbits(pos + len);
+        let extracted_size = nbits(fa.end_pos - (pos + len));
 
         if !(extracted_size == 0 && do_trim != 0) {
-            let extracted = block
-                .take(erts_extracted_bitstring_size(extracted_size))
-                .build_sub_bitstring(source, extracted_offset, extracted_size);
-            term = block.take(2).cons_at(extracted, term);
+            fa.term =
+                raw::split_result_cons(factory, &source, extracted_offset, extracted_size, fa.term);
             do_trim &= !BF_FLAG_SPLIT_TRIM;
         }
-        end_pos = pos;
+        fa.end_pos = pos;
         i -= 1;
     }
 
-    if !trapped {
-        let extracted_size = nbits(fad[0].pos);
-        if !(extracted_size == 0 && do_trim != 0) {
-            let extracted = block
-                .take(erts_extracted_bitstring_size(extracted_size))
-                .build_sub_bitstring(source, 0, extracted_size);
-            term = block.take(2).cons_at(extracted, term);
-        }
-    }
-
-    factory.park(block);
-    ctx.fa.head = i;
-    ctx.fa.term = term;
-    ctx.fa.end_pos = end_pos;
-    ctx.flags = flags;
+    fa.head = i;
     ctx.reds = reds;
-    if trapped {
-        debug_assert!(ctx.exported);
-        ctx.fa.factory = Some(factory);
-        return Term::NON_VALUE;
+    let fa = ctx.fa_mut();
+    let factory = raw::result_factory(&mut fa.factory);
+    let extracted_size = nbits(fad.position(0).0);
+    if !(extracted_size == 0 && do_trim != 0) {
+        fa.term = raw::split_result_cons(factory, &source, source.offset, extracted_size, fa.term);
     }
-    factory.close(p.heap_mut());
-    term
+    factory.erts_factory_close();
+    fa.term
 }
 
 /// `erlang:binary_find_trap/3`.
@@ -1658,13 +1218,6 @@ fn copy_binary_to_buffer(
 #[inline(always)]
 pub(super) fn term_to_uint(term: Term) -> Option<usize> {
     arinsal_arith::big::term_to_uint(term).map(|n| n as usize)
-}
-
-/// `erts_make_integer(x, p)`.
-// Port of erts/emulator/beam/utils.c (erts_make_integer), OTP-29.1.1.
-#[inline(always)]
-fn erts_make_integer(x: usize, p: &mut crate::CP<'_>) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(x as u64)
 }
 
 /// `binary:first/1`.
@@ -1744,7 +1297,7 @@ pub(crate) extern "C" fn binary_referenced_byte_size_1(
     } else {
         b.size / 8
     };
-    erts_make_integer(size, p)
+    erts_make_integer(size, p.as_ptr().cast())
 }
 
 /// `COMMON_LOOP_FACTOR`.
@@ -1805,8 +1358,8 @@ fn continue_longest_common(
             } else {
                 binary_longest_prefix_trap_export()
             };
-            let smallest = erts_make_integer(smallest_size, p);
-            let pos = erts_make_integer(position, p);
+            let smallest = erts_make_integer(smallest_size, p.as_ptr().cast());
+            let pos = erts_make_integer(position, p.as_ptr().cast());
             let index = Term::make_small(binary_index as i64);
             return bif_trap_export(p, export, &[binaries, index, smallest, pos]);
         }
@@ -1858,7 +1411,7 @@ fn continue_longest_common(
     }
     debug_assert_eq!(position, smallest_size);
     bump_reds(p, ((save_reds - reds) / COMMON_LOOP_FACTOR as isize) as i32);
-    erts_make_integer(position / 8, p)
+    erts_make_integer(position / 8, p.as_ptr().cast())
 }
 
 /// `start_longest_common`.
@@ -1888,7 +1441,7 @@ fn start_longest_common(c_p: *mut ProcessHeader, list: Term, suffix: bool) -> Te
     }
     // Weed out trivial cases as they complicate the main loop.
     if smallest_size == 0 || binary_count == 1 {
-        return erts_make_integer(smallest_size / 8, p);
+        return erts_make_integer(smallest_size / 8, p.as_ptr().cast());
     }
     let mut l = list;
     let binaries =
@@ -2036,78 +1589,6 @@ fn do_encode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> Te
 }
 
 /// `do_decode_unsigned`.
-// Port of erts/emulator/beam/erl_bif_binary.c (do_decode_unsigned), OTP-29.1.1.
-fn do_decode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let Some((base, offset, size)) = arinsal_term::raw::erts_get_bitstring(uns) else {
-        return bif_badarg(c_p);
-    };
-    if !is_endianess(endianess) || size % 8 != 0 {
-        return bif_badarg(c_p);
-    }
-    let big = endianess == Term::atom(arinsal_term::atoms::BIG);
-    let bitoffs = offset % 8;
-    let mut size = size / 8;
-    // With a bit offset, byte `i` is rolled from `bytes[i]` and `bytes[i + 1]`.
-    let mut bytes = raw::bitstring_bytes(
-        base.wrapping_add(offset / 8),
-        size + usize::from(bitoffs != 0),
-    );
-    let byte_at = |bytes: &[u8], i: usize| -> u64 {
-        if bitoffs != 0 {
-            ((u64::from(bytes[i]) << bitoffs) | (u64::from(bytes[i + 1]) >> (8 - bitoffs))) & 0xFF
-        } else {
-            u64::from(bytes[i])
-        }
-    };
-    // Align while rolling.
-    if big {
-        while size != 0 && byte_at(bytes, 0) == 0 {
-            bytes = &bytes[1..];
-            size -= 1;
-        }
-    } else {
-        while size != 0 && byte_at(bytes, size - 1) == 0 {
-            size -= 1;
-        }
-    }
-    if size == 0 {
-        return Term::make_small(0);
-    }
-    if size <= size_of::<u64>() {
-        let mut u = 0u64;
-        if big {
-            for i in 0..size {
-                u = (u << 8) | byte_at(bytes, i);
-            }
-        } else {
-            for i in (0..size).rev() {
-                u = (u << 8) | byte_at(bytes, i);
-            }
-        }
-        return erts_make_integer(u as usize, p);
-    }
-    // Assume big, as we stripped away all zeroes from the MSB part of the binary.
-    let num_parts = size.div_ceil(size_of::<u64>());
-    let bigp = p.heap_mut().halloc(1 + num_parts);
-    bigp.make_pos_bignum_at(num_parts, |digits| {
-        let mut j = size;
-        let mut d = num_parts - 1;
-        let mut roll = |i: usize| {
-            digits[d] = (digits[d] << 8) | byte_at(bytes, i);
-            j -= 1;
-            if j.is_multiple_of(size_of::<u64>()) && j != 0 {
-                d -= 1;
-            }
-        };
-        if big {
-            (0..size).for_each(&mut roll);
-        } else {
-            (0..size).rev().for_each(&mut roll);
-        }
-    })
-}
-
 /// `binary:encode_unsigned/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_encode_unsigned_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_encode_unsigned_1(
@@ -2138,7 +1619,7 @@ pub(crate) extern "C" fn binary_decode_unsigned_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [uns] = crate::bif_table::bif_args::<1>(reg);
-    do_decode_unsigned(c_p, uns, Term::atom(arinsal_term::atoms::BIG))
+    raw::do_decode_unsigned(c_p, uns, Term::atom(arinsal_term::atoms::BIG))
 }
 
 /// `binary:decode_unsigned/2`.
@@ -2149,7 +1630,7 @@ pub(crate) extern "C" fn binary_decode_unsigned_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [uns, endianess] = crate::bif_table::bif_args::<2>(reg);
-    do_decode_unsigned(c_p, uns, endianess)
+    raw::do_decode_unsigned(c_p, uns, endianess)
 }
 
 /// `CopyBinState`.
@@ -2165,30 +1646,6 @@ struct CopyBinState {
 
 /// Number of bits to copy per reduction.
 const BITSTRING_COPY_LOOP_FACTOR: usize = ERTS_CACHE_LINE_SIZE * 8;
-
-/// `binary_copy_loop`.
-// Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_loop), OTP-29.1.1.
-#[inline(always)]
-fn binary_copy_loop(cbs: &mut CopyBinState, trap_offset: usize) {
-    let source = raw::bitstring_bytes(
-        cbs.source_bytes,
-        (cbs.source_offset + cbs.source_size).div_ceil(8),
-    );
-    let target = raw::bitstring_bytes_mut(cbs.target_bytes, cbs.target_size.div_ceil(8));
-    while cbs.copied_bits < trap_offset {
-        let copy_offset = cbs.copied_bits % cbs.source_size;
-        let copy_stride = (trap_offset - cbs.copied_bits).min(cbs.source_size - copy_offset);
-        crate::natives::erl_iolist_generic::copy_bits(
-            target,
-            cbs.copied_bits,
-            source,
-            cbs.source_offset + copy_offset,
-            copy_stride,
-        );
-        cbs.copied_bits += copy_stride;
-    }
-    debug_assert_eq!(cbs.copied_bits, trap_offset);
-}
 
 /// `do_binary_copy`.
 // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_copy), OTP-29.1.1.
@@ -2221,11 +1678,11 @@ fn do_binary_copy(c_p: *mut ProcessHeader, bin: Term, en: Term) -> Term {
         target_size,
         copied_bits: 0,
     };
-    binary_copy_loop(&mut cbs, max_copy_bits.min(target_size));
+    raw::binary_copy_loop(&mut cbs, max_copy_bits.min(target_size));
     if cbs.copied_bits < cbs.target_size {
         // ERTS_BIF_YIELD3: ERTS_VBUMP_ALL_REDS, then BIF_TRAP3.
         crate::bif_traps::vbump_all_reds(p);
-        let copied = erts_make_integer(cbs.copied_bits, p);
+        let copied = erts_make_integer(cbs.copied_bits, p.as_ptr().cast());
         return bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied]);
     }
     bump_reds(p, (cbs.target_size / BITSTRING_COPY_LOOP_FACTOR) as i32);
@@ -2285,7 +1742,7 @@ pub(crate) extern "C" fn binary_copy_trap(
     {
         trap_offset = initial_target_offset + max_copy_bits;
     }
-    binary_copy_loop(&mut cbs, trap_offset);
+    raw::binary_copy_loop(&mut cbs, trap_offset);
     debug_assert!(cbs.copied_bits <= cbs.target_size);
     if cbs.copied_bits == cbs.target_size {
         let bits_copied = cbs.copied_bits - initial_target_offset;
@@ -2293,54 +1750,8 @@ pub(crate) extern "C" fn binary_copy_trap(
         return result;
     }
     crate::bif_traps::vbump_all_reds(p);
-    let copied = erts_make_integer(cbs.copied_bits, p);
+    let copied = erts_make_integer(cbs.copied_bits, p.as_ptr().cast());
     bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied])
-}
-
-/// `erts_binary_part`.
-// Port of erts/emulator/beam/erl_bif_binary.c (erts_binary_part), OTP-29.1.1.
-pub(crate) fn erts_binary_part(
-    c_p: *mut ProcessHeader,
-    binary: Term,
-    epos: Term,
-    elen: Term,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let (Ok(source), Some(mut pos), Some(mut len)) = (
-        BinRef::try_from(binary),
-        term_to_uint(epos),
-        arinsal_arith::big::to_i64(elen),
-    ) else {
-        return bif_badarg(c_p);
-    };
-    if len < 0 {
-        let lentmp = (len as u64).wrapping_neg();
-        // overflow
-        if (lentmp as i64) < 0 {
-            return bif_badarg(c_p);
-        }
-        len = lentmp as i64;
-        if len as usize > pos {
-            return bif_badarg(c_p);
-        }
-        pos -= len as usize;
-    }
-    let len = len as usize;
-    // overflow
-    if pos.wrapping_add(len) < pos || (len > 0 && pos.wrapping_add(len) == pos) {
-        return bif_badarg(c_p);
-    }
-    let size = source.bit_len();
-    if size % 8 != 0 || size / 8 < pos + len {
-        return bif_badarg(c_p);
-    }
-    let mut heap = HeapReservation::fragment_only(p.heap_mut(), BUILD_SUB_BITSTRING_HEAP_NEED);
-    let size = nbits(len);
-    let result = heap
-        .take(erts_extracted_bitstring_size(size))
-        .build_sub_bitstring(source, nbits(pos), size);
-    heap.finish();
-    result
 }
 
 /// `binary:part/3`.
@@ -2382,19 +1793,24 @@ mod tests {
         bytes: &[u8],
         needle: &[u8],
         scope: (usize, usize),
-        flags: u32,
+        flags: usize,
     ) -> Vec<(usize, usize)> {
         let _ = crate::boot::test_scheduler_unstarted(1);
         let pat_bin = raw::pat_bin_give(BoyerMoore::create(needle));
-        let mut ctx = BinaryFindContext::c_buff();
-        ctx.flags = flags;
-        (ctx.hsstart, ctx.hsend) = scope;
-        ctx.pat_type = Term::atom(atoms::BM);
-        bf_context_init(&mut ctx, no_result, no_result, no_result, pat_bin);
+        let mut c_buff = MaybeUninit::uninit();
+        let ctx = bf_context_init(
+            &mut c_buff,
+            Term::atom(atoms::BM),
+            Term::NON_VALUE,
+            pat_bin,
+            flags,
+            scope,
+            (no_result, no_result, no_result),
+        );
         let mut calls = 0;
         let runres = loop {
             ctx.reds = 10;
-            let runres = (ctx.search.find)(&mut ctx, bytes);
+            let runres = (ctx.search.find)(ctx, bytes);
             if runres != BFReturn::Restart {
                 break runres;
             }
@@ -2403,13 +1819,19 @@ mod tests {
         };
         let found = match (runres, flags & BF_FLAG_GLOBAL != 0) {
             (BFReturn::NotFound, _) => vec![],
-            (_, false) => vec![(ctx.ff.pos, ctx.ff.len)],
-            (_, true) => ctx.fa.bm.out[..ctx.fa.bm.m]
-                .iter()
-                .map(|fad| (fad.pos, fad.len))
-                .collect(),
+            (_, false) => {
+                let ff = ctx.ff_mut();
+                vec![ff.position()]
+            }
+            (_, true) => {
+                let state = ctx.fa_mut().d.bm_mut();
+                (0..state.m).map(|i| state.out.position(i)).collect()
+            }
         };
-        drop(raw::pat_bin_take(pat_bin));
+        if let Some(done) = ctx.search.done {
+            done(ctx);
+        }
+        raw::pat_bin_take(pat_bin).bin_free();
         found
     }
 

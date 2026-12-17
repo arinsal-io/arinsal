@@ -3,14 +3,17 @@
 pub(crate) mod mmap;
 pub(crate) mod mseg;
 
-use crate::alloc_util::{AllctrState, CpoolStat};
+use crate::alloc_util::{AllctrState, AllocError, CpoolStat};
 use crate::ddq::DdTail;
 use crate::instances::{ErtsThrAllocData, ThreadSpecificAllocators};
-use crate::typed::ErtsAllocatorFunctions;
+use crate::typed::{
+    BinaryBlock, ErtsAllocatorFunctions, binary_alc_type, erts_realloc_enomem, erts_realloc_fnf,
+};
 use arinsal_thr_progress::InitOnceStatic;
 use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
@@ -1145,6 +1148,61 @@ pub type MagicDestructorFn = fn(std::ptr::NonNull<u64>) -> bool;
 const MAGIC_DESTRUCTOR_OFFSET: usize = 32;
 const MAGIC_REFN_OFFSET: usize = 40;
 const MAGIC_ATYPE_OFFSET: usize = 52;
+
+/// Resize the uniquely owned Binary, leaving it live at its original address on failure.
+///
+/// # Safety
+/// `bp` must be a live normal or driver Binary. The caller must exclusively own its
+/// reference and replace any stored address if the allocation moves.
+// Port of erts/emulator/beam/erl_binary.h:321 (erts_bin_realloc_fnf), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_bin_realloc_fnf(
+    bp: NonNull<u64>,
+    size: usize,
+) -> Result<NonNull<u64>, AllocError> {
+    // SAFETY: the caller keeps the Binary live and exclusively owns its header.
+    let flags = unsafe { bp.as_ptr().read() };
+    debug_assert_eq!(flags & crate::typed::BIN_FLAG_MAGIC, 0);
+    let bytes = BinaryBlock::allocation_size(size, flags)?;
+    let resized = erts_realloc_fnf(binary_alc_type(flags), bp.cast(), bytes)?.cast::<u64>();
+    // SAFETY: the resized allocation starts with the same Binary header, with orig_size
+    // at word 3, and is still exclusively owned by the caller.
+    unsafe { resized.as_ptr().add(3).write(size as u64) };
+    Ok(resized)
+}
+
+/// Resize the uniquely owned Binary, aborting the node on allocation failure.
+///
+/// # Safety
+/// The caller must satisfy the requirements of [`erts_bin_realloc_fnf`].
+// Port of erts/emulator/beam/erl_binary.h:350 (erts_bin_realloc), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_bin_realloc(bp: NonNull<u64>, size: usize) -> NonNull<u64> {
+    // SAFETY: the caller guarantees the Binary is live and uniquely owned.
+    match unsafe { erts_bin_realloc_fnf(bp, size) } {
+        Ok(resized) => resized,
+        Err(_) => {
+            // SAFETY: a failed realloc leaves the original Binary and flags live.
+            let flags = unsafe { bp.as_ptr().read() };
+            erts_realloc_enomem(binary_alc_type(flags), size)
+        }
+    }
+}
+
+impl BinaryBlock {
+    /// Resize the Binary while this is its unique owner (`erts_bin_realloc_fnf`).
+    // Port of erts/emulator/beam/erl_binary.h:321 (erts_bin_realloc_fnf), OTP-29.1.1.
+    pub fn realloc_fnf(&mut self, size: usize) -> Result<(), AllocError> {
+        if self.reference_count() != 1 {
+            crate::typed::allocator_abort("Cannot reallocate a binary with multiple owners");
+        }
+        let bp = NonNull::new(self.memory.as_mut_ptr()).expect("live binary payload");
+        // SAFETY: this live Binary handle has exclusive access and its count is one.
+        let resized = unsafe { erts_bin_realloc_fnf(bp, size)? };
+        self.memory.reset(resized.as_ptr(), Self::HEADER_WORDS);
+        Ok(())
+    }
+}
 
 /// `erts_bin_release`: drop one count of the `Binary` at `bp` and free it at zero.
 ///

@@ -710,8 +710,7 @@ impl AllctrState {
         debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         let node = crr.pooled_node();
         let size = self.tn::<true>(node).size();
-        let ageff = self.strategy.is_ageff();
-        self.insert_tree_node::<true>(&self.pooled_tree, node, size, true, ageff, false);
+        self.insert_tree_node::<true>(&self.pooled_tree, node, size, aoff_crr_order(self.strategy));
     }
 
     /// Port of aoff_remove_pooled_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1.

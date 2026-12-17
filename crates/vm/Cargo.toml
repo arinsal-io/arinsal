@@ -29,7 +29,6 @@ arinsal_test_child.workspace = true
 arinsal_arith.workspace = true
 arinsal_maps.workspace = true
 arinsal_bits.workspace = true
-memchr = "2.7.6"
 arinsal_external = { path = "../external" }
 arinsal_re.workspace = true
 arinsal_nif.workspace = true

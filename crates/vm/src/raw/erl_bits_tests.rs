@@ -28,7 +28,8 @@ fn process_with_heap(words: usize) -> crate::EmptyProcess {
 
 /// Call the raw erts entry and tag its returned `ErlSubBits*` as an Erlang term.
 fn invoke_erts_bs_start_match_3(c_p: &mut crate::CP<'_>, source: Term) -> Term {
-    let context = crate::raw::erl_bits::erts_bs_start_match_3(c_p.as_ptr().cast(), source);
+    // SAFETY: the test process owns the source and has reserved space on its heap.
+    let context = unsafe { arinsal_term::raw::erts_bs_start_match_3(c_p.as_ptr().cast(), source) };
     arinsal_term::raw::make_boxed(context)
 }
 

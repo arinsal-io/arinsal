@@ -578,11 +578,17 @@ impl<T, const N: usize> WStack<T, N> {
     /// An empty stack on its default array (DECLARE_ESTACK); allocates nothing.
     #[inline(always)]
     pub fn new() -> Self {
+        Self::with_allocator(ErtsAlcType::ESTACK)
+    }
+
+    /// An empty work stack with the caller's allocation type for a grown array.
+    #[inline(always)]
+    pub fn with_allocator(alloc_type: ErtsAlcType) -> Self {
         Self {
             sp: 0,
             end: N,
             grown: None,
-            alloc_type: ErtsAlcType::ESTACK,
+            alloc_type,
             default: [const { MaybeUninit::uninit() }; N],
         }
     }

@@ -1560,7 +1560,13 @@ fn erts_call_trace(
         word = pre_ms_tracer.word();
         // The call's arguments are the program's argument array. No matching clause is
         // `false`.
-        pam_result = spec.run_trace(p, args, 0, &mut return_flags);
+        // Port of erts/emulator/beam/erl_trace.c:1266 (erts_call_trace), OTP-29.1.1.
+        pam_result = spec.run_trace(
+            p,
+            args,
+            crate::db::match_spec::ERTS_PAM_TMP_RESULT,
+            &mut return_flags,
+        );
     }
 
     match *tracer {
@@ -1575,6 +1581,7 @@ fn erts_call_trace(
                 tracee_flags = get_tracer_ref_flags(p.process(), session).unwrap_or(0);
             }
             if tracee_flags & SILENT != 0 {
+                crate::db::match_spec::erts_match_set_release_result_trace(p.process(), pam_result);
                 return 0;
             }
             if pam_result == Term::atom(atoms::FALSE) {
@@ -1600,6 +1607,9 @@ fn erts_call_trace(
         None,
         pam_result,
     );
+    if match_spec.is_some() {
+        crate::db::match_spec::erts_match_set_release_result_trace(p.process(), pam_result);
+    }
     return_flags
 }
 
@@ -2411,8 +2421,12 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
             let pam_result = match &te.match_spec {
                 None => Term::atom(atoms::TRUE),
                 Some(spec) => {
+                    let self_ = crate::erl_process::ProcPtr::from_ptr(
+                        std::ptr::from_ref(receiver).cast_mut(),
+                    )
+                    .expect("receiver address");
                     let result =
-                        run_event_match(None, id, spec, &[node, sender, msg], &mut scratch);
+                        run_event_match(None, self_, spec, &[node, sender, msg], &mut scratch);
                     if result == Term::atom(atoms::FALSE) || reference.flags() & SILENT != 0 {
                         continue;
                     }
@@ -2468,7 +2482,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
             Some(spec) => {
                 let result = run_event_match(
                     Some(&mut crate::CP::bif_p(c_p.cast())),
-                    id,
+                    probe,
                     spec,
                     &[to, msg],
                     &mut scratch,
@@ -2532,7 +2546,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
 // process the program's `{self}` names.
 fn run_event_match(
     c_p: Option<&mut crate::CP<'_>>,
-    self_: Term,
+    self_: crate::erl_process::ProcPtr,
     program: &crate::db::match_spec::MatchProgram,
     arguments: &[Term],
     scratch: &mut VecHeap,

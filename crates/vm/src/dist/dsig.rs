@@ -9,9 +9,10 @@
 
 use std::sync::atomic::Ordering;
 
+use arinsal_external::TtbSizeContext;
 use arinsal_external::dist::{
     DFLAG_DIST_HDR_ATOM_CACHE, DsigFin, ErtsAtomCacheMap, ErtsDistObufs, ErtsDistOutputBufs,
-    ErtsExtSzRes, TtbDistEncodeContext, TtbDistSizeContext, alloc_dist_obufs, erts_encode_dist_ext,
+    ErtsExtSzRes, TtbDistEncodeContext, alloc_dist_obufs, erts_encode_dist_ext,
     erts_encode_dist_ext_size, erts_encode_ext_dist_header_setup, erts_encode_ext_dist_header_size,
 };
 use arinsal_term::{Term, TermBuilder};
@@ -77,7 +78,7 @@ pub(crate) enum DsigSendRes {
 
 /// `ctx->u`: the size context of `INIT` and `MSG_SIZE`, the encode context from `ALLOC`.
 enum DsigSendU {
-    Sc(TtbDistSizeContext),
+    Sc(TtbSizeContext),
     Ec(TtbDistEncodeContext),
 }
 
@@ -415,7 +416,7 @@ fn dsig_send_encode(
                 if let Some(acmp) = acmp {
                     acmp.reset();
                 }
-                let mut sc = TtbDistSizeContext::new(ctx.dflags);
+                let mut sc = TtbSizeContext::new(ctx.dflags);
                 loop {
                     let mut reds = CONTEXT_REDS;
                     let res = erts_encode_dist_ext_size(

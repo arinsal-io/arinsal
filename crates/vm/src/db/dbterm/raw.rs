@@ -1,8 +1,8 @@
 //! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
 use super::{
-    BlockHeap, COMPRESSED_BIT, DbTerm, DbTreeStack, EtsError, OwnedStackSlots, Prefix, STACK_NEED,
-    StackStorage, StoredTerm, Term, TreeNode,
+    BlockHeap, COMPRESSED_BIT, DIR_END, DbTerm, DbTreeStack, EtsError, OwnedStackSlots, Prefix,
+    STACK_NEED, Slot, StackStorage, StoredTerm, Term, TreeNode,
 };
 use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_free};
 use crate::db::flxctr::FlxCtr;
@@ -12,10 +12,64 @@ use arinsal_external::{erts_encode_ext_ets, erts_encode_ext_size_ets};
 use arinsal_term::raw::{
     Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
 };
-use arinsal_term::{HeapAlloc, HeapReservation, copy_term, size_object};
-use std::mem::MaybeUninit;
+use arinsal_term::{HeapFactory, HeapWithOffHeap, copy_term, size_object};
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
+
+/// `GETKEY` for a tuple whose arity was checked by the insert BIF.
+// Port of erts/emulator/beam/erl_db_util.h (GETKEY), OTP-29.1.1.
+#[inline]
+pub(in crate::db) fn getkey(object: Term, keypos: usize) -> Term {
+    // SAFETY: the insert BIF validated the tuple and its one-based key position.
+    unsafe { Term::from_raw_bits(object.raw_ptr().add(keypos).read()) }
+}
+
+/// The local node-link and direction stacks of the non-recursive AVL routines.
+// Port of erts/emulator/beam/erl_db_tree.c:898 (db_put_tree_common), OTP-29.1.1.
+pub(super) struct Path {
+    slots: [MaybeUninit<Slot>; STACK_NEED],
+    dirs: [MaybeUninit<i32>; STACK_NEED + 1],
+    tpos: usize,
+    dpos: usize,
+}
+
+impl Path {
+    #[inline]
+    pub(super) fn new() -> Self {
+        let mut dirs = [MaybeUninit::uninit(); STACK_NEED + 1];
+        dirs[0].write(DIR_END);
+        Self {
+            slots: [MaybeUninit::uninit(); STACK_NEED],
+            dirs,
+            tpos: 0,
+            dpos: 1,
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, slot: Slot, dir: i32) {
+        self.dirs[self.dpos].write(dir);
+        self.dpos += 1;
+        self.slots[self.tpos].write(slot);
+        self.tpos += 1;
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<(Slot, i32)> {
+        let dpos = self.dpos - 1;
+        // SAFETY: the direction prefix holds the sentinel followed by the pushed directions.
+        let dir = unsafe { self.dirs[dpos].assume_init() };
+        if dir == DIR_END {
+            return None;
+        }
+        self.dpos = dpos;
+        self.tpos -= 1;
+        // SAFETY: every direction above DIR_END has one initialized slot.
+        let slot = unsafe { self.slots[self.tpos].assume_init() };
+        Some((slot, dir))
+    }
+}
 
 /// `db_realloc_term(tb, old, old_sz, new_sz, offset)`: resize a term block; with `-r`
 /// (`erts_ets_realloc_always_moves`) always to a new block, copying the `offset` header bytes
@@ -201,6 +255,43 @@ impl Drop for TmpDbTerm {
 }
 
 impl StoredTerm {
+    // Port of erts/emulator/beam/erl_db_util.h:425 (db_copy_object_from_ets), OTP-29.1.1.
+    #[inline(always)]
+    pub(in crate::db) fn db_copy_object_from_ets<H: HeapWithOffHeap>(
+        &self,
+        keypos: usize,
+        offset: usize,
+        hpp: &mut *mut u64,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
+        if self.is_compressed() {
+            return self.copy_from_comp(keypos, offset, hpp, dst);
+        }
+        let tuple = arinsal_term::raw::copy_shallow_x(self.words(), hpp, dst.off_heap());
+        // SAFETY: this DbTerm starts at a tuple header, copied into the destination.
+        Ok(unsafe { Term::from_raw_bits(tuple as u64 | 2) })
+    }
+
+    /// Copy an ordered-set result and its singleton list into one heap allocation.
+    // Port of erts/emulator/beam/erl_db_tree.c:1019 (db_get_tree_common), OTP-29.1.1.
+    #[inline(always)]
+    pub(in crate::db) fn copy_cons<H: HeapWithOffHeap>(
+        &self,
+        keypos: usize,
+        offset: usize,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
+        let size = self.alloc_words() + 2;
+        let mut hp = dst.alloc_halloc(size);
+        let end = hp.wrapping_add(size);
+        let copy = self.db_copy_object_from_ets(keypos, offset, &mut hp, dst)?;
+        // SAFETY: the copy consumed at most size - 2 words of this allocation.
+        let cell = unsafe { std::slice::from_raw_parts_mut(hp.cast::<MaybeUninit<u64>>(), 2) };
+        let list = arinsal_term::raw::Uninit::from(cell).cons_at(copy, Term::NIL);
+        dst.hrelease(end, hp.wrapping_add(2));
+        Ok(list)
+    }
+
     /// Read a field at a validated one-based tuple position.
     #[inline(always)]
     pub(in crate::db) fn update_field(&self, position: usize) -> Term {
@@ -412,6 +503,7 @@ unsafe impl Sync for TreeRoot {}
 
 impl TreeRoot {
     // Port of erts/emulator/beam/erl_db_tree.c (get_static_stack), OTP-29.1.1.
+    #[inline]
     pub(in crate::db) fn get_static_stack<'a>(
         &'a self,
         counters: &'a crate::db::flxctr::FlxCtr,
@@ -478,9 +570,16 @@ impl std::ops::DerefMut for DbTreeStackGuard<'_> {
     }
 }
 
-impl Drop for DbTreeStackGuard<'_> {
+impl DbTreeStackGuard<'_> {
+    /// Release the stack at the end of `find_node`.
+    #[inline(always)]
+    pub(in crate::db) fn release(self) {
+        ManuallyDrop::new(self).release_stack();
+    }
+
     // Port of erts/emulator/beam/erl_db_tree.c (release_stack), OTP-29.1.1.
-    fn drop(&mut self) {
+    #[inline(always)]
+    fn release_stack(&self) {
         if let Some(table) = self.table
             && self.stack.as_ptr() == table.static_stack.get()
         {
@@ -493,6 +592,12 @@ impl Drop for DbTreeStackGuard<'_> {
                 DYNAMIC_STACK_BYTES,
             );
         }
+    }
+}
+
+impl Drop for DbTreeStackGuard<'_> {
+    fn drop(&mut self) {
+        self.release_stack();
     }
 }
 
@@ -529,15 +634,15 @@ impl StoredTerm {
         self.is_compressed() && self.update_field(index + 1).word() & 3 == 0
     }
 
-    pub(in crate::db) fn decode_element<H: HeapAlloc + ?Sized>(
+    pub(in crate::db) fn decode_element(
         &self,
         index: usize,
         offset: usize,
-        heap: &mut HeapReservation<'_, H>,
+        factory: &mut HeapFactory,
     ) -> Result<Term, EtsError> {
         let bytes = self.encoded_element(index, offset).expect("encoded field");
         // SAFETY: the bytes and their internal references come from the live compressed row.
-        Ok(unsafe { arinsal_external::external_dec_term::erts_decode_ext_ets(heap, bytes) }?)
+        Ok(unsafe { arinsal_external::external_dec_term::erts_decode_ext_ets(factory, bytes) }?)
     }
 
     pub(in crate::db) fn decoded_element_words(
@@ -550,7 +655,7 @@ impl StoredTerm {
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_copy_from_comp), OTP-29.1.1.
-    pub(in crate::db) fn copy_from_comp<H: HeapAlloc>(
+    pub(in crate::db) fn copy_from_comp<H: HeapWithOffHeap>(
         &self,
         keypos: usize,
         offset: usize,
@@ -569,8 +674,8 @@ impl StoredTerm {
         let copied_key = unsafe { copy_struct_at(key, size_object(key), hpp, dst) };
         // SAFETY: the key slot lies inside the tuple.
         unsafe { hp.add(keypos).write(copied_key.word()) };
-        let end = hpp.wrapping_add(self.term_size_words() - (arity + 1));
-        let mut factory = HeapReservation::static_init(dst, *hpp, end);
+        let mut factory =
+            HeapFactory::static_init(*hpp, self.term_size_words() - (arity + 1), dst.off_heap());
         for position in (1..=arity).rev() {
             if position != keypos {
                 let value = self.update_field(position);
@@ -583,7 +688,8 @@ impl StoredTerm {
                 unsafe { hp.add(position).write(value.word()) };
             }
         }
-        *hpp = factory.close_static();
+        *hpp = factory.cursor();
+        factory.erts_factory_close();
         // SAFETY: `hp` is the tuple header just written.
         Ok(unsafe { Term::from_raw_bits(hp as u64 | 2) })
     }
@@ -733,7 +839,7 @@ pub(in crate::db) fn store_term<P: Prefix>(
         // SAFETY: the exclusive table or base-node lock protects the old payload
         // and its owned off-heap chain until this call finishes.
         unsafe { cleanup_off_heap(head) };
-        let old_size = old.data.term_size_words();
+        let old_size = old.data.meta as usize;
         old.resize(counters, old_size, size);
         old
     } else {

@@ -252,6 +252,9 @@ cases() ->
             <<131, 121, 0, 0, 0, 0, 97, 1>>, Rec, BadFlag,
             binary:part(Rec, 0, byte_size(Rec) - 1)],
     [r(fun() -> binary_to_term(B, Opts) end) || B <- Bins, Opts <- [[], [safe], [used]]] ++
+    [r(fun() -> binary_to_term(B, [used]) end) ||
+        Bin <- [<<131, 104, 2, 97, 1, 97, 2, 0:512>>, <<131, 104, 2, 97, 1, 0:512>>, <<>>],
+        B <- [unaligned(Bin)]] ++
     %% LOCAL_EXT: the block hash of the wrapped term is checked in slices.
     [r(fun() -> binary_to_term(term_to_binary(lists:seq(1, N), [local])) =:= lists:seq(1, N) end)
      || N <- [10, 1000, 300000, 1500000]] ++
@@ -268,6 +271,10 @@ cases() ->
            binary_to_term(<<131, 104, 2, 121, Hash:32, Body/binary, 97, 42>>)
                =:= {Payload, 42}
        end) || Hash <- [LocalHash, LocalHash bxor 1]].
+unaligned(Bin) ->
+    Size = byte_size(Bin),
+    <<_:3, Part:Size/binary, _:5>> = <<5:3, Bin/binary, 19:5>>,
+    Part.
 "#;
 
 #[test]

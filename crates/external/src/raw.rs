@@ -13,7 +13,6 @@ use arinsal_term::Term;
 #[inline(always)]
 pub(crate) fn initialize_ttb_storage(
     storage: &mut std::mem::MaybeUninit<super::TtbContextStorage>,
-    term: Term,
     dflags: u64,
     level: u8,
     iovec: bool,
@@ -27,31 +26,67 @@ pub(crate) fn initialize_ttb_storage(
         std::ptr::addr_of_mut!((*storage).context).write(std::mem::MaybeUninit::uninit());
         std::ptr::addr_of_mut!((*storage).initialized).write(false);
         let context = std::ptr::addr_of_mut!((*storage).context).cast::<super::TtbContext>();
-        let mut encoded = 1;
-        if dflags & super::DFLAG_LOCAL_EXT != 0 {
-            encoded += 5;
-        }
         std::ptr::addr_of_mut!((*context).state).write(super::TtbState::Size);
         std::ptr::addr_of_mut!((*context).dflags).write(dflags);
         std::ptr::addr_of_mut!((*context).level).write(level);
-        std::ptr::addr_of_mut!((*context).size).write(super::TtbSizeContext {
-            work: arinsal_term::raw::SavedWordStack::new(),
-            current: Some(term),
-            encoded,
-            output: encoded,
-            done: false,
-        });
-        std::ptr::addr_of_mut!((*context).encode).write(super::TtbEncodeContext {
-            work: arinsal_term::raw::SavedWordStack::new(),
-            current: Some(term),
-            written: 0,
-            direct_started: false,
-        });
-        std::ptr::addr_of_mut!((*context).iovec).write(iovec);
-        std::ptr::addr_of_mut!((*context).cold).write(None);
+        let mut size = super::TtbSizeContext::new(dflags);
+        // `context->s.sc.vlen = iovec ? 0 : -1` (compression already cleared iovec).
+        if iovec {
+            size.vlen = 0;
+        }
+        std::ptr::addr_of_mut!((*context).size).write(size);
+        std::ptr::addr_of_mut!((*context).encode).write(super::TtbEncodeContext::new());
+        std::ptr::addr_of_mut!((*context).iov).write(None);
         std::ptr::addr_of_mut!((*storage).initialized).write(true);
         &mut *storage
     }
+}
+
+/// `erts_new_binary(p, size, &bytes)`: a binary of `size` bytes whose payload is not
+/// initialized, and the output pointer to it.
+// Port of erts/emulator/beam/erl_bits.c (erts_new_binary), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_new_binary<H: arinsal_term::HeapAlloc>(heap: &mut H, size: usize) -> (Term, Ep) {
+    let (bin, address) = arinsal_term::TermBuilder::new(heap).bitstring_with_address(size * 8);
+    (bin, Ep(std::ptr::with_exposed_provenance_mut(address)))
+}
+
+/// `erts_new_binary` for the compressed simple encode, whose payload zlib writes as a byte
+/// slice (`erl_zlib_compress2`); it is zeroed first because a Rust slice must be initialized.
+// Port of erts/emulator/beam/erl_bits.c (erts_new_binary), OTP-29.1.1.
+pub(crate) fn erts_new_binary_bytes<H: arinsal_term::HeapAlloc>(
+    heap: &mut H,
+    size: usize,
+) -> (Term, &mut [u8]) {
+    let (bin, ep) = erts_new_binary(heap, size);
+    // SAFETY: the fresh payload has `size` writable bytes that only this slice views; it lives
+    // no longer than the heap borrow, before the binary can be shrunk or collected.
+    let bytes = unsafe {
+        ep.0.write_bytes(0, size);
+        std::slice::from_raw_parts_mut(ep.0, size)
+    };
+    (bin, bytes)
+}
+
+/// `erts_shrink_binary_term(bin, size)` of the simple encode's fresh binary.
+// Port of erts/emulator/beam/erl_bits.c (erts_shrink_binary_term), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn shrink_binary_term(bin: Term, size: usize) -> Term {
+    // SAFETY: only erts_term_to_binary_simple calls this, on the binary it just allocated with
+    // erts_new_binary, after writing its first `size` bytes; no payload view is left.
+    unsafe { arinsal_term::raw::erts_shrink_binary_term(bin, size) }
+}
+
+/// The `LOCAL_EXT` hash of a context-less `enc_term`: the hash of the bytes from after the
+/// hash field at `lext_hash` to `end`, stored in that field.
+// Port of erts/emulator/beam/external.c (enc_term_int: `if (dflags & DFLAG_LOCAL_EXT)` at the
+// end, `ctx == NULL`), OTP-29.1.1.
+#[inline(never)]
+pub(crate) fn put_local_ext_hash(lext_hash: Ep, end: Ep) {
+    let body = lext_hash.add(4);
+    // SAFETY: enc_term wrote every byte from the end of the hash field to `end` in one buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(body.0, end.offset_from(body)) };
+    lext_hash.put_int32(super::local_term_hash(bytes));
 }
 
 /// Access an initialized context in its stack storage.
@@ -94,36 +129,14 @@ pub(crate) fn flatmap_key_value_ptrs(map: Term) -> Option<(*const u64, *const u6
     }
 }
 
-/// Address of `funp->env[index]` of a live local fun.
-// Port of `funp->env` in erts/emulator/beam/external.c (FUN_DEF), OTP-29.1.1.
+/// `RECORD_INST_P(obj)->values`: the address of the first value of a live native record
+/// instance, which `record_view` has classified.
+// Port of erts/emulator/beam/erl_record.h (ErtsRecordInstance.values), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn fun_env_ptr(term: Term, index: usize) -> Option<u64> {
-    let header = term.header()?;
-    if header & 63 != 0x14 || header & (1 << 24) != 0 {
-        return None;
-    }
-    let free = ((header >> 16) & 255) as usize;
-    if index >= free {
-        return None;
-    }
-    // SAFETY: the fun header encodes `free` environment words from word 2 of a live fun thing.
-    Some(unsafe { term.raw_ptr().add(2 + index) as u64 })
-}
-
-/// Address of `instance->values[index]` of a live native record.
-// Port of `instance->values` in erts/emulator/beam/external.c (RECORD_DEF), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn record_value_ptr(term: Term, index: usize) -> Option<u64> {
-    let header = term.header()?;
-    if header & 63 != 0x1c {
-        return None;
-    }
-    let n = (header >> 6) as usize;
-    if n < 1 || index >= n - 1 {
-        return None;
-    }
-    // SAFETY: a live record instance stores values from word 2; the header arity is 2 + fields.
-    Some(unsafe { term.raw_ptr().add(2 + index) as u64 })
+pub(crate) fn record_values(term: Term) -> u64 {
+    // SAFETY: a live record instance stores its values from word 2 (after the header and the
+    // definition).
+    unsafe { term.raw_ptr().add(2) as u64 }
 }
 
 /// `byte *ep`: the encoder's position in the output buffer. The size pass
@@ -151,13 +164,10 @@ pub unsafe fn erts_encode_ext_ets(
     let pass = super::enc_term_int(
         None,
         None,
-        Some(term),
-        ep,
+        term,
         ep,
         super::TERM_TO_BINARY_DFLAGS | super::DFLAG_ETS_COMPRESSED,
-        None,
         Some(off_heap),
-        &mut None,
         i64::MAX,
     );
     match pass {
@@ -301,23 +311,28 @@ impl Ep {
         src_offset: usize,
         size: usize,
     ) {
-        // SAFETY: `src` is the base of a live bitstring that `ERTS_PIN_BITSTRING` pinned and
-        // `src_offset + size` lies inside it.
-        let source = unsafe {
-            std::slice::from_raw_parts(
-                (src as *const u8).wrapping_add(src_offset / 8),
-                (src_offset % 8 + size).div_ceil(8),
-            )
-        };
+        // Port of erts/emulator/beam/erl_bits.h (copy_binary_to_buffer), OTP-29.1.1: the
+        // alignment test comes first, so the byte-aligned copy is one `sys_memcpy` of
+        // `BYTE_SIZE(size)` bytes.
+        if size == 0 {
+            return;
+        }
         let destination = self.add(dst_offset / 8);
+        let source = (src as *const u8).wrapping_add(src_offset / 8);
         if (dst_offset | src_offset | size).is_multiple_of(8) {
-            destination.put(source);
+            // SAFETY: `src` is the base of a live bitstring that `ERTS_PIN_BITSTRING` pinned
+            // and `src_offset + size` lies inside it; the size pass reserved the destination
+            // range, which the source cannot overlap.
+            unsafe { std::ptr::copy_nonoverlapping(source, destination.0, size / 8) }
             return;
         }
         let dst_offset = dst_offset % 8;
-        // SAFETY: as in `put`.
-        let destination = unsafe {
-            std::slice::from_raw_parts_mut(destination.0, (dst_offset + size).div_ceil(8))
+        // SAFETY: as above, for the bytes the unaligned bit ranges touch.
+        let (source, destination) = unsafe {
+            (
+                std::slice::from_raw_parts(source, (src_offset % 8 + size).div_ceil(8)),
+                std::slice::from_raw_parts_mut(destination.0, (dst_offset + size).div_ceil(8)),
+            )
         };
         arinsal_term::erl_bits::copy_binary_to_buffer(
             destination,
@@ -705,24 +720,6 @@ impl T2bVecBlock {
         ) as u64);
         (get_word(&self.meta, b), get_word(&self.meta, l), term)
     }
-
-    /// The bytes of `iov[ix]`. An own element lies in `own` (the result binary's data, at
-    /// the address `own.as_ptr()`); a referenced one in the Binary of its `termv` term.
-    pub(crate) fn iov_bytes<'a>(&self, ix: usize, own: &'a [u8]) -> &'a [u8] {
-        let (base, len, term) = self.slot(ix);
-        if len == 0 {
-            return &[];
-        }
-        if term.is_non_value() {
-            let at = base - own.as_ptr() as usize;
-            return &own[at..at + len];
-        }
-        // SAFETY: the referenced slot names the pinned span of the bitstring `termv[ix]`.
-        // The term is reachable from the encoded term (the trap state holds it) and the
-        // process has GC disabled while the encode traps (erts_set_gc_state(p, 0)), so the
-        // Binary stays live and unwritten for the borrow.
-        unsafe { std::slice::from_raw_parts(base as *const u8, len) }
-    }
 }
 
 impl ObufMeta<'_> {
@@ -733,6 +730,22 @@ impl ObufMeta<'_> {
             arrays: self.arrays,
             data: self.data.clone(),
         }
+    }
+
+    /// The bytes of `iov[ix]` (`iov[ix].iov_base`, `iov[ix].iov_len`): an own element in the
+    /// encoder's data, a referenced one in the Binary of its `termv` term.
+    pub(crate) fn iov_bytes(&self, ix: usize) -> &[u8] {
+        let (b, l, _) = self.arrays.slot(ix);
+        let (base, len) = (get_word(self.meta, b), get_word(self.meta, l));
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: an own element lies inside `data`, the live result binary the encoder wrote
+        // up to the current element. A referenced slot names the pinned span of the bitstring
+        // `termv[ix]`: the term is reachable from the encoded term (the trap state holds it)
+        // and the process has GC disabled while the encode traps (erts_set_gc_state(p, 0)),
+        // so the Binary stays live and unwritten for the borrow.
+        unsafe { std::slice::from_raw_parts(base as *const u8, len) }
     }
 
     /// A record word at payload offset `at`.

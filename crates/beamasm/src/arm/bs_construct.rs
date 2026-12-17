@@ -509,7 +509,7 @@ impl BeamModuleAssembler {
                     e.add_imm(TMP3, size_reg, 63, false)?;
                     e.and_imm(TMP3, TMP3, !63u64)
                 });
-                let need = 2 + u64::from(alloc) + arinsal_term::S_RESERVED as u64;
+                let need = 2 + u64::from(alloc) + arinsal_term::s_reserved() as u64;
                 self.add(TMP1, TMP3, need * 64);
                 self.code.emit(|e| {
                     e.add_reg(ARG3, HTOP, TMP1, Shift::Lsr, 3)?;

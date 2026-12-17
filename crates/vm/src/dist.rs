@@ -10,15 +10,13 @@ use crate::natives::bif::{erts_bif_prep_error, erts_bif_yield_ret};
 use crate::node_tables;
 use crate::process::MessageNode;
 use arinsal_alloc::raw::BinaryView;
-use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_external::dist::{
     DistHeaderFinalize, ErtsDistOutputBuf, ErtsDistOutputBufMut, ErtsDistOutputQueue,
 };
 use arinsal_term::dist_ext::{ErtsDistExternal, ErtsDistExternalData};
 use arinsal_term::raw::Tuple;
-use arinsal_term::{
-    Atom, ErtsCodePtr, TemporaryHeapFactory, Term, TermBuilder, TermKind, global_atoms,
-};
+use arinsal_term::{Atom, ErtsCodePtr, HeapFactory, Term, TermBuilder, TermKind, global_atoms};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -917,21 +915,23 @@ fn decode_dist_control(
     use arinsal_external::external_dist::erts_decode_dist_ext;
     // `DeclareTmpHeapNoproc(ctl_default, DIST_CTL_DEFAULT_SIZE)`; the decoded control terms
     // live in `factory` until the signal has been dispatched.
+    // `erts_factory_close(&factory)` (a FACTORY_TMP close) runs as `factory` drops, before
+    // `erts_free(ERTS_ALC_T_DCTRL_BUF, ctl)` as `ctl_buf` drops.
     let mut ctl_default = [const { MaybeUninit::<u64>::uninit() }; DIST_CTL_DEFAULT_SIZE];
+    let mut ctl_buf = None;
     let mut factory;
     let arg = match &mut edep {
         DistInput::Stack(ctl_len, edep) => {
             let ctl_len = *ctl_len;
-            factory = if ctl_len > DIST_CTL_DEFAULT_SIZE {
-                TemporaryHeapFactory::with_alloc_block(ctl_len, ErtsAlcType::DCTRL_BUF)
+            let ctl = if ctl_len > DIST_CTL_DEFAULT_SIZE {
+                ctl_buf
+                    .insert(AllocBlock::new(ErtsAlcType::DCTRL_BUF, ctl_len))
+                    .as_mut_ptr()
             } else {
-                TemporaryHeapFactory::tmp_init(&mut ctl_default[..ctl_len], ErtsAlcType::DCTRL_BUF)
+                ctl_default.as_mut_ptr().cast::<u64>()
             };
-            erts_decode_dist_ext(
-                &mut arinsal_term::HeapReservation::new(&mut factory, ctl_len),
-                edep,
-                true,
-            )
+            factory = HeapFactory::tmp_init(ctl, ctl_len, ErtsAlcType::DCTRL_BUF);
+            erts_decode_dist_ext(&mut factory, edep, true)
         }
         DistInput::Fragmented { ctl_len, external } => raw::decode_control(external, *ctl_len),
     }?;
@@ -2175,18 +2175,15 @@ fn transcode_spawn_notsup(dep: &node_tables::DistEntry, ctl: &[u8]) {
     // message, so both succeed (erts ASSERTs it).
     let mut sc = B2tSizeState::default();
     let mut reds = i64::MAX;
-    let hsz = decoded_size(ctl, &mut sc, &mut reds)
+    let mut validation = None;
+    let hsz = decoded_size(ctl, &mut sc, &mut reds, &mut validation)
         .ok()
         .flatten()
         .expect("decoded_size of a locally encoded control message");
-    let body = ValidatedBytes::of(sc.validation, ctl).expect("the size pass accepted ctl");
-    let mut factory = TemporaryHeapFactory::with_alloc_block(hsz, ErtsAlcType::TMP);
-    let ctl_msg = erts_decode_ext(
-        &mut arinsal_term::HeapReservation::new(&mut factory, hsz),
-        body,
-        0,
-    )
-    .map(|(ctl_msg, _)| ctl_msg);
+    let body = ValidatedBytes::of(validation, ctl).expect("the size pass accepted ctl");
+    let mut buf = AllocBlock::new(ErtsAlcType::TMP, hsz);
+    let mut factory = HeapFactory::tmp_init(buf.as_mut_ptr(), hsz, ErtsAlcType::TMP);
+    let ctl_msg = erts_decode_ext(&mut factory, body, 0).map(|(ctl_msg, _)| ctl_msg);
     let Some(tuple) = ctl_msg.and_then(|ctl| arinsal_term::raw::Tuple::try_from(ctl).ok()) else {
         return;
     };

@@ -302,7 +302,7 @@ impl Process {
         raw::initialize_spawned(
             block,
             0,
-            arinsal_term::spawned_heap_words(arinsal_term::S_RESERVED, min_heap),
+            arinsal_term::spawned_heap_words(arinsal_term::s_reserved(), min_heap),
             min_heap,
             crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
             false,
@@ -348,52 +348,6 @@ impl crate::CP<'_> {
     pub(crate) fn set_delay_gc(&mut self, on: bool) {
         self.heap_mut()
             .set_flag(arinsal_term::pflags::F_DELAY_GC, on);
-    }
-    /// Ensure with `objv` (the register array prefix the caller holds) as the roots, without
-    /// a collection when the heap has room.
-    ///
-    /// Port of erts/emulator/beam/erl_bits.c:1769-1840 (`erts_bs_append_checked`), OTP-29.1.1.
-    pub(crate) fn ensure_native_roots(&mut self, words: usize, objv: &mut [Term]) -> bool {
-        let allocation_words = words + arinsal_term::S_RESERVED;
-        if self.heap().free_words() >= allocation_words && !self.heap().bin_vheap_gc_due() {
-            return false;
-        }
-        self.ensure_objv(words, objv);
-        true
-    }
-    /// [`crate::CP::ensure_objv`] rooting `objv`, the register array prefix the caller holds
-    /// (`erts_garbage_collect(p, need, reg, live)`).
-    // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect), OTP-29.1.1.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn ensure_objv(&mut self, words: usize, objv: &mut [Term]) {
-        let cost = self.ensure_objv_cost(words, objv);
-        if cost != 0 {
-            self.bump_gc_reds(cost);
-        }
-    }
-
-    fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> i32 {
-        let allocation_words = words + arinsal_term::S_RESERVED;
-        // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
-        if self.heap().free_words() >= allocation_words && !self.heap().bin_vheap_gc_due() {
-            return 0;
-        }
-        // Port of erts/emulator/beam/jit/arm/instr_common.cpp:94-99, OTP-29.1.1:
-        // the native heap check uses S_RESERVED, but GC receives the raw `need`.
-        let gc = self.collect_heap_roots_objv(
-            arinsal_term::raw::INVALID_HFRAG_PTR,
-            objv,
-            &mut [],
-            words,
-        );
-        // erl_gc.c:961 (garbage_collect): `ASSERT(need <= HEAP_LIMIT(p) - HEAP_TOP(p))`; the
-        // collection (or the delayed collection's fresh heap) always leaves room for `need`.
-        debug_assert!(
-            self.heap().free_words() >= words,
-            "garbage_collect left less than need on the heap"
-        );
-        gc.reductions
     }
     /// Save the `c_p->arity` live registers of `reg` (the scheduler's `x_reg_array`) into
     /// `c_p->arg_reg`, growing it past `def_arg_reg` when needed.

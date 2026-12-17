@@ -28,7 +28,18 @@ run() ->
       {<<Bin/binary, 255, Bin/binary>>, utf8}, {<<Bin/binary, 226, 130>>, utf8},
       {[Bin, <<255>>, Bin], utf8}, {Big ++ [16#D800|Big], utf8}, {[Bin|<<226,130>>], utf8},
       {binary:copy(Bin, 3), latin1}, {Big, latin1},
-      {[Bin, [<<226,130>>, <<172>>], Bin], utf8}],
+      {[Bin, [<<226,130>>, <<172>>], Bin], utf8},
+      {unaligned(<<"a", 16#80/utf8, 16#800/utf8, 16#10000/utf8, "z">>), utf8},
+      {unaligned(<<Bin/binary, 16#f4, 16#8f, 16#bf>>), utf8},
+      {unaligned(<<Bin/binary, 16#ed, 16#a0, 16#80>>), utf8}] ++
+      [{Input, utf8}
+       || Suffix <- [<<16#7F>>, <<16#C2, 16#80>>, <<16#E0, 16#A0, 16#80>>,
+                     <<16#F4, 16#8F, 16#BF, 16#BF>>, <<16#80>>, <<16#C0, 16#AF>>,
+                     <<16#E0, 16#80, 16#AF>>, <<16#ED, 16#A0, 16#80>>,
+                     <<16#F0, 16#80, 16#80, 16#AF>>, <<16#F4, 16#90, 16#80, 16#80>>,
+                     <<16#F5, 16#80, 16#80, 16#80>>, <<16#F4, 16#8F, 16#BF>>],
+          Prefixed <- [<<"prefix", Suffix/binary>>],
+          Input <- [Prefixed, unaligned(Prefixed)]],
     % Calls that finish within a few reductions, and the trapping calls whose result and
     % input stay below the binary virtual heap limit, must match exactly. The calls with
     % the 450000 byte binaries are compared by result only: erts collects garbage after
@@ -36,6 +47,10 @@ run() ->
     % (the reference itself differs by up to 1700 reductions between runs).
     {Exact, ResultOnly} = lists:split(24, Cases),
     [{f(A, E), reds(A, E)} || {A, E} <- Exact] ++ [{f(A, E), 0} || {A, E} <- ResultOnly].
+unaligned(Bin) ->
+    Size = byte_size(Bin),
+    <<_:3, Part:Size/binary, _:5>> = <<5:3, Bin/binary, 19:5>>,
+    Part.
 reds(A, E) ->
     erlang:garbage_collect(),
     erlang:yield(),

@@ -2,7 +2,7 @@ use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 
 const SOURCE: &str = "-module(vm_records_bifs).\n\
-    -export([create_query_update/0, errors/0, definition/0, native_definitions/0, native_syntax/0, native_record_order/0, native_record_roundtrip/0, internal_hash_record/0]).\n\
+    -export([create_query_update/0, errors/0, definition/0, native_definitions/0, native_syntax/0, native_record_order/0, native_record_roundtrip/0, native_record_external/0, internal_hash_record/0]).\n\
     -export_record([def_info]).\n\
     -record(user, {id = 7, name = guest, active = true}).\n\
     -record #empty{}.\n\
@@ -39,6 +39,11 @@ const SOURCE: &str = "-module(vm_records_bifs).\n\
     native_record_roundtrip() ->\n\
         R = #order{}, P = binary_to_term(term_to_binary(R)),\n\
         {records:get_field_names(P), [records:get(K, P) || K <- [zzzz, true, aaaa, wwww]]}.\n\
+    native_record_external() ->\n\
+        Rs = [#empty{}, #def_info{true = 1}, #order{}, #order{aaaa = [1, {2}], wwww = <<1:513>>},\n\
+              [#empty{}, {#order{}, #def_info{true = #empty{}}}]],\n\
+        [{erlang:external_size(R), erlang:external_size(R, [{minor_version, 1}]),\n\
+          term_to_binary(R), term_to_binary(R, [deterministic])} || R <- Rs].\n\
     internal_hash_record() ->\n\
         erts_debug:set_internal_state(available_internal_state, true),\n\
         R = #empty{}, H = erts_debug:get_internal_state({internal_hash, R}),\n\
@@ -110,6 +115,13 @@ fn records_bifs_native_record_order_and_values_match_otp() {
 #[test]
 fn native_record_etf_roundtrip_preserves_field_order_and_values() {
     run("native_record_roundtrip");
+}
+
+/// `external_size` and `term_to_binary` of native records (external.c RECORD_DEF: the values
+/// are walked from `instance->values`).
+#[test]
+fn native_record_external_size_and_encoding_match_otp() {
+    run("native_record_external");
 }
 
 #[test]

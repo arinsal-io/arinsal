@@ -9,8 +9,10 @@ use arinsal_bits::{SegFlags, SegSize, SegType, Segment, SegmentValue};
 use arinsal_term::{HeapAlloc, Term, TermBuilder};
 
 const ERTS_ON_HEAP_BITS_LIMIT: usize = 64 * 8;
-const ERTS_HEAP_BITS_TAG: u64 = 0x20;
-const ERTS_BITSTRING_HEADER_MASK: u64 = 63 & !4;
+/// Heap bitstring subtag after masking out the shared sub-bitstring bit.
+pub(crate) const ERTS_HEAP_BITS_TAG: u64 = 0x20;
+/// Header bits inspected by `is_bitstring_header` in `erl_term.h`.
+pub(crate) const ERTS_BITSTRING_HEADER_MASK: u64 = 63 & !4;
 const ERTS_SUB_BITS_HEADER: u64 = (4 << 6) | 0x24;
 const ERTS_HEADER_BIN_REF: u64 = (2 << 6) | 0x28;
 const ERTS_BOXED_TAG: u64 = 2;
@@ -21,6 +23,34 @@ const ERTS_SUB_BITS_FLAGS_WRITABLE: u64 = ERTS_SUB_BITS_FLAG_MUTABLE | ERTS_SUB_
 const ERTS_BINARY_FLAG_WRITABLE: u64 = 1 << 2;
 const ERTS_BINARY_FLAG_ACTIVE_WRITER: u64 = 1 << 3;
 const ERTS_BINARY_HEADER_WORDS: usize = 4;
+
+/// Extract a bitstring from the current match and advance its start.
+// Port of erts/emulator/beam/erl_bits.c:401 (erts_bs_get_binary_2), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_bs_get_binary_2(p: *mut ProcessHeader, num_bits: u64, sb: *mut u64) -> Term {
+    // SAFETY: the JIT passed a live match context, reserved the result words and
+    // synchronized HTOP. The running process owns the heap and context.
+    unsafe {
+        let start = sb.add(2).read();
+        let end = sb.add(3).read();
+        if end - start < num_bits {
+            return Term::NON_VALUE;
+        }
+        let origin = sb.add(4).read();
+        let base = sb.add(1).read() & !ERTS_SUB_BITS_FLAG_MASK;
+        let result = arinsal_term::raw::erts_build_sub_bitstring(
+            &mut (*p).htop,
+            origin & 3,
+            (origin & !3) as *const u64,
+            base as *const u8,
+            start as usize,
+            num_bits as usize,
+        );
+        sb.add(2).write(start + num_bits);
+        result
+    }
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetBinary2Fn = erts_bs_get_binary_2;
 
 /// `NBYTES` in erts/emulator/beam/erl_bits.h:27, OTP-29.1.1.
 fn nbytes(bits: u64) -> u64 {
@@ -342,71 +372,8 @@ pub extern "C" fn erts_bs_put_string(ebs: *mut u64, source: *const u8, num_bytes
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutStringFn = erts_bs_put_string;
 
-/// `erts_bs_start_match_3` returns the untagged address of the new `ErlSubBits`.
-// Port of erts/emulator/beam/erl_bits.c:81-101 (erts_bs_start_match_3), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: Term) -> *mut u64 {
-    // SAFETY: MAIN covers htop. The JIT heap test reserved five words against the live E
-    // and eHeapOnlyAlloc published HTOP in the process.
-    let hp = unsafe { arinsal_term::raw::heap_only_alloc(&mut (*c_p).htop, 5) };
-
-    // `bitstring_val` is the boxed pointer; the tag is not part of the address.
-    let bits = (value.word() & !7) as *mut u64;
-    // SAFETY: BeamAsm supplies a live bitstring term.
-    let header = unsafe { *bits };
-    let (base, offset, size, orig) = if header == ERTS_SUB_BITS_HEADER {
-        let sb = bits;
-        // SAFETY: HEADER_SUB_BITS establishes the ErlSubBits word layout.
-        let original_word = unsafe { *sb.add(4) };
-        let original = (original_word & !7) as *mut u64;
-        // SAFETY: `orig` is the live boxed term stored in ErlSubBits.
-        let original_header = unsafe { *original };
-        let br = if original_header == ERTS_HEADER_BIN_REF {
-            original
-        } else {
-            core::ptr::null_mut()
-        };
-        if !br.is_null() {
-            // SAFETY: the headers identify the live ErlSubBits and its BinRef. A volatile
-            // bitstring is owned by the current process.
-            unsafe { arinsal_term::raw::erts_pin_writable_binary(sb, br) };
-        }
-        // SAFETY: sb and orig remain live; pinning may update sb->base_flags and br->val.
-        let (base, offset, end, orig) = unsafe {
-            (
-                *sb.add(1) & !ERTS_SUB_BITS_FLAG_MASK,
-                *sb.add(2),
-                *sb.add(3),
-                if br.is_null() {
-                    value.word()
-                } else {
-                    br as u64 | (original_word & 7)
-                },
-            )
-        };
-        (base, offset, end.wrapping_sub(offset), orig)
-    } else {
-        // SAFETY: the non-SUB_BITS boxed bitstring is an ErlHeapBits object.
-        let size = unsafe { *bits.add(1) };
-        // SAFETY: this is the data word following the ErlHeapBits header and size.
-        (unsafe { bits.add(2) as u64 }, 0, size, value.word())
-    };
-
-    // Port of erl_sub_bits_init in erts/emulator/beam/erl_bits.h:490-506, OTP-29.1.1.
-    let adjustment = (base as usize & 3) as u64;
-    let start = offset.wrapping_add(adjustment * 8);
-    // SAFETY: `hp` spans five reserved words; `orig` is the rooted input or its BinRef.
-    unsafe {
-        hp.write(ERTS_SUB_BITS_HEADER);
-        hp.add(1)
-            .write(base.wrapping_sub(adjustment) | ERTS_SUB_BITS_FLAG_MUTABLE);
-        hp.add(2).write(start);
-        hp.add(3).write(start.wrapping_add(size));
-        hp.add(4).write(orig);
-    }
-    hp
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsStartMatch3Fn = erts_bs_start_match_3;
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsStartMatch3Fn =
+    arinsal_term::raw::erts_bs_start_match_3;
 
 fn set_bs_append_error(p: &mut crate::CP<'_>, detail: &str, reason: &str) {
     p.heap_mut().abi.exc.freason = match reason {
@@ -485,7 +452,7 @@ pub extern "C" fn erts_bs_append_checked(
 
             if build_size_in_bits == 0 {
                 if p.heap_mut().reserve_native_halloc(0, extra_words).is_none() {
-                    p.ensure_native_roots(extra_words, &mut x[..live + 1]);
+                    p.erts_garbage_collect(extra_words, &mut x[..live + 1]);
                     if p.process().erts_c_p_state_exiting() {
                         return Term::NON_VALUE;
                     }
@@ -543,7 +510,7 @@ pub extern "C" fn erts_bs_append_checked(
             let reservation = match p.heap_mut().reserve_native_halloc(used_words, extra_words) {
                 Some(reservation) => reservation,
                 None => {
-                    p.ensure_native_roots(heap_need, &mut x[..live + 1]);
+                    p.erts_garbage_collect(heap_need, &mut x[..live + 1]);
                     if p.process().erts_c_p_state_exiting() {
                         return Term::NON_VALUE;
                     }
@@ -566,7 +533,7 @@ pub extern "C" fn erts_bs_append_checked(
                 Some(reservation) => Some(reservation),
                 None => {
                     let fresh_request = 8_usize.wrapping_add(extra_words);
-                    p.ensure_native_roots(fresh_request, &mut x[..live + 1]);
+                    p.erts_garbage_collect(fresh_request, &mut x[..live + 1]);
                     if p.process().erts_c_p_state_exiting() {
                         return Term::NON_VALUE;
                     }
@@ -706,6 +673,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPrivateAppendChecke
 /// `erts_build_sub_bitstring` copies small ranges and otherwise allocates a `SUB_BITS` pointing
 /// at the supplied `BinRef`.
 // Port of erts/emulator/beam/erl_bits.c:2635-2673 (erts_build_sub_bitstring), OTP-29.1.1.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_build_sub_bitstring(
     hp: *mut *mut u64,
@@ -793,18 +761,9 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsFieldSizeArgumen
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:769 (test_bin_vheap), OTP-29.1.1.
 fn test_bin_vheap(p: &mut crate::CP<'_>, roots: &mut [Term], binary_words: u64, need: usize) {
     let heap = p.heap();
-    if heap.free_words() < need + arinsal_term::S_RESERVED
+    if heap.free_words() < need + arinsal_term::s_reserved()
         || heap.bin_vheap_used() + binary_words >= heap.bin_vheap_block_size()
     {
-        let cost = p.garbage_collect_nobump(roots, need, heap.abi.fcalls);
-        p.heap_mut().abi.fcalls -= cost;
-    }
-}
-
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:783 (gc_test), OTP-29.1.1.
-fn gc_test(p: &mut crate::CP<'_>, roots: &mut [Term], need: usize) {
-    let heap = p.heap();
-    if heap.free_words() < need + arinsal_term::S_RESERVED {
         let cost = p.garbage_collect_nobump(roots, need, heap.abi.fcalls);
         p.heap_mut().abi.fcalls -= cost;
     }
@@ -834,7 +793,7 @@ pub extern "C" fn beam_jit_bs_init_bits(
     let registers = crate::proc_create::raw::registers_at(reg.cast());
     let roots = &mut registers.x_reg_array[..live as usize];
     if bits <= ERTS_ON_HEAP_BITS_LIMIT {
-        gc_test(p, roots, need);
+        crate::beam_jit_common::gc_test(p, roots, 0, need);
     } else {
         test_bin_vheap(p, roots, nbytes(num_bits) / 8, need);
     }

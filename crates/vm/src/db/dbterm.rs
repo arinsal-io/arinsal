@@ -19,8 +19,9 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 mod raw;
+use raw::Path;
 pub(in crate::db) use raw::{
-    DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, store_term, store_term_comp,
+    DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, getkey, store_term, store_term_comp,
 };
 pub(in crate::db) mod raw_select;
 
@@ -327,7 +328,7 @@ impl HashPrefix {
 pub(in crate::db) struct TreePrefix {
     pub(in crate::db) left: Option<TreeDbTerm>,
     pub(in crate::db) right: Option<TreeDbTerm>,
-    pub(in crate::db) balance: i8,
+    pub(in crate::db) balance: i32,
 }
 
 /// A prefix a block can be made with: all fields empty.
@@ -532,9 +533,9 @@ pub(in crate::db) type Link = Option<TreeDbTerm>;
 
 // Port of erl_db_tree_util.h (STACK_NEED): 90 entries on 64-bit, 50 on 32-bit.
 pub(in crate::db) const STACK_NEED: usize = if usize::BITS == 64 { 90 } else { 50 };
-const DIR_LEFT: u8 = 0;
-const DIR_RIGHT: u8 = 1;
-const DIR_END: u8 = 2;
+const DIR_LEFT: i32 = 0;
+const DIR_RIGHT: i32 = 1;
+const DIR_END: i32 = 2;
 
 /// Result of one `db_put_dbterm_tree_common` descent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -543,45 +544,6 @@ pub(in crate::db) enum InsertResult {
     /// An object with the key was replaced.
     Replaced,
     Exists,
-}
-
-/// The `tstack`/`dstack` pair of erts' non-recursive AVL routines: the slots of the nodes on the
-/// path from the root and the direction taken at each.
-struct Path {
-    slots: [Slot; STACK_NEED],
-    dirs: [u8; STACK_NEED + 1],
-    tpos: usize,
-    dpos: usize,
-}
-
-impl Path {
-    fn new() -> Self {
-        let mut dirs = [DIR_END; STACK_NEED + 1];
-        dirs[0] = DIR_END;
-        Self {
-            slots: [Slot::NULL; STACK_NEED],
-            dirs,
-            tpos: 0,
-            dpos: 1,
-        }
-    }
-
-    fn push(&mut self, slot: Slot, dir: u8) {
-        self.slots[self.tpos] = slot;
-        self.tpos += 1;
-        self.dirs[self.dpos] = dir;
-        self.dpos += 1;
-    }
-
-    /// `dir = dstack[--dpos]; this = tstack[--tpos]`, or `None` at `DIR_END`.
-    fn pop(&mut self) -> Option<(Slot, u8)> {
-        if self.dpos <= 1 {
-            return None;
-        }
-        self.dpos -= 1;
-        self.tpos -= 1;
-        Some((self.slots[self.tpos], self.dirs[self.dpos]))
-    }
 }
 
 /// A `TreeDbTerm **`: the address of a link field of a node (or of the root) that an AVL
@@ -1251,7 +1213,7 @@ pub(in crate::db) fn join_trees(mut left: Link, mut right: Link) -> Link {
         let slot = this.link();
         new_root.prefix.left = slot.take();
         new_root.prefix.right = right;
-        new_root.prefix.balance = (new_right_height as isize - current_height as isize) as i8;
+        new_root.prefix.balance = new_right_height as i32 - current_height as i32;
         *slot = Some(new_root);
         rebalance_after_insert(&mut path);
         left
@@ -1274,7 +1236,7 @@ pub(in crate::db) fn join_trees(mut left: Link, mut right: Link) -> Link {
         let slot = this.link();
         new_root.prefix.right = slot.take();
         new_root.prefix.left = left;
-        new_root.prefix.balance = (current_height as isize - new_left_height as isize) as i8;
+        new_root.prefix.balance = current_height as i32 - new_left_height as i32;
         *slot = Some(new_root);
         rebalance_after_insert(&mut path);
         right

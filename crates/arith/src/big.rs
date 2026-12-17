@@ -410,7 +410,11 @@ pub use raw::TmpBuf;
 // Port of erts/emulator/beam/big.c:3326-3337 (erts_big_to_binary_bytes), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub fn erts_big_to_binary_bytes(term: Term, base: usize, buf: &mut [u8]) -> usize {
+pub fn erts_big_to_binary_bytes(
+    term: Term,
+    base: usize,
+    buf: &mut [std::mem::MaybeUninit<u8>],
+) -> &[u8] {
     raw::erts_big_to_binary_bytes(term, base, buf)
 }
 
@@ -421,10 +425,7 @@ pub fn erts_big_to_binary_bytes(term: Term, base: usize, buf: &mut [u8]) -> usiz
 #[cold]
 #[inline(never)]
 pub fn erts_big_to_string(term: Term, base: usize, buf: &mut [u8]) -> &[u8] {
-    let (text, nul) = buf.split_at_mut(buf.len() - 1);
-    nul[0] = 0;
-    let n = raw::erts_big_to_binary_bytes(term, base, text);
-    &text[text.len() - n..]
+    raw::erts_big_to_string(term, base, buf)
 }
 
 /// `big_integer_estimate(x, base)` of a bignum `x`: its maximum character count in `base`.

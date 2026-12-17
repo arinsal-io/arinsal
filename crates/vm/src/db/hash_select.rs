@@ -5,9 +5,13 @@
 //! resumes from: the slot, the count and the results so far.
 
 use super::*;
-use crate::db::hash::{HashNode, HashTableWrite};
-use crate::db::raw::hash_table::uncompressed_dbterm_tuple;
-use match_spec::{HeadKey, MatchProgram};
+use crate::db::hash::HashTableWrite;
+use arinsal_term::raw::ERTS_REF_THING_SIZE;
+use match_spec::{
+    ERTS_PAM_COPY_RESULT, ERTS_PAM_TMP_RESULT, MatchProgram, cons, db_match_keeps_key,
+    is_fully_bound, is_match_variable, match_spec_clause, match_spec_clause_count,
+    match_spec_term_array,
+};
 use smallvec::SmallVec;
 
 /// Iterations of one traversal cycle before the call traps.
@@ -17,19 +21,13 @@ pub const HASH_SELECT_ITERATIONS: isize = 1000;
 
 // Port of erts/emulator/beam/erl_db_hash.c:2176 (select_chunk_on_match_res), OTP-29.1.1.
 #[inline(always)]
-fn select_chunk_on_match_res(
-    result: Option<Term>,
-    c_p: &mut crate::CP<'_>,
-    matches: &std::cell::Cell<Term>,
-    held: &std::cell::Cell<usize>,
-) {
-    if let Some(result) = result {
-        matches.set(
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
-                .cons(result, matches.get()),
-        );
-        held.set(held.get() + 1);
+fn select_chunk_on_match_res(result: Term, c_p: &mut crate::CP<'_>, matches: &mut Term) -> bool {
+    if result.is_non_value() {
+        return false;
     }
+    *matches = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
+        .cons(result, *matches);
+    true
 }
 
 /// The chunk of a chunked `select`: its size and how many results the call holds.
@@ -63,29 +61,63 @@ pub enum IterSafety {
     Safe,
 }
 
-// Port of erts/emulator/beam/erl_db_hash.c (mp_info, analyze_pattern), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_db_hash.c (mp_info), OTP-29.1.1.
+struct MpInfo {
+    mp: MatchProgram,
+    slots: Option<SmallVec<[usize; 10]>>,
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (analyze_pattern), OTP-29.1.1.
 // A variable key discards the prefound buckets. With bound keys, an empty list
 // means none of the clauses can match. The bucket index addresses the chain head.
 fn analyze_pattern(
     storage: &HashStorage,
     keypos: usize,
-    program: &MatchProgram,
-) -> Option<SmallVec<[usize; 10]>> {
-    let mut slots = SmallVec::new();
-    for head in program.head_keys(keypos) {
-        match head {
-            HeadKey::Variable | HeadKey::Unbound => return None,
-            HeadKey::Missing => {}
-            HeadKey::Bound(key) => {
-                if let Some(slot) = storage.prefound_slot(keypos, key)
-                    && !slots.contains(&slot)
-                {
-                    slots.push(slot);
-                }
+    mut pattern: Term,
+    validate_key: bool,
+) -> Result<MpInfo, EtsError> {
+    let count = match_spec_clause_count(pattern)?;
+    let mut stack = [Term::NIL; 30];
+    let mut allocated;
+    let words = if count > 10 {
+        allocated = arinsal_alloc::typed::AllocBlock::new(
+            arinsal_alloc::typed::ErtsAlcType::DB_TMP,
+            count * 3,
+        );
+        match_spec_term_array(&mut allocated, count * 3)
+    } else {
+        &mut stack[..count * 3]
+    };
+    let (matches, words) = words.split_at_mut(count);
+    let (guards, bodies) = words.split_at_mut(count);
+    let mut slots = Some(SmallVec::new());
+    for i in 0..count {
+        let (clause, tail) = cons(pattern).unwrap();
+        let [head, guard, body] = match_spec_clause(clause)?;
+        matches[i] = head;
+        guards[i] = guard;
+        bodies[i] = body;
+        pattern = tail;
+        if validate_key && !db_match_keeps_key(keypos, head, body) {
+            return Err(EtsError::BadArg);
+        }
+        let Some(prefound) = &mut slots else {
+            continue;
+        };
+        if is_match_variable(head) {
+            slots = None;
+        } else if let Ok(key) = key_of(head, keypos) {
+            if !is_fully_bound(key) {
+                slots = None;
+            } else if let Some(slot) = storage.prefound_slot(keypos, key)
+                && !prefound.contains(&slot)
+            {
+                prefound.push(slot);
             }
         }
     }
-    Some(slots)
+    let mp = MatchProgram::db_match_compile(matches, guards, bodies)?;
+    Ok(MpInfo { mp, slots })
 }
 
 /// Where one traversal cycle ended.
@@ -123,7 +155,7 @@ impl TableWriteGuard<'_> {
         &mut self,
         matcher: (&mut crate::CP<'_>, &MatchProgram),
         operation: SelectModify,
-        from: Option<usize>,
+        (from, slots): (Option<usize>, Option<&[usize]>),
         fixated_by_me: usize,
         scheduler_reductions: u64,
         prior_matches: usize,
@@ -137,7 +169,7 @@ impl TableWriteGuard<'_> {
             (tb, fixed, scheduler_reductions),
             matcher,
             operation,
-            from,
+            (from, slots),
             fixated_by_me,
             prior_matches,
         )
@@ -152,7 +184,7 @@ impl crate::db::TableReadGuard<'_> {
         &self,
         matcher: (&mut crate::CP<'_>, &MatchProgram),
         operation: SelectModify,
-        from: Option<usize>,
+        (from, slots): (Option<usize>, Option<&[usize]>),
         fixated_by_me: usize,
         scheduler_reductions: u64,
         prior_matches: usize,
@@ -170,7 +202,7 @@ impl crate::db::TableReadGuard<'_> {
             ),
             matcher,
             operation,
-            from,
+            (from, slots),
             fixated_by_me,
             prior_matches,
         )
@@ -185,33 +217,24 @@ impl TableReadGuard<'_> {
         (tb, fixed, scheduler_reductions): (&DbTable, &std::sync::atomic::AtomicUsize, u64),
         (c_p, program): (&mut crate::CP<'_>, &MatchProgram),
         operation: SelectModify,
-        from: Option<usize>,
+        (from, slots): (Option<usize>, Option<&[usize]>),
         fixated_by_me: usize,
         prior_matches: usize,
     ) -> Result<(HashScanEnd, usize), EtsError> {
-        if from.is_none() && operation == SelectModify::Replace && !program.keeps_key(tb.keypos()) {
-            return Err(EtsError::BadArg);
-        }
         let keypos = tb.keypos();
         let compressed = tb.is_compressed();
         let fixed_count = || fixed.load(AtomicOrdering::Acquire);
-        let slots = if from.is_none() {
-            analyze_pattern(storage.as_ref(), keypos, program)
-        } else {
-            None
-        };
-        let mut runner = program.runner(Some(c_p.process()));
-        let self_ = c_p.process().id();
+        let self_ = c_p.proc_ptr();
         let true_atom = Term::atom(global_true());
         let (end, changed) = storage.match_traverse_write(
             from.unwrap_or(0),
-            slots.as_deref(),
+            slots,
             HASH_SELECT_ITERATIONS,
             fixed_count,
             fixated_by_me,
             |object| {
-                object.with_term_for_filter(keypos, crate::db::HASH_DBTERM_OFFSET, |term, _| {
-                    runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
+                object.with_term_for_filter(keypos, crate::db::HASH_DBTERM_OFFSET, |term| {
+                    program.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
                         Ok(match (operation, result) {
                             (SelectModify::Delete, Some(result)) if result == true_atom => {
                                 crate::db::hash::HashModifyAction::Delete
@@ -243,84 +266,36 @@ impl TableReadGuard<'_> {
         Ok((end, changed))
     }
 
-    /// One traversal cycle: visit objects from slot `from` until the table ends or the
-    /// iteration budget is spent at a bucket boundary.
-    // Port of erts/emulator/beam/erl_db_hash.c, match_traverse and match_traverse_continue,
-    // OTP-29.1.1.
-    #[inline(always)]
-    fn hash_scan(
-        &self,
-        program: &MatchProgram,
-        from: Option<usize>,
-        iterations: isize,
-        full: impl Fn() -> bool,
-        visit: impl FnMut(&HashNode) -> Result<(), EtsError>,
-    ) -> Result<HashScanEnd, EtsError> {
-        let storage = self.hash();
-        let slots = if from.is_none() {
-            analyze_pattern(storage, self.keypos(), program)
-        } else {
-            None
-        };
-        storage.match_traverse_read(from.unwrap_or(0), slots.as_deref(), iterations, full, visit)
-    }
-
     /// `match_traverse` with `select_chunk_on_match_res` for a hash table.
     // Port of erts/emulator/beam/erl_db_hash.c:1835-1960 (match_traverse) and :2176-2200
     // (select_chunk_on_match_res), OTP-29.1.1.
+    #[inline(never)]
     fn select_chunk_cycle(
         &self,
         c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
-        from: Option<usize>,
+        (from, slots): (Option<usize>, Option<&[usize]>),
         chunk: Chunk,
         match_list: Term,
     ) -> Result<(HashScanEnd, Term, usize), EtsError> {
-        let Chunk {
-            size: chunk,
-            held: got,
-        } = chunk;
-        if from == Some(usize::MAX) || (chunk > 0 && got >= chunk) {
+        if from == Some(usize::MAX) || (chunk.size > 0 && chunk.held >= chunk.size) {
             let end = HashScanEnd {
                 iterations_left: HASH_SELECT_ITERATIONS,
                 trap_slot: None,
                 chunk_slot: from.filter(|&slot| slot != usize::MAX),
             };
-            return Ok((end, match_list, got));
+            return Ok((end, match_list, chunk.held));
         }
-        let mut runner = program.runner(Some(c_p.process()));
-        let compressed = self.db_table().is_compressed();
-        let keypos = self.keypos();
-        let held = std::cell::Cell::new(got);
-        let matches = std::cell::Cell::new(match_list);
-        let end = self.hash_scan(
-            program,
-            from,
+        let mut matches = match_list;
+        let (end, got) = self.hash().match_traverse_read(
+            self.common(),
+            (c_p, program, ERTS_PAM_COPY_RESULT),
+            (from, slots),
             HASH_SELECT_ITERATIONS,
-            || chunk > 0 && held.get() >= chunk,
-            |object| {
-                if compressed {
-                    return object.with_term_for_filter(
-                        keypos,
-                        crate::db::HASH_DBTERM_OFFSET,
-                        |term, stored| {
-                            let result = runner.run_with_context_sized(c_p, term, stored, &[])?;
-                            select_chunk_on_match_res(result, c_p, &matches, &held);
-                            Ok(())
-                        },
-                    );
-                }
-                let result = runner.run_with_context_sized(
-                    c_p,
-                    uncompressed_dbterm_tuple(object),
-                    Some(&object.data),
-                    &[],
-                )?;
-                select_chunk_on_match_res(result, c_p, &matches, &held);
-                Ok(())
-            },
+            chunk,
+            |process, result| select_chunk_on_match_res(result, process, &mut matches),
         )?;
-        Ok((end, matches.get(), held.get()))
+        Ok((end, matches, got))
     }
 
     /// One `select_count` cycle: the objects the program selected and where the cycle ended.
@@ -330,40 +305,17 @@ impl TableReadGuard<'_> {
         &self,
         c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
-        from: Option<usize>,
+        scan: (Option<usize>, Option<&[usize]>),
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
-        let mut runner = program.runner(Some(c_p.process()));
-        let self_ = c_p.process().id();
-        let mut count = 0;
-        let end = self.hash_scan(
-            program,
-            from,
+        self.hash().match_traverse_read(
+            self.common(),
+            (c_p, program, ERTS_PAM_TMP_RESULT),
+            scan,
             HASH_SELECT_ITERATIONS,
-            || false,
-            |object| {
-                let on_match = |result| {
-                    count += usize::from(result == Some(true_atom));
-                    Ok(())
-                };
-                if self.db_table().is_compressed() {
-                    object.with_term_for_filter(
-                        self.keypos(),
-                        crate::db::HASH_DBTERM_OFFSET,
-                        |term, _| {
-                            runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), on_match)
-                        },
-                    )
-                } else {
-                    runner.run_temporary(
-                        (Some(&mut *c_p), self_),
-                        (uncompressed_dbterm_tuple(object), &[]),
-                        on_match,
-                    )
-                }
-            },
-        )?;
-        Ok((end, count))
+            Chunk { size: 0, held: 0 },
+            |_, result| result == true_atom,
+        )
     }
 }
 
@@ -375,6 +327,7 @@ impl TableReadGuard<'_> {
 struct HashSelectContext {
     /// The slot to resume from; `usize::MAX` for `-1`, `None` for a new traversal.
     slot: Option<usize>,
+    slots: Option<SmallVec<[usize; 10]>>,
     matches: Term,
     got: usize,
     /// `prev_continuation_tptr[4]`, the match program reference of a resumed call.
@@ -384,26 +337,16 @@ struct HashSelectContext {
 }
 
 impl HashSelectContext {
-    fn new(program: MatchProgram, chunk: usize) -> Self {
+    fn new(program: MatchProgram, slots: Option<SmallVec<[usize; 10]>>, chunk: usize) -> Self {
         Self {
             slot: None,
+            slots,
             matches: Term::NIL,
             got: 0,
             reference: None,
             program,
             chunk,
         }
-    }
-}
-
-/// `db_match_compile` of a select call; `None` when nothing can match (`[]`).
-// Port of erts/emulator/beam/erl_db_hash.c (match_traverse, analyze_pattern) and
-// erl_db_tree.c (analyze_pattern), OTP-29.1.1.
-pub(in crate::db) fn select_compile(pattern: Term) -> Result<Option<MatchProgram>, EtsError> {
-    if pattern == Term::NIL {
-        Ok(None)
-    } else {
-        MatchProgram::compile(pattern).map(Some)
     }
 }
 
@@ -478,6 +421,7 @@ fn decode_select_continuation(
         program,
         chunk: chunk as usize,
         slot: Some(if slot < 0 { usize::MAX } else { slot as usize }),
+        slots: None,
         matches: continuation_list(tuple.get(4)?)?,
     })
 }
@@ -501,6 +445,7 @@ fn unpack_simple_continuation(
         program: MatchProgram::from_reference(reference)?,
         chunk: 0,
         slot: Some(if slot < 0 { usize::MAX } else { slot as usize }),
+        slots: None,
         matches: Term::NIL,
     })
 }
@@ -511,6 +456,7 @@ fn unpack_simple_continuation(
 // select_chunk_continue_on_loop_ended), OTP-29.1.1.
 fn select_chunk_on_loop_ended<H: HeapAlloc>(
     heap: &mut H,
+    tb: &TableReadGuard<'_>,
     tid: Term,
     ctx: &HashSelectContext,
     (mut matches, got): (Term, usize),
@@ -523,11 +469,13 @@ fn select_chunk_on_loop_ended<H: HeapAlloc>(
     if rest_size != 0 {
         if ctx.reference.is_some() {
             // The list may have been in user space: copy the rest.
+            let mut cells = HeapReservation::new(heap, rest_size * 2);
             for _ in 0..rest_size {
                 let cell = Cons::try_from(matches).ok()?;
-                rest = TermBuilder::new(heap).cons(cell.head(), rest);
+                rest = cells.take(2).cons_at(cell.head(), rest);
                 matches = cell.tail();
             }
+            cells.finish();
         } else {
             rest = matches;
             let mut last = matches;
@@ -540,17 +488,26 @@ fn select_chunk_on_loop_ended<H: HeapAlloc>(
         }
     }
     if rest != Term::NIL || slot.is_some() {
-        let reference = ctx.reference.unwrap_or_else(|| ctx.program.reference(heap));
-        let slot = slot.map_or(-1, |slot| slot as i64);
-        let continuation = TermBuilder::new(heap).tuple(&[
-            tid,
-            Term::small(slot)?,
-            Term::small(chunk as i64)?,
-            reference,
-            rest,
-            Term::small(rest_size as i64)?,
-        ]);
-        return Some(TermBuilder::new(heap).tuple2(matches, continuation));
+        let slot = Term::small(slot.map_or(-1, |slot| slot as i64))?;
+        let chunk = Term::small(chunk as i64)?;
+        let rest_size = Term::small(rest_size as i64)?;
+        let extra = if ctx.reference.is_none() {
+            ERTS_REF_THING_SIZE
+        } else {
+            0
+        };
+        let mut hp = heap.alloc_halloc_with_extra(3 + 7 + extra, extra);
+        let end = hp.wrapping_add(3 + 7 + extra);
+        let reference = ctx
+            .reference
+            .unwrap_or_else(|| ctx.program.reference_at(heap, &mut hp));
+        let tid = continuation_tid(tb, tid, ctx.reference, heap);
+        let mut block = HeapReservation::static_init(heap, hp, end);
+        let mut build = TermBuilder::new(&mut block);
+        let continuation = build.tuple(&[tid, slot, chunk, reference, rest, rest_size]);
+        let result = build.tuple2(matches, continuation);
+        block.close_static();
+        return Some(result);
     }
     if matches != Term::NIL {
         return Some(TermBuilder::new(heap).tuple2(matches, Term::atom(atoms::EOT)));
@@ -588,13 +545,13 @@ fn select_traverse(
     use crate::natives::bif::bump_reds;
     let program = &ctx.program;
     let (end, matches, got) = if count {
-        tb.select_count_cycle(p, program, ctx.slot)
+        tb.select_count_cycle(p, program, (ctx.slot, ctx.slots.as_deref()))
             .map(|(end, counted)| (end, Term::NIL, ctx.got + counted))
     } else {
         tb.select_chunk_cycle(
             p,
             program,
-            ctx.slot,
+            (ctx.slot, ctx.slots.as_deref()),
             Chunk {
                 size: ctx.chunk,
                 held: ctx.got,
@@ -606,13 +563,13 @@ fn select_traverse(
     if let Some(slot) = end.trap_slot {
         crate::natives::bif::bump_all_reds(p);
         let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-        let tid = continuation_tid(tb, tid, ctx.reference, &mut heap);
-        let reference = ctx
-            .reference
-            .unwrap_or_else(|| program.reference(&mut heap));
         let slot = slot_term(slot).ok_or(EtsError::BadArg)?;
         let safety = Term::small(encode_safety(safety)).ok_or(EtsError::BadArg)?;
         let (continuation, export) = if count {
+            let tid = continuation_tid(tb, tid, ctx.reference, &mut heap);
+            let reference = ctx
+                .reference
+                .unwrap_or_else(|| program.reference(&mut heap));
             let got = TermBuilder::new(&mut heap).int_from_i128(got as i128);
             (
                 TermBuilder::new(&mut heap).tuple(&[tid, slot, reference, got, safety]),
@@ -621,9 +578,24 @@ fn select_traverse(
         } else {
             let chunk = Term::small(ctx.chunk as i64).ok_or(EtsError::BadArg)?;
             let got = Term::small(got as i64).ok_or(EtsError::BadArg)?;
+            // Port of erl_db_hash.c:2263 (select_chunk_on_trap), OTP-29.1.1.
+            let extra = if ctx.reference.is_none() {
+                ERTS_REF_THING_SIZE
+            } else {
+                0
+            };
+            let mut hp = heap.alloc_halloc_with_extra(8 + extra, extra);
+            let end = hp.wrapping_add(8 + extra);
+            let reference = ctx
+                .reference
+                .unwrap_or_else(|| program.reference_at(&mut heap, &mut hp));
+            let tid = continuation_tid(tb, tid, ctx.reference, &mut heap);
+            let mut block = HeapReservation::static_init(&mut heap, hp, end);
+            let continuation = TermBuilder::new(&mut block)
+                .tuple(&[tid, slot, chunk, reference, matches, got, safety]);
+            block.close_static();
             (
-                TermBuilder::new(&mut heap)
-                    .tuple(&[tid, slot, chunk, reference, matches, got, safety]),
+                continuation,
                 crate::natives::erl_db::ets_select_trap_export(),
             )
         };
@@ -644,8 +616,7 @@ fn select_traverse(
     if ctx.chunk == 0 {
         return Ok(matches);
     }
-    let tid = continuation_tid(tb, tid, ctx.reference, &mut heap);
-    select_chunk_on_loop_ended(&mut heap, tid, ctx, (matches, got), end.chunk_slot)
+    select_chunk_on_loop_ended(&mut heap, tb, tid, ctx, (matches, got), end.chunk_slot)
         .ok_or(EtsError::BadArg)
 }
 
@@ -660,15 +631,16 @@ pub(super) fn db_select_chunk_hash(
     _reverse: bool,
     safety: IterSafety,
 ) -> Result<Term, EtsError> {
-    let Some(program) = select_compile(pattern)? else {
+    let MpInfo { mp, slots } = analyze_pattern(tb.hash(), tb.keypos(), pattern, false)?;
+    if slots.as_ref().is_some_and(SmallVec::is_empty) {
         // select_chunk_on_nothing_can_match
         return Ok(if chunk_size > 0 {
             Term::atom(atoms::EOT)
         } else {
             Term::NIL
         });
-    };
-    let ctx = HashSelectContext::new(program, chunk_size);
+    }
+    let ctx = HashSelectContext::new(mp, slots, chunk_size);
     select_traverse(p, tb, tid, &ctx, safety, false)
 }
 
@@ -708,11 +680,12 @@ pub(super) fn db_select_count_hash(
     pattern: Term,
     safety: IterSafety,
 ) -> Result<Term, EtsError> {
-    let Some(program) = select_compile(pattern)? else {
+    let MpInfo { mp, slots } = analyze_pattern(tb.hash(), tb.keypos(), pattern, false)?;
+    if slots.as_ref().is_some_and(SmallVec::is_empty) {
         // select_count_on_nothing_can_match
         return Term::small(0).ok_or(EtsError::BadArg);
-    };
-    let ctx = HashSelectContext::new(program, 0);
+    }
+    let ctx = HashSelectContext::new(mp, slots, 0);
     select_traverse(p, tb, tid, &ctx, safety, true)
 }
 
@@ -755,7 +728,7 @@ fn select_modify_traverse(
             TableGuard::Read(tb) => tb.hash_modify_cycle_shared(
                 (p, program),
                 operation,
-                ctx.slot,
+                (ctx.slot, ctx.slots.as_deref()),
                 fixated_by_me,
                 scheduler_reductions,
                 ctx.got,
@@ -763,7 +736,7 @@ fn select_modify_traverse(
             TableGuard::Write(tb) => tb.hash_modify_cycle(
                 (p, program),
                 operation,
-                ctx.slot,
+                (ctx.slot, ctx.slots.as_deref()),
                 fixated_by_me,
                 scheduler_reductions,
                 ctx.got,
@@ -817,12 +790,18 @@ fn db_select_modify_hash(
     safety: IterSafety,
     operation: SelectModify,
 ) -> Result<Term, EtsError> {
-    let Some(program) = select_compile(pattern)? else {
+    let MpInfo { mp, slots } = analyze_pattern(
+        tb.hash(),
+        tb.keypos(),
+        pattern,
+        operation == SelectModify::Replace,
+    )?;
+    if slots.as_ref().is_some_and(SmallVec::is_empty) {
         // select_delete_on_nothing_can_match, select_replace_on_nothing_can_match
         return Term::small(0).ok_or(EtsError::BadArg);
-    };
+    }
     let fixated_by_me = usize::from(tb.write_concurrency() != WriteConcurrency::Disabled);
-    let ctx = HashSelectContext::new(program, 0);
+    let ctx = HashSelectContext::new(mp, slots, 0);
     select_modify_traverse(p, tb, tid, &ctx, (safety, fixated_by_me), operation)
 }
 

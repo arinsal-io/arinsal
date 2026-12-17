@@ -6,7 +6,7 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "atomics_native_vm_diff";
 const SOURCE: &str = r#"
 -module(atomics_native_vm_diff).
--export([run/2, counters/1, overflow/0, concurrent/1, error_info/1,
+-export([run/2, atomics_add_indices_and_refs/0, counters/1, overflow/0, concurrent/1, error_info/1,
          counters_layout_wrap/0]).
 
 run(Signed, Ops) ->
@@ -23,6 +23,18 @@ run(Signed, Ops) ->
     end end) || Op <- Ops],
     {Results, atomics:info(A)}.
 
+atomics_add_indices_and_refs() ->
+    A = atomics:new(9, [{signed, false}]),
+    ok = atomics:add(A, 8, 1),
+    ok = atomics:add(A, 9, (1 bsl 64) - 1),
+    Wrapped = atomics:add_get(A, 9, 2),
+    {write_concurrency, Other} = counters:new(9, [write_concurrency]),
+    BadIndices = [capture(fun() -> atomics:add(A, I, 1) end)
+                  || I <- [0, -1, 10, 1 bsl 63, 1 bsl 64]],
+    BadRefs = [capture(fun() -> atomics:add(Ref, 1, 1) end)
+               || Ref <- [make_ref(), self(), Other]],
+    {atomics:get(A, 1), atomics:get(A, 8), Wrapped, atomics:get(A, 9), BadIndices, BadRefs}.
+
 counters(Mode) ->
     C = counters:new(4, [Mode]),
     ok = counters:add(C, 1, 10),
@@ -38,7 +50,15 @@ counters_layout_wrap() ->
     ok = counters:add(C, 1, 1),
     ok = counters:put(C, 2, -9223372036854775808),
     ok = counters:add(C, 2, -1),
-    {counters:info(C), counters:get(C, 1), counters:get(C, 2)}.
+    ok = counters:add(C, 8, 17),
+    ok = counters:add(C, 9, 23),
+    ok = counters:put(C, 9, 41),
+    ok = counters:add(C, 9, 1),
+    {atomics, Other} = counters:new(9, []),
+    Invalid = [capture(fun() -> counters:add(C, I, 1) end)
+               || I <- [0, -1, 10, 1 bsl 63, 1 bsl 64]],
+    {counters:info(C), [counters:get(C, I) || I <- [1, 2, 8, 9]], Invalid,
+     capture(fun() -> erts_internal:counters_add(Other, 1, 1) end)}.
 
 overflow() ->
     {capture(fun() -> erts_internal:atomics_new(1 bsl 64, 0) end),
@@ -216,6 +236,15 @@ fn atomics_operations_errors_and_info_match_otp() {
             "signed={signed}"
         );
     }
+}
+
+#[test]
+fn atomics_add_indices_and_reference_kinds_match_otp() {
+    let (reference, beam) = setup();
+    assert_eq!(
+        vm_call(&beam, "atomics_add_indices_and_refs", &[]),
+        reference_call(reference, "atomics_add_indices_and_refs", &[]),
+    );
 }
 
 #[test]

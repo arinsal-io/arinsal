@@ -77,7 +77,6 @@ impl CP<'_> {
         &mut self,
         live_hf_end: usize,
         objv: &mut [Term],
-        extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
         crate::proc_create::raw::fetch_outer_queue_for_gc(self.as_ptr());
@@ -85,40 +84,10 @@ impl CP<'_> {
         self.garbage_collect(
             live_hf_end,
             arinsal_term::GcRootRange::from_slice(objv),
-            extra,
             min_free,
             fcalls,
             0,
         )
-    }
-
-    /// `garbage_collect` with the reduction budget supplied by its caller.
-    // Port of erts/emulator/beam/erl_gc.c:763 (garbage_collect), OTP-29.1.1.
-    pub(crate) fn garbage_collect(
-        &mut self,
-        live_hf_end: usize,
-        objv: arinsal_term::GcRootRange<'_>,
-        extra: &mut [Term],
-        min_free: usize,
-        fcalls: i32,
-        max_young_gen_usage: usize,
-    ) -> arinsal_term::GcStats {
-        let stats = self.collect_roots(
-            live_hf_end,
-            objv,
-            extra,
-            (min_free, max_young_gen_usage),
-            false,
-            fcalls,
-        );
-        if stats.collections != 0 {
-            crate::erts_proc_sched_data_ref(self.process(), |esdp| {
-                esdp.record_garbage_collection(stats.words_reclaimed);
-            });
-            self.heap_mut()
-                .set_flag(arinsal_term::pflags::F_HIBERNATED, false);
-        }
-        stats
     }
 
     /// Collect without changing FCALLS and return at most the caller's remaining budget.
@@ -133,7 +102,6 @@ impl CP<'_> {
         let stats = self.garbage_collect(
             arinsal_term::raw::INVALID_HFRAG_PTR,
             arinsal_term::GcRootRange::from_slice(objv),
-            &mut [],
             need,
             fcalls,
             0,
@@ -147,8 +115,7 @@ impl CP<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn erts_garbage_collect(&mut self, need: usize, objv: &mut [Term]) {
-        let stats =
-            self.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, objv, &mut [], need);
+        let stats = self.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, objv, need);
         if stats.reductions != 0 {
             self.bump_gc_reds(stats.reductions);
         }

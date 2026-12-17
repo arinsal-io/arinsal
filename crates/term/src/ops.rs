@@ -18,11 +18,25 @@ use std::mem::MaybeUninit;
 
 /// Order of flatmap keys (`erts_cmp_flatmap_keys`), also the order of record fields.
 // Port of erts/emulator/beam/erl_utils.h:267-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
+#[inline]
 pub fn flat_key_cmp(a: Term, b: Term) -> isize {
-    if a.as_atom().is_some() && b.as_atom().is_some() {
+    erts_cmp_flatmap_keys::<true>(a, b, a.as_atom().is_some() && b.as_atom().is_some())
+}
+
+/// Compare flatmap keys after checking whether both operands are atoms.
+///
+/// `MAY_BE_FLOAT` permits the inline float comparison when neither operand rules it out.
+// Port of erts/emulator/beam/erl_utils.h:238-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_cmp_flatmap_keys<const MAY_BE_FLOAT: bool>(
+    a: Term,
+    b: Term,
+    both_atoms: bool,
+) -> isize {
+    if both_atoms {
         isize::try_from(a.bits().wrapping_sub(b.bits()).cast_signed()).unwrap()
     } else {
-        cmp_exact(a, b)
+        cmp_nonatoms::<MAY_BE_FLOAT>(a, b, true)
     }
 }
 
@@ -228,20 +242,19 @@ fn big_float_cmp(big: Term, f: f64) -> isize {
 }
 
 // Port of erts/emulator/beam/erl_bits.h:560 (erts_cmp_bits) and erl_bits.c:2293 (erts_cmp_bits__),
-// OTP-29.1.1, as the length-then-bits order of erts_cmp_compound's bitstring case. The offsets
+// OTP-29.1.1, as the bits-then-length order of erts_cmp_compound's bitstring case. The offsets
 // belong to the compared bitstrings, including SUB_BITS views over a byte-aligned literal or
 // reference binary.
 fn bits_cmp(a: BinRef<'_>, b: BinRef<'_>, eq_only: bool) -> isize {
-    let length_order = sign3(a.bit_len(), b.bit_len());
-    if eq_only && length_order != 0 {
-        return length_order;
+    let a_size = a.bit_len();
+    let b_size = b.bit_len();
+    if !eq_only || a_size == b_size {
+        let order = crate::raw::erts_cmp_bits(a, b, a_size.min(b_size));
+        if order != 0 {
+            return order;
+        }
     }
-    let common_bits = a.bit_len().min(b.bit_len());
-    let order = crate::raw::erts_cmp_bits(a, b, common_bits);
-    if order != 0 {
-        return order;
-    }
-    length_order
+    sign3(a_size, b_size)
 }
 /// Bitstring equality: the sizes first, then the bits.
 // Port of erts/emulator/beam/utils.c (eq: HEAP_BITS_SUBTAG / SUB_BITS_SUBTAG, `a_size == b_size`
@@ -582,64 +595,32 @@ pub fn cmp(a: Term, b: Term) -> isize {
             global_atoms().cmp_atoms(x, y)
         };
     }
-    if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-        return isize::try_from(x - y).unwrap();
-    }
-    if let (Some(x), Some(y)) = (a.float_value(), b.float_value()) {
-        return float_cmp(x, y, false);
-    }
-    cmp_compound(a, b, false, false)
+    cmp_nonatoms::<true>(a, b, false)
 }
 /// Compare Erlang terms using exact numeric ordering, including nested terms.
 ///
 /// This is the ordering used by `erts_internal:cmp_term/2` and map keys.
+// Port of erts/emulator/beam/erl_utils.h:238-262 (erts_cmp), OTP-29.1.1.
+#[inline]
 pub fn cmp_exact(a: Term, b: Term) -> isize {
     // Keep the same immediate path as cmp before constructing the compound work stack.
     if let (Some(left), Some(right)) = (a.as_atom(), b.as_atom()) {
         return global_atoms().cmp_atoms(left, right);
     }
-    if let (Some(left), Some(right)) = (a.as_small(), b.as_small()) {
-        return isize::try_from(left - right).unwrap();
-    }
-    if let (Some(left), Some(right)) = (a.float_value(), b.float_value()) {
-        return float_cmp(left, right, true);
-    }
-    if let Some(order) = cmp_tuple_immediates(a, b) {
-        return order;
-    }
-    cmp_compound(a, b, true, false)
+    cmp_nonatoms::<true>(a, b, true)
 }
 
-// Port of utils.c:2466-2491 (erts_cmp_compound, term_array), OTP-29.1.1.
-// erts scans equal tuple fields and resolves atom/small pairs before scheduling a continuation.
+// Port of erts/emulator/beam/erl_utils.h:242-262 (erts_cmp), OTP-29.1.1.
+// The flatmap and term-order callers already tested the pair for atoms.
 #[inline]
-fn cmp_tuple_immediates(a: Term, b: Term) -> Option<isize> {
-    let (left, right) = (Tuple::try_from(a).ok()?, Tuple::try_from(b).ok()?);
-    let size = sign3(left.arity(), right.arity());
-    if size != 0 {
-        return Some(size);
+fn cmp_nonatoms<const MAY_BE_FLOAT: bool>(a: Term, b: Term, exact: bool) -> isize {
+    if (a.bits() & b.bits() & 15) == 15 {
+        return isize::try_from((a.bits() as i64 >> 4) - (b.bits() as i64 >> 4)).unwrap();
     }
-    for (a, b) in left.elements().zip(right.elements()) {
-        if a == b {
-            continue;
-        }
-        if let (Some(a), Some(b)) = (a.as_atom(), b.as_atom()) {
-            let order = global_atoms().cmp_atoms(a, b);
-            if order != 0 {
-                return Some(order);
-            }
-            continue;
-        }
-        if let (Some(a), Some(b)) = (a.as_small(), b.as_small()) {
-            let order = sign3(a, b);
-            if order != 0 {
-                return Some(order);
-            }
-            continue;
-        }
-        return None;
+    if MAY_BE_FLOAT && let (Some(left), Some(right)) = (a.float_value(), b.float_value()) {
+        return float_cmp(left, right, exact);
     }
-    Some(0)
+    cmp_compound(a, b, exact, false)
 }
 
 /// Compares compound terms. In equality mode, only the distinction from `Equal` matters.
@@ -702,12 +683,13 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
             }
             continue 'term;
         }
-        if b.bits() & 3 == 1 && !a.header().is_some_and(|header| header & 63 == ARITY) {
+        let a_header = a.header();
+        if b.bits() & 3 == 1 && !a_header.is_some_and(|header| header & 63 == ARITY) {
             resolve_order!(a.classify() as isize - TermKind::List as isize);
         }
         // Port of the TAG_PRIMARY_BOXED/ARITYVAL path in erts_cmp_compound,
         // erts/emulator/beam/utils.c:1856-1877, OTP-29.1.1.
-        if let Some(header) = a.header()
+        if let Some(header) = a_header
             && header & 63 == ARITY
         {
             let Some(b_header) = b.header().filter(|other| other & 63 == ARITY) else {
@@ -733,6 +715,23 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
                     continue 'term;
                 }
             }
+        }
+        // Port of erts/emulator/beam/utils.c:2309-2336 (erts_cmp_compound, boxed bitstrings),
+        // OTP-29.1.1. Keep the headers from dispatch for ERTS_GET_BITSTRING.
+        if let Some(a_header) =
+            a_header.filter(|header| matches!(header & 63, HEAP_BITS | SUB_BITS))
+        {
+            let Some(b_header) = b
+                .header()
+                .filter(|header| matches!(header & 63, HEAP_BITS | SUB_BITS))
+            else {
+                resolve_order!(TermKind::Bitstring as isize - b.classify() as isize);
+            };
+            resolve_order!(bits_cmp(
+                BinRef::from_header(a, a_header),
+                BinRef::from_header(b, b_header),
+                eq_only,
+            ));
         }
         let ak = a.classify();
         let bk = b.classify();
@@ -775,11 +774,7 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
             }
             TermKind::List => unreachable!("list terms use the primary-tag fast path"),
             TermKind::Tuple => unreachable!("tuples use the primary-tag path"),
-            TermKind::Bitstring => bits_cmp(
-                BinRef::try_from(a).expect("a bitstring"),
-                BinRef::try_from(b).expect("a bitstring"),
-                eq_only,
-            ),
+            TermKind::Bitstring => unreachable!("bitstrings use the boxed-header path"),
             TermKind::Record => {
                 let av = record_view(&a).unwrap();
                 let bv = record_view(&b).unwrap();

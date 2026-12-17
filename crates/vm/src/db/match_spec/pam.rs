@@ -4,11 +4,15 @@
 
 use super::cons;
 use super::dmc;
-use super::raw::ErtsMatchPseudoProcess;
-use super::{bool_term, float_bits, is_float_term};
-use crate::db::StoredTerm;
+use super::{MatchProgram, bool_term, float_bits, is_float_term};
+use crate::erl_process::ProcPtr;
 use arinsal_term::raw::Tuple;
-use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, copy_term, exact_eq};
+use arinsal_term::{
+    ProcessHeap, Term, TermBuilder, TermKind, copy_object_x, copy_term, exact_eq, size_object,
+};
+
+// Port of erts/emulator/beam/erl_db_util.c (HEAP_XTRA), OTP-29.1.1.
+const HEAP_XTRA: usize = 100;
 
 /// `am_EXIT`, the result of a failed guard BIF under `catch`. `EXIT_2` is the atom `EXIT`;
 /// the generated `EXIT` is `exit`.
@@ -19,13 +23,6 @@ const fn exit_atom() -> Term {
 /// `dpm_array_to_list`.
 fn array_to_list(array: &[Term], heap: &mut ProcessHeap) -> Term {
     TermBuilder::new(heap).list_from_slice(array)
-}
-
-/// Result of a successful run.
-pub(super) struct Outcome {
-    pub value: Term,
-    /// `*return_flags`: `MATCH_SET_RETURN_TRACE` / `MATCH_SET_EXCEPTION_TRACE` bits.
-    pub return_flags: u32,
 }
 
 /// `MATCH_SET_RETURN_TRACE`: return trace requested.
@@ -50,7 +47,9 @@ pub(crate) const ERTS_PAM_TMP_RESULT: u32 = 1;
 /// `ERTS_PAM_COPY_RESULT`: the body builds its result on `c_p`.
 pub(crate) const ERTS_PAM_COPY_RESULT: u32 = 2;
 /// `ERTS_PAM_IGNORE_TRACE_SILENT`: `{silent, _}` changes nothing (`erlang:match_spec_test/3`).
-pub(crate) const ERTS_PAM_IGNORE_TRACE_SILENT: u32 = 4;
+pub(crate) const ERTS_PAM_IGNORE_TRACE_SILENT: u32 = 8;
+/// `ERTS_PAM_CONTIGUOUS_TUPLE`: the argument is an unpacked `DbTerm`.
+pub(super) const ERTS_PAM_CONTIGUOUS_TUPLE: u32 = 4;
 
 /// Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 ///
@@ -59,78 +58,47 @@ pub(crate) const ERTS_PAM_IGNORE_TRACE_SILENT: u32 = 4;
 /// builds on `c_p` (`build_proc = c_p`, :3100) and `esdp->current_process` is `c_p`.
 ///
 /// `term` is the object for table programs; `array` holds the call arguments for trace
-/// programs. `dbterm` is the stored object `term` is the tuple of (`ERTS_PAM_CONTIGUOUS_TUPLE`
-/// of `db_match_dbterm_uncompressed`). Returns `None` when no clause matched
-/// (`THE_NON_VALUE`).
+/// programs. `ERTS_PAM_CONTIGUOUS_TUPLE` identifies the tuple of an expanded DbTerm.
+/// Returns `THE_NON_VALUE` when no clause matched.
 #[allow(clippy::too_many_arguments)] // The arguments of erts db_prog_match.
 #[inline(always)]
 pub(super) fn db_prog_match(
-    c_p: Option<&mut crate::CP<'_>>,
-    self_: Term,
-    program: *const u64,
-    mpsp: &mut ErtsMatchPseudoProcess,
-    (num_bindings, trace_session): (usize, u64),
-    (term, dbterm): (Term, Option<&StoredTerm>),
+    c_p: Option<ProcPtr>,
+    self_: ProcPtr,
+    bprog: &MatchProgram,
+    term: Term,
     array: &[Term],
     in_flags: u32,
-) -> Option<Outcome> {
+    return_flags: &mut u32,
+) -> Term {
     debug_assert!(c_p.is_some() || in_flags & ERTS_PAM_COPY_RESULT == 0);
+    let (program, text) = super::raw::binary_to_match_prog(bprog);
+    let mut mpsp =
+        super::raw::get_match_pseudo_process(c_p.as_ref().map(ProcPtr::process), program.heap_size);
+    let mpsp = mpsp.get_mut();
     let esdp = crate::sched_data_key::erts_get_scheduler_data_ref();
     let current_scheduled = esdp.and_then(crate::ErtsSchedulerData::current_process);
-    let psp = mpsp.proc_ptr();
-    let outcome = run_program(
-        (c_p, self_),
-        (esdp, psp),
-        program,
-        mpsp,
-        (num_bindings, trace_session),
-        (term, dbterm),
-        array,
-        in_flags,
-    );
-    // `if (esdp) esdp->current_process = current_scheduled;`
-    if let Some(esdp) = esdp {
-        esdp.set_current_process(current_scheduled);
-    }
-    outcome
-}
-
-/// The instruction loop of [`db_prog_match`], which restores `esdp->current_process`.
-#[allow(clippy::too_many_arguments)] // The arguments of erts db_prog_match.
-#[inline(always)]
-fn run_program(
-    (mut c_p, self_): (Option<&mut crate::CP<'_>>, Term),
-    (esdp, psp): (
-        Option<&crate::ErtsSchedulerData>,
-        crate::erl_process::ProcPtr,
-    ),
-    program: *const u64,
-    mpsp: &mut ErtsMatchPseudoProcess,
-    (num_bindings, trace_session): (usize, u64),
-    (term, dbterm): (Term, Option<&StoredTerm>),
-    array: &[Term],
-    in_flags: u32,
-) -> Option<Outcome> {
+    let mut c_p = c_p.map(|process| crate::CP::bif_p(process.task_ptr().cast()));
     let arity = array.len();
     let copy_result = in_flags & ERTS_PAM_COPY_RESULT != 0;
-    let (heap, mut variables, stack_base) = mpsp.parts(num_bindings);
+    let trace_session = program.trace_session;
+    let (psp, mut variables, stack_base) = mpsp.parts(program);
     // Port of erts/emulator/beam/erl_db_util.c (db_prog_match): the pseudo-process retains
     // its variable and stack arrays across objects, and matchBind initializes each binding.
     let true_term = bool_term(true);
     let false_term = bool_term(false);
     let fail_term = exit_atom();
-    let mut start = 0;
-    'restart: loop {
-        let mut pc = program.wrapping_add(start);
-        let term_root = term;
-        let mut ep = std::ptr::from_ref(&term_root).cast::<u64>();
+    *return_flags = 0;
+    let mut pc = text;
+    let outcome = 'restart: loop {
+        let mut ep = std::ptr::from_ref(&term).cast::<u64>();
         let mut esp = stack_base;
         let mut sp = stack_base.cast::<*const u64>();
         let mut ret = true_term;
-        let mut return_flags = 0u32;
         let mut do_catch = false;
-        let mut fail_label = -1_isize;
-        let mut build_on_c_p = false;
+        let mut fail_label = -1_i32;
+        // Port of erts/emulator/beam/erl_db_util.c:2256 (db_prog_match), OTP-29.1.1.
+        let mut build_proc = crate::CP::bif_p(psp.task_ptr().cast());
         // `esdp->current_process = psp;`
         if let Some(esdp) = esdp {
             esdp.set_current_process(Some(psp));
@@ -178,10 +146,7 @@ fn run_program(
             // `build_proc`: the pseudo process, `c_p` once `matchCatch` switched to it.
             macro_rules! build_proc {
                 () => {
-                    match c_p.as_deref_mut() {
-                        Some(c_p) if build_on_c_p => c_p.heap_mut(),
-                        _ => &mut *heap,
-                    }
+                    build_proc.heap_mut()
                 };
             }
             macro_rules! bif_result {
@@ -198,7 +163,7 @@ fn run_program(
                 }};
             }
             match op {
-                dmc::MATCH_TRY_ME_ELSE => fail_label = operand!() as isize,
+                dmc::MATCH_TRY_ME_ELSE => fail_label = operand!() as i32,
                 dmc::MATCH_ARRAY => {
                     let n = operand!() as usize;
                     // Only when tracing: always the first instruction.
@@ -446,8 +411,11 @@ fn run_program(
                 dmc::MATCH_PUSH_V_RESULT => {
                     let n = operand!() as usize;
                     if copy_result {
-                        // Build copy on callers heap.
-                        variables.write(n, copy_term(variables.read(n), build_proc!()));
+                        // Port of erl_db_util.c (matchPushVResult), OTP-29.1.1.
+                        variables.write(
+                            n,
+                            copy_object_x(variables.read(n), build_proc!(), HEAP_XTRA),
+                        );
                     }
                     push_esp!(variables.read(n));
                 }
@@ -457,10 +425,17 @@ fn run_program(
                 }
                 dmc::MATCH_PUSH_EXPR => {
                     if copy_result {
-                        push_esp!(match dbterm {
-                            Some(stored) => stored.copy_uncompressed(build_proc!()),
-                            None => copy_term(term, build_proc!()),
-                        });
+                        // Port of erl_db_util.c (matchPushExpr), OTP-29.1.1.
+                        let size = size_object(term);
+                        let build_proc = build_proc!();
+                        let mut hp = build_proc.alloc_halloc_with_extra(size, HEAP_XTRA);
+                        push_esp!(super::raw::copy_match_expr(
+                            term,
+                            size,
+                            &mut hp,
+                            build_proc,
+                            in_flags & ERTS_PAM_CONTIGUOUS_TUPLE != 0,
+                        ));
                     } else {
                         push_esp!(term);
                     }
@@ -535,14 +510,14 @@ fn run_program(
                     pc = pc.wrapping_add(n);
                 }
                 // `*esp++ = self->common.id;`
-                dmc::MATCH_SELF => push_esp!(self_),
+                dmc::MATCH_SELF => push_esp!(self_.process().id()),
                 dmc::MATCH_WASTE => {
                     pop!();
                 }
                 dmc::MATCH_RETURN => ret = pop!(),
                 // `print_process_info` of `c_p` into a binary.
                 dmc::MATCH_PROCESS_DUMP => {
-                    let dump = c_p.as_deref_mut().map(crate::natives::proc::process_dump);
+                    let dump = c_p.as_mut().map(crate::natives::proc::process_dump);
                     let Some(dump) = dump else { fail!() };
                     push_esp!(TermBuilder::new(build_proc!()).binary(&dump));
                 }
@@ -552,14 +527,14 @@ fn run_program(
                     *top_esp!() = true_term;
                 }
                 dmc::MATCH_SET_RETURN_TRACE => {
-                    return_flags |= MATCH_SET_RETURN_TRACE;
+                    *return_flags |= MATCH_SET_RETURN_TRACE;
                     push_esp!(true_term);
                 }
                 dmc::MATCH_SET_EXCEPTION_TRACE => {
-                    return_flags |= MATCH_SET_EXCEPTION_TRACE;
+                    *return_flags |= MATCH_SET_EXCEPTION_TRACE;
                     push_esp!(true_term);
                 }
-                dmc::MATCH_IS_SEQ_TRACE => match c_p.as_deref() {
+                dmc::MATCH_IS_SEQ_TRACE => match c_p.as_ref() {
                     Some(c_p) => push_esp!(bool_term(crate::seq_trace::has_token(c_p.process()))),
                     None => fail!(),
                 },
@@ -568,9 +543,7 @@ fn run_program(
                 dmc::MATCH_SET_SEQ_TOKEN | dmc::MATCH_SET_SEQ_TOKEN_FAKE => {
                     let item = super::raw::term_at(esp.wrapping_sub(1));
                     let value = super::raw::term_at(esp.wrapping_sub(2));
-                    let Some(c_p) = c_p.as_deref_mut() else {
-                        fail!()
-                    };
+                    let Some(c_p) = c_p.as_mut() else { fail!() };
                     let t = if op == dmc::MATCH_SET_SEQ_TOKEN {
                         match c_p.process().self_pid() {
                             Some(pid) => {
@@ -588,7 +561,7 @@ fn run_program(
                     );
                 }
                 dmc::MATCH_GET_SEQ_TOKEN => match c_p
-                    .as_deref()
+                    .as_ref()
                     .map(|c_p| crate::seq_trace::token_of(c_p.process()))
                 {
                     Some(token) if token == Term::NIL => push_esp!(Term::NIL),
@@ -597,7 +570,7 @@ fn run_program(
                 },
                 // `matchEnableTrace`/`matchDisableTrace`: `esp[-1]` is the flag.
                 dmc::MATCH_ENABLE_TRACE | dmc::MATCH_DISABLE_TRACE => {
-                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
                     let ok = crate::trace::match_enable_disable_trace(
                         c_p.proc_ptr(),
                         trace_session,
@@ -612,7 +585,7 @@ fn run_program(
                 dmc::MATCH_ENABLE_TRACE2 | dmc::MATCH_DISABLE_TRACE2 => {
                     let target = super::raw::term_at(esp.wrapping_sub(1));
                     let flag = super::raw::term_at(esp.wrapping_sub(2));
-                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
                     let ok = crate::trace::match_enable_disable_trace(
                         c_p.proc_ptr(),
                         trace_session,
@@ -628,7 +601,7 @@ fn run_program(
                 }
                 // `matchCaller`: `{M, F, A}` of the return address at `c_p->stop[0]`.
                 dmc::MATCH_CALLER => {
-                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
                     match crate::trace::match_caller(c_p.process()) {
                         None => push_esp!(Term::atom(arinsal_term::atoms::UNDEFINED)),
                         Some(caller) => push_esp!(TermBuilder::new(build_proc!()).tuple3(
@@ -640,7 +613,7 @@ fn run_program(
                 }
                 // `matchCallerLine`: `{M, F, A, {File, Line} | undefined}`.
                 dmc::MATCH_CALLER_LINE => {
-                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
                     match crate::trace::match_caller(c_p.process()) {
                         None => push_esp!(Term::atom(arinsal_term::atoms::UNDEFINED)),
                         Some(caller) => {
@@ -663,20 +636,20 @@ fn run_program(
                     let depth = pop!()
                         .as_small()
                         .and_then(|depth| usize::try_from(depth).ok());
-                    let (Some(c_p), Some(depth)) = (c_p.as_deref_mut(), depth) else {
+                    let (Some(c_p), Some(depth)) = (c_p.as_mut(), depth) else {
                         fail!()
                     };
-                    let trace = crate::stacktrace::build(c_p, depth);
-                    push_esp!(if build_on_c_p {
-                        trace
-                    } else {
-                        copy_term(trace, &mut *heap)
-                    });
+                    push_esp!(crate::stacktrace::match_current_stacktrace(
+                        c_p,
+                        &mut build_proc,
+                        depth,
+                        HEAP_XTRA,
+                    ));
                 }
                 dmc::MATCH_SILENT => {
                     let value = pop!();
                     if in_flags & ERTS_PAM_IGNORE_TRACE_SILENT == 0 {
-                        let Some(c_p) = c_p.as_deref() else { fail!() };
+                        let Some(c_p) = c_p.as_ref() else { fail!() };
                         crate::trace::match_silent(c_p.process(), trace_session, value);
                     }
                 }
@@ -696,7 +669,7 @@ fn run_program(
                     } else {
                         (flags, None, 1)
                     };
-                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
                     let result =
                         crate::trace::match_trace(c_p.proc_ptr(), trace_session, flags, target);
                     esp = esp.wrapping_sub(popped);
@@ -708,8 +681,8 @@ fn run_program(
                 // Match success, now build the result.
                 dmc::MATCH_CATCH => {
                     do_catch = true;
-                    if copy_result && let Some(c_p) = c_p.as_deref() {
-                        build_on_c_p = true;
+                    if copy_result && let Some(c_p) = c_p.as_ref() {
+                        build_proc = crate::CP::bif_p(c_p.as_ptr().cast());
                         if let Some(esdp) = esdp {
                             esdp.set_current_process(Some(c_p.proc_ptr()));
                         }
@@ -720,20 +693,24 @@ fn run_program(
             }
         };
         if success {
-            return Some(Outcome {
-                value: ret,
-                return_flags,
-            });
+            break ret;
         }
+        *return_flags = 0;
         if fail_label >= 0 {
             // We failed during a "TryMeElse": restart with the next match program, after
             // `cleanup_match_pseudo_process(mpsp, true)`.
+            pc = text.wrapping_add(fail_label as usize);
+            let mut pseudo_process = crate::CP::bif_p(psp.task_ptr().cast());
+            let heap = pseudo_process.heap_mut();
             if heap.has_mbuf_or_off_heap() {
                 heap.erts_cleanup_empty_process();
             }
-            start = fail_label as usize;
             continue 'restart;
         }
-        return None;
+        break Term::NON_VALUE;
+    };
+    if let Some(esdp) = esdp {
+        esdp.set_current_process(current_scheduled);
     }
+    outcome
 }

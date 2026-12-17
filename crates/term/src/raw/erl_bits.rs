@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_bits.c and erl_bits.h, OTP-29.1.1.
 
-use super::{BinRef, boxed_word, erl_sub_bits_init, store_at};
+use super::{BinRef, boxed_word, erl_sub_bits_init, erts_pin_bitstring, heap_only_alloc, store_at};
 use crate::bits::{
     BINARY_FLAG_ACTIVE_WRITER, BINARY_FLAG_WRITABLE, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE,
     grow_proc_binary_size, is_match_context, sub_bits_flags,
@@ -15,6 +15,32 @@ use arinsal_alloc::typed::{
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::slice;
+
+/// Create a match context in the five heap words reserved by the caller.
+///
+/// # Safety
+/// The caller owns the running process, published its heap top, and keeps `bin` live.
+// Port of erts/emulator/beam/erl_bits.c:81-101 (erts_bs_start_match_3), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn erts_bs_start_match_3(p: *mut crate::NativeAbi, bin: Term) -> *mut u64 {
+    // SAFETY: The caller owns MAIN and published HTOP after the BeamAsm heap test.
+    let sb = unsafe { heap_only_alloc(&mut (*p).htop, 5) };
+    let pinned = erts_pin_bitstring(bin);
+    let orig = if pinned.is_off_heap() {
+        pinned.bin_ref
+    } else {
+        bin
+    };
+    erl_sub_bits_init(
+        sb,
+        SUB_BITS_MUTABLE,
+        orig,
+        usize::try_from(pinned.base).unwrap(),
+        pinned.offset,
+        pinned.size,
+    );
+    sb
+}
 
 #[inline(always)]
 fn writable_owner(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
@@ -63,9 +89,7 @@ pub(crate) fn writable_bin_ref_address(term: Term) -> Option<usize> {
 // Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked: br->val->intern.flags),
 // OTP-29.1.1.
 pub(crate) fn binary_owner_is_writable(term: Term) -> bool {
-    if term.header().is_none_or(|h| h & 63 != BIN_REF) {
-        return false;
-    }
+    debug_assert_eq!(term.header(), Some(super::HEADER_BIN_REF));
     let flags = boxed_word(term, 1) as *const u64;
     // SAFETY: the live BinRef retains the Binary whose flags word this is.
     unsafe { flags.read() & BINARY_FLAG_WRITABLE != 0 }
@@ -384,10 +408,10 @@ impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
         // SAFETY: the source stays live across the heap reservation, which only bumps HTop.
         // The fresh Binary owns a disjoint region of at least NBYTES(prefix_bits).
         unsafe {
-            copy_binary_to_buffer(
+            copy_binary_to_buffer_raw(
                 data as *mut u8,
                 0,
-                source.window(),
+                source.window().as_ptr(),
                 source.start_bit(),
                 prefix_bits,
             );
@@ -396,17 +420,24 @@ impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
     }
 }
 
-// Port of erts/emulator/beam/erl_bits.h (erts_cmp_bits), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bits.h:560-577 (erts_cmp_bits), OTP-29.1.1.
 #[inline]
 pub(crate) fn erts_cmp_bits(a: super::BinRef<'_>, b: super::BinRef<'_>, size: usize) -> isize {
+    debug_assert!(size <= a.bit_len() && size <= b.bit_len());
     if size == 0 {
         return 0;
     }
+    if (a.start_bit() | b.start_bit() | size).is_multiple_of(8) {
+        let a = (a.base as *const u8).wrapping_add(a.start_bit() / 8);
+        let b = (b.base as *const u8).wrapping_add(b.start_bit() / 8);
+        // SAFETY: the live left bitstring contains size bits from this byte-aligned base.
+        let a = unsafe { slice::from_raw_parts(a, size / 8) };
+        // SAFETY: the live right bitstring contains size bits from this byte-aligned base.
+        let b = unsafe { slice::from_raw_parts(b, size / 8) };
+        return a.cmp(b) as isize;
+    }
     let (a, a_offset) = a.byte_window();
     let (b, b_offset) = b.byte_window();
-    if (a_offset | b_offset | size).is_multiple_of(8) {
-        return a[..size / 8].cmp(&b[..size / 8]) as isize;
-    }
     erts_cmp_bits_unaligned(a, a_offset, b, b_offset, size)
 }
 
@@ -505,7 +536,7 @@ pub(crate) fn with_unaligned_binary_bytes<R>(
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, size)),
     );
     // SAFETY: the allocator returned a private, disjoint block of NBYTES(bits).
-    unsafe { copy_binary_to_buffer(block.0.as_ptr(), 0, source, offset, bits) };
+    unsafe { copy_binary_to_buffer_raw(block.0.as_ptr(), 0, source.as_ptr(), offset, bits) };
     // SAFETY: the copy initialized all destination bytes and the block outlives the borrow.
     body(unsafe { slice::from_raw_parts(block.0.as_ptr(), size) })
 }
@@ -554,17 +585,133 @@ pub unsafe fn copy_binary_to_buffer(
     source_start: usize,
     bit_count: usize,
 ) {
+    if bit_count != 0 {
+        assert!(
+            source_start
+                .checked_add(bit_count)
+                .is_some_and(|end| end.div_ceil(8) <= source.len())
+        );
+    }
+    // SAFETY: the source bounds were checked above, and the caller owns the destination.
+    unsafe {
+        copy_binary_to_buffer_raw(
+            destination,
+            destination_start,
+            source.as_ptr(),
+            source_start,
+            bit_count,
+        )
+    };
+}
+
+/// Copy a validated bit range from one bitstring base to another.
+///
+/// # Safety
+/// Both ranges must be live and disjoint through their last bit. The destination must be
+/// exclusively writable, and any partial prefix byte at the destination must be initialized.
+// Port of erts/emulator/beam/erl_bits.h:541-557 (copy_binary_to_buffer), OTP-29.1.1.
+#[inline]
+pub unsafe fn copy_binary_to_buffer_raw(
+    destination: *mut u8,
+    destination_start: usize,
+    source: *const u8,
+    source_start: usize,
+    bit_count: usize,
+) {
+    // SAFETY: this entry and the shared copy have the same range and initialization contract.
+    unsafe {
+        copy_binary_to_buffer_inner::<false>(
+            destination,
+            destination_start,
+            source,
+            source_start,
+            bit_count,
+        )
+    };
+}
+
+/// The byte copy in the `HEAP_BITSTRING` expansion has a compile-time bound of 64 bytes.
+///
+/// # Safety
+/// The ranges must satisfy the contract of [`copy_binary_to_buffer_raw`]. For `HEAP_BITS`,
+/// the destination is the payload of a reserved heap bitstring.
+// Port of erts/emulator/beam/erl_bits.h:170-176 and :541-557 (HEAP_BITSTRING and
+// copy_binary_to_buffer), OTP-29.1.1.
+#[inline(always)]
+pub(super) unsafe fn copy_binary_to_buffer_inner<const HEAP_BITS: bool>(
+    destination: *mut u8,
+    destination_start: usize,
+    source: *const u8,
+    source_start: usize,
+    bit_count: usize,
+) {
     if bit_count == 0 {
         return;
     }
     let destination = destination.wrapping_add(destination_start / 8);
+    let source = source.wrapping_add(source_start / 8);
     if (destination_start | source_start | bit_count) & 7 == 0 {
-        let source = &source[source_start / 8..][..bit_count / 8];
-        // SAFETY: the caller provided a disjoint destination covering these whole bytes.
-        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len()) };
+        let bytes = bit_count / 8;
+        #[cfg(target_arch = "x86_64")]
+        if HEAP_BITS {
+            // The x86 OTP build expands the bounded sys_memcpy into head and tail stores
+            // with a scalar loop over the whole words between them.
+            // SAFETY: both disjoint ranges hold the nonzero byte count. Each size branch
+            // reads and writes only the applicable head, tail and interior of the range.
+            unsafe {
+                std::arch::asm!(
+                    "cmp {bytes}, 8",
+                    "jb 4f",
+                    "mov {word}, [{source}]",
+                    "mov [{destination}], {word}",
+                    "mov {word}, [{source} + {bytes} - 8]",
+                    "mov [{destination} + {bytes} - 8], {word}",
+                    "and {bytes}, -8",
+                    "cmp {bytes}, 8",
+                    "je 7f",
+                    "mov {offset:e}, 8",
+                    "2:",
+                    "mov {word}, [{source} + {offset}]",
+                    "mov [{destination} + {offset}], {word}",
+                    "add {offset}, 8",
+                    "cmp {offset}, {bytes}",
+                    "jb 2b",
+                    "jmp 7f",
+                    "4:",
+                    "test {bytes:l}, 4",
+                    "jz 5f",
+                    "mov {word:e}, [{source}]",
+                    "mov [{destination}], {word:e}",
+                    "mov {word:e}, [{source} + {bytes} - 4]",
+                    "mov [{destination} + {bytes} - 4], {word:e}",
+                    "jmp 7f",
+                    "5:",
+                    "mov {word:l}, [{source}]",
+                    "mov [{destination}], {word:l}",
+                    "test {bytes:l}, 2",
+                    "jz 7f",
+                    "mov {word:x}, [{source} + {bytes} - 2]",
+                    "mov [{destination} + {bytes} - 2], {word:x}",
+                    "7:",
+                    source = in(reg) source,
+                    destination = in(reg) destination,
+                    bytes = inout(reg) bytes => _,
+                    word = out(reg) _,
+                    offset = out(reg) _,
+                    options(nostack),
+                );
+            }
+            return;
+        }
+        // SAFETY: the caller keeps both disjoint ranges live for all bytes.
+        unsafe { std::ptr::copy_nonoverlapping(source, destination, bytes) };
     } else {
         let start = destination_start % 8;
         let end = start + bit_count;
+        let source_offset = source_start % 8;
+        // SAFETY: the caller keeps the source live through the last bit read by the copy.
+        let source =
+            unsafe { slice::from_raw_parts(source, (source_offset + bit_count).div_ceil(8)) };
         // SAFETY: the caller provided exclusive access to every byte touched by this copy.
         let destination = unsafe {
             slice::from_raw_parts_mut(destination.cast::<MaybeUninit<u8>>(), end.div_ceil(8))
@@ -574,7 +721,7 @@ pub unsafe fn copy_binary_to_buffer(
             destination[end / 8].write(0);
         }
         // SAFETY: the prefix and any new partial end byte are initialized, as this copy needs.
-        unsafe { erts_copy_bits_fwd(destination, start, source, source_start, bit_count) };
+        unsafe { erts_copy_bits_fwd(destination, start, source, source_offset, bit_count) };
     }
 }
 

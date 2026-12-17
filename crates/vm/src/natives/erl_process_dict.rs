@@ -298,7 +298,7 @@ fn pd_hash_erase(c_p: &mut CP<'_>, key: Term) -> Term {
 // Port of erl_gc.c (erts_garbage_collect), OTP-29.1.1.
 #[cold]
 fn collect(c_p: &mut CP<'_>, needed: usize, roots: &mut [Term]) {
-    let stats = c_p.collect_heap_roots_objv(INVALID_HFRAG_PTR, roots, &mut [], needed);
+    let stats = c_p.collect_heap_roots_objv(INVALID_HFRAG_PTR, roots, needed);
     c_p.bump_gc_reds(stats.reductions);
 }
 

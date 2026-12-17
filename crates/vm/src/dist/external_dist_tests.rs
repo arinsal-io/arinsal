@@ -10,7 +10,7 @@ use arinsal_term::dist_ext::{
     ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR, ErtsAtomTranslationTable,
     ErtsDistExternal, ErtsDistExternalData, ErtsDistExternalStack,
 };
-use arinsal_term::{Atom, HeapReservation, RefcBinary};
+use arinsal_term::{Atom, RefcBinary};
 use similar_asserts::assert_eq;
 use std::sync::atomic::Ordering;
 
@@ -39,11 +39,12 @@ fn decode(edep: &mut ErtsDistExternal) -> Option<(Term, arinsal_term::message::N
         return None;
     }
     let hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need as usize);
-    let (term, heap_frags) = hfrag.heap_frag_factory(|factory| {
-        let mut fac = HeapReservation::new(factory, need as usize);
-        erts_decode_dist_ext(&mut fac, edep, false)
-    });
-    Some((term?, heap_frags))
+    let (term, heap_frags) =
+        hfrag.heap_frag_factory(|factory| erts_decode_dist_ext(factory, edep, false));
+    Some((
+        term?,
+        heap_frags.expect("closed factory keeps its fragments"),
+    ))
 }
 
 #[test]

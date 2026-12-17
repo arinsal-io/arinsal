@@ -7,14 +7,10 @@
 //! the rest of the crate holds a [`HeapFrag`] and calls its safe accessors.
 
 use std::alloc::Layout;
-use std::marker::PhantomData;
-use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use crate::ErlOffHeap;
-use crate::{HeapAlloc, MagicBin, Node};
-use arinsal_alloc::raw::OwnedBinaryRef;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc, erts_free};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free};
 
 /// erts `ErlHeapFragment`. The words follow the header in the same block.
 #[repr(C)]
@@ -101,7 +97,7 @@ impl HeapFrag {
     /// fragments of an `ErtsHeapFactory` in `FACTORY_TMP` or `FACTORY_HEAP_FRAGS` mode.
     // Port of erts/emulator/beam/erl_message.c:1376-1440 (erts_reserve_heap__) and
     // beam_file.c:1350-1359 (new_literal_fragment), OTP-29.1.1.
-    fn new_tmp_buffer(size: usize, used: usize, alloc_type: ErtsAlcType) -> Self {
+    pub(crate) fn new_tmp_buffer(size: usize, used: usize, alloc_type: ErtsAlcType) -> Self {
         debug_assert!(used <= size);
         let bytes = size
             .checked_mul(size_of::<u64>())
@@ -121,7 +117,7 @@ impl HeapFrag {
     /// [`Self::new_tmp_buffer`] fragment.
     // Port of erts/emulator/beam/erl_message.c:1618-1627 (`erts_factory_undo`) and
     // beam_file.c:1361-1371 (free_literal_fragment), OTP-29.1.1.
-    fn free_tmp_buffer(self, alloc_type: ErtsAlcType) {
+    pub(crate) fn free_tmp_buffer(self, alloc_type: ErtsAlcType) {
         erts_free(alloc_type, self.0.cast());
     }
 
@@ -190,186 +186,11 @@ impl HeapFrag {
         self.load(OFF_HEAP_FIRST) != 0
     }
 
+    /// `bp->off_heap.first` of a live message buffer.
     #[inline(always)]
-    pub(crate) fn off_heap_first(self) -> usize {
+    pub fn off_heap_first(self) -> usize {
         // SAFETY: the fragment owns a live, initialized off-heap list head.
         unsafe { (*self.as_ptr()).off_heap.first }
-    }
-}
-
-/// `ErtsHeapFactory` with `mode == FACTORY_TMP`: its head is the linked TMP `ErlHeapFragment` list.
-/// `'a` borrows a block the caller gave `erts_factory_tmp_init`.
-// Port of erts/emulator/beam/erl_message.c:1346-1357, 1371-1440, 1543-1627, OTP-29.1.1.
-pub struct TemporaryHeapFactory<'a> {
-    heap_frags: *mut ErlHeapFragment,
-    hp: *mut u64,
-    hp_end: *mut u64,
-    alloc_type: ErtsAlcType,
-    /// The `erts_alloc`ed initial block, freed with the factory.
-    _owned_block: Option<AllocBlock>,
-    off_heap_saved: ErlOffHeap,
-    borrowed_block: PhantomData<&'a mut [MaybeUninit<u64>]>,
-}
-
-impl Default for TemporaryHeapFactory<'_> {
-    fn default() -> Self {
-        Self::init(std::ptr::null_mut(), 0, ErtsAlcType::TMP, None)
-    }
-}
-
-impl<'a> TemporaryHeapFactory<'a> {
-    /// `erts_factory_tmp_init(factory, NULL, 0, ERTS_ALC_T_TMP)`.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `erts_factory_tmp_init(factory, hp, size, atype)` over a block of the caller (a stack
-    /// `TmpHeap`).
-    // Port of erts/emulator/beam/erl_message.c (erts_factory_tmp_init), OTP-29.1.1.
-    pub fn tmp_init(block: &'a mut [MaybeUninit<u64>], alloc_type: ErtsAlcType) -> Self {
-        let hp = block.as_mut_ptr().cast::<u64>();
-        Self::init(hp, block.len(), alloc_type, None)
-    }
-
-    /// `erts_factory_tmp_init(factory, erts_alloc(atype, words), words, atype)`, the block
-    /// freed with the factory.
-    // Port of erts/emulator/beam/erl_message.c (erts_factory_tmp_init) and its callers in io.c
-    // (driver_deliver_term), dist.c (erts_net_message) and external.c
-    // (transcode_decode_ctl_msg), OTP-29.1.1.
-    pub fn with_alloc_block(words: usize, alloc_type: ErtsAlcType) -> Self {
-        let mut buffer = AllocBlock::new(alloc_type, words);
-        let hp = buffer.as_mut_ptr();
-        Self::init(hp, words, alloc_type, Some(buffer))
-    }
-
-    /// `factory->heap_frags`: the fragments the factory chained once its block was full, null
-    /// while every term fits the block.
-    pub fn heap_frags(&self) -> *mut ErlHeapFragment {
-        self.heap_frags
-    }
-
-    fn init(
-        hp: *mut u64,
-        words: usize,
-        alloc_type: ErtsAlcType,
-        buffer: Option<AllocBlock>,
-    ) -> Self {
-        Self {
-            heap_frags: std::ptr::null_mut(),
-            hp,
-            hp_end: hp.wrapping_add(words),
-            alloc_type,
-            _owned_block: buffer,
-            off_heap_saved: ErlOffHeap::default(),
-            borrowed_block: PhantomData,
-        }
-    }
-
-    fn produce(&mut self, need: usize, extra: usize) -> *mut u64 {
-        let need_end = self.hp.wrapping_add(need);
-        if !self.hp.is_null() && (need_end as usize) <= self.hp_end as usize {
-            let hp = self.hp;
-            self.hp = need_end;
-            return hp;
-        }
-
-        if let Some(fragment) = HeapFrag::from_ptr(self.heap_frags) {
-            let mem = fragment.mem();
-            assert!((self.hp as usize) >= (mem as usize));
-            assert!((self.hp as usize) <= (self.hp_end as usize));
-            assert_eq!(self.hp_end, mem.wrapping_add(fragment.alloc_size()));
-            let used = (self.hp as usize - mem as usize) / std::mem::size_of::<u64>();
-            fragment.set_used_size(used);
-            if used == 0 {
-                self.heap_frags = fragment.next();
-                fragment.set_next(std::ptr::null_mut());
-                assert!(!fragment.has_off_heap());
-                fragment.free_tmp_buffer(self.alloc_type);
-            }
-        }
-
-        let size = need
-            .checked_add(extra)
-            .expect("erts temporary heap fragment size");
-        let fragment = HeapFrag::new_tmp_buffer(size, size, self.alloc_type);
-        fragment.set_next(self.heap_frags);
-        self.heap_frags = fragment.as_ptr();
-        self.hp = fragment.mem().wrapping_add(need);
-        self.hp_end = fragment.mem().wrapping_add(size);
-        fragment.mem()
-    }
-}
-
-impl Drop for TemporaryHeapFactory<'_> {
-    fn drop(&mut self) {
-        crate::gc::release_off_heap_chain(self.off_heap_saved.first);
-        // `erts_factory_undo`: `ASSERT(bp->off_heap.first == NULL)` for every fragment.
-        while let Some(fragment) = HeapFrag::from_ptr(self.heap_frags) {
-            self.heap_frags = fragment.next();
-            debug_assert!(!fragment.has_off_heap());
-            fragment.free_tmp_buffer(self.alloc_type);
-        }
-    }
-}
-
-impl HeapAlloc for TemporaryHeapFactory<'_> {
-    // `factory->hp` moves back inside the current block.
-    // Port of erts/emulator/beam/erl_message.c (erts_reserve_heap__, FACTORY_TMP), OTP-29.1.1.
-    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
-        if ptr != endp {
-            debug_assert_eq!(self.hp, endp);
-            self.hp = ptr;
-        }
-    }
-
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        Some(self.produce(words, 200))
-    }
-
-    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        self.produce(words, 0)
-    }
-
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        self.produce(words, extra)
-    }
-
-    fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        Some(self.produce(words, extra))
-    }
-
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        _writable: bool,
-        overhead_words: u64,
-        owner: Option<OwnedBinaryRef>,
-    ) {
-        // `factory->off_heap = &factory->off_heap_saved`: the fragments have none.
-        let ohp = &mut self.off_heap_saved;
-        super::OffHeapHeader::from_ptr(bin_ref).set_next(ohp.first);
-        ohp.first = bin_ref.addr();
-        if let Some(owner) = owner {
-            std::mem::forget(owner);
-        }
-        ohp.overhead = ohp.overhead.saturating_add(overhead_words);
-    }
-
-    fn supports_writable_binary(&self) -> bool {
-        true
-    }
-
-    fn link_node(&mut self, thing: *mut u64, node: Node) {
-        crate::heap::link_node_thing(&mut self.off_heap_saved.first, thing, node);
-    }
-
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
-        let ohp = &mut self.off_heap_saved;
-        crate::heap::link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
-    }
-
-    fn supports_magic(&self) -> bool {
-        true
     }
 }
 
@@ -384,6 +205,11 @@ pub struct LiteralFragments(*mut ErlHeapFragment);
 impl LiteralFragments {
     /// No fragment.
     pub const NULL: Self = Self(std::ptr::null_mut());
+
+    /// The list `factory.heap_frags` left after `erts_factory_close`.
+    pub(crate) fn from_head(head: *mut ErlHeapFragment) -> Self {
+        Self(head)
+    }
 
     /// `heap_fragments`: the newest fragment, null when there is none.
     pub fn head(self) -> *mut ErlHeapFragment {
@@ -435,186 +261,6 @@ fn free_heap_frags(head: *mut ErlHeapFragment, alloc_type: ErtsAlcType) {
         bp = HeapFrag::from_ptr(frag.next());
         crate::gc::release_off_heap_chain(frag.off_heap_first());
         frag.free_tmp_buffer(alloc_type);
-    }
-}
-
-/// `ErtsHeapFactory` with `mode == FACTORY_HEAP_FRAGS`: the words come from `heap_frags`, a
-/// list of `alloc_type` fragments, newest first; off-heap objects go to `off_heap`, the list
-/// of the fragment the factory was initialized with. Dropping an unclosed factory is
-/// `erts_factory_undo`.
-// Port of erts/emulator/beam/erl_message.c:1198-1214 (erts_factory_heap_frag_init),
-// 1371-1440 (erts_reserve_heap__) and 1445-1500 (erts_factory_close), OTP-29.1.1.
-pub struct HeapFragsFactory {
-    heap_frags: *mut ErlHeapFragment,
-    hp: *mut u64,
-    hp_end: *mut u64,
-    /// The fragment whose `off_heap` is `factory->off_heap`.
-    off_heap: HeapFrag,
-    alloc_type: ErtsAlcType,
-}
-
-impl HeapFragsFactory {
-    /// `erts_factory_heap_frag_init(&factory, new_literal_fragment(size))` with
-    /// `factory.alloc_type = ERTS_ALC_T_PREPARED_CODE`: a factory over one fresh
-    /// `ERTS_ALC_T_PREPARED_CODE` fragment of `size` words.
-    // Port of erts/emulator/beam/beam_file.c:1350-1359 (new_literal_fragment) and 1432-1435
-    // (parse_decompressed_literals), OTP-29.1.1.
-    pub fn new_literal_fragment(size: usize) -> Self {
-        let alloc_type = ErtsAlcType::PREPARED_CODE;
-        // `ERTS_INIT_HEAP_FRAG(bp, size, size)`.
-        let bp = HeapFrag::new_tmp_buffer(size, size, alloc_type);
-        Self {
-            heap_frags: bp.as_ptr(),
-            hp: bp.mem(),
-            hp_end: bp.mem().wrapping_add(size),
-            off_heap: bp,
-            alloc_type,
-        }
-    }
-
-    /// `erts_factory_close(&factory)`: `used_size` of the current fragment set from `hp`;
-    /// the fragments go to the caller (`factory.heap_frags`).
-    // Port of erts/emulator/beam/erl_message.c:1445-1500 (erts_factory_close,
-    // FACTORY_HEAP_FRAGS), OTP-29.1.1.
-    pub fn close(mut self) -> LiteralFragments {
-        if let Some(bp) = HeapFrag::from_ptr(self.heap_frags) {
-            debug_assert!(self.hp >= bp.mem() && self.hp <= self.hp_end);
-            bp.set_used_size((self.hp as usize - bp.mem() as usize) / std::mem::size_of::<u64>());
-        }
-        LiteralFragments(std::mem::replace(
-            &mut self.heap_frags,
-            std::ptr::null_mut(),
-        ))
-    }
-
-    /// `erts_reserve_heap__(factory, need, xtra)` in `FACTORY_HEAP_FRAGS` mode.
-    // Port of erts/emulator/beam/erl_message.c:1376-1440 (erts_reserve_heap__), OTP-29.1.1.
-    fn produce(&mut self, need: usize, extra: usize) -> *mut u64 {
-        let need_end = self.hp.wrapping_add(need);
-        if (need_end as usize) <= self.hp_end as usize {
-            let hp = self.hp;
-            self.hp = need_end;
-            return hp;
-        }
-        let mut replace_oh = false;
-        if let Some(bp) = HeapFrag::from_ptr(self.heap_frags) {
-            let used = (self.hp as usize - bp.mem() as usize) / std::mem::size_of::<u64>();
-            bp.set_used_size(used);
-            if used == 0 {
-                self.heap_frags = bp.next();
-                bp.set_next(std::ptr::null_mut());
-                debug_assert!(!bp.has_off_heap());
-                replace_oh = bp == self.off_heap;
-                bp.free_tmp_buffer(self.alloc_type);
-            }
-        }
-        let size = need.checked_add(extra).expect("heap fragment size fits");
-        let bp = HeapFrag::new_tmp_buffer(size, size, self.alloc_type);
-        bp.set_next(self.heap_frags);
-        self.heap_frags = bp.as_ptr();
-        if replace_oh {
-            self.off_heap = bp;
-        }
-        self.hp = bp.mem().wrapping_add(need);
-        self.hp_end = bp.mem().wrapping_add(size);
-        bp.mem()
-    }
-
-    /// `factory->off_heap`.
-    fn off_heap(&mut self) -> &mut ErlOffHeap {
-        // SAFETY: `off_heap` is a live fragment of `heap_frags`, which this factory owns
-        // exclusively until it is closed; `&mut self` keeps the borrow unique.
-        unsafe { &mut (*self.off_heap.as_ptr()).off_heap }
-    }
-}
-
-impl Drop for HeapFragsFactory {
-    // Port of erts/emulator/beam/erl_message.c:1580-1617 (erts_factory_undo,
-    // FACTORY_HEAP_FRAGS), OTP-29.1.1.
-    fn drop(&mut self) {
-        free_heap_frags(
-            std::mem::replace(&mut self.heap_frags, std::ptr::null_mut()),
-            self.alloc_type,
-        );
-    }
-}
-
-impl HeapAlloc for HeapFragsFactory {
-    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
-        if ptr != endp {
-            debug_assert_eq!(self.hp, endp);
-            self.hp = ptr;
-        }
-    }
-
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        Some(self.produce(words, 200))
-    }
-
-    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        self.produce(words, 0)
-    }
-
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        self.produce(words, extra)
-    }
-
-    fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        Some(self.produce(words, extra))
-    }
-
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        _writable: bool,
-        overhead_words: u64,
-        owner: Option<OwnedBinaryRef>,
-    ) {
-        let ohp = self.off_heap();
-        super::OffHeapHeader::from_ptr(bin_ref).set_next(ohp.first);
-        ohp.first = bin_ref.addr();
-        if let Some(owner) = owner {
-            std::mem::forget(owner);
-        }
-        ohp.overhead = ohp.overhead.saturating_add(overhead_words);
-    }
-
-    fn supports_writable_binary(&self) -> bool {
-        true
-    }
-
-    fn link_node(&mut self, thing: *mut u64, node: Node) {
-        crate::heap::link_node_thing(&mut self.off_heap().first, thing, node);
-    }
-
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
-        let ohp = self.off_heap();
-        crate::heap::link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
-    }
-
-    fn supports_magic(&self) -> bool {
-        true
-    }
-}
-
-/// `ErtsHeapFactory` after `erts_factory_dummy_init` (`mode == FACTORY_CLOSED`): a decode of
-/// a term that needs no heap words (`erts_decode_ext_size` 0) uses it; any allocation is the
-/// `erts_reserve_heap__` abort of an invalid factory mode.
-// Port of erts/emulator/beam/erl_message.c:1362-1365 (erts_factory_dummy_init) and
-// 1393-1396 (erts_reserve_heap__, FACTORY_CLOSED), OTP-29.1.1.
-pub struct DummyHeapFactory;
-
-impl HeapAlloc for DummyHeapFactory {
-    fn alloc(&mut self, _words: usize) -> Option<*mut u64> {
-        panic!("Invalid factory mode {}", "FACTORY_CLOSED")
-    }
-
-    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
-        assert_eq!(endp, ptr, "Invalid factory mode FACTORY_CLOSED");
-    }
-
-    fn link_node(&mut self, _thing: *mut u64, _node: Node) {
-        panic!("Invalid factory mode {}", "FACTORY_CLOSED")
     }
 }
 

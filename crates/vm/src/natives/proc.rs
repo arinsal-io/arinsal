@@ -652,7 +652,7 @@ fn process_info(
         reserve_size,
         &mut reds,
     );
-    factory.close(p.heap_mut());
+    factory.erts_factory_close();
     if charge {
         charge_info_reductions(p, reds);
     }
@@ -1117,7 +1117,7 @@ fn process_info_aux(
     }
     // Port of erts/emulator/beam/erl_bif_info.c:2329-2334 (`pi_ix2arg` then TUPLE2), OTP-29.1.1.
     info_unreserve(reserve, 3);
-    factory.produce_tuple2(p.heap_mut(), *reserve, key, value)
+    factory.produce_tuple2(*reserve, key, value)
 }
 
 #[inline(never)]
@@ -2414,7 +2414,7 @@ pub(crate) fn max_heap_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
     let previous = p.process().max_heap();
     let mut factory = HeapFactory::proc_init(p.heap_mut());
     let previous = crate::erl_gc::erts_max_heap_size_map(&mut factory, p.heap_mut(), previous);
-    factory.close(p.heap_mut());
+    factory.erts_factory_close();
     p.heap_mut().abi.max_heap_size = limit.word();
     previous
 }

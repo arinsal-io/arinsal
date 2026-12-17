@@ -1422,7 +1422,7 @@ impl HashmapBuild {
                 }
             }
         };
-        self.factory.close(heap);
+        self.factory.erts_factory_close();
         Some(root)
     }
 }

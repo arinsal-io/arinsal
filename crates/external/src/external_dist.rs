@@ -18,9 +18,7 @@ use arinsal_term::dist_ext::{
     ErtsDistExternalData, ErtsDistExternalStack,
 };
 use arinsal_term::raw::term_from_bits;
-use arinsal_term::{
-    Atom, ConnState, DistEntryHead, ERTS_ATOM_CACHE_SIZE, HeapAlloc, HeapReservation, Term,
-};
+use arinsal_term::{Atom, ConnState, DistEntryHead, ERTS_ATOM_CACHE_SIZE, HeapFactory, Term};
 use std::mem::MaybeUninit;
 
 /// `VERSION_MAGIC` (external.h).
@@ -321,15 +319,18 @@ pub fn erts_decode_dist_ext_size(
         edep.join_fragments();
     }
     let mut sc = B2tSizeState::default();
+    let mut validation = None;
     let size = edep.term_bytes().and_then(|(_, bytes)| {
         let mut reds = i64::MAX;
-        decoded_size(bytes, &mut sc, &mut reds).ok().flatten()
+        decoded_size(bytes, &mut sc, &mut reds, &mut validation)
+            .ok()
+            .flatten()
     });
     match size {
         Some(words) => {
             // The caller's `edep->heap_size = need`, the record that `dec_term` may read the
             // bytes `decoded_size` accepted.
-            edep.set_heap_size(words, sc.validation.expect("an accepted size pass"));
+            edep.set_heap_size(words, validation.expect("an accepted size pass"));
             words as isize
         }
         None => {
@@ -345,8 +346,8 @@ pub fn erts_decode_dist_ext_size(
 /// payload on `fac` and advance `extp` past it; `None` (`THE_NON_VALUE`) when it is malformed,
 /// the caller undoing the factory (`erts_factory_undo`).
 // Port of erts/emulator/beam/external.c (erts_decode_dist_ext), OTP-29.1.1.
-pub fn erts_decode_dist_ext<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
+pub fn erts_decode_dist_ext(
+    fac: &mut HeapFactory,
     edep: &mut ErtsDistExternal<'_>,
     kill_connection: bool,
 ) -> Option<Term> {
@@ -366,10 +367,7 @@ pub fn erts_decode_dist_ext<H: HeapAlloc + ?Sized>(
 
 /// `dec_term(edep, factory, ep, &obj, NULL, 0)` over the payload: the term and the bytes
 /// consumed, counting the `VERSION_MAGIC`.
-fn decode_term<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
-    edep: &ErtsDistExternal<'_>,
-) -> Option<(Term, usize)> {
+fn decode_term(fac: &mut HeapFactory, edep: &ErtsDistExternal<'_>) -> Option<(Term, usize)> {
     // dec_term reads only a payload `erts_decode_dist_ext_size` accepted.
     let (magic, bytes) = edep.sized_term_bytes()?;
     let validated = ValidatedBytes::sized(bytes);

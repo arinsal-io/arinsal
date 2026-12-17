@@ -24,7 +24,9 @@ use arinsal_term::dist_ext::{
     ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData,
 };
 use arinsal_term::raw::BinRef;
-use arinsal_term::{ErtsCodePtr, HeapReservation, MagicBin, Term, TermBuilder, TermError, atoms};
+use arinsal_term::{
+    ErtsCodePtr, HeapFactory, HeapReservation, MagicBin, Term, TermBuilder, TermError, atoms,
+};
 
 static TERM_TO_BINARY_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 static BINARY_TO_TERM_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
@@ -99,29 +101,25 @@ pub(crate) extern "C" fn term_to_binary_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
-    let storage = match TtbContextStorage::initialize(&mut uninit, term, None, false) {
+    let storage = match TtbContextStorage::initialize(&mut uninit, None, false) {
         Ok(storage) => storage,
         Err(error) => {
             return bif_term_error(c_p, encode_error(error));
         }
     };
-    let reds = p.heap().abi.fcalls.max(0) as usize;
-    let step = arinsal_external::erts_term_to_binary_int(
-        p.heap_mut(),
-        storage.context_mut(),
-        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
-    );
+    // `Sint reds = ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`.
+    let reds = i64::from(p.heap().abi.fcalls.max(0)) * TERM_TO_BINARY_LOOP_FACTOR as i64;
+    let step =
+        arinsal_external::erts_term_to_binary_int(p.heap_mut(), term, storage.context_mut(), reds);
     match step {
-        TtbStep::Failed(error, work) => {
+        TtbStep::Failed(error, bump) => {
             storage.cleanup();
-            bump_reds(
-                p,
-                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
-            );
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
-            storage.cleanup();
+            // `context->alive = 0`: the finished context owns nothing.
+            debug_assert!(storage.context_mut().is_released());
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             value
         }
@@ -148,29 +146,25 @@ pub(crate) extern "C" fn term_to_binary_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
-    let storage = match TtbContextStorage::initialize(&mut uninit, term, Some(opts), false) {
+    let storage = match TtbContextStorage::initialize(&mut uninit, Some(opts), false) {
         Ok(storage) => storage,
         Err(error) => {
             return bif_term_error(c_p, encode_error(error));
         }
     };
-    let reds = p.heap().abi.fcalls.max(0) as usize;
-    let step = arinsal_external::erts_term_to_binary_int(
-        p.heap_mut(),
-        storage.context_mut(),
-        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
-    );
+    // `Sint reds = ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`.
+    let reds = i64::from(p.heap().abi.fcalls.max(0)) * TERM_TO_BINARY_LOOP_FACTOR as i64;
+    let step =
+        arinsal_external::erts_term_to_binary_int(p.heap_mut(), term, storage.context_mut(), reds);
     match step {
-        TtbStep::Failed(error, work) => {
+        TtbStep::Failed(error, bump) => {
             storage.cleanup();
-            bump_reds(
-                p,
-                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
-            );
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
-            storage.cleanup();
+            // `context->alive = 0`: the finished context owns nothing.
+            debug_assert!(storage.context_mut().is_released());
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             value
         }
@@ -191,29 +185,25 @@ pub(crate) extern "C" fn term_to_iovec_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
-    let storage = match TtbContextStorage::initialize(&mut uninit, term, None, true) {
+    let storage = match TtbContextStorage::initialize(&mut uninit, None, true) {
         Ok(storage) => storage,
         Err(error) => {
             return bif_term_error(c_p, encode_error(error));
         }
     };
-    let reds = p.heap().abi.fcalls.max(0) as usize;
-    let step = arinsal_external::erts_term_to_binary_int(
-        p.heap_mut(),
-        storage.context_mut(),
-        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
-    );
+    // `Sint reds = ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`.
+    let reds = i64::from(p.heap().abi.fcalls.max(0)) * TERM_TO_BINARY_LOOP_FACTOR as i64;
+    let step =
+        arinsal_external::erts_term_to_binary_int(p.heap_mut(), term, storage.context_mut(), reds);
     match step {
-        TtbStep::Failed(error, work) => {
+        TtbStep::Failed(error, bump) => {
             storage.cleanup();
-            bump_reds(
-                p,
-                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
-            );
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
-            storage.cleanup();
+            // `context->alive = 0`: the finished context owns nothing.
+            debug_assert!(storage.context_mut().is_released());
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             value
         }
@@ -240,29 +230,25 @@ pub(crate) extern "C" fn term_to_iovec_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
-    let storage = match TtbContextStorage::initialize(&mut uninit, term, Some(opts), true) {
+    let storage = match TtbContextStorage::initialize(&mut uninit, Some(opts), true) {
         Ok(storage) => storage,
         Err(error) => {
             return bif_term_error(c_p, encode_error(error));
         }
     };
-    let reds = p.heap().abi.fcalls.max(0) as usize;
-    let step = arinsal_external::erts_term_to_binary_int(
-        p.heap_mut(),
-        storage.context_mut(),
-        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
-    );
+    // `Sint reds = ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`.
+    let reds = i64::from(p.heap().abi.fcalls.max(0)) * TERM_TO_BINARY_LOOP_FACTOR as i64;
+    let step =
+        arinsal_external::erts_term_to_binary_int(p.heap_mut(), term, storage.context_mut(), reds);
     match step {
-        TtbStep::Failed(error, work) => {
+        TtbStep::Failed(error, bump) => {
             storage.cleanup();
-            bump_reds(
-                p,
-                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
-            );
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
-            storage.cleanup();
+            // `context->alive = 0`: the finished context owns nothing.
+            debug_assert!(storage.context_mut().is_released());
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             value
         }
@@ -335,16 +321,13 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
     let arity = TTB_ARITIES[bif_slot];
     let trap_export = crate::bif_table::trap_export(bif_ix);
     let args = [term, opts];
-    let reds = p.heap().abi.fcalls.max(0) as usize;
-    let chunk = reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR);
+    let reds = i64::from(p.heap().abi.fcalls.max(0)) * TERM_TO_BINARY_LOOP_FACTOR as i64;
     let result = mref.with_magic_payload_mut::<TtbHolder, _>(|holder| {
-        let step = arinsal_external::erts_term_to_binary_int(p.heap_mut(), &mut holder.0, chunk);
+        let step =
+            arinsal_external::erts_term_to_binary_int(p.heap_mut(), term, &mut holder.0, reds);
         match step {
-            TtbStep::Failed(error, work) => {
-                bump_reds(
-                    p,
-                    i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
-                );
+            TtbStep::Failed(error, bump) => {
+                bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
                 if gc_enable(p) || p.heap().bin_vheap_gc_due() {
                     crate::bif_traps::vbump_all_reds(p);
                 }
@@ -385,23 +368,21 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
 // Port of erts/emulator/beam/external.c (erts_debug_term_to_binary), OTP-29.1.1.
 pub(crate) fn erts_debug_term_to_binary(p: &mut crate::CP<'_>, term: Term, opts: Term) -> Term {
     let mut uninit = std::mem::MaybeUninit::uninit();
-    let Ok(storage) = TtbContextStorage::initialize(&mut uninit, term, Some(opts), false) else {
+    let Ok(storage) = TtbContextStorage::initialize(&mut uninit, Some(opts), false) else {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
-    let reds = p.heap().abi.fcalls.max(0) as usize;
-    let chunk = reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR);
-    match arinsal_external::erts_term_to_binary_int(p.heap_mut(), storage.context_mut(), chunk) {
+    let reds = i64::from(p.heap().abi.fcalls.max(0)) * TERM_TO_BINARY_LOOP_FACTOR as i64;
+    match arinsal_external::erts_term_to_binary_int(p.heap_mut(), term, storage.context_mut(), reds)
+    {
         TtbStep::Done(value, bump) => {
-            storage.cleanup();
+            // `context->alive = 0`: the finished context owns nothing.
+            debug_assert!(storage.context_mut().is_released());
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             value
         }
-        TtbStep::Failed(_, work) => {
+        TtbStep::Failed(_, bump) => {
             storage.cleanup();
-            bump_reds(
-                p,
-                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
-            );
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
         }
         TtbStep::Yield => {
@@ -418,9 +399,13 @@ pub(crate) fn erts_debug_term_to_binary(p: &mut crate::CP<'_>, term: Term, opts:
 pub(crate) extern "C" fn external_size_1(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    i: ErtsCodePtr,
+    _i: ErtsCodePtr,
 ) -> Term {
-    external_size(c_p, reg, i, 1)
+    let args = crate::bif_table::bif_args::<1>(reg);
+    match arinsal_external::erts_encode_ext_size(args[0]) {
+        Ok(size) => external_size_ret(c_p, size),
+        Err(error) => bif_term_error(c_p, encode_error(error)),
+    }
 }
 
 /// `erlang:external_size/2`.
@@ -428,26 +413,22 @@ pub(crate) extern "C" fn external_size_1(
 pub(crate) extern "C" fn external_size_2(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    i: ErtsCodePtr,
+    _i: ErtsCodePtr,
 ) -> Term {
-    external_size(c_p, reg, i, 2)
+    let args = crate::bif_table::bif_args::<2>(reg);
+    let size = arinsal_external::erts_parse_t2b_opts_flags(args[1])
+        .and_then(|flags| arinsal_external::erts_encode_ext_size_2(args[0], flags));
+    match size {
+        Ok(size) => external_size_ret(c_p, size),
+        Err(error) => bif_term_error(c_p, encode_error(error)),
+    }
 }
 
-/// `erts_encode_ext_size[_2]` with an unbounded budget, then `make_small` or `uint_to_big`.
-// Port of erts/emulator/beam/external.c (external_size_1, external_size_2,
-// erts_encode_ext_size_2), OTP-29.1.1.
-fn external_size(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, arity: usize) -> Term {
+/// `make_small(size)`, or `uint_to_big` on a `BIG_UINT_HEAP_SIZE` `HAlloc`.
+// Port of erts/emulator/beam/external.c (external_size_1: IS_USMALL), OTP-29.1.1.
+fn external_size_ret(c_p: *mut ProcessHeader, size: usize) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let args = crate::bif_table::bif_args::<2>(reg);
-    let result = (|| {
-        let size = arinsal_external::erts_encode_ext_size(&args[..arity]).map_err(encode_error)?;
-        let size = u64::try_from(size).map_err(|_| TermError::SystemLimit)?;
-        Ok(TermBuilder::new(p.heap_mut()).int_from_u64(size))
-    })();
-    match result {
-        Ok(value) => value,
-        Err(error) => bif_term_error(c_p, error),
-    }
+    TermBuilder::new(p.heap_mut()).int_from_u64(size as u64)
 }
 
 /// `B2T_BYTES_PER_REDUCTION`.
@@ -675,7 +656,7 @@ fn b2t_finish(
                 ((ctx.initial_reds - ctx.reds) / B2T_BYTES_PER_REDUCTION)
                     .clamp(0, i64::from(i32::MAX)) as i32,
             );
-            ctx.result
+            ctx.result()
         }
     }
 }
@@ -737,30 +718,31 @@ fn b2t_run(p: &mut crate::CP<'_>, ctx: &mut B2tContext) -> B2tExit {
                     Err(error) => return B2tExit::Fail(error),
                 }
             }
-            B2tState::DecodeInit => {
-                if ctx.trap_bin.is_none() {
-                    if ctx.extsize() as i64 > ctx.reds {
-                        // dec_term will maybe trap: the magic binary is allocated before the
-                        // factory so the result term can be trimmed with HRelease.
-                        return B2tExit::Export;
-                    }
-                    // We will probably not trap: artificially increase the available
-                    // reductions (GH-11404).
-                    let consumed = ctx.initial_reds - ctx.reds;
-                    ctx.reds = i32::MAX as i64 / B2T_MEMCPY_FACTOR;
-                    ctx.initial_reds = ctx.reds + consumed;
-                }
-                ctx.decode_init(p.heap_mut());
-            }
-            B2tState::Decode
+            B2tState::DecodeInit
+            | B2tState::Decode
             | B2tState::DecodeList
             | B2tState::DecodeTuple
             | B2tState::DecodeString
-            | B2tState::DecodeBinary => match ctx.decode(p.heap_mut()) {
-                Ok(Some(value)) => ctx.result = value,
-                Ok(None) => {}
-                Err(error) => return B2tExit::Fail(error),
-            },
+            | B2tState::DecodeBinary => {
+                if ctx.state == B2tState::DecodeInit {
+                    if ctx.trap_bin.is_none() {
+                        if ctx.extsize() as i64 > ctx.reds {
+                            // dec_term will maybe trap: the magic binary is allocated before the
+                            // factory so the result term can be trimmed with HRelease.
+                            return B2tExit::Export;
+                        }
+                        // We will probably not trap: artificially increase the available
+                        // reductions (GH-11404).
+                        let consumed = ctx.initial_reds - ctx.reds;
+                        ctx.reds = i32::MAX as i64 / B2T_MEMCPY_FACTOR;
+                        ctx.initial_reds = ctx.reds + consumed;
+                    }
+                    ctx.decode_init(p.heap_mut());
+                }
+                if let Err(error) = ctx.decode() {
+                    return B2tExit::Fail(error);
+                }
+            }
             B2tState::Done => return B2tExit::Done,
         }
         if !(ctx.reds > 0 || ctx.state >= B2tState::Done) {
@@ -820,8 +802,10 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if hsz < 0 {
         return bif_badarg(c_p);
     }
-    let mut factory = HeapReservation::new(p.heap_mut(), hsz as usize);
-    match erts_decode_dist_ext(&mut factory, &mut ede, true) {
+    let mut factory = HeapFactory::proc_prealloc_init(p.heap_mut(), hsz as usize);
+    let res = erts_decode_dist_ext(&mut factory, &mut ede, true);
+    factory.erts_factory_close();
+    match res {
         Some(result) => result,
         None => bif_badarg(c_p),
     }

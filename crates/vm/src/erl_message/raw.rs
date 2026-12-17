@@ -1,7 +1,7 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
 //! Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq), OTP-29.1.1.
 
-use super::{MessageHeapBuilder, MessageHp, MessageNode, erts_try_alloc_message_on_heap_fields};
+use super::{HeapFactory, MessageHp, MessageNode, erts_try_alloc_message_on_heap_fields};
 use crate::Process;
 use crate::{ErtsThrPrgrLaterOp, Pid, ProcRef, Signal, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
@@ -55,11 +55,11 @@ impl OnHeap<'_> {
     pub(crate) fn build<R>(
         &mut self,
         words: usize,
-        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+        build: impl FnOnce(&mut HeapFactory) -> R,
     ) -> R {
         let hp = self.hp;
         // SAFETY: allocation advanced the young heap top by words, and MAIN is still held.
-        unsafe { MessageHeapBuilder::with_process_heap_at(self.heap(), hp, words, build) }
+        unsafe { HeapFactory::with_process_heap_at(self.heap(), hp, words, build) }
     }
 
     /// Initialize the message factory from the reserved block and undo it on failure.
@@ -67,11 +67,11 @@ impl OnHeap<'_> {
     pub(crate) fn build_factory<R>(
         &mut self,
         words: usize,
-        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<R>,
+        build: impl FnOnce(&mut HeapFactory) -> Option<R>,
     ) -> Option<R> {
         let hp = self.hp;
         // SAFETY: allocation advanced the young heap top by words, and MAIN is still held.
-        unsafe { MessageHeapBuilder::with_process_factory(self.heap(), hp, words, build) }
+        unsafe { HeapFactory::with_process_factory(self.heap(), hp, words, build) }
     }
 }
 

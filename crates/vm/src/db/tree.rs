@@ -141,7 +141,7 @@ impl TreeRoot {
         key_clash_fail: bool,
     ) -> InsertResult {
         self.static_stack.get_mut().reset();
-        let result = put_tree_term(
+        put_tree_term(
             counters,
             &mut self.root,
             term,
@@ -149,11 +149,7 @@ impl TreeRoot {
             keypos,
             compressed,
             key_clash_fail,
-        );
-        if result == InsertResult::Inserted {
-            counters.add(NITEMS_COUNTER_ID, 1);
-        }
-        result
+        )
     }
 
     /// Locate the update slot in the root protected by the table write lock.
@@ -231,13 +227,18 @@ impl TreeRoot {
     // Port of erts/emulator/beam/erl_db_tree.c (find_node, cmp_key_eq), OTP-29.1.1.
     pub(super) fn get(&self, counters: &FlxCtr, key: Term, keypos: usize) -> Option<&StoredTerm> {
         let stack = self.get_static_stack(counters);
-        if let Some(node) = stack.as_ref().and_then(|stack| stack.top(&self.root)) {
+        let top = stack.as_ref().and_then(|stack| stack.top(&self.root));
+        let found = top.filter(|node| {
             let obj_key = node.key(keypos);
-            if key == obj_key || cmp(key, obj_key) == 0 {
-                return Some(&node.data);
-            }
+            key == obj_key || cmp(key, obj_key) == 0
+        });
+        let found = found
+            .map(|node| &node.data)
+            .or_else(|| Node::get(&self.root, key, keypos));
+        if let Some(stack) = stack {
+            stack.release();
         }
-        Node::get(&self.root, key, keypos)
+        found
     }
 
     /// Port of erts/emulator/beam/erl_db_tree.c (slot_search), OTP-29.1.1; `slot` counts from 1.
@@ -294,12 +295,15 @@ pub(super) fn put_tree_term(
             StoredTerm::replace_from_input(counters, old, term, compressed, keypos);
             None
         }
-        None => Some(StoredTerm::copy_for_table(
-            Some(counters),
-            term,
-            compressed,
-            keypos,
-        )),
+        None => {
+            counters.add(NITEMS_COUNTER_ID, 1);
+            Some(StoredTerm::copy_for_table(
+                Some(counters),
+                term,
+                compressed,
+                keypos,
+            ))
+        }
     })
 }
 
@@ -310,18 +314,18 @@ impl Node {
     /// Port of erts/emulator/beam/erl_db_tree.c (find_node), OTP-29.1.1.
     #[inline(always)]
     pub(super) fn get(root: &Link, key: Term, keypos: usize) -> Option<&StoredTerm> {
-        let mut node = root.as_deref();
-        while let Some(current) = node {
-            let res = cmp(key, current.key(keypos));
+        let mut node = root.as_deref()?;
+        loop {
+            let res = cmp(key, node.key(keypos));
+            if res == 0 {
+                return Some(node);
+            }
             if res < 0 {
-                node = current.prefix.left.as_deref();
-            } else if res > 0 {
-                node = current.prefix.right.as_deref();
+                node = node.prefix.left.as_deref()?;
             } else {
-                return Some(current);
+                node = node.prefix.right.as_deref()?;
             }
         }
-        None
     }
 
     /// The first or last object in key order.
@@ -424,7 +428,7 @@ impl Node {
             };
             let (lh, ls) = check(&node.prefix.left)?;
             let (rh, rs) = check(&node.prefix.right)?;
-            (i32::from(node.prefix.balance) == rh - lh && (lh - rh).abs() <= 1)
+            (node.prefix.balance == rh - lh && (lh - rh).abs() <= 1)
                 .then_some((1 + lh.max(rh), 1 + ls + rs))
         }
         check(root).map(|(_, count)| count)
@@ -499,7 +503,7 @@ pub(super) fn db_put_tree(
     let tb = tb.write_guard();
     let counters = &tb.common().counters;
     let keypos = tb.keypos();
-    let key = key_of(obj, keypos)?;
+    let key = dbterm::getkey(obj, keypos);
     let compressed = tb.db_table().is_compressed();
     let result = tb
         .tree_mut()
@@ -562,11 +566,11 @@ pub(super) fn db_finalize_dbterm_tree(ok: bool, handle: &mut DbUpdateHandle<'_>)
 pub(super) fn db_get_tree(
     tb: &TableReadGuard<'_>,
     key: Term,
-    ret: &mut ProcessHeapHandle<'_>,
+    mut ret: ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
     let keypos = tb.keypos();
     Ok(match tb.tree().get(&tb.common().counters, key, keypos) {
-        Some(object) => object.copy_cons(keypos, TREE_DBTERM_OFFSET, ret)?,
+        Some(object) => object.copy_cons(keypos, TREE_DBTERM_OFFSET, &mut ret)?,
         None => Term::NIL,
     })
 }

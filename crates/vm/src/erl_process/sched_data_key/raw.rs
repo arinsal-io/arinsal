@@ -180,6 +180,14 @@ impl ProcSchedData {
     pub fn addr(&self) -> SchedDataAddr {
         SchedDataAddr(self.0.get().cast::<ErtsSchedulerData>())
     }
+
+    /// Read `c_p->scheduler_data` without resolving a null field through thread-local storage.
+    // Port of erts/emulator/beam/erl_db_util.c:504 (get_match_pseudo_process), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&ErtsSchedulerData> {
+        // SAFETY: the process's scheduler-data field points to a permanent scheduler entry.
+        unsafe { self.addr().0.as_ref() }
+    }
 }
 
 /// The address of a scheduler's data (possibly null).

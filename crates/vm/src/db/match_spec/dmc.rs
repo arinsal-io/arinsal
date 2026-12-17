@@ -4,14 +4,19 @@
 //! generators (:4047-5720), OTP-29.1.1. The program is the `UWord` stream of `MatchOps` and
 //! operands which `db_prog_match` reads with `switch (*pc++)`.
 
+use super::raw::{DmcHeap, DmcVariable};
 use super::{cons, is_float_term, variable};
 use crate::db::EtsError;
 use crate::natives::{
     bif, erl_arith, erl_bif_binary, erl_bif_guard, erl_bif_op, erl_db_util, erl_map,
 };
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_spec::erl_bif_table::Bif;
+use arinsal_term::message::NodeFragment;
 use arinsal_term::raw::Tuple;
-use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, TermKind, VecHeap, global_atoms};
+use arinsal_term::raw::heap_frag::MbufList;
+use arinsal_term::stack::WStack;
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, global_atoms};
 
 /// `DCOMP_TABLE`: ETS and dets.
 pub(super) const DCOMP_TABLE: u32 = 1;
@@ -49,12 +54,6 @@ type DmcResult<T> = Result<T, DmcFail>;
 
 impl From<EtsError> for DmcFail {
     fn from(_: EtsError) -> Self {
-        Self::Fail
-    }
-}
-
-impl From<TermError> for DmcFail {
-    fn from(_: TermError) -> Self {
         Self::Fail
     }
 }
@@ -162,7 +161,7 @@ fn term_message(prefix: &str, term: Term, suffix: &str) -> Vec<u8> {
 }
 
 /// `DMC_DEFAULT_SIZE`: variables numbered at or above this force a compaction.
-const DMC_DEFAULT_SIZE: usize = 100;
+pub(super) const DMC_DEFAULT_SIZE: usize = 25;
 
 /// One entry of `guard_tab`: the BIF's `bif_table[].f` body, which `db_prog_match` calls with
 /// the pseudo process as `c_p`.
@@ -345,23 +344,18 @@ pub(super) const MATCH_TRACE3: u64 = 62;
 pub(super) const MATCH_CALLER_LINE: u64 = 63;
 pub(super) const MATCH_CURRENT_STACKTRACE: u64 = 64;
 
-/// `MatchProg` minus the saved terms, which live in the program's heap.
 pub(super) struct Compiled {
-    pub text: Vec<u64>,
+    pub text: WStack<u64, DMC_DEFAULT_SIZE>,
+    pub term_save: MbufList,
     pub num_bindings: usize,
     pub stack_need: usize,
 }
 
-#[derive(Clone, Copy, Default)]
-struct DmcVariable {
-    is_bound: bool,
-    is_in_body: bool,
-}
-
 struct Dmc<'a> {
-    heap: &'a mut VecHeap,
-    text: Vec<u64>,
-    vars: Vec<DmcVariable>,
+    copy: Option<NodeFragment>,
+    save: MbufList,
+    text: WStack<u64, DMC_DEFAULT_SIZE>,
+    vars: DmcHeap,
     vars_used: usize,
     cflags: u32,
     is_guard: bool,
@@ -373,7 +367,7 @@ struct Dmc<'a> {
     matchexpr: &'a mut [Term],
     guardexpr: &'a mut [Term],
     bodyexpr: &'a mut [Term],
-    is_prefix: &'a [bool],
+    is_prefix: Option<&'a [bool]>,
     /// `erts_get_stacklimit()` of the compiling thread.
     stack_limit: usize,
     /// `context->err_info`: when set, errors are recorded and the compilation goes on.
@@ -391,52 +385,8 @@ fn fail<T>() -> DmcResult<T> {
     Err(DmcFail::Fail)
 }
 
-/// Elements of a tuple term, empty for anything else.
-fn tuple_items(term: Term) -> Vec<Term> {
-    Tuple::try_from(term)
-        .map(|view| view.elements().collect())
-        .unwrap_or_default()
-}
-
 fn map_pairs(term: Term) -> DmcResult<Vec<(Term, Term)>> {
     arinsal_maps::to_list(term).map_err(|_| DmcFail::Fail)
-}
-
-/// Port of erts/emulator/beam/erl_db_util.c:5916 (my_copy_struct), OTP-29.1.1: the term a
-/// constant expression stands for, with `{const, X}` and `{{...}}` unwrapped.
-fn const_value(term: Term, heap: &mut VecHeap) -> DmcResult<Term> {
-    match term.classify() {
-        TermKind::List => {
-            let (head, tail) = cons(term).ok_or(DmcFail::Fail)?;
-            let head = const_value(head, heap)?;
-            let tail = const_value(tail, heap)?;
-            Ok(TermBuilder::new(heap).cons(head, tail))
-        }
-        TermKind::Tuple => {
-            let items = tuple_items(term);
-            if items.len() == 1 && items[0].classify() == TermKind::Tuple {
-                let inner = tuple_items(items[0]);
-                let mut values = Vec::with_capacity(inner.len());
-                for element in inner {
-                    values.push(const_value(element, heap)?);
-                }
-                return Ok(TermBuilder::new(heap).tuple(&values));
-            }
-            if items.len() == 2 && atom_is(items[0], "const") {
-                return Ok(items[1]);
-            }
-            fail()
-        }
-        TermKind::Map => {
-            let mut pairs = Vec::new();
-            for (key, value) in map_pairs(term)? {
-                pairs.push((const_value(key, heap)?, const_value(value, heap)?));
-            }
-            let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-            Ok(TermBuilder::new(heap).flatmap_from_pairs_with_random(&pairs, &mut random)?)
-        }
-        _ => Ok(term),
-    }
 }
 
 impl Dmc<'_> {
@@ -498,28 +448,26 @@ impl Dmc<'_> {
 
     // Port of erts/emulator/beam/erl_db_util.c:4047 (dmc_one_term), OTP-29.1.1: the part for
     // a variable number beyond the variable table ("Ouch, big integer in match variable").
-    fn restart_compacted(&mut self, stack: &mut Vec<Term>) -> DmcResult<()> {
-        let num_match = self.num_match;
-        let all: Vec<Term> = self
-            .matchexpr
-            .iter()
-            .chain(self.guardexpr.iter())
-            .chain(self.bodyexpr.iter())
-            .copied()
-            .collect();
-        let (compacted, size) = match_compact(&all, self.heap, self.err_info.as_deref_mut())?;
-        self.matchexpr.copy_from_slice(&compacted[..num_match]);
-        self.guardexpr
-            .copy_from_slice(&compacted[num_match..2 * num_match]);
-        self.bodyexpr.copy_from_slice(&compacted[2 * num_match..]);
-        self.vars = vec![DmcVariable::default(); size];
+    fn restart_compacted(&mut self, stack: &mut WStack<Term, DMC_DEFAULT_SIZE>) -> DmcResult<()> {
+        let (copy, variables) =
+            super::raw::match_compact(self.matchexpr, self.guardexpr, self.bodyexpr).map_err(
+                |error| {
+                    self.system_limit = error == EtsError::SystemLimit;
+                    DmcFail::Fail
+                },
+            )?;
+        if let Some(info) = self.err_info.as_deref_mut() {
+            info.var_trans = Some(variables.iter().copied().collect());
+        }
+        self.vars.alloc_compacted(variables.len());
+        self.copy = Some(copy);
         stack.clear();
         self.text.clear();
         Err(DmcFail::Restart)
     }
 
     // Port of erts/emulator/beam/erl_db_util.c:4047 (dmc_one_term), OTP-29.1.1.
-    fn one_term(&mut self, stack: &mut Vec<Term>, c: Term) -> DmcResult<()> {
+    fn one_term(&mut self, stack: &mut WStack<Term, DMC_DEFAULT_SIZE>, c: Term) -> DmcResult<()> {
         if !c.is_pointer() {
             if let Some(n) = variable(c) {
                 if n >= self.vars.len() {
@@ -534,7 +482,7 @@ impl Dmc<'_> {
                     self.emit1(MATCH_BIND, n as u64);
                     self.vars[n].is_bound = true;
                 }
-            } else if atom_is(c, "_") {
+            } else if c == Term::atom(arinsal_term::atoms::UNDERSCORE) {
                 self.emit0(MATCH_SKIP);
             } else {
                 self.emit_term(MATCH_EQ, c);
@@ -548,7 +496,8 @@ impl Dmc<'_> {
                 stack.push(c);
             }
             TermKind::Tuple => {
-                self.emit1(MATCH_PUSH_T, tuple_items(c).len() as u64);
+                let tuple = Tuple::try_from(c).unwrap();
+                self.emit1(MATCH_PUSH_T, tuple.arity() as u64);
                 self.stack_used += 1;
                 stack.push(c);
             }
@@ -565,14 +514,17 @@ impl Dmc<'_> {
                 self.emit1(MATCH_EQ_FLOAT, super::float_bits(c)?);
             }
             TermKind::Number => self.emit_inline_object(MATCH_EQ_BIG, c),
-            _ => self.emit_term(MATCH_EQ_BIN, c),
+            _ => {
+                let c = super::raw::dmc_private_copy(&mut self.save, c);
+                self.emit_term(MATCH_EQ_BIN, c);
+            }
         }
         Ok(())
     }
 
     // Port of erts/emulator/beam/erl_db_util.c:4200 (do_emit_constant), OTP-29.1.1.
     fn emit_constant(&mut self, t: Term) -> DmcResult<()> {
-        let value = const_value(t, self.heap)?;
+        let value = super::raw::do_emit_constant(&mut self.save, t);
         self.emit_term(MATCH_PUSH_C, value);
         self.stack_used += 1;
         self.bump_need();
@@ -580,16 +532,11 @@ impl Dmc<'_> {
     }
 
     /// Emit `elements` as the constant tuple `{{...}}` would produce.
-    fn emit_constant_tuple(&mut self, elements: &[Term]) -> DmcResult<()> {
-        let mut values = Vec::with_capacity(elements.len());
-        for &element in elements {
-            values.push(const_value(element, self.heap)?);
-        }
-        let tuple = TermBuilder::new(self.heap).tuple(&values);
+    fn emit_constant_tuple(&mut self, elements: Tuple<'_>) {
+        let tuple = super::raw::emit_constant_keys(&mut self.save, elements);
         self.emit_term(MATCH_PUSH_C, tuple);
         self.stack_used += 1;
         self.bump_need();
-        Ok(())
     }
 
     // Port of erts/emulator/beam/erl_db_util.c:4269 (dmc_list), OTP-29.1.1.
@@ -617,12 +564,20 @@ impl Dmc<'_> {
 
     // Port of erts/emulator/beam/erl_db_util.c:4308 (dmc_rearrange_constants), OTP-29.1.1.
     fn rearrange_constants(&mut self, textpos: usize, p: &[Term]) -> DmcResult<()> {
-        let saved = self.text.split_off(textpos);
+        let saved = self.save_instructions(textpos);
         for &element in p.iter().rev() {
             self.emit_constant(element)?;
         }
-        self.text.extend(saved);
+        self.text.extend(saved.iter().rev().copied());
         Ok(())
+    }
+
+    fn save_instructions(&mut self, textpos: usize) -> WStack<u64, DMC_DEFAULT_SIZE> {
+        let mut saved = WStack::with_allocator(ErtsAlcType::DB_MC_STK);
+        while self.text.len() > textpos {
+            saved.push(self.text.pop().unwrap());
+        }
+        saved
     }
 
     // Port of erts/emulator/beam/erl_db_util.c:4324 (dmc_array), OTP-29.1.1.
@@ -695,7 +650,8 @@ impl Dmc<'_> {
                 // key tuple after.
                 self.rearrange_constants(textpos, &values)?;
             } else if constant_keys {
-                self.emit_constant_tuple(&keys)?;
+                let keys = Tuple::try_from(t.flatmap_keys_tuple().unwrap()).unwrap();
+                self.emit_constant_tuple(keys);
             }
             self.emit1(MATCH_MK_FLATMAP, nelems as u64);
             self.stack_used -= nelems as isize;
@@ -729,7 +685,7 @@ impl Dmc<'_> {
         }
         if preventive_bumps != 0 {
             // Save the instructions of the non-constant, re-emit the constants before it.
-            let saved = self.text.split_off(textpos);
+            let saved = self.save_instructions(textpos);
             for &(key, value) in iter.by_ref() {
                 self.emit_constant(key)?;
                 preventive_bumps -= 1;
@@ -743,7 +699,7 @@ impl Dmc<'_> {
                     break;
                 }
             }
-            self.text.extend(saved);
+            self.text.extend(saved.iter().rev().copied());
         } else {
             preventive_bumps = -1;
         }
@@ -978,7 +934,8 @@ impl Dmc<'_> {
 
     // Port of erts/emulator/beam/erl_db_util.c:5460 (dmc_fun), OTP-29.1.1.
     fn fun(&mut self, t: Term) -> DmcResult<bool> {
-        let p: Vec<Term> = tuple_items(t);
+        let tuple = Tuple::try_from(t).unwrap();
+        let p = tuple.elements_slice();
         let a = p.len();
         let name = p[0]
             .as_atom()
@@ -998,10 +955,10 @@ impl Dmc<'_> {
                 }
                 return Ok(true);
             }
-            "and" => return self.and_or(t, &p, true),
-            "or" => return self.and_or(t, &p, false),
-            "andalso" | "andthen" => return self.andalso_orelse(t, &p, true),
-            "orelse" => return self.andalso_orelse(t, &p, false),
+            "and" => return self.and_or(t, p, true),
+            "or" => return self.and_or(t, p, false),
+            "andalso" | "andthen" => return self.andalso_orelse(t, p, true),
+            "orelse" => return self.andalso_orelse(t, p, false),
             "self" => {
                 if a != 1 {
                     return self.return_term_error(
@@ -1016,7 +973,7 @@ impl Dmc<'_> {
                 if !self.message_form(t, "message", a == 2)? {
                     return Ok(false);
                 }
-                self.push_args(&p, 1)?;
+                self.push_args(p, 1)?;
                 self.emit0(MATCH_RETURN);
                 self.emit_term(MATCH_PUSH_C, super::bool_term(true));
                 return Ok(false);
@@ -1039,7 +996,7 @@ impl Dmc<'_> {
                 )? {
                     return Ok(false);
                 }
-                self.push_args(&p, 1)?;
+                self.push_args(p, 1)?;
                 self.emit0(if self.cflags & DCOMP_FAKE_DESTRUCTIVE != 0 {
                     MATCH_SET_SEQ_TOKEN_FAKE
                 } else {
@@ -1080,7 +1037,7 @@ impl Dmc<'_> {
                 if !self.message_form(t, "display", a == 2)? {
                     return Ok(false);
                 }
-                self.push_args(&p, 1)?;
+                self.push_args(p, 1)?;
                 self.emit0(MATCH_DISPLAY);
                 return Ok(false);
             }
@@ -1097,7 +1054,7 @@ impl Dmc<'_> {
                 let enable = name == "enable_trace";
                 match a {
                     2 => {
-                        self.push_args(&p, 1)?;
+                        self.push_args(p, 1)?;
                         self.emit0(if enable {
                             MATCH_ENABLE_TRACE
                         } else {
@@ -1105,7 +1062,7 @@ impl Dmc<'_> {
                         });
                     }
                     3 => {
-                        self.push_args(&p, 1)?;
+                        self.push_args(p, 1)?;
                         self.emit0(if enable {
                             MATCH_ENABLE_TRACE2
                         } else {
@@ -1129,12 +1086,12 @@ impl Dmc<'_> {
                 }
                 match a {
                     3 => {
-                        self.push_args(&p, 1)?;
+                        self.push_args(p, 1)?;
                         self.emit0(MATCH_TRACE2);
                         self.stack_used -= 1;
                     }
                     4 => {
-                        self.push_args(&p, 1)?;
+                        self.push_args(p, 1)?;
                         self.emit0(MATCH_TRACE3);
                         self.stack_used -= 2;
                     }
@@ -1200,7 +1157,7 @@ impl Dmc<'_> {
                 if !self.trace_form(t, name, name, DCOMP_ALLOW_TRACE_OPS, false, a == 2)? {
                     return Ok(false);
                 }
-                self.push_args(&p, 1)?;
+                self.push_args(p, 1)?;
                 self.emit0(MATCH_SILENT);
                 self.emit_term(MATCH_PUSH_C, super::bool_term(true));
                 return Ok(false);
@@ -1230,7 +1187,7 @@ impl Dmc<'_> {
                 &format!("/{} cannot be called in this context.", a - 1),
             );
         }
-        self.push_args(&p, 1)?;
+        self.push_args(p, 1)?;
         let opcode = match b.arity {
             0 => MATCH_CALL0,
             1 => MATCH_CALL1,
@@ -1254,9 +1211,10 @@ impl Dmc<'_> {
             TermKind::List => self.list(t),
             TermKind::Map => self.map(t),
             TermKind::Tuple => {
-                let p = tuple_items(t);
+                let tuple = Tuple::try_from(t).unwrap();
+                let p = tuple.elements_slice();
                 if p.len() == 1 && p[0].classify() == TermKind::Tuple {
-                    self.tuple_elements(&tuple_items(p[0]))
+                    self.tuple_elements(Tuple::try_from(p[0]).unwrap().elements_slice())
                 } else if !p.is_empty() && p[0].as_atom().is_some() && variable(p[0]).is_none() {
                     self.fun(t)
                 } else {
@@ -1332,7 +1290,8 @@ impl Dmc<'_> {
     /// The head compiler of db_match_compile's per-clause loop, `matchexpr` already
     /// converted to its array form for tracing.
     fn compile_head(&mut self, mut t: Term) -> DmcResult<()> {
-        let mut stack: Vec<Term> = vec![Term::NIL];
+        let mut stack = WStack::with_allocator(ErtsAlcType::DB_MC_STK);
+        stack.push(Term::NIL);
         let mut structure_checked = false;
         loop {
             match t.classify() {
@@ -1349,6 +1308,7 @@ impl Dmc<'_> {
                             self.add_head_error("Underscore found in map key.");
                             return fail();
                         }
+                        let key = super::raw::dmc_private_copy(&mut self.save, key);
                         self.emit_term(MATCH_KEY, key);
                         self.stack_used += 1;
                         let old_stack = self.stack_used;
@@ -1362,11 +1322,11 @@ impl Dmc<'_> {
                     }
                 }
                 TermKind::Tuple => {
-                    let items = tuple_items(t);
+                    let tuple = Tuple::try_from(t).unwrap();
                     if !structure_checked {
-                        self.emit1(MATCH_TUPLE, items.len() as u64);
+                        self.emit1(MATCH_TUPLE, tuple.arity() as u64);
                     }
-                    for element in items {
+                    for element in tuple.elements() {
                         self.one_term(&mut stack, element)?;
                     }
                 }
@@ -1403,120 +1363,25 @@ impl Dmc<'_> {
 /// `MAX_BACKTRACE_SIZE` (error.h:206).
 const MAX_BACKTRACE_SIZE: usize = 64;
 
-/// Compact the variables of the whole specification, `{$1, $100, $1000}` becoming
-/// `{$0, $1, $2}`.
-///
-/// Port of erts/emulator/beam/erl_db_util.c:5769 (match_compact), OTP-29.1.1.
-fn match_compact(
-    terms: &[Term],
-    heap: &mut VecHeap,
-    err_info: Option<&mut DmcErrInfo>,
-) -> DmcResult<(Vec<Term>, usize)> {
-    fn collect(term: Term, seen: &mut Vec<usize>) {
-        match term.classify() {
-            TermKind::Atom => {
-                if let Some(n) = variable(term)
-                    && !seen.contains(&n)
-                {
-                    seen.push(n);
-                }
-            }
-            TermKind::List => {
-                let mut rest = term;
-                while let Some((head, tail)) = cons(rest) {
-                    collect(head, seen);
-                    rest = tail;
-                }
-                collect(rest, seen);
-            }
-            TermKind::Tuple => {
-                for element in tuple_items(term) {
-                    collect(element, seen);
-                }
-            }
-            TermKind::Map => {
-                if let Ok(pairs) = map_pairs(term) {
-                    for (key, value) in pairs {
-                        collect(key, seen);
-                        collect(value, seen);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    fn rewrite(term: Term, map: &[usize], heap: &mut VecHeap) -> DmcResult<Term> {
-        Ok(match term.classify() {
-            TermKind::Atom => match variable(term) {
-                Some(n) => {
-                    let index = map.iter().position(|&old| old == n).ok_or(DmcFail::Fail)?;
-                    Term::atom(
-                        global_atoms()
-                            .intern(&format!("${index}"))
-                            .map_err(|_| DmcFail::Fail)?,
-                    )
-                }
-                None => term,
-            },
-            TermKind::List => {
-                let (head, tail) = cons(term).ok_or(DmcFail::Fail)?;
-                let head = rewrite(head, map, heap)?;
-                let tail = rewrite(tail, map, heap)?;
-                TermBuilder::new(heap).cons(head, tail)
-            }
-            TermKind::Tuple => {
-                let mut values = Vec::new();
-                for element in tuple_items(term) {
-                    values.push(rewrite(element, map, heap)?);
-                }
-                TermBuilder::new(heap).tuple(&values)
-            }
-            TermKind::Map => {
-                let mut pairs = Vec::new();
-                for (key, value) in map_pairs(term)? {
-                    pairs.push((rewrite(key, map, heap)?, rewrite(value, map, heap)?));
-                }
-                let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-                TermBuilder::new(heap).flatmap_from_pairs_with_random(&pairs, &mut random)?
-            }
-            _ => term,
-        })
-    }
-    let mut seen = Vec::new();
-    for &term in terms {
-        collect(term, &mut seen);
-    }
-    seen.sort_unstable();
-    // Lint needs a translation table.
-    if let Some(info) = err_info {
-        info.var_trans = Some(seen.clone());
-    }
-    let rewritten = terms
-        .iter()
-        .map(|&term| rewrite(term, &seen, heap))
-        .collect::<DmcResult<Vec<_>>>()?;
-    Ok((rewritten, seen.len()))
-}
-
 /// Port of erts/emulator/beam/erl_db_util.c:1717 (db_match_compile), OTP-29.1.1.
 ///
 /// The caller's clause arrays are updated in place if variable numbering is compacted.
-/// `heap` receives the program constants. With `err_info` compilation records the errors
+/// With `err_info` compilation records the errors
 /// of the clause it stops at, as `db_match_set_lint` wants them.
 pub(super) fn db_match_compile(
-    heap: &mut VecHeap,
     matchexpr: &mut [Term],
     guards: &mut [Term],
     body: &mut [Term],
     cflags: u32,
-    is_prefix: &[bool],
+    is_prefix: Option<&[bool]>,
     err_info: Option<&mut DmcErrInfo>,
 ) -> Result<Compiled, EtsError> {
     let num_progs = matchexpr.len();
     let mut dmc = Dmc {
-        heap,
-        text: Vec::new(),
-        vars: vec![DmcVariable::default(); DMC_DEFAULT_SIZE],
+        copy: None,
+        save: MbufList::EMPTY,
+        text: WStack::with_allocator(ErtsAlcType::DB_MC_STK),
+        vars: DmcHeap::new(),
         vars_used: 0,
         cflags,
         is_guard: false,
@@ -1546,6 +1411,7 @@ pub(super) fn db_match_compile(
             num_bindings: dmc.vars_used,
             stack_need: dmc.stack_need.max(0) as usize,
             text: dmc.text,
+            term_save: dmc.save,
         }),
         Err(_) if dmc.system_limit => Err(EtsError::SystemLimit),
         Err(_) => Err(EtsError::BadArg),
@@ -1587,7 +1453,7 @@ impl Dmc<'_> {
                         return fail();
                     };
                     self.text[clause_start] =
-                        if self.is_prefix.get(current_match).copied().unwrap_or(false) {
+                        if self.is_prefix.is_some_and(|prefix| prefix[current_match]) {
                             MATCH_ARRAY_PREFIX
                         } else {
                             MATCH_ARRAY

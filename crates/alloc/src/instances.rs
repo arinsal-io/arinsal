@@ -568,7 +568,7 @@ impl ThreadSpecificAllocators {
 
     // Port of erl_alloc_util.c (erts_alcu_alloc_ts, erts_alcu_alloc_thr_spec,
     // erts_alcu_alloc_thr_pref and do_erts_alcu_alloc), OTP-29.1.1.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn alcu_alloc<const THR_PREF: bool>(
         owner: usize,
         allocation_type: ErtsAlcType,
@@ -1186,7 +1186,7 @@ fn handle_delayed_dealloc<const USE_LIMIT: bool>(
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (do_erts_alcu_alloc), OTP-29.1.1.
-#[inline]
+#[inline(always)]
 fn do_erts_alcu_alloc(
     allctr: &mut AllctrState,
     allocation_type: ErtsAlcType,
@@ -1203,6 +1203,11 @@ fn do_erts_alcu_alloc(
             .alloc_block(size)
             .map(|blk| (blk + BLOCK_HEADER) as *mut u64);
     }
+    let fix_ix = if fix_ix == NOT_FIX {
+        allocation_type.fix_type_ix()
+    } else {
+        fix_ix
+    };
     let fix = allctr_fix(allctr.owner_address(), fix_ix);
     debug_assert_eq!(fix.type_size.get(), size, "{allocation_type:?} block size");
     if allctr.cpool_enabled() {

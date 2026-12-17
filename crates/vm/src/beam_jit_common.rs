@@ -15,6 +15,19 @@ pub type ErtsBifFunc = crate::bif_table::Bif;
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitGetMapElementsFn =
     arinsal_maps::beam_jit_get_map_elements;
 
+/// Collect when `Ns + Nh` words and `S_RESERVED` do not fit between `HTOP` and `STOP`, with the
+/// `live` registers of `reg` as roots, charging the cost against FCALLS.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:783-790 (gc_test), OTP-29.1.1.
+pub(crate) fn gc_test(p: &mut crate::CP<'_>, reg: &mut [Term], ns: usize, nh: usize) {
+    let need = nh + ns;
+    // `S_RESERVED` is `CP_SIZE + S_REDZONE`, both from `erts_frame_layout` (erl_vm.h:82,117).
+    if p.heap().free_words() < need + arinsal_term::s_reserved() {
+        let fcalls = p.heap().abi.fcalls;
+        let cost = p.garbage_collect_nobump(reg, need, fcalls);
+        p.heap_mut().abi.fcalls -= cost;
+    }
+}
+
 /// Calls a BIF body and performs the post-call collection required by BeamAsm.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:588-616 (`beam_jit_call_bif`), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -209,11 +222,7 @@ fn lambda_handler_call(
     fun: Term,
     arity: u32,
 ) -> usize {
-    let arity = arity as usize;
-    // The fun is rooted above the arguments while the list is built.
-    registers.x_reg_array[arity] = fun;
-    p.ensure_objv(arity * 2, &mut registers.x_reg_array[..arity + 1]);
-    let fun = registers.x_reg_array[arity];
+    // `HAlloc` builds the list, in a heap fragment when the heap is full: no collection here.
     let list = beam_jit_build_argument_list(
         p.as_ptr().cast(),
         registers.x_reg_array.as_ptr(),

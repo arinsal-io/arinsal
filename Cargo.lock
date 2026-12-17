@@ -453,7 +453,6 @@ dependencies = [
  "cc",
  "flate2",
  "libc",
- "memchr",
  "nix",
  "num-bigint",
  "num-traits",

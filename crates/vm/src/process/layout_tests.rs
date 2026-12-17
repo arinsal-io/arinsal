@@ -83,12 +83,9 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     assert!(attached);
     assert!(!process.heap.owns_term(term));
     assert_eq!(process.heap.total_heap_size_words(), heap_words);
-    process.c_p().collect_heap_roots_objv(
-        arinsal_term::raw::INVALID_HFRAG_PTR,
-        &mut [],
-        &mut [],
-        0,
-    );
+    process
+        .c_p()
+        .collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], 0);
     let term = process.msgq().peek().unwrap().term;
     process.c_p().remove_message();
     assert_eq!(
@@ -108,22 +105,16 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
     let (attached, term) = peek_message(&mut process.c_p());
     assert!(attached);
     assert!(!process.heap.owns_term(term));
-    process.c_p().collect_heap_roots_objv(
-        arinsal_term::raw::INVALID_HFRAG_PTR,
-        &mut [],
-        &mut [],
-        0,
-    );
+    process
+        .c_p()
+        .collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], 0);
     assert_eq!(process.msgq().len(), 1);
     let (attached, term) = peek_message(&mut process.c_p());
     assert!(!attached);
     assert!(process.heap.owns_term(term));
-    process.c_p().collect_heap_roots_objv(
-        arinsal_term::raw::INVALID_HFRAG_PTR,
-        &mut [],
-        &mut [],
-        0,
-    );
+    process
+        .c_p()
+        .collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], 0);
     let term = process.msgq().peek().unwrap().term;
     process.c_p().remove_message();
     assert_eq!(
@@ -142,7 +133,7 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
     let mut process = crate::boot::test_empty_process();
     let before = process.heap.heap_bounds();
     // Force a collection that grows the young heap.
-    process.c_p().ensure_objv(1 << 14, &mut []);
+    process.c_p().erts_garbage_collect(1 << 14, &mut []);
     let (heap, hend) = process.heap.heap_bounds();
     let (htop, stop) = process.heap.heap_cursor();
     similar_asserts::assert_eq!(
@@ -182,12 +173,10 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
     let result = TermBuilder::new(&mut process.heap).tuple(&elements);
     let expected = arinsal_term::to_owned(result).unwrap();
     let mut roots = [result];
-    let stats = process.c_p().collect_heap_roots_objv(
-        arinsal_term::raw::INVALID_HFRAG_PTR,
-        &mut [],
-        &mut roots,
-        0,
-    );
+    let stats =
+        process
+            .c_p()
+            .collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut roots, 0);
     assert_eq!(stats.collections, 1);
     similar_asserts::assert_eq!(roots[0] == result, false);
     assert_eq!(arinsal_term::to_owned(roots[0]).unwrap(), expected);

@@ -109,7 +109,7 @@ fn literal_membership_uses_reserved_range_after_drop() {
 #[test]
 fn literal_collection_forwards_aliases_into_the_old_heap() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    use arinsal_term::{GcRootSet, ProcessHeap, erts_next_heap_size};
+    use arinsal_term::{GcRootRange, ProcessHeap, erts_next_heap_size};
     let mut fragments = VecHeap::with_initial_chunk_words(4);
     let mut builder = TermBuilder::new(&mut fragments);
     let shared = builder.list_from_slice(&[small(1), small(2)]);
@@ -118,10 +118,9 @@ fn literal_collection_forwards_aliases_into_the_old_heap() {
     let mut literal_roots = [first, second];
     let area = fragments.move_literals(literal_roots.iter_mut());
     let mut heap = ProcessHeap::with_words(64);
-    let mut roots = GcRootSet::new();
-    roots.push(&mut literal_roots);
-    heap.garbage_collect_literals(&area, erts_next_heap_size(area.used_words(), 0), &mut roots);
-    drop((roots, area));
+    let roots = GcRootRange::from_slice(&mut literal_roots);
+    heap.garbage_collect_literals(&area, erts_next_heap_size(area.used_words(), 0), roots);
+    drop(area);
     let [first, second] = literal_roots;
     assert!(heap.owns_term(first) && heap.owns_term(second));
     similar_asserts::assert_eq!(element(first, 1), element(second, 1));

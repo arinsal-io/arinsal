@@ -918,12 +918,13 @@ pub fn beamfile_add_literal(beam: &mut BeamFile, term: Term, deduplicate: bool) 
     }
     let term_size = arinsal_term::size_object(term);
     literals.heap_size += term_size as i64;
-    let mut fragment = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
+    // `new_literal_fragment(term_size)` and `copy_struct(term, term_size, &hp, &frag->off_heap)`.
+    let mut fragment = arinsal_term::HeapFactory::literal_fragment_init(term_size);
     let value = arinsal_term::copy_struct(term, &mut fragment, term_size);
     let i = literals.count as usize;
     literals.count += 1;
     literals.entries.get_mut(i + 1)[i] = BeamFileLiteralEntry {
-        heap_fragments: fragment.close(),
+        heap_fragments: fragment.close_literal_fragments(),
         value,
     };
     !(i as i64)

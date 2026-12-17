@@ -253,12 +253,12 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    let [mut accumulator, mut magic_ref] = bif_args::<2>(reg);
+    let [mut accumulator, magic_ref] = bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
     let reds_left = p.heap().abi.fcalls.max(0) as u32;
     let result = magic_ref.with_magic_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
         let state = &mut state.0;
-        ptab_list_bif_engine(p, state, &mut accumulator, Some(&mut magic_ref), reds_left)
+        ptab_list_bif_engine(p, state, &mut accumulator, reds_left)
     });
     let Some(result) = result else {
         return fail(c_p, TermError::BadArg);
@@ -316,7 +316,7 @@ fn run_state(
 ) -> Result<bool, TermError> {
     state
         .with_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
-            ptab_list_bif_engine(p, &mut state.0, accumulator, None, reds_left)
+            ptab_list_bif_engine(p, &mut state.0, accumulator, reds_left)
         })
         .ok_or(TermError::BadArg)?
 }
@@ -326,10 +326,8 @@ fn ptab_list_bif_engine(
     p: &mut crate::CP<'_>,
     state: &mut PtabListBifData,
     accumulator: &mut Term,
-    magic_ref: Option<&mut Term>,
     reds_left: u32,
 ) -> Result<bool, TermError> {
-    let mut magic_ref = magic_ref;
     let mut have_reds = reds_left;
     let mut charged_reds = 0_u32;
     let mut first_iteration = true;
@@ -364,7 +362,6 @@ fn ptab_list_bif_engine(
                         .as_mut()
                         .expect("pid array allocated in INITIALIZING"),
                     accumulator,
-                    magic_ref.as_deref_mut(),
                     have_reds,
                 )?;
                 if done {
@@ -401,7 +398,6 @@ fn build_ptab_result(
     p: &mut crate::CP<'_>,
     terms: &mut PtabListArray<Term>,
     accumulator: &mut Term,
-    magic_ref: Option<&mut Term>,
     reds_left: u32,
 ) -> Result<(bool, u32), TermError> {
     let conses = terms
@@ -410,16 +406,7 @@ fn build_ptab_result(
     if conses == 0 {
         return Ok((terms.len() == 0, 0));
     }
-    let mut objv = [
-        *accumulator,
-        magic_ref.as_deref().copied().unwrap_or(Term::NIL),
-    ];
-    let live = if magic_ref.is_some() { 2 } else { 1 };
-    p.ensure_objv(conses.saturating_mul(2), &mut objv[..live]);
-    *accumulator = objv[0];
-    if let Some(magic_ref) = magic_ref {
-        *magic_ref = objv[1];
-    }
+    // erl_ptab.c:1224: `hp = HAlloc(c_p, conses*2)`, a heap fragment when the heap is full.
     let start = terms.len() - conses;
     let built = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .reserve_cons_list(conses)

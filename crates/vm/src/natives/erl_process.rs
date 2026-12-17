@@ -20,7 +20,7 @@ use crate::process::MaxHeap;
 use crate::{Pid, Priority};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Atom, ErtsCodePtr, TemporaryHeapFactory, Term, TermBuilder, atoms};
+use arinsal_term::{Atom, ErtsCodePtr, HeapFactory, Term, TermBuilder, atoms};
 use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
 
@@ -431,7 +431,11 @@ fn seq_spawn_request_events(
     let child = Term::from(spawned.pid());
     // `tmp_heap2[4]` (the MFA) and `tmp_heap[9]` (the 8-tuple).
     let mut tmp_heap = [const { MaybeUninit::<u64>::uninit() }; 4 + 9];
-    let mut factory = TemporaryHeapFactory::tmp_init(&mut tmp_heap, ErtsAlcType::TMP);
+    let mut factory = HeapFactory::tmp_init(
+        tmp_heap.as_mut_ptr().cast(),
+        tmp_heap.len(),
+        ErtsAlcType::TMP,
+    );
     let mut hp = TermBuilder::new(&mut factory);
     let mfa = hp.tuple3(module, function, Term::make_small(arity as i64));
     let seq_msg = hp.tuple(&[
@@ -474,7 +478,11 @@ fn seq_spawn_reply_events(
     if !so.r#async {
         // Simulate spawn reply message...
         let mut tmp_heap = [const { MaybeUninit::<u64>::uninit() }; 5];
-        let mut factory = TemporaryHeapFactory::tmp_init(&mut tmp_heap, ErtsAlcType::TMP);
+        let mut factory = HeapFactory::tmp_init(
+            tmp_heap.as_mut_ptr().cast(),
+            tmp_heap.len(),
+            ErtsAlcType::TMP,
+        );
         let seq_msg =
             TermBuilder::new(&mut factory).tuple4(so.tag, spawn_ref, Term::atom(atoms::OK), child);
         let parent_id = Term::from(parent_pid);

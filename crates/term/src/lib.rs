@@ -62,8 +62,8 @@ pub use arinsal_alloc::raw::OwnedBinaryRef;
 pub use arinsal_erts_process::sched_random::erts_sched_local_random_no_scheduler;
 pub use atom::{
     Atom, AtomEncoding, AtomEntryRef, AtomError, AtomRec, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
-    HashInfo, IndexInfo, atoms, erts_is_atom_utf8_bytes, global_atoms, init_atom_table,
-    set_atom_table_limit,
+    HashInfo, IndexInfo, atoms, erts_is_atom_utf8_bytes, erts_utf8_to_latin1, global_atoms,
+    init_atom_table, set_atom_table_limit,
 };
 pub use bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 pub use bits::{
@@ -73,9 +73,9 @@ pub use bits::{
     writable_finalize, writable_resize_private,
 };
 pub use copy::{
-    ShCopy, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_shared_calculate,
-    copy_shared_perform, copy_struct, copy_struct_litopt, copy_term, copy_term_litopt,
-    nc_heap_size, shallow_copyable, size_shared, store_nc,
+    ShCopy, copy_ets_element, copy_flat_tuple, copy_object_x, copy_shallow, copy_shared,
+    copy_shared_calculate, copy_shared_perform, copy_struct, copy_struct_litopt, copy_term,
+    copy_term_litopt, nc_heap_size, shallow_copyable, size_shared, store_nc,
 };
 pub use erl_bits::{erts_extracted_bitstring_size, heap_bits_size};
 pub use erl_init::{ExitMode, erts_exit, intern_erl_init_atoms, intern_erl_init_atoms_into};
@@ -90,8 +90,8 @@ pub use erl_term::constructors::{
     TupleBuilder, make_tuple, native_record_literal_words, tuple_in,
 };
 pub use erl_vm_h::{
-    CP_WORDS, ErtsFrameLayout, FrameLayout, HAllocReservation, HeapAlloc, S_REDZONE, S_RESERVED,
-    StackWord, erts_cp_size, erts_frame_layout, s_redzone, s_reserved, set_erts_frame_layout,
+    ErtsFrameLayout, FrameLayout, HAllocReservation, HeapAlloc, HeapWithOffHeap, StackWord,
+    erts_cp_size, erts_frame_layout, s_redzone, s_reserved, set_erts_frame_layout,
 };
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,
@@ -102,9 +102,9 @@ pub use fun::{
     local_fun_header, set_fun_dispatch_fragments,
 };
 pub use gc::{
-    FragmentAlloc, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck, MoveRange,
-    erts_next_heap_size, erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum,
-    offset_heap, offset_off_heap_head, spawned_heap_words,
+    FragmentAlloc, GcRootRange, GcStats, MaxHeapCollectionCheck, MoveRange, erts_next_heap_size,
+    erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum, offset_heap,
+    offset_off_heap_head, spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,
@@ -138,13 +138,11 @@ pub use literal::{
     literal_area,
 };
 pub use message::heap_factory::{
-    HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation, HeapReservationState,
+    HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation,
 };
 pub use message::{ErlOffHeap, ErtsSignalPrivQueues};
 pub use raw::IovecSegment;
-pub use raw::heap_frag::{
-    DummyHeapFactory, HeapFragsFactory, LiteralFragments, TemporaryHeapFactory,
-};
+pub use raw::heap_frag::LiteralFragments;
 pub use raw::writable_bytes_mut;
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
@@ -158,9 +156,9 @@ pub use node_table::{
     erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay, try_delete_node,
 };
 pub use ops::{
-    cmp, cmp_compound, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_key_cmp, flat_size,
-    integer_magnitude_cmp, loose_eq, size_object, size_object_litopt, small_add, small_mul,
-    small_sub, term_contains,
+    cmp, cmp_compound, cmp_exact, erts_cmp_flatmap_keys, exact_eq, exact_eq_after_word_mismatch,
+    flat_key_cmp, flat_size, integer_magnitude_cmp, loose_eq, size_object, size_object_litopt,
+    small_add, small_mul, small_sub, term_contains,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use owned::{from_owned, to_owned};
@@ -662,8 +660,14 @@ impl Term {
     // Port of erts/emulator/beam/erl_term.h (is_bitstring), OTP-29.1.1.
     #[inline]
     pub fn is_bitstring(self) -> bool {
+        self.bitstring_header().is_some()
+    }
+    /// Return the header matched by the bitstring tag test.
+    // Port of erts/emulator/beam/erl_term.h (is_bitstring), OTP-29.1.1.
+    #[inline]
+    pub fn bitstring_header(self) -> Option<u64> {
         self.header()
-            .is_some_and(|header| header & BITSTRING_TAG_MASK == HEAP_BITS)
+            .filter(|header| header & BITSTRING_TAG_MASK == HEAP_BITS)
     }
     /// Return the number of 64-bit digits in a boxed bignum.
     #[inline]

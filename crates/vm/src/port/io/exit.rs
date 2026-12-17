@@ -320,7 +320,7 @@ pub(in crate::port) fn port_unlink_ack(handle: Port, operation: UnlinkOp) {
 pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
     let to = handle.owner_pid();
     io::with_port_receiver(to, |receiver| {
-        let build = |heap: &mut MessageHeapBuilder<'_>| {
+        let build = |heap: &mut HeapFactory| {
             let mut builder = TermBuilder::new(heap);
             let event = builder.tuple2(
                 Term::atom(arinsal_term::atoms::EXIT_STATUS),

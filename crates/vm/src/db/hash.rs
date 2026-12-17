@@ -3,21 +3,22 @@
 
 use crate::ProcessHeap;
 use crate::db::db_alloc::erts_db_alc_mem_update;
-use crate::db::dbterm::db_free_term;
+use crate::db::dbterm::{TmpDbTerm, db_free_term};
 use crate::db::flxctr::FlxCtr;
+use crate::db::match_spec::MatchProgram;
 use crate::db::raw::hash_table::{
     DB_HASH_LOCK_CNT, EXT_SEGSZ as EXT_SEGMENT, FIRST_SEGSZ as FIRST_SEGMENT, HashBp,
     HashBpReleased, HashLocks, HashReadLock, HashWriteLock, LCK_AUTO_DEFAULT_NUMBER_OF_LOCKS,
     LCK_AUTO_MAX_LOCKS, NLOCKS_WITH_ITEM_COUNTERS, RESIZE_GROW, RESIZE_NORMAL, RESIZE_SHRINK,
-    Segtab,
+    Segtab, uncompressed_dbterm_tuple,
 };
 use crate::db::raw::{FixedDeletionState, FixedDeletions};
 use crate::db::{
-    DB_FINE_LOCKED, DB_FINE_LOCKED_AUTO, DB_FREQ_READ, DbTable, DbUpdateHandle, DbUpdateTerm,
-    DbUpdateU, EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd, NITEMS_COUNTER_ID,
-    StoredTerm, TableType, with_update_default,
+    Chunk, DB_FINE_LOCKED, DB_FINE_LOCKED_AUTO, DB_FREQ_READ, DbTable, DbUpdateHandle,
+    DbUpdateTerm, DbUpdateU, EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd,
+    NITEMS_COUNTER_ID, StoredTerm, TableType, with_update_default,
 };
-use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
+use arinsal_term::{Term, global_atoms, internal_hash};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -134,15 +135,6 @@ fn mix64(mut hash: u64) -> u64 {
 /// Port of `HashNode` in erl_db_hash.h:41-49, OTP-29.1.1: the bucket link, the hash value and
 /// the `HashDbTerm` are one block.
 pub(super) type HashNode = crate::db::dbterm::Node<crate::db::dbterm::HashPrefix>;
-
-/// Storage policy for one synchronous source-term insertion into a hash table.
-#[derive(Clone, Copy)]
-pub(super) struct SourceInsertOptions {
-    pub(super) table_type: TableType,
-    pub(super) keypos: usize,
-    pub(super) compressed: bool,
-    pub(super) new_only: bool,
-}
 
 /// Port of the bucket head in `struct segment` in erl_db_hash.c.
 #[derive(Default)]
@@ -624,13 +616,6 @@ impl LockedSlots<'_> {
 }
 
 impl HashTableWrite<'_> {
-    pub(super) fn as_ref(&self) -> &HashStorage {
-        match self {
-            Self::FineLocked(table, _, _) => table,
-            Self::Exclusive(table, _) => table,
-        }
-    }
-
     /// `tb->common.counters`.
     fn common_counters(&self) -> &FlxCtr {
         match self {
@@ -1000,15 +985,15 @@ impl HashStorage {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_term_shared(
         &self,
-        counters: &FlxCtr,
+        common: &DbTableCommon,
         term: Term,
         key: Term,
         hash: u64,
-        options: SourceInsertOptions,
-        fixed: &AtomicUsize,
+        key_clash_fail: bool,
         resize_state: Option<&AtomicUsize>,
         consumed_reds_p: &mut isize,
     ) -> Result<bool, EtsError> {
+        let fixed = &common.fix_count;
         let (accepted, nitems) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |_slot, bucket| {
                 put_term_in_bucket(
@@ -1016,14 +1001,14 @@ impl HashStorage {
                     term,
                     key,
                     hash,
-                    options,
-                    counters,
+                    key_clash_fail,
+                    common,
                     &self.locks,
                     consumed_reds_p,
                 )
             })?;
         if let Some(nitems) = nitems {
-            self.grow_after_insert(counters, nitems, fixed, resize_state);
+            self.grow_after_insert(&common.counters, nitems, fixed, resize_state);
         }
         Ok(accepted)
     }
@@ -1033,12 +1018,11 @@ impl HashStorage {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_term_exclusive(
         &mut self,
-        counters: &FlxCtr,
+        common: &DbTableCommon,
         term: Term,
         key: Term,
         hash: u64,
-        options: SourceInsertOptions,
-        fixed: &AtomicUsize,
+        key_clash_fail: bool,
         consumed_reds_p: &mut isize,
     ) -> Result<bool, EtsError> {
         let slot = self.slot_index(hash);
@@ -1048,13 +1032,15 @@ impl HashStorage {
             term,
             key,
             hash,
-            options,
-            counters,
+            key_clash_fail,
+            common,
             &self.locks,
             consumed_reds_p,
         )?;
         if let Some(nitems) = nitems {
-            self.grow_exclusive(counters, nitems, || fixed.load(Ordering::Acquire) != 0);
+            self.grow_exclusive(&common.counters, nitems, || {
+                common.fix_count.load(Ordering::Acquire) != 0
+            });
         }
         Ok(accepted)
     }
@@ -1218,7 +1204,7 @@ impl HashStorage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn take_shared<H: HeapAlloc>(
+    pub(super) fn take_shared<H: arinsal_term::HeapWithOffHeap>(
         &self,
         counters: &FlxCtr,
         key: Term,
@@ -1256,7 +1242,7 @@ impl HashStorage {
 
     /// `take_shared` for a table without fine-grained locks, which the caller owns.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn take_exclusive<H: HeapAlloc>(
+    pub(super) fn take_exclusive<H: arinsal_term::HeapWithOffHeap>(
         &mut self,
         counters: &FlxCtr,
         key: Term,
@@ -1835,74 +1821,117 @@ impl HashStorage {
     #[inline(always)]
     pub(super) fn match_traverse_read(
         &self,
-        from: usize,
-        key_slots: Option<&[usize]>,
+        common: &DbTableCommon,
+        (c_p, program, pam_flags): (&mut crate::CP<'_>, &MatchProgram, u32),
+        (from, key_slots): (Option<usize>, Option<&[usize]>),
         iterations: isize,
-        full: impl Fn() -> bool,
-        mut visit: impl FnMut(&HashNode) -> Result<(), EtsError>,
-    ) -> Result<HashScanEnd, EtsError> {
+        Chunk {
+            size: chunk_size,
+            held: mut got,
+        }: Chunk,
+        mut on_match_res: impl FnMut(&mut crate::CP<'_>, Term) -> bool,
+    ) -> Result<(HashScanEnd, usize), EtsError> {
         let mut end = HashScanEnd {
             iterations_left: iterations,
             trap_slot: None,
             chunk_slot: None,
         };
-        let mut bound_slots = key_slots.map(<[usize]>::iter);
-        let mut slot = from;
-        if let Some(slots) = &mut bound_slots {
-            let Some(&first) = slots.next() else {
-                return Ok(end);
+        let key_given = key_slots.is_some();
+        let key_slots = key_slots.unwrap_or_default();
+        let mut current_list_pos = 0;
+        let mut slot = if key_given {
+            let Some(&first) = key_slots.first() else {
+                return Ok((end, got));
             };
-            slot = first;
-        }
-        let nlocks = self.locks.count();
+            current_list_pos = 1;
+            first
+        } else {
+            from.unwrap_or(0)
+        };
         let mut lock = self.locks.read(slot);
-        if slot >= self.nactive() {
+        if from.is_some() && slot >= self.nactive() {
             return Err(EtsError::BadArg);
         }
 
+        let mut current = self.segtab.bucket(slot, &lock).head.as_deref();
+        if from.is_none() && !key_given {
+            while current.is_none() {
+                let Some(next) = self.next_slot(slot, &mut lock) else {
+                    return Ok((end, got));
+                };
+                slot = next;
+                current = self.segtab.bucket(slot, &lock).head.as_deref();
+            }
+        }
+
+        let process = c_p.proc_ptr();
+        let compress = common.compress;
+        let keypos = common.keypos as usize;
+        let mut iterations_left = iterations;
         loop {
-            let mut current = self.segtab.bucket(slot, &lock).head.as_deref();
             while let Some(node) = current {
                 if !node.prefix.pseudo_deleted() {
-                    visit(node)?;
-                    end.iterations_left -= 1;
+                    let temporary = if compress {
+                        Some(TmpDbTerm::new(&node.data, keypos, HASH_DBTERM_OFFSET)?)
+                    } else {
+                        None
+                    };
+                    let obj = temporary.as_ref().map_or_else(
+                        || uncompressed_dbterm_tuple(node),
+                        |row| row.dbterm().term(),
+                    );
+                    let match_res = program.db_match_dbterm_uncompressed(process, obj, pam_flags);
+                    if on_match_res(c_p, match_res) {
+                        got += 1;
+                    }
+                    drop(temporary);
+                    iterations_left -= 1;
                 }
                 current = node.prefix.next.as_deref();
             }
-
-            if let Some(slots) = &mut bound_slots {
+            if key_given {
                 drop(lock);
-                let Some(&next) = slots.next() else {
+                let Some(&next) = key_slots.get(current_list_pos) else {
                     break;
                 };
                 slot = next;
                 lock = self.locks.read(slot);
-                if slot >= self.nactive() {
-                    return Err(EtsError::BadArg);
-                }
-                continue;
-            }
-
-            // next_slot changes read locks before evaluating the result or reduction limit.
-            slot += nlocks;
-            if slot >= self.nactive() {
-                drop(lock);
-                slot = (slot + 1) & (nlocks - 1);
-                if slot == 0 {
+                current_list_pos += 1;
+            } else {
+                let Some(next) = self.next_slot(slot, &mut lock) else {
+                    break;
+                };
+                slot = next;
+                if chunk_size > 0 && got >= chunk_size {
+                    end.chunk_slot = Some(slot);
                     break;
                 }
-                lock = self.locks.read(slot);
+                if iterations_left <= 0 {
+                    end.trap_slot = Some(slot);
+                    break;
+                }
             }
-            if full() {
-                end.chunk_slot = Some(slot);
-                break;
-            }
-            if end.iterations_left <= 0 {
-                end.trap_slot = Some(slot);
-                break;
-            }
+            current = self.segtab.bucket(slot, &lock).head.as_deref();
         }
-        Ok(end)
+        end.iterations_left = iterations_left;
+        Ok((end, got))
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c:539 (next_slot), OTP-29.1.1.
+    #[inline]
+    fn next_slot<'a>(&'a self, slot: usize, lock: &mut HashReadLock<'a>) -> Option<usize> {
+        let nlocks = self.locks.count();
+        let slot = slot + nlocks;
+        if slot < self.nactive() {
+            return Some(slot);
+        }
+        lock.runlock();
+        let slot = (slot + 1) & (nlocks - 1);
+        if slot == 0 {
+            return None;
+        }
+        *lock = self.locks.read(slot);
+        Some(slot)
     }
 
     /// First live object of the first non-empty slot at or after `slot`, in traversal order.
@@ -2136,35 +2165,36 @@ fn put_term_in_bucket(
     term: Term,
     key: Term,
     hvalue: u64,
-    options: SourceInsertOptions,
-    counters: &FlxCtr,
+    key_clash_fail: bool,
+    common: &DbTableCommon,
     locks: &HashLocks,
     consumed_reds_p: &mut isize,
 ) -> Result<(bool, Option<isize>), EtsError> {
-    let has_key = |node: &HashNode| {
-        node.prefix.hvalue() == hvalue && exact_key(node.key(options.keypos), key)
-    };
+    let keypos = common.keypos as usize;
+    let counters = &common.counters;
+    let has_key =
+        |node: &HashNode| node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
     let mut link = &mut bucket.head;
     while link.as_ref().is_some_and(|node| !has_key(node)) {
         link = &mut link.as_mut().unwrap().prefix.next;
     }
 
-    if options.table_type == TableType::Set
-        && let Some(node) = link.as_mut()
+    if let Some(node) = link.as_mut()
+        && common.status.get() & DB_SET != 0
     {
         let revived = node.prefix.pseudo_deleted();
         if revived {
             add_nitems(counters, locks, hvalue, 1);
             node.prefix.set_pseudo_deleted(false);
-        } else if options.new_only {
+        } else if key_clash_fail {
             return Ok((false, None));
         }
         // replace_dbterm: the stored term is rewritten in the existing block.
-        StoredTerm::replace_from_input(counters, node, term, options.compressed, options.keypos);
+        StoredTerm::replace_from_input(counters, node, term, common.compress, keypos);
         return Ok((true, None));
     }
 
-    if options.new_only {
+    if key_clash_fail {
         // key_clash_fail accepts only a key run containing pseudo-deleted rows.
         let mut node = link.as_deref();
         while let Some(current) = node.filter(|node| has_key(node)) {
@@ -2173,12 +2203,12 @@ fn put_term_in_bucket(
             }
             node = current.prefix.next.as_deref();
         }
-    } else if options.table_type == TableType::Bag {
+    } else if common.status.get() & DB_BAG != 0 {
         let mut cursor = &mut *link;
         let mut at_group_head = true;
         let mut revived = None;
         while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
-            if node.exact_eq_input(term, options.keypos, HASH_DBTERM_OFFSET) {
+            if node.exact_eq_input(term, keypos, HASH_DBTERM_OFFSET) {
                 if !node.prefix.pseudo_deleted() {
                     return Ok((true, None));
                 }
@@ -2206,8 +2236,8 @@ fn put_term_in_bucket(
     let mut object = StoredTerm::copy_for_table::<crate::db::HashPrefix>(
         Some(counters),
         term,
-        options.compressed,
-        options.keypos,
+        common.compress,
+        keypos,
     );
     object.prefix.set_hvalue(hvalue);
     object.prefix.next = link.take();
@@ -2317,7 +2347,7 @@ fn erase_object_in_bucket(
 /// nodes removed from the count.
 // Port of erts/emulator/beam/erl_db_hash.c (db_take_hash), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
-fn take_in_bucket<H: HeapAlloc>(
+fn take_in_bucket<H: arinsal_term::HeapWithOffHeap>(
     counters: &FlxCtr,
     bucket: &mut HashBucket,
     hvalue: u64,
@@ -2381,7 +2411,9 @@ fn exact_key(left: Term, right: Term) -> bool {
 
 // The `db_hash` entries of `tb->common.meth`. `TableGuard::Write` is `tb->common.is_thread_safe`:
 // the bucket locks of `WLOCK_HASH`/`RLOCK_HASH` are only taken under a shared table lock.
-use crate::db::{TableGuard, TableReadGuard, db_key_and_objects, key_of};
+use crate::db::{
+    DB_BAG, DB_SET, DbTableCommon, TableGuard, TableReadGuard, db_key_and_objects, key_of,
+};
 use arinsal_term::{ProcessHeapHandle, TermBuilder, copy_term, exact_eq};
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_first_hash), OTP-29.1.1.
@@ -2430,28 +2462,25 @@ pub(super) fn db_put_hash(
     key_clash_fail: bool,
     consumed_reds_p: &mut isize,
 ) -> Result<bool, EtsError> {
-    let key = key_of(obj, tb.keypos())?;
-    let options = tb.source_insert_options(key_clash_fail);
-    let fixed = &tb.common().fix_count;
-    let counters = &tb.common().counters;
+    let common = tb.common();
+    let key = crate::db::dbterm::getkey(obj, common.keypos as usize);
+    let hash = ets_hash(key);
     match tb {
         TableGuard::Read(tb) => tb.hash().insert_term_shared(
-            counters,
+            common,
             obj,
             key,
-            ets_hash(key),
-            options,
-            fixed,
+            hash,
+            key_clash_fail,
             tb.hash_resize_state(),
             consumed_reds_p,
         ),
         TableGuard::Write(tb) => tb.hash_mut().insert_term_exclusive(
-            counters,
+            common,
             obj,
             key,
-            ets_hash(key),
-            options,
-            fixed,
+            hash,
+            key_clash_fail,
             consumed_reds_p,
         ),
     }
@@ -2462,7 +2491,7 @@ pub(super) fn db_put_hash(
 pub(super) fn db_get_hash(
     tb: &TableReadGuard<'_>,
     key: Term,
-    ret: &mut ProcessHeapHandle<'_>,
+    mut ret: ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
     let keypos = tb.keypos();
     let storage = tb.hash();
@@ -2472,7 +2501,7 @@ pub(super) fn db_get_hash(
             match objects
                 .find(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
             {
-                Some(object) => object.copy_cons(keypos, HASH_DBTERM_OFFSET, ret),
+                Some(object) => object.copy_cons(keypos, HASH_DBTERM_OFFSET, &mut ret),
                 None => Ok(Term::NIL),
             }
         });
@@ -2483,7 +2512,7 @@ pub(super) fn db_get_hash(
             .filter(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
             .map(|object| object.alloc_words() + 2)
             .sum();
-        let mut heap = arinsal_term::HeapReservation::new(ret, size);
+        let mut heap = arinsal_term::HeapReservation::new(&mut ret, size);
         let mut list = Term::NIL;
         for object in objects {
             if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {

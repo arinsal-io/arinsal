@@ -102,9 +102,8 @@ pub fn big_text(term: arinsal_term::Term, base: usize) -> Vec<u8> {
     // erts_alloc's allocators exist before any BIF runs (erl_start).
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let digits = arinsal_arith::big::big_integer_estimate(term, base);
-    let mut bytes = arinsal_arith::big::TmpBuf::filled(digits, 0_u8);
-    let n = arinsal_arith::big::erts_big_to_binary_bytes(term, base, &mut bytes);
-    bytes[digits - n..].to_vec()
+    let mut bytes = arinsal_arith::big::TmpBuf::uninit(digits);
+    arinsal_arith::big::erts_big_to_binary_bytes(term, base, &mut bytes).to_vec()
 }
 
 fn value_int(value: &OwnedTerm) -> Option<i64> {

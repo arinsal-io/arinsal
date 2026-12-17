@@ -23,6 +23,12 @@ term(floats) -> [float(N) || N <- lists:seq(1, 200000)];
 term(tuple) -> deep(100000, a);
 term(binary) -> binary:copy(<<1, 2, 3>>, 500000);
 term(small) -> {a, [1, 2, 3], <<"x">>};
+term(bitstrings) ->
+    B = binary:copy(<<129>>, 65),
+    Bits = <<0:3, B/binary, 1:1>>,
+    <<_:3, Full:65/binary, _:1>> = Bits,
+    <<_:3, Tail/bitstring>> = Bits,
+    {<<>>, <<1:1>>, Full, Tail};
 term(mixed) -> [{N, <<N:32>>, #{N => N}} || N <- lists:seq(1, 20000)].
 deep(0, T) -> T;
 deep(N, T) -> deep(N - 1, {T}).
@@ -30,12 +36,16 @@ opts(0) -> [];
 opts(1) -> [{compressed, 6}];
 opts(2) -> [{minor_version, 1}];
 opts(3) -> [{compressed, 1}, deterministic];
-opts(4) -> [{compressed, 9}].
+opts(4) -> [{compressed, 9}];
+opts(5) -> [local].
 cases() ->
     [{ttb1, list, 0}, {ttb1, tuple, 0}, {ttb1, binary, 0}, {ttb1, small, 0},
      {ttb2, list, 1}, {ttb2, binary, 4}, {ttb2, floats, 2}, {ttb2, mixed, 3},
      {ttb2, small, 1}, {iov1, binary, 0}, {iov1, list, 0}, {iov2, mixed, 2},
-     {iov2, list, 1}, {size1, list, 0}, {size2, tuple, 2}].
+     {iov2, list, 1}, {size1, list, 0}, {size2, tuple, 2},
+     {size1, bitstrings, 0}, {size2, bitstrings, 2}, {ttb1, bitstrings, 0},
+     {ttb2, list, 5}, {ttb2, mixed, 5}, {ttb2, small, 5}, {iov2, binary, 5},
+     {iov2, mixed, 5}, {iov2, list, 5}].
 reds() -> element(2, process_info(self(), reductions)).
 run(Index) ->
     {Kind, Term, Opts} = lists:nth(Index, cases()),
@@ -65,6 +75,10 @@ run(Index) ->
         ttb2 when Opts =:= 0; Opts =:= 2 -> {byte_size(Res), erlang:phash2(Res)};
         iov1 -> {iolist_size(Res), erlang:phash2(iolist_to_binary(Res))};
         iov2 when Opts =:= 0; Opts =:= 2 -> {iolist_size(Res), erlang:phash2(iolist_to_binary(Res))};
+        %% The LOCAL_EXT hash is seeded by the node, so only the size is compared; a wrong hash
+        %% makes the binary_to_term/1 of Check fail.
+        ttb2 when Opts =:= 5 -> byte_size(Res);
+        iov2 when Opts =:= 5 -> iolist_size(Res);
         _ -> none
     end,
     {Check, SizeCheck, R1 - R0}.
@@ -84,7 +98,7 @@ fn term_to_binary_family_matches_otp_on_big_terms() {
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    for index in 1..=15i64 {
+    for index in 1..=24i64 {
         let CallResult::Ok(expected) = reference.call(MODULE, "run", &[OwnedTerm::Int(index)])
         else {
             panic!("OTP failed case {index}");

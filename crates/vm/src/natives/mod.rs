@@ -12,6 +12,7 @@ pub(crate) mod erl_arith;
 pub(crate) mod erl_bif_atomics;
 pub(crate) mod erl_bif_binary;
 pub(crate) mod erl_bif_chksum;
+pub(crate) mod erl_bif_counters;
 pub(crate) mod erl_bif_coverage;
 pub(crate) mod erl_bif_ddll;
 pub(crate) mod erl_bif_dist;

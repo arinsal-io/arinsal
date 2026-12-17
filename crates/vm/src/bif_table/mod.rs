@@ -98,8 +98,8 @@ pub(crate) fn is_body(f: usize) -> bool {
 use crate::erl_proc_sig_queue::bif as erl_proc_sig_queue;
 use crate::natives::{
     beam_debug, bif_phash2, binary, erl_arith, erl_bif_atomics, erl_bif_binary, erl_bif_chksum,
-    erl_bif_coverage, erl_bif_ddll, erl_bif_guard, erl_bif_info, erl_bif_lists, erl_bif_op,
-    erl_bif_re, erl_bif_unique, erl_db, erl_hl_timer, erl_iolist, erl_map, erl_math,
+    erl_bif_counters, erl_bif_coverage, erl_bif_ddll, erl_bif_guard, erl_bif_info, erl_bif_lists,
+    erl_bif_op, erl_bif_re, erl_bif_unique, erl_db, erl_hl_timer, erl_iolist, erl_map, erl_math,
     erl_process_dict, erl_ptab, erl_record, erl_time_sup, erl_unicode, external, register,
 };
 
@@ -355,11 +355,11 @@ const fn bif_implementations() -> [Option<Bif>; BIF_SIZE] {
     table[bif_index("atomics", "compare_exchange", 4)] =
         Some(erl_bif_atomics::atomics_compare_exchange_4);
     table[bif_index("atomics", "info", 1)] = Some(erl_bif_atomics::atomics_info_1);
-    table[bif_index("erts_internal", "counters_new", 1)] = Some(erl_bif_atomics::counters_new_1);
-    table[bif_index("erts_internal", "counters_get", 2)] = Some(erl_bif_atomics::counters_get_2);
-    table[bif_index("erts_internal", "counters_add", 3)] = Some(erl_bif_atomics::counters_add_3);
-    table[bif_index("erts_internal", "counters_put", 3)] = Some(erl_bif_atomics::counters_put_3);
-    table[bif_index("erts_internal", "counters_info", 1)] = Some(erl_bif_atomics::counters_info_1);
+    table[bif_index("erts_internal", "counters_new", 1)] = Some(erl_bif_counters::counters_new_1);
+    table[bif_index("erts_internal", "counters_get", 2)] = Some(erl_bif_counters::counters_get_2);
+    table[bif_index("erts_internal", "counters_add", 3)] = Some(erl_bif_counters::counters_add_3);
+    table[bif_index("erts_internal", "counters_put", 3)] = Some(erl_bif_counters::counters_put_3);
+    table[bif_index("erts_internal", "counters_info", 1)] = Some(erl_bif_counters::counters_info_1);
     table[bif_index("erlang", "phash", 2)] = Some(crate::natives::bif::phash_2);
     table[bif_index("erlang", "phash2", 1)] = Some(bif_phash2::phash2_1);
     table[bif_index("erlang", "phash2", 2)] = Some(bif_phash2::phash2_2);

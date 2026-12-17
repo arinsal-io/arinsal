@@ -3376,7 +3376,7 @@ pub(crate) extern "C" fn erts_internal_garbage_collect_1(
     }
     // Port of bif.c:4084 (`erts_garbage_collect(BIF_P, 0, NULL, 0)`): the caller spilled
     // live X registers, so this BIF passes no register roots.
-    let gc = p.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
+    let gc = p.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], 0);
     p.bump_gc_reds(gc.reductions);
     // Port of bif.c:4085-4088: max-heap collection already set EXITING; THE_NON_VALUE with
     // that state, no extra freason.

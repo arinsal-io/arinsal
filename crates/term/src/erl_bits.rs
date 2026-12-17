@@ -8,8 +8,8 @@ use arinsal_alloc::typed::ErtsAlcType;
 // Port of erts/emulator/beam/erl_bits.h:160-161 (heap_bits_size), OTP-29.1.1.
 #[inline(always)]
 pub const fn heap_bits_size(num_bits: usize) -> usize {
-    let num_bytes = num_bits.div_ceil(8);
-    2 + num_bytes.div_ceil(8)
+    let num_bytes = num_bits.wrapping_add(7) >> 3;
+    2 + ((num_bytes + 7) >> 3)
 }
 
 /// `erts_extracted_bitstring_size(size)`: the heap words `erts_build_sub_bitstring` uses for

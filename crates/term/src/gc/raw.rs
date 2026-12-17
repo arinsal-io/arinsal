@@ -5,9 +5,10 @@ use crate::raw::{OffHeapHeader, boxed_object_words, boxed_term_range};
 use crate::{ErtsFrameLayout, Header, ProcessHeap, StackWord, Term, erts_frame_layout};
 use arinsal_alloc::{
     raw::{BinaryView, OwnedBinaryRef},
-    typed::BinaryBlock,
+    typed::{BinaryBlock, ErtsAlcType, erts_alloc, erts_free},
 };
 use std::marker::PhantomData;
+use std::mem::{MaybeUninit, size_of};
 use std::ptr::NonNull;
 
 /// An `Eterm *` used by the collector to walk and relocate heap words.
@@ -63,6 +64,90 @@ pub(super) struct HeapTop {
     pub(super) end: HeapAddr,
 }
 
+// Port of erts/emulator/beam/erl_gc.c:106-119 (Roots and Rootset), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Roots {
+    v: *mut Term,
+    sz: usize,
+}
+
+#[repr(C)]
+pub(super) struct Rootset {
+    def: [MaybeUninit<Roots>; 32],
+    roots: Option<NonNull<Roots>>,
+    size: usize,
+    num_roots: i32,
+}
+
+impl Rootset {
+    pub(super) fn new() -> Self {
+        Self {
+            def: [MaybeUninit::uninit(); 32],
+            roots: None,
+            size: 32,
+            num_roots: 0,
+        }
+    }
+
+    fn start(&mut self) -> *mut Roots {
+        self.roots
+            .map_or(self.def.as_mut_ptr().cast(), NonNull::as_ptr)
+    }
+
+    // Port of erts/emulator/beam/erl_gc.c:2739-2745 (setup_rootset), OTP-29.1.1.
+    pub(super) fn reserve_for_signals(&mut self, signals: usize) {
+        let size = self.num_roots as usize + signals;
+        if size > self.size {
+            debug_assert!(self.roots.is_none());
+            let roots = erts_alloc(ErtsAlcType::ROOTSET, size * size_of::<Roots>()).cast::<Roots>();
+            // SAFETY: DEF has num_roots initialized entries. ROOTSET owns a disjoint allocation.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.start(), roots.as_ptr(), self.num_roots as usize)
+            };
+            self.roots = Some(roots);
+            self.size = size;
+        }
+    }
+
+    pub(super) fn push(&mut self, terms: &mut [Term]) {
+        let index = self.num_roots as usize;
+        debug_assert!(index < self.size);
+        let slot = self.start().wrapping_add(index);
+        // SAFETY: setup_rootset reserves space for this descriptor before pushing it.
+        unsafe {
+            slot.write(Roots {
+                v: terms.as_mut_ptr(),
+                sz: terms.len(),
+            })
+        };
+        self.num_roots += 1;
+    }
+
+    // Port of erts/emulator/beam/erl_gc.c:1679-1720 (do_minor root loop), OTP-29.1.1.
+    pub(super) fn walk(&mut self, mut visit: impl FnMut(&mut Term)) {
+        let start = self.start();
+        for index in 0..self.num_roots as usize {
+            // SAFETY: the initialized prefix contains roots exclusively owned under MAIN.
+            let root = unsafe { start.wrapping_add(index).read() };
+            // SAFETY: the stack, caller vectors and process fields stay live for the walk.
+            let terms = unsafe { std::slice::from_raw_parts_mut(root.v, root.sz) };
+            for term in terms {
+                visit(term);
+            }
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_gc.c:2785-2791 (cleanup_rootset), OTP-29.1.1.
+impl Drop for Rootset {
+    fn drop(&mut self) {
+        if let Some(roots) = self.roots {
+            erts_free(ErtsAlcType::ROOTSET, roots.cast());
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_gc.h (move_cons), OTP-29.1.1.
 #[inline(always)]
 pub(super) fn move_cons(source: HeapAddr, car: u64, top: &mut HeapTop, orig: HeapAddr) {
@@ -70,8 +155,10 @@ pub(super) fn move_cons(source: HeapAddr, car: u64, top: &mut HeapTop, orig: Hea
     debug_assert!(
         destination.addr() <= top.end.addr() && top.end.addr() - destination.addr() >= 16
     );
+    // Both cons words come from the disjoint `ERTS_RESTRICT` source in erl_gc.h.
+    let cdr = source.add(1).read();
     destination.write(car);
-    destination.add(1).write(source.add(1).read());
+    destination.add(1).write(cdr);
     let moved = destination.addr().wrapping_add(1) as u64;
     orig.write(moved);
     source.write(crate::THE_NON_VALUE);

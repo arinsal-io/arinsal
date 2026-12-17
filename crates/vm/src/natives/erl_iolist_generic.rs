@@ -134,10 +134,11 @@ impl CopyState {
     }
 }
 
-/// `is_byte`.
+/// `is_byte` followed by `unsigned_val` for the copy pass.
+// Port of erts/emulator/beam/erl_iolist.c:481-492, OTP-29.1.1.
 #[inline(always)]
 fn as_byte(term: Term) -> Option<u8> {
-    term.as_small().and_then(|n| u8::try_from(n).ok())
+    arinsal_term::raw::is_byte(term).then(|| (term.word() >> 4) as u8)
 }
 
 /// `IOL_SHOULD_COPY(VecThreshold, Unit, offset, size)`.
@@ -166,51 +167,43 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
     stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
     stack.restore(&mut state.estack);
     let action = 'traverse: loop {
-        if let Some(mut cell) = Cons::list_val(obj) {
-            loop {
-                // L_yield consumes all reductions and discards the local yield count.
-                if yield_count <= 1 {
-                    break 'traverse IolistAction::Yield;
+        while let Some(cell) = Cons::list_val(obj) {
+            yield_count -= 1;
+            if yield_count <= 0 {
+                break 'traverse IolistAction::Yield;
+            }
+            let (head, tail) = cell.pair();
+            if arinsal_term::raw::is_byte(head) {
+                if size > usize::MAX - 8 {
+                    break 'traverse IolistAction::Overflow;
                 }
-                yield_count -= 1;
-                let (head, tail) = cell.pair();
-                if arinsal_term::raw::is_byte(head) {
-                    if size > usize::MAX - 8 {
-                        break 'traverse IolistAction::Overflow;
-                    }
-                    size += 8;
-                } else {
-                    let (mut start, mut bits) = (0, 0);
-                    if raw::get_bitstring(head, &mut start, &mut bits) {
-                        if bits % UNIT != 0 {
-                            break 'traverse IolistAction::Type;
-                        }
-                        if should_copy::<UNIT>(THRESHOLD, start, bits) {
-                            if size > usize::MAX - bits {
-                                break 'traverse IolistAction::Overflow;
-                            }
-                            size += bits;
-                        }
-                    } else if let Some(inner) = Cons::list_val(head) {
-                        stack.push(tail);
-                        obj = head;
-                        cell = inner;
-                        continue;
-                    } else if head != Term::NIL {
+                size += 8;
+            } else {
+                let (mut start, mut bits) = (0, 0);
+                if raw::get_bitstring(head, &mut start, &mut bits) {
+                    if bits % UNIT != 0 {
                         break 'traverse IolistAction::Type;
                     }
+                    if should_copy::<UNIT>(THRESHOLD, start, bits) {
+                        if size > usize::MAX - bits {
+                            break 'traverse IolistAction::Overflow;
+                        }
+                        size += bits;
+                    }
+                } else if Cons::list_val(head).is_some() {
+                    stack.push(tail);
+                    obj = head;
+                    continue;
+                } else if head != Term::NIL {
+                    break 'traverse IolistAction::Type;
                 }
-                obj = tail;
-                let Some(next) = Cons::list_val(obj) else {
-                    break;
-                };
-                cell = next;
             }
-        }
-        if yield_count <= 1 {
-            break IolistAction::Yield;
+            obj = tail;
         }
         yield_count -= 1;
+        if yield_count <= 0 {
+            break IolistAction::Yield;
+        }
         let (mut start, mut bits) = (0, 0);
         if raw::get_bitstring(obj, &mut start, &mut bits) {
             if bits % UNIT != 0 {

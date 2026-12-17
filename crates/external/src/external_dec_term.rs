@@ -14,10 +14,10 @@ use arinsal_term::erl_term::BIG_ARITY_MAX;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
 use arinsal_term::raw::{copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
-    Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, MAX_SMALL,
-    MIN_SMALL, Node, OwnedBinaryRef, ProcessHeap, RecordLayout, RefcBinary, Term, TermError,
-    TermKind, export_lambda, fun_entry_get_or_make_stub, global_atoms,
-    hashmap_from_unsorted_array_with_random, hashmap_key_hash, local_fun_header,
+    Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HxNode, MAX_SMALL, MIN_SMALL, Node,
+    OwnedBinaryRef, RecordLayout, RefcBinary, Term, TermError, TermKind, export_lambda,
+    fun_entry_get_or_make_stub, global_atoms, hashmap_from_unsorted_array_with_random,
+    hashmap_key_hash, local_fun_header,
 };
 use smallvec::SmallVec;
 
@@ -176,9 +176,22 @@ pub(crate) struct DecTermMap {
     ptr: WordPtr,
 }
 
-/// `B2TDecodeContext` (`ctx->u.dc`).
+/// `B2TDecodeContext` (`ctx->u.dc`): the factory and the walk state `dec_term` resumes from.
+/// The two are separate fields so the decoder borrows the factory and the walk at once, as
+/// erts passes `&ctx->u.dc.factory` next to `ctx`.
 // Port of erts/emulator/beam/external.c (B2TDecodeContext), OTP-29.1.1.
+#[derive(Default)]
 pub struct B2tDecodeContext {
+    /// `u.dc.factory`: closed until `B2TDecodeInit` runs `erts_factory_proc_prealloc_init`.
+    pub factory: HeapFactory,
+    /// The other members of `u.dc`.
+    pub walk: B2tDecodeWalk,
+}
+
+/// `B2TDecodeContext` without its factory: the saved cursor, the root word, the `next` chain
+/// and the partial list/tuple/string/binary and map state of a yield.
+// Port of erts/emulator/beam/external.c (B2TDecodeContext), OTP-29.1.1.
+pub struct B2tDecodeWalk {
     /// Byte offset at the saved cursor.
     pub ep: usize,
     /// `res`: the root word; `next` starts at its address, so the context must not move while
@@ -186,21 +199,18 @@ pub struct B2tDecodeContext {
     pub res: Term,
     /// Head of the work list threaded through the output slots (`NULL` when empty).
     pub next: WordPtr,
-    /// Heap reservation suspended between slices.
-    pub factory: Option<HeapFactory>,
     pub(crate) remaining_n: usize,
     pub(crate) remaining_bytes: usize,
     /// `map_array` saved across a yield (`PSTACK_SAVE`).
     pub(crate) map_array: SavedPStack<DecTermMap>,
 }
 
-impl Default for B2tDecodeContext {
+impl Default for B2tDecodeWalk {
     fn default() -> Self {
         Self {
             ep: 0,
             res: Term::NON_VALUE,
             next: WordPtr::NULL,
-            factory: None,
             remaining_n: 0,
             remaining_bytes: 0,
             map_array: SavedPStack::default(),
@@ -229,7 +239,7 @@ pub struct DecCtx<'c> {
     /// Reductions remaining in this slice.
     pub reds: &'c mut i64,
     /// Decode state retained between slices.
-    pub dc: &'c mut B2tDecodeContext,
+    pub dc: &'c mut B2tDecodeWalk,
 }
 
 /// Map heap construction failures to binary-to-term errors.
@@ -319,9 +329,9 @@ fn dec_is_this_node(sysname: Term, creation: u32) -> bool {
 
 /// `dec_pid`.
 // Port of erts/emulator/beam/external.c (dec_pid), OTP-29.1.1.
-fn dec_pid<H: HeapAlloc + ?Sized>(
+fn dec_pid(
     r: &mut Reader<'_>,
-    fac: &mut HeapReservation<'_, H>,
+    fac: &mut HeapFactory,
     hp: &mut WordPtr,
     tag: u8,
     flags: &DecFlags<'_>,
@@ -358,20 +368,15 @@ impl DecCtx<'_> {
     #[inline]
     pub fn dec_term(
         mut self,
-        heap: &mut ProcessHeap,
+        fac: &mut HeapFactory,
         validated: ValidatedBytes<'_>,
         flags: &mut DecFlags<'_>,
     ) -> Result<Option<usize>, TermError> {
-        // `&ctx->u.dc.factory`: the factory stays in the context; only its block is opened.
-        let mut fac = self
-            .dc
-            .factory
-            .as_mut()
-            .expect("initialized decode factory")
-            .open(heap);
+        // `&ctx->u.dc.factory`: the factory lives in the context across yields; its `p` is
+        // the process this slice runs on (GC is disabled while the BIF traps).
         let mut reds = *self.reds;
         let result = dec_term_body(
-            &mut fac,
+            fac,
             validated,
             self.dc.ep,
             WordPtr::NULL,
@@ -379,17 +384,8 @@ impl DecCtx<'_> {
             flags,
             &mut reds,
         );
-        // `factory->hp = hp` on every exit; on `error:` the decoder itself runs
-        // `erts_factory_undo`, so its caller only reports badarg.
-        let factory = self
-            .dc
-            .factory
-            .as_mut()
-            .expect("initialized decode factory");
-        factory.park(fac);
-        if result.is_err() {
-            factory.undo(heap);
-        }
+        // On `error:` the decoder itself ran `erts_factory_undo`, so its caller only reports
+        // badarg.
         if let Ok(Some(ep)) = result {
             *self.state = B2tState::Done;
             self.dc.ep = ep;
@@ -399,10 +395,10 @@ impl DecCtx<'_> {
     }
 }
 
-/// `dec_term(edep, factory, ep, objp, NULL, flags)` on a supplied reservation.
+/// `dec_term(edep, factory, ep, objp, NULL, flags)` on a supplied factory.
 // Port of erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
-pub fn dec_term<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
+pub fn dec_term(
+    fac: &mut HeapFactory,
     validated: ValidatedBytes<'_>,
     ep: usize,
     objp: WordPtr,
@@ -420,8 +416,8 @@ pub const ERTS_DIST_EXT_BTT_SAFE: u32 = 0x4;
 /// term built on `heap` and the body bytes `dec_term` consumed (`*ext = ep`), `None`
 /// (`THE_NON_VALUE`) when `dec_term` fails. `flags` is 0 or `ERTS_DIST_EXT_BTT_SAFE`.
 // Port of erts/emulator/beam/external.c:1313 (erts_decode_ext), OTP-29.1.1.
-pub fn erts_decode_ext<H: HeapAlloc + ?Sized>(
-    heap: &mut HeapReservation<'_, H>,
+pub fn erts_decode_ext(
+    heap: &mut HeapFactory,
     body: ValidatedBytes<'_>,
     flags: u32,
 ) -> Option<(Term, usize)> {
@@ -441,10 +437,10 @@ pub fn erts_decode_ext<H: HeapAlloc + ?Sized>(
 /// `reds` in registers: the cursor, `hp` and `next` go in by value and come back.
 // Port of erts/emulator/beam/external.c (dec_term, the cases off the hot path), OTP-29.1.1.
 #[inline(never)]
-fn dec_rare<H: HeapAlloc + ?Sized>(
+fn dec_rare(
     tag: u8,
     mut r: Reader<'_>,
-    fac: &mut HeapReservation<'_, H>,
+    fac: &mut HeapFactory,
     flags: &mut DecFlags<'_>,
     mut hp: WordPtr,
     objp: WordPtr,
@@ -648,8 +644,8 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dec_term_body<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
+fn dec_term_body(
+    fac: &mut HeapFactory,
     validated: ValidatedBytes<'_>,
     ep: usize,
     objp: WordPtr,
@@ -664,8 +660,19 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     let mut reds = *reds_out;
     let mut map_default = [const { std::mem::MaybeUninit::uninit() }; 10];
     let mut map_array = PStack::declare(&mut map_default);
+    // `error:`: the larger of the local `hp` and `factory->hp` is the freshest; then
+    // `error_map_fixup:` undoes the factory.
     macro_rules! fail {
         ($err:expr) => {{
+            if fac.cursor().addr() < hp.as_ptr().addr() {
+                fac.set_cursor(hp.as_ptr());
+            }
+            fail_map_fixup!($err)
+        }};
+    }
+    macro_rules! fail_map_fixup {
+        ($err:expr) => {{
+            fac.erts_factory_undo();
             *reds_out = reds;
             return Err($err);
         }};
@@ -1042,15 +1049,16 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 })
                 .collect();
             let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-            let built = try_dec!(
+            let Some(built) =
                 hashmap_from_unsorted_array_with_random(&mut hxns, true, &mut *fac, &mut random)
-                    .ok_or(TermError::BadArg)
-            );
+            else {
+                fail_map_fixup!(TermError::BadArg);
+            };
             map.objp.write(built.word());
         } else if !arinsal_term::raw::validate_and_sort_flatmap(term_from_bits(
             map.ptr.make_boxed(),
         )) {
-            fail!(TermError::BadArg);
+            fail_map_fixup!(TermError::BadArg);
         }
         map_array.pop();
     }
@@ -1060,8 +1068,8 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
 }
 
 /// `dec_term(edep, factory, ep, &temp, NULL, flags)`: a nested decode into a local word.
-fn dec_sub_term<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
+fn dec_sub_term(
+    fac: &mut HeapFactory,
     r: &mut Reader<'_>,
     flags: &mut DecFlags<'_>,
 ) -> Result<Term, TermError> {
@@ -1119,8 +1127,8 @@ const EXTERNAL_REF_SUBTAG: u64 = 0x38;
 // Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring) and erl_bits.h
 // (erl_sub_bits_init), OTP-29.1.1.
 #[inline]
-fn write_refc_bitstring<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
+fn write_refc_bitstring(
+    fac: &mut HeapFactory,
     hp: &mut WordPtr,
     owner: OwnedBinaryRef,
     bytes: *const u8,
@@ -1148,9 +1156,9 @@ fn write_refc_bitstring<H: HeapAlloc + ?Sized>(
 /// `NEWER_REFERENCE_EXT` of `dec_term`.
 // Port of erts/emulator/beam/external.c (dec_term, PORT_EXT .. NEWER_REFERENCE_EXT),
 // OTP-29.1.1.
-fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
+fn dec_port_or_ref(
     r: &mut Reader<'_>,
-    fac: &mut HeapReservation<'_, H>,
+    fac: &mut HeapFactory,
     hp: &mut WordPtr,
     tag: u8,
     flags: &DecFlags<'_>,
@@ -1315,7 +1323,7 @@ const ERTS_MAX_REF_NUMBERS: usize = 5;
 mod tests {
     use super::*;
     use crate::external_dec_size::{B2tSizeState, decoded_size};
-    use arinsal_term::TermBuilder;
+    use arinsal_term::{ProcessHeap, TermBuilder};
     use similar_asserts::assert_eq;
 
     /// `erts_decode_ext_size` is `-1` exactly where erts rejects the bytes, and does not look
@@ -1362,11 +1370,12 @@ mod tests {
         ];
         let (words, body) = erts_decode_ext_size(rich).unwrap();
         assert!(words > 0);
-        let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(words);
-        let (value, _) =
-            erts_decode_ext(&mut HeapReservation::new(&mut factory, words), body, 0).unwrap();
+        let mut factory = HeapFactory::literal_fragment_init(words);
+        let (value, _) = erts_decode_ext(&mut factory, body, 0).unwrap();
         assert_eq!(crate::encode_term_to_binary(value).unwrap(), rich);
-        assert_eq!(factory.close().used_frag_sz(), words);
+        let mut fragments = factory.close_literal_fragments();
+        assert_eq!(fragments.used_frag_sz(), words);
+        fragments.free();
 
         // term_to_binary(fun lists:map/2)
         let export: &[u8] = &[
@@ -1374,14 +1383,7 @@ mod tests {
         ];
         let (words, body) = erts_decode_ext_size(export).unwrap();
         assert_eq!(words, 0);
-        let mut dummy = arinsal_term::DummyHeapFactory;
-        let null = std::ptr::null_mut();
-        let (value, _) = erts_decode_ext(
-            &mut HeapReservation::static_init(&mut dummy, null, null),
-            body,
-            0,
-        )
-        .unwrap();
+        let (value, _) = erts_decode_ext(&mut HeapFactory::dummy_init(), body, 0).unwrap();
         assert_eq!(crate::encode_term_to_binary(value).unwrap(), export);
     }
 
@@ -1393,10 +1395,11 @@ mod tests {
         bytes.extend([116, 0, 0, 0, 2, 97, 1, 97, 2, 97, 1, 97, 3]);
         let mut size = B2tSizeState::default();
         let mut size_reds = i64::MAX;
-        let words = decoded_size(&bytes, &mut size, &mut size_reds)
+        let mut validation = None;
+        let words = decoded_size(&bytes, &mut size, &mut size_reds, &mut validation)
             .unwrap()
             .unwrap();
-        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let validated = ValidatedBytes::of(validation, &bytes).unwrap();
 
         let mut heap = ProcessHeap::with_words(16);
         TermBuilder::new(&mut heap).new_binary_from_data(&[3; 1024]);
@@ -1404,10 +1407,10 @@ mod tests {
         let owners_before = heap.off_heap_count();
         let fragments_before = heap.fragment_count();
         let mut dc = B2tDecodeContext {
-            factory: Some(HeapFactory::proc_prealloc_init(&mut heap, words)),
+            factory: HeapFactory::proc_prealloc_init(&mut heap, words),
             ..B2tDecodeContext::default()
         };
-        dc.next = WordPtr::from_ptr((&raw mut dc.res).cast());
+        dc.walk.next = WordPtr::from_ptr((&raw mut dc.walk.res).cast());
         let mut state = B2tState::Decode;
         let mut reds = 20;
         let mut flags = DecFlags {
@@ -1420,9 +1423,9 @@ mod tests {
             DecCtx {
                 state: &mut state,
                 reds: &mut reds,
-                dc: &mut dc
+                dc: &mut dc.walk
             }
-            .dec_term(&mut heap, validated, &mut flags),
+            .dec_term(&mut dc.factory, validated, &mut flags),
             Ok(None)
         );
         assert_eq!(heap.off_heap_count(), owners_before + 1);
@@ -1433,9 +1436,9 @@ mod tests {
             DecCtx {
                 state: &mut state,
                 reds: &mut reds,
-                dc: &mut dc
+                dc: &mut dc.walk
             }
-            .dec_term(&mut heap, validated, &mut flags),
+            .dec_term(&mut dc.factory, validated, &mut flags),
             Err(TermError::BadArg)
         );
         assert!(reds < 1024);
@@ -1450,11 +1453,14 @@ mod tests {
         let bytes = [97_u8, 42];
         let mut size = B2tSizeState::default();
         let mut reds = i64::MAX;
-        let words = decoded_size(&bytes, &mut size, &mut reds).unwrap().unwrap();
+        let mut validation = None;
+        let words = decoded_size(&bytes, &mut size, &mut reds, &mut validation)
+            .unwrap()
+            .unwrap();
         assert_eq!(words, 0);
-        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let validated = ValidatedBytes::of(validation, &bytes).unwrap();
         let mut heap = ProcessHeap::with_words(0);
-        let mut reservation = HeapReservation::new(&mut heap, words);
+        let mut reservation = HeapFactory::proc_prealloc_init(&mut heap, words);
         let mut result = 0_u64;
         let mut flags = DecFlags {
             safe: false,
@@ -1497,12 +1503,15 @@ mod tests {
 
         let mut size = B2tSizeState::default();
         let mut reds = i64::MAX;
-        let words = decoded_size(&bytes, &mut size, &mut reds).unwrap().unwrap();
-        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let mut validation = None;
+        let words = decoded_size(&bytes, &mut size, &mut reds, &mut validation)
+            .unwrap()
+            .unwrap();
+        let validated = ValidatedBytes::of(validation, &bytes).unwrap();
         let mut heap = ProcessHeap::with_words(words + 8);
-        let mut reservation = HeapReservation::new(&mut heap, words);
+        let mut reservation = HeapFactory::proc_prealloc_init(&mut heap, words);
         let start = reservation.cursor();
-        let limit = reservation.limit();
+        let limit = start.wrapping_add(words);
         let mut result = 0_u64;
         let mut flags = DecFlags {
             safe: false,
@@ -1521,7 +1530,7 @@ mod tests {
         .unwrap();
         assert_eq!(used, bytes.len());
         assert!(reservation.cursor() >= start && reservation.cursor() <= limit);
-        reservation.finish();
+        reservation.erts_factory_close();
 
         let tuple = term_from_bits(result);
         let elems: Vec<_> = (0..5)
@@ -1601,12 +1610,15 @@ mod tests {
 
         let mut size = B2tSizeState::default();
         let mut reds = i64::MAX;
-        let words = decoded_size(&bytes, &mut size, &mut reds).unwrap().unwrap();
-        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let mut validation = None;
+        let words = decoded_size(&bytes, &mut size, &mut reds, &mut validation)
+            .unwrap()
+            .unwrap();
+        let validated = ValidatedBytes::of(validation, &bytes).unwrap();
         let mut heap = ProcessHeap::with_words(words + 32);
-        let mut reservation = HeapReservation::new(&mut heap, words);
+        let mut reservation = HeapFactory::proc_prealloc_init(&mut heap, words);
         let start = reservation.cursor();
-        let limit = reservation.limit();
+        let limit = start.wrapping_add(words);
         let mut result = 0_u64;
         let mut flags = DecFlags {
             safe: false,
@@ -1625,7 +1637,7 @@ mod tests {
         .unwrap();
         assert_eq!(used, bytes.len());
         assert!(reservation.cursor() >= start && reservation.cursor() <= limit);
-        reservation.finish();
+        reservation.erts_factory_close();
         assert_eq!(heap.fragment_count(), 0);
 
         let tuple = term_from_bits(result);

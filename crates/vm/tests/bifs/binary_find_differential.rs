@@ -50,6 +50,119 @@ valid(_, _, _) -> true.
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
+#[test]
+fn binary_find_result_buffer_growth_matches_otp() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let module = "binary_find_buffer_differential";
+    let source = r#"
+-module(binary_find_buffer_differential).
+-export([run/0]).
+run() ->
+    Padding = binary:copy(<<"xyz">>, 32),
+    [begin
+         <<_:3, Unaligned/binary>> = <<0:3, Subject/binary>>,
+         [results(B, P)
+          || B <- [Subject, Unaligned],
+             Raw <- [<<"abc">>, <<"abcxyzabc">>, [<<"ab">>, <<"abc">>, <<"bc">>, <<"ab">>]],
+             P <- [Raw, binary:compile_pattern(Raw)]]
+     end || N <- [0, 1, 10, 11, 20, 21, 41],
+            Core <- [binary:copy(<<"abcxyz">>, N)],
+            Subject <- [Core, <<Padding/binary, Core/binary, Padding/binary>>]].
+
+results(B, P) ->
+    {binary:match(B, P), binary:matches(B, P), binary:split(B, P, [global]),
+     binary:replace(B, P, <<"!">>), binary:replace(B, P, <<"!">>, [global])}.
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn aho_corasick_compilation_initializes_every_transition() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(binary_find_ac_initialization).
+-export([run/0]).
+unaligned(B) -> <<_:3, U/binary>> = <<0:3, B/binary>>, U.
+run() ->
+    Low = unaligned(<<0, 0, 255>>),
+    High = unaligned(<<255, 0, 255>>),
+    Needles = [Low, High, <<0, 255>>, High],
+    AllBytes = list_to_binary(lists:seq(0, 255)),
+    Subject = unaligned(<<AllBytes/binary, 0, 0, 255, 255, 0, 255, AllBytes/binary>>),
+    [[binary:match(Subject, P), binary:matches(Subject, P),
+      binary:split(Subject, P, [global])]
+     || P <- [Needles, binary:compile_pattern(Needles)]].
+"#;
+    let module = "binary_find_ac_initialization";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn binary_split_releases_only_the_unused_result_heap() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(binary_split_result_heap).
+-export([run/0]).
+unaligned(B) -> <<_:3, U/binary>> = <<0:3, B/binary>>, U.
+run() ->
+    Pieces = [binary:copy(<<42>>, N) || N <- [0, 1, 64, 65]],
+    Results = [binary:split(Subject, <<255>>, Options)
+               || Left <- Pieces, Right <- Pieces,
+                  Subject <- [<<Left/binary, 255, Right/binary>>,
+                              unaligned(<<Left/binary, 255, Right/binary>>)],
+                  Options <- [[], [trim], [trim_all]]],
+    true = erlang:garbage_collect(),
+    Results.
+"#;
+    let module = "binary_split_result_heap";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn binary_split_pieces_match_otp_at_on_heap_limit() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let module = "binary_split_heap_limit";
+    let source = r#"
+-module(binary_split_heap_limit).
+-export([run/0]).
+run() ->
+    [begin
+         Subject = <<Left/binary, ",", Right/binary, ",">>,
+         <<_:3, Unaligned/binary>> = <<0:3, Subject/binary>>,
+         [[{P, binary:referenced_byte_size(P)} || P <- binary:split(B, <<",">>, Opts)]
+          || B <- [Subject, Unaligned], Opts <- [[], [trim], [global], [global, trim_all]]]
+     end || LeftSize <- [0, 1, 63, 64, 65, 66],
+            RightSize <- [63, 64, 65],
+            Left <- [binary:copy(<<"a">>, LeftSize)],
+            Right <- [binary:copy(<<"b">>, RightSize)]].
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
 /// A 2 MB subject with 500000 matches traps many times in the search phase and in the result
 /// phase (`BFResult`) of `matches/2,3` and `split/3 [global]`; results and reductions equal OTP.
 #[test]

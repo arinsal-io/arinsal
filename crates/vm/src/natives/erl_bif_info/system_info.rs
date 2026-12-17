@@ -130,7 +130,7 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
             p.heap_mut(),
             crate::erl_gc::max_heap_size(),
         );
-        factory.close(p.heap_mut());
+        factory.erts_factory_close();
         res
     } else if arg1 == am(atoms::MIN_BIN_VHEAP_SIZE) {
         tuple2(p, atoms::MIN_BIN_VHEAP_SIZE, min_bin_vheap_size())

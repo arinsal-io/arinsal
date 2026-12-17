@@ -128,15 +128,15 @@ use crate::proc_create::raw::{ERTS_PSD_ETS_OWNED_TABLES, erts_psd_get_word, erts
 use arinsal_arith::{ArithError, big};
 use arinsal_term::raw::Tuple;
 use arinsal_term::{
-    Atom, HeapAlloc, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError,
-    VecHeap, atoms, cmp, copy_term, exact_eq, global_atoms,
+    Atom, HeapAlloc, HeapFactory, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder,
+    TermError, VecHeap, atoms, cmp, copy_term, exact_eq, global_atoms,
 };
 use raw::update_counter_record;
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use hash::{HashStorage, SourceInsertOptions, ets_hash};
+use hash::{HashStorage, ets_hash};
 
 /// A strong handle to a table's magic binary, which is the table identity in erts.
 #[derive(Clone)]
@@ -560,19 +560,24 @@ impl StoredTerm {
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_copy_element_from_ets), OTP-29.1.1.
-    pub(in crate::db) fn copy_element_out<H: HeapAlloc>(
+    pub(in crate::db) fn copy_element_out(
         &self,
         index: usize,
         offset: usize,
-        dst: &mut H,
+        dst: &mut ProcessHeapHandle<'_>,
     ) -> Result<Term, EtsError> {
         let tuple =
             arinsal_term::raw::Tuple::try_from(self.term()).map_err(|_| EtsError::BadArg)?;
         let element = tuple.get(index).ok_or(EtsError::BadArg)?;
         if self.is_compressed() {
             if self.is_encoded_element(index) {
+                // `erts_factory_proc_prealloc_init(&factory, p, sz)`, `erts_decode_ext_ets` and
+                // `erts_factory_close` (`extra` is 0 here).
                 let size = self.decoded_element_words(index, offset)?;
-                return self.decode_element(index, offset, &mut HeapReservation::new(dst, size));
+                let mut factory = HeapFactory::proc_prealloc_init(dst.0, size);
+                let copy = self.decode_element(index, offset, &mut factory);
+                factory.erts_factory_close();
+                return copy;
             }
             return Ok(copy_term(element, dst));
         }
@@ -591,7 +596,7 @@ impl StoredTerm {
 
     /// `HAlloc(p, size)` followed by `db_copy_object_from_ets` on the block.
     // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
-    fn copy_out<H: HeapAlloc>(
+    fn copy_out<H: arinsal_term::HeapWithOffHeap>(
         &self,
         keypos: usize,
         offset: usize,
@@ -599,50 +604,6 @@ impl StoredTerm {
     ) -> Result<Term, EtsError> {
         let mut hp = dst.alloc_halloc(self.alloc_words());
         self.db_copy_object_from_ets(keypos, offset, &mut hp, dst)
-    }
-
-    // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
-    #[inline(always)]
-    fn db_copy_object_from_ets<H: HeapAlloc>(
-        &self,
-        keypos: usize,
-        offset: usize,
-        hpp: &mut *mut u64,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
-        if self.is_compressed() {
-            return self.copy_from_comp(keypos, offset, hpp, dst);
-        }
-        Ok(arinsal_term::raw::copy_shallow_x(
-            self.term(),
-            self.words(),
-            hpp,
-            dst,
-        ))
-    }
-
-    // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
-    fn copy_uncompressed<H: HeapAlloc>(&self, dst: &mut H) -> Term {
-        arinsal_term::copy_shallow(self.term(), self.words(), dst)
-    }
-
-    /// One object as a one-element list.
-    // Port of erts/emulator/beam/erl_db_tree.c (db_get_tree_common), OTP-29.1.1.
-    #[inline(always)]
-    fn copy_cons<H: HeapAlloc>(
-        &self,
-        keypos: usize,
-        offset: usize,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
-        let size = self.alloc_words() + 2;
-        let mut heap = HeapReservation::new(dst, size);
-        let mut hp = heap.cursor();
-        let copy = self.db_copy_object_from_ets(keypos, offset, &mut hp, &mut heap)?;
-        heap.set_cursor(hp);
-        let list = heap.take(2).cons_at(copy, Term::NIL);
-        heap.finish();
-        Ok(list)
     }
 
     pub(in crate::db) fn refc_binaries<H: HeapAlloc>(&self, dst: &mut H) -> Vec<Term> {
@@ -667,13 +628,13 @@ impl StoredTerm {
         &self,
         keypos: usize,
         offset: usize,
-        run: impl FnOnce(Term, Option<&StoredTerm>) -> Result<R, EtsError>,
+        run: impl FnOnce(Term) -> Result<R, EtsError>,
     ) -> Result<R, EtsError> {
         if !self.is_compressed() {
-            return run(self.term(), Some(self));
+            return run(self.term());
         }
         let temporary = dbterm::TmpDbTerm::new(self, keypos, offset)?;
-        run(temporary.dbterm().term(), None)
+        run(temporary.dbterm().term())
     }
 }
 
@@ -1227,15 +1188,6 @@ impl TableReadGuard<'_> {
             erts_printf_buf(to, b"\n");
         }
     }
-
-    fn source_insert_options(&self, new_only: bool) -> SourceInsertOptions {
-        SourceInsertOptions {
-            table_type: self.table_type(),
-            keypos: self.keypos(),
-            compressed: self.db_table().is_compressed(),
-            new_only,
-        }
-    }
 }
 
 impl DbTable {
@@ -1256,8 +1208,14 @@ impl DbTable {
     }
 
     /// Validate an object for this table without copying it into table storage.
+    // Port of erts/emulator/beam/erl_db.c (ets_insert_2, ets_insert_new_2), OTP-29.1.1.
+    #[inline]
     pub fn check_object(keypos: usize, object: Term) -> Result<(), EtsError> {
-        key_of(object, keypos).map(|_| ())
+        if Tuple::try_from(object).is_ok_and(|tuple| keypos <= tuple.arity()) {
+            Ok(())
+        } else {
+            Err(EtsError::BadArg)
+        }
     }
 }
 
@@ -1718,7 +1676,7 @@ fn db_key_and_objects(
     let Some(key) = key else {
         return Ok(Term::atom(atoms::EOT));
     };
-    let objects = (tb.common().meth.db_get)(tb, key, ret)?;
+    let objects = (tb.common().meth.db_get)(tb, key, ProcessHeapHandle(&mut *ret.0))?;
     Ok(TermBuilder::new(ret).tuple2(key, objects))
 }
 
@@ -1787,7 +1745,7 @@ pub(crate) struct DbTableMethod {
     /// passes (`SWord *consumed_reds_p`).
     pub(crate) db_put: fn(&mut TableGuard<'_>, Term, bool, &mut isize) -> Result<bool, EtsError>,
     pub(crate) db_get:
-        fn(&TableReadGuard<'_>, Term, &mut ProcessHeapHandle<'_>) -> Result<Term, EtsError>,
+        fn(&TableReadGuard<'_>, Term, ProcessHeapHandle<'_>) -> Result<Term, EtsError>,
     /// The one-based element `ndex` of the object at the key, a list of them for a bag.
     pub(crate) db_get_element:
         fn(&TableReadGuard<'_>, Term, usize, &mut ProcessHeapHandle<'_>) -> Result<Term, EtsError>,

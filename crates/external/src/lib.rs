@@ -12,7 +12,6 @@ pub mod external_dec_term;
 pub mod external_dist;
 mod raw;
 
-use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use arinsal_alloc::typed::ErtsAlcType;
@@ -34,7 +33,6 @@ use arinsal_term::{
     global_atoms,
 };
 use flate2::{Compress, Compression, FlushCompress, Status};
-use smallvec::SmallVec;
 
 /// Why an encode failed: `BADARG` or `SYSTEM_LIMIT`, the only reasons erts raises.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,18 +215,12 @@ impl IovBlockHashWalk {
         block_hash_mix(self.a, self.b, self.c).2
     }
 
-    /// `erts_iov_block_hash` with `*sizep = size` over `iov[first..vlen]` of `block`, whose
-    /// own elements lie in `own`: the hash when done, and the bytes hashed.
-    fn step(
-        &mut self,
-        block: &raw::T2bVecBlock,
-        vlen: usize,
-        own: &[u8],
-        size: usize,
-    ) -> (Option<u32>, usize) {
+    /// `erts_iov_block_hash` with `*sizep = size` over `iov[first..vlen]` of the encoder's
+    /// I/O vector: the hash when done, and the bytes hashed.
+    fn step(&mut self, iov: &raw::ObufMeta<'_>, vlen: usize, size: usize) -> (Option<u32>, usize) {
         const N: usize = 12;
         let first = self.first;
-        let iov = |vix: usize| block.iov_bytes(first + vix, own);
+        let iov = |vix: usize| iov.iov_bytes(first + vix);
         let vlen = vlen - first;
         let mut buf = [0u8; N];
         let mut vix = self.vix;
@@ -334,6 +326,10 @@ const DFLAG_DETERMINISTIC: u64 = 0x02;
 /// The flags of `term_to_binary/1` (and the mandatory flags of a dist encode).
 const TERM_TO_BINARY_DFLAGS: u64 = DFLAG_NEW_FLOATS | DFLAG_UTF8_ATOMS;
 const DFLAG_ETS_COMPRESSED: u64 = 0x8000;
+// Port of erts/emulator/beam/external.h (VERSION_MAGIC, COMPRESSED, LOCAL_EXT), OTP-29.1.1.
+const VERSION_MAGIC: u8 = 131;
+const COMPRESSED: u8 = 80;
+const LOCAL_EXT: u8 = 121;
 const ATOM_INTERNAL_REF2: u8 = b'I';
 const ATOM_INTERNAL_REF3: u8 = b'K';
 const BINARY_INTERNAL_REF: u8 = b'J';
@@ -347,7 +343,7 @@ const MAGIC_REF_BYTES: usize = 3 * size_of::<u64>();
 // Port of erts/emulator/beam/external.c (erts_encode_ext_size_ets), OTP-29.1.1.
 pub fn erts_encode_ext_size_ets(term: Term) -> usize {
     let flags = TERM_TO_BINARY_DFLAGS | DFLAG_ETS_COMPRESSED;
-    match encode_size_struct_int(None, flags, Some(term), None, None, 0, i64::MAX) {
+    match encode_size_struct_int(None, None, term, flags, 0, 0) {
         Ok(size) => size.result,
         // `ASSERT(res == ERTS_EXT_SZ_OK)`: ETS stores only terms the size pass accepts.
         Err(error) => unreachable!("erts_encode_ext_size_ets: {error:?}"),
@@ -401,20 +397,27 @@ fn parse_t2b_opts(opts: Term) -> Result<(u64, u8), EncodeError> {
     Ok((flags, level))
 }
 
-/// `erts_encode_ext_size_2`: size an external term with a stack work stack and no TTB context.
-// Port of erts/emulator/beam/external.c:739-741 (`erts_encode_ext_size_2`), OTP-29.1.1.
-#[inline(always)]
-pub fn erts_encode_ext_size(args: &[Term]) -> Result<usize, EncodeError> {
-    let dflags = match args.get(1) {
-        None => TERM_TO_BINARY_DFLAGS,
-        Some(list) => parse_t2b_opts(*list)?.0,
-    };
-    let pass = encode_size_struct_int(None, dflags, Some(args[0]), None, None, 1, i64::MAX)?;
-    if pass.done {
-        Ok(pass.result)
-    } else {
-        Err(EncodeError::SystemLimit)
-    }
+/// `erts_encode_ext_size_2`: size an external term with a frame-local work stack and no TTB
+/// context, plus the version byte.
+// Port of erts/emulator/beam/external.c (erts_encode_ext_size_2), OTP-29.1.1.
+pub fn erts_encode_ext_size_2(term: Term, dflags: u64) -> Result<usize, EncodeError> {
+    let pass = encode_size_struct_int(None, None, term, dflags, 0, 0)?;
+    // `ERTS_EXT_SZ_YIELD` needs a context; without one the pass always finishes.
+    debug_assert!(pass.done);
+    Ok(pass.result + 1 /* VERSION_MAGIC */)
+}
+
+/// `erts_encode_ext_size`: `erts_encode_ext_size_2` with the `term_to_binary/1` flags.
+// Port of erts/emulator/beam/external.c (erts_encode_ext_size), OTP-29.1.1.
+pub fn erts_encode_ext_size(term: Term) -> Result<usize, EncodeError> {
+    erts_encode_ext_size_2(term, TERM_TO_BINARY_DFLAGS)
+}
+
+/// The distribution flags of a `term_to_binary/2` option list (`parse_t2b_opts` without the
+/// compression level, as `external_size_2` uses it).
+// Port of erts/emulator/beam/external.c (external_size_2: parse_t2b_opts), OTP-29.1.1.
+pub fn erts_parse_t2b_opts_flags(opts: Term) -> Result<u64, EncodeError> {
+    Ok(parse_t2b_opts(opts)?.0)
 }
 
 // Port of erts/emulator/beam/external.c (enc_term_int, BIG_DEF) and big.c (big_bytes,
@@ -437,23 +440,23 @@ fn big_to_bytes(digits: &[u64], negative: bool, mut ep: Ep) -> Ep {
 /// `enc_atom` with the atom table already in hand, one record lookup per atom.
 // Port of erts/emulator/beam/external.c:2877 (enc_atom), OTP-29.1.1.
 #[inline(always)]
-fn enc_atom(atoms: Atoms<'_>, atom: Atom, mut ep: Ep, dflags: u64) -> Result<Ep, EncodeError> {
+fn enc_atom(atoms: Atoms<'_>, atom: Atom, mut ep: Ep, dflags: u64) -> Ep {
     if dflags & DFLAG_ETS_COMPRESSED != 0 {
-        return Ok(if atom.0 < 1 << 16 {
+        return if atom.0 < 1 << 16 {
             ep.put_int8(ATOM_INTERNAL_REF2).put_int16(atom.0 as u16)
         } else {
             ep.put_int8(ATOM_INTERNAL_REF3)
                 .put(&atom.0.to_be_bytes()[1..])
-        });
+        };
     }
     // Port of external.c (enc_atom): an atom of the dist header's cache map is an
     // ATOM_CACHE_REF to its internal index.
     if let Some(acmp) = atoms.acmp
         && let Some(iix) = acmp.get_iix(atom)
     {
-        return Ok(ep.put(&[82, iix]));
+        return ep.put(&[82, iix]);
     }
-    let entry = atoms.table.entry(atom);
+    let entry = global_atoms().entry(atom);
     let name = entry.name;
     if dflags & DFLAG_UTF8_ATOMS == 0 && entry.latin1_chars >= 0 {
         let chars = entry.latin1_chars as usize;
@@ -465,7 +468,7 @@ fn enc_atom(atoms: Atoms<'_>, atom: Atom, mut ep: Ep, dflags: u64) -> Result<Ep,
                 ep = ep.put_int8(character as u8);
             }
         }
-        return Ok(ep);
+        return ep;
     }
     let bytes = name.as_bytes();
     ep = if entry.len <= 255 {
@@ -473,14 +476,13 @@ fn enc_atom(atoms: Atoms<'_>, atom: Atom, mut ep: Ep, dflags: u64) -> Result<Ep,
     } else {
         ep.put_int8(118).put_int16(entry.len as u16)
     };
-    Ok(ep.put(bytes))
+    ep.put(bytes)
 }
 
 /// The atom table and, for a dist encode, the message's atom cache map (`acmp` of erts'
 /// `enc_term_int` / `encode_size_struct_int`).
 #[derive(Clone, Copy)]
 struct Atoms<'a> {
-    table: &'a arinsal_term::AtomTable,
     acmp: Option<&'a dist::ErtsAtomCacheMap>,
 }
 
@@ -490,21 +492,19 @@ fn atom_size_in(atoms: Atoms<'_>, atom: Atom, dflags: u64) -> Result<usize, Enco
     if dflags & DFLAG_ETS_COMPRESSED != 0 {
         return Ok(3 + usize::from(atom.0 >= 1 << 16));
     }
-    let entry = atoms.table.entry(atom);
+    let entry = global_atoms().atom_tab(atom);
+    let size = if dflags & DFLAG_UTF8_ATOMS != 0 || entry.latin1_chars() < 0 {
+        let len = entry.utf8_len();
+        2 + len + usize::from(len > 255)
+    } else {
+        3 + entry.latin1_chars() as usize
+    };
     // Port of external.c (encode_atom_size): the full size is counted and the atom is
     // entered in the cache map (insert_acache_map).
     if let Some(acmp) = atoms.acmp {
         acmp.insert(atom);
     }
-    Ok(
-        if dflags & DFLAG_UTF8_ATOMS == 0 && entry.latin1_chars >= 0 {
-            3 + entry.latin1_chars as usize
-        } else if entry.len <= 255 {
-            2 + entry.len
-        } else {
-            3 + entry.len
-        },
-    )
+    Ok(size)
 }
 
 /// One cons of `ENC_ONE_CONS`: returns the head and queues the tail.
@@ -609,319 +609,6 @@ fn exact_key_cmp(left: Term, right: Term) -> isize {
     cmp_exact(left, right)
 }
 
-/// The rare terms of `encode_size_struct_int` (maps, bignums, bitstrings, pids, ports, refs,
-/// funs, records), out of line so that the common-term loop stays compact. Returns the size, the
-/// extra bytes of nested `LOCAL_EXT` headers and the next object when the term has elements.
-// Port of erts/emulator/beam/external.c (encode_size_struct_int), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-fn size_rare(
-    kind: TagValDef,
-    obj: Term,
-    dflags: u64,
-    stack: &mut WStack<'_>,
-    table: Atoms<'_>,
-) -> Result<(usize, usize, Option<Term>), EncodeError> {
-    let mut added = 0usize;
-    let mut local_headers = 0usize;
-    let mut next = None;
-    macro_rules! add {
-        ($size:expr) => {{
-            added = $size;
-        }};
-    }
-    match kind {
-        TagValDef::Map => {
-            let checked = arinsal_maps::checked_map(obj).map_err(|_| EncodeError::BadArg)?;
-            match checked.kind() {
-                arinsal_maps::CheckedMapKind::Flatmap(_) => {
-                    let size = checked.size();
-                    add!(5);
-                    if size > 0 {
-                        let (kptr, vptr, n) =
-                            raw::flatmap_key_value_ptrs(obj).ok_or(EncodeError::BadArg)?;
-                        debug_assert_eq!(n, size);
-                        // WSTACK_PUSH4(values, TERM_ARRAY_OP(size), keys, TERM_ARRAY_OP(size))
-                        stack.push4(
-                            vptr as u64,
-                            term_array_op(n as u64),
-                            kptr as u64,
-                            term_array_op(n as u64),
-                        );
-                    }
-                }
-                arinsal_maps::CheckedMapKind::Hashmap(_) => {
-                    let children =
-                        arinsal_term::MapNodeChildren::new(obj).ok_or(EncodeError::BadArg)?;
-                    if children.is_head() {
-                        add!(5);
-                    }
-                    push_hashmap_root_tasks(stack, obj, HASHMAP_NODE_OP, None)?;
-                }
-            }
-        }
-        TagValDef::Pid | TagValDef::ExternalPid => add!(encode_pid_size(table, obj, dflags)?),
-        TagValDef::Port | TagValDef::ExternalPort | TagValDef::Ref | TagValDef::ExternalRef => {
-            if dflags & DFLAG_ETS_COMPRESSED != 0 && obj.is_magic_ref() {
-                return Ok((1 + MAGIC_REF_BYTES, 0, None));
-            }
-            // Port of erts/emulator/beam/external.c:5613-5636 (REF_DEF sizing), OTP-29.1.1.
-            let internal = is_internal_identity(obj);
-            let local = dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0;
-            let identity = obj.identity().ok_or(EncodeError::BadArg)?;
-            let identity = local_identity(identity, internal, local);
-            let node_size = if local && internal {
-                1
-            } else {
-                atom_size_in(
-                    table,
-                    match identity {
-                        Identity::Pid { node, .. }
-                        | Identity::Port { node, .. }
-                        | Identity::Ref { node, .. } => node,
-                    },
-                    dflags,
-                )?
-            };
-            let size = match identity {
-                Identity::Pid { .. } => unreachable!("pids are sized by encode_pid_size"),
-                Identity::Port { .. } => 1 + node_size + 12,
-                Identity::Ref { ids, .. } => 1 + 2 + node_size + 4 + 4 * ids.len(),
-            };
-            add!(size);
-        }
-        TagValDef::Fun => {
-            let fun = fun_view(&obj).ok_or(EncodeError::BadArg)?;
-            match &fun {
-                FunRef::Export { entry } => {
-                    add!(
-                        1 + atom_size_in(table, entry.module(), dflags)?
-                            + atom_size_in(table, entry.function(), dflags)?
-                            + small_size(i64::from(entry.arity()))
-                    );
-                    // Port of external.c EXPORT_EXT: the arity is emitted by a nested enc_term.
-                    if dflags & DFLAG_LOCAL_EXT != 0 {
-                        local_headers += 5;
-                    }
-                }
-                FunRef::Local { entry, .. } => {
-                    add!(
-                        1 + 4
-                            + 1
-                            + 16
-                            + 4
-                            + 4
-                            + atom_size_in(table, entry.module, dflags)?
-                            + small_size(i64::from(entry.old_index))
-                            + small_size(i64::from(entry.old_uniq))
-                    );
-                    // Port of external.c FUN_DEF: old_index and old_uniq use nested enc_term.
-                    if dflags & DFLAG_LOCAL_EXT != 0 {
-                        local_headers += 10;
-                    }
-                    // Port of external.c FUN_DEF: `erts_init_process_id` is the creator pid.
-                    added +=
-                        encode_pid_size(table, arinsal_term::ptab::erts_init_process_id(), dflags)?;
-                    let free = fun.num_free();
-                    if free > 1 {
-                        let pointer = raw::fun_env_ptr(obj, 1).ok_or(EncodeError::BadArg)?;
-                        stack.push2(pointer, term_array_op((free - 1) as u64));
-                    }
-                    if free != 0 {
-                        next = Some(term_at_pointer(
-                            raw::fun_env_ptr(obj, 0).ok_or(EncodeError::BadArg)?,
-                        ));
-                    }
-                }
-            }
-        }
-        TagValDef::Record => {
-            let record = record_view(&obj).ok_or(EncodeError::BadArg)?;
-            let mut size = 1
-                + 4
-                + 1
-                + atom_size_in(table, record.module(), dflags)?
-                + atom_size_in(table, record.name(), dflags)?;
-            for index in 0..record.len() {
-                let sorted = record.sorted_index(index).ok_or(EncodeError::BadArg)?;
-                size = size
-                    .checked_add(atom_size_in(
-                        table,
-                        record.key(sorted).ok_or(EncodeError::BadArg)?,
-                        dflags,
-                    )?)
-                    .ok_or(EncodeError::SystemLimit)?;
-            }
-            add!(size);
-            let values = record.len();
-            if values > 1 {
-                let pointer = raw::record_value_ptr(obj, 1).ok_or(EncodeError::BadArg)?;
-                stack.push2(pointer, term_array_op((values - 1) as u64));
-            }
-            if values != 0 {
-                next = Some(term_at_pointer(
-                    raw::record_value_ptr(obj, 0).ok_or(EncodeError::BadArg)?,
-                ));
-            }
-        }
-        _ => return Err(EncodeError::BadArg),
-    }
-    Ok((added, local_headers, next))
-}
-
-/// The rare terms of `enc_term_int` (maps, pids, ports, refs, funs, records), out of line so
-/// that the common-term loop stays compact.
-// Port of erts/emulator/beam/external.c (enc_term_int), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn enc_rare(
-    kind: TagValDef,
-    term: Term,
-    mut ep: Ep,
-    stack: &mut WStack<'_>,
-    dflags: u64,
-    table: Atoms<'_>,
-    cold: &mut Option<Box<EncodeCold>>,
-) -> Result<Ep, EncodeError> {
-    match kind {
-        TagValDef::Map => {
-            let checked = arinsal_maps::checked_map(term).map_err(|_| EncodeError::BadArg)?;
-            match checked.kind() {
-                arinsal_maps::CheckedMapKind::Flatmap(_) => {
-                    let len = checked.size();
-                    ep = ep.put_int8(116);
-                    ep = ep.put_int32(u32::try_from(len).map_err(|_| EncodeError::SystemLimit)?);
-                    if len > 0 && dflags & DFLAG_DETERMINISTIC != 0 {
-                        let pairs = arinsal_maps::term_to_binary_pairs(term)
-                            .map_err(|_| EncodeError::BadArg)?;
-                        cold.get_or_insert_with(Default::default).map_sort =
-                            Some(Box::new(MapSort::new(pairs)));
-                        stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
-                    } else if len > 0 {
-                        let (kptr, vptr, n) =
-                            raw::flatmap_key_value_ptrs(term).ok_or(EncodeError::BadArg)?;
-                        debug_assert_eq!(n, len);
-                        // WSTACK_PUSH4(s, kptr, vptr, ENC_MAP_PAIR, size)
-                        push_flatmap_task(stack, kptr as u64, vptr as u64, n as u64);
-                    }
-                }
-                arinsal_maps::CheckedMapKind::Hashmap(_) => {
-                    let children =
-                        arinsal_term::MapNodeChildren::new(term).ok_or(EncodeError::BadArg)?;
-                    if children.is_head() {
-                        let len = checked.size();
-                        ep = ep.put_int8(116);
-                        ep =
-                            ep.put_int32(u32::try_from(len).map_err(|_| EncodeError::SystemLimit)?);
-                        if len > 0 && dflags & DFLAG_DETERMINISTIC != 0 {
-                            let pairs = arinsal_maps::term_to_binary_pairs(term)
-                                .map_err(|_| EncodeError::BadArg)?;
-                            cold.get_or_insert_with(Default::default).map_sort =
-                                Some(Box::new(MapSort::new(pairs)));
-                            stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
-                        } else {
-                            push_hashmap_root_tasks(stack, term, ENC_HASHMAP_NODE, Some(ENC_TERM))?;
-                        }
-                    } else {
-                        push_hashmap_root_tasks(stack, term, ENC_HASHMAP_NODE, Some(ENC_TERM))?;
-                    }
-                }
-            }
-        }
-        TagValDef::Pid | TagValDef::ExternalPid => ep = enc_pid(table, term, ep, dflags)?,
-        TagValDef::Port | TagValDef::ExternalPort | TagValDef::Ref | TagValDef::ExternalRef => {
-            let internal = is_internal_identity(term);
-            let local = dflags & DFLAG_LOCAL_EXT != 0;
-            let identity =
-                local_identity(term.identity().ok_or(EncodeError::BadArg)?, internal, local);
-            match identity {
-                Identity::Pid { .. } => unreachable!("pids are written by enc_pid"),
-                Identity::Port { node, creation, id } => {
-                    ep = ep.put_int8(120);
-                    ep = enc_node(table, node, ep, internal, dflags)?;
-                    ep = ep.put_int64(id);
-                    ep = ep.put_int32(local_creation(creation, internal, dflags));
-                }
-                Identity::Ref {
-                    node,
-                    creation,
-                    ids,
-                } => {
-                    // Port of erts/emulator/beam/external.c (enc_term, reference
-                    // case), OTP-29.1.1: the numbers leave the term.
-                    term.save_magic_ref();
-                    ep = ep.put_int8(90);
-                    ep = ep.put_int16(ids.len() as u16);
-                    ep = enc_node(table, node, ep, internal, dflags)?;
-                    ep = ep.put_int32(local_creation(creation, internal, dflags));
-                    for id in ids {
-                        ep = ep.put_int32(id);
-                    }
-                }
-            }
-        }
-        TagValDef::Fun => match fun_view(&term).ok_or(EncodeError::BadArg)? {
-            FunRef::Export { entry } => {
-                ep = ep.put_int8(113);
-                ep = enc_atom(table, entry.module(), ep, dflags)?;
-                ep = enc_atom(table, entry.function(), ep, dflags)?;
-                ep = enc_term_small(i64::from(entry.arity()), ep, dflags);
-            }
-            FunRef::Local { entry, free_vars } => {
-                ep = ep.put_int8(112);
-                stack.push2(ENC_PATCH_FUN_SIZE, ep.word());
-                ep = ep.add(4);
-                ep = ep.put_int8(entry.arity);
-                ep = ep.put(&entry.uniq);
-                ep = ep.put_int32(entry.index);
-                ep = ep.put_int32(free_vars.len() as u32);
-                ep = enc_atom(table, entry.module, ep, dflags)?;
-                ep = enc_term_small(i64::from(entry.old_index), ep, dflags);
-                ep = enc_term_small(i64::from(entry.old_uniq), ep, dflags);
-                ep = enc_pid(
-                    table,
-                    arinsal_term::ptab::erts_init_process_id(),
-                    ep,
-                    dflags,
-                )?;
-                let view = fun_view(&term).ok_or(EncodeError::BadArg)?;
-                for i in (0..view.num_free()).rev() {
-                    push_term_task(stack, ENC_TERM, view.free(i).ok_or(EncodeError::BadArg)?);
-                }
-            }
-        },
-        TagValDef::Record => {
-            // Port of erts/emulator/beam/external.c:4010-4031, OTP-29.1.1.
-            let record = record_view(&term).ok_or(EncodeError::BadArg)?;
-            ep = ep.put_int8(67);
-            ep = ep.put_int32(record.len() as u32);
-            ep = ep.put_int8(u8::from(record.is_exported()));
-            ep = enc_atom(table, record.module(), ep, dflags)?;
-            ep = enc_atom(table, record.name(), ep, dflags)?;
-            for i in 0..record.len() {
-                let sorted = record.sorted_index(i).ok_or(EncodeError::BadArg)?;
-                ep = enc_atom(
-                    table,
-                    record.key(sorted).ok_or(EncodeError::BadArg)?,
-                    ep,
-                    dflags,
-                )?;
-            }
-            for i in (0..record.len()).rev() {
-                let sorted = record.sorted_index(i).ok_or(EncodeError::BadArg)?;
-                push_term_task(
-                    stack,
-                    ENC_TERM,
-                    record.value(sorted).ok_or(EncodeError::BadArg)?,
-                );
-            }
-        }
-        _ => return Err(EncodeError::BadArg),
-    }
-    Ok(ep)
-}
-
 /// `DECLARE_WSTACK` of the encoder passes (`DEF_WSTACK_SIZE`).
 type WStack<'a> = WordStack<'a, DEF_WSTACK_SIZE>;
 
@@ -935,6 +622,8 @@ const fn term_array_op(n: u64) -> u64 {
 
 /// `ERL_ONHEAP_BITS_LIMIT` (erl_bits.h).
 const ERL_ONHEAP_BITS_LIMIT: usize = 64 * 8;
+/// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h).
+const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
 /// Bytes (bits, in `ENC_BIN_COPY`) copied per yield count.
 const TERM_TO_BINARY_MEMCPY_FACTOR: i64 = 8;
 /// `MAX_SYSIOVEC_IOVLEN` (erl_io_queue.h): the largest `iov_len` of one I/O vector element.
@@ -960,18 +649,6 @@ fn signed_val(term: Term) -> i64 {
 #[inline(always)]
 fn atom_val(term: Term) -> Atom {
     Atom((term.word() >> 6) as u32)
-}
-
-/// A budget as the `Sint` yield count of the passes.
-#[inline(always)]
-fn sint_reds(budget: usize) -> i64 {
-    i64::try_from(budget).unwrap_or(i64::MAX)
-}
-
-/// The counts a pass used of `budget` when it left `reds`.
-#[inline(always)]
-fn reds_used(budget: usize, reds: i64) -> usize {
-    sint_reds(budget).saturating_sub(reds) as usize
 }
 
 #[inline(always)]
@@ -1209,7 +886,7 @@ pub enum TtbStep {
     Done(Term, usize),
     /// The context ran out of reductions and must be exported.
     Yield,
-    /// `THE_NON_VALUE` (SYSTEM_LIMIT or an encode error), with the work done.
+    /// `THE_NON_VALUE` (SYSTEM_LIMIT or an encode error), with the reductions to bump.
     Failed(EncodeError, usize),
 }
 
@@ -1220,22 +897,28 @@ impl TtbContext {
     fn cleanup(&mut self) {
         match self.state {
             // `TTBSize`: only `s.sc.wstack` can be saved.
-            TtbState::Size => self.size.work = SavedWordStack::new(),
+            TtbState::Size => self.size.wstack = SavedWordStack::new(),
             // `TTBEncode`, `TTBCompress`: the result binaries.
             TtbState::Encode(_) | TtbState::Compress(_) => {
                 self.release_encode();
             }
         }
-        if self.cold.is_some() {
-            self.cold = None;
+        if self.iov.is_some() {
+            self.iov = None;
         }
+    }
+
+    /// `context->alive == 0`: the result has left the context, which owns nothing more, so the
+    /// stack context is abandoned without a destructor as erts abandons `c_buff`.
+    pub fn is_released(&self) -> bool {
+        matches!(self.state, TtbState::Size) && self.iov.is_none() && self.encode.map_sort.is_none()
     }
 
     /// The `TTBEncode` and `TTBCompress` cases of `ttb_context_destructor`.
     #[inline(never)]
     fn release_encode(&mut self) {
         self.state = TtbState::Size;
-        self.size.work = SavedWordStack::new();
+        self.size.wstack = SavedWordStack::new();
         self.encode.work = SavedWordStack::new();
     }
 }
@@ -1259,7 +942,6 @@ impl TtbContextStorage {
     #[inline(always)]
     pub fn initialize(
         storage: &mut std::mem::MaybeUninit<Self>,
-        term: Term,
         options_term: Option<Term>,
         iovec: bool,
     ) -> Result<&mut Self, EncodeError> {
@@ -1268,9 +950,7 @@ impl TtbContextStorage {
             None => (TERM_TO_BINARY_DFLAGS, 0),
             Some(opts) => parse_t2b_opts(opts)?,
         };
-        Ok(raw::initialize_ttb_storage(
-            storage, term, dflags, level, iovec,
-        ))
+        Ok(raw::initialize_ttb_storage(storage, dflags, level, iovec))
     }
 
     /// The active context in its original stack or exported magic-binary storage.
@@ -1300,94 +980,137 @@ impl TtbContextStorage {
 // Port of erts/emulator/beam/external.c (erts_term_to_binary_int), OTP-29.1.1.
 pub fn erts_term_to_binary_int<H: HeapAlloc>(
     heap: &mut H,
+    term: Term,
     context: &mut TtbContext,
-    chunk: usize,
+    reds: i64,
 ) -> TtbStep {
-    let mut work = 0usize;
-    macro_rules! tri {
-        ($e:expr) => {
-            match $e {
-                Ok(value) => value,
-                Err(error) => return TtbStep::Failed(error, work),
-            }
+    // `Sint reds = ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR; initial_reds = reds;`:
+    // one counter that the passes decrement; the caller bumps what they used.
+    let initial_reds = reds;
+    let mut reds = reds;
+    // `BUMP_REDS(p, (initial_reds - reds) / TERM_TO_BINARY_LOOP_FACTOR)`.
+    macro_rules! used_reds {
+        () => {
+            ((initial_reds - reds) / TERM_TO_BINARY_LOOP_FACTOR as i64) as usize
         };
     }
-    let (binary, bump) = loop {
+    loop {
         match &mut context.state {
             TtbState::Size => {
-                let (sized, size_work) = tri!(context.step_size(chunk.saturating_sub(work)));
-                work += size_work;
-                if !sized {
-                    return TtbStep::Yield;
+                let dflags = context.size.dflags;
+                let size = match encode_size_struct_int(
+                    Some(&mut context.size),
+                    None,
+                    term,
+                    dflags,
+                    reds,
+                    1, // VERSION_MAGIC
+                ) {
+                    Ok(pass) if pass.done => {
+                        reds = pass.reds;
+                        pass.result
+                    }
+                    Ok(_) => return TtbStep::Yield,
+                    Err(error) => return TtbStep::Failed(error, used_reds!()),
+                };
+                // The LOCAL_EXT headers of nested fun encodes come on top of the sized result.
+                let total = size + context.size.local_headers;
+                let level = context.level;
+                let vlen = context.size.vlen;
+                let fragment_size = context.size.fragment_size;
+                let mut fragments = 1;
+                if vlen >= 0 {
+                    let total_size = total + context.size.extra_size;
+                    fragments = (total_size - 1) / fragment_size + 1;
+                } else if size <= ERL_ONHEAP_BINARY_LIMIT {
+                    // Finish in one go, BUMP_REDS(p, 1).
+                    return match erts_term_to_binary_simple(heap, term, total, level, dflags) {
+                        Ok(value) => TtbStep::Done(value, 1),
+                        Err(error) => TtbStep::Failed(error, used_reds!()),
+                    };
                 }
-                if context.finishes_simple() {
-                    // erts_term_to_binary_simple: finish in one go, BUMP_REDS(p, 1).
-                    let value = tri!(context.encode_simple_binary(heap));
-                    return TtbStep::Done(value, 1);
-                }
-                let size = tri!(context.output_size().ok_or(EncodeError::SystemLimit));
                 // erts_bin_nrml_alloc(size): the encode pass writes into orig_bytes.
-                let mut result_bin = RefcBinary::new_uninit(size);
-                if let Some(cold) = context.cold.as_deref_mut()
-                    && let Some(iov) = cold.iov_size.take()
-                {
-                    // `vlen >= 0`: fragments, then the T2B_VEC block for the I/O vector.
-                    let total_size = size + iov.extra_size;
-                    let fragments = (total_size - 1) / usize::MAX + 1;
-                    let vlen = iov.vlen as usize + 3 * fragments;
+                let mut result_bin = RefcBinary::new_uninit(total);
+                // `result_bin->orig_bytes[0] = (byte)VERSION_MAGIC`.
+                Ep::from_word(result_bin.orig_bytes() as u64).put_int8(VERSION_MAGIC);
+                if vlen >= 0 {
+                    let vlen = vlen as usize + 3 * fragments;
                     let sz = dist::erts_ttb_iov_size(true, vlen, fragments);
-                    let data = result_bin
-                        .bytes_mut_unique()
-                        .expect("private result binary")
-                        .as_ptr() as usize;
+                    let data = result_bin.orig_bytes() as usize;
                     // `ctx->cptr = &result_bin->orig_bytes[0]`.
-                    cold.vec = Some(Box::new(T2bVec {
+                    context.iov = Some(Box::new(T2bVec {
                         block: raw::T2bVecBlock::alloc(sz, vlen),
-                        ec: dist::TtbDistEncodeContext::new(0, true, vlen, usize::MAX, data),
-                        lext_vlen: 0,
-                        lext_hash: None,
+                        ec: dist::TtbDistEncodeContext::new(0, true, vlen, fragment_size, data),
                     }));
                 }
-                context.state = TtbState::Encode(Some(result_bin));
+                // Next state immediately, no need to export context.
+                context.state = TtbState::Encode(result_bin);
             }
-            TtbState::Encode(result) => {
-                let mut binary = result.take().expect("TTBEncode owns the result binary");
-                let budget = chunk.saturating_sub(work);
-                let bytes = binary.bytes_mut_unique().expect("private result binary");
-                let (done, encode_work) = tri!(context.step_into(bytes, budget));
-                work += encode_work;
-                if !done {
-                    context.state = TtbState::Encode(Some(binary));
-                    return TtbStep::Yield;
-                }
-                let size = context.encode.written;
-                let tmp = binary.bytes().as_ptr() as usize;
-                binary.realloc(size);
-                let realloc_offset = (binary.bytes().as_ptr() as usize).wrapping_sub(tmp);
+            TtbState::Encode(result_bin) => {
+                let bytes = result_bin.orig_bytes();
+                let data = bytes as usize..bytes as usize + result_bin.len();
+                let bytes = Ep::from_word(bytes as u64);
+                let dflags = context.dflags;
+                let mut ec = EncodeCtx {
+                    ec: &mut context.encode,
+                    iov: context.iov.as_deref_mut().map(|vec| dist::DistIovSink {
+                        ctx: &mut vec.ec,
+                        meta: vec.block.meta(data),
+                        base: bytes,
+                    }),
+                };
+                let endp =
+                    match enc_term_int(Some(&mut ec), None, term, bytes.add(1), dflags, None, reds)
+                    {
+                        Ok(pass) if pass.done => {
+                            reds = pass.reds;
+                            pass.ep
+                        }
+                        Ok(_) => return TtbStep::Yield,
+                        Err(error) => return TtbStep::Failed(error, used_reds!()),
+                    };
+                let real_size = endp.offset_from(bytes);
+                debug_assert!(real_size <= result_bin.len());
+                let tmp = result_bin.bytes().as_ptr() as usize;
+                result_bin.realloc(real_size);
+                let realloc_offset = (result_bin.bytes().as_ptr() as usize).wrapping_sub(tmp);
                 let level = context.level;
-                if let Some(vec) = context.cold.as_deref_mut().and_then(|cold| cold.vec.take()) {
-                    // return_normal with `ctx->iov`.
-                    let bump = work / TERM_TO_BINARY_LOOP_FACTOR;
-                    return TtbStep::Done(
-                        return_normal_iov(heap, *vec, binary, realloc_offset),
-                        bump,
-                    );
+                let bump = used_reds!();
+                if level == 0 || real_size < 6 {
+                    // return_normal: `context->s.ec.result_bin = NULL`.
+                    let TtbState::Encode(result_bin) =
+                        std::mem::replace(&mut context.state, TtbState::Size)
+                    else {
+                        unreachable!("TTBEncode owns the result binary")
+                    };
+                    if let Some(vec) = context.iov.take() {
+                        // `ctx->iov`.
+                        let value = return_normal_iov(heap, *vec, result_bin, realloc_offset);
+                        return TtbStep::Done(value, bump);
+                    }
+                    let bit_len = result_bin.len() * 8;
+                    let value = TermBuilder::new(heap).refc_binary(result_bin, bit_len);
+                    return TtbStep::Done(value, bump);
                 }
-                if level == 0 || size < 6 {
-                    break (binary, work / TERM_TO_BINARY_LOOP_FACTOR);
-                }
+                // Continue with compression...
+                let TtbState::Encode(source) =
+                    std::mem::replace(&mut context.state, TtbState::Size)
+                else {
+                    unreachable!("TTBEncode owns the result binary")
+                };
                 let stream = Compress::new(Compression::new(u32::from(level)), true);
-                let mut destination = RefcBinary::new_uninit(size);
+                let mut destination = RefcBinary::new_uninit(real_size);
                 destination.bytes_mut_unique().expect("private destination")[0] = 131;
                 context.state = TtbState::Compress(TtbCompressContext {
                     stream,
-                    source: binary,
+                    source,
                     destination,
                 });
             }
             TtbState::Compress(compress) => {
-                let encode_reds = work / TERM_TO_BINARY_LOOP_FACTOR;
-                let reds_left = (chunk / TERM_TO_BINARY_LOOP_FACTOR).saturating_sub(encode_reds);
+                let encode_reds = used_reds!();
+                let reds_left = (initial_reds as usize / TERM_TO_BINARY_LOOP_FACTOR)
+                    .saturating_sub(encode_reds);
                 let max = reds_left * TERM_TO_BINARY_COMPRESS_CHUNK / CONTEXT_REDS;
                 let TtbCompressContext {
                     stream,
@@ -1428,31 +1151,31 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                     unreachable!("TTBCompress owns both binaries");
                 };
                 drop(stream);
-                if compressed {
+                context.iov = None;
+                let binary = if compressed {
                     destination.realloc(end);
                     drop(source);
-                    break (destination, bump);
-                }
-                drop(destination);
-                break (source, bump);
+                    destination
+                } else {
+                    drop(destination);
+                    source
+                };
+                let bit_len = binary.len() * 8;
+                let value = TermBuilder::new(heap).refc_binary(binary, bit_len);
+                return TtbStep::Done(value, bump);
             }
         }
-    };
-    let bit_len = binary.len() * 8;
-    let value = TermBuilder::new(heap).refc_binary(binary, bit_len);
-    TtbStep::Done(value, bump)
+    }
 }
 
-/// The `T2B_VEC` state of a `term_to_iovec` encode: the I/O vector block, its encode context
-/// (`s.ec.iov`, `binv`, `termv`, `fragment_eiovs`, `vlen`, `frag_ix`, `cptr`) and the
-/// `LOCAL_EXT` hash over the vector (`lext_vlen`, `lext_state.iov_block`).
+/// The I/O vector of a `term_to_iovec` encode: the `ERTS_ALC_T_T2B_VEC` block and the
+/// `TTBEncodeContext` fields that address it (`iov`, `binv`, `termv`, `fragment_eiovs`, `vlen`,
+/// `frag_ix`, `cptr`).
 // Port of erts/emulator/beam/dist.h (TTBEncodeContext), external.c (erts_ttb_iov_init),
 // OTP-29.1.1.
 struct T2bVec {
     block: raw::T2bVecBlock,
     ec: dist::TtbDistEncodeContext,
-    lext_vlen: usize,
-    lext_hash: Option<IovBlockHashWalk>,
 }
 
 /// The `ctx->iov` branch of `return_normal`: a list with one bitstring per used element,
@@ -1491,29 +1214,103 @@ fn return_normal_iov<H: HeapAlloc>(
     )
 }
 
-/// `TTBSizeContext`: the state of `encode_size_struct_int` across a yield.
-// Port of erts/emulator/beam/external.c (TTBSizeContext), OTP-29.1.1.
-struct TtbSizeContext {
+/// `TTBSizeContext`: the state of `encode_size_struct_int` across a yield, and for
+/// `term_to_iovec` and the dist size pass the I/O vector counts (`vlen >= 0`).
+// Port of erts/emulator/beam/dist.h (TTBSizeContext), OTP-29.1.1.
+pub struct TtbSizeContext {
+    dflags: u64,
+    fragment_size: usize,
+    /// Where the previous referenced binary ended.
+    last_result: usize,
+    /// Bytes of referenced binaries, which are not in the output buffer.
+    extra_size: usize,
+    /// `ctx->result` saved at a yield.
+    result: usize,
+    /// `ctx->obj` saved at a yield; `Some` exactly while the work stack is saved
+    /// (`ctx->wstack.wstart != NULL`).
+    obj: Option<Term>,
     /// The saved work stack (`WSTACK_SAVE`).
-    work: SavedWordStack,
-    /// The object that was about to be sized when the pass yielded.
-    current: Option<Term>,
-    /// Size returned by `encode_size_struct_int` before the encoder's final binary resize.
-    encoded: usize,
-    /// Bytes emitted by `enc_term_int`, including recursively encoded local fun fields.
-    output: usize,
-    /// Whether the size pass has finished.
-    done: bool,
+    wstack: SavedWordStack,
+    /// I/O vector elements; `-1` without an I/O vector.
+    vlen: isize,
+    /// The `LOCAL_EXT` headers of the nested `enc_term` calls of funs, which erts does not size.
+    local_headers: usize,
+}
+
+impl TtbSizeContext {
+    /// `ERTS_INIT_TTBSizeContext(ctx, flags)`.
+    // Port of erts/emulator/beam/dist.h (ERTS_INIT_TTBSizeContext), OTP-29.1.1.
+    #[inline(always)]
+    pub fn new(dflags: u64) -> Self {
+        Self {
+            dflags,
+            fragment_size: usize::MAX,
+            last_result: 0,
+            extra_size: 0,
+            result: 0,
+            obj: None,
+            wstack: SavedWordStack::new(),
+            vlen: -1,
+            local_headers: 0,
+        }
+    }
 }
 
 /// `TTBEncodeContext`: the state of `enc_term_int` across a yield.
-// Port of erts/emulator/beam/external.c (TTBEncodeContext), OTP-29.1.1.
+// Port of erts/emulator/beam/dist.h (TTBEncodeContext), OTP-29.1.1.
 struct TtbEncodeContext {
-    /// The saved work stack (`WSTACK_SAVE`).
+    /// `ctx->wstack`: the saved work stack (`WSTACK_SAVE`); saved exactly while the walk yields.
     work: SavedWordStack,
-    current: Option<Term>,
-    written: usize,
-    direct_started: bool,
+    /// `ctx->obj` saved at a yield; the non-value resumes in the outer loop.
+    obj: Term,
+    /// `ctx->ep` saved at a yield.
+    ep: u64,
+    /// `map_array`, `next_map_element` and `ycf_yield_state` of a deterministic map sort.
+    map_sort: Option<Box<MapSort>>,
+    /// `ctx->continue_make_lext_hash`: the walk is done and the `LOCAL_EXT` hash yielded.
+    continue_make_lext_hash: bool,
+    /// `ctx->lext_hash`: where the 32-bit `LOCAL_EXT` hash goes.
+    lext_hash: u64,
+    /// `ctx->lext_vlen`: the I/O vector element the `LOCAL_EXT` hash starts at.
+    lext_vlen: usize,
+    /// `ctx->lext_state`.
+    lext_state: LextState,
+}
+
+/// `union { ErtsBlockHashState block; ErtsIovBlockHashState iov_block; } lext_state`.
+// Port of erts/emulator/beam/dist.h (TTBEncodeContext.lext_state), OTP-29.1.1.
+enum LextState {
+    /// Not started.
+    Unset,
+    Block(BlockHashWalk),
+    IovBlock(IovBlockHashWalk),
+}
+
+impl TtbEncodeContext {
+    /// `ERTS_INIT_TTBEncodeContext`.
+    // Port of erts/emulator/beam/dist.h (ERTS_INIT_TTBEncodeContext), OTP-29.1.1.
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            work: SavedWordStack::new(),
+            obj: Term::NON_VALUE,
+            ep: 0,
+            map_sort: None,
+            continue_make_lext_hash: false,
+            lext_hash: 0,
+            lext_vlen: 0,
+            lext_state: LextState::Unset,
+        }
+    }
+}
+
+/// The `TTBEncodeContext *ctx` that `enc_term_int` receives: the walk saved across a yield and,
+/// for `term_to_iovec` and the dist encoder, the I/O vector (`ctx->iov`, `ctx->cptr`,
+/// `ctx->vlen`), which erts keeps in the same struct.
+// Port of erts/emulator/beam/dist.h (TTBEncodeContext), OTP-29.1.1.
+pub(crate) struct EncodeCtx<'a, 'b> {
+    ec: &'a mut TtbEncodeContext,
+    iov: Option<dist::DistIovSink<'b>>,
 }
 
 /// `TTBCompressContext`: the zlib stream of the `TTBCompress` state across a yield.
@@ -1529,7 +1326,7 @@ enum TtbState {
     /// `TTBSize`: the walk is sizing the term.
     Size,
     /// `TTBEncode` into `s.ec.result_bin`, a refc binary of the sized length.
-    Encode(Option<RefcBinary>),
+    Encode(RefcBinary),
     /// `TTBCompress`: `s.cc.result_bin` (the plain encoding) and `s.cc.destination_bin`.
     Compress(TtbCompressContext),
 }
@@ -1545,432 +1342,103 @@ pub struct TtbContext {
     level: u8,
     size: TtbSizeContext,
     encode: TtbEncodeContext,
-    iovec: bool,
-    /// State that the plain `term_to_binary` path never touches (`s.cc`, the I/O vector, the
-    /// deterministic map sort and the local hash), out of line so that the context stays small.
-    cold: Option<Box<EncodeCold>>,
+    /// `s.ec.iov`: the I/O vector block of a `term_to_iovec` encode (`ERTS_ALC_T_T2B_VEC`).
+    iov: Option<Box<T2bVec>>,
 }
 
-/// The rarely used parts of an [`TtbContext`]: the owned output buffer of `step`, the iovec
-/// split points, the deterministic map sort, the local-hash walk and the zlib stream.
-#[derive(Default)]
-struct EncodeCold {
-    out: Vec<u8>,
-    map_sort: Option<Box<MapSort>>,
-    local_hash: Option<BlockHashWalk>,
-    /// `s.sc.last_result`, `extra_size`, `vlen` of a `term_to_iovec` size pass (`vlen >= 0`).
-    iov_size: Option<dist::TtbIovSize>,
-    /// The I/O vector of a `term_to_iovec` encode.
-    vec: Option<Box<T2bVec>>,
+/// `erts_term_to_binary_simple`: the whole encoding fits an on-heap binary, so it is encoded
+/// in one go into a binary allocated with the sized length and shrunk to the bytes written.
+// Port of erts/emulator/beam/external.c (erts_term_to_binary_simple), OTP-29.1.1.
+fn erts_term_to_binary_simple<H: HeapAlloc>(
+    heap: &mut H,
+    term: Term,
+    size: usize,
+    level: u8,
+    dflags: u64,
+) -> Result<Term, EncodeError> {
+    if level != 0 {
+        let mut buf = [0u8; 256];
+        let mut tmp;
+        let bytes: &mut [u8] = if buf.len() < size {
+            tmp = vec![0u8; size];
+            &mut tmp
+        } else {
+            &mut buf
+        };
+        let base = Ep::new(bytes, 0);
+        let endp = enc_term(None, term, base, dflags, None)?;
+        let real_size = endp.offset_from(base);
+        assert!(
+            real_size <= size,
+            "erts_term_to_binary_simple: buffer overflow: {} byte(s)",
+            real_size - size
+        );
+        // Don't compress if compression actually increases the size: zlib gets no more out
+        // buffer than the uncompressed format minus the 5 bytes of the COMPRESSED tag.
+        let dest_len = real_size.saturating_sub(5);
+        let (bin, out_bytes) = raw::erts_new_binary_bytes(heap, real_size + 1);
+        out_bytes[0] = VERSION_MAGIC;
+        let mut compressor = Compress::new(Compression::new(u32::from(level)), true);
+        let compressed = out_bytes.get_mut(6..6 + dest_len).is_some_and(|dest| {
+            matches!(
+                compressor.compress(&bytes[..real_size], dest, FlushCompress::Finish),
+                Ok(Status::StreamEnd)
+            )
+        });
+        let final_size = if compressed {
+            out_bytes[1] = COMPRESSED;
+            out_bytes[2..6].copy_from_slice(&(real_size as u32).to_be_bytes());
+            compressor.total_out() as usize + 6
+        } else {
+            out_bytes[1..=real_size].copy_from_slice(&bytes[..real_size]);
+            real_size + 1
+        };
+        return Ok(raw::shrink_binary_term(bin, final_size));
+    }
+    let (bin, bytes) = raw::erts_new_binary(heap, size);
+    let endp = enc_term(None, term, bytes.put_int8(VERSION_MAGIC), dflags, None)?;
+    let real_size = endp.offset_from(bytes);
+    assert!(
+        real_size <= size,
+        "erts_term_to_binary_simple: buffer overflow: {} byte(s)",
+        real_size - size
+    );
+    Ok(raw::shrink_binary_term(bin, real_size))
 }
 
-impl TtbContext {
-    fn cold(&mut self) -> &mut EncodeCold {
-        self.cold.get_or_insert_with(Default::default)
-    }
-
-    /// Empty state used after the source term has been fully encoded.
-    pub fn completed() -> Self {
-        Self {
-            state: TtbState::Size,
-            dflags: TERM_TO_BINARY_DFLAGS,
-            level: 0,
-            size: TtbSizeContext {
-                work: SavedWordStack::new(),
-                current: None,
-                encoded: 0,
-                output: 0,
-                done: true,
-            },
-            encode: TtbEncodeContext {
-                work: SavedWordStack::new(),
-                current: None,
-                written: 0,
-                direct_started: false,
-            },
-            iovec: false,
-            cold: None,
-        }
-    }
-
-    /// Begin encoding a `term_to_binary/1,2` argument vector.
-    #[inline]
-    pub fn new(args: &[Term]) -> Result<Self, EncodeError> {
-        // Port of erts/emulator/beam/external.c (term_to_binary_1, term_to_iovec_1), OTP-29.1.1:
-        // the one-argument BIFs pass the constant TERM_TO_BINARY_DFLAGS; only the two-argument
-        // ones run parse_t2b_opts.
-        let (dflags, level) = match args.get(1) {
-            None => (TERM_TO_BINARY_DFLAGS, 0),
-            Some(list) => parse_t2b_opts(*list)?,
-        };
-        Ok(Self::start(args[0], dflags, level))
-    }
-
-    #[inline(always)]
-    fn start(term: Term, dflags: u64, level: u8) -> Self {
-        let mut encoded_size = 1;
-        if dflags & DFLAG_LOCAL_EXT != 0 {
-            // Port of erts/emulator/beam/external.c:3305 (encode LOCAL_EXT), OTP-29.1.1.
-            encoded_size += 5;
-        }
-        let output_size = encoded_size;
-        Self {
-            state: TtbState::Size,
-            dflags,
-            level,
-            size: TtbSizeContext {
-                work: SavedWordStack::new(),
-                current: Some(term),
-                encoded: encoded_size,
-                output: output_size,
-                done: false,
-            },
-            encode: TtbEncodeContext {
-                work: SavedWordStack::new(),
-                current: Some(term),
-                written: 0,
-                direct_started: false,
-            },
-            iovec: false,
-            cold: None,
-        }
-    }
-
-    /// Size reported by `encode_size_struct_int` after its pass.
-    pub fn encoded_size(&self) -> Option<usize> {
-        self.size.done.then_some(self.size.encoded)
-    }
-
-    /// Number of bytes emitted by `enc_term_int` after the result binary is resized.
-    pub fn output_size(&self) -> Option<usize> {
-        self.size.done.then_some(self.size.output)
-    }
-
-    /// Whether `erts_term_to_binary_simple` finishes the call: an encoding that fits an
-    /// on-heap binary and is not an iovec.
-    // Port of erts/emulator/beam/external.c (TTBSize, simple path), OTP-29.1.1.
-    pub fn finishes_simple(&self) -> bool {
-        !(self.iovec && self.level == 0) && self.size.encoded <= 64
-    }
-
-    /// Advance the size pass used before result allocation.
-    pub fn step_size(&mut self, budget: usize) -> Result<(bool, usize), EncodeError> {
-        self.step_size_acmp(None, None, budget)
-    }
-
-    /// The size pass with the dist atom cache map, which collects the atoms of the term
-    /// (`encode_size_struct_int(ctx, acmp, ...)`).
-    fn step_size_acmp(
-        &mut self,
-        acmp: Option<&dist::ErtsAtomCacheMap>,
-        iov: Option<&mut dist::TtbIovSize>,
-        budget: usize,
-    ) -> Result<(bool, usize), EncodeError> {
-        if self.size.done {
-            return Ok((true, 0));
-        }
-        let iov = match iov {
-            None if self.iovec => {
-                // `s.sc.vlen = iovec ? 0 : -1` of a term_to_iovec size pass.
-                let cold = self.cold.get_or_insert_with(Default::default);
-                Some(cold.iov_size.get_or_insert(dist::TtbIovSize {
-                    last_result: 0,
-                    extra_size: 0,
-                    vlen: 0,
-                }))
-            }
-            iov => iov,
-        };
-        Self::size_walk(&mut self.size, self.dflags, acmp, iov, budget)
-    }
-
-    #[inline(always)]
-    fn size_walk(
-        size: &mut TtbSizeContext,
-        dflags: u64,
-        acmp: Option<&dist::ErtsAtomCacheMap>,
-        mut iov: Option<&mut dist::TtbIovSize>,
-        budget: usize,
-    ) -> Result<(bool, usize), EncodeError> {
-        let pass = encode_size_struct_int(
-            Some(&mut *size),
-            dflags,
-            None,
-            acmp,
-            iov.as_deref_mut(),
-            0,
-            sint_reds(budget),
-        )?;
-        size.done = pass.done;
-        if pass.done
-            && let Some(iov) = iov
-        {
-            // The bytes after the last referenced binary are more elements of the vector.
-            // Port of erts/emulator/beam/external.c (encode_size_struct_int: `if (vlen >= 0)
-            // { csz = result - ctx->last_result; if (csz) vlen += csz/MAX_SYSIOVEC_IOVLEN + 1;
-            // }`), OTP-29.1.1.
-            let csz = size.output - iov.last_result;
-            if csz != 0 {
-                iov.vlen += (csz / MAX_SYSIOVEC_IOVLEN + 1) as isize;
-            }
-        }
-        Ok((pass.done, reds_used(budget, pass.reds)))
-    }
-
-    /// Encode at most `budget` pending terms into the owned byte buffer.
-    pub fn step(&mut self, budget: usize) -> Result<(bool, usize), EncodeError> {
-        let (sized, size_work) = self.step_size(budget)?;
-        if !sized {
-            return Ok((false, budget));
-        }
-        let mut output = std::mem::take(&mut self.cold().out);
-        output.resize(self.size.output, 0);
-        let (done, work) = self.encode_into(&mut output, budget, size_work)?;
-        if done {
-            output.truncate(self.encode.written);
-        }
-        self.cold().out = output;
-        Ok((done, work))
-    }
-
-    /// `enc_term_int(&context->s.ec, NULL, Term, bytes+1, ...)` of the `TTBEncode` state, with
-    /// the version magic and the `LOCAL_EXT` header in front. `output` holds the sized length
-    /// and stays at one address until the pass is done.
-    fn encode_into(
-        &mut self,
-        output: &mut [u8],
-        budget: usize,
-        size_work: usize,
-    ) -> Result<(bool, usize), EncodeError> {
-        let data = output.as_ptr() as usize..output.as_ptr() as usize + output.len();
-        let base = Ep::new(output, 0);
-        // `use_iov = !!ctx->iov`: the I/O vector of a term_to_iovec encode.
-        let mut vec = self.cold.as_deref_mut().and_then(|cold| cold.vec.take());
-        if !self.encode.direct_started {
-            let ep = enc_header(base, self.dflags);
-            self.encode.written = ep.offset_from(base);
-            self.encode.direct_started = true;
-            if self.dflags & DFLAG_LOCAL_EXT != 0
-                && let Some(vec) = vec.as_deref_mut()
-            {
-                vec.ec
-                    .store_in_vec(&mut vec.block.meta(data.clone()), self.encode.written, None);
-                // The current vlen is where the hash starts.
-                vec.lext_vlen = vec.ec.vlen();
-            }
-        }
-        let ep = base.add(self.encode.written);
-        let mut sink = vec.as_deref_mut().map(|vec| dist::DistIovSink {
-            ctx: &mut vec.ec,
-            meta: vec.block.meta(data.clone()),
-        });
-        let pass = enc_term_int(
-            Some(&mut self.encode),
-            None,
-            None,
-            base,
-            ep,
-            self.dflags,
-            sink.as_mut(),
-            None,
-            &mut self.cold,
-            sint_reds(budget) - sint_reds(size_work),
-        )?;
-        self.encode.written = pass.ep.offset_from(base);
-        if pass.done && self.encode.written > self.size.output {
-            return Err(EncodeError::SystemLimit);
-        }
-        if let Some(mut vec) = vec {
-            if pass.done {
-                vec.ec
-                    .store_in_vec(&mut vec.block.meta(data), self.encode.written, None);
-            }
-            self.cold().vec = Some(vec);
-        }
-        Ok((pass.done, reds_used(budget, pass.reds)))
-    }
-
-    /// Encode into the already allocated final binary, retaining the cursor across traps.
-    pub fn step_into(
-        &mut self,
-        output: &mut [u8],
-        budget: usize,
-    ) -> Result<(bool, usize), EncodeError> {
-        let (sized, size_work) = self.step_size(budget)?;
-        if !sized {
-            return Ok((false, budget));
-        }
-        if output.len() != self.size.output {
-            return Err(EncodeError::SystemLimit);
-        }
-        let (mut done, used) = self.encode_into(output, budget, size_work)?;
-        if done
-            && self.dflags & DFLAG_LOCAL_EXT != 0
-            && let Some(vec) = self
-                .cold
-                .as_deref_mut()
-                .and_then(|cold| cold.vec.as_deref_mut())
-        {
-            // Port of erts/emulator/beam/external.c (enc_term_int, use_iov:
-            // erts_iov_block_hash_init over iov[lext_vlen..vlen], continue_make_lext_hash_iov),
-            // OTP-29.1.1.
-            let T2bVec {
-                block,
-                ec,
-                lext_vlen,
-                lext_hash,
-            } = vec;
-            let walk = lext_hash.get_or_insert_with(|| IovBlockHashWalk::local(*lext_vlen));
-            // Do 128 bytes per reduction...
-            let remaining_work = budget.saturating_sub(used);
-            let hash_budget = (remaining_work / 32).saturating_mul(128);
-            let (hash_done, hash_work) = walk.step(block, ec.vlen(), output, hash_budget);
-            let consumed = (hash_work / 128).saturating_mul(32);
-            if let Some(hash) = hash_done {
-                output[2..6].copy_from_slice(&hash.to_be_bytes());
-            } else {
-                done = false;
-            }
-            return Ok((done, used.saturating_add(consumed)));
-        }
-        if done && self.dflags & DFLAG_LOCAL_EXT != 0 {
-            let body = &output[6..self.encode.written];
-            let hash_walk = self
-                .cold()
-                .local_hash
-                .get_or_insert_with(|| BlockHashWalk::local(body.len()));
-            // Do 128 bytes per reduction...
-            let remaining_work = budget.saturating_sub(used);
-            let hash_budget = (remaining_work / 32).saturating_mul(128);
-            let (hash_done, hash_work) = hash_walk.step(body, hash_budget);
-            let consumed = (hash_work / 128).saturating_mul(32);
-            if hash_done {
-                let hash = hash_walk.hash().ok_or(EncodeError::SystemLimit)?;
-                output[2..6].copy_from_slice(&hash.to_be_bytes());
-            } else {
-                done = false;
-            }
-            return Ok((done, used.saturating_add(consumed)));
-        }
-        Ok((done, used))
-    }
-
-    /// Encode a simple result directly into its final binary, using erts' stack buffer only
-    /// for the compression source on the compressed simple path.
-    // Port of erts/emulator/beam/external.c:2250-2319 (`erts_term_to_binary_simple`), OTP-29.1.1.
-    pub fn encode_simple_binary<H: HeapAlloc>(
-        &mut self,
-        heap: &mut H,
-    ) -> Result<Term, EncodeError> {
-        let size = self.output_size().ok_or(EncodeError::SystemLimit)?;
-        if size > 64 || !self.finishes_simple() {
-            return Err(EncodeError::BadArg);
-        }
-        let term = self.encode.current.take().ok_or(EncodeError::SystemLimit)?;
-        let mut builder = TermBuilder::new(heap);
-        if self.level > 0 {
-            let level = self.level;
-            let mut plain = [0; 64];
-            let written = self.encode_simple_into(term, &mut plain[..size])?;
-            let result = builder.binary_from_fn_with_len(size, |destination| {
-                if written >= 6 {
-                    let mut compressor = Compress::new(Compression::new(level as u32), true);
-                    let status = compressor
-                        .compress(
-                            &plain[1..written],
-                            &mut destination[6..],
-                            FlushCompress::Finish,
-                        )
-                        .map_err(|_| arinsal_term::TermError::SystemLimit)?;
-                    let compressed_len = usize::try_from(compressor.total_out())
-                        .map_err(|_| arinsal_term::TermError::SystemLimit)?;
-                    if status == Status::StreamEnd && compressed_len + 6 <= written {
-                        destination[0] = 131;
-                        destination[1] = 80;
-                        destination[2..6].copy_from_slice(&((written - 1) as u32).to_be_bytes());
-                        return Ok(compressed_len + 6);
-                    }
-                }
-                destination[..written].copy_from_slice(&plain[..written]);
-                Ok(written)
-            });
-            return result.map_err(|_| EncodeError::SystemLimit);
-        }
-        let mut encode_error = None;
-        let result = builder.binary_from_fn_with_len(size, |destination| {
-            self.encode_simple_into(term, destination).map_err(|error| {
-                encode_error = Some(error);
-                match error {
-                    EncodeError::BadArg => arinsal_term::TermError::BadArg,
-                    EncodeError::SystemLimit => arinsal_term::TermError::SystemLimit,
-                }
-            })
-        });
-        if let Some(error) = encode_error {
-            return Err(error);
-        }
-        result.map_err(|_| EncodeError::SystemLimit)
-    }
-
-    fn encode_simple_into(&mut self, term: Term, output: &mut [u8]) -> Result<usize, EncodeError> {
-        let base = Ep::new(output, 0);
-        let pass = enc_term_int(
-            None,
-            None,
-            Some(term),
-            base,
-            enc_header(base, self.dflags),
-            self.dflags,
-            None,
-            None,
-            &mut self.cold,
-            i64::MAX,
-        )?;
-        let written = pass.ep.offset_from(base);
-        if !pass.done || written > output.len() {
-            return Err(EncodeError::SystemLimit);
-        }
-        if self.dflags & DFLAG_LOCAL_EXT != 0 {
-            let hash = local_term_hash(&output[6..written]);
-            output[2..6].copy_from_slice(&hash.to_be_bytes());
-        }
-        Ok(written)
-    }
-
-    /// Finish compression and return the serialized byte vector.
-    pub fn finish_binary(self) -> Result<Vec<u8>, EncodeError> {
-        self.finish_binary_buffer().map(SmallVec::into_vec)
-    }
-
-    /// Finish as an inline buffer when the ETF output is small.
-    pub fn finish_binary_buffer(mut self) -> Result<SmallVec<[u8; 64]>, EncodeError> {
-        self.patch_local_hash();
-        if self.level > 0 {
-            return encode_bytes(self.take_out(), self.level).map(SmallVec::from_vec);
-        }
-        Ok(SmallVec::from_vec(self.take_out()))
-    }
-
-    fn take_out(&mut self) -> Vec<u8> {
-        self.cold.take().map(|cold| cold.out).unwrap_or_default()
-    }
-
-    fn patch_local_hash(&mut self) {
-        if self.dflags & DFLAG_LOCAL_EXT != 0 {
-            let out = &mut self.cold().out;
-            let hash = local_term_hash(&out[6..]);
-            out[2..6].copy_from_slice(&hash.to_be_bytes());
-        }
-    }
+/// `enc_term`: `enc_term_int` without a context, which writes the `LOCAL_EXT` header and its
+/// hash over the encoded term in one go.
+// Port of erts/emulator/beam/external.c (enc_term), OTP-29.1.1.
+#[inline(always)]
+fn enc_term(
+    acmp: Option<&dist::ErtsAtomCacheMap>,
+    obj: Term,
+    ep: Ep,
+    dflags: u64,
+    off_heap: Option<&mut usize>,
+) -> Result<Ep, EncodeError> {
+    let pass = enc_term_int(None, acmp, obj, ep, dflags, off_heap, i64::MAX)?;
+    debug_assert!(pass.done);
+    Ok(pass.ep)
 }
 
 /// Encode one term with the default `term_to_binary/1` options without running its BIF body.
 ///
-/// Port of erts/emulator/beam/external.c:3305 (`erts_term_to_binary`), OTP-29.1.1.
+/// Port of erts/emulator/beam/external.c (`erts_encode_ext`, `erts_encode_ext_size`), OTP-29.1.1.
 pub fn encode_term_to_binary(term: Term) -> Result<Vec<u8>, EncodeError> {
-    let mut walk = TtbContext::new(&[term])?;
-    walk.step(usize::MAX)?;
-    walk.finish_binary()
+    let size = erts_encode_ext_size(term)?;
+    let mut out = vec![0u8; size];
+    let base = Ep::new(&mut out, 0);
+    let endp = enc_term(
+        None,
+        term,
+        base.put_int8(VERSION_MAGIC),
+        TERM_TO_BINARY_DFLAGS,
+        None,
+    )?;
+    let written = endp.offset_from(base);
+    out.truncate(written);
+    Ok(out)
 }
 
 // Port of erts/emulator/beam/external.c:3244 (enc_term, local pid/port/ref identity), OTP-29.1.1.
@@ -2065,18 +1533,6 @@ fn encode_pid_size(table: Atoms<'_>, pid: Term, dflags: u64) -> Result<usize, En
     Ok(1 + node_size + 12)
 }
 
-/// `VERSION_MAGIC`, then `LOCAL_EXT` with room for its hash.
-// Port of erts/emulator/beam/external.c (erts_term_to_binary_int, enc_term_int), OTP-29.1.1.
-#[inline(always)]
-fn enc_header(ep: Ep, dflags: u64) -> Ep {
-    let ep = ep.put_int8(131);
-    if dflags & DFLAG_LOCAL_EXT != 0 {
-        ep.put_int8(121).add(4)
-    } else {
-        ep
-    }
-}
-
 // Port of erts/emulator/beam/external.c:2974-3019, 3651, 3686, OTP-29.1.1.
 fn enc_node(
     atoms: Atoms<'_>,
@@ -2088,7 +1544,7 @@ fn enc_node(
     if dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0 && internal {
         Ok(ep.put_int8(106))
     } else {
-        enc_atom(atoms, node, ep, dflags)
+        Ok(enc_atom(atoms, node, ep, dflags))
     }
 }
 
@@ -2101,26 +1557,7 @@ fn local_creation(creation: u32, internal: bool, dflags: u64) -> u32 {
     }
 }
 
-fn encode_bytes(plain: Vec<u8>, level: u8) -> Result<Vec<u8>, EncodeError> {
-    if level > 0 {
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Compression::new(level as u32));
-        z.write_all(&plain[1..])
-            .map_err(|_| EncodeError::SystemLimit)?;
-        let bytes = z.finish().map_err(|_| EncodeError::SystemLimit)?;
-        // Port of erts/emulator/beam/external.c:2276-2300, OTP-29.1.1.
-        if bytes.len() + 5 < plain.len() {
-            let mut compressed = vec![131, 80];
-            compressed.extend_from_slice(&((plain.len() - 1) as u32).to_be_bytes());
-            compressed.extend_from_slice(&bytes);
-            return Ok(compressed);
-        }
-    }
-    Ok(plain)
-}
-
-/// `encode_size_struct_int`: size the term with `r` yield counts, a loop over a frame-local
-/// work stack; on running out of counts only the stack, the pending object and the size so far
-/// are saved into the context. Returns whether the pass finished.
+/// What `encode_size_struct_int` returns: whether it finished, `*reds` and `*res`.
 // Port of erts/emulator/beam/external.c (encode_size_struct_int), OTP-29.1.1.
 struct SizePass {
     done: bool,
@@ -2130,50 +1567,74 @@ struct SizePass {
     result: usize,
 }
 
-#[inline(always)]
+/// `encode_size_struct_int`: size the term with `r` yield counts, a loop over a frame-local
+/// work stack; on running out of counts only the stack, the pending object and the size so far
+/// are saved into the context. Returns whether the pass finished.
+///
+/// One out-of-line function shared by every caller (`erts_encode_ext_size_2`,
+/// `erts_encode_ext_size_ets`, the `term_to_binary` and dist size passes), as the `static`
+/// function of `external.c` that beam.smp keeps out of line: the walker's code and its tag
+/// dispatch do not move with the code of whichever BIF calls it.
+// Port of erts/emulator/beam/external.c (encode_size_struct_int), OTP-29.1.1.
+#[inline(never)]
 fn encode_size_struct_int(
     mut ctx: Option<&mut TtbSizeContext>,
-    dflags: u64,
-    initial_term: Option<Term>,
     acmp: Option<&dist::ErtsAtomCacheMap>,
-    mut iov: Option<&mut dist::TtbIovSize>,
+    mut obj: Term,
+    dflags: u64,
+    reds: i64,
     mut result: usize,
-    mut r: i64,
 ) -> Result<SizePass, EncodeError> {
     let mut default = WStackDefault::new();
     let mut stack = WStack::declare(&mut default);
-    let table = Atoms {
-        table: global_atoms(),
-        acmp,
-    };
-    // The nested LOCAL_EXT headers of funs, which erts does not size.
-    let mut local_headers;
-    let mut obj;
+    let table = Atoms { acmp };
+    macro_rules! add {
+        ($size:expr) => {{
+            result += $size;
+        }};
+    }
+    let mut r = 0;
+    // `int vlen = -1; ... vlen = ctx->vlen;`: a local of the walk, written back to the ctx at
+    // yield and at the end; `vlen < 0` is a size pass without an I/O vector.
+    let mut vlen: isize = -1;
     match ctx.as_deref_mut() {
-        Some(context) => {
-            // Port of erts/emulator/beam/external.c:5593 (encode_size_struct_int), OTP-29.1.1.
-            stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-            stack.restore(&mut context.work);
-            result = context.encoded;
-            local_headers = context.output - context.encoded;
-            obj = context.current.take().unwrap_or(Term::NON_VALUE);
-        }
         None => {
             if dflags & DFLAG_LOCAL_EXT != 0 {
                 result += 5;
             }
-            local_headers = 0;
-            obj = initial_term.unwrap_or(Term::NON_VALUE);
+        }
+        Some(context) => {
+            // Port of erts/emulator/beam/external.c:5593 (encode_size_struct_int), OTP-29.1.1.
+            stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
+            r = reds;
+            vlen = context.vlen;
+            match context.obj.take() {
+                None => {
+                    context.last_result = result;
+                    if dflags & DFLAG_LOCAL_EXT != 0 {
+                        result += 5;
+                        if vlen >= 0 {
+                            vlen += 1;
+                        }
+                    }
+                }
+                Some(saved) => {
+                    // Restore the saved stack.
+                    stack.restore(&mut context.wstack);
+                    result = context.result;
+                    obj = saved;
+                }
+            }
         }
     }
     loop {
         if let Some(context) = ctx.as_deref_mut() {
             r -= 1;
             if r <= 0 {
-                context.current = Some(obj);
-                context.encoded = result;
-                context.output = result + local_headers;
-                stack.save(&mut context.work);
+                context.obj = Some(obj);
+                context.result = result;
+                context.vlen = vlen;
+                stack.save(&mut context.wstack);
                 return Ok(SizePass {
                     done: false,
                     reds: 0,
@@ -2226,12 +1687,18 @@ fn encode_size_struct_int(
                 // Port of erts/emulator/beam/external.c (encode_size_struct_int,
                 // BITSTRING_DEF), OTP-29.1.1.
                 let pinned = erts_pin_bitstring(obj);
-                let PinnedBitstring { size, off_heap, .. } = pinned;
-                let wire_size = size.div_ceil(8);
+                let size = pinned.size;
+                let wire_size = size.wrapping_add(7) >> 3;
                 if wire_size >= u32::MAX as usize {
                     return Err(EncodeError::SystemLimit);
                 }
-                if dflags & DFLAG_ETS_COMPRESSED != 0 && off_heap {
+                // `copy_payload = size <= ERL_ONHEAP_BITS_LIMIT || BIT_OFFSET(offset) != 0 ||
+                // vlen < 0`: only a dist encode (`vlen >= 0`) references a large aligned refc
+                // payload in the I/O vector.
+                let copy_payload =
+                    size <= ERL_ONHEAP_BITS_LIMIT || !pinned.offset.is_multiple_of(8) || vlen < 0;
+                // `(dflags & DFLAG_ETS_COMPRESSED) && (br != NULL)`
+                if pinned.is_off_heap() && dflags & DFLAG_ETS_COMPRESSED != 0 {
                     result += 1 + BIN_REF_BYTES;
                     if raw::ets_bitstring_internal_tag(obj, pinned) == BITSTRING_INTERNAL_REF {
                         result += SUB_BITS_BYTES;
@@ -2239,36 +1706,164 @@ fn encode_size_struct_int(
                 } else {
                     let tail_bits = size % 8;
                     result += if tail_bits == 0 { 1 + 4 } else { 1 + 4 + 1 };
-                    // `copy_payload == 0`: a dist encode (`vlen >= 0`) references a large aligned
-                    // refc payload in the I/O vector.
-                    match iov.as_deref_mut() {
-                        Some(iov)
-                            if off_heap
-                                && size > ERL_ONHEAP_BITS_LIMIT
-                                && raw::refc_payload(obj).is_some() =>
-                        {
-                            let csz = result - iov.last_result;
-                            iov.last_result = result;
-                            // Trailing bits, if any.
-                            result += usize::from(tail_bits != 0);
-                            let size = size / 8;
-                            iov.vlen += (2 + csz / MAX_SYSIOVEC_IOVLEN + size / MAX_SYSIOVEC_IOVLEN)
-                                as isize;
-                            iov.extra_size += size;
-                        }
-                        _ => result += wire_size,
+                    if copy_payload {
+                        result += wire_size;
+                    } else if let Some(context) = ctx.as_deref_mut() {
+                        let csz = result - context.last_result;
+                        context.last_result = result;
+                        // Trailing bits, if any.
+                        result += usize::from(tail_bits != 0);
+                        let size = size / 8;
+                        vlen +=
+                            (2 + csz / MAX_SYSIOVEC_IOVLEN + size / MAX_SYSIOVEC_IOVLEN) as isize;
+                        context.extra_size += size;
                     }
                 }
             }
-            kind => {
-                let (size, headers, next) = size_rare(kind, obj, dflags, &mut stack, table)?;
-                result += size;
-                local_headers += headers;
-                if let Some(next) = next {
-                    obj = next;
+            TagValDef::Map => {
+                let checked = arinsal_maps::checked_map(obj).map_err(|_| EncodeError::BadArg)?;
+                match checked.kind() {
+                    arinsal_maps::CheckedMapKind::Flatmap(_) => {
+                        let size = checked.size();
+                        add!(5);
+                        if size > 0 {
+                            let (kptr, vptr, n) =
+                                raw::flatmap_key_value_ptrs(obj).ok_or(EncodeError::BadArg)?;
+                            debug_assert_eq!(n, size);
+                            // WSTACK_PUSH4(values, TERM_ARRAY_OP(size), keys, TERM_ARRAY_OP(size))
+                            stack.push4(
+                                vptr as u64,
+                                term_array_op(n as u64),
+                                kptr as u64,
+                                term_array_op(n as u64),
+                            );
+                        }
+                    }
+                    arinsal_maps::CheckedMapKind::Hashmap(_) => {
+                        let children =
+                            arinsal_term::MapNodeChildren::new(obj).ok_or(EncodeError::BadArg)?;
+                        if children.is_head() {
+                            add!(5);
+                        }
+                        push_hashmap_root_tasks(&mut stack, obj, HASHMAP_NODE_OP, None)?;
+                    }
+                }
+            }
+            TagValDef::Pid | TagValDef::ExternalPid => add!(encode_pid_size(table, obj, dflags)?),
+            TagValDef::Ref if dflags & DFLAG_ETS_COMPRESSED != 0 && obj.is_magic_ref() => {
+                result += 1 + MAGIC_REF_BYTES;
+            }
+            TagValDef::Port | TagValDef::ExternalPort | TagValDef::Ref | TagValDef::ExternalRef => {
+                // Port of erts/emulator/beam/external.c:5613-5636 (REF_DEF sizing), OTP-29.1.1.
+                let internal = is_internal_identity(obj);
+                let local = dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0;
+                let identity = obj.identity().ok_or(EncodeError::BadArg)?;
+                let identity = local_identity(identity, internal, local);
+                let node_size = if local && internal {
+                    1
+                } else {
+                    atom_size_in(
+                        table,
+                        match identity {
+                            Identity::Pid { node, .. }
+                            | Identity::Port { node, .. }
+                            | Identity::Ref { node, .. } => node,
+                        },
+                        dflags,
+                    )?
+                };
+                let size = match identity {
+                    Identity::Pid { .. } => unreachable!("pids are sized by encode_pid_size"),
+                    Identity::Port { .. } => 1 + node_size + 12,
+                    Identity::Ref { ids, .. } => 1 + 2 + node_size + 4 + 4 * ids.len(),
+                };
+                add!(size);
+            }
+            TagValDef::Fun => {
+                let fun = fun_view(&obj).ok_or(EncodeError::BadArg)?;
+                match &fun {
+                    FunRef::Export { entry } => {
+                        add!(
+                            1 + atom_size_in(table, entry.module(), dflags)?
+                                + atom_size_in(table, entry.function(), dflags)?
+                                + small_size(i64::from(entry.arity()))
+                        );
+                        // Port of external.c EXPORT_EXT: the arity is emitted by a nested enc_term.
+                        if dflags & DFLAG_LOCAL_EXT != 0
+                            && let Some(context) = ctx.as_deref_mut()
+                        {
+                            context.local_headers += 5;
+                        }
+                    }
+                    FunRef::Local { entry, free_vars } => {
+                        add!(
+                            1 + 4
+                                + 1
+                                + 16
+                                + 4
+                                + 4
+                                + atom_size_in(table, entry.module, dflags)?
+                                + small_size(i64::from(entry.old_index))
+                                + small_size(i64::from(entry.old_uniq))
+                        );
+                        // Port of external.c FUN_DEF: old_index and old_uniq use nested enc_term.
+                        if dflags & DFLAG_LOCAL_EXT != 0
+                            && let Some(context) = ctx.as_deref_mut()
+                        {
+                            context.local_headers += 10;
+                        }
+                        // Port of external.c FUN_DEF: `erts_init_process_id` is the creator pid.
+                        result += encode_pid_size(
+                            table,
+                            arinsal_term::ptab::erts_init_process_id(),
+                            dflags,
+                        )?;
+                        // `funp->env`.
+                        let env = free_vars.as_ptr();
+                        let free = free_vars.len();
+                        if free > 1 {
+                            stack.push2(
+                                env.wrapping_add(1) as u64,
+                                term_array_op((free - 1) as u64),
+                            );
+                        }
+                        if free != 0 {
+                            obj = term_at_pointer(env as u64);
+                            continue;
+                        }
+                    }
+                }
+            }
+            TagValDef::Record => {
+                let record = record_view(&obj).ok_or(EncodeError::BadArg)?;
+                let mut size = 1
+                    + 4
+                    + 1
+                    + atom_size_in(table, record.module(), dflags)?
+                    + atom_size_in(table, record.name(), dflags)?;
+                for index in 0..record.len() {
+                    let sorted = record.sorted_index(index).ok_or(EncodeError::BadArg)?;
+                    size = size
+                        .checked_add(atom_size_in(
+                            table,
+                            record.key(sorted).ok_or(EncodeError::BadArg)?,
+                            dflags,
+                        )?)
+                        .ok_or(EncodeError::SystemLimit)?;
+                }
+                add!(size);
+                // `values = instance->values`.
+                let values = raw::record_values(obj);
+                let size = record.len();
+                if size > 1 {
+                    stack.push2(values + 8, term_array_op((size - 1) as u64));
+                }
+                if size != 0 {
+                    obj = term_at_pointer(values);
                     continue;
                 }
             }
+            _ => return Err(EncodeError::BadArg),
         }
         match size_pop(&mut stack)? {
             Some(next) => obj = next,
@@ -2276,8 +1871,14 @@ fn encode_size_struct_int(
         }
     }
     if let Some(context) = ctx {
-        context.encoded = result;
-        context.output = result + local_headers;
+        r = r.max(0);
+        if vlen >= 0 {
+            let csz = result - context.last_result;
+            if csz != 0 {
+                vlen += (csz / MAX_SYSIOVEC_IOVLEN + 1) as isize;
+            }
+            context.vlen = vlen;
+        }
     }
     Ok(SizePass {
         done: true,
@@ -2294,51 +1895,80 @@ struct EncodePass {
     ep: Ep,
 }
 
+/// `enc_term_int`: one out-of-line function shared by every encoder (`erts_term_to_binary_int`
+/// and `_simple`, `erts_encode_ext`, `erts_encode_ext_ets`, the dist encoder), as the `static`
+/// function of `external.c` that beam.smp keeps out of line: its tag dispatch does not move with
+/// the code of whichever caller it would otherwise be inlined into.
 // Port of erts/emulator/beam/external.c (enc_term_int), OTP-29.1.1.
-#[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the explicit inputs of erts enc_term_int visible."
-)]
+#[inline(never)]
 fn enc_term_int(
-    mut ctx: Option<&mut TtbEncodeContext>,
+    mut ctx: Option<&mut EncodeCtx<'_, '_>>,
     acmp: Option<&dist::ErtsAtomCacheMap>,
-    initial_term: Option<Term>,
-    base: Ep,
+    obj: Term,
     mut ep: Ep,
     dflags: u64,
-    mut iov: Option<&mut dist::DistIovSink<'_>>,
     mut off_heap: Option<&mut usize>,
-    cold: &mut Option<Box<EncodeCold>>,
     mut r: i64,
 ) -> Result<EncodePass, EncodeError> {
-    let table = Atoms {
-        table: global_atoms(),
-        acmp,
-    };
-    let use_iov = iov.is_some();
+    let table = Atoms { acmp };
     // The stack, the object and `ep` live in locals so that the output writes cannot alias
     // them; erts keeps them in registers (`DECLARE_WSTACK`, `obj`, `ep`).
     let mut default = WStackDefault::new();
     let mut stack = WStack::declare(&mut default);
-    let obj = match ctx.as_deref_mut() {
-        Some(context) => {
-            // Port of erts/emulator/beam/external.c:3274 (enc_term_int), OTP-29.1.1.
+    let mut term = obj;
+    let mut use_iov = false;
+    // Where the `LOCAL_EXT` hash goes.
+    let mut lext_hash = Ep::from_word(0);
+    // `map_array` of a deterministic map sort.
+    let mut map_sort = None;
+    // `goto continue_make_lext_hash_*`: the walk finished before the hash yielded.
+    let mut continue_make_lext_hash = false;
+    // Port of erts/emulator/beam/external.c (enc_term_int), OTP-29.1.1.
+    'start: {
+        if let Some(context) = ctx.as_deref_mut() {
             stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-            stack.restore(&mut context.work);
-            context.current.take()
+            use_iov = context.iov.is_some();
+            if context.ec.work.is_saved() {
+                // Restore saved stacks and byte pointer.
+                stack.restore(&mut context.ec.work);
+                ep = Ep::from_word(context.ec.ep);
+                term = context.ec.obj;
+                map_sort = context.ec.map_sort.take();
+                lext_hash = Ep::from_word(context.ec.lext_hash);
+                break 'start;
+            }
+            if context.ec.continue_make_lext_hash {
+                lext_hash = Ep::from_word(context.ec.lext_hash);
+                ep = Ep::from_word(context.ec.ep);
+                continue_make_lext_hash = true;
+                break 'start;
+            }
         }
-        None => initial_term,
-    };
-    let mut term = obj.unwrap_or(Term::NON_VALUE);
-    // `if (ctx && --r <= 0)`: save the object and yield.
+        // We only pass here once at the start of the encoding...
+        if dflags & DFLAG_LOCAL_EXT != 0 {
+            ep = ep.put_int8(LOCAL_EXT);
+            lext_hash = ep;
+            ep = ep.add(4); // 32-bit hash
+            if let Some(context) = ctx.as_deref_mut() {
+                context.ec.lext_hash = lext_hash.word();
+                if let Some(sink) = context.iov.as_mut() {
+                    sink.store_in_vec(ep, None);
+                    // Current vlen is now where to start calculating the hash.
+                    context.ec.lext_vlen = sink.ctx.vlen();
+                }
+            }
+        }
+    }
+    // `if (ctx && --r <= 0)`: save the stack, the byte pointer and the object, and yield.
     macro_rules! count_or_yield {
         () => {{
             if let Some(context) = ctx.as_deref_mut() {
                 r -= 1;
                 if r <= 0 {
-                    context.current = (!term.is_non_value()).then_some(term);
-                    stack.save(&mut context.work);
+                    stack.save(&mut context.ec.work);
+                    context.ec.ep = ep.word();
+                    context.ec.obj = term;
+                    context.ec.map_sort = map_sort;
                     return Ok(EncodePass {
                         done: false,
                         reds: 0,
@@ -2348,241 +1978,452 @@ fn enc_term_int(
             }
         }};
     }
-    'walk: loop {
-        // L_jump_start
-        match tag_val_def(term) {
-            TagValDef::Nil => ep = ep.put_int8(106),
-            TagValDef::Atom => ep = enc_atom(table, atom_val(term), ep, dflags)?,
-            TagValDef::Small => ep = enc_small(signed_val(term), ep),
-            TagValDef::Big => {
-                ep =
-                    with_bignum_digits(term, |digits, negative| big_to_bytes(digits, negative, ep))
-                        .ok_or(EncodeError::BadArg)?;
-            }
-            TagValDef::List => {
-                let Some(cons) = Cons::list_val(term) else {
-                    unreachable!("list tag")
-                };
-                let (len, is_string) = external_string_prefix(term, cons);
-                if is_string {
-                    ep = ep.put_int8(107).put_int16(len as u16);
-                    let mut cursor = term;
-                    while let Some(cell) = Cons::list_val(cursor) {
-                        ep = ep.put_int8(signed_val(cell.head()) as u8);
-                        cursor = cell.tail();
-                    }
-                    r -= len as i64;
-                } else {
-                    r -= (len / 2) as i64;
-                    ep = ep.put_int8(108);
-                    // Patch list length when we find end of list.
-                    stack.push2(ep.word(), 1);
-                    ep = ep.add(4);
-                    // goto encode_one_cons
-                    term = encode_one_cons(&mut stack, cons)?;
-                    count_or_yield!();
-                    continue;
+    if !continue_make_lext_hash {
+        'walk: loop {
+            // L_jump_start
+            match tag_val_def(term) {
+                TagValDef::Nil => ep = ep.put_int8(106),
+                TagValDef::Atom => ep = enc_atom(table, atom_val(term), ep, dflags),
+                TagValDef::Small => ep = enc_small(signed_val(term), ep),
+                TagValDef::Big => {
+                    ep = with_bignum_digits(term, |digits, negative| {
+                        big_to_bytes(digits, negative, ep)
+                    })
+                    .ok_or(EncodeError::BadArg)?;
                 }
-            }
-            TagValDef::Tuple => {
-                let tuple = Tuple::try_from(term).map_err(|_| EncodeError::BadArg)?;
-                let arity = tuple.arity();
-                ep = if arity <= 0xff {
-                    ep.put(&[104, arity as u8])
-                } else {
-                    ep.put_int8(105).put_int32(arity as u32)
-                };
-                if let Some(pointer) = tuple.element_pointer(0) {
-                    push_tuple_pointer_task(
-                        &mut stack,
-                        ENC_LAST_ARRAY_ELEMENT + arity as u64 - 1,
-                        pointer,
-                    );
-                }
-            }
-            TagValDef::Float => {
-                let f = float_value(term).ok_or(EncodeError::BadArg)?;
-                ep = if dflags & DFLAG_NEW_FLOATS != 0 {
-                    ep.put_int8(70).put_int64(f.to_bits())
-                } else {
-                    let s = format!("{f:.20e}");
-                    let (mantissa, exponent) = s.split_once('e').unwrap();
-                    let exp: i32 = exponent.parse().unwrap();
-                    let rendered = format!(
-                        "{mantissa}e{}{:02}",
-                        if exp < 0 { '-' } else { '+' },
-                        exp.abs()
-                    );
-                    // Don't leave garbage after the float.
-                    let mut buf = [0; 31];
-                    buf[..rendered.len()].copy_from_slice(rendered.as_bytes());
-                    ep.put_int8(99).put(&buf)
-                };
-            }
-            TagValDef::Bitstring => {
-                let pinned = erts_pin_bitstring(term);
-                if let Some(head) = off_heap.as_deref_mut().filter(|_| pinned.off_heap) {
-                    ep = raw::put_ets_bitstring(ep, term, pinned, head);
-                } else {
-                    let PinnedBitstring {
-                        base: src,
-                        offset,
-                        size,
-                        off_heap: _,
-                    } = pinned;
-                    let tail_bits = size % 8;
-                    let wire_size = size.div_ceil(8);
-                    let copy_payload =
-                        size <= ERL_ONHEAP_BITS_LIMIT || !offset.is_multiple_of(8) || !use_iov;
-                    // `br->val` of a payload the dist I/O vector references.
-                    let referenced = match iov {
-                        Some(_) if !copy_payload => raw::refc_payload(term),
-                        _ => None,
-                    };
-                    let in_vec = referenced.is_some();
-                    if tail_bits == 0 {
-                        ep = ep.put_int8(109).put_int32(wire_size as u32);
-                    } else {
-                        ep = ep
-                            .put_int8(77)
-                            .put_int32(wire_size as u32)
-                            .put_int8(tail_bits as u8);
-                        if !in_vec {
-                            // The unused bits at the end of the binary are cleared; the used ones
-                            // are copied in later.
-                            ep.add(wire_size - 1).put_int8(0);
-                        }
-                    }
-                    if let Some((bin, bin_base)) = referenced {
-                        // Reference the stored data directly; the trailing bits, which the I/O
-                        // vector cannot address, are copied.
-                        let sink = iov.as_deref_mut().ok_or(EncodeError::BadArg)?;
-                        if tail_bits != 0 {
-                            ep.put_int8(0);
-                            ep.copy_binary_to_buffer(0, src, offset + size - tail_bits, tail_bits);
-                        }
-                        sink.store_in_vec(
-                            ep.offset_from(base),
-                            Some((bin, term, bin_base, size / 8)),
-                        );
-                        ep = ep.add(usize::from(tail_bits != 0));
-                    } else {
-                        let data_dst = ep;
-                        ep = ep.add(wire_size);
-                        if ctx.is_some()
-                            && wire_size > r.wrapping_mul(TERM_TO_BINARY_MEMCPY_FACTOR) as usize
-                        {
-                            // WSTACK_PUSH6(s, data_dst, base, 0, offset, ENC_BIN_COPY, size)
-                            stack.push(data_dst.word());
-                            stack.push(src);
-                            stack.push(0);
-                            stack.push(offset as u64);
-                            stack.push2(ENC_BIN_COPY, size as u64);
-                        } else {
-                            data_dst.copy_binary_to_buffer(0, src, offset, size);
-                        }
-                    }
-                }
-            }
-            TagValDef::Ref if dflags & DFLAG_ETS_COMPRESSED != 0 && term.is_magic_ref() => {
-                ep = raw::put_ets_magic_ref(ep, term, off_heap.as_deref_mut().expect("ETS chain"));
-            }
-            // `if (is_non_value(obj)) goto outer_loop;` of a resumed walk.
-            TagValDef::Invalid if term.is_non_value() => {}
-            kind => ep = enc_rare(kind, term, ep, &mut stack, dflags, table, cold)?,
-        }
-        // outer_loop
-        loop {
-            let Some(object_word) = stack.pop() else {
-                break 'walk;
-            };
-            let command = stack.pop_word();
-            match command {
-                ENC_TERM => term = term_from_bits(object_word),
-                ENC_ONE_CONS => {
-                    let Some(cons) = Cons::list_val(term_from_bits(object_word)) else {
+                TagValDef::List => {
+                    let Some(cons) = Cons::list_val(term) else {
                         unreachable!("list tag")
                     };
-                    term = encode_one_cons(&mut stack, cons)?;
+                    let (len, is_string) = external_string_prefix(term, cons);
+                    if is_string {
+                        ep = ep.put_int8(107).put_int16(len as u16);
+                        let mut cursor = term;
+                        while let Some(cell) = Cons::list_val(cursor) {
+                            ep = ep.put_int8(signed_val(cell.head()) as u8);
+                            cursor = cell.tail();
+                        }
+                        r -= len as i64;
+                    } else {
+                        r -= (len / 2) as i64;
+                        ep = ep.put_int8(108);
+                        // Patch list length when we find end of list.
+                        stack.push2(ep.word(), 1);
+                        ep = ep.add(4);
+                        // goto encode_one_cons
+                        term = encode_one_cons(&mut stack, cons)?;
+                        count_or_yield!();
+                        continue;
+                    }
                 }
-                ENC_PATCH_FUN_SIZE => {
-                    let size_p = Ep::from_word(object_word);
-                    let fun_sz = match iov.as_deref() {
-                        Some(iov) => iov.fun_size(base, ep, size_p),
-                        None => ep.offset_from(size_p),
+                TagValDef::Tuple => {
+                    let tuple = Tuple::try_from(term).map_err(|_| EncodeError::BadArg)?;
+                    let arity = tuple.arity();
+                    ep = if arity <= 0xff {
+                        ep.put(&[104, arity as u8])
+                    } else {
+                        ep.put_int8(105).put_int32(arity as u32)
                     };
-                    size_p.put_int32(u32::try_from(fun_sz).map_err(|_| EncodeError::SystemLimit)?);
-                    continue;
+                    if let Some(pointer) = tuple.element_pointer(0) {
+                        push_tuple_pointer_task(
+                            &mut stack,
+                            ENC_LAST_ARRAY_ELEMENT + arity as u64 - 1,
+                            pointer,
+                        );
+                    }
                 }
-                ENC_BIN_COPY => {
-                    let size = object_word as usize;
-                    let src_offset = pop_stack_small(&mut stack);
-                    let dst_offset = pop_stack_small(&mut stack);
-                    let src = stack.pop_word();
-                    let dst = Ep::from_word(stack.pop_word());
-                    let n = r.wrapping_mul(TERM_TO_BINARY_MEMCPY_FACTOR) as usize;
-                    if size > n {
-                        dst.copy_binary_to_buffer(dst_offset, src, src_offset, n);
-                        stack.push(dst.word());
-                        stack.push(src);
-                        stack.push((dst_offset + n) as u64);
-                        stack.push((src_offset + n) as u64);
-                        stack.push2(ENC_BIN_COPY, (size - n) as u64);
+                TagValDef::Float => {
+                    let f = float_value(term).ok_or(EncodeError::BadArg)?;
+                    ep = if dflags & DFLAG_NEW_FLOATS != 0 {
+                        ep.put_int8(70).put_int64(f.to_bits())
+                    } else {
+                        let s = format!("{f:.20e}");
+                        let (mantissa, exponent) = s.split_once('e').unwrap();
+                        let exp: i32 = exponent.parse().unwrap();
+                        let rendered = format!(
+                            "{mantissa}e{}{:02}",
+                            if exp < 0 { '-' } else { '+' },
+                            exp.abs()
+                        );
+                        // Don't leave garbage after the float.
+                        let mut buf = [0; 31];
+                        buf[..rendered.len()].copy_from_slice(rendered.as_bytes());
+                        ep.put_int8(99).put(&buf)
+                    };
+                }
+                TagValDef::Bitstring => {
+                    let pinned = erts_pin_bitstring(term);
+                    if let Some(head) = off_heap.as_deref_mut().filter(|_| pinned.is_off_heap()) {
+                        ep = raw::put_ets_bitstring(ep, term, pinned, head);
+                    } else {
+                        let PinnedBitstring {
+                            base: src,
+                            offset,
+                            size,
+                            ..
+                        } = pinned;
+                        let tail_bits = size % 8;
+                        let wire_size = size.wrapping_add(7) >> 3;
+                        let copy_payload =
+                            size <= ERL_ONHEAP_BITS_LIMIT || !offset.is_multiple_of(8) || !use_iov;
+                        // Port of erts/emulator/beam/external.c (enc_term_int, BITSTRING_DEF:
+                        // `switch (encoding)` then `if (copy_payload) ... else if (use_iov)`),
+                        // OTP-29.1.1.
+                        if tail_bits == 0 {
+                            ep = ep.put_int8(109).put_int32(wire_size as u32);
+                        } else {
+                            ep = ep
+                                .put_int8(77)
+                                .put_int32(wire_size as u32)
+                                .put_int8(tail_bits as u8);
+                            if copy_payload {
+                                // The unused bits at the end of the binary are cleared; the used
+                                // ones are copied in later.
+                                ep.add(wire_size - 1).put_int8(0);
+                            } else {
+                                // The trailing bits, which the I/O vector cannot address, are
+                                // copied here.
+                                ep.put_int8(0);
+                                ep.copy_binary_to_buffer(
+                                    0,
+                                    src,
+                                    offset + size - tail_bits,
+                                    tail_bits,
+                                );
+                            }
+                        }
+                        if copy_payload {
+                            let data_dst = ep;
+                            ep = ep.add(wire_size);
+                            if ctx.is_some()
+                                && wire_size > r.wrapping_mul(TERM_TO_BINARY_MEMCPY_FACTOR) as usize
+                            {
+                                // WSTACK_PUSH6(s, data_dst, base, 0, offset, ENC_BIN_COPY, size)
+                                stack.push(data_dst.word());
+                                stack.push(src);
+                                stack.push(0);
+                                stack.push(offset as u64);
+                                stack.push2(ENC_BIN_COPY, size as u64);
+                            } else {
+                                data_dst.copy_binary_to_buffer(0, src, offset, size);
+                            }
+                        } else {
+                            // `use_iov`: reference the stored data (`br->val`) directly.
+                            let (bin, bin_base) =
+                                raw::refc_payload(term).ok_or(EncodeError::BadArg)?;
+                            let sink = ctx
+                                .as_deref_mut()
+                                .and_then(|context| context.iov.as_mut())
+                                .ok_or(EncodeError::BadArg)?;
+                            sink.store_in_vec(ep, Some((bin, term, bin_base, size / 8)));
+                            ep = ep.add(usize::from(tail_bits != 0));
+                        }
+                    }
+                }
+                TagValDef::Ref if dflags & DFLAG_ETS_COMPRESSED != 0 && term.is_magic_ref() => {
+                    ep = raw::put_ets_magic_ref(
+                        ep,
+                        term,
+                        off_heap.as_deref_mut().expect("ETS chain"),
+                    );
+                }
+                // `if (is_non_value(obj)) goto outer_loop;` of a resumed walk.
+                TagValDef::Invalid if term.is_non_value() => {}
+                TagValDef::Map => {
+                    let checked =
+                        arinsal_maps::checked_map(term).map_err(|_| EncodeError::BadArg)?;
+                    match checked.kind() {
+                        arinsal_maps::CheckedMapKind::Flatmap(_) => {
+                            let len = checked.size();
+                            ep = ep.put_int8(116);
+                            ep = ep.put_int32(
+                                u32::try_from(len).map_err(|_| EncodeError::SystemLimit)?,
+                            );
+                            if len > 0 && dflags & DFLAG_DETERMINISTIC != 0 {
+                                let pairs = arinsal_maps::term_to_binary_pairs(term)
+                                    .map_err(|_| EncodeError::BadArg)?;
+                                map_sort = Some(Box::new(MapSort::new(pairs)));
+                                stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
+                            } else if len > 0 {
+                                let (kptr, vptr, n) =
+                                    raw::flatmap_key_value_ptrs(term).ok_or(EncodeError::BadArg)?;
+                                debug_assert_eq!(n, len);
+                                // WSTACK_PUSH4(s, kptr, vptr, ENC_MAP_PAIR, size)
+                                push_flatmap_task(&mut stack, kptr as u64, vptr as u64, n as u64);
+                            }
+                        }
+                        arinsal_maps::CheckedMapKind::Hashmap(_) => {
+                            let children = arinsal_term::MapNodeChildren::new(term)
+                                .ok_or(EncodeError::BadArg)?;
+                            if children.is_head() {
+                                let len = checked.size();
+                                ep = ep.put_int8(116);
+                                ep = ep.put_int32(
+                                    u32::try_from(len).map_err(|_| EncodeError::SystemLimit)?,
+                                );
+                                if len > 0 && dflags & DFLAG_DETERMINISTIC != 0 {
+                                    let pairs = arinsal_maps::term_to_binary_pairs(term)
+                                        .map_err(|_| EncodeError::BadArg)?;
+                                    map_sort = Some(Box::new(MapSort::new(pairs)));
+                                    stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
+                                } else {
+                                    push_hashmap_root_tasks(
+                                        &mut stack,
+                                        term,
+                                        ENC_HASHMAP_NODE,
+                                        Some(ENC_TERM),
+                                    )?;
+                                }
+                            } else {
+                                push_hashmap_root_tasks(
+                                    &mut stack,
+                                    term,
+                                    ENC_HASHMAP_NODE,
+                                    Some(ENC_TERM),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                TagValDef::Pid | TagValDef::ExternalPid => ep = enc_pid(table, term, ep, dflags)?,
+                TagValDef::Port
+                | TagValDef::ExternalPort
+                | TagValDef::Ref
+                | TagValDef::ExternalRef => {
+                    let internal = is_internal_identity(term);
+                    let local = dflags & DFLAG_LOCAL_EXT != 0;
+                    let identity = local_identity(
+                        term.identity().ok_or(EncodeError::BadArg)?,
+                        internal,
+                        local,
+                    );
+                    match identity {
+                        Identity::Pid { .. } => unreachable!("pids are written by enc_pid"),
+                        Identity::Port { node, creation, id } => {
+                            ep = ep.put_int8(120);
+                            ep = enc_node(table, node, ep, internal, dflags)?;
+                            ep = ep.put_int64(id);
+                            ep = ep.put_int32(local_creation(creation, internal, dflags));
+                        }
+                        Identity::Ref {
+                            node,
+                            creation,
+                            ids,
+                        } => {
+                            // Port of erts/emulator/beam/external.c (enc_term, reference
+                            // case), OTP-29.1.1: the numbers leave the term.
+                            term.save_magic_ref();
+                            ep = ep.put_int8(90);
+                            ep = ep.put_int16(ids.len() as u16);
+                            ep = enc_node(table, node, ep, internal, dflags)?;
+                            ep = ep.put_int32(local_creation(creation, internal, dflags));
+                            for id in ids {
+                                ep = ep.put_int32(id);
+                            }
+                        }
+                    }
+                }
+                TagValDef::Fun => match fun_view(&term).ok_or(EncodeError::BadArg)? {
+                    FunRef::Export { entry } => {
+                        ep = ep.put_int8(113);
+                        ep = enc_atom(table, entry.module(), ep, dflags);
+                        ep = enc_atom(table, entry.function(), ep, dflags);
+                        ep = enc_term_small(i64::from(entry.arity()), ep, dflags);
+                    }
+                    FunRef::Local { entry, free_vars } => {
+                        ep = ep.put_int8(112);
+                        stack.push2(ENC_PATCH_FUN_SIZE, ep.word());
+                        ep = ep.add(4);
+                        ep = ep.put_int8(entry.arity);
+                        ep = ep.put(&entry.uniq);
+                        ep = ep.put_int32(entry.index);
+                        ep = ep.put_int32(free_vars.len() as u32);
+                        ep = enc_atom(table, entry.module, ep, dflags);
+                        ep = enc_term_small(i64::from(entry.old_index), ep, dflags);
+                        ep = enc_term_small(i64::from(entry.old_uniq), ep, dflags);
+                        ep = enc_pid(
+                            table,
+                            arinsal_term::ptab::erts_init_process_id(),
+                            ep,
+                            dflags,
+                        )?;
+                        let view = fun_view(&term).ok_or(EncodeError::BadArg)?;
+                        for i in (0..view.num_free()).rev() {
+                            push_term_task(
+                                &mut stack,
+                                ENC_TERM,
+                                view.free(i).ok_or(EncodeError::BadArg)?,
+                            );
+                        }
+                    }
+                },
+                TagValDef::Record => {
+                    // Port of erts/emulator/beam/external.c:4010-4031, OTP-29.1.1.
+                    let record = record_view(&term).ok_or(EncodeError::BadArg)?;
+                    ep = ep.put_int8(67);
+                    ep = ep.put_int32(record.len() as u32);
+                    ep = ep.put_int8(u8::from(record.is_exported()));
+                    ep = enc_atom(table, record.module(), ep, dflags);
+                    ep = enc_atom(table, record.name(), ep, dflags);
+                    for i in 0..record.len() {
+                        let sorted = record.sorted_index(i).ok_or(EncodeError::BadArg)?;
+                        ep = enc_atom(
+                            table,
+                            record.key(sorted).ok_or(EncodeError::BadArg)?,
+                            ep,
+                            dflags,
+                        );
+                    }
+                    for i in (0..record.len()).rev() {
+                        let sorted = record.sorted_index(i).ok_or(EncodeError::BadArg)?;
+                        push_term_task(
+                            &mut stack,
+                            ENC_TERM,
+                            record.value(sorted).ok_or(EncodeError::BadArg)?,
+                        );
+                    }
+                }
+                _ => return Err(EncodeError::BadArg),
+            }
+            // outer_loop
+            loop {
+                let Some(object_word) = stack.pop() else {
+                    break 'walk;
+                };
+                let command = stack.pop_word();
+                match command {
+                    ENC_TERM => term = term_from_bits(object_word),
+                    ENC_ONE_CONS => {
+                        let Some(cons) = Cons::list_val(term_from_bits(object_word)) else {
+                            unreachable!("list tag")
+                        };
+                        term = encode_one_cons(&mut stack, cons)?;
+                    }
+                    ENC_PATCH_FUN_SIZE => {
+                        let size_p = Ep::from_word(object_word);
+                        let fun_sz = match ctx.as_deref().and_then(|context| context.iov.as_ref()) {
+                            Some(iov) => iov.fun_size(ep, size_p),
+                            None => ep.offset_from(size_p),
+                        };
+                        size_p.put_int32(
+                            u32::try_from(fun_sz).map_err(|_| EncodeError::SystemLimit)?,
+                        );
+                        continue;
+                    }
+                    ENC_BIN_COPY => {
+                        let size = object_word as usize;
+                        let src_offset = pop_stack_small(&mut stack);
+                        let dst_offset = pop_stack_small(&mut stack);
+                        let src = stack.pop_word();
+                        let dst = Ep::from_word(stack.pop_word());
+                        let n = r.wrapping_mul(TERM_TO_BINARY_MEMCPY_FACTOR) as usize;
+                        if size > n {
+                            dst.copy_binary_to_buffer(dst_offset, src, src_offset, n);
+                            stack.push(dst.word());
+                            stack.push(src);
+                            stack.push((dst_offset + n) as u64);
+                            stack.push((src_offset + n) as u64);
+                            stack.push2(ENC_BIN_COPY, (size - n) as u64);
+                            term = Term::NON_VALUE;
+                            r = 0; // yield
+                        } else {
+                            dst.copy_binary_to_buffer(dst_offset, src, src_offset, size);
+                            r -= size as i64 / TERM_TO_BINARY_MEMCPY_FACTOR;
+                            continue;
+                        }
+                    }
+                    ENC_MAP_PAIR => {
+                        let pairs_left = object_word - 1;
+                        let vptr = stack.pop_word();
+                        let kptr = stack.pop_word();
+                        term = term_at_pointer(kptr);
+                        let value = term_at_pointer(vptr);
+                        if pairs_left > 0 {
+                            push_flatmap_task(&mut stack, kptr + 8, vptr + 8, pairs_left);
+                        }
+                        push_term_task(&mut stack, ENC_TERM, value);
+                    }
+                    ENC_HASHMAP_NODE => {
+                        let node = term_from_bits(object_word);
+                        term = push_hashmap_node_tasks(
+                            &mut stack,
+                            node,
+                            Some(ENC_HASHMAP_NODE),
+                            Some(ENC_TERM),
+                        )?;
+                    }
+                    ENC_START_SORTING_MAP => {
+                        let mut sorting = map_sort.take().ok_or(EncodeError::BadArg)?;
+                        r -= sorting.step(r.max(1) as usize) as i64;
+                        if sorting.is_done() {
+                            push_sorted_map_tasks(&mut stack, (*sorting).finish());
+                            continue;
+                        }
+                        map_sort = Some(sorting);
+                        stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
                         term = Term::NON_VALUE;
                         r = 0; // yield
-                    } else {
-                        dst.copy_binary_to_buffer(dst_offset, src, src_offset, size);
-                        r -= size as i64 / TERM_TO_BINARY_MEMCPY_FACTOR;
-                        continue;
+                    }
+                    ENC_LAST_ARRAY_ELEMENT => term = term_at_pointer(object_word),
+                    command => {
+                        // ENC_LAST_ARRAY_ELEMENT+1 and upwards
+                        debug_assert!(command > ENC_LAST_ARRAY_ELEMENT);
+                        term = term_at_pointer(object_word);
+                        push_tuple_pointer_task(&mut stack, command - 1, object_word + 8);
                     }
                 }
-                ENC_MAP_PAIR => {
-                    let pairs_left = object_word - 1;
-                    let vptr = stack.pop_word();
-                    let kptr = stack.pop_word();
-                    term = term_at_pointer(kptr);
-                    let value = term_at_pointer(vptr);
-                    if pairs_left > 0 {
-                        push_flatmap_task(&mut stack, kptr + 8, vptr + 8, pairs_left);
-                    }
-                    push_term_task(&mut stack, ENC_TERM, value);
-                }
-                ENC_HASHMAP_NODE => {
-                    let node = term_from_bits(object_word);
-                    term = push_hashmap_node_tasks(
-                        &mut stack,
-                        node,
-                        Some(ENC_HASHMAP_NODE),
-                        Some(ENC_TERM),
-                    )?;
-                }
-                ENC_START_SORTING_MAP => {
-                    let mut sorting = cold
-                        .get_or_insert_with(Default::default)
-                        .map_sort
-                        .take()
-                        .ok_or(EncodeError::BadArg)?;
-                    r -= sorting.step(r.max(1) as usize) as i64;
-                    if sorting.is_done() {
-                        push_sorted_map_tasks(&mut stack, (*sorting).finish());
-                        continue;
-                    }
-                    cold.get_or_insert_with(Default::default).map_sort = Some(sorting);
-                    stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
-                    term = Term::NON_VALUE;
-                    r = 0; // yield
-                }
-                ENC_LAST_ARRAY_ELEMENT => term = term_at_pointer(object_word),
-                command => {
-                    // ENC_LAST_ARRAY_ELEMENT+1 and upwards
-                    debug_assert!(command > ENC_LAST_ARRAY_ELEMENT);
-                    term = term_at_pointer(object_word);
-                    push_tuple_pointer_task(&mut stack, command - 1, object_word + 8);
-                }
+                break;
             }
-            break;
+            count_or_yield!();
         }
-        count_or_yield!();
+    }
+    if !continue_make_lext_hash
+        && let Some(sink) = ctx.as_deref_mut().and_then(|context| context.iov.as_mut())
+    {
+        sink.store_in_vec(ep, None);
+    }
+    if dflags & DFLAG_LOCAL_EXT != 0 {
+        let Some(context) = ctx else {
+            // Do it all at once...
+            raw::put_local_ext_hash(lext_hash, ep);
+            return Ok(EncodePass {
+                done: true,
+                reds: r,
+                ep,
+            });
+        };
+        let start = lext_hash.add(4); // 32 bit hash value
+        if !continue_make_lext_hash {
+            context.ec.lext_state = match context.iov.as_ref() {
+                Some(_) => LextState::IovBlock(IovBlockHashWalk::local(context.ec.lext_vlen)),
+                None => LextState::Block(BlockHashWalk::local(ep.offset_from(start))),
+            };
+        }
+        // Do 128 bytes per reduction...
+        let chunk_len = (r as usize).wrapping_mul(128);
+        let (hash, chunk_len) = match &mut context.ec.lext_state {
+            LextState::IovBlock(state) => {
+                let sink = context.iov.as_ref().ok_or(EncodeError::BadArg)?;
+                state.step(&sink.meta, sink.ctx.vlen(), chunk_len)
+            }
+            LextState::Block(state) => {
+                let (done, chunk_len) = state.step(start.bytes(ep.offset_from(start)), chunk_len);
+                (done.then(|| state.hash()).flatten(), chunk_len)
+            }
+            LextState::Unset => unreachable!("lext_state initialized above"),
+        };
+        let Some(hash) = hash else {
+            // Yield; more work calculating hash...
+            context.ec.ep = ep.word();
+            context.ec.continue_make_lext_hash = true;
+            return Ok(EncodePass {
+                done: false,
+                reds: 0,
+                ep,
+            });
+        };
+        r -= (chunk_len / 128) as i64;
+        lext_hash.put_int32(hash);
     }
     Ok(EncodePass {
         done: true,
@@ -2597,10 +2438,10 @@ mod map_sort_tests {
     fn reports_encode_walk_layout() {
         use super::*;
         eprintln!(
-            "TtbContext={} WStack={} EncodeCold={} BlockHashWalk={} Compress={} out={} work={}",
+            "TtbContext={} WStack={} TtbEncodeContext={} BlockHashWalk={} Compress={} out={} work={}",
             std::mem::size_of::<TtbContext>(),
             std::mem::size_of::<WordStack<'_>>(),
-            std::mem::size_of::<EncodeCold>(),
+            std::mem::size_of::<TtbEncodeContext>(),
             std::mem::size_of::<BlockHashWalk>(),
             std::mem::size_of::<Option<Compress>>(),
             std::mem::size_of::<Vec<u8>>(),

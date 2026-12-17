@@ -5,7 +5,11 @@
 //! resumes from: the key of the last object visited, the count and the results so far.
 
 use super::*;
-use match_spec::{MatchProgram, TreeKeys, cmp_partly_bound};
+use match_spec::{
+    MatchProgram, cmp_partly_bound, cons, db_match_keeps_key, has_map, is_fully_bound,
+    is_match_variable, match_spec_clause, match_spec_clause_count, match_spec_term_array,
+    partly_bound_can_match_greater, partly_bound_can_match_lesser,
+};
 
 /// Objects one traversal cycle visits before the call traps.
 // Port of the `sc.max = 1000` in db_select_tree_common, db_select_continue_tree_common and
@@ -59,6 +63,82 @@ pub enum ScanPosition {
     Slot(usize),
     /// The key of the last object an ordered table traversal visited.
     After(SavedKey),
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c:229 (ms_key_boundness, mp_info), OTP-29.1.1.
+#[derive(Clone, Copy)]
+enum TreeKeys {
+    Impossible,
+    Unbound,
+    Partial { least: Term, most: Term },
+    Bound(Term),
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c:2756 (analyze_pattern), OTP-29.1.1.
+fn analyze_pattern(
+    keypos: usize,
+    mut pattern: Term,
+    validate_key: bool,
+) -> Result<(MatchProgram, TreeKeys), EtsError> {
+    const UNBOUND: u8 = 0;
+    const PARTIAL: u8 = 1;
+    const BOUND: u8 = 2;
+    const IMPOSSIBLE: u8 = 3;
+    let count = match_spec_clause_count(pattern)?;
+    let mut stack = [Term::NIL; 30];
+    let mut allocated;
+    let words = if count > 10 {
+        allocated = arinsal_alloc::typed::AllocBlock::new(
+            arinsal_alloc::typed::ErtsAlcType::DB_TMP,
+            count * 3,
+        );
+        match_spec_term_array(&mut allocated, count * 3)
+    } else {
+        &mut stack[..count * 3]
+    };
+    let (matches, words) = words.split_at_mut(count);
+    let (guards, bodies) = words.split_at_mut(count);
+    let mut boundness = IMPOSSIBLE;
+    let mut least = None;
+    let mut most = None;
+    for i in 0..count {
+        let (clause, tail) = cons(pattern).unwrap();
+        let [head, guard, body] = match_spec_clause(clause)?;
+        matches[i] = head;
+        guards[i] = guard;
+        bodies[i] = body;
+        pattern = tail;
+        if validate_key && !db_match_keeps_key(keypos, head, body) {
+            return Err(EtsError::BadArg);
+        }
+        let (kind, key) = if is_match_variable(head) {
+            (UNBOUND, None)
+        } else {
+            match key_of(head, keypos) {
+                Err(_) => (IMPOSSIBLE, None),
+                Ok(key) if is_fully_bound(key) => (BOUND, Some(key)),
+                Ok(key) if !is_match_variable(key) && !has_map(key) => (PARTIAL, Some(key)),
+                Ok(_) => (UNBOUND, None),
+            }
+        };
+        if let Some(key) = key {
+            if least.is_none_or(|term| partly_bound_can_match_lesser(key, term)) {
+                least = Some(key);
+            }
+            if most.is_none_or(|term| partly_bound_can_match_greater(key, term)) {
+                most = Some(key);
+            }
+        }
+        boundness = boundness.min(kind);
+    }
+    let keys = match (boundness, least, most) {
+        (IMPOSSIBLE, ..) => TreeKeys::Impossible,
+        (BOUND, Some(least), Some(most)) if cmp(least, most) == 0 => TreeKeys::Bound(least),
+        (BOUND | PARTIAL, Some(least), Some(most)) => TreeKeys::Partial { least, most },
+        _ => TreeKeys::Unbound,
+    };
+    let program = MatchProgram::db_match_compile(matches, guards, bodies)?;
+    Ok((program, keys))
 }
 
 impl TreeKeys {
@@ -144,7 +224,7 @@ impl TableWriteGuard<'_> {
         c_p: &mut crate::CP<'_>,
         matcher: &MatchProgram,
         operation: SelectModify,
-        continuation: Option<(Term, Term)>,
+        scan: (TreeKeys, Option<(Term, Term)>),
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
         let tb = self.db_table();
         let counters = &self.common().counters;
@@ -154,13 +234,7 @@ impl TableWriteGuard<'_> {
             (None, Some(&*self.catree_mut()))
         };
         TableReadGuard::db_select_modify_tree_common(
-            c_p,
-            roots,
-            counters,
-            tb,
-            matcher,
-            operation,
-            continuation,
+            c_p, roots, counters, tb, matcher, operation, scan,
         )
     }
 }
@@ -174,7 +248,7 @@ impl TableReadGuard<'_> {
         c_p: &mut crate::CP<'_>,
         matcher: &MatchProgram,
         operation: SelectModify,
-        continuation: Option<(Term, Term)>,
+        scan: (TreeKeys, Option<(Term, Term)>),
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
         Self::db_select_modify_tree_common(
             c_p,
@@ -183,7 +257,7 @@ impl TableReadGuard<'_> {
             self.db_table(),
             matcher,
             operation,
-            continuation,
+            scan,
         )
     }
 
@@ -196,21 +270,10 @@ impl TableReadGuard<'_> {
         tb: &DbTable,
         program: &MatchProgram,
         operation: SelectModify,
-        continuation: Option<(Term, Term)>,
+        (keys, continuation): (TreeKeys, Option<(Term, Term)>),
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
-        if continuation.is_none()
-            && operation == SelectModify::Replace
-            && !program.keeps_key(tb.keypos())
-        {
-            return Err(EtsError::BadArg);
-        }
         let keypos = tb.keypos();
         let compressed = tb.is_compressed();
-        let keys = if continuation.is_some() {
-            TreeKeys::Unbound
-        } else {
-            program.tree_keys(keypos)
-        };
         let (after, end_condition) = match continuation {
             Some((key, end)) => (Some(key), end),
             None => (None, keys.end_condition(true)),
@@ -222,12 +285,11 @@ impl TableReadGuard<'_> {
             TreeKeys::Bound(key) => Some(key),
             _ => None,
         };
-        let mut runner = program.runner(Some(c_p.process()));
-        let self_ = c_p.process().id();
+        let self_ = c_p.proc_ptr();
         let true_atom = Term::atom(global_true());
         let mut evaluate = |object: &StoredTerm| {
-            object.with_term_for_filter(keypos, crate::db::TREE_DBTERM_OFFSET, |term, _| {
-                runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
+            object.with_term_for_filter(keypos, crate::db::TREE_DBTERM_OFFSET, |term| {
+                program.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
                     Ok(match (operation, result) {
                         (SelectModify::Delete, Some(result)) if result == true_atom => {
                             catree::SelectModifyAction::Delete
@@ -285,18 +347,13 @@ impl TableReadGuard<'_> {
     // doit_select, doit_select_count and doit_select_chunk, OTP-29.1.1.
     fn tree_scan(
         &self,
-        program: &MatchProgram,
+        keys: TreeKeys,
         backwards: bool,
         after: Option<Term>,
         budget: isize,
         mut visit: impl FnMut(&StoredTerm) -> Result<bool, EtsError>,
     ) -> Result<TreeScanEnd, EtsError> {
         let keypos = self.keypos();
-        let keys = if after.is_some() {
-            TreeKeys::Unbound
-        } else {
-            program.tree_keys(keypos)
-        };
         let end_condition = keys.end_condition(backwards);
         let mut end = TreeScanEnd {
             iterations_left: budget,
@@ -365,36 +422,26 @@ impl TableReadGuard<'_> {
         c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
         backwards: bool,
-        after: Option<Term>,
+        (keys, after): (TreeKeys, Option<Term>),
         (chunk_size, mut got, mut accum): (usize, usize, Term),
     ) -> Result<(TreeScanEnd, Term, usize), EtsError> {
-        let mut runner = program.runner(Some(c_p.process()));
-        let end = self.tree_scan(
-            program,
-            backwards,
-            after,
-            TREE_SELECT_ITERATIONS,
-            |object| {
-                object.with_term_for_filter(
-                    self.keypos(),
-                    crate::db::TREE_DBTERM_OFFSET,
-                    |term, stored| {
-                        if let Some(result) =
-                            runner.run_with_context_sized(c_p, term, stored, &[])?
-                        {
-                            accum = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(
-                                c_p.heap_mut(),
-                            ))
-                            .cons(result, accum);
-                            if chunk_size != 0 {
-                                got += 1;
-                            }
-                        }
-                        Ok(chunk_size != 0 && got == chunk_size)
-                    },
-                )
-            },
-        )?;
+        let end = self.tree_scan(keys, backwards, after, TREE_SELECT_ITERATIONS, |object| {
+            object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term| {
+                let result = program.db_match_dbterm_uncompressed(
+                    c_p.proc_ptr(),
+                    term,
+                    match_spec::ERTS_PAM_COPY_RESULT,
+                );
+                if !result.is_non_value() {
+                    accum = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
+                        .cons(result, accum);
+                    if chunk_size != 0 {
+                        got += 1;
+                    }
+                }
+                Ok(chunk_size != 0 && got == chunk_size)
+            })
+        })?;
         Ok((end, accum, got))
     }
 
@@ -404,15 +451,14 @@ impl TableReadGuard<'_> {
         &self,
         c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
-        after: Option<Term>,
+        (keys, after): (TreeKeys, Option<Term>),
     ) -> Result<(TreeScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
-        let mut runner = program.runner(Some(c_p.process()));
-        let self_ = c_p.process().id();
+        let self_ = c_p.proc_ptr();
         let mut count = 0;
-        let end = self.tree_scan(program, true, after, TREE_SELECT_ITERATIONS, |object| {
-            object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term, _| {
-                runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
+        let end = self.tree_scan(keys, true, after, TREE_SELECT_ITERATIONS, |object| {
+            object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term| {
+                program.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
                     count += usize::from(result == Some(true_atom));
                     Ok(false)
                 })
@@ -429,6 +475,7 @@ impl TableReadGuard<'_> {
 /// The state of a select over an ordered table.
 // Port of erts/emulator/beam/erl_db_tree.c (struct select_context), OTP-29.1.1.
 struct TreeSelectContext {
+    keys: TreeKeys,
     last_key: Option<Term>,
     end_condition: Term,
     accum: Term,
@@ -441,8 +488,9 @@ struct TreeSelectContext {
 }
 
 impl TreeSelectContext {
-    fn new(program: MatchProgram, chunk: usize, reverse: bool) -> Self {
+    fn new(program: MatchProgram, keys: TreeKeys, chunk: usize, reverse: bool) -> Self {
         Self {
+            keys,
             last_key: None,
             end_condition: Term::NIL,
             accum: Term::NIL,
@@ -470,6 +518,7 @@ fn decode_select_continuation(tuple: arinsal_term::raw::Tuple<'_>) -> Option<Tre
         return None;
     }
     Some(TreeSelectContext {
+        keys: TreeKeys::Unbound,
         got: got as usize,
         reference: Some(reference),
         program,
@@ -490,6 +539,7 @@ fn decode_count_continuation(tuple: arinsal_term::raw::Tuple<'_>) -> Option<Tree
     }
     let reference = tuple.get(3)?;
     Some(TreeSelectContext {
+        keys: TreeKeys::Unbound,
         got: hash_select::continuation_count(tuple.get(4)?)?,
         reference: Some(reference),
         program: MatchProgram::from_reference(reference)?,
@@ -560,14 +610,14 @@ fn select_tree_traverse(
     let chunk = ctx.chunk;
     let backwards = ctx.reverse != (chunk == 0);
     let (end, accum, got) = if count {
-        tb.select_count_tree_cycle(p, program, ctx.last_key)
+        tb.select_count_tree_cycle(p, program, (ctx.keys, ctx.last_key))
             .map(|(end, counted)| (end, Term::NIL, ctx.got + counted))
     } else {
         tb.select_tree_cycle(
             p,
             program,
             backwards,
-            ctx.last_key,
+            (ctx.keys, ctx.last_key),
             (chunk, ctx.got, ctx.accum),
         )
     }?;
@@ -656,14 +706,15 @@ pub(super) fn db_select_chunk_tree_common(
     reverse: bool,
     _safety: IterSafety,
 ) -> Result<Term, EtsError> {
-    let Some(program) = hash_select::select_compile(pattern)? else {
+    let (program, keys) = analyze_pattern(tb.keypos(), pattern, false)?;
+    if matches!(keys, TreeKeys::Impossible) {
         return Ok(if chunk_size > 0 {
             Term::atom(atoms::EOT)
         } else {
             Term::NIL
         });
-    };
-    let ctx = TreeSelectContext::new(program, chunk_size, reverse);
+    }
+    let ctx = TreeSelectContext::new(program, keys, chunk_size, reverse);
     select_tree_traverse(p, tb, tid, &ctx, false)
 }
 
@@ -706,10 +757,11 @@ pub(super) fn db_select_count_tree_common(
     pattern: Term,
     _safety: IterSafety,
 ) -> Result<Term, EtsError> {
-    let Some(program) = hash_select::select_compile(pattern)? else {
+    let (program, keys) = analyze_pattern(tb.keypos(), pattern, false)?;
+    if matches!(keys, TreeKeys::Impossible) {
         return Term::small(0).ok_or(EtsError::BadArg);
-    };
-    let ctx = TreeSelectContext::new(program, 0, false);
+    }
+    let ctx = TreeSelectContext::new(program, keys, 0, false);
     select_tree_traverse(p, tb, tid, &ctx, true)
 }
 
@@ -744,8 +796,10 @@ fn select_modify_tree_traverse(
     let program = &ctx.program;
     let after = ctx.last_key.map(|key| (key, ctx.end_condition));
     let (end, end_condition) = match tb {
-        TableGuard::Read(tb) => tb.tree_modify_cycle_shared(p, program, operation, after),
-        TableGuard::Write(tb) => tb.tree_modify_cycle(p, program, operation, after),
+        TableGuard::Read(tb) => {
+            tb.tree_modify_cycle_shared(p, program, operation, (ctx.keys, after))
+        }
+        TableGuard::Write(tb) => tb.tree_modify_cycle(p, program, operation, (ctx.keys, after)),
     }?;
     let changed = end.changed;
     let total = ctx.got + changed;
@@ -789,10 +843,12 @@ fn db_select_modify_tree_common(
     pattern: Term,
     operation: SelectModify,
 ) -> Result<Term, EtsError> {
-    let Some(program) = hash_select::select_compile(pattern)? else {
+    let (program, keys) =
+        analyze_pattern(tb.keypos(), pattern, operation == SelectModify::Replace)?;
+    if matches!(keys, TreeKeys::Impossible) {
         return Term::small(0).ok_or(EtsError::BadArg);
-    };
-    let ctx = TreeSelectContext::new(program, 0, false);
+    }
+    let ctx = TreeSelectContext::new(program, keys, 0, false);
     select_modify_tree_traverse(p, tb, tid, &ctx, operation)
 }
 

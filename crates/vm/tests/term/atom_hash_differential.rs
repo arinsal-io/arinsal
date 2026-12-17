@@ -1,19 +1,50 @@
-//! Atom-table hash against OTP 29.1.1.
+//! Atom-table and internal term hashes against OTP 29.1.1.
 //! `phash2(Term, 1 bsl 32)` is `make_hash2`: the low 32 bits of `atom_hash`.
 
 use arinsal_term::{
-    AtomEncoding, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, Term, global_atoms, internal_hash,
+    AtomEncoding, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, Term, TermBuilder, VecHeap,
+    global_atoms, internal_hash,
 };
+use arinsal_test_child::CommandExt;
 
 fn erl_stdout(expr: &str) -> Option<String> {
     let output = arinsal_test_child::timeout()
         .args(["60", "erl", "-noshell", "-eval", expr])
-        .output()
+        .output_polled()
         .ok()?;
     if !output.status.success() {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+#[test]
+fn compound_internal_hash_matches_erts_on_stack_markers_and_growth() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let text = erl_stdout(
+        "erts_debug:set_internal_state(available_internal_state, true),
+         A = {-17}, B = [A | -17],
+         Keys = [A, B, [B | A], list_to_tuple(lists:duplicate(40, A)), [1, 2, 3, 4, 5 | A]],
+         io:format(\"~w~n\", [[erts_debug:get_internal_state({internal_hash, K}) || K <- Keys]]),
+         halt().",
+    )
+    .expect("OTP must evaluate the compound internal hash fixtures");
+    let expected = parse_u64_list(&text).expect("OTP returned a list of internal hashes");
+
+    let mut heap = VecHeap::new();
+    let mut terms = TermBuilder::new(&mut heap);
+    let negative = Term::make_small(-17);
+    let tuple = terms.tuple(&[negative]);
+    let improper = terms.cons(tuple, negative);
+    let nested = terms.cons(improper, tuple);
+    let wide = terms.tuple(&[tuple; 40]);
+    let mut bytes = tuple;
+    for byte in (1..=5).rev() {
+        bytes = terms.cons(Term::make_small(byte), bytes);
+    }
+
+    let actual = [tuple, improper, nested, wide, bytes].map(internal_hash);
+    similar_asserts::assert_eq!(actual.as_slice(), expected.as_slice());
 }
 
 fn parse_u64_list(text: &str) -> Option<Vec<u64>> {

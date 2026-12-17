@@ -23,102 +23,9 @@ use std::time::Instant;
 mod raw;
 pub use raw::GcRootRange;
 use raw::{
-    HeapAddr, HeapTop, SweptBinary, move_boxed, move_cons, offset_stack_slots, release_binary_ref,
-    shrink_writable_binary,
+    HeapAddr, HeapTop, Rootset, SweptBinary, move_boxed, move_cons, offset_stack_slots,
+    release_binary_ref, shrink_writable_binary,
 };
-
-/// The process root descriptors walked by garbage collection.
-// Port of erts/emulator/beam/erl_gc.c:112-119 (`Roots` / `Rootset`), OTP-29.1.1.
-pub struct GcRootSet<'a> {
-    inline: [Option<GcRootRange<'a>>; 32],
-    inline_len: usize,
-    overflow: Vec<GcRootRange<'a>>,
-}
-
-impl<'a> GcRootSet<'a> {
-    /// Uses the same 32-entry inline descriptor array as erts' default rootset.
-    pub fn new() -> Self {
-        Self {
-            inline: std::array::from_fn(|_| None),
-            inline_len: 0,
-            overflow: Vec::new(),
-        }
-    }
-
-    /// Adds a mutable term range without copying its values.
-    pub fn push(&mut self, terms: &'a mut [Term]) {
-        self.push_range(GcRootRange::from_slice(terms));
-    }
-
-    /// Adds the saved or caller-owned object vector to this rootset.
-    pub fn push_range(&mut self, range: GcRootRange<'a>) {
-        if let Some(slot) = self.inline.get_mut(self.inline_len) {
-            *slot = Some(range);
-            self.inline_len += 1;
-        } else {
-            self.overflow.push(range);
-        }
-    }
-
-    /// Adds a single mutable term slot.
-    pub fn push_term(&mut self, term: &'a mut Term) {
-        self.push(std::slice::from_mut(term));
-    }
-
-    /// Each descriptor as one root area (`Roots`), for `setup_rootset`.
-    // Port of erts/emulator/beam/erl_gc.c:2616-2789 (setup_rootset: `objv`), OTP-29.1.1.
-    #[inline(always)]
-    fn for_each_area_mut(
-        &mut self,
-        def_arg_reg: &mut [Term; 6],
-        mut area: impl FnMut(&mut [Term]),
-    ) {
-        for descriptor in self.inline[..self.inline_len]
-            .iter_mut()
-            .flatten()
-            .chain(&mut self.overflow)
-        {
-            area(descriptor.terms_mut(def_arg_reg));
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_gc.c:1679-1720 (root ranges in do_minor), OTP-29.1.1.
-    #[inline(always)]
-    fn for_each_mut(&mut self, def_arg_reg: &mut [Term; 6], mut visit: impl FnMut(&mut Term)) {
-        for descriptor in self.inline[..self.inline_len]
-            .iter_mut()
-            .flatten()
-            .chain(&mut self.overflow)
-        {
-            for term in descriptor.terms_mut(def_arg_reg) {
-                visit(term);
-            }
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    fn verify_after_collection(&self, heap: &ProcessHeap) {
-        for descriptor in self.inline[..self.inline_len]
-            .iter()
-            .flatten()
-            .chain(&self.overflow)
-        {
-            for term in descriptor.terms(&heap.abi.def_arg_reg) {
-                crate::validate::verify_roots_after_collection(
-                    heap,
-                    std::slice::from_ref(term),
-                    &[],
-                );
-            }
-        }
-    }
-}
-
-impl Default for GcRootSet<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// `erts_system_monitor_long_gc`: the collector reads the clock only while this is set.
 // Port of erts/emulator/beam/erl_gc.c:803, OTP-29.1.1.
@@ -738,7 +645,7 @@ impl ProcessHeap {
         &mut self,
         literal_area: &crate::ErtsLiteralArea,
         old_words: usize,
-        roots: &mut GcRootSet<'_>,
+        mut objv: GcRootRange<'_>,
     ) {
         assert!(self.abi.old_heap.is_null());
         self.init_old_heap(old_words);
@@ -771,7 +678,9 @@ impl ProcessHeap {
                 *term = Term(word);
             }
         };
-        roots.for_each_mut(&mut self.abi.def_arg_reg, &mut offset_root);
+        for term in objv.terms_mut(&mut self.abi.def_arg_reg) {
+            offset_root(term);
+        }
         offset_rootset_fields(&mut self.abi, &mut offset_root);
         offset_mqueue(&self.abi.sig_qs, range);
         offset_off_heap_head(&mut self.abi.off_heap.first, range);
@@ -785,21 +694,16 @@ impl ProcessHeap {
         };
         // erl_gc.c:1256 (erts_garbage_collect_literals: `setup_rootset(p, p->arg_reg,
         // p->arity, &rootset)`).
-        setup_rootset(
-            &mut self.abi,
-            roots,
-            &mut GcRootSet::new(),
-            |area: &mut [Term]| {
-                for term in area {
-                    evacuate_literal(
-                        term.word(),
-                        HeapAddr::from_ptr(&mut term.0),
-                        source,
-                        &mut top,
-                    );
-                }
-            },
-        );
+        let mut rootset = setup_rootset(&mut self.abi, std::slice::from_mut(&mut objv));
+        rootset.walk(|term| {
+            evacuate_literal(
+                term.word(),
+                HeapAddr::from_ptr(&mut term.0),
+                source,
+                &mut top,
+            );
+        });
+        drop(rootset);
 
         sweep_literals(
             self.abi.heap as usize,
@@ -1273,26 +1177,6 @@ impl ProcessHeap {
         self.has_flag(crate::pflags::F_NEED_FULLSWEEP) || self.abi.gen_gcs >= self.abi.max_gen_gcs
     }
 
-    /// Whether a collection that starts as minor cannot be one and continues as a full sweep.
-    /// Port of erts/emulator/beam/erl_gc.c:1461-1488 and 1540 (`minor_collection` returning -1
-    /// when the old heap has no room for the mature region or `bin_old_vheap` reached
-    /// `bin_old_vheap_sz`), OTP-29.1.1. erts traces the failed minor attempt before the major one.
-    pub fn minor_falls_back_to_major(&self) -> bool {
-        if self.collection_is_major() {
-            return false;
-        }
-        self.minor_attempt_fails(self.mature_words())
-    }
-
-    /// The `minor_collection` old-heap checks for a mature region of `mature` words.
-    #[inline]
-    fn minor_attempt_fails(&self, mature: usize) -> bool {
-        (self.abi.old_heap.is_null() && mature == 0)
-            || (!self.abi.old_heap.is_null()
-                && (mature > self.old_heap_words().saturating_sub(self.old_used_words())
-                    || self.abi.bin_old_vheap_sz <= self.abi.bin_old_vheap))
-    }
-
     /// Whether heap fragments exceed the free young-generation area.
     /// Port of erl_gc.h:132-139 (`ERTS_IS_GC_DESIRED`), OTP-29.1.1.
     #[inline(always)]
@@ -1393,14 +1277,9 @@ impl ProcessHeap {
         min_free: usize,
         live_hf_end: usize,
     ) -> GcStats {
-        let mut root_slots = GcRootSet::new();
-        root_slots.push_range(roots);
-        let mut extra_slots = GcRootSet::new();
-        extra_slots.push(extra);
         let ygen_usage = self.young_gen_usage();
         self.collect_with_root_slots(
-            &mut root_slots,
-            &mut extra_slots,
+            &mut [roots, GcRootRange::from_slice(extra)],
             min_free,
             (live_hf_end, ygen_usage),
         )
@@ -1414,26 +1293,78 @@ impl ProcessHeap {
     /// `ERTS_INVALID_HFRAG_PTR` unless a BIF epilogue collects, and `ygen_usage` is
     /// `young_gen_usage` (with the attached data of an on-heap message queue) as
     /// `garbage_collect` took it when it started, before any `trace_gc`.
-    pub fn collect_with_root_slots<'a>(
+    ///
+    /// The collection type is chosen as `garbage_collect` chooses it, without its scheduler
+    /// parts (dirty delay, tracing): a minor collection unless a full sweep is due, and a major
+    /// one when the minor collection finds no room.
+    // Port of erts/emulator/beam/erl_gc.c:827-860 (garbage_collect), OTP-29.1.1.
+    pub fn collect_with_root_slots(
         &mut self,
-        roots: &mut GcRootSet<'a>,
-        extra: &mut GcRootSet<'a>,
+        objv: &mut [GcRootRange<'_>],
         min_free: usize,
         gc_args: (usize, usize),
     ) -> GcStats {
-        let move_msgs = self.abi.sig_qs.flags & ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0;
-        self.collect_roots(roots, extra, min_free, move_msgs, gc_args)
+        if !self.collection_is_major() {
+            if let Some(stats) = self.minor_collection(objv, min_free, gc_args) {
+                return stats;
+            }
+            self.request_full_sweep();
+        }
+        self.major_collection(objv, min_free, gc_args)
     }
 
-    /// [`ProcessHeap::collect_with_root_slots`]; `move_msgs` is false for hibernation, which
-    /// collects without `move_msgs_to_heap` (erl_gc.c garbage_collect_hibernate).
-    fn collect_roots<'a>(
+    /// `minor_collection`: allocates the old heap if there is none and the young heap has a
+    /// mature region, then tenures the mature region into it. Returns `None` (erts `-1`) when
+    /// the old heap has no room for the mature region or its binary vheap is full: the caller
+    /// continues with a major collection. The max heap size check stays with the caller.
+    /// `gc_args` is `(live_hf_end, ygen_usage)` as for [`ProcessHeap::collect_with_root_slots`].
+    // Port of erts/emulator/beam/erl_gc.c:1398-1577 (minor_collection), OTP-29.1.1.
+    pub fn minor_collection(
         &mut self,
-        roots: &mut GcRootSet<'a>,
-        extra: &mut GcRootSet<'a>,
+        objv: &mut [GcRootRange<'_>],
+        need: usize,
+        gc_args: (usize, usize),
+    ) -> Option<GcStats> {
+        let mature_size = self.mature_words();
+        // erl_gc.c:1461-1477: `erts_next_heap_size(size_before, 1)`, one table step beyond the
+        // young usage, which reduces the number of full sweeps.
+        if self.abi.old_heap.is_null() && mature_size != 0 {
+            self.init_old_heap(erts_next_heap_size(gc_args.1, 1));
+        }
+        // erl_gc.c:1483-1485.
+        if !self.abi.old_heap.is_null()
+            && mature_size <= self.old_heap_words() - self.old_used_words()
+            && self.abi.bin_old_vheap_sz > self.abi.bin_old_vheap
+        {
+            let move_msgs = self.abi.sig_qs.flags & ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0;
+            return Some(self.collect_roots(objv, need, move_msgs, gc_args, false));
+        }
+        None
+    }
+
+    /// `major_collection`: a full sweep that copies the young and old generations into a new
+    /// young heap. The max heap size check stays with the caller.
+    // Port of erts/emulator/beam/erl_gc.c:1855-1990 (major_collection), OTP-29.1.1.
+    pub fn major_collection(
+        &mut self,
+        objv: &mut [GcRootRange<'_>],
+        need: usize,
+        gc_args: (usize, usize),
+    ) -> GcStats {
+        let move_msgs = self.abi.sig_qs.flags & ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0;
+        self.collect_roots(objv, need, move_msgs, gc_args, true)
+    }
+
+    /// The copy of [`ProcessHeap::minor_collection`] (`major == false`) and
+    /// [`ProcessHeap::major_collection`]; `move_msgs` is false for hibernation, which collects
+    /// without `move_msgs_to_heap` (erl_gc.c garbage_collect_hibernate).
+    fn collect_roots(
+        &mut self,
+        objv: &mut [GcRootRange<'_>],
         min_free: usize,
         move_msgs: bool,
         (live_hf_end, ygen_usage): (usize, usize),
+        major: bool,
     ) -> GcStats {
         crate::validate::check_heap_bits_if_active(self, "before collection");
         // Port of erl_gc.c:803-804: the clock is read only for long_gc monitoring.
@@ -1462,7 +1393,6 @@ impl ProcessHeap {
             ranges.sort_unstable_by_key(|&(start, _)| start);
             ranges
         };
-        let major = self.collection_is_major() || self.minor_attempt_fails(mature_words);
         let stack = self.stack_words();
         let source_words = ygen_usage;
         // Port of erl_gc.c:642 (`young_gen_usage` heap top) and erl_gc.c:1875
@@ -1489,12 +1419,6 @@ impl ProcessHeap {
         if major && self.has_flag(crate::pflags::F_HEAP_GROW) && capacity == self.heap_size_words()
         {
             capacity = next_heap_size(capacity, 1, self.abi.min_heap_size);
-        }
-        if !major && self.abi.old_heap.is_null() && mature_words > 0 {
-            // Port of erl_gc.c:1471 (`erts_next_heap_size(size_before, 1)`):
-            // reserve one additional table step beyond the rounded young usage.
-            let old_capacity = erts_next_heap_size(source_words, 1);
-            self.init_old_heap(old_capacity);
         }
         let to_heap = heap_alloc(ErtsAlcType::HEAP, capacity);
         let to_stop = to_heap.wrapping_add(capacity - stack);
@@ -1596,6 +1520,7 @@ impl ProcessHeap {
             };
             let mut n_htop = copier.n_htop;
             let mut old_htop = copier.old_htop;
+            let mut rootset = setup_rootset(&mut self.abi, objv);
             if let Some(live_hf_end) = live_hf_end {
                 // Port of erl_gc.c:1672-1675 and 2489 (`collect_live_heap_frags`): fragments that are
                 // completely live move into the new heap by a linear walk, garbage included,
@@ -1614,16 +1539,15 @@ impl ProcessHeap {
             }
             // Port of erts/emulator/beam/erl_gc.c:1661-1720 (do_minor: `setup_rootset` and the
             // root loop), OTP-29.1.1.
-            setup_rootset(&mut self.abi, roots, extra, |area: &mut [Term]| {
-                for term in area {
-                    copier.evacuate::<true, false>(
-                        term.0,
-                        HeapAddr::from_ptr(&mut term.0),
-                        &mut n_htop,
-                        &mut old_htop,
-                    );
-                }
+            rootset.walk(|term| {
+                copier.evacuate::<true, false>(
+                    term.0,
+                    HeapAddr::from_ptr(&mut term.0),
+                    &mut n_htop,
+                    &mut old_htop,
+                );
             });
+            drop(rootset);
             copier.n_htop = n_htop;
             copier.old_htop = old_htop;
             // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
@@ -1699,7 +1623,7 @@ impl ProcessHeap {
             }
         }
         // erts resize_new_heap offsets the on-heap queue with the rest of the root set.
-        let adjusted = self.adjust_young_heap(major, min_free, roots, extra);
+        let adjusted = self.adjust_young_heap(major, min_free, objv);
         // erl_gc.c:1506/1952: `size_after` includes the moved message data.
         let copied = self.htop_index() + self.abi.mbuf_sz;
         #[cfg(debug_assertions)]
@@ -1708,9 +1632,13 @@ impl ProcessHeap {
         }
         // Verify all roots after collection so stale pointers fail where they enter.
         #[cfg(debug_assertions)]
-        roots.verify_after_collection(self);
-        #[cfg(debug_assertions)]
-        extra.verify_after_collection(self);
+        for range in objv {
+            crate::validate::verify_roots_after_collection(
+                self,
+                range.terms(&self.abi.def_arg_reg),
+                &[],
+            );
+        }
         let stats = GcStats {
             collections: 1,
             minor_collections: u64::from(!major),
@@ -1733,73 +1661,61 @@ impl ProcessHeap {
         stats
     }
 
-    /// Return the heap-size checks OTP performs before this collection can proceed.
-    ///
-    /// The first value is the minor-collection check. The optional second value is
-    /// the major-collection check when the minor collection would fall back.
-    // Port of erts/emulator/beam/erl_gc.c:1441-1455 (`minor_collection`) and
-    // erts/emulator/beam/erl_gc.c:1875-1904 (`major_collection`), OTP-29.1.1.
+    /// The max heap size check `minor_collection` makes before it collects: the heap size the
+    /// process would have with a new old heap (if it gets one) and a new young heap.
     /// `ygen_usage` is what `garbage_collect` took from `young_gen_usage` when it started.
-    pub fn max_heap_collection_checks(
-        &self,
-        min_free: usize,
-        ygen_usage: usize,
-    ) -> (MaxHeapCollectionCheck, Option<MaxHeapCollectionCheck>) {
-        let source_words = ygen_usage;
+    // Port of erts/emulator/beam/erl_gc.c:1433-1458 (minor_collection), OTP-29.1.1.
+    pub fn minor_max_heap_check(&self, need: usize, ygen_usage: usize) -> MaxHeapCollectionCheck {
+        let size_before = ygen_usage;
         // `HEAP_END(p) - HEAP_TOP(p)`: the stack and the free gap size the new young heap,
-        // but unlike `major_collection` the minor total does not count them.
-        let stack_and_gap = self.capacity_words() - self.htop_index();
-        if self.collection_is_major() {
-            return (self.major_max_heap_check(source_words), None);
-        }
-
-        let mature_words = self.mature_words();
-        let extra_old_heap_size = if self.abi.old_heap.is_null() && mature_words != 0 {
-            erts_next_heap_size(source_words, 1)
+        // but the minor total does not count them.
+        let stack_size = self.capacity_words() - self.htop_index();
+        let mature_size = self.mature_words();
+        let mut heap_size = size_before;
+        let extra_old_heap_size = if self.abi.old_heap.is_null() && mature_size != 0 {
+            erts_next_heap_size(size_before, 1)
         } else {
             0
         };
-        let old_heap_capacity = if self.abi.old_heap.is_null() {
+        heap_size += if self.abi.old_heap.is_null() {
             extra_old_heap_size
         } else {
             self.old_heap_words()
         };
-        let need = min_free + s_reserved();
-        let young_capacity = next_heap_size(
-            stack_and_gap + source_words.max(need),
+        let extra_heap_size = next_heap_size(
+            stack_size + size_before.max(need + s_reserved()),
             0,
             self.abi.min_heap_size,
         );
-        let minor = MaxHeapCollectionCheck {
-            total_heap_size: source_words + old_heap_capacity + young_capacity,
-            extra_heap_size: young_capacity,
+        MaxHeapCollectionCheck {
+            total_heap_size: heap_size + extra_heap_size,
+            extra_heap_size,
             extra_old_heap_size,
-        };
-        let major_size = self
-            .minor_falls_back_to_major()
-            .then(|| self.major_max_heap_check(source_words));
-        (minor, major_size)
+        }
     }
 
-    fn major_max_heap_check(&self, source_words: usize) -> MaxHeapCollectionCheck {
-        let size_before = source_words + self.old_used_words();
-        let capacity = next_heap_size(
+    /// The max heap size check `major_collection` makes before it collects.
+    // Port of erts/emulator/beam/erl_gc.c:1875-1904 (major_collection), OTP-29.1.1.
+    pub fn major_max_heap_check(&self, ygen_usage: usize) -> MaxHeapCollectionCheck {
+        let size_before = ygen_usage + self.old_used_words();
+        let new_sz = next_heap_size(
             self.stack_words() + size_before + s_reserved(),
             0,
             self.abi.min_heap_size,
         );
-        let capacity =
-            if capacity == self.heap_size_words() && self.has_flag(crate::pflags::F_HEAP_GROW) {
-                next_heap_size(capacity, 1, self.abi.min_heap_size)
+        let new_sz =
+            if new_sz == self.heap_size_words() && self.has_flag(crate::pflags::F_HEAP_GROW) {
+                next_heap_size(new_sz, 1, self.abi.min_heap_size)
             } else {
-                capacity
+                new_sz
             };
         MaxHeapCollectionCheck {
+            // Unused old heap, stack and unused young heap (`HEAP_END - HEAP_TOP`), new heap.
             total_heap_size: size_before
-                + self.old_heap_words().saturating_sub(self.old_used_words())
-                + self.stop_index().saturating_sub(self.htop_index())
-                + capacity,
-            extra_heap_size: capacity,
+                + (self.old_heap_words() - self.old_used_words())
+                + (self.capacity_words() - self.htop_index())
+                + new_sz,
+            extra_heap_size: new_sz,
             extra_old_heap_size: 0,
         }
     }
@@ -1808,35 +1724,36 @@ impl ProcessHeap {
     /// the stack, and `S_RESERVED`, with no old heap.
     // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
     pub fn collect_hibernate(&mut self, roots: &mut [Term], extra: &mut [Term]) -> GcStats {
-        let mut root_slots = GcRootSet::new();
-        root_slots.push(roots);
-        let mut extra_slots = GcRootSet::new();
-        extra_slots.push(extra);
         let ygen_usage = self.young_gen_usage();
-        self.collect_hibernate_root_slots(&mut root_slots, &mut extra_slots, ygen_usage)
+        self.collect_hibernate_root_slots(
+            &mut [
+                GcRootRange::from_slice(roots),
+                GcRootRange::from_slice(extra),
+            ],
+            ygen_usage,
+        )
     }
 
     /// Hibernate after collecting roots in their owning structures.
-    pub fn collect_hibernate_root_slots<'a>(
+    pub fn collect_hibernate_root_slots(
         &mut self,
-        roots: &mut GcRootSet<'a>,
-        extra: &mut GcRootSet<'a>,
+        objv: &mut [GcRootRange<'_>],
         ygen_usage: usize,
     ) -> GcStats {
         self.request_full_sweep();
         let mut stats = self.collect_roots(
-            roots,
-            extra,
+            objv,
             0,
             false,
             (crate::raw::heap_frag::INVALID_HFRAG_PTR, ygen_usage),
+            true,
         );
         let exact = self
             .htop_index()
             .saturating_add(s_reserved())
             .saturating_add(self.stack_words());
         if exact != self.capacity_words() {
-            self.relocate_young(exact, roots, extra);
+            self.relocate_young(exact, objv);
         }
         self.set_flag(crate::pflags::F_HEAP_GROW, false);
         // Port of erts/emulator/beam/erl_gc.c:1065,1125 (garbage_collect_hibernate:
@@ -1846,12 +1763,11 @@ impl ProcessHeap {
     }
 
     /// Apply the post-copy heap policy used by erts.
-    fn adjust_young_heap<'a>(
+    fn adjust_young_heap(
         &mut self,
         major: bool,
         min_free: usize,
-        roots: &mut GcRootSet<'a>,
-        extra: &mut GcRootSet<'a>,
+        objv: &mut [GcRootRange<'_>],
     ) -> bool {
         let stack = self.stack_words();
         let need_after = self
@@ -1904,7 +1820,7 @@ impl ProcessHeap {
         if let Some(wanted) = wanted
             && wanted != capacity
         {
-            self.relocate_young(wanted, roots, extra);
+            self.relocate_young(wanted, objv);
             return true;
         }
         false
@@ -2059,12 +1975,7 @@ impl ProcessHeap {
     /// the stack (which moved within the block) is adjusted; a moved block rebases
     /// every young pointer, the way `resize_new_heap` does.
     // Port of erts/emulator/beam/erl_gc.c:2794 (`resize_new_heap`), OTP-29.1.1.
-    fn relocate_young<'a>(
-        &mut self,
-        new_words: usize,
-        roots: &mut GcRootSet<'a>,
-        extra: &mut GcRootSet<'a>,
-    ) {
+    fn relocate_young(&mut self, new_words: usize, objv: &mut [GcRootRange<'_>]) {
         let stack = self.stack_words();
         let htop_index = self.htop_index();
         let high_water_index = self.high_water_index();
@@ -2117,8 +2028,11 @@ impl ProcessHeap {
             let offset = |term: &mut Term| {
                 term.0 = offset_word(term.0, heap_move).unwrap_or(term.0);
             };
-            roots.for_each_mut(def_arg_reg, offset);
-            extra.for_each_mut(def_arg_reg, offset);
+            for range in objv {
+                for term in range.terms_mut(def_arg_reg) {
+                    offset(term);
+                }
+            }
             offset_rootset_fields(&mut self.abi, offset);
             offset_mqueue(&self.abi.sig_qs, heap_move);
         }
@@ -2414,26 +2328,22 @@ pub fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
     }
 }
 
-/// `setup_rootset(p, objv, nobj, &rootset)`: each root area of the process (`Roots`: the
-/// vector `v` of `sz` words), in erts order, is passed to `area`, which rewrites its words in
-/// place. The caller's word loop runs inside one area, as erts' `while (g_sz--)` inside the
-/// loop over `rootset.roots`. `objv` is the caller's root array; `extra` holds the further
-/// caller-owned roots that follow it.
+/// Gather the ranges of roots before the collector installs forwarding markers.
 // Port of erts/emulator/beam/erl_gc.c:2616-2789 (setup_rootset) and 1679-1720 (do_minor's
 // root loop), OTP-29.1.1.
-fn setup_rootset<'a>(
-    abi: &mut crate::NativeAbi,
-    objv: &mut GcRootSet<'a>,
-    extra: &mut GcRootSet<'a>,
-    mut area: impl FnMut(&mut [Term]),
-) {
+fn setup_rootset(abi: &mut crate::NativeAbi, objv: &mut [GcRootRange<'_>]) -> Rootset {
+    let mut rootset = Rootset::new();
     // `roots[n].v = p->stop; roots[n].sz = STACK_START(p) - p->stop`.
-    area(crate::raw::heap_words::stack_terms_mut(abi));
+    rootset.push(crate::raw::heap_words::stack_terms_mut(abi));
     if let Some(dictionary) = abi.dictionary.get_mut() {
-        area(dictionary.buckets_mut());
+        rootset.push(dictionary.buckets_mut());
     }
-    objv.for_each_area_mut(&mut abi.def_arg_reg, &mut area);
-    extra.for_each_area_mut(&mut abi.def_arg_reg, &mut area);
+    for range in objv {
+        let terms = range.terms_mut(&mut abi.def_arg_reg);
+        if !terms.is_empty() {
+            rootset.push(terms);
+        }
+    }
     for term in [
         &mut abi.seq_trace_token,
         &mut abi.group_leader,
@@ -2441,12 +2351,12 @@ fn setup_rootset<'a>(
         &mut abi.exc.fvalue,
         &mut abi.ftrace,
     ] {
-        if term.is_pointer() {
-            area(std::slice::from_mut(term));
+        if !term.is_immed() {
+            rootset.push(std::slice::from_mut(term));
         }
     }
     if let Some(refs) = raw::recv_marker_refs(abi.sig_qs.recv_mrk_blk) {
-        area(refs);
+        rootset.push(refs);
     }
     // If a NIF or BIF has saved arguments, they need to be added.
     if let Some(argv) =
@@ -2455,9 +2365,10 @@ fn setup_rootset<'a>(
             crate::erl_process_psd::ERTS_PSD_NFUNC_TRAP_WRAPPER,
         ))
     {
-        area(argv);
+        rootset.push(argv);
     }
-    setup_rootset_mqueue(&abi.sig_qs, area);
+    setup_rootset_mqueue(&abi.sig_qs, &mut rootset);
+    rootset
 }
 
 /// The process fields of `offset_rootset`; the caller offsets the stack, `objv`, the signal
@@ -2499,22 +2410,24 @@ fn mqueue_in_rootset(qs: &ErtsSignalPrivQueues) -> bool {
 /// not attached, and `&mp->m[2]` (`ERL_MESSAGE_FROM`, the info tuple) of a heap alternative-
 /// action signal in the middle queue.
 // Port of erts/emulator/beam/erl_gc.c:2709-2776 (setup_rootset), OTP-29.1.1.
-fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, mut area: impl FnMut(&mut [Term])) {
+fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, rootset: &mut Rootset) {
     if !mqueue_in_rootset(qs) {
         return;
     }
-    erts_foreach_sig_privqs([qs.first, qs.cont], |mp| {
-        if let Some((from, message)) = erts_msg_mut(mp) {
-            // ERTS_SIG_IS_INTERNAL_MSG(mp) && !mp->data.attached
-            if !message.is_external() && message.data.is_none() {
-                area(std::slice::from_mut(&mut message.term));
-                area(std::slice::from_mut(&mut message.token));
-                area(std::slice::from_mut(from));
+    rootset.reserve_for_signals(qs.erts_proc_sig_privqs_len(-1, -1) as usize);
+    for (first, middle) in [(qs.first, false), (qs.cont, true)] {
+        let mut next = first.map(std::ptr::NonNull::cast);
+        while let Some(mp) = next {
+            if let Some((_, message)) = erts_msg_mut(mp) {
+                if !message.is_external() && message.data.is_none() {
+                    rootset.push(crate::message::ErtsMessageRef::gc_refs(mp.cast()));
+                }
+            } else if middle && let Some(from) = erts_heap_altact_from_mut(mp) {
+                rootset.push(std::slice::from_mut(from));
             }
-        } else if let Some(from) = erts_heap_altact_from_mut(mp) {
-            area(std::slice::from_mut(from));
+            next = crate::message::erts_msg_next(mp);
         }
-    });
+    }
 }
 
 /// Offset the pointers into the moved young heap held by the signal queues.

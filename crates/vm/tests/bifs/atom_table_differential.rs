@@ -137,7 +137,9 @@ Bins = [<<>>, <<255>>, <<195,191>>, <<195>>, list_to_binary(lists:seq(0,127)), l
 R = [{T(fun() -> binary_to_atom(Un(B), Enc) end), T(fun() -> binary_to_existing_atom(Un(B), Enc) end), \
       T(fun() -> binary_to_atom(<<B/binary,1:3>>, Enc) end), unicode:bin_is_7bit(Un(B)), unicode:bin_is_7bit(<<B/binary,1:3>>)} \
      || B <- Bins, Enc <- [latin1, utf8]],\
-io:format(\"~w~n\", [R]),\
+Atoms = ['', plain, binary_to_atom(<<195,191>>), binary_to_atom(<<240,159,152,128>>)],\
+Out = [T(fun() -> atom_to_binary(A, E) end) || A <- Atoms, E <- [utf8, unicode, latin1, 'UTF8']],\
+io:format(\"~w~n\", [{R, Out}]),\
 halt().\
 ";
 

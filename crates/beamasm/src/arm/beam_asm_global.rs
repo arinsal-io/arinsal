@@ -647,7 +647,7 @@ impl BeamGlobalAssembler {
             // itself.
             e.sub_reg(ARG2, ARG3, HTOP, Shift::Lsl, 0)?;
             e.lsr_imm(ARG2, ARG2, 3)?;
-            e.sub_imm(ARG2, ARG2, arinsal_term::S_RESERVED as u16, false)?;
+            e.sub_imm(ARG2, ARG2, arinsal_term::s_reserved() as u16, false)?;
             // Where the process was if it crashes in the collection.
             e.str_uoff(Gpr::x(30), C_P, PROCESS_I)
         });

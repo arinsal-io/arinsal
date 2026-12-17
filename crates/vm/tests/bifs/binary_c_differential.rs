@@ -53,11 +53,19 @@ fn split_binary_parts_are_built_as_erts_build_sub_bitstring() {
 -module(split_binary_parts).
 -export([run/0]).
 run() ->
-    Unaligned = <<1:2, (binary:copy(<<7>>, 5000))/binary>>,
-    Aligned = binary:copy(<<9>>, 5000),
-    [{binary:referenced_byte_size(element(1, split_binary(B, N))),
-      bit_size(element(2, split_binary(B, N)))}
-     || B <- [Unaligned, Aligned], N <- [0, 1, 64, 65, 300]].
+    Aligned = binary:copy(list_to_binary(lists:seq(0, 249)), 20),
+    Parts = [begin
+                 <<_:Offset, Binary:4999/binary, _/bits>> = Aligned,
+                 Part = binary:part(Binary, 1, N),
+                 {binary:referenced_byte_size(Part), erlang:phash2(Part)}
+             end || Offset <- lists:seq(0, 7), N <- lists:seq(0, 65) ++ [300]],
+    Unaligned = <<1:2, Aligned/binary>>,
+    Splits = [begin
+                  {First, Last} = split_binary(B, N),
+                  {binary:referenced_byte_size(First), erlang:phash2(First),
+                   bit_size(Last), erlang:phash2(Last)}
+              end || B <- [Unaligned, Aligned], N <- lists:seq(0, 65) ++ [300]],
+    {Parts, Splits}.
 "#;
     let beam = reference
         .compile_named("split_binary_parts", source, &[])

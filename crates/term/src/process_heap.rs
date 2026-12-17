@@ -2,7 +2,7 @@
 //!
 //! Port of `HAlloc` / `HAllocX` in `erts/emulator/beam/erl_vm.h`, OTP-29.1.1.
 
-use crate::{HeapAlloc, MagicBin, Node, ProcessHeap, Term};
+use crate::{ErlOffHeap, HeapAlloc, HeapWithOffHeap, MagicBin, Node, ProcessHeap, Term};
 
 #[allow(unsafe_code)]
 mod raw;
@@ -14,6 +14,13 @@ mod raw;
 /// path.
 // Port of `HAlloc` / `HAllocX` in erts/emulator/beam/erl_vm.h:154-162, OTP-29.1.1.
 pub struct ProcessHeapHandle<'a>(pub &'a mut ProcessHeap);
+
+impl HeapWithOffHeap for ProcessHeapHandle<'_> {
+    #[inline]
+    fn off_heap(&mut self) -> &mut ErlOffHeap {
+        self.0.off_heap()
+    }
+}
 
 impl<'heap> ProcessHeapHandle<'heap> {
     /// Bound direct cons-cell writes by the young heap and caller's reduction budget.

@@ -3,7 +3,7 @@ use crate::erl_vm_h::{allocation_oom, hrelease_bump};
 use crate::raw::OffHeapHeader;
 use crate::{
     Atom, BIN_REF, ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap, ErtsSignalPrivQueues, HeapAlloc,
-    NativeAbi, Node, PFlags, Term, TermBuilder, TermError, pflags, s_redzone,
+    HeapWithOffHeap, NativeAbi, Node, PFlags, Term, TermBuilder, TermError, pflags, s_redzone,
 };
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::cell::UnsafeCell;
@@ -1034,6 +1034,13 @@ impl HeapAlloc for VecHeap {
     }
     fn supports_magic(&self) -> bool {
         true
+    }
+}
+
+impl HeapWithOffHeap for VecHeap {
+    #[inline]
+    fn off_heap(&mut self) -> &mut ErlOffHeap {
+        &mut self.off_heap
     }
 }
 

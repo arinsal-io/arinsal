@@ -8,7 +8,7 @@ use crate::raw::DEF_WSTACK_SIZE;
 use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, ErlOffHeap, FUN, HEAP_BITS,
-    HeapAlloc, MAP, Node, RECORD, REF, SUB_BITS, Term, size_object,
+    HeapAlloc, HeapWithOffHeap, MAP, Node, RECORD, REF, SUB_BITS, Term, size_object,
 };
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -117,6 +117,13 @@ impl<'h> BlockHeap<'h> {
 impl Drop for BlockHeap<'_> {
     fn drop(&mut self) {
         crate::gc::release_off_heap_chain(self.off_heap.first);
+    }
+}
+
+// `tmp_offheap` of erl_db_util.c (db_alloc_tmp_uncompressed), OTP-29.1.1: the block's own list.
+impl crate::HeapWithOffHeap for BlockHeap<'_> {
+    fn off_heap(&mut self) -> &mut ErlOffHeap {
+        &mut self.off_heap
     }
 }
 
@@ -300,12 +307,22 @@ fn immediate_head(term: Term) -> Option<(Term, Term)> {
 /// Port of `copy_object_x` in erts/emulator/beam/copy.c, OTP-29.1.1, which has no failure
 /// path: the exact size is computed first, a malformed object layout is an invariant violation.
 pub fn copy_term<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Term {
-    // Port of erts/emulator/beam/copy.c:52 (`copy_object_x`): immediates are not sized.
+    copy_object_x(root, dst, 0)
+}
+
+/// Copy a term, with spare capacity when the copy needs a heap fragment.
+// Port of erts/emulator/beam/copy.c:52 (copy_object_x), OTP-29.1.1.
+#[inline]
+pub fn copy_object_x<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H, extra: usize) -> Term {
     if root.is_immed() {
         return root;
     }
     let size = size_object(root);
-    copy_struct_alloc(root, size, dst, None)
+    if size == 0 {
+        return root;
+    }
+    let mut hp = dst.alloc_halloc_with_extra(size, extra);
+    copy_struct_x(root, &mut hp, size, dst, None)
 }
 
 /// `NC_HEAP_SIZE(nc)`: heap words `store_nc` needs for a node container (pid, port or reference);
@@ -513,9 +530,13 @@ pub fn shallow_copyable(root: Term, block: &[u64]) -> bool {
 /// of `root`.
 // Port of erts/emulator/beam/copy.c (copy_shallow_x, copy_shallow_obj_x), OTP-29.1.1, as used by
 // erl_db_util.h (db_copy_object_from_ets).
-pub fn copy_shallow<H: HeapAlloc + ?Sized>(root: Term, block: &[u64], dst: &mut H) -> Term {
+pub fn copy_shallow<H: HeapWithOffHeap + ?Sized>(root: Term, block: &[u64], dst: &mut H) -> Term {
     let mut hpp = dst.alloc_halloc(block.len());
-    crate::raw::copy_shallow_x(root, block, &mut hpp, dst)
+    let copy = crate::raw::copy_shallow_x(block, &mut hpp, dst.off_heap());
+    Term(
+        root.0
+            .wrapping_add((copy as u64).wrapping_sub(block.as_ptr() as u64)),
+    )
 }
 
 /// Copy a nonempty tuple whose elements are all immediates in one pass, without sizing it first.
@@ -1033,8 +1054,9 @@ fn in_copy_area(ptr: *const u64, start: *mut u64, nbytes: usize) -> bool {
     (ptr as usize).wrapping_sub(start as usize) < nbytes
 }
 
+/// Whether the header has opaque payload words in a heap scan.
 #[inline]
-fn header_is_thing(hdr: u64) -> bool {
+pub fn header_is_thing(hdr: u64) -> bool {
     // Port of erl_term.h:170-175. Tuples and records are transparent.
     !((hdr & 0x3b) == 0 || (hdr & 0x3f) == RECORD)
 }

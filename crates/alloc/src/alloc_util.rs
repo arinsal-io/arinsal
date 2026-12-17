@@ -1090,6 +1090,12 @@ struct Block {
 type GetFreeBlock = fn(&mut AllctrState, usize, usize, usize) -> usize;
 type UpdateFreeBlock = fn(&mut AllctrState, CarrierRef, usize, usize);
 
+// Port of erts/emulator/beam/erl_ao_firstfit_alloc.h (AOFFSortOrder), OTP-29.1.1.
+const FF_AGEFF: usize = 0;
+const FF_AOFF: usize = 1;
+const FF_AOBF: usize = 2;
+const FF_BF: usize = 3;
+
 const _: () = assert!(cfg!(target_endian = "little"));
 
 /// A free-block tree node (aoff red-black tree or bestfit tree) with the strategy's field layout:
@@ -1655,6 +1661,8 @@ pub struct AllctrState {
     link_free_block: UpdateFreeBlock,
     unlink_free_block: fn(&mut AllctrState, usize),
     strategy: Strategy,
+    /// `Allctr_t.min_block_size`, initialized by `erts_alcu_start`.
+    min_block_size: usize,
     /// `allctr->cpool.pooled_tree`.
     pooled_tree: Cell<usize>,
     /// `allctr->cpool.dc_list`: empty carriers waiting for thread progress before release.
@@ -2023,25 +2031,37 @@ impl AllctrState {
             options.acfml = 0;
             options.cpool = None;
         }
+        // Port of erts_aoffalc_start and erts_afalc_start, OTP-29.1.1.
+        let (get_free_block, link_free_block, unlink_free_block): (
+            GetFreeBlock,
+            UpdateFreeBlock,
+            fn(&mut AllctrState, usize),
+        ) = if strategy == Strategy::Afit {
+            (
+                Self::afit_get_free_block,
+                Self::afit_link_free_block,
+                Self::afit_unlink_free_block,
+            )
+        } else if is_aoff(strategy) {
+            (
+                Self::aoff_get_free_block,
+                Self::aoff_link_free_block,
+                Self::aoff_unlink_free_block,
+            )
+        } else {
+            (
+                Self::get_non_aoff_free_block,
+                Self::link_non_aoff_free_block,
+                Self::unlink_non_aoff_free_block,
+            )
+        };
         Self {
             ddq_head: DdHead::default(),
-            // Port of erts_aoffalc_start, erl_ao_firstfit_alloc.c, OTP-29.1.1.
-            get_free_block: if is_aoff(strategy) {
-                Self::aoff_get_free_block
-            } else {
-                Self::get_non_aoff_free_block
-            },
-            link_free_block: if is_aoff(strategy) {
-                Self::aoff_link_free_block
-            } else {
-                Self::link_non_aoff_free_block
-            },
-            unlink_free_block: if is_aoff(strategy) {
-                Self::aoff_unlink_free_block
-            } else {
-                Self::unlink_non_aoff_free_block
-            },
+            get_free_block,
+            link_free_block,
+            unlink_free_block,
             strategy,
+            min_block_size: min_block_size(strategy),
             options,
             allocation_type,
             alloc_ix: crate::typed::ALLOCATOR_NAMES
@@ -2199,7 +2219,7 @@ impl AllctrState {
     // Port of erts/emulator/beam/erl_alloc_util.c (do_erts_alcu_alloc), OTP-29.1.1.
     #[inline]
     pub(crate) fn alloc_block(&mut self, size: usize) -> Result<usize, AllocError> {
-        let block_size = block_size(size, self.strategy, self.options.atags)?;
+        let block_size = block_size(size, self.min_block_size, self.options.atags);
         if size >= self.sbct() {
             return self.alloc_sbc(block_size);
         }
@@ -2256,7 +2276,7 @@ impl AllctrState {
         let last = header & LAST;
         let prev_free = header & PREV_FREE;
         let remainder = actual - block_size;
-        let used = if remainder >= min_block_size(self.strategy) {
+        let used = if remainder >= self.min_block_size {
             let tail = blk + block_size;
             crr.store(blk, mbc_ablk_hdr(blk, crr.start(), block_size, prev_free));
             crr.store(tail, remainder | FREE | last);
@@ -3173,7 +3193,7 @@ impl AllctrState {
 
     // Port of erl_alloc_util.c (mem_discard_start), OTP-29.1.1.
     fn mem_discard_start(&self, block: usize, size: usize) -> MemDiscardRegion {
-        let minimum = min_block_size(self.strategy);
+        let minimum = self.min_block_size;
         debug_assert!(size >= minimum);
         MemDiscardRegion {
             start: block + minimum,
@@ -3186,7 +3206,7 @@ impl AllctrState {
         let page = page_size();
         if region.start >= neighbor {
             let start_page = (region.start - page) & !(page - 1);
-            if start_page >= neighbor + min_block_size(self.strategy) {
+            if start_page >= neighbor + self.min_block_size {
                 region.size += region.start - start_page - FOOTER;
                 region.start = start_page;
             }
@@ -3257,7 +3277,7 @@ impl AllctrState {
                 allocator_abort("Invalid allocated SBC block size");
             }
             let crr = self.crr(blk_to_sbc(blk));
-            let new_block_size = block_size(size, self.strategy, self.options.atags)?;
+            let new_block_size = block_size(size, self.min_block_size, self.options.atags);
             let used_size = SBC_HEADER
                 .checked_add(BLOCK_HEADER)
                 .and_then(|used| used.checked_add(size))
@@ -3306,7 +3326,7 @@ impl AllctrState {
                 });
         }
 
-        let new_block_size = block_size(size, self.strategy, self.options.atags)?;
+        let new_block_size = block_size(size, self.min_block_size, self.options.atags);
         if sbc {
             let old_block_size = header & SBC_BLK_SZ_MASK;
             if old_block_size == 0 {
@@ -3357,7 +3377,7 @@ impl AllctrState {
             allocator_abort("Invalid allocated MBC block header");
         }
         let crr = self.crr(ablk_to_mbc(blk, header));
-        let block_size = block_size(size, self.strategy, self.options.atags)?;
+        let block_size = block_size(size, self.min_block_size, self.options.atags);
         if busy.is_some() {
             // A pooled carrier cannot be used for the new block while it is BUSY.
             let new_blk = self.alloc_mbc_blk(block_size)?;
@@ -3378,7 +3398,7 @@ impl AllctrState {
             return Ok(blk);
         }
         let old_next = blk + old_block_size;
-        let min_size = min_block_size(self.strategy);
+        let min_size = self.min_block_size;
 
         let (new_blk, candidate) = 'select_block: {
             if block_size < old_block_size {
@@ -3712,7 +3732,7 @@ impl AllctrState {
             let mut carrier_blocks = 0;
             while pos < end {
                 let b = self.blk_in(c, pos);
-                if b.size < min_block_size(self.strategy) || pos + b.size > end {
+                if b.size < self.min_block_size || pos + b.size > end {
                     allocator_abort("Invalid block size in carrier");
                 }
                 let h = c.load(pos);
@@ -4445,8 +4465,12 @@ impl AllctrState {
         let bt = get_birth_time();
         self.tn::<true>(node).set_next(bt);
         self.tn::<true>(crr.pooled_node()).set_next(bt);
-        let ageff = self.strategy.is_ageff();
-        self.insert_tree_node::<true>(&self.aoff_carrier_root, node, 0, true, ageff, false);
+        self.insert_tree_node::<true>(
+            &self.aoff_carrier_root,
+            node,
+            0,
+            aoff_crr_order(self.strategy),
+        );
     }
 
     /// `allctr->add_mbc(allctr, crr)`: set only by the aoff strategies (the others leave it
@@ -4478,8 +4502,12 @@ impl AllctrState {
                 root => self.tn::<true>(root).max(),
             }
         );
-        let ageff = self.strategy.is_ageff();
-        self.insert_tree_node::<true>(&self.aoff_carrier_root, node, size, true, ageff, false);
+        self.insert_tree_node::<true>(
+            &self.aoff_carrier_root,
+            node,
+            size,
+            aoff_crr_order(self.strategy),
+        );
     }
 
     /// Port of aoff_remove_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: only the carrier node
@@ -4525,20 +4553,6 @@ impl AllctrState {
         self.set_list_head(list, node);
     }
 
-    fn list_insert_after_head(&mut self, list: FreeListId, node: usize) {
-        let head = self.list_head(list);
-        if head == 0 {
-            return self.list_push_front(list, node);
-        }
-        let next = self.list_word(head, LIST_NEXT_WORD);
-        self.set_list_word(node, LIST_PREV_WORD, head);
-        self.set_list_word(node, LIST_NEXT_WORD, next);
-        if next != 0 {
-            self.set_list_word(next, LIST_PREV_WORD, node);
-        }
-        self.set_list_word(head, LIST_NEXT_WORD, node);
-    }
-
     /// Port of unlink_free_block, erl_goodfit_alloc.c:461 and erl_afit_alloc.c:166, OTP-29.1.1.
     #[inline(always)]
     fn list_remove(&mut self, list: FreeListId, node: usize) {
@@ -4573,8 +4587,53 @@ impl AllctrState {
     /// Port of aoff_link_free_block, erl_ao_firstfit_alloc.c, OTP-29.1.1.
     fn aoff_link_free_block(&mut self, crr: CarrierRef, node: usize, size: usize) {
         let order = crr.load(crr.start() + AOFF_BLK_ORDER_WORD * WORD);
-        self.insert_tree_node::<true>(crr.aoff_root(), node, size, order == 1, false, order == 3);
+        self.insert_tree_node::<true>(crr.aoff_root(), node, size, order);
         self.aoff_raise_carrier_max(crr, size);
+    }
+
+    // Port of erts/emulator/beam/erl_afit_alloc.c (get_free_block), OTP-29.1.1.
+    fn afit_get_free_block(
+        &mut self,
+        size: usize,
+        candidate: usize,
+        candidate_size: usize,
+    ) -> usize {
+        debug_assert!(candidate == 0 || candidate_size >= size);
+        let head = self.afit_head;
+        if head == 0 || self.fblk_size(head) < size {
+            return 0;
+        }
+        let next = self.list_word(head, LIST_NEXT_WORD);
+        self.afit_head = next;
+        if next != 0 {
+            self.set_list_word(next, LIST_PREV_WORD, 0);
+        }
+        head
+    }
+
+    // Port of erts/emulator/beam/erl_afit_alloc.c (link_free_block), OTP-29.1.1.
+    fn afit_link_free_block(&mut self, _crr: CarrierRef, node: usize, size: usize) {
+        let head = self.afit_head;
+        let next = if head != 0 && self.fblk_size(head) > size {
+            let next = self.list_word(head, LIST_NEXT_WORD);
+            self.set_list_word(node, LIST_NEXT_WORD, next);
+            self.set_list_word(node, LIST_PREV_WORD, head);
+            self.set_list_word(head, LIST_NEXT_WORD, node);
+            next
+        } else {
+            self.set_list_word(node, LIST_NEXT_WORD, head);
+            self.set_list_word(node, LIST_PREV_WORD, 0);
+            self.afit_head = node;
+            head
+        };
+        if next != 0 {
+            self.set_list_word(next, LIST_PREV_WORD, node);
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_afit_alloc.c (unlink_free_block), OTP-29.1.1.
+    fn afit_unlink_free_block(&mut self, node: usize) {
+        self.list_remove(FreeListId::Afit, node);
     }
 
     fn link_non_aoff_free_block(&mut self, _crr: CarrierRef, node: usize, size: usize) {
@@ -4584,23 +4643,38 @@ impl AllctrState {
             self.list_push_front(FreeListId::Bucket(bucket), node);
             return;
         }
-        if self.strategy == Strategy::Afit {
-            let head = self.afit_head;
-            if head != 0 && self.fblk_size(head) > size {
-                self.list_insert_after_head(FreeListId::Afit, node);
-            } else {
-                self.list_push_front(FreeListId::Afit, node);
-            }
-            return;
-        }
         self.insert_tree_node::<false>(
             &self.free_root,
             node,
             size,
-            false,
-            false,
-            self.strategy == Strategy::BestFit,
+            if self.strategy == Strategy::BestFit {
+                FF_BF
+            } else {
+                FF_AOBF
+            },
         );
+    }
+
+    // Port of erts/emulator/beam/erl_ao_firstfit_alloc.c (cmp_blocks), OTP-29.1.1.
+    #[inline(always)]
+    fn cmp_blocks<const A: bool>(
+        order: usize,
+        blk: TNode<A>,
+        size: usize,
+        other: TNode<A>,
+    ) -> isize {
+        if A && order == FF_AGEFF {
+            let diff = blk.next().wrapping_sub(other.next()) as isize;
+            if diff != 0 {
+                return diff;
+            }
+        } else if !A || order != FF_AOFF {
+            let diff = size.wrapping_sub(other.size()) as isize;
+            if diff != 0 || order == FF_BF {
+                return diff;
+            }
+        }
+        blk.key().wrapping_sub(other.key()) as isize
     }
 
     /// Port of rbt_insert, erl_ao_firstfit_alloc.c, OTP-29.1.1, and tree_insert_fixup, which only
@@ -4612,9 +4686,7 @@ impl AllctrState {
         root: &Cell<usize>,
         node: usize,
         size: usize,
-        by_address: bool,
-        ageff: bool,
-        bestfit: bool,
+        order: usize,
     ) {
         let blk = self.tn::<A>(node);
         blk.set_flags(0);
@@ -4631,13 +4703,13 @@ impl AllctrState {
         } else {
             let mut x = self.tn::<A>(root_node);
             let go_left = loop {
-                let x_size = x.size();
                 if A && x.max() < size {
                     x.set_max(size);
                 }
-                if bestfit && size == x_size {
+                let diff = Self::cmp_blocks(order, blk, size, x);
+                if diff == 0 {
+                    debug_assert_eq!(order, FF_BF);
                     let head_next = x.next();
-                    blk.set_flags(0);
                     blk.set_parent(x.key());
                     blk.set_next(head_next);
                     if head_next != 0 {
@@ -4646,14 +4718,7 @@ impl AllctrState {
                     x.set_next(node);
                     return;
                 }
-                let go_left = if ageff {
-                    // cmp_blocks (FF_AGEFF): birth time in `u.birth_time`, then address.
-                    (blk.next() as i64, node) < (x.next() as i64, x.key())
-                } else if by_address {
-                    node < x.key()
-                } else {
-                    (size, node) < (x_size, x.key())
-                };
+                let go_left = diff < 0;
                 let child = if go_left { x.left() } else { x.right() };
                 if child == 0 {
                     break go_left;
@@ -4671,7 +4736,7 @@ impl AllctrState {
                 self.insert_fixup(root, blk);
             }
         }
-        if bestfit {
+        if order == FF_BF {
             blk.set_flags(blk.flags() | TREE_NODE);
             blk.set_next(0);
         }
@@ -4791,7 +4856,6 @@ impl AllctrState {
         let free_size = self.fblk_size(free);
         if candidate != 0 {
             let candidate_wins = match self.strategy {
-                Strategy::Afit => false,
                 Strategy::GoodFit | Strategy::BestFit => candidate_size <= free_size,
                 Strategy::AddressOrderBestFit => (candidate_size, candidate) < (free_size, free),
                 _ => unreachable!(),
@@ -4884,10 +4948,6 @@ impl AllctrState {
             if self.goodfit_heads[index] == 0 {
                 self.bucket_mask.unset(index);
             }
-            return;
-        }
-        if self.strategy == Strategy::Afit {
-            self.list_remove(FreeListId::Afit, node);
             return;
         }
         self.unlink_tree_node::<false>(&self.free_root, node, self.strategy == Strategy::BestFit);
@@ -5564,9 +5624,18 @@ fn get_birth_time() -> usize {
 
 fn aoff_blk_order(strategy: Strategy) -> usize {
     match strategy.blk_flavor() {
-        Strategy::AoffCaobf => 2,
-        Strategy::AoffCbf => 3,
-        _ => 1,
+        Strategy::AoffCaobf => FF_AOBF,
+        Strategy::AoffCbf => FF_BF,
+        _ => FF_AOFF,
+    }
+}
+
+// Port of erts/emulator/beam/erl_ao_firstfit_alloc.c (aoff_add_mbc), OTP-29.1.1.
+fn aoff_crr_order(strategy: Strategy) -> usize {
+    if strategy.is_ageff() {
+        FF_AGEFF
+    } else {
+        FF_AOFF
     }
 }
 
@@ -5730,12 +5799,9 @@ fn align_to_unit(n: usize, unit: usize) -> Result<usize, AllocError> {
         .ok_or(AllocError::Overflow)
 }
 // Port of erts/emulator/beam/erl_alloc_util.c:213-218 (`BLK_ATAG_SZ`, `UMEMSZ2BLKSZ`), OTP-29.1.1.
-fn block_size(n: usize, strategy: Strategy, atags: u8) -> Result<usize, AllocError> {
+fn block_size(n: usize, min_block_size: usize, atags: u8) -> usize {
+    // The block header size limit leaves room for both the overhead and rounding.
+    debug_assert!(n <= SBC_BLK_SZ_MASK);
     let overhead = BLOCK_HEADER + if atags != 0 { ATAG_SIZE } else { 0 };
-    align_up(
-        overhead
-            .checked_add(n)
-            .ok_or(AllocError::Overflow)?
-            .max(min_block_size(strategy)),
-    )
+    ((overhead + n + (UNIT_SZ - 1)) & !(UNIT_SZ - 1)).max(min_block_size)
 }

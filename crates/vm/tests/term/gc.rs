@@ -1,8 +1,8 @@
 use arinsal_term::MagicBin;
 use arinsal_term::raw::{BinRef, Cons, Tuple, bitstring_br_val};
 use arinsal_term::{
-    ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder,
-    VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
+    ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, Term, TermBuilder, VecHeap, binary_owner,
+    copy_term, exact_eq, global_atoms, make_hash2, s_redzone, s_reserved, size_object, to_owned,
     writable_bytes_mut, writable_capacity, writable_extend_private,
 };
 use similar_asserts::assert_eq;
@@ -20,11 +20,11 @@ impl Drop for DropCounter {
 #[test]
 fn process_heap_allocator_leaves_the_native_stack_redzone() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let reserve = S_REDZONE;
+    let reserve = s_redzone();
     let words = reserve + 16;
     let mut heap = ProcessHeap::with_words(words);
-    assert_eq!(S_REDZONE, 3);
-    assert_eq!(S_RESERVED, 4);
+    assert_eq!(s_redzone(), 3);
+    assert_eq!(s_reserved(), 4);
     assert_eq!(heap.heap_limit_words(), words - reserve);
     assert!(heap.alloc(words - reserve).is_some());
     assert!(heap.alloc(1).is_none());
@@ -33,7 +33,7 @@ fn process_heap_allocator_leaves_the_native_stack_redzone() {
 #[test]
 fn halloc_reserves_the_stack_redzone_before_using_a_fragment() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let words = S_REDZONE + 16;
+    let words = s_redzone() + 16;
     let mut heap = ProcessHeap::with_words(words);
     assert_eq!(heap.halloc_words_left(), Some(16));
     let _ = heap.alloc_halloc(16);

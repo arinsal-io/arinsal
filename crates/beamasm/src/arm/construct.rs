@@ -33,7 +33,6 @@ const SCRATCH: [Gpr; 6] = [
     Gpr::x(13),
 ];
 const TAG_BOXED: u64 = 2;
-const RESERVED_WORDS: u32 = arinsal_term::S_RESERVED as u32;
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:137-149 and erl_vm.h:120, OTP-29.1.1.
 const MAX_LIVE_X_REGS: u32 = 1027;
 
@@ -582,7 +581,7 @@ impl BeamModuleAssembler {
         heap_words: ArgWord,
         live: ArgWord,
     ) {
-        let bytes = (stack_words.get() + heap_words.get() + u64::from(RESERVED_WORDS)) * 8;
+        let bytes = (stack_words.get() + heap_words.get() + arinsal_term::s_reserved() as u64) * 8;
         let done = self.code.new_label();
         // ARG3 = HTOP + bytes needed; ARG4 = live (instr_common.cpp:150-157, emit_gc_test).
         self.add(Gpr::x(2), HTOP, bytes);
@@ -606,7 +605,7 @@ impl BeamModuleAssembler {
         const ARG3: Gpr = Gpr::x(2);
         const ARG4: Gpr = Gpr::x(3);
         let after_gc_check = self.code.new_label();
-        let bytes = (need.get() + u64::from(RESERVED_WORDS)) * 8;
+        let bytes = (need.get() + arinsal_term::s_reserved() as u64) * 8;
         self.add(ARG3, HTOP, bytes);
         self.code
             .emit(|e| e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0));

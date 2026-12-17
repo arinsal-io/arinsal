@@ -4,7 +4,7 @@
 //! slots. The name is a global-literal binary (`atom_alloc`). Lookups take the
 //! frequent-read side of `ERTS_ATOM_TABLE_LOCK`; insertion takes the write side.
 
-use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::Term;
@@ -82,6 +82,7 @@ const _: () = assert!(atoms::SYSTEM.0 == arinsal_alloc::AM_SYSTEM_ATOM_INDEX);
 const ATOM_TAB: &str = "atom_tab";
 const ATOM_SIZE: i32 = 3000;
 const MAX_ATOM_CHARACTERS: usize = 255;
+const MAX_ATOM_SZ_FROM_LATIN1: usize = 2 * MAX_ATOM_CHARACTERS;
 const MAX_ATOM_SZ_LIMIT: usize = 4 * MAX_ATOM_CHARACTERS;
 /// Default `ATOM_LIMIT` (`1024 * 1024`).
 pub const DEFAULT_ATOM_TABLE_LIMIT: usize = 1024 * 1024;
@@ -110,6 +111,18 @@ impl IndexEntry for AtomRec {
 }
 
 impl AtomRec {
+    /// UTF-8 byte length stored in `Atom.len`.
+    #[inline(always)]
+    pub fn utf8_len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// `Atom.latin1_chars`, negative when the name cannot be encoded in Latin-1.
+    #[inline(always)]
+    pub fn latin1_chars(&self) -> i16 {
+        self.latin1_chars
+    }
+
     #[inline(always)]
     fn hvalue(&self) -> u64 {
         self.slot.hvalue()
@@ -194,6 +207,8 @@ pub struct AtomEntryRef<'a> {
     pub len: usize,
     /// Latin-1 character count, or a negative value when the name is not Latin-1.
     pub latin1_chars: i16,
+    /// Global-literal UTF-8 binary (`Atom.u.bin`).
+    pub bin: Term,
 }
 
 impl AtomTable {
@@ -290,11 +305,12 @@ impl AtomTable {
                     bytes = &bytes[..MAX_ATOM_CHARACTERS];
                 }
                 latin1_chars = i16::try_from(bytes.len()).unwrap();
-                let converted = latin1_to_utf8(bytes);
-                if let Some(atom) = self.lookup(converted.as_ref()) {
+                let mut utf8_copy = [MaybeUninit::uninit(); MAX_ATOM_SZ_FROM_LATIN1];
+                let converted = raw::latin1_to_utf8(bytes, &mut utf8_copy);
+                if let Some(atom) = self.lookup(converted) {
                     return Ok(atom);
                 }
-                return self.insert(converted.as_ref(), latin1_chars);
+                return self.insert(converted, latin1_chars);
             }
             AtomEncoding::Utf8 => {
                 if bytes.len() > MAX_ATOM_SZ_LIMIT && !trunc {
@@ -336,8 +352,8 @@ impl AtomTable {
                 if name.len() > MAX_ATOM_CHARACTERS {
                     return None;
                 }
-                let converted = latin1_to_utf8(name);
-                self.lookup(converted.as_ref())
+                let mut utf8_copy = [MaybeUninit::uninit(); MAX_ATOM_SZ_FROM_LATIN1];
+                self.lookup(raw::latin1_to_utf8(name, &mut utf8_copy))
             }
             AtomEncoding::Utf8 => {
                 if name.len() > MAX_ATOM_SZ_LIMIT {
@@ -351,14 +367,14 @@ impl AtomTable {
     /// Return immutable atom text for a valid index without taking the table lock.
     // Port of erts/emulator/beam/atom.c:107 (erts_atom_get_name), OTP-29.1.1.
     pub fn text(&self, atom: Atom) -> &str {
-        self.record(atom).name()
+        self.atom_tab(atom).name()
     }
 
     /// The global-literal UTF-8 binary (`Atom.u.bin`).
     ///
     /// `atom_to_binary` with `utf8` returns this term. It is not copied.
     pub fn utf8_literal(&self, atom: Atom) -> Term {
-        self.record(atom).bin
+        self.atom_tab(atom).bin
     }
 
     /// Whether the stored UTF-8 bytes are already the Latin-1 encoding.
@@ -366,7 +382,7 @@ impl AtomTable {
     /// `None` when a character does not fit in Latin-1. `Some(true)` means
     /// `atom_to_binary` with `latin1` returns [`Self::utf8_literal`].
     pub fn latin1_is_stored(&self, atom: Atom) -> Option<bool> {
-        let rec = self.record(atom);
+        let rec = self.atom_tab(atom);
         if rec.latin1_chars < 0 {
             return None;
         }
@@ -374,15 +390,15 @@ impl AtomTable {
     }
 
     /// Read `len`, `name`, and `latin1_chars` from the stable atom entry.
-    // Port of atom_tab(atom_val(atom)) in erts/emulator/beam/external.c (enc_atom,
-    // encode_atom_size), OTP-29.1.1.
+    // Port of erts/emulator/beam/external.c (enc_atom), OTP-29.1.1.
     #[inline(always)]
     pub fn entry(&self, atom: Atom) -> AtomEntryRef<'_> {
-        let rec = self.record(atom);
+        let rec = self.atom_tab(atom);
         AtomEntryRef {
             name: rec.name(),
             len: rec.len as usize,
             latin1_chars: rec.latin1_chars,
+            bin: rec.bin,
         }
     }
 
@@ -390,7 +406,7 @@ impl AtomTable {
     ///
     /// Port of erts/emulator/beam/atom.h (`Atom.latin1_chars`), OTP-29.1.1.
     pub fn latin1_char_count(&self, atom: Atom) -> Option<usize> {
-        usize::try_from(self.record(atom).latin1_chars).ok()
+        usize::try_from(self.atom_tab(atom).latin1_chars).ok()
     }
 
     /// Low 32 bits of the atom's bucket hash.
@@ -405,14 +421,14 @@ impl AtomTable {
     )]
     #[inline(always)]
     pub fn hash(&self, atom: Atom) -> u32 {
-        self.record(atom).hvalue() as u32
+        self.atom_tab(atom).hvalue() as u32
     }
 
     /// Full bucket hash (`HashValue`, 64-bit on this build).
     ///
     /// ETS `MAKE_HASH` uses this word for atom keys.
     pub fn hvalue(&self, atom: Atom) -> u64 {
-        self.record(atom).hvalue()
+        self.atom_tab(atom).hvalue()
     }
 
     /// Latin-1 bytes of `atom`, or `None` when a character does not fit in Latin-1.
@@ -420,19 +436,21 @@ impl AtomTable {
     /// Port of `atom_to_binary` when the encoding is `latin1`
     /// (`erts/emulator/beam/erl_unicode.c` atom_to_binary), OTP-29.1.1.
     pub fn latin1_bytes(&self, atom: Atom) -> Option<Vec<u8>> {
-        let rec = self.record(atom);
+        let rec = self.atom_tab(atom);
         if rec.latin1_chars < 0 {
             return None;
         }
         if rec.latin1_chars as usize == rec.len as usize {
             return Some(rec.name().as_bytes().to_vec());
         }
-        Some(utf8_to_latin1(rec.name().as_bytes()))
+        let mut bytes = vec![0; rec.latin1_chars as usize];
+        erts_utf8_to_latin1(&mut bytes, rec.name().as_bytes());
+        Some(bytes)
     }
 
     /// Term order of two atoms. Port of `erl_utils.h:193` (`erts_cmp_atoms`), OTP-29.1.1.
     pub fn cmp_atoms(&self, a: Atom, b: Atom) -> isize {
-        cmp_recs(self.record(a), self.record(b))
+        cmp_recs(self.atom_tab(a), self.atom_tab(b))
     }
 
     /// `atom_info(to, to_arg)`: the atom table's `index_info`, under the read lock unless
@@ -560,10 +578,10 @@ impl AtomTable {
         Ok(Atom(ix as u32))
     }
 
-    /// `atom_tab(atom)`.
+    /// Look up the permanent atom record by index without taking the table lock.
     // Port of erts/emulator/beam/atom.h (atom_tab), OTP-29.1.1.
     #[inline(always)]
-    fn record(&self, atom: Atom) -> &AtomRec {
+    pub fn atom_tab(&self, atom: Atom) -> &AtomRec {
         self.index.erts_index_lookup(atom.0 as usize)
     }
 }
@@ -637,42 +655,26 @@ pub(crate) fn atom_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn latin1_to_utf8(src: &[u8]) -> Cow<'_, [u8]> {
-    // Port of atom.c:193 (latin1_to_utf8).
-    let Some(first) = src.iter().position(|byte| byte & 0x80 != 0) else {
-        return Cow::Borrowed(src);
-    };
-    let mut dst = Vec::with_capacity(src.len() + (src.len() - first));
-    dst.extend_from_slice(&src[..first]);
-    for &byte in &src[first..] {
-        if byte & 0x80 == 0 {
-            dst.push(byte);
-        } else {
-            dst.push(0xc0 | (byte >> 6));
-            dst.push(0x80 | (byte & 0x3f));
-        }
-    }
-    Cow::Owned(dst)
-}
-
+/// Transcode a UTF-8 atom name whose characters all fit in Latin-1.
+// Port of erts/emulator/beam/erl_unicode.c:2918 (erts_utf8_to_latin1), OTP-29.1.1.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "erts erl_unicode.c erts_utf8_to_latin1 truncates"
 )]
-fn utf8_to_latin1(source: &[u8]) -> Vec<u8> {
-    // Port of erl_unicode.c:2918 (erts_utf8_to_latin1).
-    let mut dest = Vec::with_capacity(source.len());
+pub fn erts_utf8_to_latin1(dest: &mut [u8], source: &[u8]) {
     let mut pos = 0;
+    let mut out = 0;
     while pos < source.len() {
         if source[pos] & 0x80 == 0 {
-            dest.push(source[pos]);
+            dest[out] = source[pos];
             pos += 1;
         } else {
-            dest.push(((u16::from(source[pos]) << 6) | u16::from(source[pos + 1] & 0x3f)) as u8);
+            dest[out] = ((u16::from(source[pos]) << 6) | u16::from(source[pos + 1] & 0x3f)) as u8;
             pos += 2;
         }
+        out += 1;
     }
-    dest
+    debug_assert_eq!(out, dest.len());
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

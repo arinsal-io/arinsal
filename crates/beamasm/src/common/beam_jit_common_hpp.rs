@@ -235,7 +235,7 @@ pub type ErtsBsPutStringFn = extern "C" fn(*mut u64, *const u8, u64);
 pub type ErtsBsPutUtf16Fn = extern "C" fn(*mut u64, arinsal_term::Term, u64) -> i32;
 /// `ErlSubBits *erts_bs_start_match_3(Process *, Eterm)`.
 pub type ErtsBsStartMatch3Fn =
-    extern "C" fn(*mut crate::ProcessHeader, arinsal_term::Term) -> *mut u64;
+    unsafe extern "C" fn(*mut crate::ProcessHeader, arinsal_term::Term) -> *mut u64;
 /// `Eterm erts_bsl(Process *p, Eterm arg1, Eterm arg2)`.
 pub type ErtsBslFn = extern "C" fn(
     *mut crate::ProcessHeader,

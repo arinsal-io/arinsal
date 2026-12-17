@@ -90,3 +90,40 @@ fn module_string_table_matches_erl() {
         .unwrap();
     run_both(&reference, "jit_string_table", &beam);
 }
+
+#[test]
+fn bs_match_utf8_contexts_and_tails_match_erl() {
+    let reference = RefErl::start().expect("reference erl");
+    let beam = reference
+        .compile_named(
+            "jit_utf8_match",
+            r#"
+                -module(jit_utf8_match).
+                -export([run/0]).
+
+                run() ->
+                    Inputs = [<<>>, <<0>>, <<127>>, <<16#c2,16#a2>>,
+                              <<16#e2,16#82,16#ac>>, <<16#f4,16#8f,16#bf,16#bf>>,
+                              <<16#80>>, <<16#c0,16#af>>, <<16#e0,16#80,16#80>>,
+                              <<16#ed,16#a0,16#80>>, <<16#f0,16#80,16#80,16#af>>,
+                              <<16#f4,16#90,16#80,16#80>>, <<16#e2,16#82>>,
+                              <<16#c2,16#41>>, <<16#ff>>],
+                    [views(Input) || Input <- Inputs].
+
+                views(Input) ->
+                    Payload = binary:copy(<<"text">>, 24),
+                    Long = <<Input/binary, Payload/binary>>,
+                    Padded = <<5:3, Long/binary, 0:5>>,
+                    Size = byte_size(Long),
+                    <<_:3, Unaligned:Size/binary, _:5>> = Padded,
+                    {step(Input), step(Long), step(Unaligned)}.
+
+                step(<<Codepoint/utf8, Rest/binary>>) -> {ok, Codepoint, Rest};
+                step(<<Byte, Rest/binary>>) -> {invalid, Byte, Rest};
+                step(<<>>) -> eof.
+            "#,
+            &[],
+        )
+        .unwrap();
+    run_both(&reference, "jit_utf8_match", &beam);
+}

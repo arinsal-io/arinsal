@@ -723,6 +723,12 @@ pub(in crate::db) struct HashReadLock<'a> {
 }
 
 impl HashReadLock<'_> {
+    /// `RUNLOCK_HASH` before next_slot acquires a different stripe.
+    #[inline]
+    pub(in crate::db) fn runlock(&mut self) {
+        drop(self._guard.take());
+    }
+
     fn covers(&self, slot: usize) -> bool {
         slot & self.mask == self.index
     }

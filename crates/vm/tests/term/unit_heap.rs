@@ -4,7 +4,7 @@
 use arinsal_difftest::RefErl;
 use arinsal_term::raw::heap_words::heap_realloc;
 use arinsal_term::{
-    HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap, pflags, to_owned,
+    HeapAlloc, HeapFactory, ProcessHeap, Term, TermBuilder, VecHeap, pflags, to_owned,
 };
 
 /// Read one heap word.
@@ -41,6 +41,7 @@ fn typed_heap_constructors_match_erts_on_young_heap_and_fragments() {
         .tuple2_at(a, b);
     similar_asserts::assert_eq!(heap.used_words(), 3);
 
+    let mut digits = [1, 0].into_iter();
     let terms = [
         tuple,
         heap.reserve_native_halloc(4, 2)
@@ -53,7 +54,8 @@ fn typed_heap_constructors_match_erts_on_young_heap_and_fragments() {
         heap.halloc(10).map3_at([a, b, c], [x, y, z]),
         heap.halloc(2).cons_at(a, b),
         heap.halloc(3).write_heap_bitstring(&[0xda], 1, 7),
-        heap.halloc(3).make_pos_bignum_at(2, |digits| digits[1] = 1),
+        heap.halloc(3)
+            .make_pos_bignum_at(2, || digits.next().unwrap()),
         heap.halloc(3).pos_bignum_prefix_at(2, [0, 1]),
         heap.halloc(3).neg_bignum_prefix_at(2, [0, 1]),
         {
@@ -157,7 +159,11 @@ fn bignum_multiplication_can_read_the_same_operand_twice() {
 #[test]
 fn temporary_factory_grows_and_keeps_prior_terms_stable() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mut heap = TemporaryHeapFactory::new();
+    let mut heap = HeapFactory::tmp_init(
+        std::ptr::null_mut(),
+        0,
+        arinsal_alloc::typed::ErtsAlcType::TMP,
+    );
     let first = TermBuilder::new(&mut heap).tuple(&[Term::small(17).unwrap()]);
     let values = (0..400).map(|value| Term::small(value).unwrap());
     let list = TermBuilder::new(&mut heap).list_from_iter(values);

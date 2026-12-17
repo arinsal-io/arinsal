@@ -3,7 +3,7 @@
 
 use super::*;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{BinRef, copy_binary_to_buffer};
+use arinsal_term::raw::{copy_binary_to_buffer, copy_binary_to_buffer_raw, erts_get_bitstring};
 
 /// Append bits to a binary result at the next write position.
 #[inline]
@@ -104,7 +104,7 @@ fn copy_pass<const UNIT: usize>(
             obj = estack.pop();
         }
         resume = false;
-        while let Ok(cons) = Cons::try_from(obj) {
+        while let Some(cons) = Cons::list_val(obj) {
             yield_count -= 1;
             if yield_count <= 0 {
                 break 'pass Some(obj);
@@ -133,8 +133,8 @@ fn copy_pass<const UNIT: usize>(
                 offset += 8;
                 obj = tail;
                 continue;
-            } else if let Ok(source) = BinRef::try_from(obj) {
-                if should_copy::<UNIT>(threshold, source.start_bit(), source.bit_len()) {
+            } else if let Some(source @ (_, source_offset, size)) = erts_get_bitstring(obj) {
+                if should_copy::<UNIT>(threshold, source_offset, size) {
                     if copy_bitstring(from, base, &mut offset, source, &mut yield_count) {
                         estack.push(tail);
                         break 'pass Some(obj);
@@ -142,7 +142,7 @@ fn copy_pass<const UNIT: usize>(
                 } else {
                     vec_enqueue(vec, *to_base, offset, p, obj);
                 }
-            } else if Cons::try_from(obj).is_ok() {
+            } else if Cons::list_val(obj).is_some() {
                 estack.push(tail);
                 continue;
             }
@@ -151,8 +151,8 @@ fn copy_pass<const UNIT: usize>(
         yield_count -= 1;
         if yield_count <= 0 {
             break 'pass Some(obj);
-        } else if let Ok(source) = BinRef::try_from(obj) {
-            if should_copy::<UNIT>(threshold, source.start_bit(), source.bit_len()) {
+        } else if let Some(source @ (_, source_offset, size)) = erts_get_bitstring(obj) {
+            if should_copy::<UNIT>(threshold, source_offset, size) {
                 if copy_bitstring(from, base, &mut offset, source, &mut yield_count) {
                     break 'pass Some(obj);
                 }
@@ -196,31 +196,24 @@ fn copy_bitstring(
     from: &mut PartialLeaf,
     base: *mut u8,
     to_offset: &mut usize,
-    source: BinRef<'_>,
+    (source, source_offset, source_size): (*const u8, usize, usize),
     yield_count: &mut i32,
 ) -> bool {
-    let (bytes, offset, size) = if from.base == 0 {
-        (source.window(), source.start_bit(), source.bit_len())
+    let (source, offset, size) = if from.base == 0 {
+        (source, source_offset, source_size)
     } else {
         let address = std::mem::take(&mut from.base);
-        let offset = from.offset;
-        let size = from.size;
-        // SAFETY: the saved interval belongs to the original argument. Collection was disabled
-        // before trapping, and the argument and its backing binary stay live until completion.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(address as *const u8, (offset + size).div_ceil(8))
-        };
-        (bytes, offset, size)
+        (address as *const u8, from.offset, from.size)
     };
     let copy_limit = (*yield_count as usize + 1) * COPY_BITS_PER_YIELD;
     let copy_size = size.min(copy_limit);
     // SAFETY: sizing reserved this range. The walk writes the output sequentially, and the
-    // leaf and newly allocated output are disjoint. A zero-size copy leaves a null base alone.
-    unsafe { copy_binary_to_buffer(base, *to_offset, bytes, offset, copy_size) };
+    // leaf and newly allocated output are disjoint. The saved source remains live across traps.
+    unsafe { copy_binary_to_buffer_raw(base, *to_offset, source, offset, copy_size) };
     *to_offset += copy_size;
     if copy_size < size {
         *from = PartialLeaf {
-            base: bytes.as_ptr() as usize,
+            base: source as usize,
             offset: offset + copy_size,
             size: size - copy_size,
         };

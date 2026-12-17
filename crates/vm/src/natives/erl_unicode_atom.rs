@@ -1,4 +1,5 @@
-//! Atom and binary conversion BIFs of erl_unicode.c (the atom half of erl_unicode.c).
+// Port of erts/emulator/beam/erl_unicode.c.
+//! Atom and binary conversion BIFs.
 //!
 //! Port of erts/emulator/beam/erl_unicode.c (atom_to_binary_2, binary_to_atom_2,
 //! binary_to_existing_atom_2, unicode_bin_is_7bit_1), OTP-29.1.1. Every body is a
@@ -8,15 +9,6 @@ use crate::natives::bif::{bif_badarg, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{AtomEncoding, AtomError, ErtsCodePtr, Term, TermBuilder, atoms, global_atoms};
 
-fn encoding(term: Term) -> Option<AtomEncoding> {
-    let name = term.as_atom().map(|atom| global_atoms().text(atom))?;
-    match name {
-        "utf8" | "unicode" => Some(AtomEncoding::Utf8),
-        "latin1" => Some(AtomEncoding::Latin1),
-        _ => None,
-    }
-}
-
 /// `atom_to_binary/2`.
 // Port of erts/emulator/beam/erl_unicode.c (atom_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn atom_to_binary_2(
@@ -24,25 +16,28 @@ pub(crate) extern "C" fn atom_to_binary_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    let mut process = crate::CP::bif_p(c_p);
-    let [term, encoding_term] = crate::bif_table::bif_args::<2>(reg);
-    let (Some(atom), Some(encoding)) = (term.as_atom(), encoding(encoding_term)) else {
+    let [term, enc] = crate::bif_table::bif_args::<2>(reg);
+    let Some(atom) = term.as_atom() else {
         return bif_badarg(c_p);
     };
-    let table = global_atoms();
-    if encoding == AtomEncoding::Utf8 {
-        return table.utf8_literal(atom);
-    }
-    match table.latin1_is_stored(atom) {
-        Some(true) => table.utf8_literal(atom),
-        Some(false) => {
-            let Some(bytes) = table.latin1_bytes(atom) else {
-                return bif_badarg(c_p);
-            };
+    let entry = global_atoms().entry(atom);
+    if enc == Term::atom(atoms::LATIN1) {
+        let Ok(chars) = usize::try_from(entry.latin1_chars) else {
+            return bif_badarg(c_p);
+        };
+        if chars == entry.len {
+            entry.bin
+        } else {
+            let mut process = crate::CP::bif_p(c_p);
             TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(process.heap_mut()))
-                .binary(&bytes)
+                .binary_from_fn(chars, |bytes| {
+                    arinsal_term::erts_utf8_to_latin1(bytes, entry.name.as_bytes());
+                })
         }
-        None => bif_badarg(c_p),
+    } else if enc == Term::atom(atoms::UTF8) || enc == Term::atom(atoms::UNICODE) {
+        entry.bin
+    } else {
+        bif_badarg(c_p)
     }
 }
 
@@ -66,13 +61,19 @@ pub(crate) extern "C" fn binary_to_existing_atom_2(
     atom_from_binary(c_p, reg, true)
 }
 
+// Port of erts/emulator/beam/erl_unicode.c:1963 (binary_to_atom), OTP-29.1.1.
+#[inline(always)]
 fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> Term {
-    let [binary, encoding_term] = crate::bif_table::bif_args::<2>(reg);
-    let Some(encoding) = encoding(encoding_term) else {
-        return bif_badarg(c_p);
-    };
+    let [binary, enc] = crate::bif_table::bif_args::<2>(reg);
     // erts_get_aligned_binary_bytes: an unaligned binary is copied; tail bits give NULL.
     let atom = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
+        let encoding = if enc == Term::atom(atoms::LATIN1) {
+            AtomEncoding::Latin1
+        } else if enc == Term::atom(atoms::UTF8) || enc == Term::atom(atoms::UNICODE) {
+            AtomEncoding::Utf8
+        } else {
+            return Err(AtomError::BadEncoding);
+        };
         if existing {
             global_atoms()
                 .existing(bytes, encoding)

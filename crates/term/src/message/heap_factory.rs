@@ -1,7 +1,11 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_message.h (ErtsHeapFactory), OTP-29.1.1.
 use crate::erl_vm_h::allocation_oom;
 use crate::raw::{OffHeapHeader, Uninit};
-use crate::{HeapAlloc, HeapBlockBuilder, Node, ProcessHeap, Term, TermBuilder};
+use crate::{HeapAlloc, HeapBlockBuilder, HeapWithOffHeap, Node, ProcessHeap, Term, TermBuilder};
+
+use super::ErlOffHeap;
+pub use super::raw::HeapFactory;
+use super::raw::HeapFactoryMode;
 
 /// A block taken from a heap in one `HAlloc` whose unused tail is handed back on drop: the
 /// `hp`/`hp_end` of an `ErtsHeapFactory`.
@@ -37,17 +41,6 @@ pub struct HeapFactoryMark {
     heap_frags_saved_used: usize,
     off_heap_first: usize,
     overhead: u64,
-}
-
-/// A suspended heap reservation whose owning process heap remains live across a BIF trap.
-///
-/// Resume this value only with the same live allocator. `ProcessHeap` allocations stay at a
-/// stable address while GC is disabled for the trapped BIF.
-pub struct HeapReservationState {
-    start: usize,
-    cur: usize,
-    end: usize,
-    allocator: usize,
 }
 
 impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
@@ -121,29 +114,6 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
         std::mem::forget(self);
         cur
     }
-    /// Reattach a reservation suspended by [`Self::suspend`].
-    pub fn resume(heap: &'a mut H, state: HeapReservationState) -> Self {
-        assert_eq!(heap.allocator_identity(), state.allocator);
-        Self {
-            heap,
-            start: state.start as *mut u64,
-            cur: state.cur as *mut u64,
-            end: state.end as *mut u64,
-            mode: ReservationMode::Halloc,
-        }
-    }
-    /// Suspend this reservation without returning its unused words.
-    pub fn suspend(self) -> HeapReservationState {
-        debug_assert!(self.mode == ReservationMode::Halloc);
-        let state = HeapReservationState {
-            start: self.start as usize,
-            cur: self.cur as usize,
-            end: self.end as usize,
-            allocator: self.heap.allocator_identity(),
-        };
-        std::mem::forget(self);
-        state
-    }
     /// Cursor (`HEAP_TOP` after the `HAlloc` of this block).
     #[inline]
     pub fn cursor(&self) -> *mut u64 {
@@ -214,27 +184,6 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     }
 }
 
-/// `ErtsHeapFactory` of a process in `FACTORY_HALLOC` mode: the saved allocation state plus the
-/// block `erts_factory_proc_prealloc_init` took, kept between the slices of a trapping BIF.
-///
-/// Port of erts/emulator/beam/erl_message.c (`erts_factory_proc_prealloc_init`,
-/// `erts_factory_close`, `erts_factory_undo`) and the `hp`/`hp_end` fields of `ErtsHeapFactory`
-/// in erl_message.h, OTP-29.1.1. The process heap stays live and GC disabled while it is
-/// parked, as for the BIF argument roots erts holds across a trap.
-pub struct HeapFactory {
-    mode: HeapFactoryMode,
-}
-
-// ErtsHeapFactory.mode in erl_message.h, OTP-29.1.1.
-enum HeapFactoryMode {
-    Halloc {
-        mark: HeapFactoryMark,
-        block: Option<HeapReservationState>,
-    },
-    Message(crate::message::MessageHeapFactory),
-    Closed,
-}
-
 /// The exact word block and off-heap list being filled by `erts_produce_heap`.
 pub struct HeapFactoryBuilder<'a> {
     heap: &'a mut ProcessHeap,
@@ -250,59 +199,71 @@ impl HeapFactoryBuilder<'_> {
     }
 }
 
+impl Default for HeapFactory {
+    fn default() -> Self {
+        Self::CLOSED
+    }
+}
+
 impl HeapFactory {
+    /// `erts_factory_dummy_init`: a closed factory that produces nothing, the state of
+    /// `B2TContext.u.dc.factory` before `B2TDecodeInit`.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_dummy_init), OTP-29.1.1.
+    pub const fn dummy_init() -> Self {
+        Self::CLOSED
+    }
+
     /// `erts_factory_proc_init(&factory, p)`: keep the young-heap tail as the factory's
     /// `hp`/`hp_end` block, then move `p->htop` to `HEAP_LIMIT(p)` until close.
     // Port of erts/emulator/beam/erl_message.c (`erts_factory_proc_init`), OTP-29.1.1.
     pub fn proc_init(heap: &mut ProcessHeap) -> Self {
         let mark = heap.factory_mark();
-        let start = heap.abi.htop as usize;
-        let end = heap.heap_limit() as usize;
-        let allocator = heap.allocator_identity();
-        if start != 0 {
-            heap.abi.htop = end as *mut u64;
-        }
-        Self {
-            mode: HeapFactoryMode::Halloc {
-                mark,
-                block: Some(HeapReservationState {
-                    start,
-                    cur: start,
-                    end,
-                    allocator,
-                }),
-            },
-        }
-    }
-
-    /// Initialize a message factory with its standalone buffer and that buffer's off-heap list.
-    // Port of erts/emulator/beam/erl_message.c (`erts_factory_selfcontained_message_init`) and
-    // erl_proc_sig_queue.c (`handle_process_info`, `new_message_buffer`), OTP-29.1.1.
-    pub fn selfcontained_message_init(reserve: usize) -> Self {
-        Self {
-            mode: HeapFactoryMode::Message(crate::message::MessageHeapFactory::new(reserve)),
-        }
-    }
-
-    /// Close a message factory and shrink a single fragment, rebasing the result if it moved.
-    // Port of erts/emulator/beam/erl_message.c (erts_factory_trim_and_close), OTP-29.1.1.
-    pub fn trim_and_close(self, root: &mut Term) -> crate::message::NodeFragment {
-        let HeapFactoryMode::Message(factory) = self.mode else {
-            panic!("expected a message heap factory");
+        let start = heap.abi.htop;
+        let end = if start.is_null() {
+            start
+        } else {
+            heap.heap_limit()
         };
-        factory.trim_and_close(root)
+        let factory = Self::halloc(heap, mark, start, start, end);
+        if !start.is_null() {
+            heap.abi.htop = end;
+        }
+        factory
     }
 
     /// `erts_factory_proc_prealloc_init(&factory, p, size)`: save the allocation state and
     /// `HAlloc` `size` words (a heap fragment when the young heap is full).
     pub fn proc_prealloc_init(heap: &mut ProcessHeap, size: usize) -> Self {
         let mark = heap.factory_mark();
-        let block = HeapReservation::new(heap, size).suspend();
+        let original_htop = heap.abi.htop;
+        let start = heap.alloc_halloc(size);
+        Self::halloc(heap, mark, original_htop, start, start.wrapping_add(size))
+    }
+
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_proc_init and
+    // erts_factory_proc_prealloc_init), OTP-29.1.1.
+    pub(super) fn halloc(
+        heap: &mut ProcessHeap,
+        mark: HeapFactoryMark,
+        original_htop: *mut u64,
+        hp_start: *mut u64,
+        hp_end: *mut u64,
+    ) -> Self {
         Self {
-            mode: HeapFactoryMode::Halloc {
-                mark,
-                block: Some(block),
+            mode: HeapFactoryMode::Halloc,
+            p: std::ptr::from_mut(heap),
+            hp_start,
+            original_htop,
+            hp: hp_start,
+            hp_end,
+            heap_frags_saved: mark.heap_frags_saved as *mut _,
+            heap_frags_saved_used: mark.heap_frags_saved_used,
+            off_heap: &mut heap.abi.off_heap,
+            off_heap_saved: ErlOffHeap {
+                first: mark.off_heap_first,
+                overhead: mark.overhead,
             },
+            ..Self::CLOSED
         }
     }
 
@@ -317,15 +278,19 @@ impl HeapFactory {
         extra: usize,
         build: impl FnOnce(&mut TermBuilder<'_, HeapFactoryBuilder<'_>>) -> R,
     ) -> R {
-        let (start, off_heap) = match &mut self.mode {
-            HeapFactoryMode::Message(factory) => {
-                let (start, off_heap) = factory.produce(words, extra);
+        let (start, off_heap) = match self.mode {
+            HeapFactoryMode::Message | HeapFactoryMode::HeapFrags => {
+                let (start, off_heap) = self.produce_message(words, extra);
                 (start, Some(off_heap))
             }
-            HeapFactoryMode::Halloc { block, .. } => {
-                (Self::produce_halloc(block, heap, words, extra), None)
+            HeapFactoryMode::Halloc => (self.produce_halloc(heap, words, extra), None),
+            // The builder links off-heap objects to the process or to a message fragment.
+            HeapFactoryMode::Static | HeapFactoryMode::Tmp | HeapFactoryMode::Closed => {
+                panic!(
+                    "Invalid factory mode {} for a process build",
+                    self.mode as i32
+                )
             }
-            HeapFactoryMode::Closed => panic!("factory is closed"),
         };
         let mut allocator = HeapFactoryBuilder {
             heap,
@@ -337,28 +302,13 @@ impl HeapFactory {
         build(&mut builder)
     }
 
-    /// Produce the three words of a `TUPLE2` at the factory cursor.
-    // Port of erts/emulator/beam/erl_bif_info.c:2332-2333 (process_info_aux), OTP-29.1.1.
+    /// `hp = erts_produce_heap(factory, 3, xtra)` and `TUPLE2(hp, a, b)`.
+    // Port of erts/emulator/beam/io.c (port_sig_call and erts_port_call: the `{ok, Term}`
+    // reply), OTP-29.1.1.
     #[inline]
-    pub fn produce_tuple2(
-        &mut self,
-        heap: &mut ProcessHeap,
-        extra: usize,
-        key: Term,
-        value: Term,
-    ) -> Term {
-        let destination = match &mut self.mode {
-            HeapFactoryMode::Message(factory) => {
-                let start = factory.produce(3, extra).0;
-                Uninit::from_allocation(factory, start, 3)
-            }
-            HeapFactoryMode::Halloc { block, .. } => {
-                let start = Self::produce_halloc(block, heap, 3, extra);
-                Uninit::from_allocation(heap, start, 3)
-            }
-            HeapFactoryMode::Closed => panic!("factory is closed"),
-        };
-        destination.tuple2_at(key, value)
+    pub fn produce_tuple2(&mut self, xtra: usize, a: Term, b: Term) -> Term {
+        let hp = self.produce_heap(3, xtra);
+        Uninit::from_allocation(self, hp, 3).tuple2_at(a, b)
     }
 
     // Port of `erts_produce_heap` for HAMT nodes in erl_map.c:857-1158, OTP-29.1.1.
@@ -369,104 +319,158 @@ impl HeapFactory {
         words: usize,
         extra: usize,
     ) -> HeapBlockBuilder {
-        let start = Self::produce_halloc(self.halloc_block(), heap, words, extra);
+        let start = self.produce_halloc(heap, words, extra);
         HeapBlockBuilder::from_words(start, words)
     }
 
+    #[inline(always)]
+    fn produce_halloc(&mut self, heap: &mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
+        debug_assert_eq!(self.p, std::ptr::from_mut(heap));
+        self.produce_heap(words, extra)
+    }
+
+    /// `erts_produce_heap(factory, need, xtra)`: `need` words at `hp`, through
+    /// `erts_reserve_heap__` when the block is full.
     // Port of erts/emulator/beam/erl_message.h (erts_produce_heap), OTP-29.1.1: the fast path
     // is inline, the overflow arm is the out-of-line `erts_reserve_heap__`.
     #[inline(always)]
-    fn produce_halloc(
-        slot: &mut Option<HeapReservationState>,
-        heap: &mut ProcessHeap,
-        words: usize,
-        extra: usize,
-    ) -> *mut u64 {
-        let block = slot.as_mut().expect("factory block is parked");
-        // erts keeps `factory->p`; here the heap is passed in, so the pairing is an ASSERT.
-        debug_assert_eq!(block.allocator, heap.allocator_identity());
-        let available = (block.end - block.cur) / std::mem::size_of::<u64>();
-        if words <= available {
-            let start = block.cur;
-            block.cur += words * std::mem::size_of::<u64>();
-            return start as *mut u64;
+    pub fn produce_heap(&mut self, need: usize, xtra: usize) -> *mut u64 {
+        debug_assert!(self.mode != HeapFactoryMode::Closed);
+        if need > (self.hp_end.addr() - self.hp.addr()) / size_of::<u64>() {
+            self.reserve_heap__(need, xtra);
         }
-        Self::reserve_heap(slot, heap, words, extra)
+        let res = self.hp;
+        self.hp = res.wrapping_add(need);
+        res
     }
 
-    // Port of erts/emulator/beam/erl_message.c (erts_reserve_heap__, FACTORY_HALLOC), OTP-29.1.1.
-    #[cold]
-    #[inline(never)]
-    fn reserve_heap(
-        slot: &mut Option<HeapReservationState>,
-        heap: &mut ProcessHeap,
-        words: usize,
-        extra: usize,
-    ) -> *mut u64 {
-        let block = slot.as_mut().expect("factory block is parked");
-        // erts returns the unused factory tail before HAllocX, allowing the allocation to
-        // use the young heap again before it falls back to a heap fragment.
-        heap.hrelease(block.end as *mut u64, block.cur as *mut u64);
-        let start = heap.alloc_halloc_with_extra(words, extra) as usize;
-        let end = start + words * std::mem::size_of::<u64>();
-        *slot = Some(HeapReservationState {
-            start,
-            cur: end,
-            end,
-            allocator: heap.allocator_identity(),
-        });
-        start as *mut u64
+    /// `erts_reserve_heap(factory, need)`: make `need` words available at `hp` without
+    /// advancing it.
+    // Port of erts/emulator/beam/erl_message.c (erts_reserve_heap), OTP-29.1.1.
+    #[inline]
+    pub fn reserve_heap(&mut self, need: usize) -> *mut u64 {
+        debug_assert!(self.mode != HeapFactoryMode::Closed);
+        if need > (self.hp_end.addr() - self.hp.addr()) / size_of::<u64>() {
+            self.reserve_heap__(need, 200);
+        }
+        self.hp
     }
 
-    fn halloc_block(&mut self) -> &mut Option<HeapReservationState> {
-        let HeapFactoryMode::Halloc { block, .. } = &mut self.mode else {
-            panic!("expected a process heap factory");
-        };
-        block
+    /// `factory->hp`: a decoder reads it into its local `hp` on entry.
+    // Port of erts/emulator/beam/external.c (dec_term: `hp = factory->hp`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn cursor(&self) -> *mut u64 {
+        self.hp
     }
 
-    /// Take the `hp`/`hp_end` block out of the factory to produce heap from it.
-    ///
-    /// # Panics
-    /// When the block is already taken or was closed.
-    pub fn open<'a>(&mut self, heap: &'a mut ProcessHeap) -> HeapReservation<'a, ProcessHeap> {
-        HeapReservation::resume(
-            heap,
-            self.halloc_block().take().expect("factory block is parked"),
-        )
+    /// `factory->hp = hp`: store the decoder's local `hp` back at yield, before the map fixup
+    /// and on exit. `hp` must lie in `[factory->hp, factory->hp_end]`.
+    // Port of erts/emulator/beam/external.c (dec_term: `factory->hp = hp`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn set_cursor(&mut self, hp: *mut u64) {
+        debug_assert!(hp.addr() >= self.hp.addr() && hp.addr() <= self.hp_end.addr());
+        self.hp = hp;
     }
 
-    /// Park the block after a slice that has not finished (`ctx->u.dc.factory` stays).
-    pub fn park(&mut self, block: HeapReservation<'_, ProcessHeap>) {
-        let slot = self.halloc_block();
-        assert!(slot.is_none(), "factory block is already parked");
-        *slot = Some(block.suspend());
-    }
-
-    /// `erts_factory_close`: `HRelease(p, hp_end, hp)` on a parked block.
-    pub fn close(&mut self, heap: &mut ProcessHeap) {
-        let mode = std::mem::replace(&mut self.mode, HeapFactoryMode::Closed);
-        if let HeapFactoryMode::Halloc {
-            block: Some(block), ..
-        } = mode
-        {
-            heap.hrelease(block.end as *mut u64, block.cur as *mut u64);
+    /// The `HeapFactoryMark` `erts_factory_undo` restores a `FACTORY_HALLOC` factory to.
+    pub(super) fn undo_mark(&self, heap: &ProcessHeap) -> HeapFactoryMark {
+        HeapFactoryMark {
+            htop: self.original_htop.addr().wrapping_sub(heap.abi.heap.addr()) >> 3,
+            heap_frags_saved: self.heap_frags_saved as usize,
+            heap_frags_saved_used: self.heap_frags_saved_used,
+            off_heap_first: self.off_heap_saved.first,
+            overhead: self.off_heap_saved.overhead,
         }
     }
+}
 
-    /// `erts_factory_undo`: drop the off-heap entries and fragments allocated since
-    /// `proc_prealloc_init` and restore the heap top. The unused `hp`/`hp_end` tail is not
-    /// released first: the rollback of `HEAP_TOP` discards it, and the words between the
-    /// block cursor and the decoder's `hp` may still hold off-heap headers the undo unlinks.
-    // Port of erts/emulator/beam/erl_message.c (erts_factory_undo), OTP-29.1.1.
-    pub fn undo(&mut self, heap: &mut ProcessHeap) {
-        let HeapFactoryMode::Halloc { mark, .. } =
-            std::mem::replace(&mut self.mode, HeapFactoryMode::Closed)
-        else {
-            panic!("expected a process heap factory");
-        };
-        heap.factory_undo(mark);
+/// `ErtsHeapFactory` as the allocator of a term builder: every word comes from
+/// `erts_produce_heap`, every off-heap object goes to `factory->off_heap`.
+// Port of erts/emulator/beam/erl_message.h (erts_produce_heap) and its users in external.c
+// (dec_term) and erl_map.c (erts_hashmap_from_array), OTP-29.1.1.
+impl HeapAlloc for HeapFactory {
+    #[inline(always)]
+    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        Some(self.produce_heap(words, 0))
     }
+
+    #[inline(always)]
+    fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
+        Some(self.produce_heap(words, extra))
+    }
+
+    #[inline(always)]
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        self.produce_heap(words, 0)
+    }
+
+    #[inline(always)]
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        self.produce_heap(words, extra)
+    }
+
+    // `HRelease` inside the current block, the newest allocation.
+    #[inline(always)]
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.hp, endp);
+            self.hp = ptr;
+        }
+    }
+
+    // Port of erts/emulator/beam/external.c (dec_term, BINARY_EXT: `ERTS_BR_OVERHEAD` and
+    // `factory->off_heap->first = (struct erl_off_heap_header*)br`), OTP-29.1.1.
+    fn link_bin_ref(
+        &mut self,
+        bin_ref: *mut u64,
+        _writable: bool,
+        overhead_words: u64,
+        owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
+    ) {
+        let ohp = self.off_heap_list();
+        OffHeapHeader::from_ptr(bin_ref).set_next(ohp.first);
+        ohp.first = bin_ref.addr();
+        if let Some(owner) = owner {
+            std::mem::forget(owner);
+        }
+        ohp.overhead = ohp.overhead.saturating_add(overhead_words);
+    }
+
+    fn link_node(&mut self, thing: *mut u64, node: Node) {
+        crate::heap::link_node_thing(&mut self.off_heap_list().first, thing, node);
+    }
+
+    fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
+        let ohp = self.off_heap_list();
+        crate::heap::link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
+    }
+
+    fn supports_magic(&self) -> bool {
+        true
+    }
+}
+
+/// Unlink and release the off-heap entries added in front of `saved.first`, then restore
+/// the list's head and overhead.
+// Port of erts/emulator/beam/erl_message.c (erts_factory_undo, FACTORY_HALLOC and
+// FACTORY_STATIC: "Cleanup off-heap"), OTP-29.1.1.
+pub(super) fn undo_off_heap(ohp: &mut ErlOffHeap, saved: ErlOffHeap) {
+    let first = ohp.first;
+    if first == saved.first {
+        return;
+    }
+    let mut prev = first;
+    loop {
+        let next = OffHeapHeader::at(prev).next();
+        if next == saved.first {
+            break;
+        }
+        prev = next;
+    }
+    OffHeapHeader::at(prev).set_next(0);
+    crate::gc::release_off_heap_chain(first);
+    ohp.first = saved.first;
+    ohp.overhead = saved.overhead;
 }
 
 impl HeapAlloc for HeapFactoryBuilder<'_> {
@@ -680,6 +684,13 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     }
 }
 
+impl<H: HeapWithOffHeap + ?Sized> HeapWithOffHeap for HeapReservation<'_, H> {
+    #[inline]
+    fn off_heap(&mut self) -> &mut ErlOffHeap {
+        self.heap.off_heap()
+    }
+}
+
 impl ProcessHeap {
     /// Record the allocation state a failing builder can roll back to.
     // Port of erts/emulator/beam/erl_message.c (erts_factory_proc_init / erts_factory_proc_prealloc_init:
@@ -704,22 +715,13 @@ impl ProcessHeap {
     /// Discard everything allocated since `mark`: off-heap entries, heap fragments and the heap top.
     // Port of erts/emulator/beam/erl_message.c:1543 (erts_factory_undo, FACTORY_HALLOC), OTP-29.1.1.
     pub fn factory_undo(&mut self, mark: HeapFactoryMark) {
-        // Cleanup off-heap: cut the chain at the saved head and release the new entries.
-        let first = self.abi.off_heap.first;
-        if first != mark.off_heap_first {
-            let mut prev = first;
-            loop {
-                let next = OffHeapHeader::at(prev).next();
-                if next == mark.off_heap_first {
-                    break;
-                }
-                prev = next;
-            }
-            OffHeapHeader::at(prev).set_next(0);
-            crate::gc::release_off_heap_chain(first);
-            self.abi.off_heap.first = mark.off_heap_first;
-            self.abi.off_heap.overhead = mark.overhead;
-        }
+        undo_off_heap(
+            &mut self.abi.off_heap,
+            ErlOffHeap {
+                first: mark.off_heap_first,
+                overhead: mark.overhead,
+            },
+        );
         // Free heap frags. erts leaves `mbuf_sz` as it is: the next collection resets it.
         self.abi
             .mbuf

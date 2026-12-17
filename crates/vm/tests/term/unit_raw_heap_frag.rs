@@ -5,7 +5,7 @@ use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::heap_frag::{
     HEAP_FRAG_MEM_OFFSET, HeapFrag, INVALID_HFRAG_PTR, MbufList, free_message_buffer, iter,
 };
-use arinsal_term::{HeapFragsFactory, TemporaryHeapFactory, TermBuilder};
+use arinsal_term::{HeapFactory, TermBuilder};
 use similar_asserts::assert_eq;
 
 #[test]
@@ -13,13 +13,13 @@ fn literal_fragment_factory_grows_and_moves_into_one_area() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     // A list of 40 cons cells and a refc binary (an off-heap object) on a fragment of
     // only 4 words: `erts_reserve_heap__` chains newer fragments in front.
-    let mut factory = HeapFragsFactory::new_literal_fragment(4);
+    let mut factory = HeapFactory::literal_fragment_init(4);
     let text = "a literal list longer than its first fragment";
     let mut builder = TermBuilder::new(&mut factory);
     let list = builder.string_to_list(text);
     let binary = builder.binary(&[7u8; 200]);
     let mut value = builder.tuple2(list, binary);
-    let mut fragments = factory.close();
+    let mut fragments = factory.close_literal_fragments();
     assert!(
         !HeapFrag::from_ptr(fragments.head())
             .unwrap()
@@ -37,12 +37,13 @@ fn literal_fragment_factory_grows_and_moves_into_one_area() {
     drop(area);
 }
 
+// erts_factory_undo (FACTORY_HEAP_FRAGS): the fragments and their off-heap objects are freed.
 #[test]
-fn an_unclosed_literal_factory_frees_its_fragments() {
+fn an_undone_literal_factory_frees_its_fragments() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mut factory = HeapFragsFactory::new_literal_fragment(2);
+    let mut factory = HeapFactory::literal_fragment_init(2);
     TermBuilder::new(&mut factory).binary(&[1u8; 100]);
-    drop(factory);
+    factory.erts_factory_undo();
 }
 
 #[test]
@@ -51,7 +52,9 @@ fn a_record_literal_fits_its_tmp_size_block() {
     let atom = |text: &str| arinsal_term::global_atoms().intern(text).unwrap();
     for num_fields in 0..6u32 {
         let words = arinsal_term::native_record_literal_words(num_fields as usize);
-        let mut factory = TemporaryHeapFactory::with_alloc_block(words, ErtsAlcType::TMP);
+        let mut block = arinsal_alloc::typed::AllocBlock::new(ErtsAlcType::TMP, words);
+        let start = block.as_mut_ptr();
+        let mut factory = HeapFactory::tmp_init(start, words, ErtsAlcType::TMP);
         let fields: Vec<_> = (0..num_fields)
             .map(|i| {
                 (
@@ -64,7 +67,8 @@ fn a_record_literal_fits_its_tmp_size_block() {
             .native_record_literal(atom("module"), atom("record"), true, &fields)
             .unwrap();
         assert!(
-            factory.heap_frags().is_null(),
+            factory.cursor().addr() <= start.addr() + words * 8
+                && factory.cursor().addr() >= start.addr(),
             "{num_fields} fields grew the block"
         );
     }

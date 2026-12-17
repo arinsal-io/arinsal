@@ -473,10 +473,7 @@ impl DistExtFragment {
     // &seq->hfrag) and the control decode), OTP-29.1.1.
     pub fn decode_control<R>(
         &mut self,
-        decode: impl FnOnce(
-            &mut crate::message::MessageHeapBuilder<'_>,
-            &mut ErtsDistExternal<'static>,
-        ) -> R,
+        decode: impl FnOnce(&mut crate::HeapFactory, &mut ErtsDistExternal<'static>) -> R,
     ) -> R {
         self.fragment.set_head_used(0);
         // SAFETY: the control heap ends before the descriptor, so these borrows are disjoint.

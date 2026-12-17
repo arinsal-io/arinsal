@@ -347,12 +347,9 @@ mod tests {
 
         let expected = arinsal_term::to_owned(combined_term).unwrap();
         let mut roots = [separate_term];
-        process.c_p().collect_heap_roots_objv(
-            arinsal_term::raw::INVALID_HFRAG_PTR,
-            &mut roots,
-            &mut [],
-            0,
-        );
+        process
+            .c_p()
+            .collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut roots, 0);
         assert_eq!(process.heap.abi.msg_frag, None);
         assert_eq!(process.heap.fragment_words(), 0);
         assert_eq!(process.heap.off_heap_count(), 1);

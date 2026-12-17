@@ -4,7 +4,7 @@
 //! `decoded_size` over these bytes before constructing a `Reader`.
 
 use super::super::external_dec_size::ValidatedBytes;
-use arinsal_term::{Atom, ExportEntry, HeapAlloc, HeapReservation, Term, TermError};
+use arinsal_term::{Atom, ExportEntry, HeapFactory, Term, TermError};
 
 /// Raw heap-word pointer (`Eterm *`) for `dec_term`'s `hp`, `objp` and `next` chain.
 ///
@@ -132,10 +132,7 @@ pub(super) fn active_export_exists(mfa: (Atom, Atom, u32)) -> bool {
 /// `bytes` must begin with a complete term written by `erts_encode_ext_ets`. The row and
 /// all its off-heap references must remain live throughout this call.
 // Port of erts/emulator/beam/external.c (erts_decode_ext_ets), OTP-29.1.1.
-pub unsafe fn erts_decode_ext_ets<H: HeapAlloc + ?Sized>(
-    heap: &mut HeapReservation<'_, H>,
-    bytes: &[u8],
-) -> Result<Term, TermError> {
+pub unsafe fn erts_decode_ext_ets(heap: &mut HeapFactory, bytes: &[u8]) -> Result<Term, TermError> {
     let mut result = 0;
     let mut flags = super::DecFlags {
         safe: false,
@@ -154,20 +151,13 @@ pub unsafe fn erts_decode_ext_ets<H: HeapAlloc + ?Sized>(
 }
 
 // Port of erts/emulator/beam/external.c (dec_term, [BIT_]BINARY_INTERNAL_REF), OTP-29.1.1.
-pub(super) fn ets_binary<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
-    sub_bits: Option<&[u8]>,
-    bin_ref: &[u8],
-) -> Term {
+pub(super) fn ets_binary(fac: &mut HeapFactory, sub_bits: Option<&[u8]>, bin_ref: &[u8]) -> Term {
     // SAFETY: the trusted ETS reader is the only source of internal binary records.
     unsafe { arinsal_term::raw::decode_ets_binary(fac, sub_bits, bin_ref) }
 }
 
 // Port of erts/emulator/beam/external.c (dec_term, MAGIC_REF_INTERNAL_REF), OTP-29.1.1.
-pub(super) fn ets_magic_ref<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
-    thing: &[u8],
-) -> Result<Term, TermError> {
+pub(super) fn ets_magic_ref(fac: &mut HeapFactory, thing: &[u8]) -> Result<Term, TermError> {
     // SAFETY: the trusted ETS reader is the only source of internal magic records.
     Ok(unsafe { arinsal_term::raw::decode_ets_magic_ref(fac, thing) })
 }

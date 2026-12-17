@@ -3,7 +3,7 @@
 
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::heap_frag::{ErlHeapFragment, iter};
-use arinsal_term::raw::heap_words::{heap_alloc, heap_free};
+use arinsal_term::raw::heap_words::heap_alloc;
 use arinsal_term::{
     HeapAlloc, MoveRange, ProcessHeap, Term, TermBuilder, erts_next_heap_size, heap_sizes,
     offset_heap, offset_off_heap_head,
@@ -200,26 +200,23 @@ fn minor_collection_keeps_empty_off_heap_lists() {
 }
 
 #[test]
-fn old_heap_capacity_failure_stays_a_minor_attempt_until_minor_collection() {
+fn minor_collection_returns_minus_one_when_the_old_heap_has_no_room() {
+    // erl_gc.c:1483-1576 (minor_collection): no room in the old heap for the mature region,
+    // or a full old binary vheap, returns -1 before anything is copied.
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(512);
     init_old_heap(&mut heap, 100);
     heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
     heap.abi.high_water = heap.abi.heap.wrapping_add(80);
+    let before = (heap.abi.heap, heap.abi.old_heap, heap.abi.gen_gcs);
+    let gc_args = (arinsal_term::raw::INVALID_HFRAG_PTR, heap.young_gen_usage());
 
     assert!(!heap.collection_is_major());
-    assert!(heap.minor_falls_back_to_major());
+    assert!(heap.minor_collection(&mut [], 0, gc_args).is_none());
+    assert_eq!((heap.abi.heap, heap.abi.old_heap, heap.abi.gen_gcs), before);
 
-    // `ERTS_HEAP_FREE(ERTS_ALC_T_OLD_HEAP, p->old_heap)` and a larger old generation.
-    let old_heap = std::mem::replace(&mut heap.abi.old_heap, std::ptr::null_mut());
-    heap.abi.old_htop = std::ptr::null_mut();
-    heap.abi.old_hend = std::ptr::null_mut();
-    heap_free(ErtsAlcType::OLD_HEAP, old_heap);
-    init_old_heap(&mut heap, 128);
-    heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
-    assert!(!heap.minor_falls_back_to_major());
-
-    heap.request_full_sweep();
-    assert!(heap.collection_is_major());
-    assert!(!heap.minor_falls_back_to_major());
+    heap.abi.old_htop = heap.abi.old_heap;
+    heap.abi.bin_old_vheap = heap.abi.bin_old_vheap_sz;
+    assert!(heap.minor_collection(&mut [], 0, gc_args).is_none());
+    assert_eq!((heap.abi.heap, heap.abi.old_heap, heap.abi.gen_gcs), before);
 }

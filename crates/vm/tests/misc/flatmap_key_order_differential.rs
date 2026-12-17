@@ -13,7 +13,7 @@ use arinsal_difftest::RefErl;
 const MODULE: &str = "flatmap_key_order_diff";
 const SOURCE: &str = r#"
     -module(flatmap_key_order_diff).
-    -export([literal/0, runtime/0, mixed/0]).
+    -export([literal/0, runtime/0, mixed/0, bitstrings/0, insert/0]).
 
     %% The loader creates the atoms of the atom chunk in chunk order and sorts the literal
     %% map (beam_file.c, erts_cmp_flatmap_keys).
@@ -40,6 +40,28 @@ const SOURCE: &str = r#"
                               {[x], f}, {#{}, g}, {fko_lit_alpha, h}]),
         maps:keys(Map).
 
+    bitstrings() ->
+        Prefix = binary:copy(<<"abc">>, 32),
+        Left = <<Prefix/binary, 1>>,
+        Right = <<Prefix/binary, 2>>,
+        Packed = <<5:3, Left/binary, 0:5>>,
+        <<_:3, Unaligned:97/binary, _:5>> = Packed,
+        Map = maps:from_list([{Right, right}, {Left, left}, {Prefix, prefix},
+                              {Unaligned, replacement}, {<<"ab">>, short},
+                              {<<"abc", 1:1>>, partial}, {{tuple}, tuple}]),
+        {maps:to_list(Map), maps:get(Left, Map), maps:get(Unaligned, Map), Left < Right}.
+
+    insert() ->
+        Base = maps:from_list([{-20, low}, {10, high}, {-0.0, zero},
+                               {fko_insert_zeta, atom_value}, {<<"b">>, binary_value}]),
+        Keys = [-(1 bsl 59), -20, 0, (1 bsl 59) - 1, 0.0,
+                fko_insert_alpha, {tuple}, <<"a">>, <<"c">>],
+        [insert_pair(Key, Base) || Key <- Keys].
+
+    insert_pair(Key, Base) ->
+        {maps:to_list(maps:put(Key, Key, Base)),
+         maps:to_list(Base#{Key => Key})}.
+
     first_key(Map) ->
         {Key, _, _} = maps:next(maps:iterator(Map)),
         Key.
@@ -57,7 +79,7 @@ fn flatmap_key_order_matches_erl() {
     reference.load(MODULE, &beam).unwrap();
     let mut vm = common::node();
     common::load_fresh(&mut vm, &beam);
-    for function in ["literal", "runtime", "mixed"] {
+    for function in ["literal", "runtime", "mixed", "bitstrings", "insert"] {
         let expected = reference.eval(&format!("{MODULE}:{function}()")).unwrap();
         let actual = vm.eval_scheduled(MODULE, function, &[], 1).unwrap().term;
         similar_asserts::assert_eq!(expected, actual, "{function}");

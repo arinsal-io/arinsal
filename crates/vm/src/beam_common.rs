@@ -64,7 +64,7 @@ fn apply_bif_error_adjustment(
         need = arinsal_term::erts_cp_size();
     }
     if p.heap().heap_words_left() < need {
-        p.ensure_objv(need, &mut reg[..arity + 1]);
+        p.erts_garbage_collect(need, &mut reg[..arity + 1]);
     }
     // `i_apply_only` pushes the frame. An `i_apply_last_*` instruction discards `stack_offset`
     // bytes after this, so the continuation pointer is written first and a dummy frame added.
@@ -419,7 +419,11 @@ pub(crate) fn call_error_handler_core(
         set_system_limit(p);
         return 0;
     }
-    p.ensure_objv(arity.saturating_mul(2), &mut registers.x_reg_array[..arity]);
+    // beam_common.c:1322-1326: `if (HeapWordsLeft(p) < sz) erts_garbage_collect(p, sz, reg, arity)`.
+    let sz = arity.saturating_mul(2);
+    if p.heap().heap_words_left() < sz {
+        p.erts_garbage_collect(sz, &mut registers.x_reg_array[..arity]);
+    }
     let args: smallvec::SmallVec<[Term; 8]> =
         smallvec::SmallVec::from_slice(&registers.x_reg_array[..arity]);
     let args = TermBuilder::new(&mut crate::ProcessHeapHandle(p.heap_mut())).list_from_iter(args);

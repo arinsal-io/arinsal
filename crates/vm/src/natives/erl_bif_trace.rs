@@ -1891,7 +1891,7 @@ fn stage_trace_pattern(
     } else if pattern == Term::atom(atoms::PAUSE) {
         BreakOp::Pause
     } else {
-        match MatchProgram::erts_match_set_compile_trace(pattern, session, mfa_spec) {
+        match MatchProgram::erts_match_set_compile_trace(p.heap_mut(), pattern, session, mfa_spec) {
             Ok(program) => match_spec = Some(program),
             Err(crate::db::EtsError::SystemLimit) => {
                 return error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT, atoms::MATCH_SPEC);

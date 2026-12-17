@@ -12,7 +12,7 @@ use super::{
     MBC_ABLK_OFFSET_MASK, MBC_ABLK_SZ_MASK, MBC_FBLK_SZ_MASK, MBC_HEADER, MSEG_CARRIER, NO_OF_BKTS,
     PREV_FREE, RED, SACRR_UNIT_MASK, SBC, SBC_BLK_HDR_FLG, SBC_HEADER, Strategy, TREE_FLAGS_WORD,
     TREE_LEFT_WORD, TREE_NODE, TREE_PARENT_WORD, TREE_RIGHT_WORD, WORD, ablk_to_mbc,
-    aoff_blk_order, bkt_min_sz, blk_to_sbc, goodfit_bucket, min_block_size, set_carrier_hdr,
+    aoff_blk_order, bkt_min_sz, blk_to_sbc, goodfit_bucket, set_carrier_hdr,
 };
 use crate::raw::{WordView, allctr_state, with_allctr_carrier};
 
@@ -79,7 +79,7 @@ pub fn erts_alcu_test(op: usize, a1: usize, a2: usize) -> usize {
         0x014 => word(a1 + CRR_NEXT_BYTE, 0),
         0x015 => word(a1 + CRR_PREV_BYTE, 0),
         0x016 => BLOCK_HEADER,
-        0x017 => min_block_size(allctr_state(a1).strategy),
+        0x017 => allctr_state(a1).min_block_size,
         0x018 => {
             debug_assert!(word(a1, 0) & SBC_BLK_HDR_FLG != SBC_BLK_HDR_FLG);
             a1 + blk_sz(a1)

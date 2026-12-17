@@ -34,7 +34,7 @@ fn ensure_heap(
     live: usize,
 ) {
     if p.heap().words_left() < need {
-        p.ensure_objv(need, &mut registers.x_reg_array[..live]);
+        p.erts_garbage_collect(need, &mut registers.x_reg_array[..live]);
     }
 }
 
@@ -78,15 +78,13 @@ fn new_map(
             std::slice::from_raw_parts(start.cast::<[Term; 2]>(), pairs)
         };
         let mut factory = HeapFactory::proc_init(p.heap_mut());
-        let mut heap = factory.open(p.heap_mut());
         // SAFETY: the leaves are committed young-heap conses, owned by the map's process.
         let map = unsafe {
-            arinsal_term::raw::hashmap_from_array(leaves, &mut heap, &mut || {
+            arinsal_term::raw::hashmap_from_array(leaves, &mut factory, &mut || {
                 arinsal_erts_process::sched_random::erts_sched_local_random(0)
             })
         };
-        factory.park(heap);
-        factory.close(p.heap_mut());
+        factory.erts_factory_close();
         return map;
     }
 
@@ -190,7 +188,7 @@ pub extern "C" fn erts_gc_update_map_assoc(
     }
     let need = 2 * (num_old + num_updates) + 1 + MAP_HEADER_FLATMAP_SZ;
     if p.heap().words_left() < need {
-        p.ensure_objv(need, &mut registers.x_reg_array[..=live]);
+        p.erts_garbage_collect(need, &mut registers.x_reg_array[..=live]);
         map = registers.x_reg_array[live];
     }
 
@@ -297,15 +295,13 @@ pub extern "C" fn erts_gc_update_map_assoc(
             let values =
                 std::slice::from_raw_parts(mp.add(MAP_HEADER_FLATMAP_SZ).cast::<Term>(), size);
             let mut factory = HeapFactory::proc_init(p.heap_mut());
-            let mut heap = factory.open(p.heap_mut());
             let map = arinsal_term::hashmap_from_ks_and_vs_with_random(
                 keys,
                 values,
-                &mut heap,
+                &mut factory,
                 &mut || arinsal_erts_process::sched_random::erts_sched_local_random(0),
             );
-            factory.park(heap);
-            factory.close(p.heap_mut());
+            factory.erts_factory_close();
             return map;
         }
         res
@@ -355,7 +351,7 @@ pub extern "C" fn erts_gc_update_map_exact(
     }
     let need = num_old + MAP_HEADER_FLATMAP_SZ;
     if p.heap().words_left() < need {
-        p.ensure_objv(need, &mut registers.x_reg_array[..=live]);
+        p.erts_garbage_collect(need, &mut registers.x_reg_array[..=live]);
         map = registers.x_reg_array[live];
     }
 

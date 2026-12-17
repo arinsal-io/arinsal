@@ -25,7 +25,7 @@ pub(crate) fn control(
                     return Term::atom(arinsal_term::atoms::BADARG);
                 };
                 let words = port_control_result_size(&reply);
-                let result = MessageHeapBuilder::with_process_heap(p.heap_mut(), words, |heap| {
+                let result = HeapFactory::with_process_heap(p.heap_mut(), words, |heap| {
                     write_port_control_result(heap, reply)
                         .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
                 });
@@ -155,7 +155,7 @@ pub(super) fn port_control_result_size(reply: &ControlReply) -> usize {
 
 // Port of erts/emulator/beam/io.c:4120 (write_port_control_result), OTP-29.1.1.
 pub(super) fn write_port_control_result(
-    heap: &mut MessageHeapBuilder<'_>,
+    heap: &mut HeapFactory,
     reply: ControlReply,
 ) -> Result<Term, arinsal_term::TermError> {
     let mut builder = TermBuilder::new(heap);
@@ -201,18 +201,13 @@ pub(in crate::port) fn call(
                 imm.finalize(Some(p));
                 let result = result.as_deref().and_then(|bytes| {
                     let (words, body) = erts_decode_ext_size(bytes)?;
-                    // `erts_factory_proc_prealloc_init(&factory, c_p, hsz)` ... close.
-                    let mark = p.heap_mut().factory_mark();
-                    let term = {
-                        let mut factory = HeapReservation::new(p.heap_mut(), words + 3);
-                        erts_decode_ext(&mut factory, body, 0).map(|(term, _)| {
-                            TermBuilder::new(&mut factory)
-                                .tuple2(Term::atom(arinsal_term::atoms::OK), term)
-                        })
-                    };
-                    if term.is_none() {
-                        p.heap_mut().factory_undo(mark);
-                    }
+                    // `erts_factory_proc_prealloc_init(&factory, c_p, hsz)`; a failed
+                    // `erts_decode_ext` already ran `erts_factory_undo`.
+                    let mut factory = HeapFactory::proc_prealloc_init(p.heap_mut(), words + 3);
+                    let term = erts_decode_ext(&mut factory, body, 0).map(|(term, _)| {
+                        factory.produce_tuple2(0, Term::atom(arinsal_term::atoms::OK), term)
+                    });
+                    factory.erts_factory_close();
                     term
                 });
                 crate::natives::bif::bump_reds(p, REDS_CALL);
@@ -253,7 +248,7 @@ pub(super) fn port_sig_call(port: Option<Port>, _state: u32, op: SigOp, data: &P
                     return false;
                 };
                 queue_port_sched_op_reply(receiver, port.id(), data.reference, words + 3, |heap| {
-                    decode_port_call_result(heap, words, body)
+                    decode_port_call_result(heap, body)
                 })
             });
             if sent != Some(false) {
@@ -293,14 +288,12 @@ pub(super) fn call_driver_call(
 
 // Port of erts/emulator/beam/io.c (port_sig_call), OTP-29.1.1.
 pub(super) fn decode_port_call_result(
-    heap: &mut MessageHeapBuilder<'_>,
-    words: usize,
+    heap: &mut HeapFactory,
     body: arinsal_external::external_dec_size::ValidatedBytes<'_>,
 ) -> Option<Term> {
-    let (term, _) = erts_decode_ext(&mut HeapReservation::new(&mut *heap, words), body, 0)?;
-    // `erts_produce_heap(&factory, 3, ERTS_QUEUE_PORT_SCHED_OP_REPLY_SIZE)`.
-    let mut tuple = HeapReservation::with_extra(heap, 3, REPLY_WORDS);
-    Some(TermBuilder::new(&mut tuple).tuple2(Term::atom(arinsal_term::atoms::OK), term))
+    let (term, _) = erts_decode_ext(heap, body, 0)?;
+    // `hp = erts_produce_heap(&factory, 3, ERTS_QUEUE_PORT_SCHED_OP_REPLY_SIZE)`.
+    Some(heap.produce_tuple2(REPLY_WORDS, Term::atom(arinsal_term::atoms::OK), term))
 }
 
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
@@ -310,13 +303,8 @@ pub(in crate::port) fn info(p: &mut crate::CP<'_>, handle: Port, item: Option<Te
         Ok(imm) => {
             let registered_name = handle.registered_atom();
             let mut words = 0;
-            let sized = make_port_info_term::<MessageHeapBuilder<'_>>(
-                None,
-                &mut words,
-                handle,
-                item,
-                registered_name,
-            );
+            let sized =
+                make_port_info_term::<HeapFactory>(None, &mut words, handle, item, registered_name);
             // `make_port_info_term(&hp_start, &hp, &hsz, &bp, prt, item)` builds in a heap
             // fragment while the port is locked; the copy to c_p comes after the finalize.
             let mut fragment = (sized.is_some() && words != 0)
@@ -340,7 +328,7 @@ pub(in crate::port) fn info(p: &mut crate::CP<'_>, handle: Port, item: Option<Te
             let result = if used == 0 {
                 value
             } else {
-                MessageHeapBuilder::with_process_heap(p.heap_mut(), used, |heap| {
+                HeapFactory::with_process_heap(p.heap_mut(), used, |heap| {
                     arinsal_term::copy_struct(value, heap, used)
                 })
             };
@@ -378,14 +366,8 @@ pub(super) fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &P
     crate::erl_process::proc_tab_lookup_raw(Pid::from_data(data.caller), |receiver| {
         let registered_name = port.registered_atom();
         let mut words = REPLY_WORDS;
-        if make_port_info_term::<MessageHeapBuilder<'_>>(
-            None,
-            &mut words,
-            port,
-            item,
-            registered_name,
-        )
-        .is_none()
+        if make_port_info_term::<HeapFactory>(None, &mut words, port, item, registered_name)
+            .is_none()
         {
             return;
         }

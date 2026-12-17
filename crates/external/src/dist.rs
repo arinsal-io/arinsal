@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicUsize
 use arinsal_term::{Atom, Term, global_atoms};
 
 use crate::raw::Ep;
-use crate::{EncodeError, TtbContext, raw};
+use crate::{EncodeError, TtbEncodeContext, TtbSizeContext, raw};
 
 pub use arinsal_term::ERTS_ATOM_CACHE_SIZE;
 /// `ERTS_USE_ATOM_CACHE_SIZE`: the slots `atom2cix` maps to.
@@ -184,47 +184,6 @@ pub enum ErtsExtSzRes {
     SystemLimit,
 }
 
-/// `TTBSizeContext` of a dist encode: what the size pass keeps across the terms of one
-/// signal (`vlen`, `fragment_size`, `extra_size`) and the saved walk of the current term
-/// (`wstack`, here the term's size context).
-// Port of erts/emulator/beam/dist.h (TTBSizeContext, ERTS_INIT_TTBSizeContext), OTP-29.1.1.
-pub struct TtbDistSizeContext {
-    dflags: u64,
-    fragment_size: usize,
-    /// `last_result`, `extra_size` and `vlen`, which the walk updates for referenced binaries.
-    iov: TtbIovSize,
-    /// `wstack.wstart != NULL`: the walk of the term being sized.
-    walk: Option<Box<TtbContext>>,
-}
-
-impl TtbDistSizeContext {
-    /// `ERTS_INIT_TTBSizeContext`.
-    pub fn new(dflags: u64) -> Self {
-        Self {
-            dflags,
-            fragment_size: usize::MAX,
-            iov: TtbIovSize {
-                last_result: 0,
-                extra_size: 0,
-                vlen: -1,
-            },
-            walk: None,
-        }
-    }
-}
-
-/// The I/O vector part of a dist `TTBSizeContext`: binaries the encode will reference
-/// instead of copying count in `extra_size` (they are not in the signal's buffer) and in
-/// `vlen`. `last_result` is the size where the previous referenced binary ended; here it is
-/// relative to the walk of the current term.
-// Port of erts/emulator/beam/dist.h (TTBSizeContext: last_result, extra_size, vlen),
-// OTP-29.1.1.
-pub(crate) struct TtbIovSize {
-    pub(crate) last_result: usize,
-    pub(crate) extra_size: usize,
-    pub(crate) vlen: isize,
-}
-
 /// `erts_encode_dist_ext_size`: the budgeted size pass of one term of a signal, which also
 /// enters the term's atoms in the atom cache map. `szp` accumulates the data size of the
 /// signal's terms; on `Ok`, `fragmentsp` and `vlenp` give the fragments and I/O vector
@@ -233,18 +192,18 @@ pub(crate) struct TtbIovSize {
 pub fn erts_encode_dist_ext_size(
     term: Term,
     acmp: Option<&ErtsAtomCacheMap>,
-    ctx: &mut TtbDistSizeContext,
+    ctx: &mut TtbSizeContext,
     szp: &mut usize,
     redsp: &mut i64,
     vlenp: &mut isize,
     fragmentsp: &mut usize,
 ) -> ErtsExtSzRes {
     let mut sz = *szp;
-    if ctx.walk.is_none() {
+    if ctx.obj.is_none() {
         // First call for this term; `ctx` holds what the previous terms of the signal need.
-        if ctx.iov.vlen < 0 {
+        if ctx.vlen < 0 {
             // First term as well.
-            ctx.iov.vlen = 0;
+            ctx.vlen = 0;
             if ctx.dflags & DFLAG_FRAGMENTS != 0 {
                 ctx.fragment_size = ERTS_DIST_FRAGMENT_SIZE;
             }
@@ -252,38 +211,26 @@ pub fn erts_encode_dist_ext_size(
         if ctx.dflags & (DFLAG_DIST_HDR_ATOM_CACHE | DFLAG_FRAGMENTS) == 0 {
             sz += 1; // VERSION_MAGIC
         }
-        ctx.walk = Some(Box::new(TtbContext::start(
-            term,
-            crate::TERM_TO_BINARY_DFLAGS,
-            0,
-        )));
-        ctx.iov.last_result = 0;
     }
-    let walk = ctx.walk.as_mut().expect("size walk started above");
     // encode_size_struct_int handles at least one object per call (`--r <= 0`).
-    let budget = (*redsp).max(1) as usize;
-    let (done, consumed) = match walk.step_size_acmp(acmp, Some(&mut ctx.iov), budget) {
-        Ok(step) => step,
-        Err(_) => {
-            ctx.walk = None;
-            return ErtsExtSzRes::SystemLimit;
-        }
+    let budget = (*redsp).max(1);
+    let dflags = ctx.dflags;
+    let pass = match crate::encode_size_struct_int(Some(ctx), acmp, term, dflags, budget, sz) {
+        Ok(pass) => pass,
+        Err(_) => return ErtsExtSzRes::SystemLimit,
     };
-    *redsp -= consumed as i64;
-    if !done {
+    *redsp -= budget.saturating_sub(pass.reds);
+    if !pass.done {
         return ErtsExtSzRes::Yield;
     }
-    let output = walk.output_size().expect("size pass done");
-    // The walk counts the VERSION_MAGIC of a term_to_binary; the dist encode counted its own.
-    sz += output - 1;
-    ctx.walk = None;
+    let sz = pass.result;
     // Each fragment uses one element for the driver header, one for the fragment header
     // and (at least) one for data.
-    let total_size = sz + ctx.iov.extra_size;
+    let total_size = sz + ctx.extra_size;
     let fragments = (total_size.max(1) - 1) / ctx.fragment_size + 1;
     *szp = sz;
     *fragmentsp = fragments;
-    *vlenp = ctx.iov.vlen + 3 * fragments as isize;
+    *vlenp = ctx.vlen + 3 * fragments as isize;
     ErtsExtSzRes::Ok
 }
 
@@ -322,7 +269,7 @@ pub(crate) const EIOV_BINV: usize = 24;
 // erts_ttb_iov_init), OTP-29.1.1.
 pub struct TtbDistEncodeContext {
     /// `wstack.wstart != NULL`: the walk of the term being encoded.
-    walk: Option<Box<TtbContext>>,
+    walk: Option<TtbEncodeContext>,
     /// `cptr`: the start of the bytes not yet stored in the I/O vector (a data offset).
     cptr: usize,
     /// `vlen`: I/O vector elements used so far.
@@ -347,15 +294,18 @@ pub struct TtbDistEncodeContext {
 pub(crate) struct DistIovSink<'a> {
     pub(crate) ctx: &'a mut TtbDistEncodeContext,
     pub(crate) meta: raw::ObufMeta<'a>,
+    /// The start of the encoder's buffer, which the data offsets of `ctx` are relative to.
+    pub(crate) base: Ep,
 }
 
 impl DistIovSink<'_> {
     /// `store_in_vec` at the encoder's position `ep`, with the referenced bitstring term.
     pub(crate) fn store_in_vec(
         &mut self,
-        ep: usize,
+        ep: Ep,
         refc_binary: Option<(arinsal_alloc::raw::OwnedBinaryRef, Term, usize, usize)>,
     ) {
+        let ep = ep.offset_from(self.base);
         self.ctx.store_in_vec(&mut self.meta, ep, refc_binary);
     }
 
@@ -363,9 +313,9 @@ impl DistIovSink<'_> {
     /// are only in the I/O vector.
     // Port of erts/emulator/beam/external.c (enc_term_int, ENC_PATCH_FUN_SIZE, and
     // calc_iovec_fun_size), OTP-29.1.1.
-    pub(crate) fn fun_size(&self, base: Ep, ep: Ep, size_p: Ep) -> usize {
-        let ep = ep.offset_from(base);
-        let size_p = size_p.offset_from(base);
+    pub(crate) fn fun_size(&self, ep: Ep, size_p: Ep) -> usize {
+        let ep = ep.offset_from(self.base);
+        let size_p = size_p.offset_from(self.base);
         if size_p >= self.ctx.cptr {
             // Still in the same iovec buffer as the start of the fun.
             return ep - size_p;
@@ -556,33 +506,29 @@ pub fn erts_encode_dist_ext(
                 buf[at..at + 4].copy_from_slice(&(payload_ix as u32).to_be_bytes());
             }
         }
-        let mut walk = Box::new(TtbContext::start(term, crate::TERM_TO_BINARY_DFLAGS, 0));
-        // The size pass ran in erts_encode_dist_ext_size.
-        walk.size.done = true;
         // `use_iov = !!ctx->iov`: a dist encode has an I/O vector, so a large byte-aligned
         // binary is not a budgeted ENC_BIN_COPY (`copy_payload == 0`). erts references the
         // binary in the I/O vector; here its bytes go into the buffer at once.
-        walk.iovec = true;
-        ctx.walk = Some(walk);
+        ctx.walk = Some(TtbEncodeContext::new());
     }
     let mut walk = ctx.walk.take().expect("encode walk started above");
     let base = Ep::new(buf, 0);
-    let dflags = walk.dflags;
-    let (encode, cold) = (&mut walk.encode, &mut walk.cold);
-    let mut iov = DistIovSink {
-        ctx: &mut *ctx,
-        meta: meta.reborrow(),
+    let dflags = flags;
+    let mut ec = crate::EncodeCtx {
+        ec: &mut walk,
+        iov: Some(DistIovSink {
+            ctx: &mut *ctx,
+            meta: meta.reborrow(),
+            base,
+        }),
     };
     let pass = crate::enc_term_int(
-        Some(encode),
+        Some(&mut ec),
         acmp,
-        None,
-        base,
+        term,
         base.add(*ext),
         dflags,
-        Some(&mut iov),
         None,
-        cold,
         (*reds).max(1),
     )?;
     let done = pass.done;
@@ -591,9 +537,7 @@ pub fn erts_encode_dist_ext(
         return Err(EncodeError::SystemLimit);
     }
     *reds = if done { pass.reds } else { 0 };
-    if done {
-        ctx.store_in_vec(meta, *ext, None);
-    } else {
+    if !done {
         ctx.walk = Some(walk);
     }
     *fragmentsp = if done {
@@ -1432,7 +1376,9 @@ mod tests {
     use arinsal_term::{TermBuilder, VecHeap};
     use similar_asserts::assert_eq;
 
-    const DFLAGS: u64 = DFLAG_DIST_HDR_ATOM_CACHE | DFLAG_FRAGMENTS;
+    /// A connection's flags: every connection carries `DFLAG_DIST_MANDATORY` (dist.h), of which
+    /// the encoder reads `DFLAG_NEW_FLOATS` and `DFLAG_UTF8_ATOMS`.
+    const DFLAGS: u64 = DFLAG_DIST_HDR_ATOM_CACHE | DFLAG_FRAGMENTS | crate::TERM_TO_BINARY_DFLAGS;
 
     /// The encode phases of `erts_dsig_send` (dist.c, `INIT` .. `FIN`) for a send that does
     /// not trap, on the external.c functions they call: `ctl` and `msg` with the connection's
@@ -1444,11 +1390,14 @@ mod tests {
         acmp: Option<&ErtsAtomCacheMap>,
         from: u64,
     ) -> Vec<ErtsDistOutputBuf> {
+        // A connection, pending or up, always carries DFLAG_DIST_MANDATORY (dist.h), of which
+        // the encoder reads DFLAG_NEW_FLOATS and DFLAG_UTF8_ATOMS.
+        let dflags = dflags | crate::TERM_TO_BINARY_DFLAGS;
         let acmp = acmp.filter(|_| dflags & DFLAG_DIST_HDR_ATOM_CACHE != 0);
         if let Some(acmp) = acmp {
             acmp.reset();
         }
-        let mut sc = TtbDistSizeContext::new(dflags);
+        let mut sc = TtbSizeContext::new(dflags);
         let (mut data_size, mut vlen, mut fragments) = (0, 0, 0);
         for term in std::iter::once(ctl).chain(msg) {
             loop {

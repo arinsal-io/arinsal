@@ -15,12 +15,10 @@ pub(crate) mod heap_factory;
 #[allow(unsafe_code)]
 mod raw;
 
-pub(crate) use raw::MessageHeapFactory;
 pub use raw::{
     DebugSigRef, DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET,
-    HeapFragmentTerm, InqField, MessageHeapBuilder, PendingSignal, SignalHost,
-    cleanup_inline_message_fragment, clear_altact_seq_token, from_message_buffer,
-    init_inline_message_fragment, into_message_buffer,
+    HeapFragmentTerm, InqField, PendingSignal, SignalHost, cleanup_inline_message_fragment,
+    clear_altact_seq_token, from_message_buffer, init_inline_message_fragment, into_message_buffer,
 };
 
 use crate::erl_proc_sig_queue::ErtsRecvMarkerBlock;
@@ -106,6 +104,34 @@ impl ErtsSignalPrivQueues {
     pub const FS_ON_HEAP_MSGQ: u32 = 1 << 1;
     /// `FS_OFF_HEAP_MSGQ_CHNG`: a thread-progress operation or its signal is pending.
     pub const FS_OFF_HEAP_MSGQ_CHNG: u32 = 1 << 2;
+
+    /// Count private signals, returning a negative count if a supplied limit is exceeded.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2031 (erts_proc_sig_privqs_len), OTP-29.1.1.
+    pub fn erts_proc_sig_privqs_len(&self, max_sigs: isize, max_nmsigs: isize) -> isize {
+        let max_sigs = if max_sigs < 0 { isize::MAX } else { max_sigs };
+        let max_nmsigs = if max_nmsigs < 0 {
+            isize::MAX
+        } else {
+            max_nmsigs
+        };
+        let mut len = self.mq_len;
+        if len > max_sigs {
+            return -len;
+        }
+        len += self.mlenoffs;
+        let mut nmsigs = 0;
+        let mut next = self.nmsigs_next;
+        while !next.is_null() {
+            let sig = ErtsMessageRef::load_next(next).expect("nmsigs.next names a signal");
+            len += ErtsMessageRef::mlenoffs(sig) + 1;
+            nmsigs += 1;
+            if len > max_sigs || nmsigs > max_nmsigs {
+                return -len;
+            }
+            next = ErtsMessageRef::specific(sig);
+        }
+        len
+    }
 }
 
 /// The tag word of a signal node (`ErtsSignalCommon.tag`) and its parts.
@@ -1614,7 +1640,7 @@ pub(crate) type ErtsMessagePtr = NonNull<SignalNode<()>>;
 
 /// `mp->next`.
 #[inline(always)]
-fn erts_msg_next(mp: ErtsMessagePtr) -> Option<ErtsMessagePtr> {
+pub(crate) fn erts_msg_next(mp: ErtsMessagePtr) -> Option<ErtsMessagePtr> {
     ErtsMessageRef::load_next(ErtsMessageRef::next_field(mp.cast())).map(NonNull::cast)
 }
 
@@ -2050,7 +2076,8 @@ impl NodeFragment {
         raw::resize_message_buffer(self, root);
     }
 
-    pub(crate) fn into_mbuf(self) -> MbufList {
+    /// Transfer the standalone message buffers to a list owner.
+    pub fn into_mbuf(self) -> MbufList {
         assert!(self.is_message_buffer());
         let head = self.header.as_ptr();
         std::mem::forget(self);

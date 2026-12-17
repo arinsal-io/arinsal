@@ -99,7 +99,7 @@ pub(crate) fn deliver_read_message(
     }
 
     with_port_receiver(to, |receiver| {
-        let build = |heap: &mut MessageHeapBuilder<'_>| {
+        let build = |heap: &mut HeapFactory| {
             let mut builder = TermBuilder::new(heap);
             let mut list = match buf {
                 Some(bytes) if binary => builder.new_binary_from_data(bytes),
@@ -229,7 +229,7 @@ pub(crate) fn deliver_vec(
         } else {
             need += 2 * size;
         }
-        let build = |heap: &mut MessageHeapBuilder<'_>| {
+        let build = |heap: &mut HeapFactory| {
             let mut list = Term::NIL;
             if binary {
                 for part in parts.iter().rev() {
@@ -315,14 +315,18 @@ pub(crate) fn deliver_term(
     }
     if trace_send && crate::trace::is_port_tracer_ref_enabled_send(port) {
         let checked = checked.expect("missing receiver leaves the checked specification");
-        let mut factory = arinsal_term::TemporaryHeapFactory::with_alloc_block(
-            checked.need,
-            arinsal_alloc::typed::ErtsAlcType::DRIVER,
-        );
+        let atype = arinsal_alloc::typed::ErtsAlcType::DRIVER;
+        let need = checked.need;
+        let mut block = arinsal_alloc::typed::AllocBlock::new(atype, need);
+        let mut factory = arinsal_term::HeapFactory::tmp_init(block.as_mut_ptr(), need, atype);
         let Ok(term) = drv_term::build(spec, checked, &mut factory) else {
+            factory.erts_factory_undo();
             return -1;
         };
         trace_port_send(*port, target, term, false);
+        // `erts_factory_trim_and_close` (a FACTORY_TMP close is its undo), then
+        // `erts_free(ERTS_ALC_T_DRIVER, factory.hp_start)` as `block` drops.
+        factory.erts_factory_close();
     }
     0
 }

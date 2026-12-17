@@ -1393,7 +1393,7 @@ fn emit_line_breakpoint_shared(code: &mut CodeBuffer, garbage_collect: Label, cl
         encoder.add_imm(
             Gpr::x(2),
             Gpr::x(9),
-            (arinsal_term::S_RESERVED * 8) as u16,
+            (arinsal_term::s_reserved() * 8) as u16,
             false,
         )?;
         encoder.add_reg(Gpr::x(2), Gpr::x(2), Gpr::x(23), Shift::Lsl, 0)?;

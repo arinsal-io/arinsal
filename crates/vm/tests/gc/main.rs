@@ -5,6 +5,7 @@ mod common;
 mod bin_accounting;
 mod bin_vheap_differential;
 mod bs_append_alloc;
+mod bs_append_fp_layout;
 mod bs_append_integer_differential;
 mod bs_construct_error_info_differential;
 mod bs_create_bin_alloc;

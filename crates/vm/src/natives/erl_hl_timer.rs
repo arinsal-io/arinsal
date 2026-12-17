@@ -17,7 +17,7 @@ use crate::erl_process::timer::{access_btm, parse_timeout_pos, setup_bif_timer};
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
 use crate::twheel::TIMER_WHEEL_MSEC;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::message::MessageHeapBuilder;
+use arinsal_term::HeapFactory;
 use arinsal_term::{Term, TermKind, atoms, exc};
 
 macro_rules! timer_bif {
@@ -349,7 +349,7 @@ fn send_async_info(
     proc: &crate::ProcRef,
     initial_locks: crate::ErtsProcLocks,
     ref_words: usize,
-    store_ref: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Term,
+    store_ref: impl FnOnce(&mut HeapFactory) -> Term,
     cancel: bool,
     time_left: Option<u64>,
 ) {

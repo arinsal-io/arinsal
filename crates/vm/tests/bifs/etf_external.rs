@@ -47,6 +47,53 @@ fn binary_to_term_badopt_error_info_matches_erts() {
     assert_eq!(actual, expected);
 }
 
+/// `external_size/1,2` (`erts_encode_ext_size_2` over `encode_size_struct_int`) on every
+/// bitstring shape the size pass distinguishes (`copy_payload`, trailing bits), integers at the
+/// small/big edges, floats under each minor version, and bad options.
+#[test]
+fn external_size_bitstrings_integers_and_options_match_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let module = "etf_external_size_diff";
+    let source = r#"
+-module(etf_external_size_diff).
+-export([run/0]).
+writable(N) -> lists:foldl(fun(B, Acc) -> <<Acc/binary, B>> end, <<>>, lists:seq(1, N)).
+run() ->
+    Big = binary:copy(<<7>>, 4000),
+    <<_:100/binary, Sub:2000/binary, _/binary>> = Big,
+    <<_:3, Unal:1000/binary, _/bits>> = Big,
+    <<BitSub:8001/bits, _/bits>> = Big,
+    W = writable(300),
+    <<SmallSub:10/binary, _/binary>> = Big,
+    Terms = [<<>>, <<1>>, <<1:3>>, binary:copy(<<1>>, 64), binary:copy(<<1>>, 65), <<1:513>>,
+             Big, Sub, Unal, BitSub, W, SmallSub, [Sub, Big, {Unal, BitSub}], #{k => Big},
+             0, 255, 256, -1, (1 bsl 31) - 1, 1 bsl 31, -(1 bsl 31), -(1 bsl 31) - 1,
+             (1 bsl 59) - 1, 1 bsl 59, -(1 bsl 59), (1 bsl 64) + 1, -(1 bsl 200),
+             1.0, -0.0, 1.0e308, 5.0e-324, 0.1,
+             '', a, 'ünïcödé', list_to_atom(lists:duplicate(255, $x)),
+             [], "abc", lists:seq(0, 255), lists:seq(1, 70000), [1 | 2], {}, {a}, #{},
+             {[{I, <<I:32>>, integer_to_list(I)} || I <- lists:seq(1, 40)],
+              #{a => 1, b => [1, 2, 3]}},
+             fun() -> ok end, fun() -> Big end, fun() -> {Sub, Unal, BitSub} end,
+             [fun lists:map/2, {fun erlang:abs/1}]],
+    Opts = [[], [{minor_version, 0}], [{minor_version, 1}], [{minor_version, 2}],
+            [compressed], [deterministic], [local], [bad], [{minor_version, 3}],
+            [deterministic, local], improper],
+    Size2 = fun(T, O) -> try erlang:external_size(T, O) catch error:R -> {error, R} end end,
+    [{erlang:external_size(T), [Size2(T, O) || O <- Opts]} || T <- Terms].
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let CallResult::Ok(expected) = expected else {
+        panic!("reference call failed: {expected:?}");
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
+}
+
 #[test]
 fn float_and_etf_option_precedence_matches_erts() {
     let reference = RefErl::start().expect("OTP 29.1.1 reference");
@@ -128,7 +175,9 @@ run() ->
     Big = binary:copy(<<"abcdefgh">>, 5000),
     <<_:3, Ub:30000/binary, _/bits>> = Big,
     F = fun() -> {A, U, Big} end,
-    Terms = [A, U, Big, Ub, Bt, {A, U, Big, Ub, Bt}, [A | U], F, {F, 1}],
+    W = lists:foldl(fun(X, Acc) -> <<Acc/binary, X>> end, <<>>, lists:seq(1, 300)),
+    <<Wt:1001/bits, _/bits>> = W,
+    Terms = [A, U, Big, Ub, Bt, {A, U, Big, Ub, Bt}, [A | U], F, {F, 1}, W, Wt, {W, Wt}],
     [{[byte_size(X) || X <- term_to_iovec(T)], iolist_to_binary(term_to_iovec(T)),
       iolist_to_binary(term_to_iovec(T, [deterministic])) =:= term_to_binary(T, [deterministic])}
      || T <- Terms].

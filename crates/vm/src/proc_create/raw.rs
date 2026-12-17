@@ -781,14 +781,14 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
         } else {
             literal_words + 2 * ygen_usage
         };
-        process.check_for_possibly_long_gc(size, true);
+        process.check_for_possibly_long_gc(size);
         if process_flags_word(c_p).intersects(F_DIRTY_MAJOR_GC) {
             set_process_flag(c_p, F_DIRTY_CLA, true);
             return 10;
         }
     }
     let live = process_arity(c_p);
-    let stats = garbage_collect_arg_reg(c_p, live, &mut [], ext_msg_usage, fcalls, ygen_usage);
+    let stats = garbage_collect_arg_reg(c_p, live, ext_msg_usage, fcalls, ygen_usage);
     if crate::CP::bif_p(c_p.cast())
         .proc_ptr()
         .proc_state()
@@ -836,10 +836,7 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     let young_words = unsafe {
         let objv = arg_reg_gc_root(c_p, live);
         let heap = &mut (*c_p).heap;
-        let mut roots = arinsal_term::GcRootSet::new();
-        roots.push_range(objv);
-        heap.garbage_collect_literals(area, old_words, &mut roots);
-        drop(roots);
+        heap.garbage_collect_literals(area, old_words, objv);
         heap.used_words()
     };
     set_proc_state_gc(c_p, false);
@@ -1156,7 +1153,7 @@ pub(crate) fn scheduler_gc_proc(c_p: *mut Process, reds_left: i32) -> i32 {
     // SAFETY: the caller holds MAIN, and the process's live registers have been saved.
     let live = unsafe { usize::from((*c_p).heap.abi.arity) };
     fetch_outer_queue_for_gc(c_p);
-    let reductions = garbage_collect_arg_reg(c_p, live, &mut [], 0, reds_left, 0).reductions;
+    let reductions = garbage_collect_arg_reg(c_p, live, 0, reds_left, 0).reductions;
     reductions.min(reds_left)
 }
 
@@ -1166,7 +1163,7 @@ pub(crate) fn collect_arg_reg(c_p: *mut Process, live: usize) -> arinsal_term::G
     fetch_outer_queue_for_gc(c_p);
     // SAFETY: MAIN covers the saved reduction budget.
     let fcalls = unsafe { (*c_p).heap.abi.fcalls };
-    garbage_collect_arg_reg(c_p, live, &mut [], 0, fcalls, 0)
+    garbage_collect_arg_reg(c_p, live, 0, fcalls, 0)
 }
 
 /// Verify the saved roots of a dirty call or system task under MAIN.
@@ -1207,7 +1204,6 @@ unsafe fn arg_reg_gc_root<'a>(c_p: *mut Process, live: usize) -> arinsal_term::G
 pub(crate) fn garbage_collect_arg_reg(
     c_p: *mut Process,
     live: usize,
-    extra: &mut [Term],
     need: usize,
     fcalls: i32,
     max_young_gen_usage: usize,
@@ -1219,7 +1215,6 @@ pub(crate) fn garbage_collect_arg_reg(
         crate::CP::bif_p(c_p.cast()).garbage_collect(
             arinsal_term::raw::INVALID_HFRAG_PTR,
             objv,
-            extra,
             need,
             fcalls,
             max_young_gen_usage,
@@ -1249,7 +1244,7 @@ pub(crate) fn garbage_collect_hibernate_arg_reg(
         let flags = heap.abi.flags;
         heap.request_full_sweep();
         let words = heap.used_words() + heap.mbuf_size() + arinsal_term::s_reserved();
-        let deferred = process.check_for_possibly_long_gc(words, true);
+        let deferred = process.check_for_possibly_long_gc(words);
         let heap = process.heap_mut();
         heap.abi.flags = flags;
         if deferred {
@@ -1264,15 +1259,7 @@ pub(crate) fn garbage_collect_hibernate_arg_reg(
     // garbage_collect_arg_reg.
     unsafe {
         let objv = arg_reg_gc_root(c_p, live);
-        let fcalls = (*c_p).heap.abi.fcalls;
-        crate::CP::bif_p(c_p.cast()).collect_roots(
-            arinsal_term::raw::INVALID_HFRAG_PTR,
-            objv,
-            &mut [],
-            (0, 0),
-            true,
-            fcalls,
-        )
+        crate::CP::bif_p(c_p.cast()).garbage_collect_hibernate(objv)
     }
 }
 

@@ -10,7 +10,7 @@ use crate::natives::bif::erts_bif_prep_error;
 use crate::trace::ErtsTracer;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::Tuple;
-use arinsal_term::{ProcessHeapHandle, TemporaryHeapFactory, Term, TermBuilder, atoms, exc};
+use arinsal_term::{HeapFactory, ProcessHeapHandle, Term, TermBuilder, atoms, exc};
 use std::mem::MaybeUninit;
 
 /// `SEQ_TRACE_SEND`, `SEQ_TRACE_RECEIVE` and `SEQ_TRACE_PRINT`: a token flag and the `type` of
@@ -312,7 +312,11 @@ fn seq_trace_output_generic(
     });
     // `DeclareTmpHeapNoproc(local_heap, LOCAL_HEAP_SIZE)`.
     let mut local_heap = [const { MaybeUninit::<u64>::uninit() }; LOCAL_HEAP_SIZE];
-    let mut factory = TemporaryHeapFactory::tmp_init(&mut local_heap, ErtsAlcType::TMP);
+    let mut factory = HeapFactory::tmp_init(
+        local_heap.as_mut_ptr().cast(),
+        local_heap.len(),
+        ErtsAlcType::TMP,
+    );
     let mut hp = TermBuilder::new(&mut factory);
     let lastcnt_serial = hp.tuple2(t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL));
     let msg = if exitfrom == Term::NIL {

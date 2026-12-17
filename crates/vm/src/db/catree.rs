@@ -853,7 +853,7 @@ impl DbTableCATree {
             compressed,
             new_only,
         );
-        let inserted = Self::account_insert(common, result);
+        let inserted = result != InsertResult::Exists;
         self.wunlock_adapt_base_node(common, node, fbn.parent, fbn.current_level);
         inserted
     }
@@ -928,7 +928,7 @@ impl DbTableCATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_get_catree), OTP-29.1.1.
-    pub(in crate::db) fn lookup_list<H: HeapAlloc>(
+    pub(in crate::db) fn lookup_list<H: arinsal_term::HeapWithOffHeap>(
         &self,
         common: &DbTableCommon,
         key: Term,
@@ -952,12 +952,12 @@ impl DbTableCATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_get_element_catree), OTP-29.1.1.
-    pub(in crate::db) fn lookup_element<H: HeapAlloc>(
+    pub(in crate::db) fn lookup_element(
         &self,
         common: &DbTableCommon,
         key: Term,
         index: usize,
-        dst: &mut H,
+        dst: &mut arinsal_term::ProcessHeapHandle<'_>,
     ) -> Result<Term, EtsError> {
         let node = self.find_rlock_valid_base_node(key);
         let result = Node::get(base_root(node), key, common.keypos as usize)
@@ -992,7 +992,7 @@ impl DbTableCATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_take_catree), OTP-29.1.1.
-    pub(in crate::db) fn take<H: HeapAlloc>(
+    pub(in crate::db) fn take<H: arinsal_term::HeapWithOffHeap>(
         &self,
         common: &DbTableCommon,
         key: Term,
@@ -1209,7 +1209,7 @@ impl DbTableCATree {
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_slot_catree) and
     // erts/emulator/beam/erl_db_tree.c (slot_search), OTP-29.1.1.
-    pub(in crate::db) fn nth<H: HeapAlloc>(
+    pub(in crate::db) fn nth<H: arinsal_term::HeapWithOffHeap>(
         &self,
         common: &DbTableCommon,
         index: usize,
@@ -1453,7 +1453,7 @@ impl DbTableCATree {
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_copy_key_and_object_tree), OTP-29.1.1.
-fn db_copy_key_and_object_tree<H: HeapAlloc>(
+fn db_copy_key_and_object_tree<H: arinsal_term::HeapWithOffHeap>(
     keypos: usize,
     object: &StoredTerm,
     ret: &mut H,
@@ -1523,7 +1523,7 @@ pub(super) fn db_put_catree(
     key_clash_fail: bool,
     _consumed_reds_p: &mut isize,
 ) -> Result<bool, EtsError> {
-    let key = key_of(obj, tb.keypos())?;
+    let key = crate::db::dbterm::getkey(obj, tb.keypos());
     Ok(tb.catree().insert_term(
         tb.common(),
         obj,
@@ -1584,9 +1584,9 @@ pub(super) fn db_finalize_dbterm_catree(ok: bool, handle: &mut DbUpdateHandle<'_
 pub(super) fn db_get_catree(
     tb: &TableReadGuard<'_>,
     key: Term,
-    ret: &mut ProcessHeapHandle<'_>,
+    mut ret: ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
-    tb.catree().lookup_list(tb.common(), key, ret)
+    tb.catree().lookup_list(tb.common(), key, &mut ret)
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_get_element_catree), OTP-29.1.1.

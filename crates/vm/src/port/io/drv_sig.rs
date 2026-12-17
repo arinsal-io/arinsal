@@ -17,7 +17,7 @@ use crate::drv::port_task::{
 use crate::drv::{ControlReply, ErlIOVec, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use arinsal_external::external_dec_size::erts_decode_ext_size;
 use arinsal_external::external_dec_term::erts_decode_ext;
-use arinsal_term::{Atom, HeapReservation, VecHeap, atoms, message::NodeFragment};
+use arinsal_term::{Atom, HeapFactory, VecHeap, atoms, message::NodeFragment};
 use std::cell::Cell;
 
 mod control;
@@ -206,7 +206,7 @@ fn queue_port_sched_op_reply(
     from: Term,
     reference: [u32; 3],
     words: usize,
-    build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
+    build: impl FnOnce(&mut HeapFactory) -> Option<Term>,
 ) -> bool {
     let mut rp_locks = 0;
     let Some((mp, msg, hp)) = Message::erts_factory_message_create(
@@ -223,7 +223,7 @@ fn queue_port_sched_op_reply(
 }
 
 // Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
-fn wrap_port_reply(heap: &mut MessageHeapBuilder<'_>, reference: [u32; 3], value: Term) -> Term {
+fn wrap_port_reply(heap: &mut HeapFactory, reference: [u32; 3], value: Term) -> Term {
     let mut builder = TermBuilder::new(heap);
     let reference = builder.local_ref(reference);
     builder.tuple2(reference, value)

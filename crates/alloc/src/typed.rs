@@ -192,6 +192,12 @@ impl ErtsAlcType {
     pub const DB_FIX_DEL: Self = Self::named("DB_FIX_DEL");
     /// ETS stacks (`ERTS_ALC_T_DB_STK`).
     pub const DB_STK: Self = Self::named("DB_STK");
+    /// ETS temporary clause arrays (`ERTS_ALC_T_DB_TMP`).
+    pub const DB_TMP: Self = Self::named("DB_TMP");
+    /// Match compiler work stacks (`ERTS_ALC_T_DB_MC_STK`).
+    pub const DB_MC_STK: Self = Self::named("DB_MC_STK");
+    /// Match compiler variable table (`ERTS_ALC_T_DB_MS_CMPL_HEAP`).
+    pub const DB_MS_CMPL_HEAP: Self = Self::named("DB_MS_CMPL_HEAP");
     /// ETS decentralized counter arrays (`ERTS_ALC_T_ETS_CTRS`).
     pub const ETS_CTRS: Self = Self::named("ETS_CTRS");
     /// Message queue references (`ERTS_ALC_T_MSG_REF`).
@@ -293,6 +299,11 @@ impl ErtsAlcType {
     pub const DCTRL_BUF: Self = Self::named("DCTRL_BUF");
     /// Short-lived scratch (`ERTS_ALC_T_TMP`), the temporary allocator.
     pub const TMP: Self = Self::named("TMP");
+    /// The find-all match array (`ERTS_ALC_T_BINARY_FIND`), served by sl_alloc.
+    // Port of erts/emulator/beam/erl_alloc.types (BINARY_FIND), OTP-29.1.1.
+    pub const BINARY_FIND: Self = Self::named("BINARY_FIND");
+    /// GC root descriptors that exceed the stack array (`ERTS_ALC_T_ROOTSET`).
+    pub const ROOTSET: Self = Self::named("ROOTSET");
     /// `ERTS_ALC_T_TEST`.
     pub const TEST: Self = Self::named("TEST");
     /// Map BIF work arrays and continuation state (`ERTS_ALC_T_MAP_TRAP`).
@@ -573,7 +584,7 @@ type ReallocFn = fn(ErtsAlcType, usize, NonNull<u8>, usize) -> Result<NonNull<u8
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ErtsAllocatorFunctions {
-    alloc: fn(ErtsAlcType, usize, usize, usize) -> Result<NonNull<u8>, AllocError>,
+    alloc: fn(ErtsAlcType, usize, usize, usize) -> Option<NonNull<u8>>,
     realloc: ReallocFn,
     free: fn(ErtsAlcType, usize, usize, NonNull<u8>),
     extra: usize,
@@ -583,9 +594,7 @@ const _: () = assert!(size_of::<Option<ErtsAllocatorFunctions>>() == 4 * size_of
 
 impl ErtsAllocatorFunctions {
     const SYSTEM: Self = Self {
-        alloc: |_, _, _, size| {
-            NonNull::new(crate::raw::erts_sys_alloc(size)).ok_or(AllocError::NoSpace)
-        },
+        alloc: |_, _, _, size| NonNull::new(crate::raw::erts_sys_alloc(size)),
         realloc: |_, _, ptr, size| {
             NonNull::new(crate::raw::erts_sys_realloc(ptr.as_ptr(), size))
                 .ok_or(AllocError::NoSpace)
@@ -617,14 +626,9 @@ impl ErtsAllocatorFunctions {
         Self {
             alloc: |ty, extra, ix, size| {
                 let allctr = Self::get_allctr::<THR_SPEC>(extra, ix);
-                let ptr = ThreadSpecificAllocators::alcu_alloc::<THR_PREF>(
-                    allctr,
-                    ty,
-                    ty.fix_type_ix(),
-                    size,
-                )?;
-                Ok(NonNull::new(ptr.cast())
-                    .unwrap_or_else(|| allocator_abort("Null allocated block")))
+                ThreadSpecificAllocators::alcu_alloc::<THR_PREF>(allctr, ty, NOT_FIX, size)
+                    .ok()
+                    .and_then(|ptr| NonNull::new(ptr.cast()))
             },
             realloc: if move_block {
                 Self::alcu_realloc::<THR_SPEC, THR_PREF, true>
@@ -709,8 +713,25 @@ impl ErtsAllocatorFunctions {
         ix: usize,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let ptr = (self.alloc)(ty, self.extra, ix, size)?;
+        let ptr = self.alloc_payload(ty, ix, size)?;
         Ok((self.handle(ty, ix, ptr, size), ptr.cast().as_ptr()))
+    }
+
+    // Port of erts/emulator/beam/erl_alloc.h (erts_alloc_fnf), OTP-29.1.1.
+    #[inline]
+    fn alloc_payload(
+        &self,
+        ty: ErtsAlcType,
+        ix: usize,
+        size: usize,
+    ) -> Result<NonNull<u8>, AllocError> {
+        match (self.alloc)(ty, self.extra, ix, size) {
+            Some(ptr) => Ok(ptr),
+            None if self.extra != 0 && size > crate::alloc_util::SBC_BLK_SZ_MASK => {
+                Err(AllocError::Overflow)
+            }
+            None => Err(AllocError::NoSpace),
+        }
     }
 
     fn realloc_with_handle(
@@ -755,7 +776,7 @@ pub struct AllocBlock {
 /// carrier when it is freed, so the block has no header of its own. Cloning adjusts the binary
 /// header's reference count; no Rust control block is allocated.
 pub struct BinaryBlock {
-    memory: WordView,
+    pub(crate) memory: WordView,
     owned: bool,
 }
 
@@ -1309,7 +1330,7 @@ pub const fn is_binary_size_ok(byte_size: usize) -> bool {
     byte_size <= usize::MAX / 8
 }
 
-fn binary_alc_type(flags: u64) -> ErtsAlcType {
+pub(crate) fn binary_alc_type(flags: u64) -> ErtsAlcType {
     if flags & BIN_FLAG_DRV != 0 {
         ErtsAlcType::DRV_BINARY
     } else {
@@ -1333,7 +1354,7 @@ impl BinaryBlock {
     pub const HEADER_WORDS: usize = 4;
 
     // Port of erts/emulator/beam/erl_binary.h (IS_BINARY_SIZE_OK, ERTS_SIZEOF_Binary), OTP-29.1.1.
-    fn allocation_size(size: usize, flags: u64) -> Result<usize, AllocError> {
+    pub(crate) fn allocation_size(size: usize, flags: u64) -> Result<usize, AllocError> {
         if !is_binary_size_ok(size) {
             return Err(AllocError::OutOfBounds);
         }
@@ -1414,6 +1435,16 @@ impl BinaryBlock {
         self.memory.as_mut_ptr()
     }
 
+    /// `orig_bytes`: the first payload byte, which the owner of a fresh Binary writes through
+    /// directly (erts `result_bin->orig_bytes`, erl_binary.h).
+    #[inline(always)]
+    pub fn orig_bytes(&mut self) -> *mut u8 {
+        self.memory
+            .as_mut_ptr()
+            .wrapping_add(Self::HEADER_WORDS)
+            .cast()
+    }
+
     /// Borrow the erts header and payload view.
     pub fn view(&self) -> BinaryView<'_> {
         self.memory
@@ -1481,24 +1512,6 @@ impl BinaryBlock {
     /// Address of the erts `Binary` header.
     pub fn header_ptr(&self) -> *const u64 {
         self.memory.as_ptr()
-    }
-
-    /// Resize the single allocation while this is its unique owner (`erts_bin_realloc_fnf`).
-    // Port of erts/emulator/beam/erl_binary.h:321 (`erts_bin_realloc_fnf`), OTP-29.1.1.
-    pub fn realloc_fnf(&mut self, size: usize) -> Result<(), AllocError> {
-        // The writers assert unique ownership before reallocating (erl_bits.c,
-        // erts_pin_writable_binary). Enforce it at the safe Rust boundary as well.
-        if self.reference_count() != 1 {
-            allocator_abort("Cannot reallocate a binary with multiple owners");
-        }
-        let flags = self.flags();
-        debug_assert_eq!(flags & BIN_FLAG_MAGIC, 0);
-        let bytes = Self::allocation_size(size, flags)?;
-        let ptr = NonNull::new(self.memory.as_mut_ptr().cast()).expect("live binary payload");
-        let ptr = erts_realloc_fnf(binary_alc_type(flags), ptr, bytes)?;
-        self.memory.reset(ptr.cast().as_ptr(), Self::HEADER_WORDS);
-        self.memory.atomic_store(3, size as u64, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Resize the single allocation while this is its unique owner (`erts_bin_realloc`).
@@ -2326,8 +2339,9 @@ pub fn erts_alloc(allocation_type: ErtsAlcType, bytes: usize) -> NonNull<u8> {
 /// `erts_alloc` on the calling scheduler's known allocator index.
 #[inline]
 pub fn erts_alloc_at(ix: usize, allocation_type: ErtsAlcType, bytes: usize) -> NonNull<u8> {
-    erts_alloc_fnf_at(ix, allocation_type, bytes)
-        .unwrap_or_else(|_| erts_alloc_enomem(allocation_type, bytes))
+    let entry = allocator_dispatch(allocation_type);
+    (entry.alloc)(allocation_type, entry.extra, ix, bytes)
+        .unwrap_or_else(|| erts_alloc_enomem(allocation_type, bytes))
 }
 
 /// `erts_alloc_fnf(allocation_type, bytes)`: a block of the allocator serving `allocation_type`,
@@ -2348,8 +2362,7 @@ pub fn erts_alloc_fnf_at(
     allocation_type: ErtsAlcType,
     bytes: usize,
 ) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let entry = allocator_dispatch(allocation_type);
-    (entry.alloc)(allocation_type, entry.extra, ix, bytes)
+    allocator_dispatch(allocation_type).alloc_payload(allocation_type, ix, bytes)
 }
 
 /// Assumed cache line size (`ERTS_CACHE_LINE_SIZE`, `erl_alloc.h:242`).

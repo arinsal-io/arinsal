@@ -777,7 +777,7 @@ mod dirty_state_tests {
                     crate::proc_create::raw::initialize_spawned(
                         block,
                         0,
-                        arinsal_term::spawned_heap_words(arinsal_term::S_RESERVED, 233),
+                        arinsal_term::spawned_heap_words(arinsal_term::s_reserved(), 233),
                         233,
                         46_422,
                         true,

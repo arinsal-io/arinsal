@@ -14,7 +14,7 @@ const MODULE: &str = "gc_bif_epilogue_once";
 const ROUNDS: i64 = 20;
 const SOURCE: &str = r#"
 -module(gc_bif_epilogue_once).
--export([both/0, fragments/0, binary_lists/0]).
+-export([both/0, fragments/0, binary_lists/0, queued_roots/0]).
 
 both() -> measure(4000, 500000).
 
@@ -68,6 +68,16 @@ make_lists(1, Bin) -> binary_to_list(Bin);
 make_lists(N, Bin) ->
     [17, 93 | _] = binary_to_list(Bin),
     make_lists(N - 1, Bin).
+
+queued_roots() ->
+    process_flag(message_queue_data, on_heap),
+    N = 48,
+    lists:foreach(fun(I) -> self() ! {I, [I, I + 1], <<I:16>>} end, lists:seq(1, N)),
+    {message_queue_len, N} = process_info(self(), message_queue_len),
+    %% The queue exceeds Rootset.def, and the payloads are live only through the queue.
+    true = erlang:garbage_collect(self(), [{type, minor}]),
+    true = erlang:garbage_collect(self(), [{type, major}]),
+    [receive Message -> Message end || _ <- lists:seq(1, N)].
 "#;
 
 fn collections(term: &OwnedTerm) -> i64 {
@@ -133,6 +143,28 @@ fn binary_lists_survive_epilogue_gc_with_otp_heap_sizes() {
     let actual = vm
         .eval_scheduled(MODULE, "binary_lists", &[], 1)
         .expect("Arinsal GC probe")
+        .term;
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn on_heap_queue_survives_when_gc_root_descriptors_outgrow_the_stack_array() {
+    let reference = RefErl::start().expect("start Erlang/OTP reference");
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile GC rootset probe");
+    reference
+        .load(MODULE, &beam)
+        .expect("load GC rootset probe");
+    let expected = match reference.call(MODULE, "queued_roots", &[]) {
+        CallResult::Ok(term) => term,
+        other => panic!("reference GC rootset probe failed: {other:?}"),
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    let actual = vm
+        .eval_scheduled(MODULE, "queued_roots", &[], 1)
+        .expect("Arinsal GC rootset probe")
         .term;
     assert_eq!(actual, expected);
 }

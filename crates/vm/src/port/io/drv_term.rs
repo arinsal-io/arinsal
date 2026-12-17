@@ -8,7 +8,7 @@
 use crate::drv::{ERL_ONHEAP_BINARY_LIMIT, VecPart, layout, termspec};
 use crate::natives::external_dec::ErtsBinary2TermState;
 use arinsal_alloc::raw::OwnedBinaryRef;
-use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, heap_bits_size};
+use arinsal_term::{HeapAlloc, HeapFactory, Term, TermBuilder, TermError, heap_bits_size};
 
 use crate::dist::ERL_REFC_BITS_SIZE;
 
@@ -228,7 +228,7 @@ pub(super) fn part_term(heap: &mut (impl HeapAlloc + ?Sized), part: &VecPart<'_>
 pub(super) fn build(
     spec: &[usize],
     checked: Checked<'_>,
-    heap: &mut (impl HeapAlloc + ?Sized),
+    heap: &mut HeapFactory,
 ) -> Result<Term, TermError> {
     let mut stack: Vec<Term> = Vec::new();
     let mut ext = checked.ext.into_iter();

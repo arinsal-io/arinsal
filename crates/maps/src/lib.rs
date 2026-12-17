@@ -32,7 +32,9 @@ use raw::{boxed, hashmap_delete, hashmap_insert};
 const MAP: u64 = 0x2c;
 /// Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
 const MAP_HEADER_FLATMAP: u64 = Header::make_map_header(0, 1, 0).bits();
-const LIMIT: usize = 32;
+/// Maximum input length built directly as a flatmap (`MAP_SMALL_MAP_LIMIT`).
+// Port of erts/emulator/beam/erl_map.h:96, OTP-29.1.1.
+pub const LIMIT: usize = 32;
 
 /// Map operation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,15 +168,7 @@ fn is_atom_bits(word: u64) -> bool {
 // Port of erts/emulator/beam/erl_utils.h:238-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
 #[inline(always)]
 pub fn cmp_flatmap_keys(a: Term, b: Term) -> isize {
-    let a_word = a.tagged_word();
-    let b_word = b.tagged_word();
-    if is_atom_bits(a_word) && is_atom_bits(b_word) {
-        return isize::from_ne_bytes(a_word.wrapping_sub(b_word).to_ne_bytes());
-    }
-    if (a_word & b_word & 0x0f) == 0x0f {
-        return ((a_word as i64) >> 4) as isize - ((b_word as i64) >> 4) as isize;
-    }
-    cmp_exact(a, b)
+    arinsal_term::flat_key_cmp(a, b)
 }
 
 /// Flatmap key order (atoms by atom index), as erts `CMP_TERM` for flatmap keys.
@@ -481,10 +475,10 @@ pub fn put<H: HeapAlloc + ?Sized>(
     value: Term,
     heap: &mut H,
 ) -> MapResult<Term> {
-    let header = checked_header(map)?;
-    if header.map_kind() == 0 {
+    if map.is_flatmap() {
         return Ok(raw::flatmap_put(map, key, value, heap));
     }
+    check(map)?;
     Ok(put_hashmap(map, key, value, heap))
 }
 

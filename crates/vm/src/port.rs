@@ -8,7 +8,7 @@ use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
 use crate::trace::{PortReceive, trace_port_receive};
 use crate::{Pid, Scheduler};
-use arinsal_term::message::MessageHeapBuilder;
+use arinsal_term::HeapFactory;
 use arinsal_term::ptab::{ERTS_PORT, ErtsPTab};
 use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, global_atoms};
 pub(crate) use raw::PortDataCell;

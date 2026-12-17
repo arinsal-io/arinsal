@@ -2,7 +2,8 @@
 
 use crate::process::*;
 use crate::{Event, OwnedSignal, Signal};
-use arinsal_term::message::{FragmentMut, HeapFragment, MessageHeapBuilder};
+use arinsal_term::HeapFactory;
+use arinsal_term::message::{FragmentMut, HeapFragment};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, size_object};
 use std::ptr::NonNull;
 
@@ -133,7 +134,7 @@ impl Message {
         receiver: Option<&'p crate::ProcRef>,
         plp: &mut crate::ErtsProcLocks,
         words: usize,
-        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
+        build: impl FnOnce(&mut HeapFactory) -> Option<Term>,
     ) -> Option<(MessageNode, Term, MessageHp<'p>)> {
         let mut state = receiver.map_or(crate::psflg::OFF_HEAP_MSGQ, |receiver| {
             receiver.proc_state().read_nob()
@@ -249,12 +250,12 @@ impl MessageHp<'_> {
         &mut self,
         _mp: &mut MessageNode,
         sz: usize,
-        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+        build: impl FnOnce(&mut HeapFactory) -> R,
     ) -> R {
         match self {
             Self::OnHeap(on_heap) => on_heap.build(sz, build),
             Self::InMessage(Some(hp)) => FragmentMut::of_message_hp(*hp).build_message_heap(build),
-            Self::InMessage(None) => MessageHeapBuilder::without_heap(build),
+            Self::InMessage(None) => HeapFactory::without_heap(build),
         }
     }
 }
@@ -492,7 +493,7 @@ pub(crate) fn erts_proc_sig_decode_dist(msgp: MessageNodePtr, _force_off_heap: b
 fn decode_dist_ext_buffer<R>(
     edep: &mut arinsal_term::dist_ext::ExternalHeader,
     extra: usize,
-    wrap: impl FnOnce(&mut MessageHeapBuilder<'_>, Term) -> R,
+    wrap: impl FnOnce(&mut HeapFactory, Term) -> R,
 ) -> Option<(Term, R, arinsal_term::message::NodeFragment)> {
     use arinsal_external::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let need = if edep.heap_size() >= 0 {
@@ -508,16 +509,17 @@ fn decode_dist_ext_buffer<R>(
     } as usize;
     let hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need + extra);
     let (decoded, heap_frags) = hfrag.heap_frag_factory(|factory| {
-        let msg = erts_decode_dist_ext(
-            &mut arinsal_term::HeapReservation::new(&mut *factory, need),
-            edep,
-            true,
-        )?;
+        let msg = erts_decode_dist_ext(factory, edep, true)?;
         Some((msg, wrap(factory, msg)))
     });
-    // erts_factory_undo: a failed decode frees the chain with `heap_frags`.
+    // A failed decode ran erts_factory_undo, which freed the chain with `heap_frags`; else
+    // `hfrag = factory.heap_frags` after erts_factory_close.
     let (msg, wrapped) = decoded?;
-    Some((msg, wrapped, heap_frags))
+    Some((
+        msg,
+        wrapped,
+        heap_frags.expect("a closed heap fragment factory keeps its fragments"),
+    ))
 }
 
 /// `erts_proc_sig_decode_dist` of an exit or DOWN signal from another node
@@ -536,10 +538,10 @@ pub(crate) fn erts_proc_sig_decode_dist_exit(
     let words = if down { 6 } else { 4 };
     let Some((msg, message, hfrag)) =
         decode_dist_ext_buffer(fragment.exit_dist_ext(tag), words, |factory, msg| {
-            // `erts_reserve_heap(&factory, words)`.
-            let mut heap = arinsal_term::HeapReservation::with_extra(factory, words, 200);
+            // `erts_reserve_heap(&factory, words)`, then the tuple at `factory.hp`.
+            factory.reserve_heap(words);
             if down {
-                TermBuilder::new(&mut heap).tuple5(
+                TermBuilder::new(factory).tuple5(
                     Term::atom(arinsal_term::atoms::DOWN),
                     data.reference,
                     Term::atom(arinsal_term::atoms::PROCESS),
@@ -547,7 +549,7 @@ pub(crate) fn erts_proc_sig_decode_dist_exit(
                     msg,
                 )
             } else {
-                TermBuilder::new(&mut heap).tuple3(
+                TermBuilder::new(factory).tuple3(
                     Term::atom(arinsal_term::atoms::EXIT_2),
                     data.from,
                     msg,

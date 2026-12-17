@@ -142,14 +142,14 @@ mod boot_loop1_shared_tests {
         let mut process = crate::boot::test_empty_process();
         // `reg`, the register array the caller holds.
         let mut reg = [Term::NIL; 2];
-        process.c_p().ensure_objv(2, &mut reg[..0]);
+        process.c_p().erts_garbage_collect(2, &mut reg[..0]);
         let value = TermBuilder::new(&mut process.heap).tuple(&[Term::NIL]);
         reg[0] = value;
         reg[1] = value;
         let allocation_to_force_gc = process.heap.free_words() + 1;
         process
             .c_p()
-            .ensure_objv(allocation_to_force_gc, &mut reg[..1]);
+            .erts_garbage_collect(allocation_to_force_gc, &mut reg[..1]);
         assert_ne!(reg[0], Term::NIL);
         // Port of erts/emulator/beam/erl_gc.c (setup_rootset), OTP-29.1.1: only the live prefix
         // is rewritten and the dead registers above it are left as they are, so the stale x1 must
@@ -158,7 +158,7 @@ mod boot_loop1_shared_tests {
         let allocation_to_force_wider_gc = process.heap.free_words() + 1;
         process
             .c_p()
-            .ensure_objv(allocation_to_force_wider_gc, &mut reg);
+            .erts_garbage_collect(allocation_to_force_wider_gc, &mut reg);
     }
 
     #[test]

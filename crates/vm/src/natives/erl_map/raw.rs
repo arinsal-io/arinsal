@@ -13,45 +13,111 @@ pub(super) struct MapBuildWalk {
     fill: Term,
     cursor: Term,
     size: usize,
-    validation_pending: bool,
     leaf_pending: bool,
     leaf_builder: Option<HashmapFromPairs>,
     hashmap_builder: Option<HashmapBuild>,
 }
 
 impl MapBuildWalk {
-    /// Start `maps:from_list/1`'s size and shape pass.
-    pub(super) fn from_list(list: Term) -> Self {
-        Self::new(list, Term::NON_VALUE)
-    }
+    /// Run the initial YCF entry with local validation state. Only a yield saves a walk.
+    // Port of erts/emulator/beam/erl_map.c:278-365 (maps_from_keys_2_helper,
+    // maps_from_list_1_helper), OTP-29.1.1.
+    pub(super) fn start(
+        list: Term,
+        fill: Term,
+        heap: &mut ProcessHeapHandle<'_>,
+        reds: &mut i64,
+        random: &mut impl FnMut() -> u32,
+        trap_state: &mut Option<Self>,
+    ) -> Result<Term, MapError> {
+        let mut cursor = list;
+        let mut size = 0;
+        let mut remaining = *reds;
+        if !Self::validate_list(fill, &mut cursor, &mut size, &mut remaining)? {
+            *trap_state = Some(Self {
+                list,
+                fill,
+                cursor,
+                size,
+                leaf_pending: false,
+                leaf_builder: None,
+                hashmap_builder: None,
+            });
+            *reds = remaining;
+            return Ok(Term::NON_VALUE);
+        }
+        if size <= arinsal_maps::LIMIT {
+            let result = Self::flatmap_from_validated_list(heap, list, fill, size);
+            *reds = remaining;
+            return Ok(result);
+        }
 
-    /// Start `maps:from_keys/2`'s proper-list size pass.
-    pub(super) fn from_keys(list: Term, value: Term) -> Self {
-        Self::new(list, value)
-    }
-
-    fn new(list: Term, fill: Term) -> Self {
-        Self {
+        let mut walk = Self {
             list,
             fill,
             cursor: list,
-            size: 0,
-            validation_pending: false,
+            size,
             leaf_pending: false,
-            leaf_builder: None,
+            leaf_builder: Some(HashmapFromPairs::new(size, heap)),
             hashmap_builder: None,
+        };
+        let result = walk.step(heap, &mut remaining, random)?;
+        *reds = remaining;
+        if let Some(result) = result {
+            return Ok(result);
         }
+        *trap_state = Some(walk);
+        Ok(Term::NON_VALUE)
     }
 
     fn badarg() -> MapError {
         MapError::Badarg(Term::NIL)
     }
 
-    fn validate_item(&self, item: Term) -> Result<(), MapError> {
-        if self.fill.is_non_value() {
+    fn validate_item(fill: Term, item: Term) -> Result<(), MapError> {
+        if fill.is_non_value() {
             Tuple2::try_from(item).map_err(|_| Self::badarg())?;
         }
         Ok(())
+    }
+
+    // Port of the validation loops in erl_map.c:278-365, OTP-29.1.1.
+    fn validate_list(
+        fill: Term,
+        cursor: &mut Term,
+        size: &mut usize,
+        reds: &mut i64,
+    ) -> Result<bool, MapError> {
+        while let Some(cons) = Cons::list_val(*cursor) {
+            *reds -= 1;
+            if *reds <= 0 {
+                // YCF_CONSUME_REDS saves the current item before validating it.
+                return Ok(false);
+            }
+            Self::validate_item(fill, cons.head())?;
+            *size += 1;
+            *cursor = cons.tail();
+        }
+        if *cursor != Term::NIL {
+            return Err(Self::badarg());
+        }
+        Ok(true)
+    }
+
+    // Port of the call to flatmap_from_validated_list in erl_map.c:304,356, OTP-29.1.1.
+    fn flatmap_from_validated_list(
+        heap: &mut ProcessHeapHandle<'_>,
+        mut cursor: Term,
+        fill: Term,
+        size: usize,
+    ) -> Term {
+        let pairs = std::iter::from_fn(move || {
+            let cons = Cons::list_val(cursor)?;
+            let item = cons.head();
+            cursor = cons.tail();
+            Some(Self::pair(fill, item))
+        });
+        arinsal_maps::from_small_pairs(size, pairs, heap)
     }
 
     #[inline(always)]
@@ -81,48 +147,18 @@ impl MapBuildWalk {
         }
 
         if self.leaf_builder.is_none() {
-            let mut cursor = self.cursor;
-            let mut size = self.size;
-            if self.validation_pending {
-                let cons = Cons::list_val(cursor).expect("yielded on a cons");
-                self.validate_item(cons.head())?;
-                size += 1;
-                cursor = cons.tail();
-                self.validation_pending = false;
+            let cons = Cons::list_val(self.cursor).expect("validation yielded on a cons");
+            Self::validate_item(self.fill, cons.head())?;
+            let mut cursor = cons.tail();
+            let mut size = self.size + 1;
+            if !Self::validate_list(self.fill, &mut cursor, &mut size, &mut remaining_reds)? {
+                self.cursor = cursor;
+                self.size = size;
+                *reds = remaining_reds;
+                return Ok(None);
             }
-
-            // `YCF_CONSUME_REDS(1)` is at the top of the erts loop. Keep its current item
-            // pending when the consumed reduction exhausts the slice.
-            while let Some(cons) = Cons::list_val(cursor) {
-                remaining_reds -= 1;
-                if remaining_reds <= 0 {
-                    self.validation_pending = true;
-                    self.cursor = cursor;
-                    self.size = size;
-                    *reds = remaining_reds;
-                    return Ok(None);
-                }
-                self.validate_item(cons.head())?;
-                size += 1;
-                cursor = cons.tail();
-            }
-
-            if cursor != Term::NIL {
-                return Err(Self::badarg());
-            }
-            self.cursor = cursor;
-            self.size = size;
-
-            if size <= 32 {
-                let mut cursor = self.list;
-                let fill = self.fill;
-                let pairs = std::iter::from_fn(move || {
-                    let cons = Cons::list_val(cursor)?;
-                    let item = cons.head();
-                    cursor = cons.tail();
-                    Some(Self::pair(fill, item))
-                });
-                let result = arinsal_maps::from_small_pairs(size, pairs, heap);
+            if size <= arinsal_maps::LIMIT {
+                let result = Self::flatmap_from_validated_list(heap, self.list, self.fill, size);
                 *reds = remaining_reds;
                 return Ok(Some(result));
             }

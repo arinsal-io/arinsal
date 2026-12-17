@@ -9,13 +9,15 @@
 
 mod raw;
 
+use std::mem::ManuallyDrop;
+
 use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
 pub(crate) use arinsal_external::external_dec_term::B2tState;
 use arinsal_external::external_dec_term::{
-    B2tDecodeContext, DecCtx, DecFlags, WordPtr, erts_decode_ext,
+    B2tDecodeContext, B2tDecodeWalk, DecCtx, DecFlags, WordPtr, erts_decode_ext,
 };
 use arinsal_term::dist_ext::B2tValidation;
-use arinsal_term::{HeapFactory, MAX_SMALL, ProcessHeap, Term, TermError, atoms};
+use arinsal_term::{HeapFactory, ProcessHeap, Term, TermBuilder, TermError, atoms};
 use flate2::{Decompress, FlushDecompress, Status};
 use raw::ExtTermData;
 
@@ -48,30 +50,33 @@ impl<'a> ErtsBinary2TermState<'a> {
         };
         let mut state = B2tSizeState::default();
         let mut reds = i64::MAX;
+        let mut validation = None;
         let words = decoded_size(
             plain.as_ref().map_or(body, ExtTermData::bytes),
             &mut state,
             &mut reds,
+            &mut validation,
         )
         .ok()??;
         Some((
             Self {
                 body,
                 plain,
-                validation: state.validation?,
+                validation: validation?,
                 words,
             },
             words,
         ))
     }
 
-    /// Decode directly into the term specification's message factory.
-    // Port of erts/emulator/beam/external.c:1825-1838 (binary2term_create), OTP-29.1.1.
-    pub(crate) fn create(self, heap: &mut (impl arinsal_term::HeapAlloc + ?Sized)) -> Option<Term> {
+    /// `erts_reserve_heap(&factory, heap_size)` then `erts_binary2term_create(state, &factory)`.
+    // Port of erts/emulator/beam/io.c:6103-6104 (driver_deliver_term) and external.c:1825-1838
+    // (binary2term_create), OTP-29.1.1.
+    pub(crate) fn create(self, factory: &mut HeapFactory) -> Option<Term> {
         let body = self.plain.as_ref().map_or(self.body, ExtTermData::bytes);
         let validated = ValidatedBytes::of(Some(self.validation), body)?;
-        let mut reserved = arinsal_term::HeapReservation::with_extra(heap, self.words, 200);
-        erts_decode_ext(&mut reserved, validated, 0).map(|(term, _)| term)
+        factory.reserve_heap(self.words);
+        erts_decode_ext(factory, validated, 0).map(|(term, _)| term)
     }
 }
 
@@ -128,37 +133,40 @@ impl DecodeInput {
 
 // Port of erts/emulator/beam/erl_bits.h (erts_get_aligned_binary_bytes_extra), OTP-29.1.1.
 fn decode_input(term: Term) -> Result<DecodeInput, TermError> {
-    let view = arinsal_term::raw::BinRef::try_from(term).map_err(|_| TermError::BadArg)?;
-    if !view.bit_len().is_multiple_of(8) {
+    let (base, offset, bits) =
+        arinsal_term::raw::erts_get_bitstring(term).ok_or(TermError::BadArg)?;
+    if !bits.is_multiple_of(8) {
         return Err(TermError::BadArg);
     }
     // `erts_get_aligned_binary_bytes_extra`: aligned bytes are used where they lie (heap binary,
     // refc binary or sub binary); only an unaligned sub binary is copied.
-    let len = view.bit_len() / 8;
-    if let Some(aligned) = view.bytes() {
-        Ok(DecodeInput::Aligned(raw::AlignedInput::new(aligned)))
+    let len = bits / 8;
+    if offset.is_multiple_of(8) {
+        Ok(DecodeInput::Aligned(raw::AlignedInput::new(
+            base.wrapping_add(offset / 8),
+            len,
+        )))
     } else {
-        let mut bytes = ExtTermData::alloc(len);
-        arinsal_term::erl_bits::copy_binary_to_buffer(
-            bytes.zeroed_bytes_mut(),
-            0,
-            view.window(),
-            view.start_bit(),
-            view.bit_len(),
-        )
-        .map_err(|_| TermError::BadArg)?;
-        Ok(DecodeInput::Unaligned(bytes))
+        Ok(DecodeInput::Unaligned(ExtTermData::from_bitstring(
+            base, offset, len,
+        )))
     }
 }
 
 /// The active member of `B2TContext.u`.
+///
+/// `u` is a C union: entering a state writes only the new member and nothing is released on the
+/// way, so no member has drop glue; `b2t_destroy_context` ([`B2tContext`]'s `Drop`) releases the
+/// member that `state` selects.
 // Port of erts/emulator/beam/external.c (B2TContext.u), OTP-29.1.1.
 enum B2tPhase {
     Empty,
-    Uncompress(Decompress),
+    Uncompress(ManuallyDrop<Decompress>),
     Size(B2tSizeState),
-    Decode(B2tDecodeContext, B2tValidation),
+    Decode(ManuallyDrop<B2tDecodeContext>),
 }
+
+const _: () = assert!(!std::mem::needs_drop::<B2tPhase>());
 
 /// `B2TContext`: the state, the reductions left, `trap_bin` once exported, `bif` and `arg[]` (the
 /// original call's number of arguments and arguments, which a failure reports) and `b2ts`,
@@ -170,7 +178,6 @@ pub(crate) struct B2tContext {
     pub(crate) state: B2tState,
     pub(crate) reds: i64,
     pub(crate) initial_reds: i64,
-    pub(crate) result: Term,
     pub(crate) trap_bin: Option<Term>,
     /// `B2TContext.bif`: the original BIF export used by trapped decode failures.
     pub(crate) bif: &'static arinsal_term::ExportEntry,
@@ -185,7 +192,11 @@ pub(crate) struct B2tContext {
     safe: bool,
     used: bool,
     used_prefix: usize,
-    heap_words: Option<usize>,
+    /// `heap_size`: the words `decoded_size` counted for `B2TDecodeInit`.
+    heap_size: usize,
+    /// The proof `decoded_size` returned that `dec_term` may read the `b2ts` bytes; it
+    /// belongs to the input, outside the `u.sc`/`u.dc` union.
+    validation: Option<B2tValidation>,
 }
 
 impl B2tContext {
@@ -202,7 +213,6 @@ impl B2tContext {
             state: B2tState::Prepare,
             reds: 0,
             initial_reds: 0,
-            result: Term::NIL,
             trap_bin: None,
             bif,
             arity: args.len(),
@@ -215,7 +225,8 @@ impl B2tContext {
             safe: opts.safe,
             used: opts.used,
             used_prefix: 1,
-            heap_words: None,
+            heap_size: 0,
+            validation: None,
         })
     }
 
@@ -253,7 +264,7 @@ impl B2tContext {
     /// Initialize `u.uc.stream` once the context is at its final address in the magic binary.
     // Port of erts/emulator/beam/external.c:1788-1805 (binary2term_prepare), OTP-29.1.1.
     pub(super) fn uncompress_init(&mut self) {
-        self.phase = B2tPhase::Uncompress(Decompress::new(true));
+        self.phase = B2tPhase::Uncompress(ManuallyDrop::new(Decompress::new(true)));
     }
 
     /// `B2TSizeInit`: `u.sc.ep = NULL` tells the size pass to start at the beginning.
@@ -268,7 +279,7 @@ impl B2tContext {
         let B2tPhase::Size(size) = &mut self.phase else {
             unreachable!("B2TSize requires the size context");
         };
-        decoded_size(bytes, size, &mut self.reds)
+        decoded_size(bytes, size, &mut self.reds, &mut self.validation)
     }
 
     /// `b2ts.extsize`: the decoded external term data's size in bytes.
@@ -295,7 +306,12 @@ impl B2tContext {
             Ok(Status::Ok) if output_end < plain.len() => Ok((false, produced)),
             Ok(Status::StreamEnd) if output_end == plain.len() => {
                 self.used_prefix = 6 + inflater.total_in() as usize;
-                self.phase = B2tPhase::Empty;
+                // `erl_zlib_inflate_finish(&ctx->u.uc.stream)`.
+                if let B2tPhase::Uncompress(inflater) =
+                    std::mem::replace(&mut self.phase, B2tPhase::Empty)
+                {
+                    drop(ManuallyDrop::into_inner(inflater));
+                }
                 Ok((true, produced))
             }
             _ => Err(TermError::BadArg),
@@ -304,7 +320,7 @@ impl B2tContext {
 
     /// The heap size in words that `B2TDecodeInit` reserves.
     pub fn set_heap_words(&mut self, words: usize) {
-        self.heap_words = Some(words);
+        self.heap_size = words;
     }
 
     /// `B2TDecodeInit` after the export decision: `u.dc.ep`, `res`, `next = &res` and
@@ -313,19 +329,21 @@ impl B2tContext {
     /// trap, or in the trap's magic binary).
     // Port of erts/emulator/beam/external.c (binary_to_term_int, B2TDecodeInit), OTP-29.1.1.
     pub fn decode_init(&mut self, heap: &mut ProcessHeap) {
-        let B2tPhase::Size(size) = &self.phase else {
-            unreachable!("B2TDecodeInit follows the size pass");
-        };
-        let validation = size.validation.expect("completed size pass");
-        self.phase = B2tPhase::Decode(B2tDecodeContext::default(), validation);
-        let B2tPhase::Decode(dc, _) = &mut self.phase else {
+        debug_assert!(
+            matches!(self.phase, B2tPhase::Size(_)),
+            "B2TDecodeInit follows the size pass"
+        );
+        // `ctx->u.dc.*` set once: the factory by `erts_factory_proc_prealloc_init`, `ep`,
+        // `res`, `map_array.pstart`; then `next = &res` at the context's final address.
+        let factory = HeapFactory::proc_prealloc_init(heap, self.heap_size);
+        self.phase = B2tPhase::Decode(ManuallyDrop::new(B2tDecodeContext {
+            factory,
+            walk: B2tDecodeWalk::default(),
+        }));
+        let B2tPhase::Decode(dc) = &mut self.phase else {
             unreachable!();
         };
-        dc.next = WordPtr::from_ptr((&raw mut dc.res).cast());
-        dc.factory = Some(HeapFactory::proc_prealloc_init(
-            heap,
-            self.heap_words.expect("completed heap size"),
-        ));
+        dc.walk.next = WordPtr::from_ptr((&raw mut dc.walk.res).cast());
         self.state = B2tState::Decode;
     }
 
@@ -333,13 +351,14 @@ impl B2tContext {
     /// are updated as erts does. At `B2TDone` the `used` tuple is produced on the factory and
     /// the factory is closed (`b2t_destroy_context`).
     // Port of erts/emulator/beam/external.c (binary_to_term_int, B2TDecode..B2TDone), OTP-29.1.1.
-    pub fn decode(&mut self, heap: &mut ProcessHeap) -> Result<Option<Term>, TermError> {
+    pub fn decode(&mut self) -> Result<(), TermError> {
         let bytes = external_bytes(self.plain.as_ref(), self.input.as_ref());
-        let B2tPhase::Decode(dc, validation) = &mut self.phase else {
+        let validated =
+            ValidatedBytes::of(self.validation, bytes).expect("input accepted by the size pass");
+        let B2tPhase::Decode(dc) = &mut self.phase else {
             unreachable!("B2TDecode requires the decode context");
         };
-        let validated =
-            ValidatedBytes::of(Some(*validation), bytes).expect("input accepted by the size pass");
+        let B2tDecodeContext { factory, walk } = &mut **dc;
         let mut flags = DecFlags {
             safe: self.safe,
             internal_nc: self.internal_nc,
@@ -349,29 +368,63 @@ impl B2tContext {
         let result = DecCtx {
             state: &mut self.state,
             reds: &mut self.reds,
-            dc,
+            dc: walk,
         }
-        .dec_term(heap, validated, &mut flags);
+        .dec_term(factory, validated, &mut flags);
         self.internal_nc = flags.internal_nc;
         let Some(checked) = result? else {
-            return Ok(None);
+            return Ok(());
         };
-        let factory = dc.factory.as_mut().expect("completed decode factory");
-        let mut res = dc.res;
         if self.used {
             let used = if self.plain.is_some() {
                 self.used_prefix
             } else {
                 self.used_prefix + checked
             } as u64;
-            let words = if used <= MAX_SMALL as u64 { 3 } else { 5 };
-            res = factory.produce(heap, words, 0, |builder| {
-                let size = builder.int_from_u64(used);
-                builder.tuple2(res, size)
-            });
+            let mut builder = TermBuilder::new(&mut *factory);
+            let size = builder.int_from_u64(used);
+            walk.res = builder.tuple2(walk.res, size);
         }
-        factory.close(heap);
-        Ok(Some(res))
+        factory.erts_factory_close();
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/external.c:2120 (binary_to_term_int, B2TDone), OTP-29.1.1.
+    pub(super) fn result(&self) -> Term {
+        let B2tPhase::Decode(dc) = &self.phase else {
+            unreachable!("B2TDone follows decoding");
+        };
+        dc.walk.res
+    }
+}
+
+/// `b2t_destroy_context`: release the member of `u` that `state` selects; the input buffers
+/// (`aligned_alloc`, `b2ts`) are released by their own fields.
+// Port of erts/emulator/beam/external.c (b2t_destroy_context), OTP-29.1.1.
+impl Drop for B2tContext {
+    fn drop(&mut self) {
+        match self.state {
+            // `erl_zlib_inflate_finish(&context->u.uc.stream)`; before `uncompress_init` the
+            // member is not set yet.
+            B2tState::UncompressChunk => {
+                if let B2tPhase::Uncompress(inflater) =
+                    std::mem::replace(&mut self.phase, B2tPhase::Empty)
+                {
+                    drop(ManuallyDrop::into_inner(inflater));
+                }
+            }
+            // `u.dc.map_array.pstart` (and the factory's fragments).
+            B2tState::Decode
+            | B2tState::DecodeList
+            | B2tState::DecodeTuple
+            | B2tState::DecodeString
+            | B2tState::DecodeBinary => {
+                if let B2tPhase::Decode(dc) = std::mem::replace(&mut self.phase, B2tPhase::Empty) {
+                    drop(ManuallyDrop::into_inner(dc));
+                }
+            }
+            _ => {}
+        }
     }
 }
 

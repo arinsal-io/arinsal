@@ -180,7 +180,18 @@ run() ->
    caught(fun() -> ets:first_lookup(1) end),
    caught(fun() -> ets:next_lookup(Ord, '$end_of_table') end),
    caught(fun() -> ets:prev(Ord, '$end_of_table') end),
-   parallel_bag()}.
+   parallel_bag(), [ordered_copy(Opts) || Opts <- [[], [compressed]]]}.
+ordered_copy(Opts) ->
+  T = ets:new(ordered_copy, [ordered_set, {keypos, 2} | Opts]),
+  Payload = binary:copy(<<123>>, 257),
+  Row = {{[nested, {<<1:1>>, Payload}], #{}}, {1, key}, Payload},
+  Other = {other, {2, key}},
+  true = ets:insert(T, [Row, Other]),
+  ets:slot(T, 0),
+  Lookups = [ets:lookup(T, Key) || Key <- [{1.0, key}, {2, key}, {3, key}]],
+  true = ets:delete(T),
+  erlang:garbage_collect(),
+  Lookups.
 walk(T) -> walk(T, ets:first_lookup(T), []).
 walk(_T, '$end_of_table', Acc) -> lists:reverse(Acc);
 walk(T, {Key, Objects}, Acc) -> walk(T, ets:next_lookup(T, Key), [{Key, Objects}|Acc]).

@@ -8,7 +8,7 @@ use crate::beam_op::{
 };
 use crate::erts_tables::{GENOP_CALL_2, GENOP_CALL_LAST_3};
 use crate::loader_state::am;
-use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_beam::erl_md5::ErtsMd5State;
 use arinsal_beam::{
     BEAM_TYPE_ANY, BEAM_TYPES_VERSION, BEAMFILE_DEBUG_INFO_ENTRY_CALLS,
@@ -20,9 +20,7 @@ use arinsal_beam::{
 };
 use arinsal_external::external_dec_size::erts_decode_ext_size;
 use arinsal_external::external_dec_term::erts_decode_ext;
-use arinsal_term::{
-    Atom, AtomEncoding, HeapReservation, TemporaryHeapFactory, Term, TermBuilder, global_atoms,
-};
+use arinsal_term::{Atom, AtomEncoding, HeapFactory, Term, TermBuilder, global_atoms};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `MAX_ARG`.
@@ -470,8 +468,11 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
     // The implicit "module_name.erl" entry, followed by the rest of the name table.
     let module = beam.module_atom();
     let mut default_name_buf = [std::mem::MaybeUninit::<u64>::uninit(); MAX_ATOM_CHARACTERS * 2];
-    let mut name_heap =
-        TemporaryHeapFactory::tmp_init(&mut default_name_buf, ErtsAlcType::LOADER_TMP);
+    let mut name_heap = HeapFactory::tmp_init(
+        default_name_buf.as_mut_ptr().cast(),
+        default_name_buf.len(),
+        ErtsAlcType::LOADER_TMP,
+    );
     let name = TermBuilder::new(&mut name_heap).string_to_list_with_tail(
         global_atoms().text(module),
         arinsal_term::global_erl_file_suffix(),
@@ -486,11 +487,18 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
         let index = if name_length > 0 {
             let text = std::str::from_utf8(name_data).map_err(|_| ReadError)?;
             let num_chars = text.chars().count();
-            let mut name_heap = if num_chars < MAX_ATOM_CHARACTERS {
-                TemporaryHeapFactory::tmp_init(&mut default_name_buf, ErtsAlcType::LOADER_TMP)
+            // `erts_alloc(ERTS_ALC_T_LOADER_TMP, num_chars * 2)` when the name does not fit
+            // `default_name_buf`; freed as `name_buf` drops, after the factory.
+            let mut name_buf = None;
+            let (hp, size) = if num_chars < MAX_ATOM_CHARACTERS {
+                (default_name_buf.as_mut_ptr().cast(), default_name_buf.len())
             } else {
-                TemporaryHeapFactory::with_alloc_block(num_chars * 2, ErtsAlcType::LOADER_TMP)
+                let block = name_buf
+                    .insert(AllocBlock::new(ErtsAlcType::LOADER_TMP, num_chars * 2))
+                    .as_mut_ptr();
+                (block, num_chars * 2)
             };
+            let mut name_heap = HeapFactory::tmp_init(hp, size, ErtsAlcType::LOADER_TMP);
             let name = TermBuilder::new(&mut name_heap).string_to_list(text);
             beamfile_add_literal(beam, name, true)
         } else {
@@ -847,10 +855,10 @@ fn parse_record_chunk_data(
             // The definition with its hash, the sorted fields and the field order, saved as
             // the literal [Definition | Values], built in one `erts_alloc(TMP)` block of
             // `tmp_size`.
-            let mut temporary = TemporaryHeapFactory::with_alloc_block(
-                arinsal_term::native_record_literal_words(num_fields),
-                ErtsAlcType::TMP,
-            );
+            let tmp_size = arinsal_term::native_record_literal_words(num_fields);
+            let mut tmp_buf = AllocBlock::new(ErtsAlcType::TMP, tmp_size);
+            let mut temporary =
+                HeapFactory::tmp_init(tmp_buf.as_mut_ptr(), tmp_size, ErtsAlcType::TMP);
             let def = TermBuilder::new(&mut temporary)
                 .native_record_literal(module, name, is_exported, &fields)
                 .map_err(|_| ReadError)?;
@@ -895,22 +903,19 @@ fn parse_decompressed_literals(beam: &mut BeamFile, data: &[u8]) -> Result<(), R
         let ext_data = reader.read_bytes(ext_size as usize)?;
         let (term_size, body) = erts_decode_ext_size(ext_data).ok_or(ReadError)?;
         if term_size > 0 {
-            let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
-            let (value, _) =
-                erts_decode_ext(&mut HeapReservation::new(&mut factory, term_size), body, 0)
-                    .ok_or(ReadError)?;
-            beam.set_static_literal(i, factory.close(), value);
+            let mut factory = arinsal_term::HeapFactory::literal_fragment_init(term_size);
+            let decoded = erts_decode_ext(&mut factory, body, 0);
+            let mut fragments = factory.close_literal_fragments();
+            let Some((value, _)) = decoded else {
+                fragments.free();
+                return Err(ReadError);
+            };
+            beam.set_static_literal(i, fragments, value);
         } else {
             // erts_decode_ext may return global literals (export funs, the empty tuple), which
             // belong to everyone and are not copied into a fragment.
-            let mut factory = arinsal_term::DummyHeapFactory;
-            let null = std::ptr::null_mut();
-            let (value, _) = erts_decode_ext(
-                &mut HeapReservation::static_init(&mut factory, null, null),
-                body,
-                0,
-            )
-            .ok_or(ReadError)?;
+            let mut factory = arinsal_term::HeapFactory::dummy_init();
+            let (value, _) = erts_decode_ext(&mut factory, body, 0).ok_or(ReadError)?;
             beam.set_static_literal(i, arinsal_term::LiteralFragments::NULL, value);
         }
     }

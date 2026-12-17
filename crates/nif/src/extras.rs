@@ -6,7 +6,7 @@ use crate::{ErlNifBinary, ErlNifEnv, ErlNifMonitor, put, terms};
 use arinsal_drv::io::driver_compare_monitors;
 use arinsal_external::external_dec_size::erts_decode_ext_size;
 use arinsal_external::external_dec_term::{ERTS_DIST_EXT_BTT_SAFE, erts_decode_ext};
-use arinsal_term::{DummyHeapFactory, HeapReservation, Term, TermBuilder};
+use arinsal_term::{HeapFactory, Term, TermBuilder};
 use std::ffi::{c_char, c_int, c_uint};
 use std::hint::black_box;
 use std::ptr;
@@ -86,28 +86,18 @@ pub extern "C" fn enif_binary_to_term(
         // `flush_env`, `erts_factory_proc_prealloc_init`; `dec_term` failing runs
         // `erts_factory_undo`.
         env.heap.flush_env();
-        let proc = env.heap.proc_mut();
-        let mark = proc.factory_mark();
-        let mut factory = HeapReservation::new(&mut *proc, size);
+        let mut factory = HeapFactory::proc_prealloc_init(env.heap.proc_mut(), size);
         let decoded = erts_decode_ext(&mut factory, body, flags);
         if decoded.is_some() {
-            // `erts_factory_close`.
-            factory.finish();
+            factory.erts_factory_close();
         } else {
-            drop(factory);
-            proc.factory_undo(mark);
+            factory.erts_factory_undo();
         }
         env.heap.cache_env();
         decoded
     } else {
         // `erts_factory_dummy_init`: the term is an immediate or a global literal.
-        let mut dummy = DummyHeapFactory;
-        let null = ptr::null_mut();
-        erts_decode_ext(
-            &mut HeapReservation::static_init(&mut dummy, null, null),
-            body,
-            flags,
-        )
+        erts_decode_ext(&mut HeapFactory::dummy_init(), body, flags)
     };
     let Some((term, ep)) = decoded else {
         return 0;

@@ -1296,10 +1296,10 @@ pub(crate) fn copy_binary_to_buffer(binary: BinRef<'_>, destination: *mut u8) {
     // SAFETY: the caller reserves bit_len / 8 whole bytes in a fresh, disjoint buffer.
     // The view spans the source through the end bit, and an empty copy touches neither base.
     unsafe {
-        arinsal_term::raw::copy_binary_to_buffer(
+        arinsal_term::raw::copy_binary_to_buffer_raw(
             destination,
             0,
-            binary.window(),
+            binary.window().as_ptr(),
             binary.start_bit(),
             binary.bit_len(),
         );

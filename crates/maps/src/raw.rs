@@ -2,7 +2,7 @@
 
 use crate::{
     CheckedFlatMap, FLATMAP_HEADER_WORDS, LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult,
-    NONE, POS_BIG_SUBTAG, cmp_flatmap_keys, exact_cmp, header, is_atom_bits, merge,
+    NONE, POS_BIG_SUBTAG, exact_cmp, header, is_atom_bits, merge,
 };
 use arinsal_term::raw::estack::ErtsEStack;
 use arinsal_term::raw::pstack::PStack;
@@ -679,18 +679,24 @@ pub(crate) fn hashmap_delete<H: HeapAlloc + ?Sized>(
         }
         let bitmap = h.hamt_bitmap();
         let bit = 1_u16 << slot;
-        if kind == 1 && bitmap & bit == 0 {
-            return Term::NON_VALUE;
-        }
-        let index = hashmap_bitcount(bitmap & (bit - 1));
-        let count = hashmap_bitcount(bitmap);
+        let (index, count) = if kind == 1 && bitmap == u16::MAX {
+            (slot, 16)
+        } else {
+            if kind == 1 && bitmap & bit == 0 {
+                return Term::NON_VALUE;
+            }
+            (
+                hashmap_bitcount(bitmap & (bit - 1)),
+                hashmap_bitcount(bitmap),
+            )
+        };
         stack.push4(
             u64::from(count),
             u64::from(bit),
             u64::from(index),
             node.tagged_word(),
         );
-        if bitmap & bit == 0 {
+        if kind == 3 && bitmap & bit == 0 {
             return Term::NON_VALUE;
         }
         hash >>= 4;
@@ -712,7 +718,7 @@ pub(crate) fn hashmap_delete<H: HeapAlloc + ?Sized>(
         .expect("a hashmap deletion path reserves at least one word");
     let mut cursor = heap.alloc_halloc(need_words);
     let start = cursor;
-    let mut replacement = None;
+    let mut replacement = Term::NON_VALUE;
 
     while !stack.is_empty() {
         let frame = term_from_bits(stack.pop());
@@ -723,64 +729,53 @@ pub(crate) fn hashmap_delete<H: HeapAlloc + ?Sized>(
             let arity = h.arityval();
             let index = usize::try_from(stack.pop()).unwrap();
             if arity == 2 {
-                replacement = Some(term_from_bits(read_word(source, 1 + (1 - index))));
+                replacement = term_from_bits(read_word(source, 1 + (1 - index)));
                 continue;
             }
             // SAFETY: the deletion walk reserved the resized collision tuple here.
             unsafe { cursor.write(((arity - 1) as u64) << 6) };
-            // SAFETY: index counts the live leaves before the removal, with disjoint output.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(1),
-                    cursor.wrapping_add(1),
-                    index,
-                );
-            }
-            // SAFETY: these are the remaining leaves after the removal and their new slots.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(2 + index),
-                    cursor.wrapping_add(1 + index),
-                    arity - index - 1,
-                );
-            }
-            replacement = Some(boxed(cursor));
-            cursor = cursor.wrapping_add(arity);
+            let next = hashmap_delete_copy(cursor.wrapping_add(1), source.wrapping_add(1), index);
+            let next = hashmap_delete_copy(next, source.wrapping_add(2 + index), arity - index - 1);
+            replacement = boxed(cursor);
+            cursor = next;
             continue;
         }
 
         let kind = h.map_kind();
         if kind == 2 {
             let removed_slot = usize::try_from(stack.pop()).unwrap();
-            if replacement.is_none() {
+            if replacement.is_non_value() {
                 let bitmap = u16::MAX ^ (1 << removed_slot);
                 // SAFETY: the reserved block includes a head with 15 children.
                 unsafe { cursor.write(header(3, bitmap)) };
                 // SAFETY: both the original and new head have a size word.
                 unsafe { cursor.wrapping_add(1).write(read_word(source, 1) - 1) };
-                let mut out = 0;
-                for i in 0..16 {
-                    if i != removed_slot {
-                        // SAFETY: skipping removed_slot keeps out within the 15 reserved slots.
-                        unsafe { cursor.wrapping_add(2 + out).write(read_word(source, 2 + i)) };
-                        out += 1;
-                    }
-                }
-                replacement = Some(boxed(cursor));
-                cursor = cursor.wrapping_add(17);
+                let next = hashmap_delete_copy(
+                    cursor.wrapping_add(2),
+                    source.wrapping_add(2),
+                    removed_slot,
+                );
+                let next = hashmap_delete_copy(
+                    next,
+                    source.wrapping_add(3 + removed_slot),
+                    15 - removed_slot,
+                );
+                replacement = boxed(cursor);
+                cursor = next;
             } else {
-                // SAFETY: both array heads have 18 words and HAlloc returns disjoint storage.
-                unsafe { std::ptr::copy_nonoverlapping(source, cursor, 18) };
-                // SAFETY: the copied head's second word is initialized and exclusively owned.
-                unsafe { *cursor.wrapping_add(1) -= 1 };
+                // SAFETY: HAlloc reserved the array head and its size.
+                unsafe { cursor.write(MAP_HEADER_HAMT_HEAD_ARRAY) };
+                // SAFETY: both the original and new head have a size word.
+                unsafe { cursor.wrapping_add(1).write(read_word(source, 1) - 1) };
+                let next = hashmap_delete_copy(cursor.wrapping_add(2), source.wrapping_add(2), 16);
                 // SAFETY: the saved hash nibble selects one of the 16 copied child slots.
                 unsafe {
                     cursor
                         .wrapping_add(2 + removed_slot)
-                        .write(replacement.unwrap().tagged_word())
+                        .write(replacement.tagged_word())
                 };
-                replacement = Some(boxed(cursor));
-                cursor = cursor.wrapping_add(18);
+                replacement = boxed(cursor);
+                cursor = next;
             }
             continue;
         }
@@ -791,48 +786,25 @@ pub(crate) fn hashmap_delete<H: HeapAlloc + ?Sized>(
         let bitmap = h.hamt_bitmap();
         if kind == 3 {
             let output = cursor;
-            let removed = replacement.is_none();
+            let removed = replacement.is_non_value();
             let out_bitmap = if removed { bitmap ^ bit } else { bitmap };
-            let out_count = count - usize::from(removed);
             // SAFETY: the deletion walk reserved this bitmap head.
             unsafe { output.write(header(3, out_bitmap)) };
             // SAFETY: both the original and the rebuilt head have a size word.
             unsafe { output.wrapping_add(1).write(read_word(source, 1) - 1) };
-            // SAFETY: index counts the children before the changed slot in both heads.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(2),
-                    output.wrapping_add(2),
-                    index,
-                );
-            }
-            if let Some(child) = replacement {
+            let mut next =
+                hashmap_delete_copy(output.wrapping_add(2), source.wrapping_add(2), index);
+            if !removed {
                 // SAFETY: the rebuilt head retains the slot for the replacement.
-                unsafe { output.wrapping_add(2 + index).write(child.tagged_word()) };
-                // SAFETY: both heads have the same slots after the replacement.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        source.wrapping_add(3 + index),
-                        output.wrapping_add(3 + index),
-                        count - index - 1,
-                    );
-                }
-            } else {
-                // SAFETY: the remaining children fit in the reserved head after closing the gap.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        source.wrapping_add(3 + index),
-                        output.wrapping_add(2 + index),
-                        count - index - 1,
-                    );
-                }
+                unsafe { next.write(replacement.tagged_word()) };
+                next = next.wrapping_add(1);
             }
-            replacement = Some(boxed(output));
-            cursor = cursor.wrapping_add(2 + out_count);
+            cursor = hashmap_delete_copy(next, source.wrapping_add(3 + index), count - index - 1);
+            replacement = boxed(output);
             continue;
         }
 
-        if replacement.is_none() {
+        if replacement.is_non_value() {
             if count == 1 {
                 continue;
             }
@@ -840,13 +812,13 @@ pub(crate) fn hashmap_delete<H: HeapAlloc + ?Sized>(
                 let other_index = 1 - index;
                 let sibling = term_from_bits(read_word(source, 1 + other_index));
                 if sibling.tagged_word() & 3 == 1 {
-                    replacement = Some(sibling);
+                    replacement = sibling;
                 } else {
                     // SAFETY: the reserved block has room for a one-child bitmap node here.
                     unsafe { cursor.write(header(1, bitmap ^ bit)) };
                     // SAFETY: this is its one reserved child slot.
                     unsafe { cursor.wrapping_add(1).write(sibling.tagged_word()) };
-                    replacement = Some(boxed(cursor));
+                    replacement = boxed(cursor);
                     cursor = cursor.wrapping_add(2);
                 }
                 continue;
@@ -854,58 +826,42 @@ pub(crate) fn hashmap_delete<H: HeapAlloc + ?Sized>(
             let out_bitmap = bitmap ^ bit;
             // SAFETY: the deletion walk reserved a bitmap word here.
             unsafe { cursor.write(header(1, out_bitmap)) };
-            // SAFETY: index counts the children before the removed slot in both nodes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(1),
-                    cursor.wrapping_add(1),
-                    index,
-                );
-            }
-            // SAFETY: the remaining children fit in the new node after closing the gap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(2 + index),
-                    cursor.wrapping_add(1 + index),
-                    count - index - 1,
-                );
-            }
-            replacement = Some(boxed(cursor));
-            cursor = cursor.wrapping_add(count);
+            let next = hashmap_delete_copy(cursor.wrapping_add(1), source.wrapping_add(1), index);
+            let next = hashmap_delete_copy(next, source.wrapping_add(2 + index), count - index - 1);
+            replacement = boxed(cursor);
+            cursor = next;
         } else {
-            let child = replacement.unwrap();
-            if child.tagged_word() & 3 == 1 && count == 1 {
-                replacement = Some(child);
+            if replacement.tagged_word() & 3 == 1 && count == 1 {
                 continue;
             }
             // SAFETY: the deletion walk reserved a node with the original child count.
             unsafe { cursor.write(h.bits()) };
-            // SAFETY: both nodes have index children before the changed slot.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(1),
-                    cursor.wrapping_add(1),
-                    index,
-                );
-            }
+            let next = hashmap_delete_copy(cursor.wrapping_add(1), source.wrapping_add(1), index);
             // SAFETY: the rebuilt node retains the reserved slot for the replacement.
-            unsafe { cursor.wrapping_add(1 + index).write(child.tagged_word()) };
-            // SAFETY: both nodes have count - index - 1 children after the changed slot.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.wrapping_add(2 + index),
-                    cursor.wrapping_add(2 + index),
-                    count - index - 1,
-                );
-            }
-            replacement = Some(boxed(cursor));
-            cursor = cursor.wrapping_add(1 + count);
+            unsafe { next.write(replacement.tagged_word()) };
+            let next = hashmap_delete_copy(
+                next.wrapping_add(1),
+                source.wrapping_add(2 + index),
+                count - index - 1,
+            );
+            replacement = boxed(cursor);
+            cursor = next;
         }
     }
     let end = start.wrapping_add(need_words);
     debug_assert!(cursor <= end);
     heap.hrelease(end, cursor);
-    replacement.unwrap_or(Term::NON_VALUE)
+    replacement
+}
+
+// Port of erts/emulator/beam/erl_map.c:3037-3178 (hashmap_delete child array copies), OTP-29.1.1.
+#[inline(always)]
+fn hashmap_delete_copy(dest: *mut u64, source: *const u64, count: usize) -> *mut u64 {
+    for i in 0..count {
+        // SAFETY: the deletion walk reserved these output slots, and each input word is a child.
+        unsafe { dest.wrapping_add(i).write(read_word(source, i)) };
+    }
+    dest.wrapping_add(count)
 }
 
 /// The flatmap branch of `erts_maps_put`.
@@ -982,13 +938,15 @@ pub(crate) fn flatmap_put<H: HeapAlloc + ?Sized>(
         }
         // SAFETY: i selects a reserved value slot because the key was found.
         unsafe { hp.wrapping_add(i).write(value.tagged_word()) };
-        // SAFETY: both disjoint value arrays have n - i - 1 entries after the edit.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                vs.wrapping_add(i + 1),
-                hp.wrapping_add(i + 1),
-                n - i - 1,
-            );
+        if i + 1 < n {
+            // SAFETY: both disjoint value arrays have n - i - 1 entries after the edit.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    vs.wrapping_add(i + 1),
+                    hp.wrapping_add(i + 1),
+                    n - i - 1,
+                );
+            }
         }
         return boxed(shp);
     }
@@ -999,68 +957,73 @@ pub(crate) fn flatmap_put<H: HeapAlloc + ?Sized>(
         return put_grow_to_hashmap(map, n, key, value, heap);
     }
     // Still a small map: the new key tuple reuses the first allocation.
-    let second = FLATMAP_HEADER_WORDS + n + 1;
-    let hp = heap.alloc_halloc(second);
     // SAFETY: shp is still reserved and holds the arity plus n + 1 keys.
     unsafe { shp.write(((n + 1) as u64) << 6) };
+    let hp = heap.alloc_halloc(FLATMAP_HEADER_WORDS + n + 1);
     // SAFETY: the second HAlloc reserved the new flatmap header and values.
     unsafe { hp.write(MAP_HEADER_FLATMAP) };
     // SAFETY: the reserved flatmap prefix includes its size word.
     unsafe { hp.wrapping_add(1).write((n + 1) as u64) };
     // SAFETY: the reserved flatmap prefix includes its key tuple word.
     unsafe { hp.wrapping_add(2).write(boxed(shp).tagged_word()) };
+    let mut ks = ks;
+    let mut vs = vs;
     let mut kp = shp.wrapping_add(1);
     let mut vp = hp.wrapping_add(FLATMAP_HEADER_WORDS);
-    let mut i = 0;
-    if is_atom_bits(raw_key) {
-        // `erts_cmp_flatmap_keys` compares two atoms as the difference of the tagged
-        // words; with the new key known to be an atom, the test is hoisted out of the loop.
-        while i < n {
-            let ck = term_from_bits(read_word(ks, i));
-            let less = if is_atom_bits(ck.tagged_word()) {
-                ck.tagged_word() < raw_key
-            } else {
-                cmp_flatmap_keys(ck, key) < 0
-            };
-            if !less {
-                break;
-            }
-            // SAFETY: i < n and the new key tuple has n + 1 slots.
-            unsafe { kp.write(ck.tagged_word()) };
-            // SAFETY: i is in bounds in both the old and new value arrays.
-            unsafe { vp.write(read_word(vs, i)) };
+    let mut remaining = n;
+
+    macro_rules! copy_pair {
+        ($old_key:expr) => {{
+            // SAFETY: remaining counts initialized source slots and reserved destination slots.
+            unsafe { kp.write($old_key) };
+            // SAFETY: values have the same number of slots as keys.
+            unsafe { vp.write(read_word(vs, 0)) };
+            ks = ks.wrapping_add(1);
+            vs = vs.wrapping_add(1);
             kp = kp.wrapping_add(1);
             vp = vp.wrapping_add(1);
-            i += 1;
-        }
-    } else {
-        while i < n && cmp_flatmap_keys(term_from_bits(read_word(ks, i)), key) < 0 {
-            // SAFETY: i is in bounds in both the old and new key tuples.
-            unsafe { kp.write(read_word(ks, i)) };
-            // SAFETY: i is in bounds in both the old and new value arrays.
-            unsafe { vp.write(read_word(vs, i)) };
-            kp = kp.wrapping_add(1);
-            vp = vp.wrapping_add(1);
-            i += 1;
-        }
+            remaining -= 1;
+        }};
     }
-    // SAFETY: kp is at the insertion position, within the n + 1 reserved keys.
+    macro_rules! copy_prefix {
+        ($atom:literal, $float:literal) => {
+            while remaining != 0 {
+                let old_key = read_word(ks, 0);
+                let both_atoms = $atom && is_atom_bits(old_key);
+                if arinsal_term::erts_cmp_flatmap_keys::<$float>(
+                    term_from_bits(old_key),
+                    key,
+                    both_atoms,
+                ) >= 0
+                {
+                    break;
+                }
+                copy_pair!(old_key);
+            }
+        };
+    }
+
+    // Hoist the incoming key's tag as in the compiled erts ordered copy loop.
+    if is_atom_bits(raw_key) {
+        copy_prefix!(true, false);
+    } else if raw_key & 1 != 0 {
+        copy_prefix!(false, false);
+    } else {
+        copy_prefix!(false, true);
+    }
+
+    // SAFETY: both arrays have n + 1 slots, and at most n pairs have been copied.
     unsafe { kp.write(raw_key) };
-    // SAFETY: vp is at the insertion position, within the n + 1 reserved values.
+    // SAFETY: the insertion uses the corresponding reserved value slot.
     unsafe { vp.write(value.tagged_word()) };
     kp = kp.wrapping_add(1);
     vp = vp.wrapping_add(1);
-    // erts copies the tail with one interleaved key/value loop (`while(n--)`); two
-    // memcpy calls cost more than the few words they move.
-    for j in 0..n - i {
-        // SAFETY: j bounds the remaining keys in both tuples after the insertion.
-        unsafe { kp.wrapping_add(j).write(read_word(ks, i + j)) };
-        // SAFETY: j bounds the remaining values in both arrays after the insertion.
-        unsafe { vp.wrapping_add(j).write(read_word(vs, i + j)) };
+
+    while remaining != 0 {
+        copy_pair!(read_word(ks, 0));
     }
-    // One word of the first allocation remains.
-    // SAFETY: the first HAlloc reserved one more word than the new tuple uses.
-    unsafe { kp.wrapping_add(n - i).write(POS_BIG_SUBTAG) };
+    // SAFETY: the tuple's allocation has one more word after the inserted key and old keys.
+    unsafe { kp.write(POS_BIG_SUBTAG) };
     boxed(hp)
 }
 
@@ -1533,17 +1496,14 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     unsafe { vs.write(value.tagged_word()) };
     let mut size = 1usize;
     let mut unused_size = 0usize;
-    let mut comparison = 0;
-
     for (key, value) in pairs {
-        let mut idx = size;
-        while idx > 0 {
-            comparison = cmp_flatmap_keys(key, term_from_bits(read_word(ks, idx - 1)));
-            if comparison >= 0 {
-                break;
-            }
-            idx -= 1;
-        }
+        let (idx, comparison) = if is_atom_bits(key.tagged_word()) {
+            flatmap_insert_pos::<true, false>(ks, size, key)
+        } else if key.tagged_word() & 1 != 0 {
+            flatmap_insert_pos::<false, false>(ks, size, key)
+        } else {
+            flatmap_insert_pos::<false, true>(ks, size, key)
+        };
         if comparison == 0 {
             // SAFETY: the search located an existing key slot at idx - 1.
             unsafe { ks.wrapping_add(idx - 1).write(key.tagged_word()) };
@@ -1580,6 +1540,29 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     // SAFETY: releasing unused values leaves the map's size word intact.
     unsafe { mp.wrapping_add(1).write(size as u64) };
     boxed(mp)
+}
+
+// Port of erts/emulator/beam/erl_map.c:426-435 (flatmap_from_validated_list), OTP-29.1.1.
+// The compiled erts loop selects the atom and non-boxed cases once per incoming key.
+#[inline(always)]
+fn flatmap_insert_pos<const IS_ATOM: bool, const MAY_BE_FLOAT: bool>(
+    keys: *const u64,
+    mut idx: usize,
+    key: Term,
+) -> (usize, isize) {
+    loop {
+        let previous = term_from_bits(read_word(keys, idx - 1));
+        let both_atoms = IS_ATOM && is_atom_bits(previous.tagged_word());
+        let comparison =
+            arinsal_term::erts_cmp_flatmap_keys::<MAY_BE_FLOAT>(key, previous, both_atoms);
+        if comparison >= 0 {
+            return (idx, comparison);
+        }
+        idx -= 1;
+        if idx == 0 {
+            return (idx, comparison);
+        }
+    }
 }
 
 /// The `Eterm *hp` and `Eterm res` locals of an erts cons-building loop over one

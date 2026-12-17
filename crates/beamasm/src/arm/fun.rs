@@ -347,7 +347,7 @@ impl BeamGlobalAssembler {
             e.add_imm(
                 ARG3,
                 HTOP,
-                ((3 + arinsal_term::S_RESERVED) * 8) as u16,
+                ((3 + arinsal_term::s_reserved()) * 8) as u16,
                 false,
             )?;
             e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0)

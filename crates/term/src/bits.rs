@@ -93,6 +93,12 @@ impl RefcBinary {
         self.allocation.bytes_mut_unique()
     }
 
+    /// `orig_bytes` of a Binary this handle owns alone (erts `result_bin->orig_bytes`).
+    #[inline(always)]
+    pub fn orig_bytes(&mut self) -> *mut u8 {
+        self.allocation.orig_bytes()
+    }
+
     /// Pointer to the start of the payload bytes.
     pub fn as_ptr(&self) -> *const u8 {
         self.allocation.view().bytes_ptr()

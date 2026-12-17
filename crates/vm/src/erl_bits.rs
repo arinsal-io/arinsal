@@ -13,7 +13,10 @@ use arinsal_term::Term;
 pub extern "C" fn erts_bs_init_writable(header: *mut ProcessHeader, size: Term) -> Term {
     let p = &mut crate::CP::bif_p(header);
     let size = size.as_small();
-    p.ensure_objv(8, &mut []);
+    // erl_bits.c:2035-2037: `ERL_REFC_BITS_SIZE` words for the BinRef and SubBits.
+    if p.heap().heap_words_left() < 8 {
+        p.erts_garbage_collect(8, &mut []);
+    }
     arinsal_bits::init_writable_with_size(size, p.heap_mut())
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsInitWritableFn = erts_bs_init_writable;
@@ -41,29 +44,6 @@ pub extern "C" fn erts_bs_get_integer_2(
     get_integer_inner(p, context, num_bits, flags)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetInteger2Fn = erts_bs_get_integer_2;
-
-/// Extracts a bitstring slice and advances the match context after allocation.
-// Port of erts/emulator/beam/erl_bits.c:401-427 (erts_bs_get_binary_2), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_bs_get_binary_2(
-    header: *mut ProcessHeader,
-    num_bits: u64,
-    sub_bits: *mut u64,
-) -> Term {
-    let p = &mut crate::CP::bif_p(header);
-    let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
-        return Term::NON_VALUE;
-    };
-    let Ok(num_bits) = usize::try_from(num_bits) else {
-        return Term::NON_VALUE;
-    };
-    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
-    match context.get_binary(num_bits, &mut heap) {
-        Ok(Some(term)) => term,
-        Ok(None) | Err(_) => Term::NON_VALUE,
-    }
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetBinary2Fn = erts_bs_get_binary_2;
 
 /// Extracts a floating-point field from a live native match context.
 // Port of erts/emulator/beam/erl_bits.c:550-609 (erts_bs_get_float_2), OTP-29.1.1.
@@ -168,7 +148,12 @@ pub extern "C" fn beam_jit_bs_get_integer(
         let Some(root_count) = live.checked_add(1) else {
             return Term::NON_VALUE;
         };
-        p.ensure_native_roots(words_needed, &mut registers.x_reg_array[..root_count]);
+        crate::beam_jit_common::gc_test(
+            p,
+            &mut registers.x_reg_array[..root_count],
+            0,
+            words_needed,
+        );
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:900-902
         // (beam_jit_bs_get_integer): gc_test may kill the process; the null cons tag makes
         // emit_bs_get_any_int enter do_schedule instead of continuing with a result.

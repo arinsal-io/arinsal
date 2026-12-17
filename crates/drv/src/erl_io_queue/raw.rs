@@ -881,7 +881,7 @@ pub unsafe fn erts_ioq_iodata_to_vec(
         }
         let size_in_bytes = pinned.size >> 3;
         if size_in_bytes < MAX_SYSIOVEC_IOVLEN {
-            if pinned.off_heap && (pinned.offset & 7 == 0) {
+            if pinned.is_off_heap() && (pinned.offset & 7 == 0) {
                 let Some(header) = bitstring_br_val(obj) else {
                     return -2;
                 };
@@ -894,7 +894,7 @@ pub unsafe fn erts_ioq_iodata_to_vec(
                     *binv = qbin;
                 }
                 return 1;
-            } else if !pinned.off_heap {
+            } else if !pinned.is_off_heap() {
                 let buf = if cbin.is_null() {
                     ptr::null_mut()
                 } else {
@@ -960,7 +960,7 @@ pub unsafe fn erts_ioq_iolist_to_vec(
             return -2;
         }
         let size_in_bytes = pinned.size >> 3;
-        if !pinned.off_heap || (pinned.offset & 7 != 0) || size_in_bytes < bin_limit {
+        if !pinned.is_off_heap() || (pinned.offset & 7 != 0) || size_in_bytes < bin_limit {
             if *len < size_in_bytes {
                 return -1;
             }

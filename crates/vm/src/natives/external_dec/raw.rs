@@ -15,10 +15,10 @@ pub(super) struct AlignedInput {
 
 impl AlignedInput {
     /// The input must remain live and immutable until the decode finishes.
-    pub(super) fn new(bytes: &[u8]) -> Self {
+    pub(super) fn new(base: *const u8, len: usize) -> Self {
         Self {
-            base: bytes.as_ptr().expose_provenance(),
-            len: bytes.len(),
+            base: base.expose_provenance(),
+            len,
         }
     }
 
@@ -55,15 +55,15 @@ impl ExtTermData {
         unsafe { std::slice::from_raw_parts(with_exposed_provenance(self.base), self.initialized) }
     }
 
-    pub(super) fn zeroed_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = with_exposed_provenance_mut::<u8>(self.base);
-        self.initialized = self.len;
-        // SAFETY: the allocation is uniquely owned. Initialize the bytes before borrowing them
-        // for the bit-copy helper, whose general case preserves the destination boundary bits.
-        unsafe {
-            ptr.write_bytes(0, self.len);
-            std::slice::from_raw_parts_mut(ptr, self.len)
-        }
+    // Port of erts/emulator/beam/erl_bits.h:606 (erts_get_aligned_binary_bytes_extra), OTP-29.1.1.
+    pub(super) fn from_bitstring(base: *const u8, offset: usize, len: usize) -> Self {
+        let mut bytes = Self::alloc(len);
+        let dst = with_exposed_provenance_mut::<u8>(bytes.base);
+        // SAFETY: decode_input supplies the base and offset of a live byte-sized bitstring.
+        // The entire destination is overwritten and the new allocation cannot alias the source.
+        unsafe { arinsal_term::raw::copy_binary_to_buffer_raw(dst, 0, base, offset, len * 8) };
+        bytes.initialized = len;
+        bytes
     }
 
     pub(super) fn len(&self) -> usize {

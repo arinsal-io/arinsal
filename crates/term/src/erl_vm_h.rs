@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_vm.h (heap allocation and frame layout), OTP-29.1.1.
 use crate::heap::{link_magic_thing, link_node_thing};
 use crate::raw::{OffHeapHeader, Uninit};
-use crate::{Node, ProcessHeap, Term};
+use crate::{ErlOffHeap, Node, ProcessHeap, Term};
 use arinsal_alloc::typed::ErtsAlcType;
 
 /// Allocator for word-aligned, stable term objects.
@@ -131,6 +131,19 @@ pub trait HeapAlloc {
     #[inline(always)]
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
         self.hrelease(start.wrapping_add(allocated), start.wrapping_add(used));
+    }
+}
+
+/// A heap whose `ErlOffHeap` anchor a caller can pass to `copy_shallow_x`.
+pub trait HeapWithOffHeap: HeapAlloc {
+    /// The off-heap anchor of this heap or its current reservation.
+    fn off_heap(&mut self) -> &mut ErlOffHeap;
+}
+
+impl HeapWithOffHeap for ProcessHeap {
+    #[inline]
+    fn off_heap(&mut self) -> &mut ErlOffHeap {
+        &mut self.abi.off_heap
     }
 }
 
@@ -310,15 +323,6 @@ pub fn set_erts_frame_layout(layout: ErtsFrameLayout) {
         assert_eq!(layout, ErtsFrameLayout::Ra);
     }
 }
-
-/// Number of words reserved for a default (`ERTS_FRAME_LAYOUT_RA`) continuation pointer.
-pub const CP_WORDS: usize = 1;
-/// Stack redzone words under the default `ERTS_FRAME_LAYOUT_RA` layout.
-// Port of erts/emulator/beam/erl_vm.h:108-110, OTP-29.1.1, BEAMAsm AArch64.
-pub const S_REDZONE: usize = CP_WORDS * 3;
-/// Minimum free gap kept between the young heap and Erlang stack under `ERTS_FRAME_LAYOUT_RA`.
-// Port of erts/emulator/beam/erl_vm.h:120, OTP-29.1.1.
-pub const S_RESERVED: usize = CP_WORDS + S_REDZONE;
 
 /// Words a return address (and optional frame pointer) takes in an Erlang frame (`CP_SIZE` /
 /// `erts_cp_size`).

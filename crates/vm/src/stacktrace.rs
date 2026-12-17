@@ -6,9 +6,7 @@
 use crate::Process;
 use arinsal_term::exc::Class;
 use arinsal_term::raw::{Uninit, set_stacktrace_freason, with_bignum_digits};
-use arinsal_term::{
-    Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, TemporaryHeapFactory, Term, TermKind, atoms,
-};
+use arinsal_term::{Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, Term, TermKind, atoms};
 
 /// `struct StackTrace` words after the bignum header: `freason`, `pc`, `current`, and `depth`
 /// with `max_depth` sharing one word (two C `int`s), as in erts/emulator/beam/error.h:222-230.
@@ -353,7 +351,8 @@ fn erts_build_stacktrace(
     include_i: bool,
     mut factory: Option<&mut HeapFactory>,
     reserve: Option<&mut usize>,
-    mut temporary_heap: Option<&mut TemporaryHeapFactory>,
+    mut temporary_heap: Option<&mut HeapFactory>,
+    direct: Option<(&mut crate::CP<'_>, usize)>,
 ) -> Term {
     let mut trace = crate::raw::tmp::TmpBuf::<u64>::with_capacity(
         crate::raw::stacktrace::STACKTRACE_TRACE_OFFSET_WORDS + max_depth,
@@ -370,9 +369,10 @@ fn erts_build_stacktrace(
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = 3;
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
-    if factory.is_none() && temporary_heap.is_none() {
-        // Match-spec callers materialize their trace directly on the process heap.
-        let mut hp = c_p.heap_mut().halloc(heap_size - 3);
+    if let Some((build_proc, extra)) = direct {
+        let mut hp = build_proc
+            .heap_mut()
+            .halloc_with_extra(heap_size - 3, extra);
         return build_stacktrace_frames(&mut hp, frames);
     }
 
@@ -415,20 +415,35 @@ fn build_stacktrace_frames(hp: &mut Uninit<'_>, frames: &[FunctionInfo]) -> Term
     result
 }
 
-/// Port of erts/emulator/beam/beam_common.c:781 (gather_stacktrace) used as a live
-/// `process_info` / match-spec capture: `s->pc == NULL`, frames from the stack only.
-pub(crate) fn build(c_p: &mut crate::CP<'_>, depth: usize) -> Term {
-    erts_build_stacktrace(c_p, depth, false, None, None, None)
+/// Read the live stack from `c_p` and construct its frames on the match interpreter's heap.
+// Port of erts/emulator/beam/erl_db_util.c:2945 (matchCurrentStacktrace), OTP-29.1.1.
+pub(crate) fn match_current_stacktrace(
+    c_p: &mut crate::CP<'_>,
+    build_proc: &mut crate::CP<'_>,
+    depth: usize,
+    extra: usize,
+) -> Term {
+    erts_build_stacktrace(
+        c_p,
+        depth,
+        false,
+        None,
+        None,
+        None,
+        Some((build_proc, extra)),
+    )
 }
 
-/// Build `erts_build_stacktrace` terms in the caller's temporary factory.
+/// Build `erts_build_stacktrace` terms in the caller's temporary factory,
+/// `erts_factory_tmp_init(&hfact, NULL, 0, ERTS_ALC_T_TMP)`.
 // Port of erts/emulator/beam/erl_gc.c:3777 (`erts_build_stacktrace`, include_i = 1), OTP-29.1.1.
-pub(super) fn build_tmp(
-    c_p: &mut crate::CP<'_>,
-    depth: usize,
-) -> (TemporaryHeapFactory<'static>, Term) {
-    let mut heap = TemporaryHeapFactory::new();
-    let trace = erts_build_stacktrace(c_p, depth, true, None, None, Some(&mut heap));
+pub(super) fn build_tmp(c_p: &mut crate::CP<'_>, depth: usize) -> (HeapFactory, Term) {
+    let mut heap = HeapFactory::tmp_init(
+        std::ptr::null_mut(),
+        0,
+        arinsal_alloc::typed::ErtsAlcType::TMP,
+    );
+    let trace = erts_build_stacktrace(c_p, depth, true, None, None, Some(&mut heap), None);
     (heap, trace)
 }
 
@@ -441,7 +456,15 @@ pub(super) fn build_for_process_info(
     include_i: bool,
     reserve: &mut usize,
 ) -> Term {
-    erts_build_stacktrace(c_p, depth, include_i, Some(factory), Some(reserve), None)
+    erts_build_stacktrace(
+        c_p,
+        depth,
+        include_i,
+        Some(factory),
+        Some(reserve),
+        None,
+        None,
+    )
 }
 
 /// Handler address of a stack word that is a catch tag of native code.

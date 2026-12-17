@@ -2,7 +2,7 @@
 //! Kept in its own test binary: it allocates refc binaries for several seconds and
 //! `gc.rs` asserts on the process-global binary byte counter.
 
-use arinsal_term::{ProcessHeap, S_RESERVED, Term, TermBuilder};
+use arinsal_term::{ProcessHeap, Term, TermBuilder, s_reserved};
 use similar_asserts::assert_eq;
 
 #[test]
@@ -14,7 +14,7 @@ fn live_off_heap_chain_longer_than_one_million_survives_heap_resize() {
     let mut roots = [Term::NIL, Term::NIL];
     for _ in 0..BINARIES {
         // Port of erts/emulator/beam/emu/macros.tab (GC_TEST), OTP-29.1.1.
-        if heap.free_words() < HEAP_WORDS + S_RESERVED {
+        if heap.free_words() < HEAP_WORDS + s_reserved() {
             heap.collect(&mut roots, &mut [], HEAP_WORDS);
         }
         let mut builder = TermBuilder::new(&mut heap);

@@ -1,7 +1,8 @@
 //! Port of erts/emulator/beam/atom.c, OTP-29.1.1.
 
-use super::{AtomRec, AtomTable, AtomTemplate};
+use super::{AtomRec, AtomTable, AtomTemplate, MAX_ATOM_CHARACTERS, MAX_ATOM_SZ_FROM_LATIN1};
 use crate::raw::rwmtx_data::RwMtxWriteGuard;
+use std::mem::MaybeUninit;
 
 // SAFETY: `erts_atom_table`'s hash is reached only under `atom_table_lock` (read side for
 // lookups, write side for `index_put`), or by the crash dumper while every other thread is
@@ -40,4 +41,29 @@ impl AtomRec {
         // SAFETY: atom_alloc stores only validated UTF-8 in the immutable literal binary.
         unsafe { std::str::from_utf8_unchecked(bytes) }
     }
+}
+
+// Port of erts/emulator/beam/atom.c:193 (latin1_to_utf8), OTP-29.1.1.
+pub(super) fn latin1_to_utf8<'a>(
+    source: &'a [u8],
+    buffer: &'a mut [MaybeUninit<u8>; MAX_ATOM_SZ_FROM_LATIN1],
+) -> &'a [u8] {
+    debug_assert!(source.len() <= MAX_ATOM_CHARACTERS);
+    let Some(first) = source.iter().position(|byte| byte & 0x80 != 0) else {
+        return source;
+    };
+    buffer[..first].write_copy_of_slice(&source[..first]);
+    let mut out = first;
+    for &byte in &source[first..] {
+        if byte & 0x80 == 0 {
+            buffer[out].write(byte);
+            out += 1;
+        } else {
+            buffer[out].write(0xc0 | (byte >> 6));
+            buffer[out + 1].write(0x80 | (byte & 0x3f));
+            out += 2;
+        }
+    }
+    // SAFETY: the conversion initializes every byte in buffer[..out].
+    unsafe { buffer[..out].assume_init_ref() }
 }

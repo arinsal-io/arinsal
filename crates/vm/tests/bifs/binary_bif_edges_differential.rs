@@ -34,6 +34,7 @@ const SOURCE: &str = r#"
         <<_:3, Unaligned:16000/binary, _/bits>> = id(Big),
         <<_:5, Small:9/binary, _/bits>> = id(<<"abcdefghijklmnop">>),
         Subs = [Unaligned, Small, binary:part(Big, 7, 100), <<>>],
+        <<_:3, Padded:73/binary, _:5>> = id(<<1:3, 0:256, 1, 16#ff:64, 0:256, 1:5>>),
         Huge = binary:copy(<<255>>, 600000),
         <<_:1, HugeU:600000/binary, _/bits>> = id(<<0:1, Huge/binary, 0:7>>),
         [{fl, [{f(fun() -> binary:first(S) end), f(fun() -> binary:last(S) end)} || S <- Subs]},
@@ -44,8 +45,24 @@ const SOURCE: &str = r#"
                  || S <- Subs, {P, L} <- [{0, 9}, {9, -9}, {1 bsl 64, 1}, {1, 1 bsl 64},
                                           {(1 bsl 64) - 1, -(1 bsl 63)}, {0, -(1 bsl 63)},
                                           {5, -(1 bsl 64)}, {3, 0}]]},
-         {dec, [reds(fun() -> binary:decode_unsigned(S, E) end) || S <- Subs ++ [Huge, HugeU],
+         {dec, [reds(fun() -> binary:decode_unsigned(S, E) end) || S <- Subs ++ [Padded, Huge, HugeU],
                                                                   E <- [big, little]]},
+         {dec_word_edges, [binary:decode_unsigned(S, E)
+                           || N <- [0, 1, 6, 7, 8, 9, 15, 16, 17],
+                              D <- [binary:copy(<<16#ff>>, N)],
+                              B <- [D, <<0, D/binary>>, <<D/binary, 0>>],
+                              S <- [B, unaligned(B)], E <- [big, little]]},
+         {dec_small_limit, [binary:decode_unsigned(B, E)
+                            || I <- [(1 bsl 59) - 1, 1 bsl 59, (1 bsl 59) + 1],
+                               E <- [big, little],
+                               D <- [binary:encode_unsigned(I, E)],
+                               B <- [D, unaligned(D)]]},
+         {part_bad_subject, [f(fun() -> binary:part(S, 0, 0) end)
+                             || S <- [atom, {tuple}, [0], <<1:1>>]]},
+         {dec_bad_subject, [f(fun() -> binary:decode_unsigned(S) end)
+                            || S <- [atom, {tuple}, [0], <<1:1>>]]},
+         {dec_bad_endian, [f(fun() -> binary:decode_unsigned(<<0>>, E) end)
+                           || E <- [native, 0, {big}]]},
          {dec_size, erts_debug:flat_size(binary:decode_unsigned(Huge)),
                     binary:decode_unsigned(HugeU, little) =:= binary:decode_unsigned(Huge)},
          {enc, [f(fun() -> binary:encode_unsigned(I, E) end)
@@ -54,6 +71,11 @@ const SOURCE: &str = r#"
          {lcp, [reds(fun() -> binary:longest_common_prefix(L) end) || L <- lcp_lists(Big, Unaligned)]},
          {lcs, [reds(fun() -> binary:longest_common_suffix(L) end) || L <- lcp_lists(Big, Unaligned)]},
          {copy, [reds(fun() -> binary:copy(S, N) end) || S <- Subs, N <- [1, 3, 200]]}].
+
+    unaligned(Bin) ->
+        Size = byte_size(Bin),
+        <<_:3, Part:Size/binary, _:5>> = id(<<5:3, Bin/binary, 19:5>>),
+        Part.
 
     lcp_lists(Big, Unaligned) ->
         A = binary:copy(<<"x">>, 300000),

@@ -16,3 +16,19 @@ pub extern "C" fn big_to_double(x: arinsal_term::Term, resp: *mut f64) -> i32 {
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BigToDoubleFn = big_to_double;
+
+/// Return an unsigned machine word as a small integer or a one-digit bignum.
+// Port of erts/emulator/beam/big.c:2247 (erts_make_integer), OTP-29.1.1.
+#[inline(never)]
+pub(crate) fn erts_make_integer(
+    value: usize,
+    c_p: *mut arinsal_term::NativeAbi,
+) -> arinsal_term::Term {
+    if value <= arinsal_term::MAX_SMALL as usize {
+        return arinsal_term::Term::make_small(value as i64);
+    }
+    let p = &mut crate::CP::bif_p(c_p);
+    p.heap_mut()
+        .halloc(2)
+        .make_pos_bignum_at(1, || value as u64)
+}

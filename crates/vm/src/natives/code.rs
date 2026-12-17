@@ -23,7 +23,9 @@ use crate::psflg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP, EXC_SYSTEM_LIMIT};
-use arinsal_term::{Atom, ErtsCodePtr, HeapReservation, Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{
+    Atom, ErtsCodePtr, HeapFactory, HeapReservation, Term, TermBuilder, atoms, global_atoms,
+};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 // Port of erts/emulator/beam/beam_bif_load.c (sys_proc_outstanding_req_limit), OTP-29.1.1.
@@ -553,16 +555,10 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 )
                 .expect("chunk validated at load");
                 let result = {
-                    let mut heap = ProcessHeapHandle(p.heap_mut());
-                    let mut reserved = HeapReservation::new(&mut heap, size_on_heap);
-                    let result = arinsal_external::external_dec_term::erts_decode_ext(
-                        &mut reserved,
-                        body,
-                        0,
-                    );
-                    if result.is_some() {
-                        reserved.finish();
-                    }
+                    let mut factory = HeapFactory::proc_prealloc_init(p.heap_mut(), size_on_heap);
+                    let result =
+                        arinsal_external::external_dec_term::erts_decode_ext(&mut factory, body, 0);
+                    factory.erts_factory_close();
                     result.map(|(term, _)| term)
                 };
                 result.unwrap_or_else(|| erts_bif_prep_error(p, EXC_BADARG))

@@ -333,7 +333,7 @@ fn max_heap_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, value: 
         p.heap_mut(),
         crate::erl_gc::max_heap_size(),
     );
-    factory.close(p.heap_mut());
+    factory.erts_factory_close();
     crate::erts_thr_progress_block_with_main_released(esdp, || {
         H_MAX_SIZE.store(parsed.size, Ordering::Relaxed);
         H_MAX_FLAGS.store(parsed.flags(), Ordering::Relaxed);

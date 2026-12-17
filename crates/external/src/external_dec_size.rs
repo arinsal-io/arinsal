@@ -10,8 +10,6 @@ use arinsal_term::erl_term::BIG_ARITY_MAX;
 #[derive(Default)]
 pub struct B2tSizeState {
     walk: Option<B2tSizeWalk>,
-    /// Proof for resuming decoding over the same byte buffer.
-    pub validation: Option<B2tValidation>,
 }
 
 /// Fields saved by `decoded_size` only when the size pass yields.
@@ -63,14 +61,22 @@ impl<'a> ValidatedBytes<'a> {
 
 /// `decoded_size(ep, endp, 0, ctx)` of a body that follows the version byte: the heap size in
 /// words once every term was walked, `None` when `reds` ran out first. Every length is
-/// checked against `endp` here; `dec_term` relies on it.
+/// checked against `endp` here; `dec_term` relies on it. On success the proof that `dec_term`
+/// may read `bytes` goes to `validation`, which belongs to the input (erts' `b2ts`), not to
+/// `u.sc`: it is written once where it is read and never copied as a whole.
 // Port of erts/emulator/beam/external.c (decoded_size), OTP-29.1.1.
+#[inline]
 pub fn decoded_size(
     bytes: &[u8],
     sc: &mut B2tSizeState,
     reds: &mut i64,
+    validation: &mut Option<B2tValidation>,
 ) -> Result<Option<usize>, TermError> {
-    decoded_size_int(bytes, sc, reds, false)
+    let words = decoded_size_int(bytes, sc, reds, false)?;
+    if words.is_some() {
+        *validation = Some(B2tValidation::new(bytes));
+    }
+    Ok(words)
 }
 
 /// `erts_decode_ext_size(ext, size)`: the heap words `erts_decode_ext` needs for the external
@@ -81,8 +87,9 @@ pub fn erts_decode_ext_size(bytes: &[u8]) -> Option<(usize, ValidatedBytes<'_>)>
     let body = bytes.strip_prefix(&[131])?;
     let mut state = B2tSizeState::default();
     let mut reds = i64::MAX;
-    let words = decoded_size(body, &mut state, &mut reds).ok()??;
-    Some((words, ValidatedBytes::of(state.validation, body)?))
+    let mut validation = None;
+    let words = decoded_size(body, &mut state, &mut reds, &mut validation).ok()??;
+    Some((words, ValidatedBytes::of(validation, body)?))
 }
 
 /// Count the words needed to decode the first stored ETS field.
@@ -443,7 +450,6 @@ fn decoded_size_int(
         *reds = 0;
         return Ok(None);
     }
-    sc.validation = Some(B2tValidation::new(bytes));
     *reds = remaining_reds;
     Ok(Some(heap_size))
 }

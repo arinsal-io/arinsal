@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 // Port of erts/emulator/beam/binary.c:94-113 (integer_to_binary, bignum branch), OTP-29.1.1.
 fn big_text(term: Term, base: usize) -> String {
     let digits = arith::big::big_integer_estimate(term, base);
-    let mut bytes = arith::big::TmpBuf::filled(digits, 0_u8);
-    let n = arith::big::erts_big_to_binary_bytes(term, base, &mut bytes);
-    String::from_utf8(bytes[digits - n..].to_vec()).unwrap()
+    let mut bytes = arith::big::TmpBuf::uninit(digits);
+    let text = arith::big::erts_big_to_binary_bytes(term, base, &mut bytes);
+    std::str::from_utf8(text).unwrap().to_owned()
 }
 
 type RenderedFixture = (usize, bool, String);

@@ -7,7 +7,7 @@
 use crate::ERTS_PROC_LOCK_MAIN;
 use crate::bif_table::bif_args;
 use crate::db::IterSafety;
-use crate::db::match_spec::{MatchDialect, MatchProgram};
+use crate::db::match_spec::{MatchDialect, MatchProgram, erts_match_set_release_result};
 use crate::db::{
     DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, InsertListInfo, Protection, TableOptions,
     TableType, TableWriteGuard, Tid, WriteConcurrency,
@@ -679,6 +679,10 @@ pub(crate) extern "C" fn ets_insert_2(
     }
     let insert_term = cons.map_or(objects, |(head, _)| head);
     let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    if let Err(error) = DbTable::check_object(tb.keypos(), insert_term) {
+        db_unlock(tb);
+        return db_switch_cret(c_p, Err(error), BIF_IX);
+    }
     let mut consumed_reds = 0;
     let cret = (tb.common().meth.db_put)(&mut tb, insert_term, false, &mut consumed_reds);
     db_unlock(tb);
@@ -715,6 +719,10 @@ pub(crate) extern "C" fn ets_insert_new_2(
     }
     let obj = cons.map_or(objects, |(head, _)| head);
     let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
+    if let Err(error) = DbTable::check_object(tb.keypos(), obj) {
+        db_unlock(tb);
+        return db_switch_cret(c_p, Err(error), BIF_IX);
+    }
     let mut consumed_reds = 0;
     let cret = (tb.common().meth.db_put)(&mut tb, obj, true, &mut consumed_reds);
     db_unlock(tb);
@@ -733,8 +741,7 @@ pub(crate) extern "C" fn ets_lookup_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let mut heap = ProcessHeapHandle(p.heap_mut());
-    let cret = (tb.common().meth.db_get)(&tb, key, &mut heap);
+    let cret = (tb.common().meth.db_get)(&tb, key, ProcessHeapHandle(p.heap_mut()));
     db_unlock(tb);
     db_switch_cret(c_p, cret, BIF_IX)
 }
@@ -2233,9 +2240,12 @@ fn ets_select2(
     ms: Term,
     reverse: bool,
 ) -> Result<Term, EtsError> {
-    ets_select_fixed(p, &tb, |p, tb, safety| {
+    let result = ets_select_fixed(p, &tb, |p, tb, safety| {
         (tb.common().meth.db_select)(p, tb, tid, ms, reverse, safety)
-    })
+    });
+    tb.unlock();
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// `ets_select3(p, tb, tid, ms, chunk_size)`.
@@ -2248,9 +2258,12 @@ fn ets_select3(
     chunk_size: usize,
     reverse: bool,
 ) -> Result<Term, EtsError> {
-    ets_select_fixed(p, &tb, |p, tb, safety| {
+    let result = ets_select_fixed(p, &tb, |p, tb, safety| {
         (tb.common().meth.db_select_chunk)(p, tb, tid, ms, chunk_size, reverse, safety)
-    })
+    });
+    tb.unlock();
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// `ets_select1(p, bif_ix, arg1)`: select/1, select_reverse/1, match/1 and match_object/1 with
@@ -2270,7 +2283,9 @@ fn ets_select1(c_p: *mut ProcessHeader, bif_ix: usize, arg1: Term) -> Term {
         (tb.common().meth.db_select_continue)(p, tb, arg1, &mut safety_copy)
     });
     tb.unlock();
-    db_switch_cret(c_p, cret, bif_ix)
+    let result = db_switch_cret(c_p, cret, bif_ix);
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// `ets_select_trap_1` and `ets_select_count_1`: resume a trapped select, and release the
@@ -2295,7 +2310,9 @@ fn ets_select_trap(
         tb = unfix_table_locked(p, tb);
     }
     db_unlock(tb);
-    db_switch_cret_exp(c_p, cret, exp)
+    let result = db_switch_cret_exp(c_p, cret, exp);
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// `ets:select/1`.
@@ -2754,7 +2771,9 @@ pub(crate) extern "C" fn ets_select_count_2(
         (tb.common().meth.db_select_count)(p, tb, tid, spec, safety)
     });
     tb.unlock();
-    db_switch_cret(c_p, cret, BIF_IX)
+    let result = db_switch_cret(c_p, cret, BIF_IX);
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// The frame of `ets_internal_select_delete_2` and `ets_select_replace_2`: as
@@ -2797,7 +2816,9 @@ pub(crate) extern "C" fn ets_internal_select_delete_2(
     let select = tb.common().meth.db_select_delete;
     let cret = ets_select_modify_fixed(p, &mut tb, tid, spec, select);
     db_unlock(tb);
-    db_switch_cret(c_p, cret, BIF_IX)
+    let result = db_switch_cret(c_p, cret, BIF_IX);
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// `ets:select_replace/2`.
@@ -2811,14 +2832,16 @@ pub(crate) extern "C" fn ets_select_replace_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
     let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
-    let cret = if tb.table_type() == crate::db::TableType::Bag {
-        Err(EtsError::BadArgCause(atoms::TABLE_TYPE))
-    } else {
-        let select = tb.common().meth.db_select_replace;
-        ets_select_modify_fixed(p, &mut tb, tid, spec, select)
-    };
+    if tb.table_type() == crate::db::TableType::Bag {
+        db_unlock(tb);
+        return db_switch_cret(c_p, Err(EtsError::BadArgCause(atoms::TABLE_TYPE)), BIF_IX);
+    }
+    let select = tb.common().meth.db_select_replace;
+    let cret = ets_select_modify_fixed(p, &mut tb, tid, spec, select);
     db_unlock(tb);
-    db_switch_cret(c_p, cret, BIF_IX)
+    let result = db_switch_cret(c_p, cret, BIF_IX);
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// `ets_select_delete_trap_1` and `ets_select_replace_1`: resume a trapped
@@ -2844,7 +2867,9 @@ fn ets_select_modify_trap(
         tb = unfix_table_locked(p, tb);
     }
     db_unlock(tb);
-    db_switch_cret_exp(c_p, cret, exp)
+    let result = db_switch_cret_exp(c_p, cret, exp);
+    erts_match_set_release_result(Some(p.process()));
+    result
 }
 
 /// Continue a trapped `ets:select_delete/2`.

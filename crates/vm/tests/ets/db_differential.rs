@@ -468,8 +468,10 @@ fn trace_operations_are_validated_and_run_on_c_p() {
         let mut source = VecHeap::new();
         let term = from_owned(&spec, &mut source).unwrap();
         assert!(MatchProgram::compile(term).is_err(), "ETS accepted {name}");
-        let program = MatchProgram::erts_match_set_compile_trace(term, 0, Term::NIL)
-            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
+        let program =
+            MatchProgram::erts_match_set_compile_trace(&mut process.heap, term, 0, Term::NIL)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         // The opcodes that need no session or stack run against the test process.
         let (expected, expected_flags) = match name {
             "message" => (Term::small(1).unwrap(), 0),
@@ -478,7 +480,6 @@ fn trace_operations_are_validated_and_run_on_c_p() {
             "is_seq_trace" => (Term::atom(global_atoms().intern("true").unwrap()), 0),
             _ => continue,
         };
-        let mut process = arinsal_vm::nif_test_support::new_test_process();
         let mut return_flags = 0;
         let result = program.run_trace(
             &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
