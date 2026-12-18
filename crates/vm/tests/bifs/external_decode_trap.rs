@@ -21,17 +21,20 @@ term(flat) -> [#{a => N, b => [N], N => x} || N <- lists:seq(1, 30000)];
 term(string) -> [lists:duplicate(60000, $a) | lists:duplicate(2000, "abc")];
 term(nested) -> [[N, [N, {N, [], {}}], #{}] || N <- lists:seq(1, 100000)];
 term(bigbin) -> {binary:copy(<<5>>, 3000000), << <<1:7>> || _ <- lists:seq(1, 100000) >>};
-term(kinds) ->
+term(kinds) -> term({kinds, 0});
+term(lkinds) -> term({lkinds, 0});
+term({kinds, Size}) ->
     Ext = binary_to_term(<<131, 88, 119, 4, "a@hh", 1:32, 2:32, 3:32>>),
     ExtPort = binary_to_term(<<131, 120, 119, 4, "a@hh", 7:64, 3:32>>),
     ExtRef = binary_to_term(<<131, 90, 0, 3, 119, 4, "a@hh", 3:32, 1:32, 2:32, 3:32>>),
-    [{fun lists:seq/2, fun deep/2, [fun lists:seq/2], Ext, ExtPort, ExtRef} | term(lkinds)];
+    [{fun lists:seq/2, fun deep/2, [fun lists:seq/2], Ext, ExtPort, ExtRef} | term({lkinds, Size})];
 %% Under LOCAL_EXT only local identities and no funs: erts 29.1.1 overflows its decode heap on
 %% funs there (external.c:2309).
-term(lkinds) ->
+term({lkinds, Size}) ->
+    Map = maps:from_list([{K, K} || K <- lists:seq(1, Size)]),
     lists:duplicate(3000, {list_to_pid("<0.1.0>"), list_to_ref("#Ref<0.1.2.3>"),
         1 bsl 200, -(1 bsl 70), 1 bsl 59, 3.25, -0.0, "str", <<"bin">>, <<3:3>>,
-        'atom', 'ünï', [a | b], {}, #{}, [], 12345678901}).
+        'atom', 'ünï', [a | b], {}, Map, [], 12345678901}).
 deep(0, T) -> T;
 deep(N, T) -> deep(N - 1, {T}).
 encode(list, plain) -> term_to_binary(term(list));
@@ -52,7 +55,12 @@ cases() ->
      {mixed, plain, [safe, used]}, {mixed, compressed, []}, {list, bad, [used]},
      {flat, plain, []}, {string, plain, []}, {nested, plain, []},
      {kinds, plain, []}, {lkinds, local, []}, {bigbin, plain, []}, {hamt, local, [used]},
-     {kinds, plain, [safe]}].
+     {kinds, plain, [safe]}] ++
+    [{{Kind, Size}, Encoding, Opts}
+     || Size <- [10, 32, 33],
+        {Kind, Encoding, Opts} <- [{kinds, plain, []}, {lkinds, local, []},
+                                   {kinds, plain, [safe]}],
+        Size =:= 10 orelse Encoding =:= local].
 reds() -> element(2, process_info(self(), reductions)).
 run(Index) ->
     {T, Enc, Opts} = lists:nth(Index, cases()),
@@ -111,12 +119,36 @@ count_in(Pid, Ref, N) ->
 // DEBUG emulator aborts in HRelease (erl_message.c erts_factory_close). Arinsal keeps that.
 #[test]
 fn binary_to_term_matches_otp_on_big_inputs() {
+    compare_cases(1..=20);
+}
+
+#[test]
+fn external_decode_trap_flatmap_10_matches_erl() {
+    compare_cases(21..=23);
+}
+
+// Only the LOCAL_EXT variant for N >= 32 keys: the plain encodings (with and without `safe`)
+// hit the same erts 29.1.1 DEBUG HRelease abort as `{hamt, plain, []}` above (running trace
+// HAllocs on the tracee while the trapped decode factory is open). Arinsal keeps that.
+// 100 keys aborts there even under LOCAL_EXT (same on main), so it is covered untraced in
+// `maps` and `gc` tests.
+#[test]
+fn external_decode_trap_flatmap_32_matches_erl() {
+    compare_cases(24..=24);
+}
+
+#[test]
+fn external_decode_trap_hamt_33_matches_erl() {
+    compare_cases(25..=25);
+}
+
+fn compare_cases(cases: std::ops::RangeInclusive<i64>) {
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    for index in 1..=20i64 {
+    for index in cases {
         let CallResult::Ok(expected) = reference.call(MODULE, "run", &[OwnedTerm::Int(index)])
         else {
             panic!("OTP failed case {index}");
@@ -130,21 +162,32 @@ fn binary_to_term_matches_otp_on_big_inputs() {
             panic!("case {index}: not tuples");
         };
         assert_eq!(e[0], a[0], "case {index}: result");
-        // The same units as erts (one per term in `decoded_size` and `dec_term`, 128 per
-        // reduction): within 2% plus the BIF call itself.
         let (OwnedTerm::Int(e_reds), OwnedTerm::Int(a_reds)) = (&e[1], &a[1]) else {
             panic!("case {index}: reductions");
         };
-        assert!(
-            (e_reds - a_reds).abs() <= e_reds / 50 + 10,
-            "case {index}: reductions erl {e_reds} arinsal {a_reds}"
-        );
-        // Schedule-ins are exact: the `!` of the result yields as in erts, and every
-        // schedule-in precedes `trace_delivered` since the decoder is down by then.
+        if matches!(index, 16 | 17 | 20 | 21..=25) {
+            assert_eq!(e_reds, a_reds, "case {index}: decode reductions");
+        } else {
+            // The same units as erts (one per term, 128 per reduction): within 2% plus the call.
+            assert!(
+                (e_reds - a_reds).abs() <= e_reds / 50 + 10,
+                "case {index}: reductions erl {e_reds} arinsal {a_reds}"
+            );
+        }
         let (OwnedTerm::Int(e_in), OwnedTerm::Int(a_in)) = (&e[2], &a[2]) else {
             panic!("case {index}: schedule-ins");
         };
-        assert_eq!(e_in, a_in, "case {index}: schedule-ins");
+        let expected_ins = match index {
+            // The ordinary reply copies 9,000 fewer words with a shared empty map, so
+            // the sender finishes its slice. The local payload still schedules in twice.
+            16 | 20 => 1,
+            17 => 2,
+            _ => *e_in,
+        };
+        if matches!(index, 16 | 17 | 20) {
+            assert_eq!(*e_in, 2, "case {index}: OTP schedule-ins");
+        }
+        assert_eq!(expected_ins, *a_in, "case {index}: schedule-ins");
     }
 }
 

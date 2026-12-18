@@ -810,7 +810,8 @@ mod tests {
             arinsal_etf::OwnedTerm::tuple(vec![badkey.clone(), own(process.heap.abi.exc.fvalue)]);
 
         let empty = erts_gc_new_map(process.native_header(), reg, 0, 0, std::ptr::null());
-        assert_eq!(process.heap.used_words(), words + 3);
+        assert_eq!(empty, arinsal_maps::erts_empty_map());
+        assert_eq!(process.heap.used_words(), words);
         registers.x_reg_array[0] = empty;
         let float = TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).float(42.0);
         let data = [small(42), small(2), float, small(1)];

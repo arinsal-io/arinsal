@@ -368,6 +368,9 @@ impl BeamModuleAssembler {
         args: &[ArgVal],
     ) {
         debug_assert_eq!(size.get(), args.len() as u64);
+        if args.is_empty() {
+            return self.mov_arg_word(dst.into(), arinsal_term::global_empty_map().word(), ARG1);
+        }
         self.asm.mov_imm(ARG3, live.get());
         self.asm.mov_imm(ARG4, args.len() as u64);
         self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32);
@@ -388,6 +391,9 @@ impl BeamModuleAssembler {
         args: &[ArgVal],
     ) {
         debug_assert_eq!(size.get(), args.len() as u64);
+        if args.is_empty() {
+            return self.mov_arg_word(dst.into(), arinsal_term::global_empty_map().word(), ARG1);
+        }
         let live = live.get();
         self.emit_gc_test(0, args.len() as u64 + MAP_HEADER_FLATMAP_SZ + 1, live);
 

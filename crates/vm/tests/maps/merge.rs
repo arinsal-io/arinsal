@@ -150,9 +150,13 @@ fn differential_merge_order_and_sharing() {
         assert_eq!(keys_line(merged), lines[2 * index], "order {a} {b} {off}");
         let flat = shared_size(&[merged], &mut HashSet::new());
         let shared = shared_size(&[left, right, merged], &mut HashSet::new());
+        let (erl_flat, erl_shared) = lines[2 * index + 1].split_once(' ').unwrap();
+        // Two empty inputs are both the global empty map literal
+        // (docs/runtime/empty-map-literal.md): one 3-word term where erl has two.
+        let shared_empty = if a == 0 && b == 0 { 3 } else { 0 };
         assert_eq!(
-            format!("{flat} {shared}"),
-            lines[2 * index + 1],
+            (flat, shared + shared_empty),
+            (erl_flat.parse().unwrap(), erl_shared.parse().unwrap()),
             "sizes {a} {b} {off}"
         );
     }

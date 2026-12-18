@@ -310,6 +310,9 @@ fn build_map(
     stack: &mut ErtsEStack<'_, Term, DEF_ESTACK_SIZE>,
     size: usize,
 ) -> Option<Term> {
+    if size == 0 {
+        return Some(arinsal_maps::erts_empty_map());
+    }
     if size > MAP_SMALL_MAP_LIMIT {
         let hp = heap.alloc_halloc_with_extra(2 * size, HEAP_EXTRA);
         // SAFETY: the factory reserved size pairs and check proved that all terms are on
@@ -324,7 +327,7 @@ fn build_map(
             });
         }
     }
-    let key_words = size + usize::from(size != 0);
+    let key_words = size + 1;
     let hp = heap.alloc_halloc_with_extra(key_words + MAP_HEADER_FLATMAP_SZ + size, HEAP_EXTRA);
     // SAFETY: this block holds the key tuple, flatmap header and values, and the checked
     // depth covers every pop. The map is handed to the sorter once fully initialized.
@@ -335,12 +338,8 @@ fn build_map(
             values.add(i).write(stack.pop().word());
             hp.add(i + 1).write(stack.pop().word());
         }
-        let keys = if size == 0 {
-            global_empty_tuple()
-        } else {
-            hp.write((size as u64) << 6);
-            Term::from_raw_bits(hp.addr() as u64 | 2)
-        };
+        hp.write((size as u64) << 6);
+        let keys = Term::from_raw_bits(hp.addr() as u64 | 2);
         mp.write(Header::make_map_header(0, 1, 0).bits());
         mp.add(1).write(size as u64);
         mp.add(2).write(keys.word());

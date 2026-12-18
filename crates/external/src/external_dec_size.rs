@@ -338,17 +338,14 @@ fn decoded_size_int(
                 }
                 116 => {
                     let n = rd32!() as usize;
-                    if n <= SMALL_MAP_LIMIT {
-                        words!(3 + n);
-                        if n > 0 {
-                            words!(1 + n);
-                        }
-                    } else {
+                    if n > SMALL_MAP_LIMIT {
                         if n >> 31 != 0 || 2 * n > rest.len() {
                             return Err(error());
                         }
                         // HASHMAP_ESTIMATED_HEAP_SIZE, erl_map.h, OTP-29.1.1.
                         words!(3 * n + 8 * n / 10);
+                    } else if n != 0 {
+                        words!(4 + 2 * n);
                     }
                     addterms!(n);
                     addterms!(n);

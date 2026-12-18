@@ -316,7 +316,7 @@ const NODES_MON_CONN_ID: i64 = 1 << 4;
 // Port of erts/emulator/beam/erl_map.c:673 (erts_map_from_ks_and_vs), OTP-29.1.1.
 #[inline]
 pub(crate) const fn info_map_words(size: usize) -> usize {
-    if size == 0 { 3 } else { 4 + 2 * size }
+    if size == 0 { 0 } else { 4 + 2 * size }
 }
 
 /// Build a small flatmap directly in `info_map_words(pairs.len())` reserved heap words
@@ -331,11 +331,7 @@ pub(crate) fn bld_info_map<H: arinsal_term::HeapAlloc + ?Sized>(
     let n = pairs.len();
     debug_assert!(n <= 32);
     if n == 0 {
-        let mut block = builder.reserve_boxed_words(3, 0);
-        block.write_header(MAP_HEADER_FLATMAP);
-        block.write_header(0);
-        block.write_term(arinsal_term::global_empty_tuple());
-        return block.finish();
+        return arinsal_maps::erts_empty_map();
     }
     pairs.sort_by(|a, b| arinsal_term::flat_key_cmp(a.0, b.0).cmp(&0));
     debug_assert!(
@@ -1532,15 +1528,17 @@ mod tests {
         // 2. Empty info map on nodeup (#{}).
         let opts_empty_map = NODES_MON_INFO_MAP | NODES_MON_DOWN_REASON;
         let words = up_visible.words(opts_empty_map).unwrap();
+        assert_eq!(words, 4);
         let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
         let msg = up_visible.build(&mut frag.fragment_mut(), opts_empty_map);
-        assert_eq!(arinsal_term::size_object(msg), words);
+        assert_eq!(arinsal_term::size_object(msg), words + 3);
         let tup = arinsal_term::raw::Tuple::try_from(msg).unwrap();
         assert_eq!(tup.arity(), 3);
         assert_eq!(tup.get(0), Some(nodeup));
         assert_eq!(tup.get(1), Some(node));
         let map = arinsal_maps::checked_map(tup.get(2).unwrap()).unwrap();
         assert_eq!(map.size(), 0);
+        assert_eq!(map.term(), arinsal_maps::erts_empty_map());
 
         // 3. Full info map on nodedown with compound reason + numeric connection_id.
         let opts_full_map = NODES_MON_INFO_MAP

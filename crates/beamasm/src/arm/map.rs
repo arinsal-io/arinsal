@@ -495,6 +495,9 @@ impl BeamModuleAssembler {
     ) {
         debug_assert_eq!(size.get() as usize, values.len());
         let dst = ArgVal::from(dst);
+        if values.is_empty() {
+            return self.move_(ArgVal::word(arinsal_term::global_empty_map().word()), dst);
+        }
         self.emit_gc_test(ArgWord::new(0), ArgWord::new(values.len() as u64 + 3), live);
         let mut data = Vec::with_capacity(values.len() + 3);
         data.extend([ArgVal::word(MAP_HEADER_FLATMAP), size.into(), keys.into()]);
@@ -535,6 +538,12 @@ impl BeamModuleAssembler {
         _size: ArgWord,
         args: &[ArgVal],
     ) {
+        if args.is_empty() {
+            return self.move_(
+                ArgVal::word(arinsal_term::global_empty_map().word()),
+                dst.into(),
+            );
+        }
         self.embed_vararg_rodata(args, ARG5);
         self.mov_arg_to_reg(ARG3, live.into());
         self.code.emit(|e| e.mov_const(ARG4, args.len() as u64));
