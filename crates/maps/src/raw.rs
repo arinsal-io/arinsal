@@ -1056,7 +1056,19 @@ pub fn update<H: HeapAlloc + ?Sized>(
             .then_some(updated)
             .ok_or(MapError::Badkey(key));
     }
-    // SAFETY: the checked header selected the live flatmap branch.
+    flatmap_update(map, key, value, heap)
+}
+
+/// The flatmap branch of `erts_maps_update`.
+// Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn flatmap_update<H: HeapAlloc + ?Sized>(
+    map: Term,
+    key: Term,
+    value: Term,
+    heap: &mut H,
+) -> MapResult<Term> {
+    // SAFETY: the caller checked that the term is a live flatmap.
     let mp = unsafe { map.raw_ptr() };
     let n = usize::try_from(read_word(mp, 1)).unwrap();
     if n == 0 {

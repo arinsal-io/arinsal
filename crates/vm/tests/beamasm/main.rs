@@ -30,6 +30,7 @@ mod jit_update_record;
 mod jit_xmem;
 mod listing;
 mod load_code_bench;
+mod map_ownership_marks;
 mod native_abi;
 mod native_coverage_differential;
 mod native_regress;

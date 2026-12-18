@@ -126,6 +126,28 @@ impl CheckedFlatMap {
     pub fn pair_at(self, index: usize) -> Option<(Term, Term)> {
         raw::flatmap_ref(&self).pair(index)
     }
+
+    /// `Map#{Key => Value}` on this flatmap, without repeating the map tag check.
+    // Port of erts/emulator/beam/erl_map.c:2111-2222 (erts_maps_put, flatmap branch),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn put<H: HeapAlloc + ?Sized>(self, key: Term, value: Term, heap: &mut H) -> Term {
+        raw::flatmap_put(self.term(), key, value, heap)
+    }
+
+    /// `Map#{Key := Value}` on this flatmap, without repeating the map tag check. Reports
+    /// `Badkey` when the key is absent.
+    // Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update, flatmap branch),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn update<H: HeapAlloc + ?Sized>(
+        self,
+        key: Term,
+        value: Term,
+        heap: &mut H,
+    ) -> MapResult<Term> {
+        raw::flatmap_update(self.term(), key, value, heap)
+    }
 }
 
 impl CheckedHashMap {
@@ -380,38 +402,24 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
     if n == 0 {
         return None;
     }
-    if n == 1 {
-        let (old_key, old_value) = raw::flatmap_on_heap(map, heap).pair(0).expect("one pair");
-        let matches = if key.is_immed() {
-            old_key == key
-        } else {
-            exact_eq(old_key, key)
-        };
-        if !matches {
-            return None;
-        }
-        if let Some(output) = value {
-            *output = Some(old_value);
-        }
-        return Some(erts_empty_map());
-    }
-    let tuple_words = n;
-    let need_words = tuple_words + FLATMAP_HEADER_WORDS + n - 1;
+    // Removing the last key leaves the empty map, the global literal: nothing is built.
+    let need_words = if n == 1 {
+        0
+    } else {
+        n + FLATMAP_HEADER_WORDS + n - 1
+    };
     let (output, start, [view]) = raw::produce_with_flatmaps(heap, need_words, [map]);
     let (ks, vs) = view.terms();
-    let (tuple, rest) = output.split_at_mut(tuple_words);
-    let (header, values) = rest.split_at_mut(FLATMAP_HEADER_WORDS);
-    tuple[0].write(((n - 1) as u64) << 6);
-    header[0].write(MAP_HEADER_FLATMAP);
-    header[1].write((n - 1) as u64);
+    // The key tuple (arity word, then keys) is followed by the map header and the values.
+    let value_at = n + FLATMAP_HEADER_WORDS;
     let found = if key.is_immed() {
         let mut i = 0;
         while i < n {
             if ks[i] == key {
                 break;
             } else if i + 1 < n {
-                tuple[i + 1].write(ks[i].tagged_word());
-                values[i].write(vs[i].tagged_word());
+                output[i + 1].write(ks[i].tagged_word());
+                output[value_at + i].write(vs[i].tagged_word());
             }
             i += 1;
         }
@@ -422,8 +430,8 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
             if exact_eq(ks[i], key) {
                 break;
             } else if i + 1 < n {
-                tuple[i + 1].write(ks[i].tagged_word());
-                values[i].write(vs[i].tagged_word());
+                output[i + 1].write(ks[i].tagged_word());
+                output[value_at + i].write(vs[i].tagged_word());
             }
             i += 1;
         }
@@ -433,15 +441,22 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
         heap.hrelease(start.wrapping_add(need_words), start);
         return None;
     };
-    raw::copy_terms(&mut tuple[found + 1..], &ks[found + 1..]);
-    raw::copy_terms(&mut values[found..], &vs[found + 1..]);
-    header[2].write(boxed(start).tagged_word());
-    // The map header follows the key tuple inside the allocated block.
-    let res = boxed(start.wrapping_add(tuple_words));
     if let Some(output) = value {
         *output = Some(vs[found]);
     }
-    Some(res)
+    if n == 1 {
+        return Some(erts_empty_map());
+    }
+    let (tuple, rest) = output.split_at_mut(n);
+    let (header, values) = rest.split_at_mut(FLATMAP_HEADER_WORDS);
+    tuple[0].write(((n - 1) as u64) << 6);
+    raw::copy_terms(&mut tuple[found + 1..], &ks[found + 1..]);
+    raw::copy_terms(&mut values[found..], &vs[found + 1..]);
+    header[0].write(MAP_HEADER_FLATMAP);
+    header[1].write((n - 1) as u64);
+    header[2].write(boxed(start).tagged_word());
+    // The map header follows the key tuple inside the allocated block.
+    Some(boxed(start.wrapping_add(n)))
 }
 
 /// One `erts_internal:map_next/3` step over a whole flatmap: the `{K, V, Next}` chain ending

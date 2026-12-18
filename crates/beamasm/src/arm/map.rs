@@ -38,8 +38,9 @@ pub fn literal_key_hash(word: u64) -> u64 {
 
 impl BeamGlobalAssembler {
     /// Emits the shared map lookup, construction and update fragments. Each calls the erts
-    /// runtime function itself (`erts_gc_new_map`, `erts_maps_put`, `erts_maps_update`,
-    /// `erts_gc_update_map_assoc`, `erts_gc_update_map_exact`); a failed update in a body (no
+    /// runtime function itself (`erts_gc_new_map`, `erts_maps_put`,
+    /// `erts_maps_update`, `erts_gc_update_map_assoc`,
+    /// `erts_gc_update_map_exact`); a failed update in a body (no
     /// failure label) raises through `labels[raise_exception]`.
     // Port of erts/emulator/beam/jit/arm/instr_map.cpp:228-243, 316-361, 493-509, 540-583,
     // 604-683, OTP-29.1.1.
@@ -49,10 +50,11 @@ impl BeamGlobalAssembler {
             .union(Update::X_REGS)
             .union(Update::REDUCTIONS);
         self.bind(GlobalLabels::NewMapShared);
-        emit_vector_map_shared(
+        emit_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_new_map as *const ()),
             vector_update,
+            ARG2,
             None,
         );
         self.bind(GlobalLabels::IGetMapElementShared);
@@ -60,28 +62,76 @@ impl BeamGlobalAssembler {
         self.bind(GlobalLabels::IGetMapElementHashShared);
         emit_i_get_map_element_hash_shared(&mut self.code);
         self.bind(GlobalLabels::UpdateMapSingleExactBodyShared);
-        emit_update_map_single_exact_body_shared(&mut self.code, raise_exception);
+        emit_update_map_single_exact_body_shared(
+            &mut self.code,
+            addr(crate::rt::erts_maps_update as *const ()),
+            raise_exception,
+        );
         self.bind(GlobalLabels::UpdateMapSingleAssocShared);
-        emit_update_map_single_assoc_shared(&mut self.code);
+        emit_update_map_single_assoc_shared(
+            &mut self.code,
+            addr(crate::rt::erts_maps_put as *const ()),
+        );
         self.bind(GlobalLabels::UpdateMapAssocShared);
-        emit_vector_map_shared(
+        emit_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_update_map_assoc as *const ()),
             vector_update,
+            ARG2,
             None,
         );
         self.bind(GlobalLabels::UpdateMapExactGuardShared);
-        emit_vector_map_shared(
+        emit_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_update_map_exact as *const ()),
             vector_update,
+            ARG2,
             None,
         );
         self.bind(GlobalLabels::UpdateMapExactBodyShared);
-        emit_vector_map_shared(
+        emit_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_update_map_exact as *const ()),
             vector_update,
+            ARG2,
+            Some(raise_exception),
+        );
+        // Beyond erts: the same fragments for updates proven to own their source
+        // (`map_ownership`), calling the runtime functions that may write a flatmap source in
+        // place.
+        self.bind(GlobalLabels::UpdateMapSingleExactBodyOwnedShared);
+        emit_update_map_single_exact_body_shared(
+            &mut self.code,
+            addr(crate::rt::erts_maps_update_owned as *const ()),
+            raise_exception,
+        );
+        self.bind(GlobalLabels::UpdateMapSingleAssocOwnedShared);
+        emit_update_map_single_assoc_shared(
+            &mut self.code,
+            addr(crate::rt::erts_maps_put_owned as *const ()),
+        );
+        self.bind(GlobalLabels::UpdateMapAssocOwnedShared);
+        emit_map_shared(
+            &mut self.code,
+            addr(crate::rt::erts_gc_update_map_assoc_owned as *const ()),
+            vector_update,
+            ARG2,
+            None,
+        );
+        self.bind(GlobalLabels::UpdateMapExactGuardOwnedShared);
+        emit_map_shared(
+            &mut self.code,
+            addr(crate::rt::erts_gc_update_map_exact_owned as *const ()),
+            vector_update,
+            ARG2,
+            None,
+        );
+        self.bind(GlobalLabels::UpdateMapExactBodyOwnedShared);
+        emit_map_shared(
+            &mut self.code,
+            addr(crate::rt::erts_gc_update_map_exact_owned as *const ()),
+            vector_update,
+            ARG2,
             Some(raise_exception),
         );
         self.bind(GlobalLabels::HandleAndError);
@@ -111,13 +161,13 @@ impl BeamGlobalAssembler {
     }
 
     /// Entry of `update_map_single_exact_body_shared`: key in X1, value in X2, map in X3.
-    /// Returns the updated map in X0; a missing key raises `{badkey, Key}`.
+    /// Returns the updated map in X0. A missing key raises `{badkey, Key}`.
     pub fn update_single_exact_shared(&self) -> usize {
         self.get(GlobalLabels::UpdateMapSingleExactBodyShared)
     }
 
-    /// Entry of `update_map_single_assoc_shared`: key in X1, value in X2, map in X3. Returns
-    /// the updated map in X0.
+    /// Entry of `update_map_single_assoc_shared`: key in X1, value in X2, map in X3.
+    /// Returns the updated map in X0.
     pub fn update_single_assoc_shared(&self) -> usize {
         self.get(GlobalLabels::UpdateMapSingleAssocShared)
     }
@@ -538,12 +588,6 @@ impl BeamModuleAssembler {
         _size: ArgWord,
         args: &[ArgVal],
     ) {
-        if args.is_empty() {
-            return self.move_(
-                ArgVal::word(arinsal_term::global_empty_map().word()),
-                dst.into(),
-            );
-        }
         self.embed_vararg_rodata(args, ARG5);
         self.mov_arg_to_reg(ARG3, live.into());
         self.code.emit(|e| e.mov_const(ARG4, args.len() as u64));
@@ -561,17 +605,44 @@ impl BeamModuleAssembler {
         size: ArgWord,
         updates: &[ArgVal],
     ) {
+        self.update_map_assoc(src, dst, live, size, updates, MapUpdateFragments::STOCK);
+    }
+
+    /// Beyond erts: `put_map_assoc_owned`, the associative update of a source the loader
+    /// proved owned (`map_update_owned()`): the update calls the owned fragments, whose
+    /// runtime functions may write a young flatmap source in place.
+    pub fn emit_put_map_assoc_owned(
+        &mut self,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        updates: &[ArgVal],
+    ) {
+        self.update_map_assoc(src, dst, live, size, updates, MapUpdateFragments::OWNED);
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:576, OTP-29.1.1.
+    fn update_map_assoc(
+        &mut self,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        updates: &[ArgVal],
+        fragments: MapUpdateFragments,
+    ) {
         debug_assert_eq!(size.get() as usize, updates.len());
         if let [key, value] = updates {
             self.emit_load_args(key.r#as(), ARG2, value.r#as(), ARG3, src, ARG4);
-            self.fragment_call(self.ga(GlobalLabels::UpdateMapSingleAssocShared));
+            self.fragment_call(self.ga(fragments.single_assoc));
         } else {
             let source = self.source_reg_into(src.into(), TMP1);
             self.embed_vararg_rodata(updates, ARG5);
             self.mov_reg_to_arg(ArgXRegister::new(live.get() as u32).into(), source);
             self.mov_arg_to_reg(ARG3, live.into());
             self.code.emit(|e| e.mov_const(ARG4, updates.len() as u64));
-            self.fragment_call(self.ga(GlobalLabels::UpdateMapAssocShared));
+            self.fragment_call(self.ga(fragments.assoc));
         }
         self.mov_reg_to_arg(dst.into(), ARG1)
     }
@@ -587,12 +658,43 @@ impl BeamModuleAssembler {
         size: ArgWord,
         updates: &[ArgVal],
     ) {
+        let fragments = MapUpdateFragments::STOCK;
+        self.update_map_exact(src, fail, dst, live, size, updates, fragments);
+    }
+
+    /// Beyond erts: `put_map_exact_owned`, the exact update of a source the loader proved owned
+    /// (`map_update_owned()`); see [`Self::emit_put_map_assoc_owned`].
+    pub fn emit_put_map_exact_owned(
+        &mut self,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        updates: &[ArgVal],
+    ) {
+        let fragments = MapUpdateFragments::OWNED;
+        self.update_map_exact(src, fail, dst, live, size, updates, fragments);
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:687, OTP-29.1.1.
+    #[allow(clippy::too_many_arguments)]
+    fn update_map_exact(
+        &mut self,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        updates: &[ArgVal],
+        fragments: MapUpdateFragments,
+    ) {
         debug_assert_eq!(size.get() as usize, updates.len());
         if let [key, value] = updates
             && fail.get() == 0
         {
             self.emit_load_args(key.r#as(), ARG2, value.r#as(), ARG3, src, ARG4);
-            self.fragment_call(self.ga(GlobalLabels::UpdateMapSingleExactBodyShared));
+            self.fragment_call(self.ga(fragments.single_exact_body));
         } else {
             let source = self.source_reg_into(src.into(), ARG4);
             self.embed_vararg_rodata(updates, ARG5);
@@ -600,11 +702,11 @@ impl BeamModuleAssembler {
             self.mov_arg_to_reg(ARG3, live.into());
             self.code.emit(|e| e.mov_const(ARG4, updates.len() as u64));
             if fail.get() != 0 {
-                self.fragment_call(self.ga(GlobalLabels::UpdateMapExactGuardShared));
+                self.fragment_call(self.ga(fragments.exact_guard));
                 let fail_label = self.resolve_beam_label(fail);
                 self.code.cbz(ARG1, fail_label);
             } else {
-                self.fragment_call(self.ga(GlobalLabels::UpdateMapExactBodyShared));
+                self.fragment_call(self.ga(fragments.exact_body));
             }
         }
         self.mov_reg_to_arg(dst.into(), ARG1)
@@ -748,59 +850,57 @@ impl BeamModuleAssembler {
     }
 }
 
+/// The fragments a map update instruction calls: erts' for `update_map_*`, and the owned ones
+/// (beyond erts) for `put_map_*_owned`, which differ only in their runtime function.
+#[derive(Clone, Copy)]
+struct MapUpdateFragments {
+    single_assoc: GlobalLabels,
+    assoc: GlobalLabels,
+    single_exact_body: GlobalLabels,
+    exact_guard: GlobalLabels,
+    exact_body: GlobalLabels,
+}
+
+impl MapUpdateFragments {
+    const STOCK: Self = Self {
+        single_assoc: GlobalLabels::UpdateMapSingleAssocShared,
+        assoc: GlobalLabels::UpdateMapAssocShared,
+        single_exact_body: GlobalLabels::UpdateMapSingleExactBodyShared,
+        exact_guard: GlobalLabels::UpdateMapExactGuardShared,
+        exact_body: GlobalLabels::UpdateMapExactBodyShared,
+    };
+    const OWNED: Self = Self {
+        single_assoc: GlobalLabels::UpdateMapSingleAssocOwnedShared,
+        assoc: GlobalLabels::UpdateMapAssocOwnedShared,
+        single_exact_body: GlobalLabels::UpdateMapSingleExactBodyOwnedShared,
+        exact_guard: GlobalLabels::UpdateMapExactGuardOwnedShared,
+        exact_body: GlobalLabels::UpdateMapExactBodyOwnedShared,
+    };
+}
+
 /// OTP's `SCRATCH_X_REG` (X1023): a destination whose value is not wanted.
 fn is_scratch_x(dst: ArgVal) -> bool {
     dst.is_x_register() && dst.r#as::<ArgXRegister>().get() == 1023
 }
 
-// Port of erts/emulator/beam/jit/arm/instr_map.cpp:650-683
-// (emit_update_map_single_exact_body_shared), OTP-29.1.1.
-fn emit_update_map_single_exact_body_shared(code: &mut CodeBuffer, raise_exception: Label) {
-    let error = code.new_label();
-    let tmp_mem1 = crate::arm::beam_asm::tmp_mem_ref(0);
-    let tmp_mem2 = crate::arm::beam_asm::tmp_mem_ref(1);
-    let freason = std::mem::offset_of!(crate::ProcessHeader, exc.freason) as u32;
-
-    code.emit(|e| e.str_uoff(Gpr::x(1), Gpr::x(19), tmp_mem2));
-    enter_runtime_frame(code);
-    emit_enter_runtime(code, 6, Update::HEAP_ALLOC);
-    code.emit(|e| {
-        e.mov_reg(ARG1, Gpr::x(21))?;
-        e.add_imm(ARG5, Gpr::x(19), tmp_mem1 as u16, false)?;
-        runtime_call(e, addr(crate::rt::erts_maps_update as *const ()))
-    });
-    emit_leave_runtime(code, 6, Update::HEAP_ALLOC);
-    leave_runtime_frame(code);
-    code.cbz(Gpr::w(0), error);
-    code.emit(|e| e.ldr_uoff(Gpr::x(0), Gpr::x(19), tmp_mem1));
-    code.emit(|e| e.ret(Gpr::x(30)));
-
-    code.bind(error);
-    code.emit(|e| {
-        e.ldr_uoff(TMP2, Gpr::x(19), tmp_mem2)?;
-        e.mov_const(TMP1, crate::guard::EXC_BADKEY)?;
-        e.stp(TMP1, TMP2, Gpr::x(21), freason as i16)
-    });
-    emit_raise_without_bif(code, raise_exception)
-}
-
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:228-243 (emit_new_map_shared), 540-559
 // (emit_update_map_assoc_shared) and 604-648 (emit_update_map_exact_guard_shared,
-// emit_update_map_exact_body_shared), OTP-29.1.1. ARG3 = live, ARG4 = vector size, ARG5 =
-// vector; `runtime` is `erts_gc_new_map`, `erts_gc_update_map_assoc` or
-// `erts_gc_update_map_exact`. Only the exact body (`raise_exception` given) tests the result:
-// `emit_branch_if_not_value(ARG1, error)`, then `mov ARG4, 0; b raise_exception`.
-fn emit_vector_map_shared(
+// emit_update_map_exact_body_shared), OTP-29.1.1. For the vector fragments `reg_array` is ARG2,
+// with ARG3 = live, ARG4 = vector size, ARG5 = vector; `runtime` is `erts_gc_new_map`,
+// `erts_gc_update_map_assoc` or `erts_gc_update_map_exact`. Only the exact bodies test
+// the result: `emit_branch_if_not_value(ARG1, error)`, then `mov ARG4, 0; b raise_exception`.
+fn emit_map_shared(
     code: &mut CodeBuffer,
     runtime: usize,
     update: Update,
+    reg_array: Gpr,
     raise_exception: Option<Label>,
 ) {
     enter_runtime_frame(code);
     emit_enter_runtime(code, 6, update);
     code.emit(|e| {
         e.mov_reg(ARG1, Gpr::x(21))?;
-        crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+        crate::arm::beam_asm::load_x_reg_array(e, reg_array)?;
         runtime_call(e, runtime)
     });
     emit_leave_runtime(code, 6, update);
@@ -816,18 +916,51 @@ fn emit_vector_map_shared(
     emit_raise_without_bif(code, raise_exception)
 }
 
-// Port of erts/emulator/beam/jit/arm/instr_map.cpp:561-577
-// (emit_update_map_single_assoc_shared), OTP-29.1.1. ARG2 = key, ARG3 = value, ARG4 = map.
-fn emit_update_map_single_assoc_shared(code: &mut CodeBuffer) {
+// Port of erts/emulator/beam/jit/arm/instr_map.cpp:563, OTP-29.1.1.
+fn emit_update_map_single_assoc_shared(code: &mut CodeBuffer, runtime: usize) {
     enter_runtime_frame(code);
     emit_enter_runtime(code, 6, Update::HEAP_ALLOC);
     code.emit(|e| {
         e.mov_reg(ARG1, Gpr::x(21))?;
-        runtime_call(e, addr(crate::rt::erts_maps_put as *const ()))
+        runtime_call(e, runtime)
     });
     emit_leave_runtime(code, 6, Update::HEAP_ALLOC);
     leave_runtime_frame(code);
     code.emit(|e| e.ret(Gpr::x(30)));
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_map.cpp:655, OTP-29.1.1.
+fn emit_update_map_single_exact_body_shared(
+    code: &mut CodeBuffer,
+    runtime: usize,
+    raise_exception: Label,
+) {
+    let error = code.new_label();
+    let tmp_mem1 = super::beam_asm::tmp_mem_ref(0);
+    let tmp_mem2 = super::beam_asm::tmp_mem_ref(1);
+    let freason = std::mem::offset_of!(crate::ProcessHeader, exc.freason) as u32;
+
+    code.emit(|e| e.str_uoff(ARG2, Gpr::x(19), tmp_mem2));
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, Update::HEAP_ALLOC);
+    code.emit(|e| {
+        e.mov_reg(ARG1, Gpr::x(21))?;
+        e.add_imm(ARG5, Gpr::x(19), tmp_mem1 as u16, false)?;
+        runtime_call(e, runtime)
+    });
+    emit_leave_runtime(code, 6, Update::HEAP_ALLOC);
+    leave_runtime_frame(code);
+    code.cbz(Gpr::w(0), error);
+    code.emit(|e| e.ldr_uoff(ARG1, Gpr::x(19), tmp_mem1));
+    code.emit(|e| e.ret(Gpr::x(30)));
+
+    code.bind(error);
+    code.emit(|e| {
+        e.ldr_uoff(TMP2, Gpr::x(19), tmp_mem2)?;
+        e.mov_const(TMP1, crate::guard::EXC_BADKEY)?;
+        e.stp(TMP1, TMP2, Gpr::x(21), freason as i16)
+    });
+    emit_raise_without_bif(code, raise_exception);
 }
 
 /// `mov_imm(ARG4, 0); a.b(labels[raise_exception])`.

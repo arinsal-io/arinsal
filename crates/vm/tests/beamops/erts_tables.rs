@@ -2,7 +2,10 @@
 //! real erts: `gen_opc[]`, `opc[]` and the table sizes that `beam_makeops` generated for the
 //! target's JIT of OTP 29.1.1 (`-wordsize 64 -jit yes` on genop.tab, the shared tables and
 //! `beam/jit/<arch>/*.tab`; recorded per architecture in
-//! `tests/fixtures/<arch>/erts_opcode_tables.txt` from `beam_opcodes.c` and `beam_opcodes.h`).
+//! `tests/fixtures/<arch>/erts_opcode_tables.txt` from `beam_opcodes.c` and `beam_opcodes.h`),
+//! once the instructions beyond erts (`common::beyond_erts`) are taken out.
+
+use crate::beyond_erts::{Numbering, SPECIFIC};
 
 #[test]
 fn opcode_tables_equal_the_ones_beam_makeops_generates() {
@@ -10,7 +13,8 @@ fn opcode_tables_equal_the_ones_beam_makeops_generates() {
     let expected = include_str!("fixtures/arm/erts_opcode_tables.txt");
     #[cfg(target_arch = "x86_64")]
     let expected = include_str!("fixtures/x86/erts_opcode_tables.txt");
-    let actual = arinsal_beamops::erts_tables_dump();
+    let tables = arinsal_beamops::erts_tables_dump();
+    let actual = Numbering::of(&tables).tables(&tables);
     let expected_lines: Vec<&str> = expected.lines().collect();
     let actual_lines: Vec<&str> = actual.lines().collect();
     for (index, (want, got)) in expected_lines.iter().zip(&actual_lines).enumerate() {
@@ -40,6 +44,7 @@ fn beamasm_protos_equal_the_ones_beam_makeops_generates() {
         .collect();
     let actual: Vec<(String, usize, bool)> = arinsal_beamops::BEAMASM_PROTOS
         .iter()
+        .filter(|(name, ..)| !SPECIFIC.iter().any(|(owned, ..)| owned == name))
         .map(|(name, argc, varargs)| ((*name).to_owned(), *argc, *varargs))
         .collect();
     assert_eq!(actual, expected);

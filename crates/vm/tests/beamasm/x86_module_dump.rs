@@ -759,7 +759,7 @@ fn boot_modules_match_erts_dump_function_by_function() {
     drop(std::fs::write(dump_dir.join("dump_diff_ops.txt"), &report));
     // Ratchet while the port converges: every landing must keep at least this many boot
     // functions byte-equal to erts; raise it with each emitter fix until no function differs.
-    if equal < MIN_EQUAL_FUNCTIONS {
+    if !diffs.is_empty() || equal < MIN_EQUAL_FUNCTIONS {
         eprintln!("first differing BEAM op per function:");
         for line in &diffs {
             eprintln!("  {line}");

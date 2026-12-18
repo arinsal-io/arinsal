@@ -126,15 +126,20 @@ pub struct LoadCode<'a> {
     reader: BeamCodeReader<'a>,
     tail: Option<OpId>,
     tail_unknown: bool,
+    /// Beyond erts: the map updates the pre-pass proved owned, hinted as the reader reads them.
+    owned: crate::map_ownership::MapOwnedUpdates,
 }
 
 impl<'a> LoadCode<'a> {
     /// `beamcodereader_new(&stp->beam, &stp->beam.code)`, `last_op_next = &stp->genop`.
-    pub fn new(stp: &LoaderState, input: &'a [u8]) -> Self {
+    /// Beyond erts: first the map ownership pre-pass over the code chunk.
+    pub fn new(stp: &mut LoaderState, input: &'a [u8]) -> Self {
+        let owned = crate::map_ownership::read_map_ownership(stp, input);
         Self {
             reader: BeamCodeReader::new(stp.beam.code.slice(input), &stp.beam),
             tail: None,
             tail_unknown: false,
+            owned,
         }
     }
 
@@ -149,6 +154,9 @@ impl<'a> LoadCode<'a> {
             // `beamcodereader_next` fails on any malformed operation: `BeamLoadError0(stp,
             // "invalid opcode")`.
             .map_err(|ReadError| st.beam_load_error(436, "invalid opcode"))?;
+        if self.owned.read(st.ops.op(last_op).op) {
+            st.ops.op_mut(last_op).inplace = true;
+        }
         // Create a new generic operation and put it last in the chain.
         if self.tail_unknown {
             self.tail = None;

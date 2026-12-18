@@ -25,8 +25,13 @@ fn digest(spellings: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     format!("{hash:016x}")
 }
 
+/// The digest of a listing's instructions, an owned map update (`common::beyond_erts`) counted
+/// as the stock instruction erts loads in its place.
 fn listing_digest(ops: &[ListedOp]) -> String {
-    digest(ops.iter().map(|op| spelling(&op.name, &op.suffix)))
+    digest(ops.iter().map(|op| {
+        let (name, suffix) = crate::common::beyond_erts::stock(&op.name, &op.suffix);
+        spelling(name, suffix)
+    }))
 }
 
 fn erl_output(expression: &str) -> Option<String> {

@@ -12,6 +12,13 @@
          external_reentry/0, paused_loop_trace/0, paused_loop_reload/0,
          paused_loop_trace_reload/0, nif_reads_map/0, ext_fill/3,
          op_shapes/0]).
+-export([own_assoc/0, own_exact/0, own_gc/0, own_bignum/0, own_old_heap/0, own_grow/0,
+         own_float_keys/0, own_exception/0, own_traced/0, own_retained/0, own_alias/0,
+         own_nif/0, own_sent/0, own_pdict/0, own_captured/0, own_one_kept_caller/0]).
+-export([own_recv/0, own_recv_gs/0, own_recv_sent/0, own_recv_ets/0, own_recv_fun/0,
+         own_recv_sys/0]).
+-export([own_bif_put/0, own_bif_retained/0, own_bif_traced/0, own_bif_save_calls/0]).
+-export([system_continue/3, system_terminate/4, system_get_state/1, system_replace_state/2]).
 
 %% Map ownership soundness suite. Each case drives a code shape an in-place map update would
 %% target (self-tail-recursive loops carrying a map in X registers, put chains in one function,
@@ -29,7 +36,11 @@ cases() ->
      bignum_churn, deep_hamt_update, gen_server_state, exact_miss_after_valid,
      source_as_key_value, joins, repeated_arguments, two_outside_callers, zero_trip,
      skipped_update_backedge, captured_self_loop, external_reentry, paused_loop_trace,
-     paused_loop_reload, paused_loop_trace_reload, nif_reads_map].
+     paused_loop_reload, paused_loop_trace_reload, nif_reads_map, own_assoc, own_exact,
+     own_gc, own_bignum, own_old_heap, own_grow, own_float_keys, own_exception, own_traced,
+     own_retained, own_alias, own_nif, own_sent, own_pdict, own_captured,
+     own_one_kept_caller, own_recv, own_recv_gs, own_recv_sent, own_recv_ets, own_recv_fun,
+     own_recv_sys, own_bif_put, own_bif_retained, own_bif_traced, own_bif_save_calls].
 
 run(Case) ->
     Parent = self(),
@@ -791,4 +802,422 @@ op_shapes() ->
      {struct_loop, 3, put_map_exact}, {coll_loop, 3, put_map_exact},
      {deep_loop, 3, put_map_exact}, {churn, 4, put_map_assoc}, {gc_loop, 3, put_map_assoc},
      {transition, 4, put_map_assoc}, {nif_loop, 4, put_map_assoc},
-     {guard_update, 1, put_map_exact}].
+     {guard_update, 1, put_map_exact}, {oa_fill, 3, put_map_assoc}, {ox_loop, 3, put_map_exact},
+     {og_loop, 3, put_map_assoc}, {ob_loop, 4, put_map_assoc}, {oo_loop, 3, put_map_exact},
+     {oa_grow, 3, put_map_assoc}, {ofi_loop, 3, put_map_assoc}, {oexc_loop, 3, put_map_exact},
+     {otr_loop, 3, put_map_assoc}, {ort_loop, 4, put_map_assoc},
+     {oal_loop, 3, put_map_assoc}, {onif_loop, 3, put_map_assoc},
+     {osend_loop, 3, put_map_assoc}, {opd_loop, 3, put_map_assoc},
+     {ocap_loop, 4, put_map_assoc}, {okc_loop, 3, put_map_assoc},
+     {orv_loop, 1, put_map_assoc}, {ogs_loop, 2, put_map_exact}, {ors_loop, 1, put_map_assoc},
+     {ore_loop, 2, put_map_assoc}, {orf_loop, 1, put_map_assoc},
+     {osy_loop, 2, put_map_assoc}].
+
+%% Owned seeds ------------------------------------------------------------------------------
+%% The loops below are entered only with a map their caller built (maps:from_list/1 or a put
+%% on the empty literal map) and no longer uses: the loader's ownership proof
+%% (crates/beamops/src/map_ownership/) marks the updates of the positive ones owned
+%% (crates/vm/tests/beamasm/map_ownership_marks.rs checks the marks in the `+JDdump`
+%% listing), and those write a young flatmap in place. The negative ones hand the map out
+%% before updating it. erl decides every value.
+
+pairs(N) -> [{K, K * 10} || K <- lists:seq(1, N)].
+
+own_assoc() ->
+    R = oa_fill(0, 2000, maps:from_list(pairs(8))),
+    Z = oa_fill(5, 5, maps:from_list(pairs(3))),
+    [{r, layout(R)}, {zero_trip, layout(Z)}].
+
+oa_fill(N, N, M) -> M;
+oa_fill(I, N, M) -> oa_fill(I + 1, N, M#{I rem 8 => I}).
+
+%% Single and multi-pair exact updates of a map built from the empty literal.
+own_exact() ->
+    S = ox_loop(0, 500, #{a => id(0), b => id(0), c => id(0), d => id([])}),
+    [{s, layout(S)}].
+
+ox_loop(N, N, S) -> S;
+ox_loop(I, N, #{a := A} = S) when I rem 3 =:= 0 ->
+    ox_loop(I + 1, N, S#{a := A + 1});
+ox_loop(I, N, #{a := A, b := B, c := C} = S) ->
+    ox_loop(I + 1, N, S#{a := A + 1, b := B + I, c := C bxor I, d := [I rem 3]}).
+
+%% Collections between writes move the map below the high-water mark or to the old heap.
+own_gc() ->
+    R = og_loop(0, 200, maps:from_list(pairs(5))),
+    [{r, layout(R)}].
+
+og_loop(N, N, M) -> M;
+og_loop(I, N, M) ->
+    M2 = M#{I rem 5 => {I}},
+    case I rem 13 of
+        3 -> erlang:garbage_collect();
+        7 -> erlang:garbage_collect(self(), [{type, minor}]);
+        _ -> ok
+    end,
+    og_loop(I + 1, N, M2#{x => lists:seq(1, I rem 4)}).
+
+own_bignum() ->
+    R = ob_loop(0, 3000, 1, maps:from_list(pairs(4))),
+    [{r, layout(R)}].
+
+ob_loop(N, N, _, M) -> M;
+ob_loop(I, N, B, M) ->
+    B2 = (B * 1000003 + I) rem (1 bsl 200),
+    ob_loop(I + 1, N, B2, M#{I rem 8 => B2, big => -B2}).
+
+%% A seed moved to the old heap, and a HAMT seed.
+own_old_heap() ->
+    M = maps:from_list(pairs(6)),
+    erlang:garbage_collect(),
+    erlang:garbage_collect(self(), [{type, minor}]),
+    R = oo_loop(0, 50, M),
+    H = oo_loop(0, 50, maps:from_list(pairs(40))),
+    [{r, layout(R)}, {h, layout(H)}].
+
+oo_loop(N, N, M) -> M;
+oo_loop(I, N, #{1 := V} = M) -> oo_loop(I + 1, N, M#{1 := V + I, 2 := I}).
+
+%% Flatmap to HAMT growth.
+own_grow() ->
+    R = oa_grow(0, 60, maps:from_list(pairs(2))),
+    [{r, layout(R)}].
+
+oa_grow(N, N, M) -> M;
+oa_grow(I, N, M) -> oa_grow(I + 1, N, M#{I + 100 => I, 1 => I}).
+
+own_float_keys() ->
+    R = ofi_loop(0, 40, maps:from_list([{1, a}, {1.0, b}])),
+    [{r, layout(R)}, {gets, [maps:get(K, R) || K <- [1, 1.0]]}].
+
+ofi_loop(N, N, M) -> M;
+ofi_loop(I, N, M) ->
+    K = case I rem 2 of 0 -> I rem 4; 1 -> float(I rem 4) end,
+    ofi_loop(I + 1, N, M#{K => I}).
+
+%% Exceptions raised inside an owned loop after some in-place writes.
+own_exception() ->
+    Stop = try oexc_wrap(0, 10) catch error:{stop, M} -> {stop, layout(M)} end,
+    Bad = try oexc_wrap(6, 10) catch error:{badkey, K} -> {badkey, K} end,
+    Done = oexc_wrap(0, 4),
+    [{stop, Stop}, {bad, Bad}, {done, Done}].
+
+oexc_wrap(From, N) ->
+    R = oexc_loop(From, N, maps:from_list(pairs(4))),
+    {ok, layout(R)}.
+
+oexc_loop(N, N, M) -> M;
+oexc_loop(5, _N, M) -> error({stop, M});
+oexc_loop(I, N, M) when I > 6 -> oexc_loop(I + 1, N, M#{absent := I});
+oexc_loop(I, N, M) -> oexc_loop(I + 1, N, M#{I rem 3 + 1 := I}).
+
+%% Call tracing of an owned loop: every call event holds the version of its iteration.
+own_traced() ->
+    Parent = self(),
+    Tracer = spawn(fun() -> collect([]) end),
+    {Pid, Mon} = spawn_monitor(fun() -> receive go -> ok end, exit({done, otr_run()}) end),
+    1 = erlang:trace(Pid, true, [call, {tracer, Tracer}]),
+    erlang:trace_pattern({?MODULE, otr_loop, 3}, true, [local]),
+    Pid ! go,
+    R = receive {'DOWN', Mon, _, _, {done, {ok, R0}}} -> R0 end,
+    Ref = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Ref} -> ok end,
+    erlang:trace_pattern({?MODULE, otr_loop, 3}, false, [local]),
+    Tracer ! {collect, Parent},
+    Events = receive {Tracer, Es} -> Es end,
+    Norm = [case E of
+                {trace, Pid, call, {?MODULE, otr_loop, [I, N, M]}} -> {call, I, N, layout(M)};
+                {trace, _, Kind, _} -> {other, Kind}
+            end || E <- Events],
+    [{r, layout(R)}, {events, Norm}].
+
+otr_run() -> {ok, otr_loop(0, 6, maps:from_list(pairs(3)))}.
+
+otr_loop(N, N, M) -> M;
+otr_loop(I, N, M) -> otr_loop(I + 1, N, M#{I rem 2 => I, I => I}).
+
+%% Negative: every version is kept in a list.
+own_retained() ->
+    {M, Acc} = ort_loop(0, 12, maps:from_list(pairs(3)), []),
+    [{m, layout(M)}, {versions, [layout(V) || V <- Acc]}].
+
+ort_loop(N, N, M, Acc) -> {M, Acc};
+ort_loop(I, N, M, Acc) -> ort_loop(I + 1, N, M#{I rem 4 => I}, [M | Acc]).
+
+%% Negative: the map is a value of its own update.
+own_alias() ->
+    R = oal_loop(0, 6, maps:from_list(pairs(2))),
+    [{r, layout(R)}, {inner, layout(maps:get(5, R))}].
+
+oal_loop(N, N, M) -> M;
+oal_loop(I, N, M) -> oal_loop(I + 1, N, M#{I => M, 1 => I}).
+
+%% Negative: a NIF reads every version before the update.
+own_nif() ->
+    {R, Seen} = onif_loop(0, 6, maps:from_list(pairs(5))),
+    [{r, layout(R)}, {seen, Seen}].
+
+onif_loop(N, N, M) -> {M, []};
+onif_loop(I, N, M) ->
+    {ok, V} = rt_corpus_nif:map_get(M, 1),
+    {R, Seen} = onif_loop(I + 1, N, M#{1 => I, I + 100 => V}),
+    {R, [V | Seen]}.
+
+%% Negative: every version is sent to the process itself.
+own_sent() ->
+    R = osend_loop(0, 8, maps:from_list(pairs(3))),
+    Got = [receive {osent, I, M} -> {I, layout(M)} end || I <- lists:seq(0, 7)],
+    [{r, layout(R)}, {got, Got}].
+
+osend_loop(N, N, M) -> M;
+osend_loop(I, N, M) ->
+    self() ! {osent, I, M},
+    osend_loop(I + 1, N, M#{I rem 3 => I}).
+
+%% Negative: every version is stored in the process dictionary.
+own_pdict() ->
+    R = opd_loop(0, 8, maps:from_list(pairs(3))),
+    [{r, layout(R)}, {pd, [{I, layout(get({opd, I}))} || I <- lists:seq(0, 7)]}].
+
+opd_loop(N, N, M) -> M;
+opd_loop(I, N, M) ->
+    put({opd, I}, M),
+    opd_loop(I + 1, N, M#{I rem 3 => I}).
+
+%% Negative: every version is captured by a fun.
+own_captured() ->
+    {R, Funs} = ocap_loop(0, 6, maps:from_list(pairs(3)), []),
+    [{r, layout(R)}, {captured, [layout(F()) || F <- Funs]}].
+
+ocap_loop(N, N, M, Acc) -> {M, Acc};
+ocap_loop(I, N, M, Acc) -> ocap_loop(I + 1, N, M#{I rem 2 => I}, [fun() -> M end | Acc]).
+
+%% Negative: one of two callers keeps the map it passes.
+own_one_kept_caller() ->
+    A = okc_loop(0, 5, maps:from_list(pairs(3))),
+    M = maps:from_list(pairs(4)),
+    B = okc_loop(0, 5, M),
+    [{a, layout(A)}, {b, layout(B)}, {m, layout(M)}].
+
+okc_loop(N, N, M) -> M;
+okc_loop(I, N, M) -> okc_loop(I + 1, N, M#{I rem 3 => I}).
+
+%% Receive loops ----------------------------------------------------------------------------
+%% A server process threads its state map through a self-recursive receive loop; messages are
+%% fresh terms. The positive loops are entered only from the fun that built the state; the
+%% negative ones hand the state out (send, ETS, a fun, sys) before updating it again.
+
+recv_server(Loop) ->
+    Parent = self(),
+    S = spawn_link(fun() -> Loop(Parent) end),
+    Acks = [begin S ! {put, self(), I rem 6, I}, receive {S, ack, A} -> A end end
+            || I <- lists:seq(1, 40)],
+    {S, Acks}.
+
+recv_stop(S) ->
+    S ! {stop, self()},
+    receive {S, final, M} -> layout(M) end.
+
+%% Plain receive loop.
+own_recv() ->
+    {S, Acks} = recv_server(fun(_) -> orv_loop(maps:from_list(pairs(4))) end),
+    S ! {size, self()},
+    Size = receive {S, size, N} -> N end,
+    [{acks, Acks}, {size, Size}, {final, recv_stop(S)}].
+
+orv_loop(State) ->
+    receive
+        {put, From, K, V} ->
+            From ! {self(), ack, map_size(State)},
+            orv_loop(State#{K => V});
+        {size, From} ->
+            From ! {self(), size, map_size(State)},
+            orv_loop(State);
+        {stop, From} ->
+            From ! {self(), final, State}
+    end.
+
+%% gen_server-shaped: calls and casts handled inline, replies sent with `!`, an idle timeout
+%% and the parent's exit signal.
+own_recv_gs() ->
+    Parent = self(),
+    S = spawn_link(fun() -> ogs_loop(Parent, #{n => id(0)}) end),
+    Replies = [begin S ! {'$call', self(), I, {put, I rem 5, I}},
+                     receive {I, R} -> R end
+               end || I <- lists:seq(1, 30)],
+    [S ! {'$cast', {put, cast, I}} || I <- lists:seq(1, 10)],
+    S ! {'$call', self(), get, {get, cast}},
+    Got = receive {get, G} -> G end,
+    S ! {stop, self()},
+    Final = receive {S, final, M} -> layout(M) end,
+    [{replies, Replies}, {got, Got}, {final, Final}].
+
+ogs_loop(Parent, State) ->
+    receive
+        {'$call', From, Ref, {put, K, V}} ->
+            #{n := N} = State,
+            New = State#{K => V, n := N + 1},
+            From ! {Ref, N + 1},
+            ogs_loop(Parent, New);
+        {'$call', From, Ref, {get, K}} ->
+            From ! {Ref, map_get(K, State)},
+            ogs_loop(Parent, State);
+        {'$cast', {put, K, V}} ->
+            ogs_loop(Parent, State#{K => V});
+        {'EXIT', Parent, Reason} ->
+            exit(Reason);
+        {stop, From} ->
+            From ! {self(), final, State}
+    after 10000 ->
+        exit(idle)
+    end.
+
+%% Negative: every version is sent out before the update.
+own_recv_sent() ->
+    {S, Acks} = recv_server(fun(_) -> ors_loop(maps:from_list(pairs(3))) end),
+    [{acks, [layout(A) || A <- Acks]}, {final, recv_stop(S)}].
+
+ors_loop(State) ->
+    receive
+        {put, From, K, V} ->
+            From ! {self(), ack, State},
+            ors_loop(State#{K => V});
+        {stop, From} ->
+            From ! {self(), final, State}
+    end.
+
+%% Negative: every version is stored in an ETS table before the update.
+own_recv_ets() ->
+    T = ets:new(ore, [public, ordered_set]),
+    {S, Acks} = recv_server(fun(_) -> ore_loop(T, maps:from_list(pairs(3))) end),
+    Final = recv_stop(S),
+    [{acks, Acks}, {final, Final}, {ets, [{I, layout(M)} || {I, M} <- ets:tab2list(T)]}].
+
+ore_loop(T, State) ->
+    receive
+        {put, From, K, V} ->
+            true = ets:insert(T, {V, State}),
+            From ! {self(), ack, V},
+            ore_loop(T, State#{K => V});
+        {stop, From} ->
+            From ! {self(), final, State}
+    end.
+
+%% Negative: every version is captured by a fun handed out before the update.
+own_recv_fun() ->
+    {S, Acks} = recv_server(fun(_) -> orf_loop(maps:from_list(pairs(3))) end),
+    [{acks, [layout(F()) || F <- Acks]}, {final, recv_stop(S)}].
+
+orf_loop(State) ->
+    receive
+        {put, From, K, V} ->
+            From ! {self(), ack, fun() -> State end},
+            orf_loop(State#{K => V});
+        {stop, From} ->
+            From ! {self(), final, State}
+    end.
+
+%% Negative: a sys handler reads the state between updates (sys:get_state/1,
+%% sys:replace_state/2) and resumes the loop through the exported system_continue/3.
+own_recv_sys() ->
+    Parent = self(),
+    S = proc_lib:spawn_link(fun() -> osy_loop(Parent, maps:from_list(pairs(3))) end),
+    Steps = [begin
+                 S ! {put, self(), I rem 4, I},
+                 receive {S, ack, _} -> ok end,
+                 case I rem 3 of
+                     0 -> {I, layout(sys:get_state(S))};
+                     1 -> {I, layout(sys:replace_state(S, fun(M) -> M#{sys => I} end))};
+                     2 -> {I, skip}
+                 end
+             end || I <- lists:seq(1, 12)],
+    [{steps, Steps}, {final, recv_stop(S)}].
+
+osy_loop(Parent, State) ->
+    receive
+        {put, From, K, V} ->
+            From ! {self(), ack, V},
+            osy_loop(Parent, State#{K => V});
+        {system, From, Req} ->
+            sys:handle_system_msg(Req, From, Parent, ?MODULE, [], State);
+        {stop, From} ->
+            From ! {self(), final, State}
+    end.
+
+system_continue(Parent, _Debug, State) -> osy_loop(Parent, State).
+system_terminate(Reason, _Parent, _Debug, _State) -> exit(Reason).
+system_get_state(State) -> {ok, State}.
+system_replace_state(F, State) -> New = F(State), {ok, New, New}.
+
+%% Direct maps:put/3 and maps:update/3 calls ------------------------------------------------
+%% `call_ext` of these BIFs is `call_light_bif`; on an owned map its direct call may write in
+%% place. A traced export and save_calls take the export, so the stock BIF. The type pass
+%% rewrites maps:put/3 on a known map into put_map_assoc (obp_loop); maps:update/3 stays a
+%% call (rt_map_ownership_bif.erl covers maps:put/3 compiled without type optimisation).
+
+own_bif_put() ->
+    R = obp_run(),
+    U = obu_run([{K, K} || K <- lists:seq(1, 6)]),
+    Bad = try obu_run([{1, a}]) catch error:E -> E end,
+    [{r, layout(R)}, {u, layout(U)}, {bad, Bad}].
+
+%% The seeds are built where no try is: a function with one passes no proof.
+obp_run() -> obp_loop(0, 300, maps:from_list(pairs(6))).
+
+obu_run(Pairs) -> obu_loop(0, 300, maps:from_list(Pairs)).
+
+obp_loop(N, N, M) -> M;
+obp_loop(I, N, M) -> obp_loop(I + 1, N, maps:put(I rem 8, I, M)).
+
+obu_loop(N, N, M) -> M;
+obu_loop(I, N, M) -> obu_loop(I + 1, N, maps:update(I rem 6 + 1, I, M)).
+
+%% Negative: every version is kept in a list.
+own_bif_retained() ->
+    {M, Acc} = obk_loop(0, 10, maps:from_list(pairs(3)), []),
+    [{m, layout(M)}, {versions, [layout(V) || V <- Acc]}].
+
+obk_loop(N, N, M, Acc) -> {M, Acc};
+obk_loop(I, N, M, Acc) -> obk_loop(I + 1, N, maps:put(I rem 4, I, M), [M | Acc]).
+
+%% Call tracing of maps:update/3: every call event holds the version the call received.
+own_bif_traced() ->
+    Parent = self(),
+    Tracer = spawn(fun() -> collect([]) end),
+    {Pid, Mon} = spawn_monitor(fun() ->
+                                       receive go -> ok end,
+                                       exit({done, obt_loop(0, 6, maps:from_list(pairs(3)))})
+                               end),
+    1 = erlang:trace(Pid, true, [call, {tracer, Tracer}]),
+    erlang:trace_pattern({maps, update, 3}, true, []),
+    Pid ! go,
+    R = receive {'DOWN', Mon, _, _, {done, R0}} -> R0 end,
+    Ref = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Ref} -> ok end,
+    erlang:trace_pattern({maps, update, 3}, false, []),
+    Tracer ! {collect, Parent},
+    Events = receive {Tracer, Es} -> Es end,
+    Norm = [case E of
+                {trace, Pid, call, {maps, update, [K, V, M]}} -> {call, K, V, layout(M)};
+                {trace, _, Kind, _} -> {other, Kind}
+            end || E <- Events],
+    [{r, layout(R)}, {events, Norm}].
+
+obt_loop(N, N, M) -> M;
+obt_loop(I, N, M) -> obt_loop(I + 1, N, maps:update(I rem 2 + 1, I, M)).
+
+%% save_calls: the calls run through their exports and are recorded.
+own_bif_save_calls() ->
+    {_, Mon} = spawn_monitor(fun() ->
+                                       process_flag(save_calls, 20),
+                                       R = obs_loop(0, 8, maps:from_list(pairs(3))),
+                                       {last_calls, L} = process_info(self(), last_calls),
+                                       exit({done, R, L})
+                               end),
+    receive
+        {'DOWN', Mon, _, _, {done, R, Calls}} ->
+            [{r, layout(R)}, {calls, [C || {maps, _, _} = C <- Calls]}]
+    end.
+
+obs_loop(N, N, M) -> M;
+obs_loop(I, N, M) -> obs_loop(I + 1, N, maps:update(I rem 3 + 1, I, M)).
