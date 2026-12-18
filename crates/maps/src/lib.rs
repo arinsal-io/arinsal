@@ -18,6 +18,8 @@ use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Header, HeapAlloc, Term, atoms, cmp_exact, exact_eq, internal_hash};
 
 pub use arinsal_term::flat_key_cmp as cmp_flatmap_keys;
+/// Return the node's empty flatmap literal without allocating heap words.
+pub use arinsal_term::global_empty_map as erts_empty_map;
 mod merge;
 #[allow(unsafe_code)]
 mod raw;
@@ -199,16 +201,6 @@ fn flat<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
     let vs: Vec<Term> = pairs.iter().map(|p| p.1).collect();
     merge::flatmap_from_sorted(&ks, &vs, heap)
 }
-/// The empty flatmap, sharing the static empty key tuple.
-fn empty_flatmap<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
-    // Port of erts/emulator/beam/erl_map.c:379-383 (ERTS_GLOBAL_LIT_EMPTY_TUPLE keys), OTP-29.1.1.
-    let (slice, ptr) = raw::produce(heap, 3);
-    slice[0].write(MAP_HEADER_FLATMAP);
-    slice[1].write(0);
-    slice[2].write(arinsal_term::global_empty_tuple().tagged_word());
-    boxed(ptr)
-}
-
 fn build_hamt<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
     // Port of erts/emulator/beam/erl_map.c:712-759 (erts_hashmap_from_ks_and_vs_extra), OTP-29.1.1.
     let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
@@ -388,15 +380,28 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
     if n == 0 {
         return None;
     }
-    let tuple_words = if n == 1 { 0 } else { n };
+    if n == 1 {
+        let (old_key, old_value) = raw::flatmap_on_heap(map, heap).pair(0).expect("one pair");
+        let matches = if key.is_immed() {
+            old_key == key
+        } else {
+            exact_eq(old_key, key)
+        };
+        if !matches {
+            return None;
+        }
+        if let Some(output) = value {
+            *output = Some(old_value);
+        }
+        return Some(erts_empty_map());
+    }
+    let tuple_words = n;
     let need_words = tuple_words + FLATMAP_HEADER_WORDS + n - 1;
     let (output, start, [view]) = raw::produce_with_flatmaps(heap, need_words, [map]);
     let (ks, vs) = view.terms();
     let (tuple, rest) = output.split_at_mut(tuple_words);
     let (header, values) = rest.split_at_mut(FLATMAP_HEADER_WORDS);
-    if n > 1 {
-        tuple[0].write(((n - 1) as u64) << 6);
-    }
+    tuple[0].write(((n - 1) as u64) << 6);
     header[0].write(MAP_HEADER_FLATMAP);
     header[1].write((n - 1) as u64);
     let found = if key.is_immed() {
@@ -428,14 +433,9 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
         heap.hrelease(start.wrapping_add(need_words), start);
         return None;
     };
-    let keys = if n == 1 {
-        arinsal_term::global_empty_tuple()
-    } else {
-        raw::copy_terms(&mut tuple[found + 1..], &ks[found + 1..]);
-        raw::copy_terms(&mut values[found..], &vs[found + 1..]);
-        boxed(start)
-    };
-    header[2].write(keys.tagged_word());
+    raw::copy_terms(&mut tuple[found + 1..], &ks[found + 1..]);
+    raw::copy_terms(&mut values[found..], &vs[found + 1..]);
+    header[2].write(boxed(start).tagged_word());
     // The map header follows the key tuple inside the allocated block.
     let res = boxed(start.wrapping_add(tuple_words));
     if let Some(output) = value {

@@ -4,9 +4,10 @@ use super::set_map_error;
 use crate::ProcessHeapHandle;
 use crate::raw::beam_common_ffi::read_term;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
+use arinsal_maps::erts_empty_map;
 use arinsal_maps::{MapError, erts_hashmap_insert, flatmap_key_cmp};
 use arinsal_term::raw::{Tuple, make_boxed};
-use arinsal_term::{HeapFactory, Term, exact_eq, global_empty_tuple};
+use arinsal_term::{HeapFactory, Term, exact_eq};
 
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
@@ -64,6 +65,9 @@ fn new_map(
     data: *const Term,
 ) -> Term {
     let pairs = n / 2;
+    if pairs == 0 {
+        return erts_empty_map();
+    }
     if pairs > MAP_SMALL_MAP_LIMIT {
         ensure_heap(p, registers, n, live);
         let start = p.heap().abi.htop;
@@ -92,17 +96,12 @@ fn new_map(
     ensure_heap(p, registers, n + 4, live);
     let mut thp = p.heap().abi.htop;
     let stack = p.heap().abi.stop;
-    // SAFETY: the checked heap tail holds the key tuple (unless empty), map header and values.
+    // SAFETY: the checked heap tail holds the key tuple, map header and values.
     // Operand loads are from the live register file or the loader vector for this instruction.
     unsafe {
-        let keys = if pairs == 0 {
-            global_empty_tuple()
-        } else {
-            let keys = make_boxed(thp);
-            thp.write((pairs as u64) << 6);
-            thp = thp.add(1);
-            keys
-        };
+        let keys = make_boxed(thp);
+        thp.write((pairs as u64) << 6);
+        thp = thp.add(1);
         let mp = thp.add(pairs);
         mp.write(MAP_HEADER_FLATMAP);
         mp.add(1).write(pairs as u64);
@@ -134,6 +133,9 @@ pub extern "C" fn erts_gc_new_small_map_lit(
     let n = Tuple::try_from(keys_literal)
         .expect("loader supplied a literal key tuple")
         .arity();
+    if n == 0 {
+        return erts_empty_map();
+    }
     ensure_heap(p, registers, n + 4, live as usize);
     let mp = p.heap().abi.htop;
     let stack = p.heap().abi.stop;

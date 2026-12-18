@@ -18,6 +18,7 @@ mod dirty_nif;
 mod dirty_sched;
 mod dirty_shadow_gc_differential;
 mod dirty_signals;
+mod empty_map_literal;
 mod gc_bif_epilogue_once;
 mod gc_failed_bif_differential;
 mod gc_map_differential;

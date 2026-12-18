@@ -15,6 +15,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         pairs: &[(Term, Term)],
         random: &mut impl FnMut() -> u32,
     ) -> Result<Term, TermError> {
+        if pairs.is_empty() {
+            return Ok(crate::global_empty_map());
+        }
         // Port of erts/emulator/beam/erl_utils.h:267 (erts_cmp_flatmap_keys), OTP-29.1.1.
         let mut sorted: Vec<_> = pairs.iter().copied().enumerate().collect();
         sorted.sort_by(|a, b| flat_key_cmp(a.1.0, b.1.0).cmp(&0).then(a.0.cmp(&b.0)));
@@ -54,7 +57,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         random: &mut impl FnMut() -> u32,
     ) -> Result<Term, TermError> {
         if pairs.is_empty() {
-            return self.flatmap_from_pairs_with_random(&[], random);
+            return Ok(crate::global_empty_map());
         }
         pairs.sort_by(|a, b| flat_key_cmp(a.0, b.0).cmp(&0));
         if pairs.windows(2).any(|pair| exact_eq(pair[0].0, pair[1].0)) {
@@ -79,6 +82,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             Some(values.len())
         );
         debug_assert!(values.len() <= 32);
+        if values.is_empty() {
+            return crate::global_empty_map();
+        }
         let mut block = self.reserve_boxed_words(3 + values.len(), 0);
         block.write_header(MAP_HEADER_FLATMAP);
         block.write_header(values.len() as u64);
@@ -95,7 +101,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     // Port of erts/emulator/beam/erl_map.c:3218-3252 (erts_usort_flatmap), OTP-29.1.1.
     pub fn flatmap_with_key_tuple_usort(&mut self, keys: Term, values: &[Term]) -> Term {
         let map = self.flatmap_with_key_tuple(keys, values);
-        crate::raw::usort_flatmap_in_place(map);
+        if !values.is_empty() {
+            crate::raw::usort_flatmap_in_place(map);
+        }
         map
     }
     /// Build a decoded flatmap from already sorted, distinct key and value arrays.

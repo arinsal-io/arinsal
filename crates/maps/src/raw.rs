@@ -1496,7 +1496,7 @@ pub(crate) fn flatmap_from_validated_pairs<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Term {
     if allocated == 0 {
-        return crate::empty_flatmap(heap);
+        return crate::erts_empty_map();
     }
 
     let words = 3 + 1 + 2 * allocated;

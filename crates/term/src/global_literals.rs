@@ -1,5 +1,5 @@
 //! Global literals: terms that are never modified or deleted, built once in shared literal
-//! chunks (the empty tuple, the bitstring of every atom name, `os_type`, `os_version`, the
+//! chunks (the empty tuple and map, the bitstring of every atom name, `os_type`, `os_version`, the
 //! distribution flag record and the `".erl"` suffix).
 //!
 //! Port of erts/emulator/beam/erl_global_literals.c and .h, OTP-29.1.1. One lock,
@@ -28,6 +28,7 @@ static ERTS_GLOBAL_LIT_OS_VERSION: AtomicU64 = AtomicU64::new(0);
 static ERTS_GLOBAL_LIT_DFLAGS_RECORD: AtomicU64 = AtomicU64::new(0);
 static ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX: AtomicU64 = AtomicU64::new(0);
 static ERTS_GLOBAL_LIT_EMPTY_TUPLE: AtomicU64 = AtomicU64::new(0);
+static ERTS_GLOBAL_LIT_EMPTY_MAP: AtomicU64 = AtomicU64::new(0);
 
 #[allow(unsafe_code)]
 mod raw;
@@ -172,7 +173,7 @@ pub fn global_literal_iterate_area(prev: Option<usize>) -> Option<(usize, usize)
 
 static INIT: Once = Once::new();
 
-/// Create the first global literal chunk and the empty tuple.
+/// Create the first global literal chunk and the empty tuple and map.
 ///
 /// erts runs `init_global_literals` once from `erl_init`, before `init_atom_table`. Here the
 /// atom table setup (`global_atoms`) calls it, and so must any code that runs without it (a
@@ -182,17 +183,41 @@ static INIT: Once = Once::new();
 pub fn init_global_literals() {
     INIT.call_once(|| {
         expand_shared_global_literal_area(GLOBAL_LITERAL_INITIAL_SIZE);
-        let mut build = global_literal_allocate(2);
-        let tuple = raw::init_empty_tuple(halloc_uninit(&mut build, 2));
-        let tuple = build.register(tuple);
-        ERTS_GLOBAL_LIT_EMPTY_TUPLE.store(tuple.bits(), Ordering::Relaxed);
+        init_empty_tuple();
+        init_empty_map();
     });
+}
+
+// Port of erts/emulator/beam/erl_global_literals.c (init_empty_tuple), OTP-29.1.1.
+fn init_empty_tuple() {
+    let mut build = global_literal_allocate(2);
+    let tuple = raw::init_empty_tuple(halloc_uninit(&mut build, 2));
+    let tuple = build.register(tuple);
+    ERTS_GLOBAL_LIT_EMPTY_TUPLE.store(tuple.bits(), Ordering::Relaxed);
+}
+
+// Extends erl_global_literals.c (init_empty_tuple) with the flatmap layout of erl_map.h.
+fn init_empty_map() {
+    let mut build = global_literal_allocate(3);
+    let mut block = crate::TermBuilder::new(&mut build).reserve_boxed_words(3, 0);
+    block.write_header(crate::MAP_HEADER_FLATMAP);
+    block.write_header(0);
+    block.write_term(global_empty_tuple());
+    let map = block.finish();
+    let map = build.register(map);
+    ERTS_GLOBAL_LIT_EMPTY_MAP.store(map.bits(), Ordering::Relaxed);
 }
 
 /// `ERTS_GLOBAL_LIT_EMPTY_TUPLE`.
 #[inline(always)]
 pub fn global_empty_tuple() -> Term {
     read(&ERTS_GLOBAL_LIT_EMPTY_TUPLE)
+}
+
+/// `ERTS_GLOBAL_LIT_EMPTY_MAP`, an immutable three-word flatmap.
+#[inline(always)]
+pub fn global_empty_map() -> Term {
+    read(&ERTS_GLOBAL_LIT_EMPTY_MAP)
 }
 
 /// `ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX`: the list `".erl"`.

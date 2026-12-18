@@ -129,20 +129,24 @@ fn mutation_uses_heap_fragments_when_young_heap_is_full() {
         Err(MapError::Badkey(small(999)))
     );
     assert_eq!(get(small(42), small(1)), Err(MapError::Badmap(small(42))));
-    let mut tiny = arinsal_term::ProcessHeap::with_words(2);
-    let empty = from_pairs(&[], &mut tiny);
-    assert_eq!(size(empty), Ok(0));
-    assert!(tiny.fragment_words() > 0);
-    let original = from_pairs(&pairs(32), &mut heap);
-    let mut tiny = arinsal_term::ProcessHeap::with_words(5);
-    let result = put(original, small(33), small(33), &mut tiny).unwrap();
-    assert_eq!(get(result, small(33)), Ok(Some(small(33))));
-    assert!(tiny.fragment_words() > 0);
+    for n in [0, 10, 32, 33, 100] {
+        let mut tiny = arinsal_term::ProcessHeap::with_words(2);
+        let original = from_pairs(&pairs(n), &mut heap);
+        assert_eq!(size(original), Ok(n));
+        if n == 0 {
+            let empty = from_pairs(&[], &mut tiny);
+            assert_eq!(empty, arinsal_maps::erts_empty_map());
+            assert_eq!(original, empty);
+            assert_eq!(tiny.fragment_words(), 0);
+        }
+        let key = small(n as i64 + 1);
+        let result = put(original, key, key, &mut tiny).unwrap();
+        assert_eq!(get(result, key), Ok(Some(key)));
+        assert_eq!(size(result), Ok(n + 1));
+        assert_eq!(result.is_hashmap(), n >= 32);
+        assert!(tiny.fragment_words() > 0, "growing a {n}-entry map");
+    }
     let large_key = from_pairs(&pairs(33), &mut heap);
-    let mut tiny = arinsal_term::ProcessHeap::with_words(1);
-    let result = put(large_key, small(34), small(34), &mut tiny).unwrap();
-    assert_eq!(get(result, small(34)), Ok(Some(small(34))));
-    assert!(tiny.fragment_words() > 0);
     let nested = from_pairs(&[(large_key, small(1))], &mut heap);
     assert_eq!(get(nested, large_key), Ok(Some(small(1))));
 }

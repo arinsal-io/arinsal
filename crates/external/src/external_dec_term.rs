@@ -949,31 +949,24 @@ fn dec_term_body(
                 }
                 116 => {
                     let size = r.cur.u32() as usize;
-                    if size <= MAP_SMALL_MAP_LIMIT {
-                        let keys;
-                        let mut kptr = WordPtr::NULL;
-                        if size == 0 {
-                            keys = arinsal_term::global_empty_tuple().word();
-                        } else {
-                            let tuple = hp.bump(size + 1);
-                            tuple.write((size as u64) << 6);
-                            keys = tuple.make_boxed();
-                            kptr = tuple.offset(size);
-                        }
+                    if size == 0 {
+                        objp.write(arinsal_maps::erts_empty_map().word());
+                    } else if size <= MAP_SMALL_MAP_LIMIT {
+                        let tuple = hp.bump(size + 1);
+                        tuple.write((size as u64) << 6);
+                        let mut kptr = tuple.offset(size);
                         let mp = hp.bump(MAP_HEADER_FLATMAP_SZ + size);
                         mp.write(MAP_HEADER_FLATMAP);
                         mp.offset(1).write(size as u64);
-                        mp.offset(2).write(keys);
+                        mp.offset(2).write(tuple.make_boxed());
                         objp.write(mp.make_boxed());
-                        if !kptr.is_null() {
-                            let mut vptr = mp.offset(MAP_HEADER_FLATMAP_SZ + size - 1);
-                            for _ in 0..size {
-                                vptr.write(next.word());
-                                kptr.write(vptr.word());
-                                next = kptr;
-                                vptr = vptr.back(1);
-                                kptr = kptr.back(1);
-                            }
+                        let mut vptr = mp.offset(MAP_HEADER_FLATMAP_SZ + size - 1);
+                        for _ in 0..size {
+                            vptr.write(next.word());
+                            kptr.write(vptr.word());
+                            next = kptr;
+                            vptr = vptr.back(1);
+                            kptr = kptr.back(1);
                         }
                         map_array.push(DecTermMap {
                             objp: WordPtr::NULL,
@@ -1385,6 +1378,18 @@ mod tests {
         assert_eq!(words, 0);
         let (value, _) = erts_decode_ext(&mut HeapFactory::dummy_init(), body, 0).unwrap();
         assert_eq!(crate::encode_term_to_binary(value).unwrap(), export);
+    }
+
+    #[test]
+    fn empty_map_ext_needs_no_literal_fragment() {
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
+        let empty = [131, 116, 0, 0, 0, 0];
+        let (words, body) = crate::external_dec_size::erts_decode_ext_size(&empty).unwrap();
+        assert_eq!(words, 0);
+        let (value, _) = erts_decode_ext(&mut HeapFactory::dummy_init(), body, 0).unwrap();
+        assert_eq!(value, arinsal_maps::erts_empty_map());
+        assert_eq!(crate::encode_term_to_binary(value).unwrap(), empty);
+        assert_eq!(arinsal_term::size_object(value), 3);
     }
 
     #[test]
