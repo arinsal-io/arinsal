@@ -1,8 +1,9 @@
 //! GC and heap-size differential for a persistent map-building loop.
 
-use crate::common::Vm;
-use arinsal_difftest::{CallResult, RefErl};
+use crate::common;
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
+use std::path::Path;
 
 const MODULE: &str = "gc_map_differential";
 const SOURCE: &str = r#"
@@ -111,20 +112,6 @@ fn info_size(info: &OwnedTerm, name: &str) -> i64 {
     integer(&pair[1])
 }
 
-fn call_reference(reference: &RefErl) -> Snapshot {
-    match reference.call(MODULE, "run", &[]) {
-        CallResult::Ok(term) => Snapshot::read(&term),
-        other => panic!("reference map loop failed: {other:?}"),
-    }
-}
-
-fn call_arinsal(vm: &mut Vm) -> Snapshot {
-    let outcome = vm
-        .eval_scheduled(MODULE, "run", &[], 1)
-        .expect("Arinsal map loop");
-    Snapshot::read(&outcome.term)
-}
-
 fn assert_within_otp_variance(actual: i64, references: &[Snapshot], field: &str) {
     let values = references.iter().map(|snapshot| match field {
         "collection_ends" => snapshot.collection_ends,
@@ -151,23 +138,31 @@ fn assert_within_otp_variance(actual: i64, references: &[Snapshot], field: &str)
 }
 
 #[test]
-#[ignore = "needs heap fragments + deferred GC (erl_gc.h ERTS_IS_GC_DESIRED), task gc_frag"]
 fn map_building_gc_counts_and_heap_sizes_match_otp_variance() {
-    let Ok(reference) = RefErl::start() else {
-        eprintln!("erl unavailable; skipping map GC differential test");
+    let Some(beam) = common::erl_beam(MODULE, SOURCE) else {
+        eprintln!("erlc unavailable; skipping map GC differential test");
         return;
     };
-    let beam = reference
-        .compile_named(MODULE, SOURCE, &[])
-        .expect("compile map GC probe");
-    reference.load(MODULE, &beam).expect("load map GC probe");
+    let cli = common::arinsal_binary()
+        .expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
+    let dir = std::env::temp_dir().join(format!("arinsal-map-gc-build-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create one-shot code dir");
+    std::fs::write(dir.join(format!("{MODULE}.beam")), beam).expect("write beam");
 
+    // The GC schedule depends on the caller's stack and reductions remaining at entry.
+    // Use the same Erlang entry expression and scheduler count for both runtimes.
+    let flags = ["+S", "1:1"];
+    let expr = "gc_map_differential:run()";
     let references = (0..3)
-        .map(|_| call_reference(&reference))
+        .map(|_| {
+            let term =
+                common::eval_once(Path::new("erl"), &flags, &dir, expr).expect("erl map loop");
+            Snapshot::read(&term)
+        })
         .collect::<Vec<_>>();
-    let mut vm = crate::common::node();
-    crate::common::load_fresh(&mut vm, &beam);
-    let actual = call_arinsal(&mut vm);
+    let actual = common::eval_once(&cli, &flags, &dir, expr).expect("Arinsal map loop");
+    drop(std::fs::remove_dir_all(&dir));
+    let actual = Snapshot::read(&actual);
     for field in [
         "collection_ends",
         "reclaimed_words",

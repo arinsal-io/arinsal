@@ -28,6 +28,7 @@ mod gc_root_probe;
 mod gc_state_requests;
 mod gc_stats_differential;
 mod literal_gc;
+mod map_single_update_gc_differential;
 mod memory_accounting;
 mod prepare_loading_gc_differential;
 mod resume_gc_timing_differential;

@@ -6,7 +6,7 @@ OTP 29.1.1 shares the empty key tuple and builds a three-word flatmap for each o
 
 The map uses the ordinary flatmap layout, so `erts_debug:flat_size(#{})` stays 3 and `term_to_binary/1` emits the same bytes. Message copying can keep the literal pointer. ETS and `persistent_term` use the ordinary three-word copy. The external term decoder also supplies the global reference when it reads a module's literals, so that reference stays valid after the module is purged.
 
-The literal lives outside every process heap. Inserting the first entry into an empty map allocates a new flatmap on the process heap.
+The literal lives outside every process heap and holds no value slot, so an [in-place map update](maps-in-place-update.md) never writes it. Inserting the first entry into an empty map allocates a new flatmap on the process heap.
 
 ## Observable differences
 

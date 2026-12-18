@@ -279,7 +279,9 @@ impl LoaderState {
             if let Some(export) = erts_active_export_entry(mfa)
                 && let Ok(bif_number) = usize::try_from(export.bif_number())
             {
-                if bif_number == usize::from(super::bif_id("load_nif_2")) {
+                // `BIF_load_nif_2`, a constant of the generated bif table.
+                const BIF_LOAD_NIF_2: u16 = super::bif_id("load_nif_2");
+                if bif_number == usize::from(BIF_LOAD_NIF_2) {
                     self.may_load_nif = 1;
                 }
                 tables_mut(self).bif_imports[i] = Some(&bif_table[bif_number]);

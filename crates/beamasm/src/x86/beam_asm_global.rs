@@ -217,6 +217,16 @@ pub enum GlobalLabels {
     UpdateMapSingleAssocShared,
     /// `update_map_single_exact_body_shared`.
     UpdateMapSingleExactBodyShared,
+    /// Beyond erts: `update_map_single_assoc_owned_shared`, the in-place variant (`map_ownership`).
+    UpdateMapSingleAssocOwnedShared,
+    /// Beyond erts: `update_map_single_exact_body_owned_shared`, the in-place variant (`map_ownership`).
+    UpdateMapSingleExactBodyOwnedShared,
+    /// Beyond erts: `update_map_assoc_owned_shared`, the in-place variant (`map_ownership`).
+    UpdateMapAssocOwnedShared,
+    /// Beyond erts: `update_map_exact_guard_owned_shared`, the in-place variant (`map_ownership`).
+    UpdateMapExactGuardOwnedShared,
+    /// Beyond erts: `update_map_exact_body_owned_shared`, the in-place variant (`map_ownership`).
+    UpdateMapExactBodyOwnedShared,
     /// `context_switch`.
     ContextSwitch,
     /// `context_switch_simplified`.
@@ -228,10 +238,10 @@ pub enum GlobalLabels {
 }
 
 /// Number of global fragments (`emitPtrs.size()`).
-pub const GLOBAL_FRAGMENT_COUNT: usize = 93;
+pub const GLOBAL_FRAGMENT_COUNT: usize = 98;
 
 /// Every label, in enum order.
-pub const GLOBAL_LABELS: [GlobalLabels; 97] = [
+pub const GLOBAL_LABELS: [GlobalLabels; 102] = [
     GlobalLabels::ApplyFunShared,
     GlobalLabels::ArithCompareShared,
     GlobalLabels::ArithEqShared,
@@ -325,6 +335,11 @@ pub const GLOBAL_LABELS: [GlobalLabels; 97] = [
     GlobalLabels::UpdateMapExactBodyShared,
     GlobalLabels::UpdateMapSingleAssocShared,
     GlobalLabels::UpdateMapSingleExactBodyShared,
+    GlobalLabels::UpdateMapSingleAssocOwnedShared,
+    GlobalLabels::UpdateMapSingleExactBodyOwnedShared,
+    GlobalLabels::UpdateMapAssocOwnedShared,
+    GlobalLabels::UpdateMapExactGuardOwnedShared,
+    GlobalLabels::UpdateMapExactBodyOwnedShared,
     GlobalLabels::ContextSwitch,
     GlobalLabels::ContextSwitchSimplified,
     GlobalLabels::DoSchedule,
@@ -333,7 +348,7 @@ pub const GLOBAL_LABELS: [GlobalLabels; 97] = [
 
 /// erts `BeamGlobalAssembler::labelNames`, indexed by [`GlobalLabels`].
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (decl_label_names), OTP-29.1.1.
-pub const LABEL_NAMES: [&str; 97] = [
+pub const LABEL_NAMES: [&str; 102] = [
     "apply_fun_shared",
     "arith_compare_shared",
     "arith_eq_shared",
@@ -427,6 +442,11 @@ pub const LABEL_NAMES: [&str; 97] = [
     "update_map_exact_body_shared",
     "update_map_single_assoc_shared",
     "update_map_single_exact_body_shared",
+    "update_map_single_assoc_owned_shared",
+    "update_map_single_exact_body_owned_shared",
+    "update_map_assoc_owned_shared",
+    "update_map_exact_guard_owned_shared",
+    "update_map_exact_body_owned_shared",
     "context_switch",
     "context_switch_simplified",
     "do_schedule",
@@ -606,6 +626,13 @@ impl BeamGlobalAssembler {
             G::UpdateMapExactGuardShared => Self::emit_update_map_exact_guard_shared,
             G::UpdateMapExactBodyShared => Self::emit_update_map_exact_body_shared,
             G::UpdateMapSingleExactBodyShared => Self::emit_update_map_single_exact_body_shared,
+            G::UpdateMapSingleAssocOwnedShared => Self::emit_update_map_single_assoc_owned_shared,
+            G::UpdateMapSingleExactBodyOwnedShared => {
+                Self::emit_update_map_single_exact_body_owned_shared
+            }
+            G::UpdateMapAssocOwnedShared => Self::emit_update_map_assoc_owned_shared,
+            G::UpdateMapExactGuardOwnedShared => Self::emit_update_map_exact_guard_owned_shared,
+            G::UpdateMapExactBodyOwnedShared => Self::emit_update_map_exact_body_owned_shared,
             // Port of erts/emulator/beam/jit/x86/instr_arith.cpp fragment registrations,
             // OTP-29.1.1.
             G::IBandBodyShared => Self::emit_i_band_body_shared,
@@ -973,7 +1000,7 @@ mod tests {
         }
         assert_eq!(GlobalLabels::ApplyFunShared.name(), "apply_fun_shared");
         assert_eq!(
-            GlobalLabels::UpdateMapSingleExactBodyShared as usize,
+            GlobalLabels::UpdateMapExactBodyOwnedShared as usize,
             GLOBAL_FRAGMENT_COUNT - 1
         );
         assert_eq!(GlobalLabels::ContextSwitch as usize, GLOBAL_FRAGMENT_COUNT);
@@ -1066,7 +1093,13 @@ mod tests {
             .lines()
             .filter_map(|l| l.strip_prefix("global::")?.strip_suffix(':'))
             .collect();
-        let mut fragments: Vec<&str> = LABEL_NAMES[..GLOBAL_FRAGMENT_COUNT].to_vec();
+        // Beyond erts: the in-place map update fragments (`map_ownership`) have no erts
+        // counterpart in the table; their code is compared with the fragment they copy below.
+        let mut fragments: Vec<&str> = LABEL_NAMES[..GLOBAL_FRAGMENT_COUNT]
+            .iter()
+            .copied()
+            .filter(|name| !name.ends_with("_owned_shared"))
+            .collect();
         // The internal labels are bound inside process_main, right after its label.
         let main = fragments.iter().position(|n| *n == "process_main").unwrap();
         fragments.splice(
@@ -1169,7 +1202,19 @@ mod tests {
                 continue;
             }
             let mut static_addresses = addresses(label).into_iter();
-            let lines: Vec<String> = fragment_lines(&dump, label.name())
+            // Beyond erts: the in-place fragments are those of the stock updates with another
+            // runtime function.
+            let dumped_as = match label {
+                GlobalLabels::UpdateMapSingleAssocOwnedShared => "update_map_single_assoc_shared",
+                GlobalLabels::UpdateMapSingleExactBodyOwnedShared => {
+                    "update_map_single_exact_body_shared"
+                }
+                GlobalLabels::UpdateMapAssocOwnedShared => "update_map_assoc_shared",
+                GlobalLabels::UpdateMapExactBodyOwnedShared => "update_map_exact_body_shared",
+                GlobalLabels::UpdateMapExactGuardOwnedShared => "update_map_exact_guard_shared",
+                _ => label.name(),
+            };
+            let lines: Vec<String> = fragment_lines(&dump, dumped_as)
                 .into_iter()
                 .map(|l| rewrite(l, &mut static_addresses))
                 .map(|line| {

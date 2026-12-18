@@ -25,3 +25,18 @@ fn rt_corpus_map_ownership_match_erl() {
     }
     .run();
 }
+
+/// The direct `maps:put/3` calls of code compiled without type optimisation
+/// (`fixtures/rt_map_ownership_bif.erl`), lowered to `call_light_bif`.
+#[test]
+fn rt_corpus_map_ownership_bif_match_erl() {
+    Corpus {
+        module: "rt_map_ownership_bif",
+        source: include_str!("../fixtures/rt_map_ownership_bif.erl"),
+        group: "ownership",
+        groups: &["ownership"],
+        classify,
+        op_shapes: true,
+    }
+    .run();
+}

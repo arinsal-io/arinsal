@@ -4,8 +4,7 @@ use super::set_map_error;
 use crate::ProcessHeapHandle;
 use crate::raw::beam_common_ffi::read_term;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
-use arinsal_maps::erts_empty_map;
-use arinsal_maps::{MapError, erts_hashmap_insert, flatmap_key_cmp};
+use arinsal_maps::{MapError, erts_empty_map, erts_hashmap_insert, flatmap_key_cmp};
 use arinsal_term::raw::{Tuple, make_boxed};
 use arinsal_term::{HeapFactory, Term, exact_eq};
 
@@ -65,6 +64,8 @@ fn new_map(
     data: *const Term,
 ) -> Term {
     let pairs = n / 2;
+    // Where erts builds an empty flatmap on ERTS_GLOBAL_LIT_EMPTY_TUPLE keys, the empty map is
+    // the node's one literal (`docs/runtime/empty-map-literal.md`).
     if pairs == 0 {
         return erts_empty_map();
     }
@@ -133,9 +134,6 @@ pub extern "C" fn erts_gc_new_small_map_lit(
     let n = Tuple::try_from(keys_literal)
         .expect("loader supplied a literal key tuple")
         .arity();
-    if n == 0 {
-        return erts_empty_map();
-    }
     ensure_heap(p, registers, n + 4, live as usize);
     let mp = p.heap().abi.htop;
     let stack = p.heap().abi.stop;
@@ -153,6 +151,198 @@ pub extern "C" fn erts_gc_new_small_map_lit(
         make_boxed(mp)
     }
 }
+
+/// Beyond erts: `Map#{Key => Value}` (`put_map_assoc_owned` with one pair) on a source the
+/// loader proved owned (`arinsal_beamops` `map_ownership`): stored in place when
+/// [`owned_flatmap_store`] may, else `erts_maps_put`.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_maps_put_owned(
+    c_p: *mut ProcessHeader,
+    key: Term,
+    value: Term,
+    map: Term,
+) -> Term {
+    if owned_flatmap_store(&crate::CP::bif_p(c_p), map, 1, |_| key, |_| value) {
+        return map;
+    }
+    crate::erl_map::erts_maps_put(c_p, key, value, map)
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsPutFn = erts_maps_put_owned;
+
+/// Beyond erts: `Map#{Key := Value}` (`put_map_exact_owned` with one pair) on a source the
+/// loader proved owned: stored in place when [`owned_flatmap_store`] may, else
+/// `erts_maps_update`.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_maps_update_owned(
+    c_p: *mut ProcessHeader,
+    key: Term,
+    value: Term,
+    map: Term,
+    result: *mut Term,
+) -> i32 {
+    if owned_flatmap_store(&crate::CP::bif_p(c_p), map, 1, |_| key, |_| value) {
+        crate::raw::beam_common_ffi::write_term(result, map);
+        return 1;
+    }
+    crate::erl_map::erts_maps_update(c_p, key, value, map, result)
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsUpdateFn = erts_maps_update_owned;
+
+/// The in-place update of an owned flatmap by `pairs` pairs (keys in the order `map_key_sort`
+/// gives them, which is the order of the flatmap's keys). One guard for the map: a flatmap,
+/// and unless every new value is an immediate or a literal, a block (header, size, keys
+/// pointer, values) within `[high_water, HTOP)`, the part of the young heap the next minor
+/// collection scans whole, so the store makes no pointer from an older object to a younger
+/// one. Then one key search per pair, every key found before any value is stored. `false`
+/// when the map cannot be written or misses a key; nothing was stored then.
+// Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_update_record_in_place: the
+// `all_safe` test, then `high_water <= ptr < HTOP`) and erl_map.c (erts_maps_update, the
+// flatmap key search), OTP-29.1.1. erts tests `all_safe` on the operand types at emit time;
+// here it is tested on the values stored.
+#[inline(always)]
+fn owned_flatmap_store(
+    p: &crate::CP<'_>,
+    map: Term,
+    pairs: usize,
+    key: impl Fn(usize) -> Term,
+    value: impl Fn(usize) -> Term,
+) -> bool {
+    if !map.is_flatmap() {
+        return false;
+    }
+    let all_safe = (0..pairs).all(|i| {
+        let value = value(i);
+        value.is_immed() || value.is_literal()
+    });
+    // SAFETY: the flatmap tag establishes a live boxed map: word one is its size, word two its
+    // boxed tuple of that many keys, which nothing writes while the update runs.
+    let (mp, keys) = unsafe {
+        let mp = map.raw_ptr();
+        let n = mp.add(1).read() as usize;
+        let keys = read_term(mp.cast(), 2).raw_ptr().add(1).cast::<Term>();
+        (mp, std::slice::from_raw_parts(keys, n))
+    };
+    let n = keys.len();
+    if !all_safe {
+        let abi = &p.heap().abi;
+        let block_end = mp as usize + 8 * (MAP_HEADER_FLATMAP_SZ + n);
+        if (mp as usize) < abi.high_water as usize || block_end > abi.htop as usize {
+            return false;
+        }
+    }
+    let mut slots = [0usize; MAP_SMALL_MAP_LIMIT];
+    let mut from = 0;
+    for (i, slot) in slots.iter_mut().enumerate().take(pairs) {
+        let key = key(i);
+        let Some(found) = (from..n).find(|&k| exact_eq(keys[k], key)) else {
+            return false;
+        };
+        from = found + 1;
+        *slot = found;
+    }
+    // The only literal an owned update meets is the empty map, which has no key to store into
+    // (the proof's other origins are heap constructions).
+    debug_assert!(!map.is_literal(), "an owned map store into a literal");
+    for (i, &slot) in slots.iter().enumerate().take(pairs) {
+        // SAFETY: each slot indexes one of the `n` values of the flatmap block of `map`,
+        // which the guard above allows to be written.
+        unsafe {
+            mp.add(MAP_HEADER_FLATMAP_SZ + slot)
+                .cast_mut()
+                .write(value(i).word());
+        }
+    }
+    true
+}
+
+/// [`owned_flatmap_store`] of the `n / 2` pairs of the operand vector `data`.
+fn owned_flatmap_update(
+    p: &crate::CP<'_>,
+    map: Term,
+    n: usize,
+    data: *const Term,
+    reg: *const Term,
+) -> bool {
+    let stack = p.heap().abi.stop;
+    owned_flatmap_store(
+        p,
+        map,
+        n / 2,
+        |i| get_term(data, 2 * i, reg, stack),
+        |i| get_term(data, 2 * i + 1, reg, stack),
+    )
+}
+
+/// Beyond erts: [`erts_gc_update_map_assoc`] for `put_map_assoc_owned`: stored in place when
+/// [`owned_flatmap_store`] may, else the stock update.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_gc_update_map_assoc_owned(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    live: u64,
+    n: u64,
+    data: *const Term,
+) -> Term {
+    let map = read_term(reg, live as usize);
+    if owned_flatmap_update(&crate::CP::bif_p(c_p), map, n as usize, data, reg) {
+        return map;
+    }
+    erts_gc_update_map_assoc(c_p, reg, live, n, data)
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
+    erts_gc_update_map_assoc_owned;
+
+/// Beyond erts: [`erts_gc_update_map_exact`] for `put_map_exact_owned`: stored in place when
+/// [`owned_flatmap_store`] may, else the stock update, which fails or raises on a missing key.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_gc_update_map_exact_owned(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    live: u64,
+    n: u64,
+    data: *const Term,
+) -> Term {
+    let map = read_term(reg, live as usize);
+    if owned_flatmap_update(&crate::CP::bif_p(c_p), map, n as usize, data, reg) {
+        return map;
+    }
+    erts_gc_update_map_exact(c_p, reg, live, n, data)
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =
+    erts_gc_update_map_exact_owned;
+
+/// Beyond erts: `maps:put/3` for `call_maps_put_owned`, the direct call of
+/// `call_light_bif_shared` (a traced export or save_calls calls the export, so the stock BIF):
+/// stored in place when [`owned_flatmap_store`] may, else `maps_put_3`.
+#[unsafe(no_mangle)]
+pub extern "C" fn maps_put_3_owned(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: arinsal_term::ErtsCodePtr,
+) -> Term {
+    let [key, value, map] = crate::bif_table::bif_args::<3>(reg);
+    if owned_flatmap_store(&crate::CP::bif_p(c_p), map, 1, |_| key, |_| value) {
+        return map;
+    }
+    crate::natives::erl_map::maps_put_3(c_p, reg, i)
+}
+const _: arinsal_spec::erl_bif_table::Bif = maps_put_3_owned;
+
+/// Beyond erts: `maps:update/3` for `call_maps_update_owned`; see [`maps_put_3_owned`]. A
+/// missing key takes `maps_update_3`, which raises `{badkey, Key}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn maps_update_3_owned(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: arinsal_term::ErtsCodePtr,
+) -> Term {
+    let [key, value, map] = crate::bif_table::bif_args::<3>(reg);
+    if owned_flatmap_store(&crate::CP::bif_p(c_p), map, 1, |_| key, |_| value) {
+        return map;
+    }
+    crate::natives::erl_map::maps_update_3(c_p, reg, i)
+}
+const _: arinsal_spec::erl_bif_table::Bif = maps_update_3_owned;
 
 /// Apply an associative map update from an embedded key/value vector.
 // Port of erts/emulator/beam/beam_common.c:1960-2192 (erts_gc_update_map_assoc), OTP-29.1.1.

@@ -73,6 +73,7 @@ impl BeamOpAllocator {
                     arity: 0,
                     a: ptr::null_mut(),
                     def_args: [BeamOpArg::new(0, 0); ERTS_BEAM_MAX_OPARGS],
+                    inplace: false,
                 });
             }
             self.free = Some(OpId(NonNull::new_unchecked(ops)));
@@ -93,6 +94,7 @@ impl BeamOpAllocator {
         let next = op.next;
         // `a` is the operation's own `def_args`, which stays put with the block.
         op.a = (&raw mut op.def_args).cast();
+        op.inplace = false;
         self.free = next;
         id
     }
