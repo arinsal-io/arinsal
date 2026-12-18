@@ -1030,10 +1030,10 @@ pub(crate) fn p_flags(p: ProcPtr) -> arinsal_term::PFlags {
     unsafe { word.read() }
 }
 
-// Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
 /// Test the process table slot and compare `common.id` before borrowing.
 #[inline(always)]
-pub(crate) fn with_slot_managed_word<R>(
+pub(crate) fn with_slot_word<R>(
     slot: &AtomicPtr<()>,
     id: u64,
     f: impl FnOnce(&ProcRef) -> R,
@@ -1053,8 +1053,8 @@ pub(crate) fn with_slot_managed_word<R>(
     {
         return None;
     }
-    // SAFETY: a managed scheduler lookup is inside the thread-progress interval that retains
-    // the slot's process reference until after this call.
+    // SAFETY: the caller delays thread progress, retaining the slot's process reference
+    // until after this call.
     unsafe { ProcRef::with_borrowed(raw, |process| Some(f(process))) }
 }
 

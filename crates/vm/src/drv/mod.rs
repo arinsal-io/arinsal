@@ -26,7 +26,9 @@ mod ram_file_drv;
 #[allow(unsafe_code)]
 pub(crate) mod raw;
 use raw::{CallFn, VoidFn};
-pub(crate) use raw::{ControlFn, DrvFn1, DrvFn2, InitFn, OutputFn, OutputvFn, StartFn};
+pub(crate) use raw::{
+    ControlFn, ControlReply, DrvFn1, DrvFn2, InitFn, OutputFn, OutputvFn, StartFn,
+};
 pub(crate) use raw::{dl_close, dl_open, dl_sym, sys_ddll_load};
 use raw::{exports, exports_lib};
 pub mod sched_stat;
@@ -397,22 +399,6 @@ impl Driver {
     }
 }
 
-/// Result of a `control` callback (io.c:4100 write_port_control_result).
-pub enum ControlReply {
-    /// NULL result buffer: `[]`.
-    Nil,
-    /// Byte list.
-    List(ControlBytes),
-    /// Binary (`PORT_CONTROL_FLAG_BINARY`).
-    Binary(ControlBytes),
-    /// An `ErlDrvBinary` returned in place of the preallocated buffer.
-    DriverBinary(arinsal_alloc::raw::OwnedBinaryRef),
-}
-
-/// The reply bytes of a control call, inline up to `ERL_ONHEAP_BINARY_LIMIT` as erts keeps them
-/// in the preallocated `default_buf` of `erts_port_control`.
-pub type ControlBytes = smallvec::SmallVec<[u8; ERL_ONHEAP_BINARY_LIMIT]>;
-
 // Port state flags (`prt->state`).
 // Port of erts/emulator/beam/erl_port.h:317-357 (ERTS_PORT_SFLG_*, ERTS_PORT_SFLGS_*), OTP-29.1.1.
 
@@ -488,10 +474,10 @@ pub struct PortStruct {
     xports: ports::raw::XPorts,
     /// `prt->run_queue`, set at creation ([`Port::init_run_queue`]).
     run_queue: ports::PortRunQueue,
-    /// Process-table data of the connected process (`prt->connected`).
+    /// Tagged pid word of the connected process (`prt->connected`).
     connected: AtomicU64,
-    /// Caller during a callback (`prt->caller`): the pid data with [`CALLER_SET`], else zero.
-    caller: AtomicU64,
+    /// `prt->caller`, owned under the port lock.
+    caller: arinsal_term::Term,
     /// `prt->data`: the `port_set_data/2` term, `undefined` until the first store.
     pub(crate) data: crate::port::PortDataCell,
     /// Byte counters observed by `port_info` while the port is locked.
@@ -518,8 +504,8 @@ pub struct PortStruct {
     /// `prt->psd`: the `ErtsPrtSD *` allocated by the first non-NULL `erts_prtsd_set`.
     // Port of erts/emulator/beam/erl_port.h (struct _erl_drv_port: psd), OTP-29.1.1.
     psd: AtomicPtr<ErtsPrtSD>,
-    /// `prt->reds`: reductions used by the running task (`erl_drv_consume_timeslice`).
-    reds: AtomicI32,
+    /// `prt->reds`: reductions used while executing driver callbacks, under `prt->lock`.
+    reds: i32,
     /// `prt->async_open_port`: the `ERTS_ALC_T_PRTSD` block of an `open_port` waiting for
     /// `erl_drv_init_ack`, NULL otherwise; under `prt->lock`.
     async_open_port: *mut AsyncOpenPort,
@@ -578,9 +564,6 @@ impl Port {
     }
 }
 
-/// Set in `Port::caller` while a callback has a caller (pid data 0 is a valid pid).
-const CALLER_SET: u64 = 1 << 63;
-
 /// The port of a driver-side handle, `None` (`ERTS_INVALID_ERL_DRV_PORT`) once a driver
 /// callback terminated it. The calling driver holds the port lock or its PDL, so the port
 /// stays allocated without a reference.
@@ -624,8 +607,8 @@ impl PortStruct {
             lock,
             xports: ports::raw::XPorts::default(),
             run_queue: ports::PortRunQueue::default(),
-            connected: AtomicU64::new(owner.data()),
-            caller: AtomicU64::new(0),
+            connected: AtomicU64::new(owner.word()),
+            caller: arinsal_term::Term::NIL,
             data: crate::port::PortDataCell::new(crate::port::PORT_DATA_UNDEFINED),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
@@ -642,7 +625,7 @@ impl PortStruct {
             control_flags: AtomicI32::new(0),
             pdl: AtomicUsize::new(0),
             psd: AtomicPtr::new(std::ptr::null_mut()),
-            reds: AtomicI32::new(0),
+            reds: 0,
             async_open_port: std::ptr::null_mut(),
         }
     }
@@ -650,13 +633,14 @@ impl PortStruct {
 
 impl Port {
     /// Port of erl_port.h (ERTS_PORT_GET_CONNECTED), OTP-29.1.1.
-    pub fn connected(&self) -> u64 {
-        self.f_connected().load(Ordering::Relaxed)
+    pub fn connected(&self) -> crate::Pid {
+        crate::Pid::from_pixdata(self.f_connected().load(Ordering::Relaxed) >> 4)
     }
 
     /// Port of erl_port.h (ERTS_PORT_SET_CONNECTED), OTP-29.1.1.
-    pub fn set_connected(&self, connected: u64) {
-        self.f_connected().store(connected, Ordering::Release);
+    pub fn set_connected(&self, connected: crate::Pid) {
+        self.f_connected()
+            .store(connected.word(), Ordering::Release);
     }
 
     /// `prt->common.id`.
@@ -717,26 +701,20 @@ impl Port {
         *self.f_driver()
     }
 
-    /// Caller during a callback as pid data, zero otherwise (`prt->caller`).
-    pub fn caller(&self) -> u64 {
-        self.caller_data().unwrap_or(0)
-    }
-
-    /// Pid data of the caller during a callback.
-    pub(crate) fn caller_data(&self) -> Option<u64> {
-        let caller = self.f_caller().load(Ordering::Acquire);
-        (caller & CALLER_SET != 0).then_some(caller & !CALLER_SET)
+    /// The caller word during a callback, under the port lock (`prt->caller`).
+    // Port of erts/emulator/beam/io.c:7308 (driver_caller), OTP-29.1.1.
+    pub fn caller(&self) -> arinsal_term::Term {
+        self.locked_caller(self.lock().is_locked(), |caller| *caller)
     }
 
     /// `prt->caller = pid`.
-    pub(crate) fn set_caller(&self, caller: u64) {
-        self.f_caller()
-            .store(caller | CALLER_SET, Ordering::Release);
+    pub(crate) fn set_caller(&self, caller: arinsal_term::Term) {
+        self.locked_caller(self.lock().is_locked(), |current| *current = caller);
     }
 
     /// `prt->caller = NIL`.
     pub(crate) fn clear_caller(&self) {
-        self.f_caller().store(0, Ordering::Release);
+        self.set_caller(arinsal_term::Term::NIL);
     }
 
     /// Whether the port is closing (`ERTS_PORT_SFLG_CLOSING`).
@@ -780,12 +758,14 @@ impl Port {
     pub(crate) fn consume_timeslice(&self, percent: c_int) -> bool {
         let percent = percent.clamp(1, 100);
         let used = percent * ((CONTEXT_REDS + 99) / 100);
-        let total = self.f_reds().fetch_add(used, Ordering::AcqRel) + used;
-        if total < CONTEXT_REDS {
-            return false;
-        }
-        self.f_reds().store(CONTEXT_REDS, Ordering::Release);
-        true
+        self.locked_reds(self.lock().is_locked(), |reds| {
+            *reds += used;
+            if *reds < CONTEXT_REDS {
+                return false;
+            }
+            *reds = CONTEXT_REDS;
+            true
+        })
     }
 
     /// State accepted by `erts_port_lookup` with `ERTS_PORT_SFLGS_DEAD`.

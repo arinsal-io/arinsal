@@ -133,6 +133,8 @@ impl Default for Label {
 /// Maximum displacement class used when resolving a BEAM label to a nearby veneer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BranchReach {
+    /// Conservative reach for a label that will be used later or with an unknown branch type.
+    DispUnknown,
     /// `tbz`, `tbnz`, or an 8-byte literal load.
     Disp32K,
     /// `b.cond`, `cbz`, `cbnz`, or `adr`.
@@ -144,6 +146,7 @@ pub enum BranchReach {
 impl BranchReach {
     fn bytes(self) -> i64 {
         match self {
+            Self::DispUnknown => TB_RANGE - 4 - STUB_CHECK_INTERVAL as i64,
             Self::Disp32K => TB_RANGE - 4,
             Self::Disp1MB => COND_RANGE - 4,
             Self::Disp128MB => BRANCH_RANGE - 4,
@@ -259,15 +262,9 @@ const LABEL_BEAM: u8 = 1;
 /// `label_flags`: the anchor of a pending veneer, bound by the flush that emits it.
 const LABEL_ANCHOR: u8 = 2;
 
-/// Whether the earliest load of a pending constant is within `range` of running out of reach at
-/// `now` (the first site is the earliest, as loads are emitted at growing offsets).
-fn literal_is_due(literal: &Literal, range: usize, now: usize) -> bool {
-    literal
-        .first
-        .0
-        .saturating_add((LITERAL_RANGE - 4) as usize)
-        .saturating_sub(range)
-        <= now
+/// Whether the earliest load of a pending constant reaches the stub flush cutoff.
+fn literal_is_due(literal: &Literal, effective_offset: usize) -> bool {
+    literal.first.0 + (LITERAL_RANGE - 4) as usize <= effective_offset
 }
 
 /// The identity of a pool constant, as erts keys `_constants` by `ArgVal` (its type and value):
@@ -279,6 +276,8 @@ fn literal_is_due(literal: &Literal, range: usize, now: usize) -> bool {
 pub enum Constant {
     /// `ArgImmed` / `ArgWord`: the value is the payload.
     Word(u64),
+    /// `ArgLabel`: the address of a label in the module text.
+    Label(Label),
     /// `ArgLiteral` / `ArgExport` / `ArgLambda` / `ArgBytePtr`: patched once placed.
     Patched {
         /// The caller's `ArgVal::Type` tag.
@@ -293,6 +292,7 @@ impl std::hash::Hash for Constant {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(match *self {
             Self::Word(value) => value,
+            Self::Label(label) => u64::from(label.0),
             Self::Patched { kind, index } => !(index << 3 | u64::from(kind)),
         });
     }
@@ -838,6 +838,14 @@ impl CodeBuffer {
         }
     }
 
+    /// Loads a module label through `embed_constant(ArgLabel, disp32K)`.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:735-768,948-949, OTP-29.1.1.
+    pub fn ldr_label_constant(&mut self, reg: Gpr, label: Label) {
+        if let Err(error) = self.ldr_constant(reg, Constant::Label(label), 0) {
+            self.handle_error(error);
+        }
+    }
+
     /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
     /// `report_error` with erts' error handler installed).
     pub fn ldr_patched_constant(&mut self, reg: Gpr, kind: u8, index: u64) -> Option<usize> {
@@ -968,7 +976,7 @@ impl CodeBuffer {
             .pending_branches
             .peek()
             .is_some_and(|Reverse((deadline, _))| deadline.saturating_sub(range) <= now);
-        let effective_offset = now.saturating_add(range);
+        let mut effective_offset = now.saturating_add(range);
         let veneer_due = self
             .pending_veneers
             .peek()
@@ -976,7 +984,7 @@ impl CodeBuffer {
         let literal_due = self
             .literals
             .front()
-            .is_some_and(|l| literal_is_due(l, range, now));
+            .is_some_and(|l| literal_is_due(l, effective_offset));
         let labels_pending = !self.literal_relocations_pending.is_empty();
         if !stub_due && !veneer_due && !literal_due && !labels_pending {
             return Ok(());
@@ -1000,32 +1008,26 @@ impl CodeBuffer {
             return Ok(());
         }
 
-        let after = self.new_label();
-        if !self.is_unreachable() {
-            self.emit_branch(after, BranchKind::B)?;
-        }
-        let due_labels = std::mem::take(&mut self.literal_relocations_pending);
-        for literal in due_labels {
-            self.align8();
-            let offset = self.offset();
-            for (site, reg) in literal.sites() {
-                self.patch(site, BranchKind::Literal(reg), offset)?;
-            }
-            self.emitter.embed_uint64(literal.value);
-            self.literal_relocations[literal.relocation.expect("relocated literal")] = Some(offset);
+        let mut after = None;
+        if labels_pending {
+            self.begin_stub_section(&mut after)?;
+            self.flush_label_relocations_unreachable()?;
         }
         while self
             .pending_veneers
             .peek()
-            .is_some_and(|veneer| veneer.0.latest_offset <= self.offset().saturating_add(range))
+            .is_some_and(|veneer| veneer.0.latest_offset <= effective_offset)
         {
             let veneer = self.pending_veneers.pop().expect("peeked veneer").0;
             if self.label_offset(veneer.anchor).is_none() {
+                self.begin_stub_section(&mut after)?;
                 self.try_bind(veneer.anchor)?;
                 self.emit_veneer(veneer.target)?;
+                effective_offset = self.offset().saturating_add(range);
             }
         }
         for &idx in &due_fixups {
+            self.begin_stub_section(&mut after)?;
             let site = self.fixups[idx].site;
             let label = self.fixups[idx].label;
             let kind = self.fixups[idx].kind;
@@ -1033,13 +1035,15 @@ impl CodeBuffer {
             self.fixups[idx].veneer = Some(veneer);
             self.patch(site, kind, veneer)?;
             self.emit_veneer(label)?;
+            effective_offset = self.offset().saturating_add(range);
         }
         self.due_fixups = due_fixups;
         while self
             .literals
             .front()
-            .is_some_and(|literal| literal_is_due(literal, range, now))
+            .is_some_and(|literal| literal_is_due(literal, effective_offset))
         {
+            self.begin_stub_section(&mut after)?;
             let literal = self.literals.pop_front().expect("peeked literal");
             self.literals_base += 1;
             self.pending_literals.remove(&literal.key);
@@ -1048,13 +1052,31 @@ impl CodeBuffer {
             for (site, reg) in literal.sites() {
                 self.patch(site, BranchKind::Literal(reg), offset)?;
             }
+            if let Constant::Label(label) = literal.key {
+                self.labels.relocations.push((offset, label));
+            }
             self.emitter.embed_uint64(literal.value);
             if let Some(relocation) = literal.relocation {
                 self.literal_relocations[relocation] = Some(offset);
             }
             self.literal_sites.insert(literal.key, offset);
+            effective_offset = self.offset().saturating_add(range);
         }
-        self.try_bind(after)?;
+        if let Some(after) = after {
+            self.try_bind(after)?;
+        }
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:818-868, OTP-29.1.1.
+    fn begin_stub_section(&mut self, after: &mut Option<Label>) -> Result<(), BufferError> {
+        if after.is_none() {
+            let label = self.new_label();
+            if !self.is_unreachable() {
+                self.emit_branch(label, BranchKind::B)?;
+            }
+            *after = Some(label);
+        }
         Ok(())
     }
 
@@ -1068,7 +1090,7 @@ impl CodeBuffer {
         }
 
         let pointer = self.new_label();
-        let scratch = Gpr::x(17);
+        let scratch = Gpr::x(14);
         self.emit_branch_raw(pointer, BranchKind::Literal(scratch))?;
         self.emitter.br(scratch)?;
         if !self.offset().is_multiple_of(8) {
@@ -1321,6 +1343,20 @@ mod tests {
     }
 
     #[test]
+    fn label_constant_reuses_one_pool_word_and_relocates_it() {
+        let mut buffer = CodeBuffer::new();
+        let label = buffer.new_label();
+        buffer.bind(label);
+        buffer.ldr_label_constant(Gpr::x(0), label);
+        buffer.ldr_label_constant(Gpr::x(1), label);
+        buffer.mark_unreachable();
+        let (mut words, labels) = buffer.finish_with_labels().unwrap();
+
+        labels.relocate(&mut words, 0x1_0000_0000);
+        similar_asserts::assert_eq!(words, [0x5800_0040, 0x5800_0021, 0, 1]);
+    }
+
+    #[test]
     fn long_veneer_preserves_beam_x4_and_x5_registers() {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
@@ -1328,9 +1364,9 @@ mod tests {
         buffer.bind(target);
         let (words, labels) = buffer.finish_with_labels().unwrap();
 
-        assert_eq!(words, [0x5800_0051, 0xd61f_0220, 0, 0]);
-        assert_eq!(labels.relocations, [(8, target)]);
-        assert_eq!(words[1] >> 5 & 0x1f, 17);
+        similar_asserts::assert_eq!(words, [0x5800_004e, 0xd61f_01c0, 0, 0]);
+        similar_asserts::assert_eq!(labels.relocations, [(8, target)]);
+        similar_asserts::assert_eq!(words[1] >> 5 & 0x1f, 14);
         let written = [words[0] & 0x1f];
         assert!(!written.contains(&15));
         assert!(!written.contains(&16));

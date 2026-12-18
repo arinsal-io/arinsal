@@ -1136,8 +1136,13 @@ fn do_split_global_result(
         let extracted_size = nbits(fa.end_pos - (pos + len));
 
         if !(extracted_size == 0 && do_trim != 0) {
-            fa.term =
-                raw::split_result_cons(factory, &source, extracted_offset, extracted_size, fa.term);
+            raw::split_result_cons(
+                factory,
+                &source,
+                extracted_offset,
+                extracted_size,
+                &mut fa.term,
+            );
             do_trim &= !BF_FLAG_SPLIT_TRIM;
         }
         fa.end_pos = pos;
@@ -1150,7 +1155,13 @@ fn do_split_global_result(
     let factory = raw::result_factory(&mut fa.factory);
     let extracted_size = nbits(fad.position(0).0);
     if !(extracted_size == 0 && do_trim != 0) {
-        fa.term = raw::split_result_cons(factory, &source, source.offset, extracted_size, fa.term);
+        raw::split_result_cons(
+            factory,
+            &source,
+            source.offset,
+            extracted_size,
+            &mut fa.term,
+        );
     }
     factory.erts_factory_close();
     fa.term

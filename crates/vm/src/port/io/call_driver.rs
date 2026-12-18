@@ -5,11 +5,11 @@
 use super::*;
 use crate::drv::raw;
 use crate::drv::{
-    ControlBytes, ControlReply, DRIVER_CALL_KEEP_BUFFER, DrvData, ERL_ONHEAP_BINARY_LIMIT,
-    ErlIOVec, PORT_CONTROL_FLAG_BINARY, SFLG_SEND_CLOSED, SFLGS_INVALID_DRIVER_LOOKUP, StartFn,
-    binary, task,
+    ControlReply, DRIVER_CALL_KEEP_BUFFER, DrvData, ERL_ONHEAP_BINARY_LIMIT, ErlIOVec,
+    SFLG_SEND_CLOSED, SFLGS_INVALID_DRIVER_LOOKUP, StartFn, binary, task,
 };
 use std::ffi::{c_char, c_uint, c_void};
+use std::mem::MaybeUninit;
 
 impl Port {
     /// Account command data sent to the driver while holding the port lock:
@@ -60,7 +60,7 @@ impl Port {
     /// (port_sig_output / try_imm_drv_call); the callback runs unconditionally.
     ///
     /// Port of erts/emulator/beam/io.c:1468 (call_driver_output), OTP-29.1.1.
-    pub fn output(&self, data: &mut [u8], caller: u64) {
+    pub fn output(&self, data: &mut [u8], caller: Term) {
         let size = data.len();
         self.set_caller(caller);
         self.call_output(data);
@@ -86,7 +86,7 @@ impl Port {
     /// (port_sig_outputv / try_imm_drv_call); the callback runs unconditionally.
     ///
     /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv), OTP-29.1.1.
-    pub fn outputv(&self, ev: &mut ErlIOVec, caller: u64) {
+    pub fn outputv(&self, ev: &mut ErlIOVec, caller: Term) {
         let size = ev.size;
         self.set_caller(caller);
         self.call_outputv(ev);
@@ -102,54 +102,25 @@ impl Port {
     }
 
     /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).
-    /// The caller holds the port lock and supplies the writable input buffer. `None` is `badarg`.
-    pub fn control(&self, command: u32, data: &mut [u8], caller: u64) -> Option<ControlReply> {
+    /// The caller holds the port lock and owns the scratch result buffer. `None` is `badarg`.
+    pub(crate) fn control<'a>(
+        &self,
+        command: u32,
+        data: &mut [u8],
+        caller: Term,
+        resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
+    ) -> Option<ControlReply<'a>> {
         let control = self.f_driver().control?;
-        let mut resp_buf = [0u8; ERL_ONHEAP_BINARY_LIMIT];
-        let pre: *mut c_char = resp_buf.as_mut_ptr().cast();
-        let mut rbuf = pre;
         self.set_caller(caller);
-        let cres = raw::call_driver_control(
-            control,
-            self.data(),
-            command,
-            data,
-            &mut rbuf,
-            resp_buf.len(),
-        );
+        let reply = raw::call_driver_control(*self, control, command, data, resp_buf);
         self.clear_caller();
-        if cres < 0 {
-            return None;
-        }
-        let size = cres as usize;
-        if rbuf.is_null() {
-            return Some(ControlReply::Nil);
-        }
-        // Port of io.c:4100 (write_port_control_result).
-        let reply = if self.control_flags() & PORT_CONTROL_FLAG_BINARY != 0 {
-            if rbuf == pre {
-                ControlReply::Binary(ControlBytes::from_slice(
-                    &resp_buf[..size.min(resp_buf.len())],
-                ))
-            } else {
-                ControlReply::DriverBinary(binary::take_binary(rbuf.cast()))
-            }
-        } else if rbuf == pre {
-            ControlReply::List(ControlBytes::from_slice(
-                &resp_buf[..size.min(resp_buf.len())],
-            ))
-        } else {
-            let bytes = mem::slice(rbuf.cast::<u8>(), size).to_vec();
-            binary::free(rbuf.cast());
-            ControlReply::List(bytes.into())
-        };
-        Some(reply)
+        reply
     }
 
     /// Port of io.c:4460 (call_driver_call). The caller holds the port lock and runs
     /// the driver callback epilogue. The argument and reply use external term format.
     /// `None` is `badarg`.
-    pub fn call(&self, command: u32, data: &[u8], caller: u64) -> Option<Vec<u8>> {
+    pub fn call(&self, command: u32, data: &[u8], caller: Term) -> Option<Vec<u8>> {
         let call = self.f_driver().call?;
         let mut input = data.to_vec();
         let mut resp_buf = [0u8; 255];

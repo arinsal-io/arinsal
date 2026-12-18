@@ -10,12 +10,31 @@ const SOURCE: &str = r#"
 -export([run/0]).
 
 run() ->
-    {Count0, Words0, _} = erlang:statistics(garbage_collection),
+    Parent = self(),
+    Pid = spawn(fun() -> receive go -> measure(Parent) end end),
+    1 = erlang:trace(Pid, true, [garbage_collection]),
+    Pid ! go,
+    receive {done, Pid, Info0, Info1, Size} ->
+        Ref = erlang:trace_delivered(Pid),
+        {Ends, Words} = trace_ends(Pid, Ref, 0, 0),
+        {Ends, Words, Info0, Info1, Size}
+    end.
+
+measure(Parent) ->
     Info0 = process_info(self(), [heap_size, total_heap_size, garbage_collection]),
     Map = build(0, 100000, #{}),
-    {Count1, Words1, _} = erlang:statistics(garbage_collection),
     Info1 = process_info(self(), [heap_size, total_heap_size, garbage_collection]),
-    {Count0, Words0, Count1, Words1, Info0, Info1, map_size(Map)}.
+    1 = erlang:trace(self(), false, [garbage_collection]),
+    Parent ! {done, self(), Info0, Info1, map_size(Map)}.
+
+%% Only the worker's events contribute, including the end of a failed minor attempt.
+trace_ends(Pid, Ref, Ends, Words) ->
+    receive
+        {trace, Pid, Tag, Info} when Tag =:= gc_minor_end; Tag =:= gc_major_end ->
+            trace_ends(Pid, Ref, Ends + 1, Words + proplists:get_value(wordsize, Info));
+        {trace_delivered, Pid, Ref} ->
+            {Ends, Words}
+    end.
 
 build(N, N, Map) -> Map;
 build(I, N, Map) -> build(I + 1, N, maps:put(I, I + 1, Map)).
@@ -23,7 +42,7 @@ build(I, N, Map) -> build(I + 1, N, maps:put(I, I + 1, Map)).
 
 #[derive(Clone, Copy, Debug)]
 struct Snapshot {
-    collections: i64,
+    collection_ends: i64,
     reclaimed_words: i64,
     heap_before: i64,
     total_before: i64,
@@ -42,25 +61,23 @@ impl Snapshot {
         let OwnedTerm::Tuple(fields) = term else {
             panic!("expected snapshot tuple, got {term:?}");
         };
-        assert_eq!(fields.len(), 7);
-        let heap_before = info_size(&fields[4], "heap_size");
-        let total_before = info_size(&fields[4], "total_heap_size");
-        let heap_after = info_size(&fields[5], "heap_size");
-        let total_after = info_size(&fields[5], "total_heap_size");
-        assert_eq!(integer(&fields[6]), 100_000);
+        assert_eq!(fields.len(), 5);
+        let before = &fields[2];
+        let after = &fields[3];
+        assert_eq!(integer(&fields[4]), 100_000);
         Self {
-            collections: integer(&fields[2]) - integer(&fields[0]),
-            reclaimed_words: integer(&fields[3]) - integer(&fields[1]),
-            heap_before,
-            total_before,
-            minor_gcs_before: info_size(&fields[4], "minor_gcs"),
-            fullsweep_after_before: info_size(&fields[4], "fullsweep_after"),
-            min_heap_size_before: info_size(&fields[4], "min_heap_size"),
-            heap_after,
-            total_after,
-            minor_gcs_after: info_size(&fields[5], "minor_gcs"),
-            fullsweep_after_after: info_size(&fields[5], "fullsweep_after"),
-            min_heap_size_after: info_size(&fields[5], "min_heap_size"),
+            collection_ends: integer(&fields[0]),
+            reclaimed_words: integer(&fields[1]),
+            heap_before: info_size(before, "heap_size"),
+            total_before: info_size(before, "total_heap_size"),
+            minor_gcs_before: info_size(before, "minor_gcs"),
+            fullsweep_after_before: info_size(before, "fullsweep_after"),
+            min_heap_size_before: info_size(before, "min_heap_size"),
+            heap_after: info_size(after, "heap_size"),
+            total_after: info_size(after, "total_heap_size"),
+            minor_gcs_after: info_size(after, "minor_gcs"),
+            fullsweep_after_after: info_size(after, "fullsweep_after"),
+            min_heap_size_after: info_size(after, "min_heap_size"),
         }
     }
 }
@@ -110,7 +127,7 @@ fn call_arinsal(vm: &mut Vm) -> Snapshot {
 
 fn assert_within_otp_variance(actual: i64, references: &[Snapshot], field: &str) {
     let values = references.iter().map(|snapshot| match field {
-        "collections" => snapshot.collections,
+        "collection_ends" => snapshot.collection_ends,
         "reclaimed_words" => snapshot.reclaimed_words,
         "heap_before" => snapshot.heap_before,
         "total_before" => snapshot.total_before,
@@ -152,7 +169,7 @@ fn map_building_gc_counts_and_heap_sizes_match_otp_variance() {
     crate::common::load_fresh(&mut vm, &beam);
     let actual = call_arinsal(&mut vm);
     for field in [
-        "collections",
+        "collection_ends",
         "reclaimed_words",
         "heap_before",
         "total_before",
@@ -166,7 +183,7 @@ fn map_building_gc_counts_and_heap_sizes_match_otp_variance() {
         "min_heap_size_after",
     ] {
         let value = match field {
-            "collections" => actual.collections,
+            "collection_ends" => actual.collection_ends,
             "reclaimed_words" => actual.reclaimed_words,
             "heap_before" => actual.heap_before,
             "total_before" => actual.total_before,

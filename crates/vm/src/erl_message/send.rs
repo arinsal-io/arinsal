@@ -78,8 +78,8 @@ impl crate::CP<'_> {
             &mut receiver_locks,
             words + token_words,
         );
-        let (message, token) =
-            hp.copy_message(&mut mp, value, words, token, token_words, &literals);
+        let (message, [token]) =
+            hp.copy_message(&mut mp, value, words, [(token, token_words)], &literals);
         mp.message_words_mut().set_token(token);
         crate::erts_queue_proc_message(
             self.process(),

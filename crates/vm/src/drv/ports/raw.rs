@@ -618,6 +618,8 @@ macro_rules! port_locked_fields {
 
 port_locked_fields! {
     locked_linebuf => linebuf: Option<crate::drv::linebuf::LineBufPtr>;
+    locked_caller => caller: arinsal_term::Term;
+    locked_reds => reds: i32;
     locked_async_open_port => async_open_port: *mut crate::drv::AsyncOpenPort;
     locked_taskq_local => sched.local: crate::drv::port_task::PortTaskLocal;
     locked_suspended => suspended: crate::drv::port_task::SuspendedProcs;
@@ -634,7 +636,6 @@ port_fields! {
     f_xports => xports: XPorts;
     f_run_queue => run_queue: crate::drv::ports::PortRunQueue;
     f_connected => connected: std::sync::atomic::AtomicU64;
-    f_caller => caller: std::sync::atomic::AtomicU64;
     f_data => data: crate::port::PortDataCell;
     f_bytes_in => bytes_in: std::sync::atomic::AtomicU64;
     f_bytes_out => bytes_out: std::sync::atomic::AtomicU64;
@@ -644,7 +645,6 @@ port_fields! {
     f_control_flags => control_flags: std::sync::atomic::AtomicI32;
     f_pdl => pdl: std::sync::atomic::AtomicUsize;
     f_psd => psd: std::sync::atomic::AtomicPtr<crate::drv::ErtsPrtSD>;
-    f_reds => reds: std::sync::atomic::AtomicI32;
 }
 
 impl Port {

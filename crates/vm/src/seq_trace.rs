@@ -196,22 +196,19 @@ fn on_receive(p: &mut crate::CP<'_>, token: Term, message: Term) {
 /// Emit the sequential trace send event for an exit signal prepared by `send_gen_exit_signal`,
 /// taking the receiver's MSGQ lock and checking `!ERTS_PROC_IS_EXITING(rp)`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1844-1872 (do_seq_trace_output), OTP-29.1.1.
-pub(crate) fn do_seq_trace_output(
-    c_p: &Process,
-    to_pid: Pid,
-    to: Term,
-    token: Term,
-    message: Term,
-) {
-    crate::erts_proc_sched_data_ref(c_p, |esdp| {
-        crate::erts_proc_lookup_raw(esdp, to_pid, |rp| {
-            let rp = rp.proc_ref();
-            let _msgq = rp.lock_msgq();
-            if !rp.proc_state().read_nob().intersects(crate::psflg::EXITING) {
-                seq_trace_output(token, message, SEND, to, rp);
-            }
-        });
-    });
+pub(crate) fn do_seq_trace_output(to_pid: Pid, to: Term, token: Term, message: Term) {
+    let output = |rp: &crate::ProcRef| {
+        let _msgq = rp.lock_msgq();
+        if !rp.proc_state().read_nob().intersects(crate::psflg::EXITING) {
+            seq_trace_output(token, message, SEND, to, rp);
+        }
+    };
+    let is_normal_sched = crate::erts_get_scheduler_data(|esdp| esdp.as_normal().is_some());
+    if is_normal_sched == Some(true) {
+        crate::erts_proc_lookup_raw(to_pid, |rp| output(rp.proc_ref()));
+    } else if let Some(rp) = crate::erl_process::erts_proc_lookup_raw_inc_refc(to_pid) {
+        output(&rp);
+    }
 }
 
 /// The parent's side of a spawn with a token: bump the parent's serial and copy its token to

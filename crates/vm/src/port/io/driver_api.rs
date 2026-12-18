@@ -355,15 +355,12 @@ impl Port {
 
     /// The pid word of the connected process (`driver_connected`).
     pub(crate) fn connected_word(&self) -> usize {
-        termspec::mk_pid(self.connected())
+        self.connected().word() as usize
     }
 
     /// The pid word of the caller (`driver_caller`), NIL outside a callback.
     pub(crate) fn caller_word(&self) -> usize {
-        match self.caller_data() {
-            Some(data) => termspec::mk_pid(data),
-            None => termspec::NIL,
-        }
+        self.caller().word() as usize
     }
 
     /// Port of io.c:6265/6301 (driver_output_term, driver_send_term): `-1`

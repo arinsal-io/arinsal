@@ -3,16 +3,14 @@
 //! Port of `BIG_V`, `BIG_SIGN`, `BIG_SIZE`, `BIG_DIGIT`, and the digit routines in
 //! `erts/emulator/beam/big.h`, `big.c`, and the integer conversions in `utils.c`, OTP-29.1.1.
 
-use super::{ArithError, ArithResult};
+use super::{ArithError, ArithResult, NEG_BIG, POS_BIG};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::raw::with_bignum_digits;
-use arinsal_term::{HeapAlloc, MAX_SMALL, Term, TermBuilder};
+use arinsal_term::{HeapAlloc, MAX_SMALL, ProcessHeap, Term, TermBuilder, exc};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
-const BIG_ARITY_MAX: usize = 65_535;
-const POS_BIG: u64 = 0x08;
-const NEG_BIG: u64 = 0x0c;
+pub(crate) const BIG_ARITY_MAX: usize = 65_535;
 const FLOAT: u64 = 0x18;
 const TAG_BOXED: u64 = 2;
 const TAG_IMMED1: u64 = 3;
@@ -53,11 +51,20 @@ struct Output {
 }
 
 impl Output {
+    // Port of erts/emulator/beam/erl_vm.h:219-224 (HeapFragOnlyAlloc), OTP-29.1.1.
+    fn allocate_fragment(p: &mut ProcessHeap, capacity: usize) -> Self {
+        let header = heap_frag_only_alloc(p, capacity + 1);
+        Self {
+            header,
+            digits: header.wrapping_add(1),
+            capacity,
+        }
+    }
+
     fn allocate<H: HeapAlloc + ?Sized>(heap: &mut H, capacity: usize) -> Result<Self, ArithError> {
         let capacity = capacity.max(1);
         let words = capacity.checked_add(1).ok_or(ArithError::SystemLimit)?;
-        // I_lshift reserves one possible carry digit past BIG_ARITY_MAX; big_norm
-        // rejects only if that digit is actually nonzero.
+        // Leave space for a carry digit before big_norm checks the normalized arity.
         if capacity > BIG_ARITY_MAX + 1 {
             return Err(ArithError::SystemLimit);
         }
@@ -704,14 +711,155 @@ pub(super) fn plus_minus<H: HeapAlloc + ?Sized>(
     output.finish(heap, size.0, size.1)
 }
 
+// Port of erts/emulator/beam/erl_arith.c:358-501 (erts_mixed_plus), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn mixed_plus(x: Term, y: Term, heap: &mut ProcessHeap) -> Term {
+    'badarith: {
+        let (a, b) = match x.tagged_word() & 3 {
+            TAG_IMMED1 => {
+                let Some(a) = x.as_small() else {
+                    break 'badarith;
+                };
+                match y.tagged_word() & 3 {
+                    TAG_IMMED1 => {
+                        let Some(b) = y.as_small() else {
+                            break 'badarith;
+                        };
+                        let sum = a + b;
+                        if let Some(small) = Term::small(sum) {
+                            return small;
+                        }
+                        let hp = heap_frag_only_alloc(heap, 2);
+                        let [header, digit] = small_to_big(sum);
+                        write(hp, 0, header);
+                        write(hp, 1, digit);
+                        return make_boxed(hp);
+                    }
+                    TAG_BOXED => {
+                        let y_ptr = boxed_val(y);
+                        match read(y_ptr, 0) & 63 {
+                            POS_BIG | NEG_BIG => {
+                                if a == 0 {
+                                    return y;
+                                }
+                                let small = small_to_big(a);
+                                return mixed_big_plus(small.as_ptr(), y_ptr, heap);
+                            }
+                            FLOAT => (a as f64, get_double(y_ptr)),
+                            _ => break 'badarith,
+                        }
+                    }
+                    _ => break 'badarith,
+                }
+            }
+            TAG_BOXED => {
+                let x_ptr = boxed_val(x);
+                match read(x_ptr, 0) & 63 {
+                    POS_BIG | NEG_BIG => match y.tagged_word() & 3 {
+                        TAG_IMMED1 => {
+                            let Some(b) = y.as_small() else {
+                                break 'badarith;
+                            };
+                            if b == 0 {
+                                return x;
+                            }
+                            let small = small_to_big(b);
+                            return mixed_big_plus(x_ptr, small.as_ptr(), heap);
+                        }
+                        TAG_BOXED => {
+                            let y_ptr = boxed_val(y);
+                            match read(y_ptr, 0) & 63 {
+                                POS_BIG | NEG_BIG => return mixed_big_plus(x_ptr, y_ptr, heap),
+                                FLOAT => {
+                                    let Some(a) = to_double(x) else {
+                                        break 'badarith;
+                                    };
+                                    (a, get_double(y_ptr))
+                                }
+                                _ => break 'badarith,
+                            }
+                        }
+                        _ => break 'badarith,
+                    },
+                    FLOAT => match y.tagged_word() & 3 {
+                        TAG_IMMED1 => {
+                            let Some(b) = y.as_small() else {
+                                break 'badarith;
+                            };
+                            (get_double(x_ptr), b as f64)
+                        }
+                        TAG_BOXED => {
+                            let y_ptr = boxed_val(y);
+                            match read(y_ptr, 0) & 63 {
+                                POS_BIG | NEG_BIG => {
+                                    let a = get_double(x_ptr);
+                                    let Some(b) = to_double(y) else {
+                                        break 'badarith;
+                                    };
+                                    (a, b)
+                                }
+                                FLOAT => (get_double(x_ptr), get_double(y_ptr)),
+                                _ => break 'badarith,
+                            }
+                        }
+                        _ => break 'badarith,
+                    },
+                    _ => break 'badarith,
+                }
+            }
+            _ => break 'badarith,
+        };
+        let sum = a + b;
+        if sum.is_finite() {
+            return put_double(heap, sum);
+        }
+    }
+    heap.abi.exc.freason = exc::EXC_BADARITH;
+    Term::NON_VALUE
+}
+
+// Port of erts/emulator/beam/erl_arith.c:432-445 (do_big) and big.c:3768 (big_plus),
+// OTP-29.1.1.
+fn mixed_big_plus(x: *const u64, y: *const u64, heap: &mut ProcessHeap) -> Term {
+    let x_header = read(x, 0);
+    let y_header = read(y, 0);
+    let x = Digits {
+        ptr: x.wrapping_add(1),
+        len: (x_header >> 6) as usize,
+    };
+    let y = Digits {
+        ptr: y.wrapping_add(1),
+        len: (y_header >> 6) as usize,
+    };
+    let mut output = Output::allocate_fragment(heap, x.len.max(y.len) + 1);
+    let (size, negative) = b_plus_minus_raw(
+        x,
+        x_header & 63 == NEG_BIG,
+        y,
+        y_header & 63 == NEG_BIG,
+        &mut output,
+    );
+    let result = if size == 0 {
+        Ok(Term::make_small(0))
+    } else {
+        big_norm(output.header, size, negative)
+    };
+    let words = output.capacity + 1;
+    maybe_shrink(heap, output.header, result, words);
+    crate::bump_reds_linear(heap, words);
+    match result {
+        Ok(term) => term,
+        Err(_) => {
+            heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
+            Term::NON_VALUE
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_arith.c:716-918 (erts_mixed_times), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn mixed_times<H: HeapAlloc + ?Sized>(
-    x: Term,
-    y: Term,
-    heap: &mut H,
-) -> (ArithResult, u32) {
-    const BADARITH: (ArithResult, u32) = (Err(ArithError::Badarith), 0);
+pub(crate) fn mixed_times(x: Term, y: Term, heap: &mut ProcessHeap) -> ArithResult {
+    const BADARITH: ArithResult = Err(ArithError::Badarith);
     match x.tagged_word() & 3 {
         TAG_IMMED1 => {
             let Some(a) = x.as_small() else {
@@ -729,7 +877,7 @@ pub(crate) fn mixed_times<H: HeapAlloc + ?Sized>(
                         (_, 1) => x,
                         _ => small_times(a, b, heap),
                     };
-                    (Ok(result), 0)
+                    Ok(result)
                 }
                 TAG_BOXED => {
                     let y_ptr = boxed_val(y);
@@ -737,10 +885,10 @@ pub(crate) fn mixed_times<H: HeapAlloc + ?Sized>(
                     match header & 63 {
                         POS_BIG | NEG_BIG => {
                             if a == 0 {
-                                return (Ok(x), 0);
+                                return Ok(x);
                             }
                             if a == 1 {
-                                return (Ok(y), 0);
+                                return Ok(y);
                             }
                             let small = small_to_big(a);
                             let y_size = (header >> 6) as usize;
@@ -763,10 +911,10 @@ pub(crate) fn mixed_times<H: HeapAlloc + ?Sized>(
                             return BADARITH;
                         };
                         if b == 0 {
-                            return (Ok(y), 0);
+                            return Ok(y);
                         }
                         if b == 1 {
-                            return (Ok(x), 0);
+                            return Ok(x);
                         }
                         let small = small_to_big(b);
                         let x_size = (x_header >> 6) as usize;
@@ -839,7 +987,7 @@ fn make_boxed(header: *mut u64) -> Term {
 
 // Port of erts/emulator/beam/erl_vm.h (HeapFragOnlyAlloc), OTP-29.1.1.
 #[inline(always)]
-fn times_heap_fragment<H: HeapAlloc + ?Sized>(heap: &mut H, words: usize) -> *mut u64 {
+fn heap_frag_only_alloc(heap: &mut ProcessHeap, words: usize) -> *mut u64 {
     heap.alloc_fragment_only(words)
         .unwrap_or_else(|| erts_alloc_enomem(ErtsAlcType::HEAP_FRAG, words * size_of::<u64>()))
 }
@@ -852,17 +1000,25 @@ fn small_to_big(value: i64) -> [u64; 2] {
 
 // Port of erts/emulator/beam/erl_arith.c:835-860 (do_big and maybe_shrink), OTP-29.1.1.
 #[inline(always)]
-fn mixed_big_times<H: HeapAlloc + ?Sized>(
+fn mixed_big_times(
     x: *const u64,
     y: *const u64,
     digits: usize,
     x_size: usize,
     y_size: usize,
-    heap: &mut H,
-) -> (ArithResult, u32) {
+    heap: &mut ProcessHeap,
+) -> ArithResult {
     let words = digits + 1;
-    let result_start = times_heap_fragment(heap, words);
+    let result_start = heap_frag_only_alloc(heap, words);
     let result = big_times(x, y, result_start);
+    maybe_shrink(heap, result_start, result, words);
+    crate::bump_reds_quadratic(heap, x_size, y_size);
+    result
+}
+
+// Port of erts/emulator/beam/erl_arith.c:44-54 (maybe_shrink), OTP-29.1.1.
+#[inline(always)]
+fn maybe_shrink(heap: &mut ProcessHeap, result_start: *mut u64, result: ArithResult, words: usize) {
     let used = match result {
         Ok(term) if !term.is_immed() => (read(result_start, 0) >> 6) as usize + 1,
         _ => 0,
@@ -870,13 +1026,11 @@ fn mixed_big_times<H: HeapAlloc + ?Sized>(
     if used < words {
         heap.shrink_fragment_tail(result_start, words, used);
     }
-    let charge = crate::mul_reduction_charge_words(x_size, y_size);
-    (result, charge)
 }
 
 // Port of erts/emulator/beam/big.c:3794-3820 (small_times), and
 // erts/emulator/beam/erl_arith.c:747-772 (copy a boxed product), OTP-29.1.1.
-fn small_times<H: HeapAlloc + ?Sized>(x: i64, y: i64, heap: &mut H) -> Term {
+fn small_times(x: i64, y: i64, heap: &mut ProcessHeap) -> Term {
     let negative = (x < 0) != (y < 0);
     let product = x.unsigned_abs() as u128 * y.unsigned_abs() as u128;
     let low = product as u64;
@@ -889,7 +1043,7 @@ fn small_times<H: HeapAlloc + ?Sized>(x: i64, y: i64, heap: &mut H) -> Term {
     let size = if high == 0 { 1 } else { 2 };
     let tag = if negative { NEG_BIG } else { POS_BIG };
     let stack_result = [(size as u64) << 6 | tag, low, high];
-    let result = times_heap_fragment(heap, size + 1);
+    let result = heap_frag_only_alloc(heap, size + 1);
     for (index, &word) in stack_result[..size + 1].iter().enumerate() {
         write(result, index, word);
     }
@@ -962,30 +1116,32 @@ fn get_double(ptr: *const u64) -> f64 {
 }
 
 // Port of erts/emulator/beam/erl_arith.c:896-903 (do_float), OTP-29.1.1.
-fn times_float<H: HeapAlloc + ?Sized>(a: f64, b: f64, heap: &mut H) -> (ArithResult, u32) {
+fn times_float(a: f64, b: f64, heap: &mut ProcessHeap) -> ArithResult {
     let product = a * b;
     if !product.is_finite() {
-        return (Err(ArithError::Badarith), 0);
+        return Err(ArithError::Badarith);
     }
-    let result = times_heap_fragment(heap, 2);
+    Ok(put_double(heap, product))
+}
+
+// Port of erts/emulator/beam/erl_arith.c (HeapFragOnlyAlloc) and
+// erl_term.h:506 (PUT_DOUBLE), OTP-29.1.1.
+#[inline(always)]
+fn put_double(heap: &mut ProcessHeap, value: f64) -> Term {
+    let result = heap_frag_only_alloc(heap, 2);
     write(result, 0, (1 << 6) | FLOAT);
-    write(result, 1, product.to_bits());
-    (Ok(make_boxed(result)), 0)
+    write(result, 1, value.to_bits());
+    make_boxed(result)
 }
 
 // Port of erts/emulator/beam/big.c (big_mul_add), OTP-29.1.1.
-pub(super) fn mul_add<H: HeapAlloc + ?Sized>(
-    x: Term,
-    y: Term,
-    z: Term,
-    heap: &mut H,
-) -> ArithResult {
+pub(super) fn mul_add(x: Term, y: Term, z: Term, heap: &mut ProcessHeap) -> ArithResult {
     let (Some(xlen), Some(ylen), Some(zlen)) = (integer_size(x), integer_size(y), integer_size(z))
     else {
         return Err(ArithError::Badarith);
     };
-    let product_len = xlen.checked_add(ylen).ok_or(ArithError::SystemLimit)?;
-    let mut output = Output::allocate(heap, product_len.max(zlen).saturating_add(1))?;
+    let product_len = xlen + ylen;
+    let mut output = Output::allocate_fragment(heap, product_len.max(zlen) + 1);
     // The fused kernel stores the product into the result digits, then applies B_plus_minus.
     let result = with_triple(x, y, z, |xd, xs, yd, ys, zd, zs| {
         let product = multiply_digits(
@@ -1010,7 +1166,9 @@ pub(super) fn mul_add<H: HeapAlloc + ?Sized>(
         output.discard(heap);
         return Err(ArithError::Badarith);
     };
-    output.finish(heap, size, negative)
+    let result = output.finish(heap, size, negative);
+    crate::bump_reds_quadratic(heap, xlen, ylen);
+    result
 }
 
 fn with_triple<R>(
@@ -1045,6 +1203,23 @@ fn b_plus_minus_raw(
     }
 }
 
+// Port of erts/emulator/beam/erl_arith.c:542-550 (boxed unary minus), OTP-29.1.1.
+pub(crate) fn unary_minus(x: Term, size: usize, p: &mut ProcessHeap) -> ArithResult {
+    let mut output = Output::allocate_fragment(p, size);
+    let zero = [0];
+    let (size, negative) = with_integer(x, |digits, negative| {
+        b_plus_minus_raw(
+            Digits::from_slice(&zero),
+            false,
+            Digits::from_slice(digits),
+            !negative,
+            &mut output,
+        )
+    })
+    .expect("erts_unary_minus passes a bignum");
+    output.finish(p, size, negative)
+}
+
 // Port of erts/emulator/beam/big.c (big_plus_small), OTP-29.1.1.
 pub(super) fn plus_small<H: HeapAlloc + ?Sized>(x: Term, small: u64, heap: &mut H) -> ArithResult {
     let Some(len) = integer_size(x) else {
@@ -1065,100 +1240,49 @@ pub(super) fn plus_small<H: HeapAlloc + ?Sized>(x: Term, small: u64, heap: &mut 
     output.finish(heap, size, negative)
 }
 
-// Port of erts/emulator/beam/big.c (big_lshift), OTP-29.1.1.
-pub(super) fn lshift<H: HeapAlloc + ?Sized>(x: Term, shift: i64, heap: &mut H) -> ArithResult {
-    let Some(len) = integer_size(x) else {
-        return Err(ArithError::Badarith);
-    };
-    if shift == 0 {
-        return Ok(x);
-    }
-    let left = shift > 0;
-    let amount = shift.unsigned_abs() as usize;
-    let words = amount / 64;
-    let bits = amount % 64;
-    let capacity = if left {
-        len.checked_add(words).and_then(|n| n.checked_add(1))
+// Port of erts/emulator/beam/big.c:3998 (big_lshift) and erl_arith.c:267-269, OTP-29.1.1.
+pub(crate) fn lshift(x: Term, shift: i64, need: usize, p: &mut ProcessHeap) -> ArithResult {
+    let tmp_big;
+    let x = if let Some(small) = x.as_small() {
+        tmp_big = small_to_big(small);
+        tmp_big.as_ptr()
     } else {
-        Some(len)
-    }
-    .ok_or(ArithError::SystemLimit)?;
-    let mut output = Output::allocate(heap, capacity)?;
-    let result = with_integer(x, |digits, sign| {
-        if len == 1 && digits[0] == 0 {
-            output.write(0, 0);
-            return (1, sign);
-        }
-        if left {
-            for i in 0..words {
-                output.write(i, 0);
-            }
-            let mut carry = 0;
-            for (i, digit) in digits.iter().copied().enumerate() {
-                output.write(
-                    words + i,
-                    if bits == 0 {
-                        digit
-                    } else {
-                        (digit << bits) | carry
-                    },
-                );
-                carry = if bits == 0 { 0 } else { digit >> (64 - bits) };
-            }
-            let size = words + len + usize::from(carry != 0);
-            if carry != 0 {
-                output.write(words + len, carry);
-            }
-            (size, sign)
-        } else {
-            if len <= words {
-                output.write(0, u64::from(sign));
-                return (1, sign);
-            }
-            let mut add_one = sign && digits[..words].iter().any(|digit| *digit != 0);
-            let remain = len - words;
-            let mut carry = 0;
-            for index in (0..remain).rev() {
-                let digit = digits[words + index];
-                let value = if bits == 0 {
-                    digit
-                } else {
-                    (digit >> bits) | carry
-                };
-                output.write(index, value);
-                carry = if bits == 0 { 0 } else { digit << (64 - bits) };
-            }
-            add_one |= sign && carry != 0;
-            let mut size = remain;
-            if size > 1 && output.read(size - 1) == 0 {
-                size -= 1;
-            }
-            if add_one {
-                size = add_one_in_place(&mut output, size);
-            }
-            (size, sign)
-        }
-    });
-    let Some((size, negative)) = result else {
-        output.discard(heap);
-        return Err(ArithError::Badarith);
+        boxed_val(x)
     };
-    output.finish(heap, size, negative)
+    let result_start = heap_frag_only_alloc(p, need);
+    let header = read(x, 0);
+    let negative = header & 63 == NEG_BIG;
+    let size = i_lshift_ptr(
+        x.wrapping_add(1),
+        (header >> 6) as usize,
+        shift,
+        negative,
+        result_start.wrapping_add(1),
+    );
+    let result = big_norm(result_start, size, negative);
+    let used = match result {
+        Ok(term) if !term.is_immed() => (read(result_start, 0) >> 6) as usize + 1,
+        _ => 0,
+    };
+    if used < need {
+        p.shrink_fragment_tail(result_start, need, used);
+    }
+    result
 }
 
 // Port of erts/emulator/beam/big.c (D_add), OTP-29.1.1.
-fn add_one_in_place(output: &mut Output, mut size: usize) -> usize {
+fn add_one_in_place(output: *mut u64, mut size: usize) -> usize {
     let mut carry = 1_u64;
     for index in 0..size {
-        let (sum, next) = output.read(index).overflowing_add(carry);
-        output.write(index, sum);
+        let (sum, next) = read(output, index).overflowing_add(carry);
+        write(output, index, sum);
         carry = u64::from(next);
         if carry == 0 {
             return size;
         }
     }
     if carry != 0 {
-        output.write(size, carry);
+        write(output, size, carry);
         size += 1;
     }
     size
@@ -1192,7 +1316,7 @@ fn i_btrail(output: &mut Output, mut size: usize, negative: bool) -> usize {
         for index in 0..size - 1 {
             output.write(index, !output.read(index));
         }
-        add_one_in_place(output, size)
+        add_one_in_place(output.digits, size)
     } else {
         while size > 1 && output.read(size - 1) == 0 {
             size -= 1;
@@ -1361,18 +1485,13 @@ fn i_bxor(x: &[u64], x_negative: bool, y: &[u64], y_negative: bool, out: &mut Ou
 }
 
 // Port of erts/emulator/beam/big.c (big_band / big_bor / big_bxor), OTP-29.1.1.
-pub(super) fn bitwise<H: HeapAlloc + ?Sized>(
-    x: Term,
-    y: Term,
-    op: BitOp,
-    heap: &mut H,
-) -> ArithResult {
+pub(super) fn bitwise(x: Term, y: Term, op: BitOp, heap: &mut ProcessHeap) -> ArithResult {
     let (Some(xlen), Some(ylen)) = (integer_size(x), integer_size(y)) else {
         return Err(ArithError::Badarith);
     };
     let (long, short) = if xlen >= ylen { (x, y) } else { (y, x) };
-    let long_len = integer_size(long).unwrap();
-    let mut out = Output::allocate(heap, long_len.saturating_add(1))?;
+    let capacity = xlen.max(ylen) + 1;
+    let mut out = Output::allocate_fragment(heap, capacity);
     let result = with_pair(long, short, |xd, xs, yd, ys| {
         let size = match op {
             BitOp::And => i_band(xd, xs, yd, ys, &mut out),
@@ -1392,7 +1511,9 @@ pub(super) fn bitwise<H: HeapAlloc + ?Sized>(
         out.discard(heap);
         return Err(ArithError::Badarith);
     };
-    out.finish(heap, size, negative)
+    let result = out.finish(heap, size, negative);
+    crate::bump_reds_linear(heap, capacity + 1);
+    result
 }
 
 const BZ_DIV_THRESHOLD: usize = 8;
@@ -1659,7 +1780,7 @@ fn i_div(
 }
 
 // Port of erts/emulator/beam/big.c (I_lshift), OTP-29.1.1.
-fn i_lshift_ptr(x: *const u64, xl: usize, shift: isize, result: *mut u64) -> usize {
+fn i_lshift_ptr(x: *const u64, xl: usize, shift: i64, negative: bool, result: *mut u64) -> usize {
     if shift == 0 {
         for i in 0..xl {
             write(result, i, read(x, i));
@@ -1670,7 +1791,7 @@ fn i_lshift_ptr(x: *const u64, xl: usize, shift: isize, result: *mut u64) -> usi
         write(result, 0, 0);
         return 1;
     }
-    let amount = shift.unsigned_abs();
+    let amount = shift.unsigned_abs() as usize;
     let whole = amount / 64;
     let part = amount % 64;
     if shift > 0 {
@@ -1698,9 +1819,10 @@ fn i_lshift_ptr(x: *const u64, xl: usize, shift: isize, result: *mut u64) -> usi
             xl + whole + 1
         }
     } else if xl <= whole {
-        write(result, 0, 0);
+        write(result, 0, u64::from(negative));
         1
     } else {
+        let mut add_one = negative && (0..whole).any(|i| read(x, i) != 0);
         let len = xl - whole;
         let mut carry = 0;
         for i in (0..len).rev() {
@@ -1716,9 +1838,17 @@ fn i_lshift_ptr(x: *const u64, xl: usize, shift: isize, result: *mut u64) -> usi
             );
             carry = if part == 0 { 0 } else { digit << (64 - part) };
         }
+        add_one |= negative && carry != 0;
         let mut size = len;
-        while size > 1 && read(result, size - 1) == 0 {
+        if read(result, size - 1) == 0 {
+            if size == 1 {
+                write(result, 0, u64::from(negative));
+                return 1;
+            }
             size -= 1;
+        }
+        if add_one {
+            size = add_one_in_place(result, size);
         }
         size
     }
@@ -1903,7 +2033,7 @@ fn i_div_bz(
     let shift_total = (n - yl) * 64 + shift;
     let mut ynorm = TmpBuf::filled(n + 2, 0_u64);
     let ynorm_ptr = ynorm.as_mut_ptr();
-    let ysize = i_lshift_ptr(y, yl, shift_total as isize, ynorm_ptr).min(n);
+    let ysize = i_lshift_ptr(y, yl, shift_total as i64, false, ynorm_ptr).min(n);
     for i in ysize..n {
         write(ynorm_ptr, i, 0);
     }
@@ -1912,7 +2042,7 @@ fn i_div_bz(
     let capacity = (k + 1) * n + 4;
     let mut xnorm = TmpBuf::filled(capacity, 0_u64);
     let xnorm_ptr = xnorm.as_mut_ptr();
-    i_lshift_ptr(x, xl, shift_total as isize, xnorm_ptr);
+    i_lshift_ptr(x, xl, shift_total as i64, false, xnorm_ptr);
     let mut qbuf = TmpBuf::filled(k * n + 1, 0_u64);
     let qbuf_ptr = qbuf.as_mut_ptr();
     let mut scratch = TmpBuf::filled(bz_scratch_size_2n_1n(n), 0_u64);
@@ -1946,7 +2076,7 @@ fn i_div_bz(
     for i in 0..qsize {
         write(quotient, i, read(qbuf_ptr, i));
     }
-    let mut rsize = i_lshift_ptr(rem_slot, n, -(shift_total as isize), remainder);
+    let mut rsize = i_lshift_ptr(rem_slot, n, -(shift_total as i64), false, remainder);
     while rsize > 1 && read(remainder, rsize - 1) == 0 {
         rsize -= 1;
     }
@@ -1971,22 +2101,25 @@ fn i_div_dispatch(
     }
 }
 
-// Port of erts/emulator/beam/big.c (big_div_rem), OTP-29.1.1.
-pub(super) fn div_rem<H: HeapAlloc + ?Sized>(
+// Port of erts/emulator/beam/erl_arith.c:1172 (erts_int_div_rem) and big.c (big_div_rem), OTP-29.1.1.
+pub(super) fn div_rem(
     x: Term,
     y: Term,
-    heap: &mut H,
+    heap: &mut ProcessHeap,
 ) -> Result<(Term, Term), ArithError> {
     let (Some(xlen), Some(ylen)) = (integer_size(x), integer_size(y)) else {
         return Err(ArithError::Badarith);
     };
-    let ordering = ucompare(x, y).ok_or(ArithError::Badarith)?;
-    if y.as_small() == Some(0)
-        || y.bignum_digit_count()
-            .is_some_and(|_| with_integer(y, |d, _| d.iter().all(|v| *v == 0)).unwrap_or(false))
-    {
+    if y == Term::make_small(0) {
         return Err(ArithError::Badarith);
     }
+    if let Some(value) = x.as_small()
+        && value != arinsal_term::MIN_SMALL
+        && y.is_big()
+    {
+        return Ok((Term::make_small(0), x));
+    }
+    let ordering = ucompare(x, y).ok_or(ArithError::Badarith)?;
     if ordering == Ordering::Less {
         return Ok((Term::small(0).unwrap(), x));
     }
@@ -2008,8 +2141,9 @@ pub(super) fn div_rem<H: HeapAlloc + ?Sized>(
     let rcapacity = xlen;
     let qwords = qcapacity + 1;
     let rwords = rcapacity + 1;
-    let total = qwords.checked_add(rwords).ok_or(ArithError::SystemLimit)?;
-    let start = heap.alloc_halloc(total);
+    let total = qwords + rwords;
+    let start = heap_frag_only_alloc(heap, total);
+    crate::bump_reds_quadratic(heap, qcapacity, ylen);
     // Port of erts_int_div_rem's adjacent BIG_NEED_SIZE reservations and big_div_rem's
     // quotient/remainder output areas. `big_norm` later writes either header in place.
     let rheader = start.wrapping_add(qwords);
@@ -2108,11 +2242,11 @@ fn normalize_div_result(
 }
 
 // Port of erts/emulator/beam/big.c (I_bnot), OTP-29.1.1.
-pub(super) fn bnot<H: HeapAlloc + ?Sized>(x: Term, heap: &mut H) -> ArithResult {
+pub(super) fn bnot(x: Term, heap: &mut ProcessHeap) -> ArithResult {
     let Some(len) = integer_size(x) else {
         return Err(ArithError::Badarith);
     };
-    let mut output = Output::allocate(heap, len.saturating_add(1))?;
+    let mut output = Output::allocate_fragment(heap, len + 1);
     let result = with_integer(x, |digits, negative| {
         // `big_bnot` passes the complemented sign to I_bnot: negative inputs
         // use D_sub, while nonnegative inputs use D_add.
@@ -2127,7 +2261,9 @@ pub(super) fn bnot<H: HeapAlloc + ?Sized>(x: Term, heap: &mut H) -> ArithResult 
         output.discard(heap);
         return Err(ArithError::Badarith);
     };
-    output.finish(heap, size, sign)
+    let result = output.finish(heap, size, sign);
+    crate::bump_reds_linear(heap, len + 2);
+    result
 }
 
 // Port of erts/emulator/beam/big.c (big_comp), OTP-29.1.1.

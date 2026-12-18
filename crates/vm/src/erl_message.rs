@@ -261,35 +261,87 @@ impl MessageHp<'_> {
 }
 
 impl MessageHp<'_> {
-    /// `copy_struct_litopt(message, msize, &hp, ohp, &litarea)` and `copy_struct(stoken,
-    /// seq_trace_size, &hp, ohp)` at `*hpp`: the copied message and token.
-    // Port of erts/emulator/beam/erl_message.c:791-800,857-863 (erts_send_message), OTP-29.1.1.
-    // The copies are code of erts_send_message itself, so this has no frame of its own.
+    /// `copy_struct_litopt(message, msize, &hp, ohp, &litarea)`, then `copy_struct(term, sz,
+    /// &hp, ohp)` of each of `rest` (the token of a send; the alias and token of an
+    /// alternative-action signal) at `*hpp`, which advances past the copies.
+    // Port of erts/emulator/beam/erl_message.c:791-800,857-863 (erts_send_message) and
+    // erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
+    // The copies are code of the sending function itself, so this has no frame of its own.
     #[inline(always)]
-    pub(crate) fn copy_message(
+    pub(crate) fn copy_message<const N: usize>(
         &mut self,
         _mp: &mut MessageNode,
         value: Term,
         words: usize,
-        token: Term,
-        token_words: usize,
+        rest: [(Term, usize); N],
         literals: &arinsal_term::LiteralAreas,
-    ) -> (Term, Term) {
+    ) -> (Term, [Term; N]) {
         match self {
-            Self::OnHeap(on_heap) => {
-                on_heap.copy_message(value, words, token, token_words, literals)
-            }
+            Self::OnHeap(on_heap) => on_heap.copy_message(value, words, rest, literals),
             Self::InMessage(Some(hp)) => {
                 let mut hp = FragmentMut::of_message_hp(*hp);
-                let value = arinsal_term::copy_struct_litopt(value, &mut hp, words, literals);
-                let token = if token_words == 0 {
-                    token
+                let value = if value.is_immed() {
+                    value
                 } else {
-                    arinsal_term::copy_struct(token, &mut hp, token_words)
+                    arinsal_term::copy_struct_litopt(value, &mut hp, words, literals)
                 };
-                (value, token)
+                let rest = rest.map(|(term, words)| {
+                    if term.is_immed() {
+                        term
+                    } else {
+                        arinsal_term::copy_struct(term, &mut hp, words)
+                    }
+                });
+                (value, rest)
             }
-            Self::InMessage(None) => (value, token),
+            Self::InMessage(None) => (value, rest.map(|(term, _)| term)),
+        }
+    }
+}
+
+impl MessageHp<'_> {
+    /// The info tuple of an alternative-action signal at `*hpp`, past the copies: from,
+    /// message, alias iff sent to an alias, token iff non-nil, and the two halves of the heap
+    /// fragment pointer iff in a heap fragment (`hfrag`); arity 2-6.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn altact_info(
+        &mut self,
+        from: Term,
+        msg: Term,
+        alias: Option<Term>,
+        token: Option<Term>,
+        hfrag: Option<usize>,
+    ) -> Term {
+        match self {
+            Self::OnHeap(on_heap) => {
+                debug_assert!(hfrag.is_none(), "ERTS_SIG_Q_TYPE_HEAP has no fragment");
+                on_heap.altact_info(from, msg, alias, token)
+            }
+            Self::InMessage(Some(hp)) => {
+                let ix = 2
+                    + usize::from(alias.is_some())
+                    + usize::from(token.is_some())
+                    + if hfrag.is_some() { 2 } else { 0 };
+                let mut hp = FragmentMut::of_message_hp(*hp);
+                let mut itpl =
+                    arinsal_term::TermBuilder::new(&mut hp).reserve_boxed_words(1 + ix, 0);
+                itpl.write_header(arinsal_term::raw::make_arityval(ix));
+                itpl.write_term(from);
+                itpl.write_term(msg);
+                if let Some(to) = alias {
+                    itpl.write_term(to);
+                }
+                if let Some(token) = token {
+                    itpl.write_term(token);
+                }
+                if let Some(hfrag) = hfrag {
+                    itpl.write_term(Term::make_small((hfrag & 0xffff_ffff) as i64));
+                    itpl.write_term(Term::make_small((hfrag >> 32) as i64));
+                }
+                itpl.finish()
+            }
+            Self::InMessage(None) => unreachable!("an info tuple needs heap words"),
         }
     }
 }

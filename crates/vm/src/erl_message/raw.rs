@@ -27,28 +27,88 @@ impl OnHeap<'_> {
         unsafe { &mut (*self.c_p).heap }
     }
 
-    /// Copy the message and sequential-trace token at the cursor returned by heap allocation.
-    // Port of erts/emulator/beam/erl_message.c:815-821,857-863 (erts_send_message), OTP-29.1.1.
-    // The copies are code of erts_send_message itself, so this has no frame of its own.
+    /// Copy the message, then each of `rest` (the sequential-trace token of a send; the alias
+    /// and token of an alternative-action signal), at the cursor returned by heap allocation,
+    /// advancing it as `copy_struct(..., &hp, ohp)` advances `hp`.
+    // Port of erts/emulator/beam/erl_message.c:815-821,857-863 (erts_send_message) and
+    // erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
+    // The copies are code of the sending function itself, so this has no frame of its own.
     #[inline(always)]
-    pub(crate) fn copy_message(
+    pub(crate) fn copy_message<const N: usize>(
         &mut self,
         value: Term,
         words: usize,
-        token: Term,
-        token_words: usize,
+        rest: [(Term, usize); N],
         literals: &LiteralAreas,
-    ) -> (Term, Term) {
+    ) -> (Term, [Term; N]) {
         let mut hp = self.hp;
         let heap = self.heap();
-        // SAFETY: the caller measured both live terms, and allocation reserved their total
+        // `if (is_not_immed(message)) copy_struct_litopt(...)`; `if (is_immed(stoken)) token =
+        // stoken; else copy_struct(...)`: an immediate is neither sized nor copied.
+        // SAFETY: the caller measured all live terms, and allocation reserved their total
         // size on the receiver's young heap under MAIN.
+        let copied = unsafe {
+            let value = if value.is_immed() {
+                value
+            } else {
+                arinsal_term::raw::copy_struct_litopt_at(value, words, &mut hp, heap, literals)
+            };
+            let rest = rest.map(|(term, words)| {
+                if term.is_immed() {
+                    term
+                } else {
+                    arinsal_term::raw::copy_struct_at(term, words, &mut hp, heap)
+                }
+            });
+            (value, rest)
+        };
+        self.hp = hp;
+        copied
+    }
+
+    /// `HRelease(rp, alloc_end_hp, end_hp)`: give back the words of this `words`-word
+    /// reservation past its first `used`, before anything is written at the cursor.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn hrelease(&mut self, words: usize, used: usize) {
+        let (alloc_end_hp, end_hp) = (self.hp.wrapping_add(words), self.hp.wrapping_add(used));
+        arinsal_term::HeapAlloc::hrelease(self.heap(), alloc_end_hp, end_hp);
+    }
+
+    /// The info tuple of an alternative-action signal at the cursor, past the copies:
+    /// `itpl = hp; itpl[++ix] = from; itpl[++ix] = msg_copy; [to_copy]; [token_copy];
+    /// itpl[0] = make_arityval(ix)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn altact_info(
+        &mut self,
+        from: Term,
+        msg: Term,
+        alias: Option<Term>,
+        token: Option<Term>,
+    ) -> Term {
+        let itpl = self.hp;
+        let mut ix = 0;
+        // SAFETY: the caller reserved `1 + 2 + alias + token` words for the tuple after the
+        // copies at the cursor, on the receiver's young heap under MAIN; nothing reads them
+        // before the signal is queued.
         unsafe {
-            let value =
-                arinsal_term::raw::copy_struct_litopt_at(value, words, &mut hp, heap, literals);
-            let token = arinsal_term::raw::copy_struct_at(token, token_words, &mut hp, heap);
-            (value, token)
+            ix += 1;
+            itpl.add(ix).write(from.word());
+            ix += 1;
+            itpl.add(ix).write(msg.word());
+            if let Some(to) = alias {
+                ix += 1;
+                itpl.add(ix).write(to.word());
+            }
+            if let Some(token) = token {
+                ix += 1;
+                itpl.add(ix).write(token.word());
+            }
+            itpl.write(arinsal_term::raw::make_arityval(ix));
         }
+        self.hp = itpl.wrapping_add(1 + ix);
+        arinsal_term::raw::make_boxed(itpl)
     }
 
     /// Build in the reserved block and release unused words.

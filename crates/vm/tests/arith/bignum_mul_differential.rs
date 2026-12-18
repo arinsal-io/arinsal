@@ -2,7 +2,7 @@ use super::common;
 use arinsal_arith::mul;
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, VecHeap, from_owned, to_owned};
+use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
 use common::{
     add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
     words_sub,
@@ -21,7 +21,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
         for value in [owned_integer(false, &value), owned_integer(true, &value)] {
             let expression = format!("{} * {}", int_string(&value), int_string(&value));
             let expected = reference.eval(&expression).unwrap();
-            let mut heap = VecHeap::new();
+            let mut heap = ProcessHeap::new();
             let operand = from_owned(&value, &mut heap).unwrap();
             let actual = mul(operand, operand, &mut heap).unwrap();
             assert_same_integer(actual, expected, &expression);
@@ -36,7 +36,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
     ] {
         let expression = format!("{left} * {right}");
         let expected = reference.eval(&expression).unwrap();
-        let mut heap = VecHeap::new();
+        let mut heap = ProcessHeap::new();
         let left = Term::small(left).unwrap();
         let right = Term::small(right).unwrap();
         let actual = mul(left, right, &mut heap).unwrap();
@@ -51,7 +51,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
         int_string(&one_digit_right)
     );
     let expected = reference.eval(&expression).unwrap();
-    let mut heap = VecHeap::new();
+    let mut heap = ProcessHeap::new();
     let left = from_owned(&one_digit_left, &mut heap).unwrap();
     let right = from_owned(&one_digit_right, &mut heap).unwrap();
     let actual = mul(left, right, &mut heap).unwrap();
@@ -65,7 +65,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
         int_string(&schoolbook_right)
     );
     let expected = reference.eval(&expression).unwrap();
-    let mut heap = VecHeap::new();
+    let mut heap = ProcessHeap::new();
     let left = from_owned(&schoolbook_left, &mut heap).unwrap();
     let right = from_owned(&schoolbook_right, &mut heap).unwrap();
     let actual = mul(left, right, &mut heap).unwrap();
@@ -76,7 +76,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
     let other = owned_integer(false, &other_words);
     let expression = format!("{} * (-{})", int_string(&value), int_string(&other));
     let expected = reference.eval(&expression).unwrap();
-    let mut heap = VecHeap::new();
+    let mut heap = ProcessHeap::new();
     let left = from_owned(&value, &mut heap).unwrap();
     let right = from_owned(&owned_integer(true, &other_words), &mut heap).unwrap();
     let actual = mul(left, right, &mut heap).unwrap();
@@ -87,7 +87,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
     for small in [-3, -1, 0, 1, 2] {
         let expression = format!("{large_text} * {small}");
         let expected = reference.eval(&expression).unwrap();
-        let mut heap = VecHeap::new();
+        let mut heap = ProcessHeap::new();
         let big = from_owned(&large, &mut heap).unwrap();
         let small = Term::small(small).unwrap();
         let actual = mul(big, small, &mut heap).unwrap();
@@ -97,7 +97,7 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
     for (left, right) in [(1, 1), (0, i64::MIN), (i64::MIN, -1), (i64::MAX, i64::MAX)] {
         let expression = format!("{left} * {right}");
         let expected = reference.eval(&expression).unwrap();
-        let mut heap = VecHeap::new();
+        let mut heap = ProcessHeap::new();
         let left = from_owned(&from_signed_i128(i128::from(left)), &mut heap).unwrap();
         let right = from_owned(&from_signed_i128(i128::from(right)), &mut heap).unwrap();
         let actual = mul(left, right, &mut heap).unwrap();

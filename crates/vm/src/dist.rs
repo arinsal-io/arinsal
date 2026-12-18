@@ -879,7 +879,7 @@ pub(crate) fn ctl_is_this_node(term: Term) -> bool {
 /// no local process.
 // Port of erts/emulator/beam/erl_bif_unique.h (erts_get_pid_of_ref), OTP-29.1.1.
 fn ctl_alias_pid(term: Term) -> Option<Pid> {
-    term.local_pid_ref_pid_data().map(Pid::from_data)
+    term.local_pid_ref_pid().map(Pid::from_internal)
 }
 
 /// `term_to_Uint64(term, &value)`.
@@ -3182,7 +3182,7 @@ pub(crate) fn notify_dist_data(c_p: Option<&crate::CP<'_>>, pid: Pid) {
                 c_p.with_proc_ref(|rp| queue(esdp, rp, crate::ERTS_PROC_LOCK_MAIN));
             }
             _ => {
-                crate::erl_process::erts_proc_lookup(esdp, pid, |rp| {
+                crate::erl_process::erts_proc_lookup(pid, |rp| {
                     queue(esdp, rp.proc_ref(), 0);
                 });
             }

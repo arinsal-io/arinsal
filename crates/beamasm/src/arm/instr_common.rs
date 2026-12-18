@@ -112,20 +112,16 @@ impl BeamModuleAssembler {
     }
 
     /// Loads `erts_this_node->sysname`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_node), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:701-705, OTP-29.1.1.
     pub fn emit_node(&mut self, dst: ArgRegister) {
-        let dst: ArgVal = dst.into();
-        let this_node = arinsal_term::erts_this_node_addr();
+        self.code
+            .ldr_literal(TMP1, arinsal_term::erts_this_node_addr() as u64);
+        let dst = self.pair_destination(dst.into(), SUPER_TMP);
         self.code.emit(|e| {
-            e.mov_const(Gpr::x(8), this_node as u64)?;
-            e.ldr_uoff(Gpr::x(8), Gpr::x(8), 0)?;
-            e.ldr_uoff(
-                Gpr::x(8),
-                Gpr::x(8),
-                arinsal_term::ERL_NODE_SYSNAME_OFFSET as u32,
-            )
+            e.ldr_uoff(TMP1, TMP1, 0)?;
+            e.ldr_uoff(dst.reg, TMP1, arinsal_term::ERL_NODE_SYSNAME_OFFSET as u32)
         });
-        self.store_register(dst, Gpr::x(8))
+        self.flush_var(dst)
     }
     /// Records line metadata, loads the live count into `TMP1`, and aligns the next
     /// line-breakpoint trampoline so its branch can be rewritten atomically.
@@ -715,22 +711,20 @@ impl BeamModuleAssembler {
         self.source_reg_into(src, tmp)
     }
 
-    /// Loads an immediate term the way `load_source` does: a value that fits 32 bits (signed or
-    /// unsigned) is a `mov`, anything else is an `ldr` from the literal pool. The register cache
-    /// survives except for `dst`.
+    /// Loads an unsigned term word with `mov` if it fits 32 bits, otherwise from the literal pool.
+    /// The register cache survives except for `dst`.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1498-1553 (load_source for literals,
     // immediates and words), OTP-29.1.1.
     pub(super) fn mov_value(&mut self, dst: Gpr, value: u64) {
-        let fits = i32::try_from(value as i64).is_ok() || u32::try_from(value).is_ok();
-        if !fits {
-            self.preserve_cache(&[dst], |this| {
-                this.code.ldr_literal(dst, value);
-            })
-        } else {
-            self.preserve_cache(&[dst], |this| {
+        self.preserve_cache(&[dst], |this| {
+            if value == 0 {
+                this.code.emit(|e| e.mov_reg(dst, Gpr::xzr()));
+            } else if u32::try_from(value).is_ok() {
                 this.code.emit(|e| e.mov_const(dst, value));
-            })
-        }
+            } else {
+                this.code.ldr_literal(dst, value);
+            }
+        });
     }
 
     /// Loads two operands into `tmp1` and `tmp2`, with one `ldp` when both live in consecutive
@@ -766,10 +760,6 @@ impl BeamModuleAssembler {
         let first = self.source_reg_into(src1, tmp1);
         let second = self.source_reg_into(src2, tmp2);
         (first, second)
-    }
-
-    pub(super) fn source_reg(&mut self, src: ArgVal) -> Gpr {
-        self.source_reg_into(src, TMP)
     }
 
     /// Calls the process-wide `garbage_collect` fragment.
@@ -849,8 +839,7 @@ impl BeamModuleAssembler {
             Type::Label => {
                 let label = self.resolve_beam_label(src.r#as());
                 self.preserve_cache(&[scratch], |this| {
-                    let relocation = this.code.ldr_literal_reloc(scratch);
-                    this.label_constants.push((relocation, label));
+                    this.code.ldr_label_constant(scratch, label);
                 });
                 scratch
             }
@@ -1110,13 +1099,26 @@ impl BeamModuleAssembler {
         self.swap(r1.into(), r2.into())
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap2), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:650-662, OTP-29.1.1.
     pub fn emit_swap2(&mut self, r1: ArgRegister, r2: ArgRegister, r3: ArgRegister) {
-        self.emit_swap(r1, r2);
-        self.emit_swap(r2, r3)
+        let (r1, r2, r3) = (r1.into(), r2.into(), r3.into());
+        let (a, b) = self.load_two_sources(r1, TMP1, r2, TMP);
+        let c = self.source_reg_into(r3, Gpr::x(10));
+        let tmp = Gpr::x(11);
+        self.preserve_cache(&[tmp, a, b, c], |this| {
+            this.mov_var(tmp, a);
+            this.mov_var(a, b);
+            this.mov_var(b, c);
+            this.mov_var(c, tmp);
+        });
+        self.flush_three_vars(
+            self.pair_destination(r1, a),
+            self.pair_destination(r2, b),
+            self.pair_destination(r3, c),
+        );
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap3), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:664-679, OTP-29.1.1.
     pub fn emit_swap3(
         &mut self,
         r1: ArgRegister,
@@ -1124,12 +1126,26 @@ impl BeamModuleAssembler {
         r3: ArgRegister,
         r4: ArgRegister,
     ) {
-        self.emit_swap(r1, r2);
-        self.emit_swap(r2, r3);
-        self.emit_swap(r3, r4)
+        let (r1, r2, r3, r4) = (r1.into(), r2.into(), r3.into(), r4.into());
+        let (a, b) = self.load_two_sources(r1, TMP1, r2, TMP);
+        let (c, d) = self.load_two_sources(r3, Gpr::x(10), r4, Gpr::x(11));
+        let tmp = Gpr::x(12);
+        self.preserve_cache(&[tmp, a, b, c, d], |this| {
+            this.mov_var(tmp, a);
+            this.mov_var(a, b);
+            this.mov_var(b, c);
+            this.mov_var(c, d);
+            this.mov_var(d, tmp);
+        });
+        self.flush_three_vars(
+            self.pair_destination(r1, a),
+            self.pair_destination(r2, b),
+            self.pair_destination(r3, c),
+        );
+        self.flush_var(self.pair_destination(r4, d));
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap4), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:681-699, OTP-29.1.1.
     pub fn emit_swap4(
         &mut self,
         r1: ArgRegister,
@@ -1138,10 +1154,25 @@ impl BeamModuleAssembler {
         r4: ArgRegister,
         r5: ArgRegister,
     ) {
-        self.emit_swap(r1, r2);
-        self.emit_swap(r2, r3);
-        self.emit_swap(r3, r4);
-        self.emit_swap(r4, r5)
+        let (r1, r2, r3, r4, r5) = (r1.into(), r2.into(), r3.into(), r4.into(), r5.into());
+        let (a, b) = self.load_two_sources(r1, TMP1, r2, TMP);
+        let (c, d) = self.load_two_sources(r3, Gpr::x(10), r4, Gpr::x(11));
+        let e = self.source_reg_into(r5, Gpr::x(12));
+        let tmp = Gpr::x(13);
+        self.preserve_cache(&[tmp, a, b, c, d, e], |this| {
+            this.mov_var(tmp, a);
+            this.mov_var(a, b);
+            this.mov_var(b, c);
+            this.mov_var(c, d);
+            this.mov_var(d, e);
+            this.mov_var(e, tmp);
+        });
+        self.flush_three_vars(
+            self.pair_destination(r1, a),
+            self.pair_destination(r2, b),
+            self.pair_destination(r3, c),
+        );
+        self.flush_vars(self.pair_destination(r4, d), self.pair_destination(r5, e));
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-388 (emit_i_get_tuple_element),

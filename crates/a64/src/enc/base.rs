@@ -504,55 +504,89 @@ impl Emitter {
             },
         )
     }
-    /// Emits an arbitrary constant using the shortest MOVZ/MOVN plus MOVK sequence.
+    /// Emits AsmJit's `mov` pseudo-instruction for an immediate operand.
+    // Port of erts/emulator/asmjit/arm/a64assembler.cpp:329-407,1074-1148, OTP-29.1.1.
     pub fn mov_const(&mut self, rd: Gpr, value: u64) -> Result<(), EncodeError> {
-        let w = rd.width;
-        let d = Self::reg(rd, w, false, true)?;
-        let halfs = if w == Width::X64 { 4 } else { 2 };
-        let value = if w == Width::W32 {
+        let value = if rd.width == Width::W32 {
             value & 0xffff_ffff
         } else {
             value
         };
-        // A 33 to 48 bit constant, which is what a code or data address is, always takes three
-        // instructions: how many halfwords of an address are zero changes from run to run, and
-        // the layout of a module must not (BeamAsm loads such addresses with a fixed sequence).
-        if w == Width::X64 && value >> 32 != 0 && value >> 48 == 0 {
-            self.emit(0xd280_0000 | (((value & 0xffff) as u32) << 5) | d);
-            self.emit(0xf280_0000 | (1 << 21) | ((((value >> 16) & 0xffff) as u32) << 5) | d);
-            self.emit(0xf280_0000 | (2 << 21) | ((((value >> 32) & 0xffff) as u32) << 5) | d);
-            return Ok(());
-        }
-        // At most four halfwords: a stack array, as this runs for most constants of a module.
-        let mut halfwords = [0u16; 4];
-        for (i, half) in halfwords.iter_mut().enumerate().take(halfs) {
-            *half = ((value >> (i * 16)) & 0xffff) as u16;
-        }
-        let chunks = &halfwords[..halfs];
-        let zeros = chunks.iter().filter(|&&v| v == 0).count();
-        let ones = chunks.iter().filter(|&&v| v == 0xffff).count();
-        let use_n = ones > zeros;
-        let seed = if use_n {
-            chunks.iter().position(|&v| v != 0xffff)
-        } else {
-            chunks.iter().position(|&v| v != 0)
-        };
-        let sf = if w == Width::X64 { 1 << 31 } else { 0 };
-        let opc = if use_n { 0x1280_0000 } else { 0x5280_0000 };
-        if let Some(seed) = seed {
-            let imm = if use_n { !chunks[seed] } else { chunks[seed] };
-            self.emit(sf | opc | ((seed as u32) << 21) | ((imm as u32) << 5) | d);
-            for (i, &v) in chunks.iter().enumerate() {
-                if i != seed && (if use_n { v != 0xffff } else { v != 0 }) {
-                    self.emit(sf | 0x7280_0000 | ((i as u32) << 21) | ((v as u32) << 5) | d)
+        let bits = if rd.width == Width::X64 { 64 } else { 32 };
+        if let Ok(value32) = u32::try_from(value) {
+            let low = value32 as u16;
+            let high = (value32 >> 16) as u16;
+            let wd = Gpr {
+                width: Width::W32,
+                ..rd
+            };
+            if rd.kind != GprKind::Sp {
+                if high == 0 {
+                    return self.movz(rd, low, 0);
+                }
+                if high == u16::MAX {
+                    return self.movn(wd, !low, 0);
+                }
+                if low == 0 {
+                    return self.movz(rd, high, 16);
+                }
+                if low == u16::MAX {
+                    return self.movn(wd, !high, 16);
                 }
             }
-        } else if use_n {
-            self.emit(sf | 0x1280_0000 | d);
+            if self.mov_logical_imm(rd, bits, value)? {
+                return Ok(());
+            }
+            self.movz(rd, low, 0)?;
+            return self.movk(wd, high, 16);
+        }
+
+        let chunks = [
+            value as u16,
+            (value >> 16) as u16,
+            (value >> 32) as u16,
+            (value >> 48) as u16,
+        ];
+        let zeros = chunks.iter().filter(|&&chunk| chunk == 0).count();
+        let ones = chunks.iter().filter(|&&chunk| chunk == u16::MAX).count();
+        if (zeros.max(ones) < 3 || rd.kind == GprKind::Sp)
+            && self.mov_logical_imm(rd, bits, value)?
+        {
+            return Ok(());
+        }
+
+        let fill = if zeros >= ones { 0 } else { u16::MAX };
+        let mut chunks = chunks
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, chunk)| chunk != fill);
+        if let Some((index, chunk)) = chunks.next() {
+            if fill == 0 {
+                self.movz(rd, chunk, index as u8 * 16)?;
+            } else {
+                self.movn(rd, !chunk, index as u8 * 16)?;
+            }
+            for (index, chunk) in chunks {
+                self.movk(rd, chunk, index as u8 * 16)?;
+            }
         } else {
-            self.emit(sf | 0x5280_0000 | d);
+            self.movn(rd, 0, 0)?;
         }
         Ok(())
+    }
+
+    // Port of erts/emulator/asmjit/arm/a64assembler.cpp:1129-1140, OTP-29.1.1.
+    fn mov_logical_imm(&mut self, rd: Gpr, bits: u8, value: u64) -> Result<bool, EncodeError> {
+        if rd.kind == GprKind::Zr {
+            return Ok(false);
+        }
+        let Some((n, r, s)) = encode_logical_immediate(value, bits) else {
+            return Ok(false);
+        };
+        let d = Self::reg(rd, rd.width, true, false)?;
+        let sf = if bits == 64 { 1 << 31 } else { 0 };
+        self.emit(sf | 0x3200_03e0 | (n << 22) | (r << 16) | (s << 10) | d);
+        Ok(true)
     }
     /// MOVZ wide immediate.
     pub fn movz(&mut self, rd: Gpr, imm: u16, shift: u8) -> Result<(), EncodeError> {

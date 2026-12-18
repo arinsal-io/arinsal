@@ -257,13 +257,13 @@ pub(in crate::port) fn set_port_connected(
                 &[to.into()],
             );
         }
-        handle.set_connected(to.data());
+        handle.set_connected(to);
     }
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
         trace_port_receive(handle, from.into(), PortReceive::Connect(to.into()));
     }
     if bang {
-        handle.set_connected(to.data());
+        handle.set_connected(to);
     }
     connected_message(handle, from, bang);
     true

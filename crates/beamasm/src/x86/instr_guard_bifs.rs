@@ -4,7 +4,7 @@
 
 use crate::common::args::Type;
 use arinsal_x64::buf::Label;
-use arinsal_x64::enc::{self, CondCode, Gp, Mem, qword_ptr};
+use arinsal_x64::enc::{self, CondCode, Mem, qword_ptr};
 
 use super::beam_asm::{
     BeamAssembler, CpuFeature, Distance, TAG_PRIMARY_LIST, Update, emit_boxed_val, get_arg_ref,
@@ -54,19 +54,6 @@ fn fail_label(m: &BeamModuleAssembler, fail: ArgLabel) -> Option<Label> {
 
 fn tagged_small(value: i64) -> u64 {
     ((value as u64) << TAG_IMMED1_SIZE) | TAG_IMMED1_SMALL as u64
-}
-
-fn emit_is_not_boxed_source(
-    m: &mut BeamModuleAssembler,
-    fail: Label,
-    source: ArgVal,
-    reg: Gp,
-    distance: Distance,
-) {
-    if m.always_one_of(source, type_id::ALWAYS_BOXED) {
-    } else {
-        m.preserve_cache(&[], &[], |m| m.asm.emit_is_not_boxed(fail, reg, distance))
-    }
 }
 
 fn arg_ref(arg: ArgVal) -> Mem {
@@ -262,6 +249,7 @@ impl BeamModuleAssembler {
         self.mov_arg_from_reg(dst.into(), RET)
     }
 
+    // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:108 (emit_bif_is_ge_lt), OTP-29.1.1.
     fn emit_bif_is_ge_lt(
         &mut self,
         condition: CondCode,
@@ -281,9 +269,9 @@ impl BeamModuleAssembler {
             && self.always_one_of(rhs, type_id::INTEGER | type_id::ALWAYS_BOXED)
         {
             if self.always_small(lhs) {
-                emit_is_not_boxed_source(self, generic, rhs, ARG2, Distance::Short);
+                self.asm.emit_is_not_boxed(generic, ARG2, Distance::Short);
             } else if self.always_small(rhs) {
-                emit_is_not_boxed_source(self, generic, lhs, ARG1, Distance::Short);
+                self.asm.emit_is_not_boxed(generic, ARG1, Distance::Short);
             } else {
                 self.asm.emit(|e| e.mov_rr(RETD, ARG1.r32()));
                 self.asm.emit(|e| e.and_rr(RETD, ARG2.r32()));
@@ -723,6 +711,7 @@ impl BeamModuleAssembler {
         self.mov_arg_from_reg(dst.into(), RET)
     }
 
+    // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:756 (emit_bif_min_max), OTP-29.1.1.
     fn emit_bif_min_max(
         &mut self,
         condition: CondCode,
@@ -744,11 +733,11 @@ impl BeamModuleAssembler {
         } else if self.always_one_of(lhs, type_id::INTEGER | type_id::ALWAYS_BOXED)
             && self.always_small(rhs)
         {
-            emit_is_not_boxed_source(self, generic, lhs, ARG1, Distance::Short);
+            self.asm.emit_is_not_boxed(generic, ARG1, Distance::Short);
         } else if self.always_small(lhs)
             && self.always_one_of(rhs, type_id::INTEGER | type_id::ALWAYS_BOXED)
         {
-            emit_is_not_boxed_source(self, generic, rhs, ARG2, Distance::Short);
+            self.asm.emit_is_not_boxed(generic, ARG2, Distance::Short);
         } else if self.always_one_of(lhs, type_id::INTEGER | type_id::ALWAYS_BOXED)
             && self.always_one_of(rhs, type_id::INTEGER | type_id::ALWAYS_BOXED)
         {

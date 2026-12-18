@@ -736,15 +736,11 @@ pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let Some(pid) = Pid::from_term(pid) else {
         return bif_badarg(c_p);
     };
-    let dirty = crate::erts_proc_sched_data(p, |_, esdp| {
-        crate::erts_internal_is_process_executing_dirty_1(esdp, pid)
-    })
-    .expect("dirty execution query runs on a scheduler");
+    let dirty = crate::erts_internal_is_process_executing_dirty_1(pid);
     Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE })
 }
 

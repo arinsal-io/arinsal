@@ -166,7 +166,7 @@ pub(crate) fn elevate_sig_handling_prio(
         Priority::from_index(crate::psflg::usr_prio(p.process().proc_state().read_nob()) as u8)
     });
     raw::with_proc_sched_data(c_p, |esdp| {
-        crate::erts_proc_lookup_raw(esdp, target, |rp| {
+        crate::erts_proc_lookup_raw(target, |rp| {
             if crate::psflg::usr_prio(rp.state()) as usize <= sys_index(min_prio) {
                 return true;
             }
@@ -187,12 +187,12 @@ pub(crate) fn elevate_sig_handling_prio(
 /// Queue a copied group leader signal and arbitrate its reply with the receiver.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2970 (erts_proc_sig_send_group_leader).
 pub(crate) fn erts_proc_sig_send_group_leader(
-    sender: Option<(&mut crate::CP<'_>, &ErtsSchedulerData)>,
+    sender: Option<&mut crate::CP<'_>>,
     to: Pid,
     leader: Term,
     reference: Term,
 ) {
-    let process = sender.as_ref().map(|(p, _)| p.process());
+    let process = sender.as_ref().map(|p| p.process());
     let requester = process.map_or(Term::NIL, |p| p.pid().into());
     let (node, flags) = crate::erts_sig_group_leader(leader, requester, reference);
     let mut node = Some(node);
@@ -204,7 +204,7 @@ pub(crate) fn erts_proc_sig_send_group_leader(
         false,
         arinsal_term::message::sigtag::OP_GROUP_LEADER,
     );
-    if let Some((p, esdp)) = sender {
+    if let Some(p) = sender {
         let flags = flags.expect("group leader signal has a sender");
         let failed = if sent {
             flags.finish(elevate_sig_handling_prio(p.as_ptr(), to, None))
@@ -215,36 +215,26 @@ pub(crate) fn erts_proc_sig_send_group_leader(
         };
         if failed {
             let requester = p.pid();
-            group_leader_reply(p, esdp, requester, reference, false);
+            group_leader_reply(p, requester, reference, false);
         }
     }
 }
 
 /// Run the group leader signal on a live or exiting process under MAIN.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5294 (handle_group_leader).
-pub(crate) fn handle_group_leader(
-    p: &mut crate::CP<'_>,
-    esdp: &ErtsSchedulerData,
-    signal: crate::GroupLeaderRequest,
-) {
+pub(crate) fn handle_group_leader(p: &mut crate::CP<'_>, signal: crate::GroupLeaderRequest) {
     signal.handle(|leader, reply_to, reference| {
         let success = crate::natives::bif::erts_set_group_leader(p, leader);
         if let Some(requester) = Pid::from_term(reply_to) {
-            group_leader_reply(p, esdp, requester, reference, success);
+            group_leader_reply(p, requester, reference, success);
         }
     });
 }
 
 /// Send the `{Ref, Result}` reply from `group_leader/3` to its requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5261-5292 (group_leader_reply), OTP-29.1.1.
-fn group_leader_reply(
-    p: &mut crate::CP<'_>,
-    esdp: &ErtsSchedulerData,
-    requester: Pid,
-    reference: Term,
-    success: bool,
-) {
-    crate::erts_proc_lookup(esdp, requester, |rp| {
+fn group_leader_reply(p: &mut crate::CP<'_>, requester: Pid, reference: Term, success: bool) {
+    crate::erts_proc_lookup(requester, |rp| {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let result = Term::atom(if success {
             arinsal_term::atoms::TRUE
@@ -270,12 +260,8 @@ fn group_leader_reply(
 
 /// `{Ref, undefined}` to the requester of a `process_info` signal the exiting target never ran.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5376-5415 (handle_process_info), OTP-29.1.1.
-pub(crate) fn reply_request_failure(
-    esdp: &crate::process::ErtsSchedulerData,
-    c_p: &crate::Process,
-    request: &crate::ProcessInfoRequest,
-) {
-    crate::erts_proc_lookup(esdp, request.requester(), |rp| {
+pub(crate) fn reply_request_failure(c_p: &crate::Process, request: &crate::ProcessInfoRequest) {
+    crate::erts_proc_lookup(request.requester(), |rp| {
         let result = Term::atom(arinsal_term::atoms::UNDEFINED);
         let mut rp_locks = 0;
         let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp.proc_ref(), &mut rp_locks, 6);
@@ -311,15 +297,11 @@ pub(crate) fn send_noproc_down_half(
 /// The target's answer to an `ERTS_SIG_Q_OP_IS_ALIVE` signal: `{Ref, Alive}` as an ordinary
 /// message to the requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3625 (is_alive_response), OTP-29.1.1.
-pub(crate) fn alive_response(
-    esdp: &ErtsSchedulerData,
-    mut node: crate::process::MessageNode,
-    alive: bool,
-) {
+pub(crate) fn alive_response(mut node: crate::process::MessageNode, alive: bool) {
     let requester = Message::is_alive_reply(&mut node, alive);
     // `alive_req->message`, the reply tuple the request carries.
     let msg = node.message_words().term;
-    crate::erts_proc_lookup(esdp, requester, |rp| {
+    crate::erts_proc_lookup(requester, |rp| {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         crate::erts_queue_message(rp.proc_ref(), 0, node, msg, from, None);
     });

@@ -52,12 +52,12 @@ pub(crate) fn erts_process_state2status(state: arinsal_term::PsFlg) -> Term {
 /// The status of `rpid`: that of its state word while the process table has it, `free` while
 /// a scheduler has it in `esdp->free_process`, `undefined` otherwise.
 // Port of erts/emulator/beam/erl_process.c (erts_process_status), OTP-29.1.1.
-pub(crate) fn erts_process_status(esdp: &crate::ErtsSchedulerData, rpid: Pid) -> Term {
+pub(crate) fn erts_process_status(rpid: Pid) -> Term {
     use arinsal_term::atoms;
 
     // `p = erts_proc_lookup_raw(rpid)`; `state = erts_atomic32_read_acqb(&p->state)`.
     if let Some(state) =
-        crate::erts_proc_lookup_raw(esdp, rpid, |p| p.proc_ref().proc_state().read_acqb())
+        crate::erts_proc_lookup_raw(rpid, |p| p.proc_ref().proc_state().read_acqb())
     {
         return erts_process_state2status(state);
     }

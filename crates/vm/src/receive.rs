@@ -744,6 +744,7 @@ impl crate::CP<'_> {
 
     /// `erts_msgq_recv_marker_bind`: a non-reference leaves the marker unused.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2238, OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn bind_receive_marker(&mut self, marker: Term, reference: Term) {
         if (marker.as_small().is_some() || marker.is_big())
             && let Some(blk) = self.recv_marker_block_mut()
@@ -762,6 +763,7 @@ impl crate::CP<'_> {
 
     /// `erts_msgq_recv_marker_clear`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2203, OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn clear_receive_marker(&mut self, term: Term) {
         if term.as_small().is_none() && !term.is_big() && !term.is_internal_ref() {
             return;

@@ -107,17 +107,12 @@ impl MapBuildWalk {
     // Port of the call to flatmap_from_validated_list in erl_map.c:304,356, OTP-29.1.1.
     fn flatmap_from_validated_list(
         heap: &mut ProcessHeapHandle<'_>,
-        mut cursor: Term,
+        cursor: Term,
         fill: Term,
         size: usize,
     ) -> Term {
-        let pairs = std::iter::from_fn(move || {
-            let cons = Cons::list_val(cursor)?;
-            let item = cons.head();
-            cursor = cons.tail();
-            Some(Self::pair(fill, item))
-        });
-        arinsal_maps::from_small_pairs(size, pairs, heap)
+        // SAFETY: the YCF check validated the proper list and any two-tuples before building.
+        unsafe { arinsal_maps::flatmap_from_validated_list(cursor, fill, size, heap) }
     }
 
     #[inline(always)]

@@ -114,7 +114,7 @@ mod entry {
         super::packet_inet_command(
             port,
             sock,
-            port.caller_data().map(Pid::from_data),
+            Pid::from_term(port.caller()),
             crate::drv::output_bytes(buf, len),
         );
     }
@@ -131,7 +131,7 @@ mod entry {
         let sock = sock_of(data);
         let port = sock.inet.port();
         let cmd = i64::from(cmd) - inet_drv::MAGIC;
-        let caller = Pid::from_data(port.caller());
+        let caller = Pid::from_internal(port.caller());
         super::packet_inet_ctl(
             port,
             sock,
@@ -689,7 +689,7 @@ fn inet_async_binary_data(
         return -1;
     };
     let buf = bin.bytes(offs..offs + len);
-    let mut spec = inet_drv::Spec::new();
+    let mut spec = inet_drv::Spec::<{ inet_drv::PACKET_ERL_DRV_TERM_DATA_LEN }>::new();
     spec.atom(inet_drv::am().inet_async)
         .port(desc.dport)
         .int(i64::from(op.id))
@@ -720,7 +720,7 @@ fn packet_binary_message(
     anc: Option<&[u8]>,
 ) -> i32 {
     let data = bin.bytes(offs..offs + len);
-    let mut spec = inet_drv::Spec::new();
+    let mut spec = inet_drv::Spec::<{ inet_drv::PACKET_ERL_DRV_TERM_DATA_LEN }>::new();
     spec.atom(inet_drv::am().udp).port(desc.dport);
     let alen = addrlen(data);
     load_address(&mut spec, &data[..alen]);
@@ -743,7 +743,9 @@ fn packet_binary_message(
 /// `{udp_error, S, Error}` to the owner.
 // Port of erts/emulator/drivers/common/inet_drv.c:4245 (packet_error_message), OTP-29.1.1.
 fn packet_error_message(handle: Port, err: i32) -> i32 {
-    let mut spec = inet_drv::Spec::new();
+    let mut spec = inet_drv::Spec::<
+        { 2 * inet_drv::LOAD_ATOM_CNT + inet_drv::LOAD_PORT_CNT + inet_drv::LOAD_TUPLE_CNT },
+    >::new();
     spec.atom(inet_drv::am().udp_error)
         .port(handle.id())
         .atom(crate::atom_cache::put(&errno_str(err)))
@@ -828,7 +830,7 @@ fn write_cmsg(cmsg: &mut [u8], level: i32, opt: i32, val: i32) {
 /// `[{tos | ttl | tclass, Value}]` of the `cmsg` headers in `control` (the `recvmsg`
 /// control buffer, `CMSG_FIRSTHDR` .. `CMSG_NXTHDR`), loaded into `spec`.
 // Port of erts/emulator/drivers/common/inet_drv.c:3769 (udp_parse_ancillary_data), OTP-29.1.1.
-fn udp_parse_ancillary_data(spec: &mut inet_drv::Spec<'_>, control: &[u8]) {
+fn udp_parse_ancillary_data<const N: usize>(spec: &mut inet_drv::Spec<'_, N>, control: &[u8]) {
     let mut n = 0;
     let mut off = 0;
     let hdr_len = std::mem::size_of::<libc::cmsghdr>();
@@ -850,8 +852,8 @@ fn udp_parse_ancillary_data(spec: &mut inet_drv::Spec<'_>, control: &[u8]) {
 /// are skipped.
 // Port of erts/emulator/drivers/common/inet_drv.c:3230 (parse_ancillary_data_item),
 // OTP-29.1.1.
-fn parse_ancillary_data_item(
-    spec: &mut inet_drv::Spec<'_>,
+fn parse_ancillary_data_item<const N: usize>(
+    spec: &mut inet_drv::Spec<'_, N>,
     level: i32,
     ty: i32,
     data: &[u8],
@@ -876,7 +878,7 @@ fn parse_ancillary_data_item(
 
 /// The `cmsg` data as an integer of its own width (0 for any other width).
 // Port of erts/emulator/drivers/common/inet_drv.c (load_cmsg_int), OTP-29.1.1.
-fn load_cmsg_int(spec: &mut inet_drv::Spec<'_>, data: &[u8]) {
+fn load_cmsg_int<const N: usize>(spec: &mut inet_drv::Spec<'_, N>, data: &[u8]) {
     let value = match data.len() {
         1 => i64::from(data[0]),
         2 => i64::from(u16::from_ne_bytes([data[0], data[1]])),
@@ -890,7 +892,7 @@ fn load_cmsg_int(spec: &mut inet_drv::Spec<'_>, data: &[u8]) {
 /// `IP, Port` of a formatted address (`{local, Path}, 0` for AF_LOCAL,
 /// `{unspec | undefined, <<>>}, 0` otherwise).
 // Port of erts/emulator/drivers/common/inet_drv.c:1916 (load_address), OTP-29.1.1.
-fn load_address<'a>(spec: &mut inet_drv::Spec<'a>, addr: &'a [u8]) {
+fn load_address<'a, const N: usize>(spec: &mut inet_drv::Spec<'a, N>, addr: &'a [u8]) {
     let port = |b: &[u8]| i64::from(u16::from_be_bytes([b[0], b[1]]));
     match addr[0] {
         AF_INET_CODE => {

@@ -36,7 +36,7 @@ pub(crate) static ERTS_COMPAT_REL: AtomicI32 = AtomicI32::new(0);
 pub(crate) static ERTS_HALT_FLUSH_TIMEOUT: AtomicI64 = AtomicI64::new(-1);
 
 // Port of erts/emulator/beam/erl_init.c (global GC defaults), OTP-29.1.1.
-pub(crate) static H_MIN_SIZE: AtomicI32 = AtomicI32::new(233);
+pub(crate) use arinsal_term::H_MIN_SIZE;
 pub(crate) static BIN_VH_MIN_SIZE: AtomicI32 = AtomicI32::new(46_422);
 pub(crate) static H_MAX_SIZE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static H_MAX_FLAGS: AtomicU64 = AtomicU64::new(crate::process::MaxHeap::DEFAULT_FLAGS);

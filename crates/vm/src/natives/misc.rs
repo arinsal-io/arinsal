@@ -80,7 +80,7 @@ pub(crate) fn profile_set(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         let mut previous = None;
         crate::erts_thr_progress_block_with_main_released(esdp, || {
             let alive = if let Some(pid) = crate::Pid::from_term(profiler) {
-                crate::erts_proc_lookup(esdp, pid, |_| ()).is_some()
+                crate::erts_proc_lookup(pid, |_| ()).is_some()
             } else {
                 profiler.is_port()
                     && crate::port::port_tab_lookup_port(

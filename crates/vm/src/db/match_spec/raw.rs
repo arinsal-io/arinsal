@@ -498,7 +498,10 @@ pub(super) fn match_mk_hashmap(heap: &mut ProcessHeap, pairs: &[[Term; 2]]) -> T
     };
     let mut factory = HeapFactory::proc_init(heap);
     // SAFETY: these leaf conses are now on build_proc's heap (or an attached fragment).
-    let map = unsafe { arinsal_term::raw::hashmap_from_array(leaves, &mut factory, &mut random) };
+    let map = unsafe {
+        arinsal_term::raw::hashmap_from_array(leaves, false, &mut factory, &mut random)
+            .expect("duplicates accepted")
+    };
     factory.erts_factory_close();
 
     let n = arinsal_maps::size(map).expect("constructed hashmap");

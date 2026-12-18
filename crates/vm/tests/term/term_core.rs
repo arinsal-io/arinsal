@@ -1176,7 +1176,7 @@ fn pid_reference_keeps_its_creator_through_etf_copy() {
         reference.local_ref_numbers(),
         Some([0x1234, 0x1_5678, 0x9abc])
     );
-    assert_eq!(reference.local_pid_ref_pid_data(), owner.as_pid_data());
+    assert_eq!(reference.local_pid_ref_pid(), Some(owner));
     assert!(matches!(
         reference.identity(),
         Some(Identity::Ref { ids, .. })
@@ -1193,7 +1193,7 @@ fn pid_reference_keeps_its_creator_through_etf_copy() {
     ));
     let copy = from_owned(&owned, &mut heap).unwrap();
     assert_eq!(copy.local_ref_numbers(), reference.local_ref_numbers());
-    assert_eq!(copy.local_pid_ref_pid_data(), owner.as_pid_data());
+    assert_eq!(copy.local_pid_ref_pid(), Some(owner));
 }
 
 #[test]

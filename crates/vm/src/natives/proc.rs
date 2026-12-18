@@ -3,7 +3,6 @@
 
 use crate::erl_printf::{erts_print, erts_printf_buf, erts_println};
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_yield_ret};
-use crate::process::ErtsSchedulerData;
 use crate::{Pid, Priority, Process};
 use arinsal_term::{
     ErtsCodePtr, HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term,
@@ -2118,11 +2117,10 @@ fn erts_proc_sig_send_process_info_request(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5312 (handle_process_info), OTP-29.1.1.
 pub(crate) fn handle_process_info(
     p: &mut crate::CP<'_>,
-    esdp: &ErtsSchedulerData,
     request: crate::ProcessInfoRequest,
 ) -> i32 {
     let mut reds = 0;
-    crate::erts_proc_lookup(esdp, request.requester(), |recipient| {
+    crate::erts_proc_lookup(request.requester(), |recipient| {
         // `mp = erts_alloc_message(0, NULL)`.
         let mut node = crate::erts_alloc_message(0);
         let reserve_size = 6 + request.reserve_size();

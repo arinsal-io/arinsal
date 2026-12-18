@@ -17,13 +17,15 @@
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Header, HeapAlloc, Term, atoms, cmp_exact, exact_eq, internal_hash};
 
+pub use arinsal_term::flat_key_cmp as cmp_flatmap_keys;
 mod merge;
 #[allow(unsafe_code)]
 mod raw;
 pub use merge::{
     HashmapFromPairs, HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, flatmap_if_small, flatmap_merge,
-    from_keys, from_list, from_small_pairs, hashmap_merge, map_merge_mixed_hashmap, merge,
+    from_keys, from_list, hashmap_merge, map_merge_mixed_hashmap, merge,
 };
+pub use raw::flatmap_from_validated_list;
 pub use raw::{
     ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, erts_internal_map_next_3, update,
 };
@@ -164,18 +166,12 @@ fn is_atom_bits(word: u64) -> bool {
     word & 0x3f == ATOM_TAG
 }
 
-/// `erts_cmp_flatmap_keys`: the flatmap key order (term order with atoms by index first).
-// Port of erts/emulator/beam/erl_utils.h:238-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
-#[inline(always)]
-pub fn cmp_flatmap_keys(a: Term, b: Term) -> isize {
-    arinsal_term::flat_key_cmp(a, b)
-}
-
 /// Flatmap key order (atoms by atom index), as erts `CMP_TERM` for flatmap keys.
 #[inline(always)]
 pub fn flatmap_key_cmp(a: Term, b: Term) -> isize {
     cmp_flatmap_keys(a, b)
 }
+
 // Port of the exact-mode term path in erts/emulator/beam/utils.c:1658-2735
 // (erts_cmp_compound), OTP-29.1.1; cmp_exact keeps compounds on the shared work stack.
 fn exact_cmp(a: Term, b: Term, flat_atom: bool) -> isize {
@@ -184,6 +180,7 @@ fn exact_cmp(a: Term, b: Term, flat_atom: bool) -> isize {
     }
     cmp_exact(a, b)
 }
+
 fn unique(pairs: &[(Term, Term)]) -> Vec<(Term, Term)> {
     let mut sorted: Vec<_> = pairs.iter().copied().enumerate().collect();
     sorted.sort_by(|a, b| cmp_flatmap_keys(a.1.0, b.1.0).cmp(&0).then(a.0.cmp(&b.0)));

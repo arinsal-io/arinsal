@@ -163,7 +163,7 @@ fn release_port_name(handle: Port) {
 
 impl Port {
     pub(crate) fn owner_pid(&self) -> Pid {
-        Pid::from_data(self.connected())
+        self.connected()
     }
     pub(crate) fn scheduler(&self) -> &'static Scheduler {
         crate::erl_process::erts_scheduler()

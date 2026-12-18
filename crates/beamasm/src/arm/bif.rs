@@ -183,10 +183,8 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_reg(Gpr::x(1), Gpr::x(25)));
         // The first X register must be preserved for the error path.
         emit_enter_runtime(&mut self.code, 1, Update::NONE);
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), Gpr::x(21))?;
-            runtime_call(e, addr(crate::arm::rt::get_on_load_address as *const ()))
-        });
+        self.code.emit(|e| e.mov_reg(Gpr::x(0), Gpr::x(21)));
+        self.fragment_call(addr(crate::arm::rt::get_on_load_address as *const ()));
         emit_leave_runtime(&mut self.code, 1, Update::NONE);
         self.code.cbnz(Gpr::x(0), next);
         self.branch_error_with_mfa(&CALL_ON_LOAD_MFA);

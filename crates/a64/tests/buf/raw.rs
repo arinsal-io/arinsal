@@ -19,8 +19,8 @@ fn adr_disp(word: u32) -> i64 {
 }
 
 fn assert_forward_veneer(words: &[u32], labels: &LabelTable, veneer: usize, target: Label) {
-    assert_eq!(words[veneer] & 0xff00_001f, 0x5800_0011);
-    assert_eq!(words[veneer + 1], 0xd61f_0220);
+    assert_eq!(words[veneer] & 0xff00_001f, 0x5800_000e);
+    assert_eq!(words[veneer + 1], 0xd61f_01c0);
     let site = veneer * 4 + disp(words, veneer, 5, 19) as usize;
     assert_eq!(site % 8, 0);
     let mut text = words.to_vec();
@@ -172,6 +172,26 @@ fn literal_pool_stays_in_range_after_more_than_one_megabyte() {
         words[pool_index] as u64 | ((words[pool_index + 1] as u64) << 32),
         0x1234_5678_9abc_def0
     );
+}
+
+#[test]
+fn a_flushed_constant_can_make_the_next_constant_due() {
+    let mut buffer = CodeBuffer::new();
+    buffer.ldr_literal(Gpr::x(0), 0x1234_5678_9abc_def0);
+    buffer.ldr_literal(Gpr::x(1), 0xfedc_ba98_7654_3210);
+    let reach = 32 * 1024;
+    let range = 16;
+    while buffer.offset() < reach - range - 4 {
+        buffer.word(0xd503_201f);
+    }
+
+    // The aligned first constant advances the cursor far enough for the next one to be due.
+    buffer.flush_pending_stubs(range);
+    let stub_end = buffer.offset();
+    let words = buffer.finish().unwrap();
+    let second_constant = (4 + disp(&words, 1, 5, 19)) as usize;
+    assert_eq!(stub_end, reach);
+    assert_eq!(second_constant, stub_end - 8);
 }
 
 #[test]

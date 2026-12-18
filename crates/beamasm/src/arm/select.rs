@@ -356,7 +356,7 @@ impl BeamModuleAssembler {
         let src: ArgVal = src.into();
         let size = usize::try_from(size.get()).expect("select size fits usize");
         let count = Self::validate_pairs(size, args);
-        let reg = self.source_reg(src);
+        let reg = self.load_source_any(src, TMP0, &[]);
         let fail = self.resolve_beam_label(fail);
         self.emit_is_boxed_arg(fail, src, reg);
         self.code.emit(|e| e.ldur(TMP0, reg, -2));

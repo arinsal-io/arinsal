@@ -39,3 +39,36 @@ fn allocating_guard_bifs_match_erts_without_young_heap_updates() {
 
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// Relative compares and `min`/`max` of an operand the compiler types as always boxed against a
+/// small: BeamAsm keeps the boxed test (`emit_bif_is_ge_lt`, `emit_bif_min_max`), so the boxed
+/// operand reaches the generic compare instead of a raw word compare.
+#[test]
+fn typed_boxed_operand_compares_match_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference
+        .compile_named(
+            "typed_boxed_compare",
+            r#"-module(typed_boxed_compare).
+               -export([run/0]).
+               bin(V) ->
+                   B = binary_part(V, 0, 1),
+                   {B < 576460752303423486, B >= 5, 3 < B, 7 >= B,
+                    min(B, 5), max(B, 5), min(5, B), max(5, B)}.
+               tup(T) when is_tuple(T) -> {T < 1, 1 >= T, min(T, 1), max(1, T)}.
+               flt(F) when is_float(F) -> {F < 2, F >= 2, 2 < F, min(F, 2), max(2, F)}.
+               run() -> {bin(<<"ab">>), tup({a}), flt(1.5), flt(2.5)}."#,
+            &[],
+        )
+        .unwrap();
+    reference.load("typed_boxed_compare", &beam).unwrap();
+    let expected = reference.call("typed_boxed_compare", "run", &[]);
+
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("typed_boxed_compare", "run", &[], 1)
+        .unwrap();
+
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}

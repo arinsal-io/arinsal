@@ -9,11 +9,13 @@ pub(super) mod exports_lib;
 
 use super::{
     Driver, DrvData, DrvPortPtr, ERL_DE_LOAD_ERROR_BAD_NAME, ERL_DE_LOAD_ERROR_FAILED_INIT,
-    ERL_DE_LOAD_ERROR_INCORRECT_VERSION, ERL_DE_LOAD_ERROR_NO_INIT, ERL_DE_NO_ERROR, ErlDrvEntry,
-    ErlIOVec, io, layout, mem,
+    ERL_DE_LOAD_ERROR_INCORRECT_VERSION, ERL_DE_LOAD_ERROR_NO_INIT, ERL_DE_NO_ERROR,
+    ERL_ONHEAP_BINARY_LIMIT, ErlDrvEntry, ErlIOVec, PORT_CONTROL_FLAG_BINARY, Port, binary, io,
+    layout, mem,
 };
 use arinsal_drv::erl_unix_sys_ddll::raw as ddll;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::mem::MaybeUninit;
 use std::ptr;
 
 // SAFETY: an entry is read-only after it is built; its pointers name static strings and the
@@ -163,24 +165,99 @@ pub(crate) fn call_driver_outputv(outputv: OutputvFn, drv_data: DrvData, ev: &mu
 
 /// Invoke the control callback with the port locked.
 // Port of erts/emulator/beam/io.c (call_driver_control), OTP-29.1.1.
-pub(crate) fn call_driver_control(
+pub(crate) fn call_driver_control<'a>(
+    port: Port,
     control: ControlFn,
-    drv_data: DrvData,
     command: c_uint,
     data: &mut [u8],
-    reply: &mut *mut c_char,
-    reply_size: usize,
-) -> isize {
+    resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
+) -> Option<ControlReply<'a>> {
+    let mut resp_bufp = resp_buf.as_mut_ptr().cast::<c_char>();
     // SAFETY: drv_data belongs to the locked port and both buffers remain live across the call.
-    unsafe {
+    let cres = unsafe {
         control(
-            drv_data,
+            port.data(),
             command,
             data.as_mut_ptr().cast(),
             data.len(),
-            reply,
-            reply_size,
+            &mut resp_bufp,
+            resp_buf.len(),
         )
+    };
+    if cres < 0 {
+        return None;
+    }
+    Some(ControlReply {
+        resp_bufp,
+        resp_size: cres as usize,
+        pre_alloc_buf: resp_buf,
+        control_flags: port.control_flags(),
+    })
+}
+
+/// The returned `resp_bufp` and `resp_size`, tied to the caller's `resp_buf`. When the
+/// driver replaces the pointer, the reply owns the driver allocation until it is consumed.
+// Port of erts/emulator/beam/io.c (port_control_result_size, write_port_control_result), OTP-29.1.1.
+pub(crate) struct ControlReply<'a> {
+    resp_bufp: *mut c_char,
+    resp_size: usize,
+    pre_alloc_buf: &'a [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
+    control_flags: i32,
+}
+
+impl ControlReply<'_> {
+    pub(crate) fn is_null(&self) -> bool {
+        self.resp_bufp.is_null()
+    }
+
+    pub(crate) fn is_binary(&self) -> bool {
+        self.control_flags & PORT_CONTROL_FLAG_BINARY != 0
+    }
+
+    fn is_allocated(&self) -> bool {
+        !self.is_null() && self.resp_bufp.cast_const() != self.pre_alloc_buf.as_ptr().cast()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        if self.is_binary() && self.is_allocated() {
+            let dbin = self.resp_bufp.cast::<binary::ErlDrvBinary>();
+            // SAFETY: a binary-mode callback that replaces the stack pointer returns
+            // an initialized ErlDrvBinary and transfers ownership of its reference.
+            unsafe { (*dbin).orig_size as usize }
+        } else {
+            self.resp_size
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        if self.is_null() {
+            return &[];
+        }
+        let ptr = if self.is_binary() && self.is_allocated() {
+            binary::bytes_ptr(self.resp_bufp.cast())
+        } else {
+            self.resp_bufp.cast()
+        };
+        // SAFETY: an accepted control callback initialized the returned byte count. The
+        // caller's stack buffer or the owned driver allocation stays live for this borrow.
+        unsafe { std::slice::from_raw_parts(ptr, self.len()) }
+    }
+
+    pub(crate) fn into_driver_binary(mut self) -> arinsal_alloc::raw::OwnedBinaryRef {
+        debug_assert!(self.is_binary() && self.is_allocated());
+        binary::take_binary(std::mem::replace(&mut self.resp_bufp, ptr::null_mut()).cast())
+    }
+}
+
+impl Drop for ControlReply<'_> {
+    fn drop(&mut self) {
+        if self.is_allocated() {
+            if self.is_binary() {
+                binary::free_binary(self.resp_bufp.cast());
+            } else {
+                binary::free(self.resp_bufp.cast());
+            }
+        }
     }
 }
 

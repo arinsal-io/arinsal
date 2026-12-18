@@ -416,7 +416,7 @@ impl BeamModuleAssembler {
     // instr_guard_bifs.cpp:813-822,906-913, OTP-29.1.1.
     pub(crate) fn emit_get_map_element_call(&mut self, target: usize) {
         emit_enter_runtime(&mut self.code, 6, Update::NONE);
-        self.code.emit(|e| runtime_call(e, target));
+        self.fragment_call(target);
         emit_leave_runtime(&mut self.code, 6, Update::NONE);
     }
 
@@ -475,9 +475,9 @@ impl BeamModuleAssembler {
         let count = (args.len() / 3) as u64;
         self.code.emit(|e| {
             e.mov_const(ARG4, count)?;
-            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-            runtime_call(e, addr(crate::rt::beam_jit_get_map_elements as *const ()))
+            crate::arm::beam_asm::load_x_reg_array(e, ARG2)
         });
+        self.fragment_call(addr(crate::rt::beam_jit_get_map_elements as *const ()));
         emit_leave_runtime(&mut self.code, 6, Update::X_REGS);
         self.code.cbz(ARG1, fail);
         self.code.bind(done);

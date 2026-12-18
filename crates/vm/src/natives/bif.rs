@@ -1155,15 +1155,13 @@ fn do_send(
         if opts.priority {
             p.erts_proc_sig_send_altact_msg(to, msg, true);
         } else {
-            crate::erts_proc_sched_data(p, |p, esdp| {
-                crate::erts_proc_lookup_raw(esdp, pid, |receiver| {
-                    let receiver_locks = if std::ptr::eq(p.process(), &**receiver.proc_ref()) {
-                        ERTS_PROC_LOCK_MAIN
-                    } else {
-                        0
-                    };
-                    p.erts_send_message(receiver, receiver_locks, msg);
-                });
+            crate::erts_proc_lookup_raw(pid, |receiver| {
+                let receiver_locks = if std::ptr::eq(p.process(), &**receiver.proc_ref()) {
+                    ERTS_PROC_LOCK_MAIN
+                } else {
+                    0
+                };
+                p.erts_send_message(receiver, receiver_locks, msg);
             });
         }
         return 0;
@@ -1243,34 +1241,30 @@ fn do_send(
 
         match crate::register::erts_whereis_name_to_id(Some(p.process()), name) {
             Some(RegId::Proc(pid)) => {
-                let found = crate::erts_proc_sched_data(p, |p, esdp| {
-                    crate::erts_proc_lookup_raw(esdp, pid, |receiver| {
-                        if !local_tuple {
-                            if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
-                                trace::trace_send(p.as_ptr(), to, msg);
-                            }
-                            if trace::saves_calls(p.process().psd()) {
-                                trace::save_call(p, trace::SavedCall::Send);
-                            }
+                let found = crate::erts_proc_lookup_raw(pid, |receiver| {
+                    if !local_tuple {
+                        if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
+                            trace::trace_send(p.as_ptr(), to, msg);
                         }
-                        if opts.priority {
-                            p.erts_proc_sig_send_altact_msg(
-                                pid.to_term().expect("registered internal pid"),
-                                msg,
-                                true,
-                            );
+                        if trace::saves_calls(p.process().psd()) {
+                            trace::save_call(p, trace::SavedCall::Send);
+                        }
+                    }
+                    if opts.priority {
+                        p.erts_proc_sig_send_altact_msg(
+                            pid.to_term().expect("registered internal pid"),
+                            msg,
+                            true,
+                        );
+                    } else {
+                        let receiver_locks = if std::ptr::eq(p.process(), &**receiver.proc_ref()) {
+                            ERTS_PROC_LOCK_MAIN
                         } else {
-                            let receiver_locks =
-                                if std::ptr::eq(p.process(), &**receiver.proc_ref()) {
-                                    ERTS_PROC_LOCK_MAIN
-                                } else {
-                                    0
-                                };
-                            p.erts_send_message(receiver, receiver_locks, msg);
-                        }
-                    })
-                })
-                .flatten();
+                            0
+                        };
+                        p.erts_send_message(receiver, receiver_locks, msg);
+                    }
+                });
                 if found.is_some() {
                     return 0;
                 }
@@ -1594,39 +1588,35 @@ fn link_opt(p: &mut crate::CP<'_>, other: Term, opts: Term) -> Term {
         if pid == me {
             return ok;
         }
-        return crate::erts_proc_sched_data(p, |p, esdp| {
-            if crate::erts_proc_lookup(esdp, pid, |_| ()).is_none() && !p.process().trap_exit() {
-                return link_no_proc(p);
+        if crate::erts_proc_lookup(pid, |_| ()).is_none() && !p.process().trap_exit() {
+            return link_no_proc(p);
+        }
+        let (send, before) = link_node_create(
+            p.links_mut(),
+            pid.into(),
+            || crate::proc_create::process_link(pid, priority),
+            priority,
+        );
+        if send {
+            let c_p = p.proc_ptr();
+            let rlnk = crate::proc_create::process_link(me, false);
+            let node = crate::proc_create::ProcessMonitorData::link_signal(rlnk);
+            if let Err(node) =
+                crate::erts_proc_sig_send_link(Some(c_p.process()), me.into(), pid, node)
+            {
+                // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL).
+                let link = crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
+                crate::process::erts_proc_sig_send_link_exit(
+                    None,
+                    pid.into(),
+                    link,
+                    Term::atom(atoms::NOPROC),
+                    Term::NIL,
+                );
             }
-            let (send, before) = link_node_create(
-                p.links_mut(),
-                pid.into(),
-                || crate::proc_create::process_link(pid, priority),
-                priority,
-            );
-            if send {
-                let c_p = p.proc_ptr();
-                let rlnk = crate::proc_create::process_link(me, false);
-                let node = crate::proc_create::ProcessMonitorData::link_signal(rlnk);
-                if let Err(node) =
-                    crate::erts_proc_sig_send_link(Some(c_p.process()), me.into(), pid, node)
-                {
-                    // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL).
-                    let link =
-                        crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
-                    crate::process::erts_proc_sig_send_link_exit(
-                        None,
-                        pid.into(),
-                        link,
-                        Term::atom(atoms::NOPROC),
-                        Term::NIL,
-                    );
-                }
-            }
-            link_prio_item_change(p, before, priority);
-            ok
-        })
-        .expect("link runs on a scheduler");
+        }
+        link_prio_item_change(p, before, priority);
+        return ok;
     }
     if other.is_port() {
         // `!prt && !(c_p->flags & F_TRAP_EXIT)`: res_no_proc.
@@ -2256,8 +2246,8 @@ pub(crate) extern "C" fn unalias_1(
         return bif_badarg(c_p);
     }
     let mine = reference
-        .local_pid_ref_pid_data()
-        .is_some_and(|pid| Some(pid) == p.process().self_pid().map(Pid::data));
+        .local_pid_ref_pid()
+        .is_some_and(|pid| Some(pid) == p.process().self_pid().map(Term::from));
     Term::atom(if mine && crate::signals::unalias_origin(p, reference) {
         atoms::TRUE
     } else {
@@ -3295,15 +3285,7 @@ pub(crate) extern "C" fn erts_internal_group_leader_3(
     if !crate::dist::ctl_is_internal_ref(reference) {
         return bif_badarg(c_p);
     }
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        crate::erl_proc_sig_queue::erts_proc_sig_send_group_leader(
-            Some((p, esdp)),
-            pid,
-            leader,
-            reference,
-        );
-    })
-    .expect("group_leader runs on a scheduler");
+    crate::erl_proc_sig_queue::erts_proc_sig_send_group_leader(Some(p), pid, leader, reference);
     Term::atom(atoms::OK)
 }
 

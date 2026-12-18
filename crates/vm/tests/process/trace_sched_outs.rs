@@ -30,11 +30,12 @@ const SOURCE: &str = r#"-module(trace_sched_outs).
 run(spawned_reverse) ->
     Me = self(),
     L = lists:seq(1, 800000),
-    Fun = fun() -> lists:reverse(L, []) end,
-    {Pid, Mon} = spawn_opt(fun() -> receive go -> Fun(), ok end end,
+    %% erl_process.c (erl_create_process, erts_schedule): inherit tracing before
+    %% the child is runnable, so its first 'in' still sees the initial apply/2 MFA.
+    1 = erlang:trace(Me, true, [set_on_first_spawn, running, {tracer, Me}]),
+    {Pid, Mon} = spawn_opt(fun() -> lists:reverse(L, []), ok end,
                            [monitor, {min_heap_size, 4000000}]),
-    erlang:trace(Pid, true, [running, {tracer, Me}]),
-    Pid ! go,
+    1 = erlang:trace(Me, false, [running]),
     events(Pid, Mon);
 run(Case) ->
     Me = self(),
@@ -51,12 +52,20 @@ run(Case) ->
 events(Pid, Mon) ->
     iolist_to_binary(lists:join(" ", [fmt(E) || E <- collect(Pid, Mon, [])])).
 
-collect(Pid, Mon, Acc) ->
+collect(Pid, End, Acc) ->
     receive
-        {trace, Pid, in, MFA} -> collect(Pid, Mon, [{in, MFA} | Acc]);
-        {trace, Pid, out, MFA} -> collect(Pid, Mon, [{out, MFA} | Acc]);
-        {trace, Pid, _, _} -> collect(Pid, Mon, Acc);
-        {'DOWN', Mon, process, Pid, normal} -> lists:reverse(Acc)
+        {trace, Pid, in, MFA} -> collect(Pid, End, [{in, MFA} | Acc]);
+        {trace, Pid, out, MFA = {trace_sched_outs, wait_for_go, 0}} ->
+            Pid ! go,
+            collect(Pid, End, [{out, MFA} | Acc]);
+        {trace, Pid, out, MFA} -> collect(Pid, End, [{out, MFA} | Acc]);
+        {trace, Pid, _, _} -> collect(Pid, End, Acc);
+        {'DOWN', End, process, Pid, normal} ->
+            %% erl_bif_trace.c (erts_internal_trace_3, trace_delivered_1):
+            %% clearing the child's flag can yield with running tracing still
+            %% enabled. Drain from the tracer once the child's work has ended.
+            collect(Pid, erlang:trace_delivered(Pid), Acc);
+        {trace_delivered, Pid, End} -> lists:reverse(Acc)
     end.
 
 fmt({Dir, {M, F, A}}) -> io_lib:format("~s:~s:~s/~w", [Dir, M, F, A]);
@@ -79,11 +88,7 @@ child(Tracer, Case) ->
 
 self_traced(Tracer, Kind, Data) ->
     erlang:trace(self(), true, [running, {tracer, Tracer}]),
-    work(Kind, Data),
-    erlang:trace(self(), false, [running]),
-    TD = erlang:trace_delivered(self()),
-    receive {trace_delivered, _, TD} -> ok end,
-    ok.
+    work(Kind, Data).
 
 parse(Case) ->
     case atom_to_list(Case) of
@@ -101,11 +106,7 @@ data(_) -> [].
 work(empty, _) -> ok;
 work(loop, _) -> loop(200000);
 work(member, L) -> false = lists:member(x, L), ok;
-work(recv_wait, _) ->
-    Me = self(),
-    spawn(fun() -> timer:sleep(30), Me ! go end),
-    receive go -> ok after 2000 -> timeout end,
-    ok;
+work(recv_wait, _) -> wait_for_go();
 work(send, _) ->
     Me = self(),
     Me ! a, Me ! b,
@@ -117,37 +118,25 @@ work(send, _) ->
 work(mixed, _) ->
     loop(100000),
     Me = self(),
-    spawn(fun() -> timer:sleep(30), Me ! go end),
-    receive go -> ok after 2000 -> timeout end,
+    wait_for_go(),
     Me ! x,
     loop(100000),
     ok.
+
+%% The tracer sends go on the wait's 'out' so the message cannot arrive before the wait.
+wait_for_go() -> receive go -> ok end.
 
 loop(0) -> ok;
 loop(N) -> loop(N - 1).
 "#;
 
-/// The text of a debug-printed binary, or the debug text itself.
-fn text(debug: &str) -> String {
-    let Some(inner) = debug
-        .strip_prefix("Binary([")
-        .and_then(|rest| rest.strip_suffix("])"))
-    else {
-        return debug.to_string();
+fn trace_text(term: OwnedTerm) -> String {
+    let OwnedTerm::Binary(ref bytes) = term else {
+        panic!("expected trace text, got {term:?}");
     };
-    let bytes: Vec<u8> = inner
-        .split(", ")
-        .filter_map(|byte| byte.parse().ok())
-        .collect();
-    String::from_utf8_lossy(&bytes).replace("trace_sched_outs:", "")
-}
-
-/// `outs=<n> <first events>`: enough to see how a mismatch differs.
-fn summary(debug: &str) -> String {
-    let text = text(debug);
-    let outs = text.matches("out:").count();
-    let head: Vec<&str> = text.split(' ').take(6).collect();
-    format!("outs={outs} {head:?}")
+    std::str::from_utf8(bytes)
+        .expect("UTF-8 trace text")
+        .to_owned()
 }
 
 #[test]
@@ -160,30 +149,23 @@ fn running_trace_reports_the_erts_in_and_out_events() {
         .compile_named(MODULE, SOURCE, &[])
         .expect("compile trace_sched_outs");
     reference.load(MODULE, &beam).expect("load into erl");
-    let expected: Vec<(&str, OwnedTerm)> = CASES
+    let expected: Vec<_> = CASES
         .iter()
         .map(
             |case| match reference.call(MODULE, "run", &[OwnedTerm::Atom((*case).into())]) {
-                CallResult::Ok(term) => (*case, term),
+                CallResult::Ok(term) => (*case, trace_text(term)),
                 other => panic!("{MODULE}:run({case}) on erl: {other:?}"),
             },
         )
         .collect();
 
-    let mut failures = Vec::new();
-    for (case, want) in &expected {
-        let actual = crate::common::peer_eval(&[], &[&beam], &format!("{MODULE}:run('{case}')"));
-        if actual != *want {
-            failures.push(format!(
-                "JIT {case}: erl {} / arinsal {}",
-                summary(&format!("{want:?}")),
-                summary(&format!("{actual:?}"))
-            ));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "differs from erl:\n{}",
-        failures.join("\n")
-    );
+    let actual: Vec<_> = CASES
+        .iter()
+        .map(|case| {
+            let term = crate::common::peer_eval(&[], &[&beam], &format!("{MODULE}:run('{case}')"));
+            (*case, trace_text(term))
+        })
+        .collect();
+
+    similar_asserts::assert_eq!(actual, expected);
 }

@@ -279,9 +279,10 @@ pub fn hashmap_subtree_size(node: Term) -> usize {
 // Port of erts/emulator/beam/erl_map.c:644-668 (erts_hashmap_from_array), OTP-29.1.1.
 pub unsafe fn hashmap_from_array<H: HeapAlloc + ?Sized>(
     leaves: &[[Term; 2]],
+    reject_dupkeys: bool,
     heap: &mut H,
     random: &mut impl FnMut() -> u32,
-) -> Term {
+) -> Option<Term> {
     let mut hxns = HxNodeArray::new(leaves.len(), ErtsAlcType::TMP);
     for (i, leaf) in leaves.iter().enumerate() {
         hxns.push(HxNode {
@@ -291,8 +292,7 @@ pub unsafe fn hashmap_from_array<H: HeapAlloc + ?Sized>(
             i,
         });
     }
-    hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, random)
-        .expect("duplicates accepted")
+    hashmap_from_unsorted_array_with_random(&mut hxns, reject_dupkeys, heap, random)
 }
 
 /// Owns the `hxnode_t` array until map construction or its continuation finishes.

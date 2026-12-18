@@ -83,6 +83,35 @@ results(B, P) ->
 }
 
 #[test]
+fn boyer_moore_restarts_after_suffix_mismatches_like_otp() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let module = "boyer_moore_restart_differential";
+    let source = r#"
+-module(boyer_moore_restart_differential).
+-export([run/0]).
+
+run() ->
+    Prefix = binary:copy(<<"xbcabx">>, 100000),
+    Subject = <<Prefix/binary, "abcabc", Prefix/binary, "abc">>,
+    <<_:3, Unaligned/binary>> = <<0:3, Subject/binary>>,
+    Scope = {scope, {3, byte_size(Subject) - 3}},
+    Needle = <<"abc">>,
+    [begin
+         Split = binary:split(B, P, [global, trim, Scope]),
+         {binary:match(B, P, [Scope]), binary:matches(B, P, [Scope]),
+          [{byte_size(Part), erlang:phash2(Part)} || Part <- Split]}
+     end || B <- [Subject, Unaligned], P <- [Needle, binary:compile_pattern(Needle)]].
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
 fn aho_corasick_compilation_initializes_every_transition() {
     let reference = RefErl::start().expect("OTP 29 reference");
     let source = r#"

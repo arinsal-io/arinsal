@@ -60,18 +60,15 @@ impl ProcRef {
         raw
     }
 
-    /// Run `f` on the process in `slot` for a caller that is a managed thread: the slot's
-    /// reference is released only once every managed thread passed a progress point, and the
-    /// caller passes none while `f` runs, so the block outlives the call. `None` for an empty
-    /// slot.
-    // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.
+    /// Run `f` on the matching process in `slot` while the caller delays thread progress.
+    // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn with_slot_managed<R>(
+    pub(crate) fn with_slot<R>(
         slot: &std::sync::atomic::AtomicPtr<()>,
         id: u64,
         f: impl FnOnce(&Self) -> R,
     ) -> Option<R> {
-        raw::with_slot_managed_word::<R>(slot, id, f)
+        raw::with_slot_word::<R>(slot, id, f)
     }
 }
 

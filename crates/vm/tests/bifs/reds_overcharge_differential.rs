@@ -121,6 +121,58 @@ const ARITH_CASES: &[Case] = &[
         "{big(N), big(max(1, N div 2))}",
         "element(1, In) rem element(2, In)",
     ),
+    // erts_shift charges only the bignum it allocates (bump_reds_linear after big_lshift).
+    case("bignum_bsl", WORDS, 1, "big(N)", "In bsl 100"),
+    case("bignum_bsr", WORDS, 1, "big(N)", "In bsr 100"),
+    case(
+        "bignum_bsr_to_one_digit",
+        WORDS,
+        1,
+        "{big(N), (N - 1) * 64}",
+        "element(1, In) bsr element(2, In)",
+    ),
+    exact_case(
+        "small_bsr_negative_count",
+        &[1],
+        1,
+        "{-2, -2}",
+        "element(1, In) bsr element(2, In)",
+    ),
+    exact_case(
+        "small_bsl_to_bignum",
+        &[1],
+        1,
+        "{-2, 70}",
+        "element(1, In) bsl element(2, In)",
+    ),
+    exact_case(
+        "small_bsr_bignum_count",
+        &[1],
+        1,
+        "{2, 1 bsl 128}",
+        "element(1, In) bsr element(2, In)",
+    ),
+    exact_case(
+        "bignum_bsr_bignum_count",
+        &[1],
+        1,
+        "{big(3), 1 bsl 128}",
+        "element(1, In) bsr element(2, In)",
+    ),
+    exact_case(
+        "small_bsr_system_limit",
+        &[1],
+        1,
+        "{-(1 bsl 59), -(1 bsl 59)}",
+        "try element(1, In) bsr element(2, In) catch error:system_limit -> limit end",
+    ),
+    exact_case(
+        "small_bsl_bignum_system_limit",
+        &[1],
+        1,
+        "{3, 1 bsl 128}",
+        "try element(1, In) bsl element(2, In) catch error:system_limit -> limit end",
+    ),
 ];
 
 const STD: &[usize] = &[1, 1_000, 100_000, 1_000_000];

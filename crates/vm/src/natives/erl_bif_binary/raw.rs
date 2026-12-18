@@ -139,20 +139,16 @@ pub(super) fn split_result_cons(
     source: &BitstringRef,
     offset: usize,
     size: usize,
-    tail: Term,
-) -> Term {
+    list: &mut Term,
+) {
     // SAFETY: the non-overlapping matches bound this range in the live subject.
     // The factory reserved BUILD_SUB_BITSTRING_HEAP_NEED + 2 words per part.
     unsafe {
-        let extracted = arinsal_term::raw::erts_build_sub_bitstring(
-            factory.hp_mut(),
-            source.br_flags,
-            source.br,
-            source.base,
-            offset,
-            size,
-        );
-        factory.take_preallocated(2).cons_at(extracted, tail)
+        let hp = factory.hp_mut();
+        let extracted =
+            erts_build_sub_bitstring(hp, source.br_flags, source.br, source.base, offset, size);
+        *list = crate::natives::raw::cons(*hp, extracted, *list);
+        *hp = (*hp).add(2);
     }
 }
 

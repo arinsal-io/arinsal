@@ -38,7 +38,7 @@ fn fixtures() -> Fixtures {
     (operations, rendered)
 }
 
-fn parse_decimal(value: &str, heap: &mut VecHeap) -> Term {
+fn parse_decimal(value: &str, heap: &mut impl arinsal_term::HeapAlloc) -> Term {
     arith::big::parse_bytes(value.as_bytes(), 10, heap).unwrap()
 }
 
@@ -63,14 +63,18 @@ fn arithmetic_matches_otp_4096_digit_fixtures() {
         let (left_negative, op) = name
             .strip_prefix("negative_")
             .map_or((false, name.as_str()), |op| (true, op));
-        let mut heap = VecHeap::new();
+        let mut heap = arinsal_term::ProcessHeap::new();
         let mut left = parse_decimal(&a_text, &mut heap);
         if left_negative {
             left = parse_decimal(&format!("-{a_text}"), &mut heap);
         }
         let right = parse_decimal(&b_text, &mut heap);
         let result = match op {
-            "add" => arith::add(left, right, &mut heap),
+            "add" => {
+                let result = arith::add(left, right, &mut heap);
+                assert!(result != Term::NON_VALUE, "{name}");
+                Ok(result)
+            }
             "sub" => arith::sub(left, right, &mut heap),
             "mul" => arith::mul(left, right, &mut heap),
             "div" => arith::int_div(left, right, &mut heap),

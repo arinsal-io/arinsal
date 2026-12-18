@@ -1376,7 +1376,7 @@ pub(crate) extern "C" fn ets_delete_1(
         table.mark_deleted();
         let owner = crate::Pid::from_term(table.owner()).expect("a table owner is a local pid");
         if owner != caller_pid {
-            crate::erts_proc_lookup_raw(esdp, owner, |owner| {
+            crate::erts_proc_lookup_raw(owner, |owner| {
                 crate::db::Db::delete_owned_table(owner.proc_ref(), shared)
             })
             .expect("the owner stays in the process table while its table is locked");

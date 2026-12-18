@@ -32,6 +32,6 @@ pub(crate) fn erts_enif_send_copy<'p>(
     };
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     mp.message_words_mut().set_token(undefined);
-    let (msg, _) = hp.copy_message(&mut mp, msg, sz, Term::NIL, 0, &literals);
+    let (msg, []) = hp.copy_message(&mut mp, msg, sz, [], &literals);
     (mp, msg, hp, sz)
 }

@@ -3,12 +3,16 @@
 
 #[allow(unsafe_code)]
 mod raw;
+pub(crate) use raw::mixed_plus;
 pub use raw::sint_to_buf;
 
-use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, atoms, exc};
+use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, ProcessHeap, Term, atoms, exc};
 use std::cmp::Ordering;
 
 use crate::{ArithError, ArithResult};
+
+pub(crate) const POS_BIG: u64 = 0x08;
+pub(crate) const NEG_BIG: u64 = 0x0c;
 
 const DIGITS_PER_SMALL: [u8; 35] = [
     59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
@@ -165,7 +169,7 @@ pub fn sub<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult
 
 /// Multiply two integer terms using OTP's bignum digit representation.
 // Port of erts/emulator/beam/big.c (small_times / big_times), OTP-29.1.1.
-pub fn mul<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+pub fn mul(x: Term, y: Term, heap: &mut ProcessHeap) -> ArithResult {
     if !super::is_integer(x) || !super::is_integer(y) {
         return Err(ArithError::Badarith);
     }
@@ -176,7 +180,7 @@ pub(crate) use raw::mixed_times;
 
 /// Compute `x * y + z` in one result allocation.
 // Port of erts/emulator/beam/big.c (big_mul_add), OTP-29.1.1.
-pub fn mul_add<H: HeapAlloc + ?Sized>(x: Term, y: Term, z: Term, heap: &mut H) -> ArithResult {
+pub fn mul_add(x: Term, y: Term, z: Term, heap: &mut ProcessHeap) -> ArithResult {
     raw::mul_add(x, y, z, heap)
 }
 
@@ -186,43 +190,35 @@ pub fn plus_small<H: HeapAlloc + ?Sized>(x: Term, small: u64, heap: &mut H) -> A
     raw::plus_small(x, small, heap)
 }
 
-/// Shift an integer term arithmetically by a signed machine-sized count.
-// Port of erts/emulator/beam/big.c (big_lshift), OTP-29.1.1.
-pub fn lshift<H: HeapAlloc + ?Sized>(x: Term, shift: i64, heap: &mut H) -> ArithResult {
-    raw::lshift(x, shift, heap)
-}
+pub(crate) use raw::{BIG_ARITY_MAX, lshift, unary_minus};
 
 /// Apply two's-complement bitwise complement to an integer term.
 // Port of erts/emulator/beam/big.c (big_bnot), OTP-29.1.1.
-pub fn bnot<H: HeapAlloc + ?Sized>(x: Term, heap: &mut H) -> ArithResult {
+pub fn bnot(x: Term, heap: &mut ProcessHeap) -> ArithResult {
     raw::bnot(x, heap)
 }
 
 /// Apply integer bitwise AND.
 // Port of erts/emulator/beam/big.c (big_band), OTP-29.1.1.
-pub fn band<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+pub fn band(x: Term, y: Term, heap: &mut ProcessHeap) -> ArithResult {
     raw::bitwise(x, y, raw::BitOp::And, heap)
 }
 
 /// Apply integer bitwise OR.
 // Port of erts/emulator/beam/big.c (big_bor), OTP-29.1.1.
-pub fn bor<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+pub fn bor(x: Term, y: Term, heap: &mut ProcessHeap) -> ArithResult {
     raw::bitwise(x, y, raw::BitOp::Or, heap)
 }
 
 /// Apply integer bitwise XOR.
 // Port of erts/emulator/beam/big.c (big_bxor), OTP-29.1.1.
-pub fn bxor<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+pub fn bxor(x: Term, y: Term, heap: &mut ProcessHeap) -> ArithResult {
     raw::bitwise(x, y, raw::BitOp::Xor, heap)
 }
 
 /// Compute truncating integer quotient and remainder.
 // Port of erts/emulator/beam/big.c (big_div_rem), OTP-29.1.1.
-pub fn div_rem<H: HeapAlloc + ?Sized>(
-    x: Term,
-    y: Term,
-    heap: &mut H,
-) -> Result<(Term, Term), ArithError> {
+pub fn div_rem(x: Term, y: Term, heap: &mut ProcessHeap) -> Result<(Term, Term), ArithError> {
     raw::div_rem(x, y, heap)
 }
 

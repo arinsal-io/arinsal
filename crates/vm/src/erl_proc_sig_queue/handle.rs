@@ -186,13 +186,7 @@ impl crate::CP<'_> {
     /// 1/`ERTS_SIG_REDS_CNT_FACTOR` reduction, without the `cnt++` every signal costs.
     // Port of the signal cases of erts/emulator/beam/erl_proc_sig_queue.c:6336-6968
     // (erts_proc_sig_handle_incoming), OTP-29.1.1.
-    fn handle_signal(
-        &mut self,
-        esdp: &ErtsSchedulerData,
-        signal: Signal,
-        next: SaveField,
-        traced: bool,
-    ) -> i32 {
+    fn handle_signal(&mut self, signal: Signal, next: SaveField, traced: bool) -> i32 {
         match signal {
             // Port of erl_bif_info.c:4998-5022 (proc_sig_block), OTP-29.1.1.
             crate::Signal::ProcSigBlock(milliseconds) => {
@@ -224,11 +218,11 @@ impl crate::CP<'_> {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794
                 // (ERTS_SIG_Q_OP_PROCESS_INFO, handle_process_info at :5312, which costs at
                 // least 8), OTP-29.1.1.
-                crate::natives::proc::handle_process_info(self, esdp, request)
+                crate::natives::proc::handle_process_info(self, request)
             }
             crate::Signal::GroupLeader(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6778 (ERTS_SIG_Q_OP_GROUP_LEADER).
-                crate::erl_proc_sig_queue::handle_group_leader(self, esdp, request);
+                crate::erl_proc_sig_queue::handle_group_leader(self, request);
                 1
             }
             crate::Signal::PersistentMonitorMessage { .. } => {
@@ -912,20 +906,18 @@ fn handle_rpc(
 
     if let Some(requester) = rpc.requester() {
         let sender = crate::CP::bif_p(c_p.cast()).proc_ptr();
-        crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-            crate::erts_proc_lookup(esdp, requester, |rp| {
-                let words = raw::OREF_WORDS;
-                let (mut mp, msg) = Message::alloc_message_fragment(3 + words, true, |hp| {
-                    let msg = rpc.reply(hp, res);
-                    if let Some(bp) = bp {
-                        hp.attach_message_buffer(bp.into_fragment());
-                    }
-                    msg
-                });
-                mp.message_words_mut()
-                    .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
-                crate::erts_queue_proc_message(&sender, rp.proc_ref(), 0, mp, msg, None);
+        crate::erts_proc_lookup(requester, |rp| {
+            let words = raw::OREF_WORDS;
+            let (mut mp, msg) = Message::alloc_message_fragment(3 + words, true, |hp| {
+                let msg = rpc.reply(hp, res);
+                if let Some(bp) = bp {
+                    hp.attach_message_buffer(bp.into_fragment());
+                }
+                msg
             });
+            mp.message_words_mut()
+                .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+            crate::erts_queue_proc_message(&sender, rp.proc_ref(), 0, mp, msg, None);
         });
     }
     reds * SIG_REDS_CNT_FACTOR
@@ -977,12 +969,12 @@ fn send_gen_exit_signal(
         pid
     } else {
         debug_assert!(reference == Term::NIL);
-        let Some(pid_data) = to.local_pid_ref_pid_data() else {
+        let Some(pid) = to.local_pid_ref_pid() else {
             return;
         };
         reference = to;
         extra |= sigtag::ALTACT_ALIAS;
-        Pid::from_data(pid_data)
+        Pid::from_internal(pid)
     };
     if prio {
         extra |= sigtag::ALTACT_PRIO;
@@ -1112,8 +1104,8 @@ fn send_gen_exit_signal(
         _ => {}
     }
 
-    if let Some(c_p) = seq_tracer {
-        crate::seq_trace::do_seq_trace_output(c_p.process(), pid, to, s_token, s_message);
+    if seq_tracer.is_some() {
+        crate::seq_trace::do_seq_trace_output(pid, to, s_token, s_message);
     }
 
     // erl_proc_sig_queue.c:1833-1840: ensure we're ordered relative to the sender process if

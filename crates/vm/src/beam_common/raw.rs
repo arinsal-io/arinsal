@@ -80,9 +80,10 @@ fn new_map(
         let mut factory = HeapFactory::proc_init(p.heap_mut());
         // SAFETY: the leaves are committed young-heap conses, owned by the map's process.
         let map = unsafe {
-            arinsal_term::raw::hashmap_from_array(leaves, &mut factory, &mut || {
+            arinsal_term::raw::hashmap_from_array(leaves, false, &mut factory, &mut || {
                 arinsal_erts_process::sched_random::erts_sched_local_random(0)
             })
+            .expect("duplicates accepted")
         };
         factory.erts_factory_close();
         return map;

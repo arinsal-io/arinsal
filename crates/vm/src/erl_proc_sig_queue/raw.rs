@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use super::mailbox::SigNotify;
-use crate::erl_process::{need_dirty_sig_handling, sched_data_key};
+use crate::erl_process::need_dirty_sig_handling;
 use crate::{Pid, Priority, erts_proc_lookup};
 
 const SCHD_SIG_NTFY: ErtsAlcType =
@@ -48,29 +48,27 @@ pub(super) fn schedule_sched_sig_notify(tid: usize, pid: Pid, notify: SigNotify)
 unsafe fn sched_sig_notify(arg: *mut c_void) {
     // SAFETY: the fetch published this SCHD_SIG_NTFY request for one invocation.
     let ssnp = unsafe { &*arg.cast::<ErtsSchedSignalNotify>() };
-    sched_data_key::erts_get_scheduler_data(|esdp| {
-        erts_proc_lookup(esdp, ssnp.pid, |proc| {
-            let state = proc.proc_ref().proc_state().read_acqb();
-            let mut nmsig = ssnp.nmsig != 0;
-            let mut msig = ssnp.msig != 0;
-            if nmsig
-                && (!state.intersects(psflg::SIG_Q | psflg::NMSG_SIG_IN_Q)
-                    || state.intersects(psflg::ACTIVE_SYS))
-            {
-                // Either already handled or someone else set the active-sys flag.
-                nmsig = false;
-            }
-            if msig && state.intersects(psflg::ACTIVE) {
-                // Someone else set the active flag.
-                msig = false;
-            }
-            if nmsig {
-                let enable = if msig { psflg::ACTIVE } else { PsFlg::EMPTY };
-                proc.proc_ref().erts_proc_notify_new_sig(state, enable);
-            } else if msig {
-                proc.proc_ref().erts_proc_notify_new_message(0);
-            }
-        })
+    erts_proc_lookup(ssnp.pid, |proc| {
+        let state = proc.proc_ref().proc_state().read_acqb();
+        let mut nmsig = ssnp.nmsig != 0;
+        let mut msig = ssnp.msig != 0;
+        if nmsig
+            && (!state.intersects(psflg::SIG_Q | psflg::NMSG_SIG_IN_Q)
+                || state.intersects(psflg::ACTIVE_SYS))
+        {
+            // Either already handled or someone else set the active-sys flag.
+            nmsig = false;
+        }
+        if msig && state.intersects(psflg::ACTIVE) {
+            // Someone else set the active flag.
+            msig = false;
+        }
+        if nmsig {
+            let enable = if msig { psflg::ACTIVE } else { PsFlg::EMPTY };
+            proc.proc_ref().erts_proc_notify_new_sig(state, enable);
+        } else if msig {
+            proc.proc_ref().erts_proc_notify_new_message(0);
+        }
     });
     // SAFETY: this invocation owns the live SCHD_SIG_NTFY allocation.
     erts_free(SCHD_SIG_NTFY, unsafe { NonNull::new_unchecked(arg.cast()) });
@@ -118,15 +116,13 @@ pub(super) fn schedule_dirty_signal_handler_notification(
 unsafe fn delayed_notify_dirty_signal_handler(arg: *mut c_void) {
     // SAFETY: the producer published this DSIG_HNDL_NTFY request for one invocation.
     let notification = unsafe { &*arg.cast::<ErtsDirtySignalHandlerNotification>() };
-    sched_data_key::erts_get_scheduler_data(|esdp| {
-        erts_proc_lookup(esdp, notification.pid, |proc| {
-            let state = proc.proc_ref().proc_state().read_acqb();
-            if need_dirty_sig_handling(state) {
-                let prio =
-                    (notification.prio >= 0).then(|| Priority::from_index(notification.prio as u8));
-                super::enqueue::notify_dirty_signal_handler(notification.pid, state, prio);
-            }
-        });
+    erts_proc_lookup(notification.pid, |proc| {
+        let state = proc.proc_ref().proc_state().read_acqb();
+        if need_dirty_sig_handling(state) {
+            let prio =
+                (notification.prio >= 0).then(|| Priority::from_index(notification.prio as u8));
+            super::enqueue::notify_dirty_signal_handler(notification.pid, state, prio);
+        }
     });
     // SAFETY: this invocation owns the live DSIG_HNDL_NTFY allocation.
     erts_free(DSIG_HNDL_NTFY, unsafe {

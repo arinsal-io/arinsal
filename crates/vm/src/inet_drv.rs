@@ -405,7 +405,7 @@ mod entry {
         super::tcp_inet_command(
             port,
             sock,
-            port.caller_data().map(Pid::from_data),
+            Pid::from_term(port.caller()),
             crate::drv::output_bytes(buf, len),
         );
     }
@@ -418,7 +418,7 @@ mod entry {
         super::tcp_inet_commandv(
             port,
             sock,
-            port.caller_data().map(Pid::from_data),
+            Pid::from_term(port.caller()),
             crate::drv::outputv_ev(ev),
         );
     }
@@ -437,7 +437,7 @@ mod entry {
         super::tcp_inet_ctl(
             port,
             sock,
-            Pid::from_data(port.caller()),
+            Pid::from_internal(port.caller()),
             i64::from(cmd) - super::MAGIC,
             crate::drv::control_bytes(buf, len),
             crate::drv::mem::deref_mut(rbuf).expect("control reply pointer"),
@@ -658,50 +658,52 @@ fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 
     let len = ev.size;
     let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     inet_output_count(&mut inner.inet, len + h_len);
-    crate::drv::mem::iovec_with_header(ev, &buf[..h_len], |ev| {
-        let sz = handle.driver_sizeq();
-        if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 || sz > 0 {
-            handle.driver_enqv(ev, 0);
-            return tcp_check_high(handle, inner, sz + ev.size);
-        }
-        // Shortcut for an empty send.
-        if h_len == 0 && len == 0 {
-            return 0;
-        }
-        let n = if inet_ignored(&inner.inet) {
-            inner.inet.flags |= INET_IGNORE_WRITE;
+    if h_len > 0 {
+        raw::tcp_sendv_header(ev, &buf, h_len);
+    }
+    let sz = handle.driver_sizeq();
+    if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 || sz > 0 {
+        handle.driver_enqv(ev, 0);
+        return tcp_check_high(handle, inner, sz + ev.size);
+    }
+    // Shortcut for an empty send.
+    if h_len == 0 && len == 0 {
+        return 0;
+    }
+    let vsize = ev.vsize.min(max_vsize() as i32);
+    let n = if inet_ignored(&inner.inet) {
+        inner.inet.flags |= INET_IGNORE_WRITE;
+        0
+    } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
+        handle.driver_enqv(ev, 0);
+        add_multi_timer(
+            handle,
+            inner,
+            Term::atom(arinsal_term::atoms::UNDEFINED),
+            0,
+            tcp_inet_delay_send,
+        );
+        return 0;
+    } else {
+        let fd = inner.inet.s.as_raw_fd();
+        let n = sock_sendv(fd, ev.iov.cast(), vsize);
+        if n < 0 {
+            let err = last_errno();
+            if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                return tcp_send_error(handle, inner, err);
+            }
             0
-        } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
-            handle.driver_enqv(ev, 0);
-            add_multi_timer(
-                handle,
-                inner,
-                Term::atom(arinsal_term::atoms::UNDEFINED),
-                0,
-                tcp_inet_delay_send,
-            );
+        } else if n as usize == ev.size {
             return 0;
         } else {
-            let fd = inner.inet.s.as_raw_fd();
-            let n = sock_sendv(fd, crate::drv::mem::iovec_send_slice(ev, max_vsize()));
-            if n < 0 {
-                let err = last_errno();
-                if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
-                    return tcp_send_error(handle, inner, err);
-                }
-                0
-            } else if n as usize == ev.size {
-                return 0;
-            } else {
-                n as usize
-            }
-        };
-        handle.driver_enqv(ev, n);
-        if !inet_ignored(&inner.inet) {
-            sock_select(handle, &mut inner.inet, FD_WRITE | FD_CLOSE, true);
+            n as usize
         }
-        0
-    })
+    };
+    handle.driver_enqv(ev, n);
+    if !inet_ignored(&inner.inet) {
+        sock_select(handle, &mut inner.inet, FD_WRITE | FD_CLOSE, true);
+    }
+    0
 }
 
 /// Send one buffer without blocking; returns as `tcp_sendv`.
@@ -741,7 +743,7 @@ fn tcp_send(handle: Port, inner: &mut TcpDescriptor, ptr: &[u8]) -> i32 {
                 iov_len: len,
             },
         ];
-        let n = sock_sendv(fd, &iov);
+        let n = sock_sendv(fd, iov.as_ptr(), iov.len() as i32);
         if n < 0 {
             let err = last_errno();
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
@@ -1211,9 +1213,7 @@ fn accept_socket(
     match state {
         INET_STATE_ACCEPTING => {
             let mut monitor = ErlDrvMonitor::uninit();
-            if handle.monitor_process(crate::drv::termspec::mk_pid(caller.data()), &mut monitor)
-                != 0
-            {
+            if handle.monitor_process(caller.word() as usize, &mut monitor) != 0 {
                 return ctl_xerror("noproc", rbuf, rsize);
             }
             // deq_async_w_tmo + enq_old_multi_op: the single acceptor heads the queue with
@@ -1251,9 +1251,7 @@ fn accept_socket(
         }
         INET_STATE_MULTI_ACCEPTING => {
             let mut monitor = ErlDrvMonitor::uninit();
-            if handle.monitor_process(crate::drv::termspec::mk_pid(caller.data()), &mut monitor)
-                != 0
-            {
+            if handle.monitor_process(caller.word() as usize, &mut monitor) != 0 {
                 return ctl_xerror("noproc", rbuf, rsize);
             }
             let mut mtd = ptr::null_mut();
@@ -1272,9 +1270,7 @@ fn accept_socket(
         _ => match sock_accept(inner) {
             Err(err) if err == libc::EAGAIN || err == libc::EWOULDBLOCK => {
                 let mut monitor = ErlDrvMonitor::uninit();
-                if handle.monitor_process(crate::drv::termspec::mk_pid(caller.data()), &mut monitor)
-                    != 0
-                {
+                if handle.monitor_process(caller.word() as usize, &mut monitor) != 0 {
                     return ctl_xerror("noproc", rbuf, rsize);
                 }
                 // A listening socket has no queued op: the queue is never full here.
@@ -1317,7 +1313,7 @@ fn tcp_inet_process_exit(handle: Port, inner: &mut TcpDescriptor, monitor: &ErlD
     let who = handle.monitored_word(monitor);
     let state = inner.inet.state;
     if state & INET_STATE_MULTI_ACCEPTING == INET_STATE_MULTI_ACCEPTING {
-        let Some(who) = crate::drv::termspec::pid_data(who).map(Pid::from_data) else {
+        let Some(who) = crate::drv::termspec::pid(who) else {
             return;
         };
         let Some(op) = remove_multi_op(inner, who) else {
@@ -1485,13 +1481,18 @@ fn send_empty_out_q_msgs(handle: Port, inner: &mut TcpDescriptor) {
     if subs.subscriber == Term::NON_VALUE {
         return;
     }
-    let mut spec = Spec::new();
+    let mut spec = Spec::<6>::new();
     spec.atom(am().empty_out_q).port(inner.inet.dport).tuple(2);
     send_to_subscribers(handle, subs, true, &spec);
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:15844 (send_to_subscribers), OTP-29.1.1.
-fn send_to_subscribers(port: Port, subs: &mut SubsList, free_subs: bool, msg: &Spec) {
+fn send_to_subscribers<const N: usize>(
+    port: Port,
+    subs: &mut SubsList,
+    free_subs: bool,
+    msg: &Spec<'_, N>,
+) {
     if subs.subscriber == Term::NON_VALUE {
         return;
     }
@@ -1959,7 +1960,9 @@ fn tcp_sendfile_completed(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             tcp_shutdown_async(handle, inner);
         }
     }
-    let mut spec = Spec::new();
+    let mut spec = Spec::<
+        { LOAD_PORT_CNT + LOAD_TUPLE_CNT * 2 + LOAD_ATOM_CNT * 2 + LOAD_UINT_CNT * 2 },
+    >::new();
     spec.atom(am().sendfile)
         .port(handle.id())
         .atom(Term::atom(arinsal_term::atoms::OK))
@@ -1978,7 +1981,7 @@ fn tcp_sendfile_aborted(handle: Port, socket_error: i32) -> i32 {
         libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE => Cow::Borrowed("closed"),
         _ => errno_str(socket_error),
     };
-    let mut spec = Spec::new();
+    let mut spec = Spec::<{ LOAD_PORT_CNT + LOAD_TUPLE_CNT * 2 + LOAD_ATOM_CNT * 3 }>::new();
     spec.atom(am().sendfile)
         .port(handle.id())
         .atom(Term::atom(arinsal_term::atoms::ERROR))
@@ -2577,14 +2580,14 @@ fn init_caller_iov(desc: &mut InetDescriptor, caller: Option<Pid>, ev: &mut ErlI
         return false;
     }
     let mut buf = [0u8; 2];
-    crate::drv::mem::iov_memmove(ev, buf.as_mut_ptr(), buf.len());
+    raw::iov_memmove(ev.iov, buf.as_mut_ptr(), buf.len());
     ev.size -= 2;
     let n = usize::from(u16::from_be_bytes(buf));
     if ev.size < n {
         return false;
     }
     desc.caller_ref = CallerRef::alloc(n);
-    crate::drv::mem::iov_memmove(ev, desc.caller_ref.tag_buf, n);
+    raw::iov_memmove(ev.iov, desc.caller_ref.tag_buf, n);
     ev.size -= n;
     true
 }
@@ -2613,128 +2616,149 @@ pub(crate) fn errno_str(err: i32) -> Cow<'static, str> {
     }
 }
 
-/// `ErlDrvTermData spec[]` filled by the `LOAD_*` macros of inet_drv.c. The `STRING`,
+/// `ErlDrvTermData spec[N]` and its fill index `i`, filled by the `LOAD_*` macros of
+/// inet_drv.c; every sender declares the size erts gives its array. The `STRING`,
 /// `BUF2BINARY`, `BINARY` and `EXT2TERM` entries point at data borrowed for `'a`.
 // Port of erts/emulator/drivers/common/inet_drv.c:1721-1801 (LOAD_* macros), OTP-29.1.1.
-pub(crate) struct Spec<'a> {
-    v: smallvec::SmallVec<[usize; 40]>,
+pub(crate) struct Spec<'a, const N: usize> {
+    v: [std::mem::MaybeUninit<usize>; N],
+    i: usize,
     data: std::marker::PhantomData<&'a [u8]>,
 }
 
-impl<'a> Spec<'a> {
+/// `PACKET_ERL_DRV_TERM_DATA_LEN` without `HAVE_SCTP` (no `sctp_inet` driver here): the spec
+/// of a packet that may carry an address and ancillary data.
+pub(crate) const PACKET_ERL_DRV_TERM_DATA_LEN: usize = 64;
+
+/// `LOAD_ATOM_CNT`.
+pub(crate) const LOAD_ATOM_CNT: usize = 2;
+/// `LOAD_INT_CNT`.
+const LOAD_INT_CNT: usize = 2;
+/// `LOAD_UINT_CNT`.
+const LOAD_UINT_CNT: usize = 2;
+/// `LOAD_PORT_CNT`.
+pub(crate) const LOAD_PORT_CNT: usize = 2;
+/// `LOAD_TUPLE_CNT`.
+pub(crate) const LOAD_TUPLE_CNT: usize = 2;
+/// `LOAD_EXT_CNT`.
+const LOAD_EXT_CNT: usize = 3;
+
+impl<'a, const N: usize> Spec<'a, N> {
+    #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            v: smallvec::SmallVec::new(),
+            v: [const { std::mem::MaybeUninit::uninit() }; N],
+            i: 0,
             data: std::marker::PhantomData,
         }
     }
 
-    fn load(&mut self, tag: usize, args: &[usize]) -> &mut Self {
-        self.v.push(tag);
-        self.v.extend_from_slice(args);
+    /// `(vec)[i] = tag, (vec)[i+1..] = args, i + LOAD_*_CNT`.
+    #[inline(always)]
+    fn load<const K: usize>(&mut self, words: [usize; K]) -> &mut Self {
+        self.v[self.i..self.i + K].write_copy_of_slice(&words);
+        self.i += K;
         self
     }
 
     /// `LOAD_ATOM`.
     pub(crate) fn atom(&mut self, atom: Term) -> &mut Self {
-        self.load(
-            layout::ERL_DRV_ATOM as usize,
-            &[atom.tagged_word() as usize],
-        )
+        self.load([layout::ERL_DRV_ATOM as usize, atom.tagged_word() as usize])
     }
 
     /// `LOAD_INT`.
     pub(crate) fn int(&mut self, value: i64) -> &mut Self {
-        self.load(layout::ERL_DRV_INT as usize, &[value as isize as usize])
+        self.load([layout::ERL_DRV_INT as usize, value as isize as usize])
     }
 
     /// `LOAD_UINT`.
     pub(crate) fn uint(&mut self, value: u64) -> &mut Self {
-        self.load(layout::ERL_DRV_UINT as usize, &[value as usize])
+        self.load([layout::ERL_DRV_UINT as usize, value as usize])
     }
 
     /// `LOAD_PORT`.
     pub(crate) fn port(&mut self, port: Term) -> &mut Self {
-        self.load(
-            layout::ERL_DRV_PORT as usize,
-            &[port.tagged_word() as usize],
-        )
+        self.load([layout::ERL_DRV_PORT as usize, port.tagged_word() as usize])
     }
 
     /// `LOAD_BINARY(spec, i, bin, offs, len)`: `bin` is the driver binary's `ErlDrvBinary`.
     pub(crate) fn binary(&mut self, bin: &'a DrvBinary, offs: usize, len: usize) -> &mut Self {
         let bin = bin.as_ptr() as usize;
-        self.load(layout::ERL_DRV_BINARY as usize, &[bin, len, offs])
+        self.load([layout::ERL_DRV_BINARY as usize, bin, len, offs])
     }
 
     /// `LOAD_BUF2BINARY`.
     pub(crate) fn buf2binary(&mut self, buf: &'a [u8]) -> &mut Self {
-        self.load(
+        self.load([
             layout::ERL_DRV_BUF2BINARY as usize,
-            &[buf.as_ptr() as usize, buf.len()],
-        )
+            buf.as_ptr() as usize,
+            buf.len(),
+        ])
     }
 
     /// `LOAD_STRING`.
     pub(crate) fn string(&mut self, s: &'a [u8]) -> &mut Self {
-        self.load(
+        self.load([
             layout::ERL_DRV_STRING as usize,
-            &[s.as_ptr() as usize, s.len()],
-        )
+            s.as_ptr() as usize,
+            s.len(),
+        ])
     }
 
     /// `LOAD_STRING_CONS`.
     pub(crate) fn string_cons(&mut self, s: &'a [u8]) -> &mut Self {
-        self.load(
+        self.load([
             layout::ERL_DRV_STRING_CONS as usize,
-            &[s.as_ptr() as usize, s.len()],
-        )
+            s.as_ptr() as usize,
+            s.len(),
+        ])
     }
 
     /// `LOAD_TUPLE`.
     pub(crate) fn tuple(&mut self, size: usize) -> &mut Self {
-        self.load(layout::ERL_DRV_TUPLE as usize, &[size])
+        self.load([layout::ERL_DRV_TUPLE as usize, size])
     }
 
     /// `LOAD_NIL`.
     pub(crate) fn nil(&mut self) -> &mut Self {
-        self.load(layout::ERL_DRV_NIL as usize, &[])
+        self.load([layout::ERL_DRV_NIL as usize])
     }
 
     /// `LOAD_LIST`.
     pub(crate) fn list(&mut self, size: usize) -> &mut Self {
-        self.load(layout::ERL_DRV_LIST as usize, &[size])
+        self.load([layout::ERL_DRV_LIST as usize, size])
     }
 
     /// `LOAD_EXT`.
     pub(crate) fn ext(&mut self, buf: &'a [u8]) -> &mut Self {
-        self.load(
+        self.load([
             layout::ERL_DRV_EXT2TERM as usize,
-            &[buf.as_ptr() as usize, buf.len()],
-        )
+            buf.as_ptr() as usize,
+            buf.len(),
+        ])
     }
 
     /// The `ERL_DRV_TUPLE` size word of the last entry (`spec[i - 1]`).
     fn last_word(&self) -> usize {
-        *self.v.last().expect("a loaded specification")
+        self.as_slice()[self.i - 1]
     }
 
     /// Drop the last `n` words (`i - n`).
     fn unload(&mut self, n: usize) {
-        self.v.truncate(self.v.len() - n);
+        self.i -= n;
     }
 }
 
 /// `erl_drv_output_term(desc->dport, spec, i)`: the term to the port owner.
 // Port of erts/emulator/beam/io.c:6248 (erl_drv_output_term), OTP-29.1.1.
-pub(crate) fn erl_drv_output_term(port: Port, spec: &Spec<'_>) -> i32 {
-    port.send_spec(None, &spec.v)
+pub(crate) fn erl_drv_output_term<const N: usize>(port: Port, spec: &Spec<'_, N>) -> i32 {
+    port.send_spec(None, spec.as_slice())
 }
 
 /// `erl_drv_send_term(desc->dport, to, spec, i)`.
 // Port of erts/emulator/beam/io.c:6283 (erl_drv_send_term), OTP-29.1.1.
-pub(crate) fn erl_drv_send_term(port: Port, to: Pid, spec: &Spec<'_>) -> i32 {
-    port.send_spec(Some(crate::drv::termspec::mk_pid(to.data())), &spec.v)
+pub(crate) fn erl_drv_send_term<const N: usize>(port: Port, to: Pid, spec: &Spec<'_, N>) -> i32 {
+    port.send_spec(Some(to.word() as usize), spec.as_slice())
 }
 
 /// `CallerRef.tag_buf`: the external format of the caller tag `prim_inet` puts before the
@@ -2769,7 +2793,8 @@ impl Drop for CallerRef {
 /// `{inet_async, Port, Ref, ok}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2492 (send_async_ok), OTP-29.1.1.
 fn send_async_ok(port: Port, aref: i32, recipient: Pid) -> i32 {
-    let mut spec = Spec::new();
+    let mut spec =
+        Spec::<{ 2 * LOAD_ATOM_CNT + LOAD_PORT_CNT + LOAD_INT_CNT + LOAD_TUPLE_CNT }>::new();
     spec.atom(am().inet_async)
         .port(port.id())
         .int(i64::from(aref))
@@ -2781,7 +2806,9 @@ fn send_async_ok(port: Port, aref: i32, recipient: Pid) -> i32 {
 /// `{inet_async, Port, Ref, {ok, Port2}}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2514 (send_async_ok_port), OTP-29.1.1.
 fn send_async_ok_port(port: Port, aref: i32, recipient: Pid, port2: Term) -> i32 {
-    let mut spec = Spec::new();
+    let mut spec = Spec::<
+        { 2 * LOAD_ATOM_CNT + 2 * LOAD_PORT_CNT + LOAD_INT_CNT + 2 * LOAD_TUPLE_CNT },
+    >::new();
     spec.atom(am().inet_async)
         .port(port.id())
         .int(i64::from(aref))
@@ -2795,7 +2822,8 @@ fn send_async_ok_port(port: Port, aref: i32, recipient: Pid, port2: Term) -> i32
 /// `{inet_async, Port, Ref, {error, Reason}}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2540 (send_async_error), OTP-29.1.1.
 fn send_async_error(port: Port, aref: i32, recipient: Pid, reason: &str) -> i32 {
-    let mut spec = Spec::new();
+    let mut spec =
+        Spec::<{ 3 * LOAD_ATOM_CNT + LOAD_PORT_CNT + LOAD_INT_CNT + 2 * LOAD_TUPLE_CNT }>::new();
     spec.atom(am().inet_async)
         .port(port.id())
         .int(i64::from(aref))
@@ -2823,7 +2851,7 @@ pub(crate) fn enq_async_w_tmo(
     }
     let slot = desc.op_queue[0].write(InetAsyncOp {
         id,
-        caller: Pid::from_data(port.caller()),
+        caller: Pid::from_internal(port.caller()),
         req,
         tmo: InetAsyncTmo { value: timeout },
         monitor: monitor.unwrap_or_else(ErlDrvMonitor::uninit),
@@ -2978,7 +3006,11 @@ fn demonitor_op(port: Port, op: &InetAsyncOp) {
 /// Append the caller tag, then send to `desc->caller`, which is then forgotten
 /// (`desc->caller = am_undefined; end_caller_ref`). No caller: nothing is sent.
 // Port of erts/emulator/drivers/common/inet_drv.c:2618 (inet_reply_finish), OTP-29.1.1.
-fn inet_reply_finish(port: Port, desc: &mut InetDescriptor, mut spec: Spec<'_>) -> i32 {
+fn inet_reply_finish<const N: usize>(
+    port: Port,
+    desc: &mut InetDescriptor,
+    spec: &mut Spec<'_, N>,
+) -> i32 {
     let result = if let Some(caller) = Pid::from_term(desc.caller) {
         if !desc.caller_ref.tag_buf.is_null() {
             let tuple_size = spec.last_word();
@@ -2986,7 +3018,7 @@ fn inet_reply_finish(port: Port, desc: &mut InetDescriptor, mut spec: Spec<'_>) 
             let tag = crate::drv::mem::slice(desc.caller_ref.tag_buf, desc.caller_ref.tag_len);
             spec.ext(tag).tuple(tuple_size + 1);
         }
-        erl_drv_send_term(port, caller, &spec)
+        erl_drv_send_term(port, caller, spec)
     } else {
         0
     };
@@ -2998,12 +3030,13 @@ fn inet_reply_finish(port: Port, desc: &mut InetDescriptor, mut spec: Spec<'_>) 
 /// `{inet_reply, S, Atom, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2668 (inet_reply_am), OTP-29.1.1.
 fn inet_reply_am(port: Port, desc: &mut InetDescriptor, atom: Term) -> i32 {
-    let mut spec = Spec::new();
+    let mut spec =
+        Spec::<{ 2 * LOAD_ATOM_CNT + LOAD_PORT_CNT + LOAD_TUPLE_CNT + LOAD_EXT_CNT }>::new();
     spec.atom(am().inet_reply)
         .port(desc.dport)
         .atom(atom)
         .tuple(3);
-    inet_reply_finish(port, desc, spec)
+    inet_reply_finish(port, desc, &mut spec)
 }
 
 /// `{inet_reply, S, ok, CallerTag}` to `desc->caller`.
@@ -3015,14 +3048,15 @@ pub(crate) fn inet_reply_ok(port: Port, desc: &mut InetDescriptor) -> i32 {
 /// `{inet_reply, S, {error, Reason}, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2719 (inet_reply_error_am), OTP-29.1.1.
 pub(crate) fn inet_reply_error_am(port: Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
-    let mut spec = Spec::new();
+    let mut spec =
+        Spec::<{ 3 * LOAD_ATOM_CNT + LOAD_PORT_CNT + 2 * LOAD_TUPLE_CNT + LOAD_EXT_CNT }>::new();
     spec.atom(am().inet_reply)
         .port(desc.dport)
         .atom(Term::atom(arinsal_term::atoms::ERROR))
         .atom(crate::atom_cache::put(reason))
         .tuple(2)
         .tuple(3);
-    inet_reply_finish(port, desc, spec)
+    inet_reply_finish(port, desc, &mut spec)
 }
 
 /// `{inet_reply, S, {error, Errno}, CallerTag}` to `desc->caller`.
@@ -3034,7 +3068,7 @@ pub(crate) fn inet_reply_error(port: Port, desc: &mut InetDescriptor, err: i32) 
 /// `{tcp_error, S, Error}` to the owner.
 // Port of erts/emulator/drivers/common/inet_drv.c:4079 (tcp_error_message), OTP-29.1.1.
 fn tcp_error_message(port: Port, reason: &str) -> i32 {
-    let mut spec = Spec::new();
+    let mut spec = Spec::<8>::new();
     spec.atom(am().tcp_error)
         .port(port.id())
         .atom(crate::atom_cache::put(reason))
@@ -3050,7 +3084,7 @@ pub(crate) fn packet_passive_message(port: Port, desc: &InetDescriptor) -> i32 {
     } else {
         am().udp_passive
     };
-    let mut spec = Spec::new();
+    let mut spec = Spec::<6>::new();
     spec.atom(passive).port(port.id()).tuple(2);
     erl_drv_output_term(port, &spec)
 }
@@ -3060,8 +3094,8 @@ pub(crate) fn packet_passive_message(port: Port, desc: &InetDescriptor) -> i32 {
 /// (`LOAD_BINARY`), otherwise the bytes are copied (`LOAD_BUF2BINARY`).
 // Port of erts/emulator/drivers/common/inet_drv.c:3987 (tcp_message), 4024 (tcp_binary_message)
 // and 3870 (inet_async_binary_data), OTP-29.1.1.
-pub(crate) fn load_packet_data<'a>(
-    spec: &mut Spec<'a>,
+pub(crate) fn load_packet_data<'a, const N: usize>(
+    spec: &mut Spec<'a, N>,
     buf: &'a [u8],
     bin: Option<(&'a DrvBinary, usize)>,
     binary: bool,
@@ -3211,18 +3245,18 @@ fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             }
             return 0;
         }
-        let iov =
-            crate::drv::mem::slice(iov.cast::<libc::iovec>(), (vsize as usize).min(max_vsize()));
-        let mut n = sock_sendv(fd, iov);
+        let vsize = vsize.min(max_vsize() as i32);
+        let mut n = sock_sendv(fd, iov.cast(), vsize);
         if n == 0 {
             // inet_drv.c:14331-14346: some kernels return 0 for sizes over the 32-bit
             // signed maximum; send the first non-empty entry with `sock_send`.
+            let iov = crate::drv::mem::slice(iov.cast::<libc::iovec>(), vsize as usize);
             n = iov.iter().find(|iov| iov.iov_len != 0).map_or(0, |first| {
                 let one = libc::iovec {
                     iov_base: first.iov_base,
                     iov_len: first.iov_len.min(0x7FFF_FFFF),
                 };
-                sock_sendv(fd, std::slice::from_ref(&one))
+                sock_sendv(fd, &one, 1)
             });
         }
         if n < 0 {
@@ -3488,7 +3522,7 @@ fn tcp_recv_error(handle: Port, inner: &mut TcpDescriptor, err: i32) -> i32 {
 fn tcp_closed_message(handle: Port, inner: &mut TcpDescriptor) {
     if inner.tcp_add_flags & TCP_ADDF_CLOSE_SENT == 0 {
         inner.tcp_add_flags |= TCP_ADDF_CLOSE_SENT;
-        let mut spec = Spec::new();
+        let mut spec = Spec::<6>::new();
         spec.atom(am().tcp_closed).port(handle.id()).tuple(2);
         erl_drv_output_term(handle, &spec);
     }
@@ -3635,20 +3669,15 @@ fn tcp_reply_data(
     let ty = packet_type(inner.inet.htype).expect("tcp_remain found a packet");
     let bin = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
     let start = inner.i_ptr_start.addr() - bin.bytes_ptr().addr();
-    let (offs, bodylen) = {
-        let buf = bin.bytes(start..start + len);
-        let body = packet_get_body(ty, buf);
-        (
-            start + (body.as_ptr() as usize - buf.as_ptr() as usize),
-            body.len(),
-        )
-    };
+    let buf = bin.bytes(start..start + len);
+    let body = packet_get_body(ty, buf);
+    let offs = start + (body.as_ptr() as usize - buf.as_ptr() as usize);
     let code = if inner.inet.deliver == DELIVER_PORT {
         if binary {
             let mode = (inner.inet.mode == INET_MODE_BINARY, inner.inet.hsz as usize);
-            inet_port_binary_data(handle, mode, bin, offs, bodylen)
+            inet_port_binary_data(handle, mode, bin, offs, body.len())
         } else {
-            inet_port_data(handle, inner, bin.bytes(offs..offs + bodylen))
+            inet_port_data(handle, inner, body)
         }
     } else {
         let mut desc = TcpPacketCallbacks {
@@ -3656,18 +3685,25 @@ fn tcp_reply_data(
             who,
             string_as_bin: matches!(ty, PacketType::HttpBin | PacketType::HttphBin),
         };
-        let parsed = packet_parse(
-            ty,
-            bin.bytes(start..start + len),
-            &mut inner.http_state,
-            &mut desc,
-        );
+        let parsed = packet_parse(ty, buf, &mut inner.http_state, &mut desc);
         if parsed == 0 {
-            let code = tcp_message(handle, inner, who, offs, bodylen, binary);
-            if matches!(who, DataWho::Async(..)) {
-                return code;
+            match (who, binary) {
+                (DataWho::Active, false) => tcp_message(handle, &inner.inet, body),
+                (DataWho::Active, true) => tcp_binary_message(handle, &inner.inet, bin, offs, body),
+                (DataWho::Async(caller, aref), false) => {
+                    return inet_async_data(handle, &inner.inet, caller, aref, body);
+                }
+                (DataWho::Async(caller, aref), true) => {
+                    return inet_async_binary_data(
+                        handle,
+                        &inner.inet,
+                        (caller, aref),
+                        bin,
+                        offs,
+                        body,
+                    );
+                }
             }
-            code
         } else {
             parsed
         }
@@ -3710,54 +3746,87 @@ pub(crate) fn inet_port_binary_data(
     }
 }
 
-/// `tcp_message` / `inet_async_data` for the packet body at `offs..offs + len` of `i_buf`, and
-/// with `binary` set their binary forms (`tcp_binary_message`, `inet_async_binary_data`) that
-/// reference `i_buf` itself: `{tcp, S, Data}` or `{inet_async, S, Ref, {ok, Data}}`.
-// Port of erts/emulator/drivers/common/inet_drv.c:3987 (tcp_message), :4024
-// (tcp_binary_message), :3162 (inet_async_data) and :3870 (inet_async_binary_data),
-// OTP-29.1.1.
-fn tcp_message(
+/// `{tcp, S, Data}` with a copied packet body.
+// Port of erts/emulator/drivers/common/inet_drv.c:3987 (tcp_message), OTP-29.1.1.
+fn tcp_message(handle: Port, desc: &InetDescriptor, buf: &[u8]) -> i32 {
+    let mut spec = Spec::<20>::new();
+    spec.atom(am().tcp).port(desc.dport);
+    load_packet_data(
+        &mut spec,
+        buf,
+        None,
+        desc.mode == INET_MODE_BINARY,
+        desc.hsz as usize,
+    );
+    spec.tuple(3);
+    erl_drv_output_term(handle, &spec)
+}
+
+/// `{tcp, S, Data}` with a body referencing the receive binary.
+// Port of erts/emulator/drivers/common/inet_drv.c:4026 (tcp_binary_message), OTP-29.1.1.
+fn tcp_binary_message(
     handle: Port,
-    inner: &TcpDescriptor,
-    who: DataWho,
+    desc: &InetDescriptor,
+    bin: &DrvBinary,
     offs: usize,
-    len: usize,
-    binary: bool,
+    buf: &[u8],
 ) -> i32 {
-    let bin = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
-    let buf = bin.bytes(offs..offs + len);
-    let source = binary.then_some((bin, offs));
-    let hsz = inner.inet.hsz as usize;
-    let mut spec = Spec::new();
-    match who {
-        DataWho::Active => {
-            spec.atom(am().tcp).port(inner.inet.dport);
-            load_packet_data(
-                &mut spec,
-                buf,
-                source,
-                inner.inet.mode == INET_MODE_BINARY,
-                hsz,
-            );
-            spec.tuple(3);
-            erl_drv_output_term(handle, &spec)
-        }
-        DataWho::Async(caller, aref) => {
-            spec.atom(am().inet_async)
-                .port(inner.inet.dport)
-                .int(i64::from(aref))
-                .atom(Term::atom(arinsal_term::atoms::OK));
-            load_packet_data(
-                &mut spec,
-                buf,
-                source,
-                inner.inet.mode == INET_MODE_BINARY,
-                hsz,
-            );
-            spec.tuple(2).tuple(4);
-            erl_drv_send_term(handle, caller, &spec)
-        }
-    }
+    let mut spec = Spec::<20>::new();
+    spec.atom(am().tcp).port(desc.dport);
+    load_packet_data(
+        &mut spec,
+        buf,
+        Some((bin, offs)),
+        desc.mode == INET_MODE_BINARY,
+        desc.hsz as usize,
+    );
+    spec.tuple(3);
+    erl_drv_output_term(handle, &spec)
+}
+
+/// `{inet_async, S, Ref, {ok, Data}}` with a copied packet body.
+// Port of erts/emulator/drivers/common/inet_drv.c:3162 (inet_async_data), OTP-29.1.1.
+fn inet_async_data(handle: Port, desc: &InetDescriptor, caller: Pid, aref: i32, buf: &[u8]) -> i32 {
+    let mut spec = Spec::<20>::new();
+    spec.atom(am().inet_async)
+        .port(desc.dport)
+        .int(i64::from(aref))
+        .atom(Term::atom(arinsal_term::atoms::OK));
+    load_packet_data(
+        &mut spec,
+        buf,
+        None,
+        desc.mode == INET_MODE_BINARY,
+        desc.hsz as usize,
+    );
+    spec.tuple(2).tuple(4);
+    erl_drv_send_term(handle, caller, &spec)
+}
+
+/// `{inet_async, S, Ref, {ok, Data}}` with a body referencing the receive binary.
+// Port of erts/emulator/drivers/common/inet_drv.c:3870 (inet_async_binary_data), OTP-29.1.1.
+fn inet_async_binary_data(
+    handle: Port,
+    desc: &InetDescriptor,
+    (caller, aref): (Pid, i32),
+    bin: &DrvBinary,
+    offs: usize,
+    buf: &[u8],
+) -> i32 {
+    let mut spec = Spec::<PACKET_ERL_DRV_TERM_DATA_LEN>::new();
+    spec.atom(am().inet_async)
+        .port(desc.dport)
+        .int(i64::from(aref))
+        .atom(Term::atom(arinsal_term::atoms::OK));
+    load_packet_data(
+        &mut spec,
+        buf,
+        Some((bin, offs)),
+        desc.mode == INET_MODE_BINARY,
+        desc.hsz as usize,
+    );
+    spec.tuple(2).tuple(4);
+    erl_drv_send_term(handle, caller, &spec)
 }
 
 /// `free_buffer`: a buffer nothing else references goes back to the stack; one a delivered
@@ -3975,7 +4044,7 @@ struct TcpPacketCallbacks {
 
 impl TcpPacketCallbacks {
     // Port of erts/emulator/drivers/common/inet_drv.c:2798 (http_load_string), OTP-29.1.1.
-    fn http_load_string<'s>(&self, spec: &mut Spec<'s>, s: &'s [u8]) {
+    fn http_load_string<'s, const N: usize>(&self, spec: &mut Spec<'s, N>, s: &'s [u8]) {
         if self.string_as_bin {
             spec.buf2binary(s);
         } else {
@@ -3984,7 +4053,7 @@ impl TcpPacketCallbacks {
     }
 
     // Port of erts/emulator/drivers/common/inet_drv.c:2857 (http_load_uri), OTP-29.1.1.
-    fn http_load_uri<'s>(&self, spec: &mut Spec<'s>, uri: &PacketHttpUri<'s>) {
+    fn http_load_uri<'s, const N: usize>(&self, spec: &mut Spec<'s, N>, uri: &PacketHttpUri<'s>) {
         use arinsal_term::atoms;
         match uri.ty {
             UriType::Star => {
@@ -4024,7 +4093,7 @@ impl TcpPacketCallbacks {
 
     /// The head of the message: `{inet_async, S, Ref, {ok, ...` when passive, else
     /// `{Tag, S, ...` (`Tag` is `http`; `ssl_tls` carries its own tag and port).
-    fn load_head(&self, spec: &mut Spec<'_>, tag: Option<Term>) {
+    fn load_head<const N: usize>(&self, spec: &mut Spec<'_, N>, tag: Option<Term>) {
         match self.who {
             DataWho::Async(_, aref) => {
                 spec.atom(am().inet_async)
@@ -4042,7 +4111,7 @@ impl TcpPacketCallbacks {
 
     /// Close and send: `erl_drv_send_term` to the dequeued caller, else `erl_drv_output_term`
     /// (`active_size` closes the active tuple; 0 sends the value itself).
-    fn send(&self, spec: &mut Spec<'_>, active_size: usize) -> i32 {
+    fn send<const N: usize>(&self, spec: &mut Spec<'_, N>, active_size: usize) -> i32 {
         match self.who {
             DataWho::Async(caller, _) => {
                 spec.tuple(2).tuple(4);
@@ -4064,7 +4133,7 @@ impl TcpPacketCallbacks {
 // ssl_tls_inetdrv, packet_callbacks), OTP-29.1.1.
 impl PacketCallbacks for TcpPacketCallbacks {
     fn http_response(&mut self, major: i32, minor: i32, status: i32, phrase: &[u8]) -> i32 {
-        let mut spec = Spec::new();
+        let mut spec = Spec::<27>::new();
         self.load_head(&mut spec, Some(Term::atom(arinsal_term::atoms::HTTP)));
         spec.atom(Term::atom(arinsal_term::atoms::HTTP_RESPONSE))
             .int(i64::from(major))
@@ -4083,7 +4152,7 @@ impl PacketCallbacks for TcpPacketCallbacks {
         major: i32,
         minor: i32,
     ) -> i32 {
-        let mut spec = Spec::new();
+        let mut spec = Spec::<43>::new();
         self.load_head(&mut spec, Some(Term::atom(arinsal_term::atoms::HTTP)));
         spec.atom(Term::atom(arinsal_term::atoms::HTTP_REQUEST));
         match meth {
@@ -4100,7 +4169,7 @@ impl PacketCallbacks for TcpPacketCallbacks {
         self.send(&mut spec, 3)
     }
     fn http_eoh(&mut self) -> i32 {
-        let mut spec = Spec::new();
+        let mut spec = Spec::<14>::new();
         self.load_head(&mut spec, Some(Term::atom(arinsal_term::atoms::HTTP)));
         spec.atom(Term::atom(arinsal_term::atoms::HTTP_EOH));
         self.send(&mut spec, 3)
@@ -4112,7 +4181,7 @@ impl PacketCallbacks for TcpPacketCallbacks {
         oname: &[u8],
         value: &[u8],
     ) -> i32 {
-        let mut spec = Spec::new();
+        let mut spec = Spec::<27>::new();
         self.load_head(&mut spec, Some(Term::atom(arinsal_term::atoms::HTTP)));
         spec.atom(Term::atom(arinsal_term::atoms::HTTP_HEADER));
         match name {
@@ -4130,7 +4199,7 @@ impl PacketCallbacks for TcpPacketCallbacks {
         self.send(&mut spec, 3)
     }
     fn http_error(&mut self, buf: &[u8]) -> i32 {
-        let mut spec = Spec::new();
+        let mut spec = Spec::<19>::new();
         self.load_head(&mut spec, Some(Term::atom(arinsal_term::atoms::HTTP)));
         spec.atom(Term::atom(arinsal_term::atoms::HTTP_ERROR));
         self.http_load_string(&mut spec, buf);
@@ -4154,7 +4223,7 @@ impl PacketCallbacks for TcpPacketCallbacks {
             bytes[..prefix.len()].write_copy_of_slice(prefix);
             bytes[prefix.len()..len].write_copy_of_slice(data);
         }
-        let mut spec = Spec::new();
+        let mut spec = Spec::<30>::new();
         self.load_head(&mut spec, None);
         // {ssl_tls,S,ContentType,{Major,Minor},Bin}
         spec.atom(Term::atom(arinsal_term::atoms::SSL_TLS))

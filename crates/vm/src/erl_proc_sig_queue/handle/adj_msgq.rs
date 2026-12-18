@@ -316,32 +316,29 @@ fn send_cla_reply(c_p: &crate::Process, mut node: MessageNode, result: Term) {
         unreachable!("CLA reply reuses the request node");
     };
     let (to, request_id) = (cla.requester, cla.request_id);
-    crate::erts_get_scheduler_data(|esdp| {
-        // `rp = erts_proc_lookup(to)`; without a receiver the node is `erts_cleanup_messages`.
-        crate::erl_process::erts_proc_lookup(esdp, to, |rp| {
-            let reply = {
-                let mut hp = node.heap_fragment().expect("a combined CLA signal");
-                arinsal_term::TermBuilder::new(&mut hp).tuple3(
-                    Term::atom(arinsal_term::atoms::COPY_LITERALS),
-                    request_id,
-                    result,
-                )
-            };
-            node.convert_to_message(arinsal_term::message::MessageWords {
-                data: Some(arinsal_term::message::MessageData::combined()),
-                term: reply,
-                token: Term::atom(arinsal_term::atoms::UNDEFINED),
-            });
-            let rp = rp.proc_ref();
-            let rp_locks = if std::ptr::eq(c_p, &**rp) {
-                crate::ERTS_PROC_LOCK_MAIN
-            } else {
-                0
-            };
-            crate::erts_queue_proc_message(c_p, rp, rp_locks, node, reply, None);
+    // `rp = erts_proc_lookup(to)`; without a receiver the node is `erts_cleanup_messages`.
+    crate::erl_process::erts_proc_lookup(to, |rp| {
+        let reply = {
+            let mut hp = node.heap_fragment().expect("a combined CLA signal");
+            arinsal_term::TermBuilder::new(&mut hp).tuple3(
+                Term::atom(arinsal_term::atoms::COPY_LITERALS),
+                request_id,
+                result,
+            )
+        };
+        node.convert_to_message(arinsal_term::message::MessageWords {
+            data: Some(arinsal_term::message::MessageData::combined()),
+            term: reply,
+            token: Term::atom(arinsal_term::atoms::UNDEFINED),
         });
-    })
-    .expect("signals are handled on a scheduler");
+        let rp = rp.proc_ref();
+        let rp_locks = if std::ptr::eq(c_p, &**rp) {
+            crate::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        crate::erts_queue_proc_message(c_p, rp, rp_locks, node, reply, None);
+    });
 }
 
 /// Handle an already unlinked CLA while exiting.

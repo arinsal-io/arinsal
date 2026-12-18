@@ -2,53 +2,10 @@
 //!
 //! Port of erts/emulator/beam/erl_arith.c, OTP-29.1.1.
 
+pub(crate) use arinsal_arith::FragmentOnlyHeap;
 use arinsal_arith::{ArithError, ArithResult};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, exc};
-
-/// `HeapFragOnlyAlloc`: every allocation goes to a new heap fragment, never to HTOP.
-///
-/// The JIT calls the erl_arith.c entries and the guard BIFs with `emit_enter_runtime`
-/// without `Update::eHeap`: its HTOP register is not written back to `c_p->htop` and is not
-/// reloaded afterwards, so an allocation at `c_p->htop` would be overwritten by the next
-/// heap build of the generated code.
-// Port of erts/emulator/beam/erl_vm.h:219-224 (HeapFragOnlyAlloc) and
-// erts/emulator/beam/erl_arith.c:43-53 (maybe_shrink), OTP-29.1.1.
-pub(crate) struct FragmentOnlyHeap<'a>(pub(crate) &'a mut arinsal_term::ProcessHeap);
-
-impl arinsal_term::HeapAlloc for FragmentOnlyHeap<'_> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        arinsal_term::HeapAlloc::alloc_fragment_only(self.0, words)
-    }
-
-    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
-        self.0.hrelease(endp, ptr)
-    }
-
-    fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
-        arinsal_term::HeapAlloc::shrink_fragment_tail(self.0, start, allocated, used)
-    }
-
-    fn link_node(&mut self, thing: *mut u64, node: arinsal_term::Node) {
-        arinsal_term::HeapAlloc::link_node(self.0, thing, node)
-    }
-}
-
-/// Applies an arithmetic operation to a process heap and records its erts failure words.
-// erl_arith.c allocates every result with HeapFragOnlyAlloc (erts_heap_alloc with 512
-// extra words, utils.c) and trims it with maybe_shrink, so a result never fails for lack
-// of heap and never touches HTOP.
-fn arithmetic(
-    p: &mut crate::CP<'_>,
-    operation: &str,
-    args: &[Term],
-    f: impl FnOnce(&mut FragmentOnlyHeap<'_>) -> ArithResult,
-) -> Term {
-    let result = f(&mut FragmentOnlyHeap(p.heap_mut()));
-    let charge = arinsal_arith::reduction_charge(operation, args);
-    crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
-    finish(p, result)
-}
 
 fn finish(p: &mut crate::CP<'_>, result: ArithResult) -> Term {
     match result {
@@ -64,12 +21,6 @@ fn finish(p: &mut crate::CP<'_>, result: ArithResult) -> Term {
     }
 }
 
-fn mixed_plus(p: &mut crate::CP<'_>, arg1: Term, arg2: Term) -> Term {
-    arithmetic(p, "+", &[arg1, arg2], |heap| {
-        arinsal_arith::add(arg1, arg2, heap)
-    })
-}
-
 fn is_integer(term: Term) -> bool {
     term.as_small().is_some() || term.bignum_digit_count().is_some()
 }
@@ -78,8 +29,7 @@ fn is_integer(term: Term) -> bool {
 // Port of erts/emulator/beam/erl_arith.c:358-570 (erts_mixed_plus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_plus(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    mixed_plus(p, arg1, arg2)
+    arinsal_arith::add(arg1, arg2, crate::CP::bif_p(c_p).heap_mut())
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedPlusFn = erts_mixed_plus;
 
@@ -88,9 +38,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedPlusFn = erts_mi
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_minus(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "-", &[arg1, arg2], |heap| {
-        arinsal_arith::sub(arg1, arg2, heap)
-    })
+    let result = arinsal_arith::sub(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedMinusFn = erts_mixed_minus;
 
@@ -99,21 +48,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedMinusFn = erts_m
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let (result, charge) = arinsal_arith::mul_with_charge(arg1, arg2, p.heap_mut());
-    // Port of erts/emulator/beam/erl_arith.c:74-85 (bump_reds_quadratic), OTP-29.1.1.
-    if charge != 0 && !p.heap().abi.htop.is_null() {
-        crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
-    }
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            p.heap_mut().abi.exc.freason = match error {
-                ArithError::SystemLimit => exc::EXC_SYSTEM_LIMIT,
-                ArithError::Badarith | ArithError::Badarg => exc::EXC_BADARITH,
-            };
-            Term::NON_VALUE
-        }
-    }
+    let result = arinsal_arith::mul(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedTimesFn = erts_mixed_times;
 
@@ -142,9 +78,7 @@ pub extern "C" fn erts_int_div_rem(
         p.heap_mut().abi.exc.freason = exc::EXC_BADARITH;
         return 0;
     }
-    let (result, charge) =
-        arinsal_arith::integer_div_rem(arg1, arg2, &mut FragmentOnlyHeap(p.heap_mut()));
-    crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
+    let result = arinsal_arith::integer_div_rem(arg1, arg2, p.heap_mut());
     match result {
         Ok((q, r)) => {
             crate::raw::beam_common_ffi::write_term(quotient, q);
@@ -167,9 +101,8 @@ pub extern "C" fn erts_band(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> 
         return crate::natives::bif::bif_error(c_p, exc::EXC_BADARITH);
     }
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "band", &[arg1, arg2], |heap| {
-        arinsal_arith::band(arg1, arg2, heap)
-    })
+    let result = arinsal_arith::band(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBandFn = erts_band;
 
@@ -181,9 +114,8 @@ pub extern "C" fn erts_bor(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> T
         return crate::natives::bif::bif_error(c_p, exc::EXC_BADARITH);
     }
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "bor", &[arg1, arg2], |heap| {
-        arinsal_arith::bor(arg1, arg2, heap)
-    })
+    let result = arinsal_arith::bor(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBorFn = erts_bor;
 
@@ -195,9 +127,8 @@ pub extern "C" fn erts_bxor(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> 
         return crate::natives::bif::bif_error(c_p, exc::EXC_BADARITH);
     }
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "bxor", &[arg1, arg2], |heap| {
-        arinsal_arith::bxor(arg1, arg2, heap)
-    })
+    let result = arinsal_arith::bxor(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBxorFn = erts_bxor;
 
@@ -209,7 +140,8 @@ pub extern "C" fn erts_bnot(c_p: *mut ProcessHeader, arg: Term) -> Term {
         return crate::natives::bif::bif_error(c_p, exc::EXC_BADARITH);
     }
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "bnot", &[arg], |heap| arinsal_arith::bnot(arg, heap))
+    let result = arinsal_arith::bnot(arg, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBnotFn = erts_bnot;
 
@@ -218,9 +150,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBnotFn = erts_bnot;
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bsl(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "bsl", &[arg1, arg2], |heap| {
-        arinsal_arith::bsl(arg1, arg2, heap)
-    })
+    let result = arinsal_arith::bsl(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBslFn = erts_bsl;
 
@@ -229,9 +160,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBslFn = erts_bsl;
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bsr(c_p: *mut ProcessHeader, arg1: Term, arg2: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "bsr", &[arg1, arg2], |heap| {
-        arinsal_arith::bsr(arg1, arg2, heap)
-    })
+    let result = arinsal_arith::bsr(arg1, arg2, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsrFn = erts_bsr;
 
@@ -240,7 +170,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsrFn = erts_bsr;
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_unary_minus(c_p: *mut ProcessHeader, arg: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    arithmetic(p, "-", &[arg], |heap| arinsal_arith::neg(arg, heap))
+    let result = arinsal_arith::neg(arg, p.heap_mut());
+    finish(p, result)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsUnaryMinusFn = erts_unary_minus;
 
@@ -256,10 +187,7 @@ pub extern "C" fn erts_mul_add(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     if is_integer(arg1) && is_integer(arg2) && is_integer(arg3) {
-        let result =
-            arinsal_arith::integer_mul_add(arg1, arg2, arg3, &mut FragmentOnlyHeap(p.heap_mut()));
-        let charge = arinsal_arith::mul_add_reduction_charge(arg1, arg2);
-        crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
+        let result = arinsal_arith::integer_mul_add(arg1, arg2, arg3, p.heap_mut());
         return finish(p, result);
     }
     let product = erts_mixed_times(c_p, arg1, arg2);

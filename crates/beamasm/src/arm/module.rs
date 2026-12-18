@@ -69,9 +69,6 @@ pub struct BeamModuleAssembler {
     pub(super) rodata_label_patches: Vec<(usize, Label)>,
     /// Literal relocations to read-only words: (literal id, word index).
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
-    /// `embed_constant(ArgLabel)`: literal-pool words holding the address of a module label
-    /// (`a.embed_label` of `emit_constant`), by literal relocation id.
-    pub(super) label_constants: Vec<(usize, Label)>,
     /// `literals[index].patches`: literal table index to the words holding the literal.
     pub(super) literals: crate::common::types::StdUnorderedMap<i64, Vec<Patch>>,
     /// `strings` patch offsets and their literal-pool relocation IDs.
@@ -465,7 +462,6 @@ impl BeamModuleAssembler {
             rodata_words: Vec::new(),
             rodata_label_patches: Vec::new(),
             rodata_pointer_patches: Vec::new(),
-            label_constants: Vec::new(),
             literals: Default::default(),
             strings: Vec::new(),
             imports: Default::default(),
@@ -807,7 +803,7 @@ impl BeamModuleAssembler {
             let line = format!("HBIF: {}:{}/{}", text(m), text(f), arity);
             self.comment(&line);
         }
-        self.code.ldr_literal(Gpr::x(3), func as u64);
+        self.code.emit(|e| e.mov_const(Gpr::x(3), func as u64));
         self.fragment_branch(call_bif_shared)
     }
 
@@ -933,24 +929,22 @@ impl BeamModuleAssembler {
             .union(crate::Update::HEAP)
             .union(crate::Update::STACK);
         crate::emit_enter_runtime(&mut self.code, 0, update);
-        let hibernate = crate::rt::addr(crate::raw::erts_hibernate as *const ()) as u64;
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(0), C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(1))?;
-            e.mov_const(Gpr::x(2), 0)?;
-            e.mov_const(Gpr::x(17), hibernate)?;
-            e.blr(Gpr::x(17))
+            e.mov_reg(Gpr::x(2), Gpr::xzr())
         });
+        self.fragment_call(crate::rt::addr(crate::raw::erts_hibernate as *const ()));
         crate::emit_leave_runtime(&mut self.code, 0, update);
         let ok = arinsal_term::Term::atom(arinsal_term::atoms::OK).tagged_word();
         self.code.emit(|e| {
-            e.ldr_uoff(Gpr::w(9), C_P, process::FLAGS as u32)?;
+            e.ldr_uoff(Gpr::w(8), C_P, process::FLAGS as u32)?;
             e.and_imm(
-                Gpr::w(9),
-                Gpr::w(9),
+                Gpr::w(8),
+                Gpr::w(8),
                 u64::from((!arinsal_term::pflags::F_HIBERNATE_SCHED).bits()),
             )?;
-            e.str_uoff(Gpr::w(9), C_P, process::FLAGS as u32)?;
+            e.str_uoff(Gpr::w(8), C_P, process::FLAGS as u32)?;
             e.mov_const(XREGS[0], ok)
         });
         self.fragment_call(self.ga(GlobalLabels::DispatchReturn))
@@ -1081,14 +1075,6 @@ impl BeamModuleAssembler {
         for (word, label) in std::mem::take(&mut self.rodata_label_patches) {
             self.rodata_words[word] =
                 (code_base + *labels.get(&label).expect("select label is bound")) as u64;
-        }
-        for (literal_id, label) in std::mem::take(&mut self.label_constants) {
-            let address = code_base + *labels.get(&label).expect("embedded label is bound");
-            arinsal_a64::buf::LabelTable::write_address(
-                &mut words,
-                literal_relocations[literal_id],
-                address,
-            );
         }
         for (literal_id, word) in std::mem::take(&mut self.rodata_pointer_patches) {
             let site = literal_relocations[literal_id];

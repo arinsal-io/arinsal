@@ -181,7 +181,8 @@ impl ProcSchedData {
 /// `erts_get_scheduler_data()` otherwise (a dirty scheduler, or code running on behalf of
 /// another process). `None` on a thread that is no scheduler (erts asserts).
 // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
-#[inline]
+// ERTS_GLB_INLINE in erts: always inlined into its caller.
+#[inline(always)]
 pub fn erts_proc_sched_data<R>(
     c_p: &mut crate::CP<'_>,
     f: impl for<'a> FnOnce(&mut crate::CP<'_>, &'a ErtsSchedulerData) -> R,

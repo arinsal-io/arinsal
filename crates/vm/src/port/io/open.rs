@@ -108,7 +108,7 @@ pub(crate) fn erts_open_driver(
     let mut error_number = 0;
     if let Some(start) = driver.start {
         io::trace_sched_port(&drv_port, true, Some("open"));
-        drv_port.set_caller(packed_pid(pid));
+        drv_port.set_caller(pid.into());
         // `name_buf` is NUL-terminated for the driver.
         name.push(0);
         drv_data = drv_port.call_driver_start(
@@ -151,11 +151,6 @@ pub(crate) fn erts_open_driver(
         .f_drv_data()
         .store(drv_data as usize, Ordering::Release);
     Ok(port)
-}
-
-/// Caller identity for drivers (`prt->caller`): the erts pid data word.
-pub(in crate::port) fn packed_pid(pid: Pid) -> u64 {
-    pid.data()
 }
 
 /// Answer the `open_port` waiting for `erl_drv_init_ack` with `resp`: the port, or the error

@@ -1,7 +1,7 @@
 use super::common;
 use arinsal_arith as arith;
 use arinsal_etf::{OwnedTerm, decode};
-use arinsal_term::{Term, VecHeap, from_owned, to_owned};
+use arinsal_term::{ProcessHeap, Term, VecHeap, from_owned, to_owned};
 use arinsal_test_child::CommandExt;
 use common::{
     add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
@@ -181,11 +181,21 @@ fn literal(value: &OwnedTerm) -> String {
         _ => unreachable!(),
     }
 }
-fn local(op: &str, a: Term, b: Option<Term>, heap: &mut VecHeap) -> arith::ArithResult {
+fn local(op: &str, a: Term, b: Option<Term>, heap: &mut ProcessHeap) -> arith::ArithResult {
     match op {
         "+" if b.is_none() => arith::plus(a, heap),
         "-" if b.is_none() => arith::neg(a, heap),
-        "+" => arith::add(a, b.unwrap(), heap),
+        "+" => {
+            let result = arith::add(a, b.unwrap(), heap);
+            if result != Term::NON_VALUE {
+                return Ok(result);
+            }
+            match heap.abi.exc.freason {
+                arinsal_term::exc::EXC_BADARITH => Err(arith::ArithError::Badarith),
+                arinsal_term::exc::EXC_SYSTEM_LIMIT => Err(arith::ArithError::SystemLimit),
+                reason => panic!("unexpected erts_mixed_plus exception reason {reason:#x}"),
+            }
+        }
         "-" => arith::sub(a, b.unwrap(), heap),
         "*" => arith::mul(a, b.unwrap(), heap),
         "/" => arith::fdiv(a, b.unwrap(), heap),
@@ -288,7 +298,7 @@ fn differential_200_000() {
         let line = line.unwrap();
         let (kind, expected) = line.split_once('\t').unwrap();
         let (op, a, b) = case(i);
-        let mut heap = VecHeap::new();
+        let mut heap = ProcessHeap::new();
         let at = from_owned(&a, &mut heap).unwrap();
         let bt = b.as_ref().map(|v| from_owned(v, &mut heap).unwrap());
         let actual = local(op, at, bt, &mut heap);

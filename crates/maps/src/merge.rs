@@ -582,7 +582,7 @@ fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     pairs: impl Iterator<Item = (Term, Term)>,
     heap: &mut H,
 ) -> Term {
-    super::raw::flatmap_from_validated_list(allocated, pairs, heap)
+    super::raw::flatmap_from_validated_pairs(allocated, pairs, heap)
 }
 
 // Port of erts/emulator/beam/erl_map.c:482-591 (hashmap_from_validated_list), OTP-29.1.1.
@@ -685,21 +685,6 @@ pub fn from_list<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) ->
     } else {
         flatmap_from_validated_list(pairs.len(), pairs.iter().copied(), heap)
     }
-}
-
-/// The flatmap branch of `maps:from_list/1` and `maps:from_keys/2` over at most
-/// `MAP_SMALL_MAP_LIMIT` validated pairs; later duplicates win.
-///
-/// `size` is the validated list length (erl_map.c:367 `size`, before duplicates
-/// shrink the map). `pairs` yields exactly `size` elements.
-///
-/// Port of erts/emulator/beam/erl_map.c:367-472 (flatmap_from_validated_list), OTP-29.1.1.
-pub fn from_small_pairs<H: HeapAlloc + ?Sized>(
-    size: usize,
-    pairs: impl Iterator<Item = (Term, Term)>,
-    heap: &mut H,
-) -> Term {
-    flatmap_from_validated_list(size, pairs, heap)
 }
 
 /// `maps:from_keys/2`.

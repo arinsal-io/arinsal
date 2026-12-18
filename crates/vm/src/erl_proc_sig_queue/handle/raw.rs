@@ -191,7 +191,6 @@ unsafe fn sig_cont<'a>(c_p: *mut Process) -> SigCont<'a, Event> {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7259-7473 (erts_proc_sig_handle_exit), OTP-29.1.1.
 pub(crate) unsafe fn erts_proc_sig_handle_exit(
     c_p: *mut Process,
-    esdp: &ErtsSchedulerData,
     reds: &mut i32,
     pectxt: &mut crate::proc_create::ErtsProcExitContext,
 ) -> bool {
@@ -253,7 +252,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     continue;
                 }
                 sigtag::OP_IS_ALIVE => {
-                    crate::erl_proc_sig_queue::alive_response(esdp, signal, false);
+                    crate::erl_proc_sig_queue::alive_response(signal, false);
                     continue;
                 }
                 sigtag::OP_DIST_SPAWN_REPLY => {
@@ -318,12 +317,11 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(&op),
                 Signal::ProcessInfo(request) => {
-                    crate::erl_proc_sig_queue::reply_request_failure(esdp, &process, &request);
+                    crate::erl_proc_sig_queue::reply_request_failure(&process, &request);
                 }
                 Signal::GroupLeader(request) => {
                     crate::erl_proc_sig_queue::handle_group_leader(
                         &mut crate::CP::bif_p(c_p.cast()),
-                        esdp,
                         request,
                     );
                 }
@@ -438,32 +436,26 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
 fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: arinsal_term::PsFlg) {
     let c_p = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let (mut reply, requester, asynchronous) = Message::prepare_sync_suspend_reply(node);
-    crate::erts_get_scheduler_data(|esdp| {
-        let queue = |rp: &crate::ProcRef| {
-            if state & (psflg::EXITING | psflg::SUSPENDED) != psflg::SUSPENDED {
-                let result = if state.intersects(psflg::EXITING) {
-                    if asynchronous { "exited" } else { "badarg" }
-                } else if asynchronous {
-                    "not_suspended"
-                } else {
-                    "internal_error"
-                };
-                Message::patch_sync_suspend_reply(&mut reply, crate::atom_cache::put(result));
-            }
-            let msg = reply.message_words().term;
-            crate::erts_queue_proc_message(c_p.process(), rp, 0, reply, msg, None);
-        };
-        if arinsal_thr_progress::is_managed_thread() {
-            crate::erts_proc_lookup(esdp, requester, |rp| queue(rp.proc_ref()));
-        } else if let Some(rp) =
-            crate::erts_proc_lookup(esdp, requester, |rp| rp.proc_ref().clone())
-        {
-            // `erts_proc_lookup_inc_refc`: thread progress resumes before the queue operation.
-            queue(&rp);
+    let queue = |rp: &crate::ProcRef| {
+        if state & (psflg::EXITING | psflg::SUSPENDED) != psflg::SUSPENDED {
+            let result = if state.intersects(psflg::EXITING) {
+                if asynchronous { "exited" } else { "badarg" }
+            } else if asynchronous {
+                "not_suspended"
+            } else {
+                "internal_error"
+            };
+            Message::patch_sync_suspend_reply(&mut reply, crate::atom_cache::put(result));
         }
-        // Without a receiver the closure drops the reply (`erts_cleanup_messages`).
-    })
-    .expect("signals are handled on a scheduler");
+        let msg = reply.message_words().term;
+        crate::erts_queue_proc_message(c_p.process(), rp, 0, reply, msg, None);
+    };
+    if arinsal_thr_progress::is_managed_thread() {
+        crate::erts_proc_lookup(requester, |rp| queue(rp.proc_ref()));
+    } else if let Some(rp) = crate::erl_process::erts_proc_lookup_inc_refc(requester) {
+        queue(&rp);
+    }
+    // Without a receiver the closure drops the reply (`erts_cleanup_messages`).
 }
 
 /// Dispatch the nonempty middle queue of a live process under MAIN.
@@ -570,14 +562,11 @@ pub(crate) unsafe fn handle_cont_signals(
                     }
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     // The dispatch at erl_proc_sig_queue.c:6796 charges the base iteration.
-                    crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-                        crate::CP::bif_p(c_p.cast()).handle_signal(
-                            esdp,
-                            event.payload,
-                            next,
-                            tracing.is_some(),
-                        );
-                    });
+                    crate::CP::bif_p(c_p.cast()).handle_signal(
+                        event.payload,
+                        next,
+                        tracing.is_some(),
+                    );
                     0
                 }
                 sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK if sigtag::is_host(tag) => {
@@ -741,9 +730,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 sigtag::OP_IS_ALIVE => {
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
-                    crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-                        crate::erl_proc_sig_queue::alive_response(esdp, node, true);
-                    });
+                    crate::erl_proc_sig_queue::alive_response(node, true);
                     0
                 }
                 sigtag::OP_ALTACT_MSG => {
@@ -883,14 +870,11 @@ pub(crate) unsafe fn handle_cont_signals(
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     match event.payload {
                         Signal::Rpc(rpc) => handle_rpc(c_p, rpc, cnt, limit, &mut yield_),
-                        payload => crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-                            crate::CP::bif_p(c_p.cast()).handle_signal(
-                                esdp,
-                                payload,
-                                next,
-                                tracing.is_some(),
-                            )
-                        }),
+                        payload => crate::CP::bif_p(c_p.cast()).handle_signal(
+                            payload,
+                            next,
+                            tracing.is_some(),
+                        ),
                     }
                 }
             };

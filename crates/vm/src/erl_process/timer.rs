@@ -1316,7 +1316,7 @@ fn create_paused_bif_timer(
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_timeout), OTP-29.1.1.
-fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, index: TimerPtr) {
+fn bif_timer_timeout(service: &TimerService, index: TimerPtr) {
     if index.btm().time_out() {
         let send = |process: &crate::ProcRef| {
             let btm = index.btm();
@@ -1330,7 +1330,7 @@ fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, in
         };
         if let Some(name) = index.receiver_name() {
             if let Some(pid) = crate::register::whereis_proc(None, name) {
-                crate::erts_proc_lookup(esdp, pid, |receiver| send(receiver.proc_ref()));
+                crate::erts_proc_lookup(pid, |receiver| send(receiver.proc_ref()));
             }
         } else {
             index.with_receiver_proc(send);
@@ -1383,9 +1383,9 @@ fn hlt_port_timeout(index: TimerPtr) {
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (hlt_timeout), OTP-29.1.1.
-fn hlt_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, index: TimerPtr) {
+fn hlt_timeout(service: &TimerService, index: TimerPtr) {
     if index.is_bif_timer() {
-        bif_timer_timeout(esdp, service, index);
+        bif_timer_timeout(service, index);
     } else if index.is_proc_timer() {
         hlt_proc_timeout(index);
     } else if index.is_port_timer() {
@@ -1418,14 +1418,14 @@ fn hlt_service_timeout(esdp: &crate::ErtsSchedulerData) {
             timer,
             &service.yielding.state,
             TIMEOUT_YIELD_LIMIT,
-            |index| hlt_timeout(esdp, service, index),
+            |index| hlt_timeout(service, index),
         );
     let next = if yielding {
         service.yielding.root.set(Some(timer));
         Some(timer)
     } else {
         service.yielding.root.set(None);
-        hlt_timeout(esdp, service, timer);
+        hlt_timeout(service, timer);
         let next = service.time_tree.smallest();
         service.next_timeout.set(next);
         next
@@ -1440,7 +1440,7 @@ fn tw_bif_timer_timeout(arg: *mut ()) {
     crate::erts_get_scheduler_data(|esdp| {
         let service = esdp.timer_service().expect("normal scheduler service");
         let index = TimerPtr::from_arg(arg);
-        bif_timer_timeout(esdp, service, index);
+        bif_timer_timeout(service, index);
         TimerService::release_entry(index);
     })
     .expect("wheel timer timeout runs on the owning scheduler");

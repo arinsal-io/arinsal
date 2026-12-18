@@ -1657,7 +1657,7 @@ unsafe fn continue_exit(
         if state.phase == ExitPhase::HandleProcSig {
             let mut r = reds;
             if !crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_handle_exit(
-                c_p, esdp, &mut r, pectxt,
+                c_p, &mut r, pectxt,
             ) {
                 return false;
             }

@@ -1377,9 +1377,7 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
         // Port of erts/emulator/beam/erl_bif_info.c:4602-4608 ({process_status, Pid}), OTP-29.1.1.
         "process_status" => {
             let pid = crate::Pid::from_term(value)?;
-            crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-                crate::process::erts_process_status(esdp, pid)
-            })
+            Some(crate::process::erts_process_status(pid))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4626-4664 ({link_list, Pid}), OTP-29.1.1.
         "link_list" => {

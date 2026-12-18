@@ -96,9 +96,10 @@ fn do_chksum(
             let mut size = bytes.len();
             let mut rest = Term::NIL;
             if size > left {
+                // erts_make_sub_binary shares the payload that the checksum still reads.
                 let mut heap = ProcessHeapHandle(p.heap_mut());
                 rest = TermBuilder::new(&mut heap)
-                    .sub_binary(ioterm, left * 8, (size - left) * 8)
+                    .extracted_sub_binary(ioterm, left * 8, (size - left) * 8)
                     .expect("checksum split lies within the bitstring");
                 size = left;
             }

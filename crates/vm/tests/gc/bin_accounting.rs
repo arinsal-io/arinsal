@@ -118,7 +118,11 @@ run(Path) ->
 
 #[test]
 fn module_literal_binary_memory_matches_erts() {
-    let Ok(reference) = RefErl::start() else {
+    // erl_alloc_util.c (mbc_alloc_finalize) charges the whole block when its
+    // remainder is too small to split. Single-block carriers charge just the
+    // aligned binary block, giving the literal and LoaderState an exact delta.
+    const FLAGS: &[&str] = &["+MBsbct", "0"];
+    let Ok(reference) = RefErl::start_with_erl_args(FLAGS) else {
         eprintln!("erl unavailable; skipping module literal binary differential test");
         return;
     };
@@ -144,7 +148,7 @@ fn module_literal_binary_memory_matches_erts() {
     let file_term = arinsal_etf::OwnedTerm::Binary(file.to_str().unwrap().as_bytes().to_vec());
     let expected = reference.call("bin_accounting_literal_probe", "run", &[file_term]);
     let actual = crate::common::peer_eval(
-        &[],
+        FLAGS,
         &[&probe],
         &format!(
             "bin_accounting_literal_probe:run(<<\"{}\">>)",

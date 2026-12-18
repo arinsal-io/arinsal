@@ -1258,32 +1258,29 @@ fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term
     if pid == caller {
         return Term::atom(arinsal_term::atoms::NORMAL);
     }
-    let result = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-        crate::erts_proc_lookup_raw(esdp, pid, |target| {
-            if !target.in_dirty_state() {
-                return (Term::atom(atoms::NORMAL), 0);
-            }
-            target
-                .try_lock_main(|target, state| {
-                    let (references, reds) = if state.intersects(psflg::EXITING) {
-                        (false, 0)
+    let result = crate::erts_proc_lookup_raw(pid, |target| {
+        if !target.in_dirty_state() {
+            return (Term::atom(atoms::NORMAL), 0);
+        }
+        target
+            .try_lock_main(|target, state| {
+                let (references, reds) = if state.intersects(psflg::EXITING) {
+                    (false, 0)
+                } else {
+                    crate::proc_create::raw::check_process_code(target.as_ptr(), module)
+                };
+                (
+                    Term::atom(if references {
+                        atoms::TRUE
                     } else {
-                        crate::proc_create::raw::check_process_code(target.as_ptr(), module)
-                    };
-                    (
-                        Term::atom(if references {
-                            atoms::TRUE
-                        } else {
-                            atoms::FALSE
-                        }),
-                        reds,
-                    )
-                })
-                .unwrap_or_else(|| (crate::atom_cache::put("busy"), 0))
-        })
-        .unwrap_or((Term::atom(atoms::FALSE), 0))
+                        atoms::FALSE
+                    }),
+                    reds,
+                )
+            })
+            .unwrap_or_else(|| (crate::atom_cache::put("busy"), 0))
     })
-    .expect("a running signal handler has scheduler data");
+    .unwrap_or((Term::atom(atoms::FALSE), 0));
     super::bif::bump_reds(p, result.1);
     result.0
 }
@@ -1469,7 +1466,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
                 req_id,
                 [check, Term::NON_VALUE],
             ));
-            let rejected = crate::erts_proc_lookup_raw(esdp, target, |target| {
+            let rejected = crate::erts_proc_lookup_raw(target, |target| {
                 crate::erts_schedule_cla_gc(target, task.take().unwrap())
             });
             let task = match rejected {

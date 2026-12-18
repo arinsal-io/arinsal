@@ -22,8 +22,8 @@ pub(super) fn call_driver_output(
         let tracer = if bang { from } else { caller.unwrap_or(from) };
         trace_port_receive(handle, tracer.into(), PortReceive::Command(bytes));
     }
-    let caller_data = caller.map_or(INVALID_CALLER, caller_data);
-    drv.output(bytes, caller_data);
+    let caller = caller.unwrap_or(crate::erl_process::UNDEFINED_PID);
+    drv.output(bytes, caller.into());
 }
 
 /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv): the bang form checks the
@@ -45,15 +45,15 @@ pub(super) fn call_driver_outputv(
         let tracer = if bang { from } else { caller.unwrap_or(from) };
         trace_port_receive(handle, tracer.into(), PortReceive::Commandv(ev));
     }
-    let caller_data = caller.map_or(INVALID_CALLER, caller_data);
-    drv.outputv(ev, caller_data);
+    let caller = caller.unwrap_or(crate::erl_process::UNDEFINED_PID);
+    drv.outputv(ev, caller.into());
 }
 
 /// Queue a NIF port command as a port task, including when the port is currently idle.
 // Port of erts/emulator/beam/io.c:1578-1690 (erts_port_output_async), OTP-29.1.1.
 pub(crate) fn output_async(from: Pid, drv: Port, data: Term) -> Option<()> {
     if drv.driver().has_outputv() {
-        drv.schedule_outputv_term(
+        drv.schedule_outputv_async(
             data,
             |size, vector| {
                 ProcSigData::new(
@@ -64,8 +64,6 @@ pub(crate) fn output_async(from: Pid, drv: Port, data: Term) -> Option<()> {
                 )
             },
             port_sig_outputv,
-            0,
-            None,
         )?;
     } else {
         let buf = ScheduledOutput::build(data)?;
@@ -208,7 +206,8 @@ pub(crate) fn output(
     // the ErlIOVec, any other driver the flattened buffer.
     if drv.driver().has_outputv() {
         if try_call {
-            let Some(mut buf) = OutputvBuf::build(data) else {
+            let mut small = SmallWriteVec::new();
+            let Some(mut buf) = OutputvBuf::build(data, &mut small) else {
                 return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
             };
             match drv.try_imm_call(
@@ -219,9 +218,7 @@ pub(crate) fn output(
                 "command",
             ) {
                 Ok(imm) => {
-                    buf.with_ev_mut(|ev| {
-                        call_driver_outputv(handle, drv, flags.bang, Some(caller), from, ev);
-                    });
+                    call_driver_outputv(handle, drv, flags.bang, Some(caller), from, buf.ev_mut());
                     imm.finalize(Some(p));
                     drop(buf);
                     // io.c:1906-1907: `BUMP_REDS(c_p, ERTS_PORT_REDS_CMD_OUTPUTV)`.

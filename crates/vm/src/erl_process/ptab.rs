@@ -3,8 +3,8 @@
 #[cfg(debug_assertions)]
 use super::thr_progress;
 use super::{
-    CP, ErtsRunQueueHead, ErtsSchedulerData, ErtsTracerRefs, HeldMainLock, MainLock, MessageNode,
-    Priority, ProcPtr, ProcRef, Process, PsFlg, Scheduler, creator_run_queue, erts_no_schedulers,
+    CP, ErtsRunQueueHead, ErtsTracerRefs, HeldMainLock, MainLock, MessageNode, Priority, ProcPtr,
+    ProcRef, Process, PsFlg, Scheduler, creator_run_queue, erts_no_schedulers,
     erts_proc_trylock_main, erts_thr_progress_unmanaged_delay, in_dirty_state, normal_run_queues,
     proc_ref, process_lock, psflg, run_queue, runq, runq_word,
 };
@@ -447,7 +447,7 @@ pub(crate) fn proc_tab_lookup_raw<R>(pid: Pid, f: impl FnOnce(&ProcRef) -> R) ->
     proc_tab_lookup_raw_word(pid.word(), f)
 }
 
-/// [`ErtsPTab::erts_proc_lookup_raw`] by the tagged pid word: `internal_pid_index` is the
+/// [`erts_proc_lookup_raw`] by the tagged pid word: `internal_pid_index` is the
 /// mask of the payload (`erts_ptab_id2pix`) and the element's `common.id` is compared with
 /// the word.
 // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
@@ -458,7 +458,7 @@ pub(crate) fn proc_tab_lookup_raw_word<R>(word: u64, f: impl FnOnce(&ProcRef) ->
     assert!(thr_progress::erts_thr_progress_lc_is_delaying());
     let ptab = erts_proc();
     let slot = ptab.erts_ptab_pix2intptr(ptab.r.o.pixdata2pix(word >> 4));
-    ProcRef::with_slot_managed(slot, word, f)
+    ProcRef::with_slot(slot, word, f)
 }
 
 /// `erts_proc_lookup(pid)`: [`proc_tab_lookup_raw`] that does not find a process that has
@@ -484,6 +484,12 @@ fn proc_lookup_inc_refc(pid: Pid, allow_exit: bool) -> Option<ProcRef> {
             .then(|| proc.erts_proc_inc_refc())
     })
     .flatten()
+}
+
+/// `erts_proc_lookup_inc_refc(pid)`: retain the process if it has not entered exit.
+// Port of erts/emulator/beam/erl_process_lock.c:1020 (erts_proc_lookup_inc_refc), OTP-29.1.1.
+pub(crate) fn erts_proc_lookup_inc_refc(pid: Pid) -> Option<ProcRef> {
+    proc_lookup_inc_refc(pid, false)
 }
 
 /// `erts_proc_lookup_raw_inc_refc(pid)`: a referenced process, exiting or not.
@@ -526,7 +532,7 @@ pub fn erts_schedule_spawned(spawned: SpawnedProcess) {
 }
 
 /// The `Process *` that `erts_proc_lookup_raw` returns: no reference count is taken, so it
-/// is valid only inside the lookup (the managed thread passes no progress point meanwhile).
+/// is valid only while the caller delays thread progress.
 pub struct RawProc<'a> {
     pub(crate) process: &'a ProcRef,
 }
@@ -555,56 +561,28 @@ impl RawProc<'_> {
     }
 }
 
-/// `erts_proc_lookup_raw(pid)` by a thread with scheduler data `esdp`, and `f` on the found
-/// process. `None`: no process with that id (`do_send` returns 0).
-// Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1: a normal
-// scheduler is a managed thread; a dirty one delays thread progress for the lookup.
-pub fn erts_proc_lookup_raw<R>(
-    esdp: &ErtsSchedulerData,
-    to: Pid,
-    f: impl FnOnce(&RawProc<'_>) -> R,
-) -> Option<R> {
-    // `!ERTS_SCHEDULER_IS_DIRTY(esdp)`: a normal scheduler is a managed thread.
-    if esdp.as_normal().is_some() {
-        proc_tab_lookup_raw(to, |process| f(&RawProc { process }))
-    } else {
-        dirty_proc_lookup_raw(to, f)
-    }
-}
-
-/// [`erts_proc_lookup_raw`] on a dirty scheduler, an unmanaged thread: the lookup runs under
-/// `erts_thr_progress_unmanaged_delay()`. Out of line, as erts' `erts_thr_progress_unmanaged_delay__`
-/// is: the normal scheduler's lookup keeps no delay state across `f`.
-#[cold]
-#[inline(never)]
-fn dirty_proc_lookup_raw<R>(to: Pid, f: impl FnOnce(&RawProc<'_>) -> R) -> Option<R> {
-    let _dhndl = erts_thr_progress_unmanaged_delay();
+/// `erts_proc_lookup_raw(pid)`: borrow a matching process under the caller's thread-progress
+/// protection. `None` means no process with that id.
+// Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
+// ERTS_GLB_INLINE in erts: always inlined into its caller.
+#[inline(always)]
+pub fn erts_proc_lookup_raw<R>(to: Pid, f: impl FnOnce(&RawProc<'_>) -> R) -> Option<R> {
     proc_tab_lookup_raw(to, |process| f(&RawProc { process }))
 }
 
-/// Look up a process that has not entered exit, as `erts_proc_lookup` does.
+/// Look up a process that has not entered exit under the caller's thread-progress protection.
 // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lookup), OTP-29.1.1.
-pub fn erts_proc_lookup<R>(
-    esdp: &ErtsSchedulerData,
-    to: Pid,
-    f: impl FnOnce(&RawProc<'_>) -> R,
-) -> Option<R> {
-    // `ERTS_PROC_IS_EXITING(proc)`: an acquire read of `p->state`.
-    erts_proc_lookup_raw(esdp, to, |rp| {
-        (!rp.process
-            .proc_state()
-            .read_acqb()
-            .intersects(psflg::EXITING))
-        .then(|| f(rp))
-    })
-    .flatten()
+// ERTS_GLB_INLINE in erts: always inlined into its caller.
+#[inline(always)]
+pub fn erts_proc_lookup<R>(to: Pid, f: impl FnOnce(&RawProc<'_>) -> R) -> Option<R> {
+    proc_tab_lookup(to, |process| f(&RawProc { process }))
 }
 
 /// Read the dirty running bits of a live process through the process table.
 // Port of erts/emulator/beam/erl_process.c:9216 (erts_internal_is_process_executing_dirty_1),
 // OTP-29.1.1.
-pub fn erts_internal_is_process_executing_dirty_1(esdp: &ErtsSchedulerData, pid: Pid) -> bool {
-    erts_proc_lookup(esdp, pid, |process| {
+pub fn erts_internal_is_process_executing_dirty_1(pid: Pid) -> bool {
+    erts_proc_lookup(pid, |process| {
         process
             .state()
             .intersects(psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS)

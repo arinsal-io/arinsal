@@ -54,12 +54,16 @@ impl ProcRef {
             return;
         }
 
-        let mut locked_msgq = None;
+        let mut locked_msgq;
         let msgq = match msgq {
-            Some(held) => held,
+            Some(held) => {
+                locked_msgq = None;
+                held
+            }
             None => {
                 debug_assert_eq!(receiver_locks & ERTS_PROC_LOCK_MSGQ, 0);
-                locked_msgq.insert(self.lock_msgq())
+                locked_msgq = Some(self.lock_msgq());
+                locked_msgq.as_mut().expect("MSGQ acquired here")
             }
         };
         let p_state = self.proc_state();

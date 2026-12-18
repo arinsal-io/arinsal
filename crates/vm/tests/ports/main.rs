@@ -2,6 +2,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod deliver_term_differential;
 mod drv_api_table;
 mod drv_io;
 mod drv_lib;

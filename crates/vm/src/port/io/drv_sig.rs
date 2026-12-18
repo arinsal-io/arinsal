@@ -12,7 +12,7 @@ use crate::drv::port_task::{
     ErtsPortTaskHandle, INVALID_CALLER, ImmFail, OutputBuf, OutputvBuf, PT_FLG_ASYNC_NOSUSPEND,
     PT_FLG_NOSUSPEND, PT_FLG_WAIT_BUSY, PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM,
     PTS_FLGS_BUSY, PTS_FLGS_FORCE_SCHEDULE_OP, ScheduledOutput, ScheduledOutputv, SigCallback,
-    SigOp, erts_port_task_tmp_handle_detach,
+    SigOp, SmallWriteVec, erts_port_task_tmp_handle_detach,
 };
 use crate::drv::{ControlReply, ErlIOVec, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use arinsal_external::external_dec_size::erts_decode_ext_size;
@@ -230,7 +230,7 @@ fn wrap_port_reply(heap: &mut HeapFactory, reference: [u32; 3], value: Term) -> 
 }
 
 fn caller_data(pid: Pid) -> u64 {
-    packed_pid(pid)
+    pid.data()
 }
 
 /// `erts_schedule_proc2port_signal` prepares the reply before scheduling the port task.

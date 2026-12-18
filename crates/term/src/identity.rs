@@ -54,10 +54,16 @@ impl Term {
         Term(u64::from(pid_low) | (u64::from(pid_high) << 32)).as_pid_data()
     }
 
-    /// Creator PID data stored in this local PID reference, if it is one.
-    pub fn local_pid_ref_pid_data(self) -> Option<u64> {
+    /// `pid_ref_thing_get_pid(internal_ref_val(ref))`: the creator pid stored in this local
+    /// PID reference, if it is one.
+    // Port of erts/emulator/beam/erl_bif_unique.h (erts_get_pid_of_ref), OTP-29.1.1.
+    #[inline]
+    pub fn local_pid_ref_pid(self) -> Option<Term> {
         match self.ref_kind() {
-            RefKind::PidRef(word) => Term(word).as_pid_data(),
+            RefKind::PidRef(word) => {
+                debug_assert!(Term(word).is_pid(), "pid reference without a pid");
+                Some(Term(word))
+            }
             _ => None,
         }
     }

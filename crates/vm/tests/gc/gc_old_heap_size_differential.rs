@@ -7,7 +7,19 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "gc_old_heap_size_differential";
 const SOURCE: &str = r#"
 -module(gc_old_heap_size_differential).
--export([run/0]).
+-export([run/0, fullsweep_minimum/0]).
+
+fullsweep_minimum() ->
+    Parent = self(),
+    Pid = spawn_opt(fun() ->
+        process_flag(min_heap_size, 12),
+        Sum = lists:sum(lists:seq(1, 30)),
+        {heap_size, Before} = process_info(self(), heap_size),
+        true = erlang:garbage_collect(),
+        {heap_size, After} = process_info(self(), heap_size),
+        Parent ! {self(), Before, After, Sum}
+    end, [{min_heap_size, 90}]),
+    receive {Pid, Before, After, Sum} -> {Before, After, Sum} end.
 
 run() ->
     %% Young usage at the minor collection is 28668, 28690 and 28733 words.
@@ -81,5 +93,22 @@ fn gc_heap_size_table_matches_otp() {
     };
     assert_eq!(expected, CallResult::Ok(table));
     let actual = crate::common::peer_eval(&[], &[], "erlang:system_info(heap_sizes)");
+    assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn fullsweep_heap_shrink_uses_the_node_minimum() {
+    let flags = ["+hms", "12"];
+    let Ok(reference) = RefErl::start_with_erl_args(&flags) else {
+        eprintln!("erl unavailable; skipping full sweep heap size differential");
+        return;
+    };
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile full sweep heap size differential");
+    reference.load(MODULE, &beam).expect("load into erl");
+    let expected = reference.call(MODULE, "fullsweep_minimum", &[]);
+    let actual =
+        crate::common::peer_eval(&flags, &[&beam], &format!("{MODULE}:fullsweep_minimum()"));
     assert_eq!(expected, CallResult::Ok(actual));
 }

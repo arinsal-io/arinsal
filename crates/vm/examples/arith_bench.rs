@@ -1,5 +1,5 @@
 use arinsal_arith::{band, bsl, mul};
-use arinsal_term::{Term, VecHeap};
+use arinsal_term::{ProcessHeap, Term, VecHeap};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -79,7 +79,7 @@ fn main() {
     }
     let x_alt = term(&x_alt_digits, &mut inputs);
     let shift = Term::small(31).unwrap();
-    let mut output = VecHeap::new();
+    let mut output = ProcessHeap::new();
     let now = Instant::now();
     for i in 0..20_000 {
         black_box(mul([a, a_alt][i % 2], b, &mut output).unwrap());
@@ -100,7 +100,7 @@ fn main() {
     println!("band_4096_20000_us={}", now.elapsed().as_micros());
     let now = Instant::now();
     for _ in 0..200 {
-        let mut heap = VecHeap::new();
+        let mut heap = ProcessHeap::new();
         let mut n = Term::small(1).unwrap();
         for k in 2..=1000 {
             n = mul(n, Term::small(k).unwrap(), &mut heap).unwrap();

@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp, OTP-29.1.1.
 
-use super::beam_asm::{ERL_BITS_STATE_REF, TMP1, load_x_reg_array, tmp_mem_ref};
+use super::beam_asm::{ERL_BITS_STATE_REF, SUPER_TMP, TMP1, load_x_reg_array, tmp_mem_ref};
 use crate::Update;
 use crate::beam_asm_global::GlobalLabels;
 use crate::common::args::{ArgLabel, ArgRegister, ArgWord};
@@ -13,7 +13,7 @@ use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::{raw, rt::addr};
 use arinsal_a64::{
-    buf::Label,
+    buf::{BranchReach, Label},
     enc::{Cond, Emitter, EncodeError, Gpr, Shift, Shifted, VecReg},
 };
 use arinsal_term::{Term, atoms};
@@ -250,9 +250,10 @@ impl BeamModuleAssembler {
             self.check_pending_stubs();
         }
 
+        let dst = self.pair_destination(dst.into(), SUPER_TMP);
         self.code
-            .emit(|e| e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1));
-        self.mov_reg_to_arg(dst.into(), ARG1)
+            .emit(|e| e.ldr_uoff(dst.reg, SCHEDULER_REGS, TMP_MEM1));
+        self.flush_var(dst)
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1576-1808, OTP-29.1.1.
     fn emit_bsc_size(&mut self, seg: BscSegment, fail: u32, error: Label, size_reg: Gpr) {
@@ -265,7 +266,7 @@ impl BeamModuleAssembler {
                 self.emit_is_boxed(error, ARG1);
             }
             self.code.emit(|e| {
-                e.and_imm(TMP4, ARG1, !3u64)?;
+                e.and_imm(TMP4, ARG1, !7u64)?;
                 e.ldp(TMP1, TMP2, TMP4, 0)
             });
             if self.masked_types(seg.src, type_id::MAYBE_BOXED) != type_id::BITSTRING {
@@ -445,6 +446,10 @@ impl BeamModuleAssembler {
     ) -> i64 {
         let mut allocated_size = -1;
         if seg.type_ == APPEND {
+            let scheduler = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
+            let schedule = self
+                .code
+                .resolve_beam_label(scheduler, BranchReach::DispUnknown);
             let update = Update::HEAP_ALLOC
                 .union(Update::X_REGS)
                 .union(Update::REDUCTIONS);
@@ -454,8 +459,7 @@ impl BeamModuleAssembler {
                 e.mov_const(ARG5, u64::from(alloc))?;
                 e.mov_const(ARG6, seg.unit)
             });
-            let source = self.source_reg_into(seg.src, TMP1);
-            self.store_register(ArgVal::xreg(live), source);
+            self.move_(seg.src, ArgVal::xreg(live));
             self.code.emit(|e| {
                 e.mov_reg(ARG1, C_P)?;
                 load_x_reg_array(e, ARG2)
@@ -466,7 +470,6 @@ impl BeamModuleAssembler {
             self.code.bl(call);
             crate::emit_leave_runtime(&mut self.code, runtime_live, update);
             if self.bsc_compatible_unit(seg) {
-                let schedule = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
                 self.code.cbz(ARG1, schedule);
             } else {
                 let good = self.code.new_label();
@@ -482,7 +485,7 @@ impl BeamModuleAssembler {
                 }
                 self.code.emit(|e| {
                     e.ldr_uoff(Gpr::w(8), C_P, process::STATE as u32)?;
-                    e.tst_imm(Gpr::w(8), u64::from(arinsal_term::psflg::EXITING.bits()))
+                    e.tst_imm(TMP1, u64::from(arinsal_term::psflg::EXITING.bits()))
                 });
                 self.code
                     .b_cond(Cond::Eq, error.expect("append operand error"));

@@ -404,10 +404,7 @@ pub(crate) extern "C" fn is_process_alive_1(
             return Term::atom(atoms::TRUE);
         }
         // `rp = erts_proc_lookup_raw(BIF_ARG_1)`; `state = erts_atomic32_read_acqb(&rp->state)`.
-        let state = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-            crate::erts_proc_lookup_raw(esdp, pid, |rp| rp.proc_ref().proc_state().read_acqb())
-        })
-        .flatten();
+        let state = crate::erts_proc_lookup_raw(pid, |rp| rp.proc_ref().proc_state().read_acqb());
         let Some(state) = state else {
             return Term::atom(atoms::FALSE);
         };

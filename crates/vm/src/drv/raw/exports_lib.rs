@@ -608,13 +608,13 @@ export! {
         drv_data: *mut c_void,
     ) -> *mut c_void {
         let (Some(creator), Some(owner), Some(name)) =
-            (erts_drvport2port(creator), termspec::pid_data(owner), mem::cstr(name))
+            (erts_drvport2port(creator), termspec::pid(owner), mem::cstr(name))
         else {
             return usize::MAX as *mut c_void;
         };
         crate::port::io::driver_create_port(
             creator,
-            crate::Pid::from_data(owner),
+            owner,
             name.to_bytes(),
             drv_data as usize,
         )

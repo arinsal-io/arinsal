@@ -8,12 +8,22 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::os::fd::RawFd;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::drv::{ErlDrvBinary, binary, mem};
-use crate::inet_drv::{InetDescriptor, MultiTimerData, TcpDescriptor, last_errno};
+use crate::drv::{ErlDrvBinary, ErlIOVec, SysIOVec, binary, mem};
+use crate::inet_drv::{InetDescriptor, MultiTimerData, Spec, TcpDescriptor, last_errno};
 use crate::inet_udp::UdpDescriptor;
+
+impl<const N: usize> Spec<'_, N> {
+    /// `spec[0..i]`, the words handed to `erl_drv_output_term` or `erl_drv_send_term`.
+    #[inline(always)]
+    pub(super) fn as_slice(&self) -> &[usize] {
+        // SAFETY: `load` writes each word before advancing `i`, and `unload` only shortens
+        // the initialized prefix. The returned slice is bounded by that prefix.
+        unsafe { self.v[..self.i].assume_init_ref() }
+    }
+}
 
 /// Copy a payload into a reserved range of a control buffer, which may be uninitialized.
 // Port of erts/emulator/drivers/common/inet_drv.c (ctl_reply), OTP-29.1.1.
@@ -61,10 +71,50 @@ pub(super) fn sock_shutdown(s: RawFd, how: i32) -> i32 {
 
 /// `sock_sendv` reads each iovec before returning.
 // Port of erts/emulator/drivers/common/inet_drv.c:649-650, OTP-29.1.1.
-pub(super) fn sock_sendv(fd: RawFd, iov: &[libc::iovec]) -> isize {
+pub(super) fn sock_sendv(fd: RawFd, iov: *const libc::iovec, vsize: i32) -> isize {
     // SAFETY: the iovec entries borrow the send header, payload or queue segments for the
     // duration of the writev. The port lock keeps the socket and queue live.
-    unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as libc::c_int) }
+    unsafe { libc::writev(fd, iov, vsize) }
+}
+
+/// Move the checked prefix out of `ev->iov`, advancing the contributing entries in place.
+// Port of erts/emulator/drivers/common/inet_drv.c:1805 (iov_memmove), OTP-29.1.1.
+pub(super) fn iov_memmove(mut iov: *mut SysIOVec, mut buf: *mut u8, mut size: usize) {
+    while size != 0 {
+        // SAFETY: init_caller_iov checked the total. The vector's initialized entries
+        // cover that many bytes and each nonempty entry has live readable storage.
+        // The destination is disjoint and has room for the original size.
+        unsafe {
+            let len = (*iov).iov_len;
+            if len < size {
+                if len != 0 {
+                    ptr::copy_nonoverlapping((*iov).iov_base.cast::<u8>(), buf, len);
+                    buf = buf.add(len);
+                    size -= len;
+                    (*iov).iov_base = (*iov).iov_base.cast::<u8>().add(len).cast();
+                    (*iov).iov_len = 0;
+                }
+            } else {
+                ptr::copy_nonoverlapping((*iov).iov_base.cast::<u8>(), buf, size);
+                (*iov).iov_base = (*iov).iov_base.cast::<u8>().add(size).cast();
+                (*iov).iov_len -= size;
+                break;
+            }
+            iov = iov.add(1);
+        }
+    }
+}
+
+/// Install the header in the driver's reserved head slot of a consumed output vector.
+// Port of erts/emulator/drivers/common/inet_drv.c:13765-13769 (tcp_sendv), OTP-29.1.1.
+pub(super) fn tcp_sendv_header(ev: &mut ErlIOVec, header: &[u8; 4], h_len: usize) {
+    // SAFETY: io.c initializes slot zero for the driver. writev consumes the bytes during
+    // tcp_sendv, and driver_enqv copies any queued header bytes before the stack frame ends.
+    unsafe {
+        (*ev.iov).iov_base = header.as_ptr().cast_mut().cast();
+        (*ev.iov).iov_len = h_len;
+    }
+    ev.size += h_len;
 }
 
 /// One sendfile(2) call, returning the bytes sent and errno.

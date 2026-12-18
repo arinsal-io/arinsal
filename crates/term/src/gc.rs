@@ -16,7 +16,7 @@ use crate::{
     ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
 #[allow(unsafe_code)]
@@ -26,6 +26,10 @@ use raw::{
     HeapAddr, HeapTop, Rootset, SweptBinary, move_boxed, move_cons, offset_stack_slots,
     release_binary_ref, shrink_writable_binary,
 };
+
+/// Node-wide minimum heap size configured by `erl_start` and `system_flag/2`.
+// Port of erts/emulator/beam/erl_init.c (H_MIN_SIZE), OTP-29.1.1.
+pub static H_MIN_SIZE: AtomicI32 = AtomicI32::new(233);
 
 /// `erts_system_monitor_long_gc`: the collector reads the clock only while this is set.
 // Port of erts/emulator/beam/erl_gc.c:803, OTP-29.1.1.
@@ -1787,14 +1791,17 @@ impl ProcessHeap {
                 self.set_flag(crate::pflags::F_HEAP_GROW, true);
                 None
             } else if need_after.saturating_mul(4) < capacity
-                && capacity > self.abi.min_heap_size.max(233)
+                && capacity > H_MIN_SIZE.load(Ordering::Relaxed) as usize
             {
                 // Port of erl_gc.c:2081 (`adjust_after_fullsweep`).
-                Some(next_heap_size(
-                    need_after.saturating_mul(2),
-                    0,
-                    self.abi.min_heap_size,
-                ))
+                let wanted = need_after.saturating_mul(2);
+                let minimum = self.abi.min_heap_size;
+                let size = if wanted < minimum {
+                    minimum
+                } else {
+                    next_heap_size(wanted, 0, minimum)
+                };
+                (size < capacity).then_some(size)
             } else {
                 None
             }

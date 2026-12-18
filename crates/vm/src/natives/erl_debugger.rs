@@ -107,7 +107,7 @@ pub(crate) extern "C" fn erl_debugger_whereis_0(
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    whereis(&crate::CP::bif_p(c_p))
+    whereis()
 }
 
 /// `erl_debugger:breakpoint/3` changes one source line's breakpoint state.
@@ -283,10 +283,8 @@ fn toggle_instrumentations(p: &mut crate::CP<'_>, toggles: Term) -> Term {
 /// `erts_proc_lookup(debugger_pid) != NULL` from the BIF process `c_p`'s scheduler.
 // Port of erts/emulator/beam/erl_debugger.c:146,201 (erts_proc_lookup(debugger_pid)),
 // OTP-29.1.1.
-fn debugger_proc_lookup(c_p: &crate::Process, pid: Pid) -> bool {
-    crate::erts_proc_sched_data_ref(c_p, |esdp| crate::erts_proc_lookup(esdp, pid, |_| ()))
-        .flatten()
-        .is_some()
+fn debugger_proc_lookup(pid: Pid) -> bool {
+    crate::erts_proc_lookup(pid, |_| ()).is_some()
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:126-160 (erl_debugger_register_1), OTP-29.1.1.
@@ -295,17 +293,16 @@ fn register(p: &mut crate::CP<'_>, term: Term) -> Term {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let held = raw::debugger_rwlock();
-    let (result_tag, result_val) =
-        if raw::debugger_pid().is_some_and(|old_pid| debugger_proc_lookup(p.process(), old_pid)) {
-            (
-                Term::atom(atoms::ERROR),
-                crate::atom_cache::put("already_exists"),
-            )
-        } else {
-            raw::set_debugger_pid(&held, Some(pid));
-            let session = raw::advance_debugger_ref(&held);
-            (Term::atom(atoms::OK), Term::make_small(i64::from(session)))
-        };
+    let (result_tag, result_val) = if raw::debugger_pid().is_some_and(debugger_proc_lookup) {
+        (
+            Term::atom(atoms::ERROR),
+            crate::atom_cache::put("already_exists"),
+        )
+    } else {
+        raw::set_debugger_pid(&held, Some(pid));
+        let session = raw::advance_debugger_ref(&held);
+        (Term::atom(atoms::OK), Term::make_small(i64::from(session)))
+    };
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     TermBuilder::new(&mut heap).tuple2(result_tag, result_val)
 }
@@ -327,9 +324,9 @@ fn unregister(p: &mut crate::CP<'_>, term: Term, session: Term) -> Term {
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:191-204, OTP-29.1.1.
-fn whereis(p: &crate::CP<'_>) -> Term {
+fn whereis() -> Term {
     if let Some(pid) = raw::debugger_pid()
-        && debugger_proc_lookup(p.process(), pid)
+        && debugger_proc_lookup(pid)
     {
         return Term::from(pid);
     }
@@ -797,10 +794,7 @@ fn suspended_proc_lock(
     locks: crate::ErtsProcLocks,
 ) -> Option<crate::ProcPtr> {
     let fail_state = psflg::FREE | psflg::RUNNING;
-    let rp = crate::erts_proc_sched_data_ref(c_p.process(), |esdp| {
-        crate::erts_proc_lookup_raw(esdp, pid, |rp| rp.proc_ref().ptr())
-    })
-    .flatten()?;
+    let rp = crate::erts_proc_lookup_raw(pid, |rp| rp.proc_ref().ptr())?;
 
     let state = rp.proc_state().read_nob();
     if state.intersects(fail_state) {
@@ -1008,35 +1002,32 @@ fn erts_send_debugger_event(p: &mut crate::CP<'_>, event: Term) -> bool {
     // a thread progress later op (erl_ptab.c erts_ptab_delete_element:
     // erts_schedule_thr_prgr_later_cleanup_op), so the struct stays allocated until this
     // thread passes a progress point. Allocating and queueing the message passes none.
-    crate::erts_proc_sched_data_ref(c_p, |esdp| {
-        crate::erts_proc_lookup(esdp, debugger, |rp| {
-            let debugger_proc = rp.proc_ref();
-            let mut locks = if c_p.self_pid() == Some(debugger) {
-                crate::ERTS_PROC_LOCK_MAIN
+    crate::erts_proc_lookup(debugger, |rp| {
+        let debugger_proc = rp.proc_ref();
+        let mut locks = if c_p.self_pid() == Some(debugger) {
+            crate::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        let event_sz = size_object(event);
+        let debugger_ref = Term::make_small(i64::from(raw::debugger_ref()));
+        let am_debugger_event = crate::atom_cache::put("debugger_event");
+        let sz = 4 + event_sz;
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(debugger_proc, &mut locks, sz);
+        mp.message_words_mut()
+            .set_token(Term::atom(atoms::UNDEFINED));
+        let msg = hp.build(&mut mp, sz, |hp| {
+            let mut builder = TermBuilder::new(hp);
+            let event_copy = if event_sz == 0 {
+                event
             } else {
-                0
+                builder.copy_struct(event, event_sz)
             };
-            let event_sz = size_object(event);
-            let debugger_ref = Term::make_small(i64::from(raw::debugger_ref()));
-            let am_debugger_event = crate::atom_cache::put("debugger_event");
-            let sz = 4 + event_sz;
-            let (mut mp, mut hp) = crate::erts_alloc_message_heap(debugger_proc, &mut locks, sz);
-            mp.message_words_mut()
-                .set_token(Term::atom(atoms::UNDEFINED));
-            let msg = hp.build(&mut mp, sz, |hp| {
-                let mut builder = TermBuilder::new(hp);
-                let event_copy = if event_sz == 0 {
-                    event
-                } else {
-                    builder.copy_struct(event, event_sz)
-                };
-                builder.tuple3(am_debugger_event, debugger_ref, event_copy)
-            });
-            crate::erts_queue_proc_message(debugger_proc, debugger_proc, locks, mp, msg, None);
-            drop(hp);
-        })
+            builder.tuple3(am_debugger_event, debugger_ref, event_copy)
+        });
+        crate::erts_queue_proc_message(debugger_proc, debugger_proc, locks, mp, msg, None);
+        drop(hp);
     })
-    .flatten()
     .is_some()
 }
 

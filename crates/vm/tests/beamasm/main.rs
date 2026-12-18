@@ -16,6 +16,7 @@ mod beamasm_ctrl;
 mod beamasm_kernels;
 #[cfg(target_arch = "aarch64")]
 mod beamjit_native;
+mod boxed_compare;
 mod jit_apply;
 mod jit_bs_match_heap;
 mod jit_catch;
@@ -35,6 +36,7 @@ mod native_regress;
 mod native_sig_fetch;
 mod perf_map;
 mod records_jit;
+mod shift_reductions;
 mod transform;
 #[cfg(target_arch = "x86_64")]
 mod x86_codegen;

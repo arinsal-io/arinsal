@@ -7,7 +7,7 @@ use crate::{
 use arinsal_term::raw::estack::ErtsEStack;
 use arinsal_term::raw::pstack::PStack;
 use arinsal_term::raw::{
-    DEF_WSTACK_SIZE, MapRef, WStackDefault, WordStack, halloc_uninit, term_from_bits,
+    Cons, DEF_WSTACK_SIZE, MapRef, Tuple2, WStackDefault, WordStack, halloc_uninit, term_from_bits,
 };
 use arinsal_term::{ExitMode, erts_exit};
 use arinsal_term::{Header, HeapAlloc, MAX_SMALL, Term, atoms, exact_eq, internal_hash};
@@ -1461,8 +1461,36 @@ impl HashmapMergeFrame {
     }
 }
 
+/// Build a flatmap after the YCF helper validates the list.
+///
+/// # Safety
+/// The live proper list has `allocated` elements. If `fill` is THE_NON_VALUE,
+/// each element is a live two-tuple. The list and its elements stay live across HAlloc.
 // Port of erts/emulator/beam/erl_map.c:367-472 (flatmap_from_validated_list), OTP-29.1.1.
-pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
+#[inline(never)]
+pub unsafe fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
+    mut list: Term,
+    fill: Term,
+    allocated: usize,
+    heap: &mut H,
+) -> Term {
+    let pairs = std::iter::from_fn(|| {
+        let cell = Cons::list_val(list)?;
+        list = cell.tail();
+        let item = cell.head();
+        if fill.is_non_value() {
+            // SAFETY: the YCF check validated every list element as a live two-tuple.
+            Some(unsafe { Tuple2::from_validated(item) }.pair())
+        } else {
+            Some((item, fill))
+        }
+    });
+    flatmap_from_validated_pairs(allocated, pairs, heap)
+}
+
+// Shared allocation and insertion walk of erl_map.c:375-472 (flatmap_from_validated_list).
+#[inline]
+pub(crate) fn flatmap_from_validated_pairs<H: HeapAlloc + ?Sized>(
     allocated: usize,
     pairs: impl Iterator<Item = (Term, Term)>,
     heap: &mut H,

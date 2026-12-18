@@ -311,7 +311,7 @@ pub(crate) fn submit_sys_task(
     raw::with_proc_sched_data(c_p, |esdp| {
         let ok = Term::atom(arinsal_term::atoms::OK);
         let ret = target.and_then(|target| {
-            crate::erts_proc_lookup_raw(esdp, target, |rp| {
+            crate::erts_proc_lookup_raw(target, |rp| {
                 if signal {
                     let state = rp.proc_ref().proc_state().read_acqb();
                     if state.intersects(psflg::EXITING) {
@@ -755,9 +755,16 @@ pub(crate) fn notify_sys_task_executed(
         drop(hp);
     };
     if esdp.scheduler_type() == crate::SchedulerType::Normal {
-        i32::from(crate::erts_proc_lookup(esdp, requester, |rp| reply(rp.proc_ref())).is_some())
+        i32::from(crate::erts_proc_lookup(requester, |rp| reply(rp.proc_ref())).is_some())
     } else {
-        let receiver = crate::erts_proc_lookup(esdp, requester, |rp| rp.proc_ref().clone());
+        let receiver = crate::erl_process::erts_pid2proc_opt(
+            Some(sender),
+            crate::ERTS_PROC_LOCK_MAIN,
+            requester,
+            0,
+            crate::erl_process::ERTS_P2P_FLG_INC_REFC,
+        )
+        .map(crate::erl_process::ProcPtr::adopt_pid2proc_refc);
         i32::from(receiver.as_ref().map(reply).is_some())
     }
 }
@@ -1068,7 +1075,7 @@ live() ->
                     };
                     let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
                     crate::erl_process::proc_tab_lookup_raw(sender_pid, |sender| {
-                        crate::erl_proc_sig_queue::reply_request_failure(esdp, sender, &request);
+                        crate::erl_proc_sig_queue::reply_request_failure(sender, &request);
                     })
                     .unwrap();
                     let after = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));

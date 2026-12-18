@@ -6,7 +6,7 @@
 //! specification with the argument readers here.
 // Port of erts/emulator/beam/io.c (driver_deliver_term, driver_mk_atom), OTP-29.1.1.
 
-use crate::drv::binary::{self, ErlDrvBinary};
+use crate::drv::binary::ErlDrvBinary;
 use crate::drv::mem;
 use arinsal_term::{AtomEncoding, Term, global_atoms};
 
@@ -25,14 +25,10 @@ pub(crate) fn atom(word: usize) -> Option<Term> {
     Term::from_immed_word(word as u64).filter(|term| term.as_atom().is_some())
 }
 
-/// Pid word of the process-table `data`.
-pub(crate) fn mk_pid(data: u64) -> usize {
-    (data << 4 | 3) as usize
-}
-
-/// Process-table data of a pid word.
-pub fn pid_data(word: usize) -> Option<u64> {
-    (word & 15 == 3).then_some(word as u64 >> 4)
+/// Interpret an `ErlDrvTermData` word that contains an internal pid.
+// Port of erts/emulator/beam/io.c (driver_deliver_term, is_not_internal_pid), OTP-29.1.1.
+pub(crate) fn pid(word: usize) -> Option<crate::Pid> {
+    Term::from_immed_word(word as u64).and_then(crate::Pid::from_term)
 }
 
 /// The port id an `ErlDrvTermData` word holds, when it is one (`is_internal_port`).
@@ -65,16 +61,6 @@ pub fn arg_binary_size(word: usize) -> Option<usize> {
     usize::try_from(mem::deref(word as *const ErlDrvBinary)?.orig_size).ok()
 }
 
-/// `&b->orig_bytes[offset]`, `size` bytes, of an `ERL_DRV_BINARY` argument with `b` as its
-/// Binary; the caller checked `size + offset <= b->orig_size`.
-pub fn arg_binary_part<'a>(word: usize, offset: usize, size: usize) -> crate::drv::VecPart<'a> {
-    let bin = word as *mut ErlDrvBinary;
-    crate::drv::VecPart::new(
-        bin,
-        mem::slice(binary::bytes_ptr(bin).wrapping_add(offset), size),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,15 +69,16 @@ mod tests {
     #[test]
     fn identifiers_round_trip() {
         crate::boot::init_test_node();
-        let pid = mk_pid((7 << 28) | 5);
-        assert_eq!(pid_data(pid), Some((7 << 28) | 5));
-        assert_eq!(port_id(pid), None);
+        let p = crate::Pid::new(5, 7);
+        let word = p.word() as usize;
+        assert_eq!(pid(word), Some(p));
+        assert_eq!(port_id(word), None);
         let port = arinsal_term::Term::port(9).unwrap();
         assert_eq!(port_id(port.tagged_word() as usize), Some(port));
         assert_eq!(
             atom(mk_atom(b"ok")),
             Some(Term::atom(arinsal_term::atoms::OK))
         );
-        assert_eq!(atom(mk_pid(1)), None);
+        assert_eq!(atom(word), None);
     }
 }

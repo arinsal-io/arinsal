@@ -102,9 +102,9 @@ pub use fun::{
     local_fun_header, set_fun_dispatch_fragments,
 };
 pub use gc::{
-    FragmentAlloc, GcRootRange, GcStats, MaxHeapCollectionCheck, MoveRange, erts_next_heap_size,
-    erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum, offset_heap,
-    offset_off_heap_head, spawned_heap_words,
+    FragmentAlloc, GcRootRange, GcStats, H_MIN_SIZE, MaxHeapCollectionCheck, MoveRange,
+    erts_next_heap_size, erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum,
+    offset_heap, offset_off_heap_head, spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,

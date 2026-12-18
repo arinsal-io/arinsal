@@ -1241,6 +1241,13 @@ pub fn make_list(hp: *mut u64) -> Term {
     Term::from_ptr(hp, 1)
 }
 
+/// The header word of a tuple of `arity` elements.
+// Port of erts/emulator/beam/erl_term.h (make_arityval), OTP-29.1.1.
+#[inline(always)]
+pub const fn make_arityval(arity: usize) -> u64 {
+    ((arity as u64) << 6) | crate::ARITY
+}
+
 /// Tag an initialized boxed object's address.
 // Port of erts/emulator/beam/erl_term.h (make_boxed), OTP-29.1.1.
 #[inline(always)]
@@ -2939,9 +2946,15 @@ pub(crate) fn init_heap_bits(hp: *mut u64, size: usize) {
 ///
 /// # Safety
 /// `hp` must hold `heap_bits_size(size)` writable words disjoint from the source.
+/// The source must contain the selected bit range.
 // Port of erts/emulator/beam/erl_bits.h (HEAP_BITSTRING), OTP-29.1.1.
 #[inline(always)]
-unsafe fn write_heap_bitstring(hp: *mut u64, src: *const u8, offset: usize, size: usize) -> Term {
+pub unsafe fn write_heap_bitstring(
+    hp: *mut u64,
+    src: *const u8,
+    offset: usize,
+    size: usize,
+) -> Term {
     debug_assert!(size <= 64 * 8);
     init_heap_bits(hp, size);
     // SAFETY: the two header words precede the reserved payload and the source is disjoint.
@@ -3909,23 +3922,41 @@ impl Uninit<'_> {
         size: usize,
     ) -> Term {
         let hp = self.into_ptr(8);
-        store_at(hp, HEADER_BIN_REF);
-        store_at(hp.wrapping_add(1), binary.header_ptr() as u64);
-        store_at(hp.wrapping_add(2), 0);
-        let flags = if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
-            crate::bits::SUB_BITS_VOLATILE
-        } else {
-            0
-        };
-        erl_sub_bits_init(
-            hp.wrapping_add(3),
-            flags,
-            Term::from_ptr(hp, 2),
-            base as usize,
-            offset,
-            size,
-        )
+        // SAFETY: this reservation holds the eight words of the BinRef and SubBits.
+        unsafe { wrap_refc_bitstring(hp, binary, base.addr(), offset, size) }
     }
+}
+
+/// Write `erts_wrap_refc_bitstring` into eight words produced by the caller's factory.
+///
+/// # Safety
+/// `hp` is a private, live eight-word heap block. The caller must keep or transfer the
+/// Binary reference for the lifetime of the resulting term.
+// Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring), OTP-29.1.1.
+#[inline]
+pub unsafe fn wrap_refc_bitstring(
+    hp: *mut u64,
+    binary: arinsal_alloc::raw::BinaryView<'_>,
+    base: usize,
+    offset: usize,
+    size: usize,
+) -> Term {
+    store_at(hp, HEADER_BIN_REF);
+    store_at(hp.wrapping_add(1), binary.header_ptr() as u64);
+    store_at(hp.wrapping_add(2), 0);
+    let flags = if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
+        crate::bits::SUB_BITS_VOLATILE
+    } else {
+        0
+    };
+    erl_sub_bits_init(
+        hp.wrapping_add(3),
+        flags,
+        Term::from_ptr(hp, 2),
+        base,
+        offset,
+        size,
+    )
 }
 
 // Port of erts/emulator/beam/erl_bits.h (erl_sub_bits_init), OTP-29.1.1.

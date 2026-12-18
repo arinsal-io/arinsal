@@ -2,6 +2,8 @@
 // Port of erts/emulator/beam/io.c (erts_port_control, erts_port_call, erts_port_info), OTP-29.1.1.
 
 use super::*;
+use crate::drv::ERL_ONHEAP_BINARY_LIMIT;
+use std::mem::MaybeUninit;
 
 /// Port of erts/emulator/beam/io.c:4268 (erts_port_control) for a loaded driver:
 /// the reply term, or a reference the caller waits on.
@@ -19,7 +21,8 @@ pub(crate) fn control(
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "control") {
             Ok(imm) => {
-                let reply = call_driver_control(drv, caller, op, &mut bytes);
+                let mut resp_buf = [MaybeUninit::uninit(); ERL_ONHEAP_BINARY_LIMIT];
+                let reply = call_driver_control(drv, caller, op, &mut bytes, &mut resp_buf);
                 imm.finalize(Some(p));
                 let Some(reply) = reply else {
                     return Term::atom(arinsal_term::atoms::BADARG);
@@ -27,7 +30,6 @@ pub(crate) fn control(
                 let words = port_control_result_size(&reply);
                 let result = HeapFactory::with_process_heap(p.heap_mut(), words, |heap| {
                     write_port_control_result(heap, reply)
-                        .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
                 });
                 crate::natives::bif::bump_reds(p, REDS_CONTROL);
                 return result;
@@ -64,17 +66,24 @@ pub(super) fn port_sig_control(
     let mut bytes = bytes.take();
     if op == SigOp::Exec {
         let port = port.expect("executing control signal has a port");
+        let mut resp_buf = [MaybeUninit::uninit(); ERL_ONHEAP_BINARY_LIMIT];
         if data.caller == INVALID_CALLER {
-            let _ = port.control(*command, &mut bytes, INVALID_CALLER);
+            let _ = port.control(
+                *command,
+                &mut bytes,
+                crate::erl_process::UNDEFINED_PID.into(),
+                &mut resp_buf,
+            );
             return REDS_CONTROL;
         }
         let caller = Pid::from_data(data.caller);
-        if let Some(result) = call_driver_control(port, caller, *command, &mut bytes) {
+        if let Some(result) = call_driver_control(port, caller, *command, &mut bytes, &mut resp_buf)
+        {
             // `rp = erts_proc_lookup_raw(sigdp->caller)`.
             crate::erl_process::proc_tab_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
                 queue_port_sched_op_reply(receiver, port.id(), data.reference, words, |heap| {
-                    write_port_control_result(heap, result).ok()
+                    Some(write_port_control_result(heap, result))
                 });
             });
             return REDS_CONTROL;
@@ -86,12 +95,13 @@ pub(super) fn port_sig_control(
 
 /// Port of erts/emulator/beam/io.c:4018 (call_driver_control) with its receive trace,
 /// the `{Port, {control, Reply}}` send trace and long_schedule accounting.
-pub(super) fn call_driver_control(
+pub(super) fn call_driver_control<'a>(
     drv: Port,
     caller: Pid,
     op: u32,
     bytes: &mut [u8],
-) -> Option<crate::drv::ControlReply> {
+    resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
+) -> Option<ControlReply<'a>> {
     let id = drv.id();
     if crate::trace::is_port_handle_traced_fl(&drv, crate::trace::RECEIVE) {
         trace_port_receive(
@@ -104,7 +114,7 @@ pub(super) fn call_driver_control(
         .load(Ordering::Relaxed)
         != 0)
         .then(std::time::Instant::now);
-    let reply = drv.control(op, bytes, caller_data(caller));
+    let reply = drv.control(op, bytes, caller.into(), resp_buf);
     if let Some(started) = started {
         crate::natives::erts_debug::after_port_task(
             id,
@@ -115,18 +125,8 @@ pub(super) fn call_driver_control(
     let reply = reply?;
     let handle = drv;
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
-        let response = match &reply {
-            crate::drv::ControlReply::Nil => &[][..],
-            crate::drv::ControlReply::Binary(bytes) | crate::drv::ControlReply::List(bytes) => {
-                bytes.as_slice()
-            }
-            ControlReply::DriverBinary(binary) => {
-                let len = binary.capacity().expect("driver binary size");
-                binary.payload(0, len).expect("driver binary payload")
-            }
-        };
         let mut trace_heap = VecHeap::new();
-        let binary = TermBuilder::new(&mut trace_heap).binary(response);
+        let binary = TermBuilder::new(&mut trace_heap).binary(reply.bytes());
         let mut builder = TermBuilder::new(&mut trace_heap);
         let control = builder.tuple2(Term::atom(arinsal_term::atoms::CONTROL), binary);
         let message = builder.tuple2(id, control);
@@ -136,43 +136,31 @@ pub(super) fn call_driver_control(
 }
 
 // Port of erts/emulator/beam/io.c:4093 (port_control_result_size), OTP-29.1.1.
-pub(super) fn port_control_result_size(reply: &ControlReply) -> usize {
-    match reply {
-        ControlReply::Nil => 0,
-        ControlReply::Binary(bytes) if bytes.len() > crate::drv::ERL_ONHEAP_BINARY_LIMIT => 8,
-        ControlReply::Binary(bytes) => arinsal_term::heap_bits_size(bytes.len() * 8),
-        ControlReply::DriverBinary(binary) => {
-            let len = binary.capacity().expect("driver binary size");
-            if len > crate::drv::ERL_ONHEAP_BINARY_LIMIT {
-                8
-            } else {
-                arinsal_term::heap_bits_size(len * 8)
-            }
-        }
-        ControlReply::List(bytes) => bytes.len() * 2,
+pub(super) fn port_control_result_size(reply: &ControlReply<'_>) -> usize {
+    if reply.is_null() {
+        0
+    } else if !reply.is_binary() {
+        2 * reply.len()
+    } else if reply.len() > ERL_ONHEAP_BINARY_LIMIT {
+        crate::dist::ERL_REFC_BITS_SIZE
+    } else {
+        arinsal_term::heap_bits_size(reply.len() * 8)
     }
 }
 
 // Port of erts/emulator/beam/io.c:4120 (write_port_control_result), OTP-29.1.1.
-pub(super) fn write_port_control_result(
-    heap: &mut HeapFactory,
-    reply: ControlReply,
-) -> Result<Term, arinsal_term::TermError> {
+pub(super) fn write_port_control_result(heap: &mut HeapFactory, reply: ControlReply<'_>) -> Term {
     let mut builder = TermBuilder::new(heap);
-    match reply {
-        ControlReply::Nil => Ok(Term::NIL),
-        ControlReply::Binary(bytes) => Ok(builder.binary(&bytes)),
-        ControlReply::List(bytes) => Ok(builder.bytes_to_list(&bytes)),
-        ControlReply::DriverBinary(binary) => {
-            let len = binary.capacity().expect("driver binary size");
-            let bytes = binary.payload(0, len).expect("driver binary payload");
-            if len > crate::drv::ERL_ONHEAP_BINARY_LIMIT {
-                let payload = bytes.as_ptr();
-                Ok(builder.wrap_refc_bitstring(binary, payload, 0, len * 8))
-            } else {
-                Ok(builder.binary(bytes))
-            }
-        }
+    if reply.is_null() {
+        Term::NIL
+    } else if !reply.is_binary() {
+        builder.bytes_to_list(reply.bytes())
+    } else if reply.len() > ERL_ONHEAP_BINARY_LIMIT {
+        let bytes = reply.bytes();
+        let (payload, bits) = (bytes.as_ptr(), bytes.len() * 8);
+        builder.wrap_refc_bitstring(reply.into_driver_binary(), payload, 0, bits)
+    } else {
+        builder.binary(reply.bytes())
     }
 }
 
@@ -275,7 +263,7 @@ pub(super) fn call_driver_call(
             PortReceive::Indexed(atoms::CALL, op, bytes),
         );
     }
-    let reply = drv.call(op, bytes, caller_data(caller))?;
+    let reply = drv.call(op, bytes, caller.into())?;
     if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);

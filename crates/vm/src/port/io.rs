@@ -276,13 +276,14 @@ pub(crate) fn deliver_term(
     have_port: bool,
 ) -> std::ffi::c_int {
     // The term is checked before the port and the process.
-    let Some(checked) = drv_term::check(spec) else {
+    let mut b2t = drv_term::B2tStates::new();
+    let Some(mut checked) = drv_term::check(spec, &mut b2t) else {
         return -1;
     };
     let target = match to {
         None => port.owner_pid(),
-        Some(word) => match crate::drv::termspec::pid_data(word) {
-            Some(data) => Pid::from_data(data),
+        Some(word) => match crate::drv::termspec::pid(word) {
+            Some(pid) => pid,
             None => return 0,
         },
     };
@@ -292,15 +293,13 @@ pub(crate) fn deliver_term(
     } else {
         Term::atom(arinsal_term::atoms::UNDEFINED)
     };
-    let mut checked = Some(checked);
     if let Some(result) = with_port_receiver(target, |receiver| {
-        let checked = checked.take().expect("one receiver lookup");
         let mut rp_locks = 0;
         let Some((mp, msg, hp)) = Message::erts_factory_message_create(
             (!trace_send).then_some(receiver),
             &mut rp_locks,
             checked.need,
-            |heap| drv_term::build(spec, checked, heap).ok(),
+            |heap| checked.build(heap),
         ) else {
             return -1;
         };
@@ -314,12 +313,11 @@ pub(crate) fn deliver_term(
         return result;
     }
     if trace_send && crate::trace::is_port_tracer_ref_enabled_send(port) {
-        let checked = checked.expect("missing receiver leaves the checked specification");
         let atype = arinsal_alloc::typed::ErtsAlcType::DRIVER;
-        let need = checked.need;
-        let mut block = arinsal_alloc::typed::AllocBlock::new(atype, need);
-        let mut factory = arinsal_term::HeapFactory::tmp_init(block.as_mut_ptr(), need, atype);
-        let Ok(term) = drv_term::build(spec, checked, &mut factory) else {
+        let mut block = arinsal_alloc::typed::AllocBlock::new(atype, checked.need);
+        let mut factory =
+            arinsal_term::HeapFactory::tmp_init(block.as_mut_ptr(), checked.need, atype);
+        let Some(term) = checked.build(&mut factory) else {
             factory.erts_factory_undo();
             return -1;
         };
@@ -389,10 +387,9 @@ pub(crate) fn do_driver_monitor_process(
     if port.f_driver().process_exit.is_none() {
         return -1;
     }
-    let Some(pid) = termspec::pid_data(process) else {
+    let Some(target) = termspec::pid(process) else {
         return 1;
     };
-    let target = Pid::from_data(pid);
     let mut buffer = [MaybeUninit::uninit(); ERTS_REF_THING_SIZE];
     let reference = erts_make_ref_in_buffer(&mut buffer);
     port.drv_monitors(|monitors| {
@@ -449,7 +446,7 @@ pub(crate) fn do_driver_get_monitored_process(
         let Some(origin) = monitors.get(reference).filter(|mon| !mon.is_target()) else {
             return termspec::NIL;
         };
-        termspec::mk_pid(Pid::from_internal(origin.other()).data())
+        origin.other().word() as usize
     })
 }
 
@@ -570,7 +567,7 @@ fn reply_io_bytes(
     req: &ErtsIOBytesReq,
     requester: Option<*mut Process>,
 ) {
-    crate::erts_proc_lookup(esdp, req.pid, |rp| {
+    crate::erts_proc_lookup(req.pid, |rp| {
         let sched_id = esdp.no();
         let (mut input, mut output) = esdp.io.read();
         // Only the requester's own scheduler holds its main lock (`rp_locks`) and adds the

@@ -1210,8 +1210,9 @@ fn do_bif_utf8_to_list(
         let mut rest = Term::NIL;
         if b_sz != 0 {
             let offset = num_bytes_to_process + num_processed_bytes;
+            // erts_make_sub_binary retains the writable backing store while bytes is borrowed.
             rest = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-                .sub_binary(orig_bin, offset * 8, b_sz * 8)
+                .extracted_sub_binary(orig_bin, offset * 8, b_sz * 8)
                 .expect("HAlloc");
         }
         let error = |p: &mut crate::CP<'_>, converted: Term, rest: Term| {

@@ -25,7 +25,7 @@ use raw::{
     reset_executed_io_task_handle, reset_handle, schedule_port_task_free, set_handle,
     set_tmp_handle,
 };
-pub(crate) use raw::{OutputBuf, OutputvBuf, ScheduledOutput, ScheduledOutputv};
+pub(crate) use raw::{OutputBuf, OutputvBuf, ScheduledOutput, ScheduledOutputv, SmallWriteVec};
 
 // Port of erts/emulator/beam/erl_port_task.h:77-82 (ERTS_PT_FLG_*), OTP-29.1.1.
 /// The task waits while the port is busy (`ERTS_PT_FLG_WAIT_BUSY`).
@@ -212,7 +212,8 @@ impl ImmCall<'_> {
     fn finalize_port(&mut self) -> i32 {
         self.finalized = true;
         let prt = self.port;
-        let reds = prt.f_reds().load(Ordering::Relaxed) + prt.driver_callback_epilogue();
+        let reds = prt.locked_reds(prt.lock().is_locked(), |reds| *reds);
+        let reds = reds + prt.driver_callback_epilogue();
         let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
         let sched = prof_runnable_ports.then(|| prt.sched_queues());
         let act = prt
@@ -516,7 +517,7 @@ impl Port {
     // (erts_port_task_alloc_p2p_sig_data_extra), OTP-29.1.1.
     pub(crate) fn schedule_outputv_buf(
         &self,
-        buf: OutputvBuf,
+        buf: OutputvBuf<'_>,
         make_data: impl FnOnce(usize, ScheduledOutputv) -> ProcSigData,
         callback: SigCallback,
         flags: u32,
@@ -526,9 +527,9 @@ impl Port {
         self.schedule_signal_task(ptp, pthp)
     }
 
-    /// Build an outputv signal directly inside one `ErtsPortTask` allocation and schedule it
-    /// (when `!try_call` or `erts_port_output_async`). Returns `None` on invalid iodata.
-    // Port of erts/emulator/beam/io.c:1603-1660,1808-1866 and erl_port_task.c
+    /// Build the forced-scheduled `erts_port_output` signal in one `ErtsPortTask` allocation.
+    /// Returns `None` on invalid iodata.
+    // Port of erts/emulator/beam/io.c:1808-1866 and erl_port_task.c
     // (erts_port_task_alloc_p2p_sig_data_extra), OTP-29.1.1.
     pub(crate) fn schedule_outputv_term(
         &self,
@@ -540,6 +541,19 @@ impl Port {
     ) -> Option<bool> {
         let ptp = port_task_build_outputv(data_term, make_data, callback, PT_FLG_SIG_DEP | flags)?;
         Some(self.schedule_signal_task(ptp, pthp))
+    }
+
+    /// Build and schedule the `erts_port_output_async` signal with its packed vector tail.
+    // Port of erts/emulator/beam/io.c:1603-1660 (erts_port_output_async), OTP-29.1.1.
+    pub(crate) fn schedule_outputv_async(
+        &self,
+        data_term: arinsal_term::Term,
+        make_data: impl FnOnce(usize, ScheduledOutputv) -> ProcSigData,
+        callback: SigCallback,
+    ) -> Option<bool> {
+        let ptp =
+            raw::port_task_build_outputv_async(data_term, make_data, callback, PT_FLG_SIG_DEP)?;
+        Some(self.schedule_signal_task(ptp, None))
     }
 
     // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
@@ -845,8 +859,9 @@ impl Port {
             }
         };
         debug_assert!((0..=CONTEXT_REDS).contains(&reds_left_in));
-        self.f_reds()
-            .store(CONTEXT_REDS - reds_left_in, Ordering::Relaxed);
+        self.locked_reds(self.lock().is_locked(), |reds| {
+            *reds = CONTEXT_REDS - reds_left_in;
+        });
         if prof_runnable_ports && act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
             crate::port::io::profile_runnable_port(self, true);
         }
@@ -1206,8 +1221,9 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
     crate::port::io::trace_sched_port(&port, true, None);
     // erl_port_task.c:1730-1735: ERTS_PORT_REDS_EXECUTE, then the virtual reductions of
     // `begin_handle_tasks` before the first task.
-    port.f_reds()
-        .store(REDS_EXECUTE + CALLBACK_VREDS, Ordering::Release);
+    port.locked_reds(port.lock().is_locked(), |reds| {
+        *reds = REDS_EXECUTE + CALLBACK_VREDS;
+    });
     let mut vreds = CALLBACK_VREDS;
     let mut io_tasks_executed = 0;
     let mut exited = port.sched_flags_acq() & PTS_FLG_EXIT != 0;
@@ -1264,7 +1280,8 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
             ErtsPortTaskType::DistCmd => {
                 reset_handle(task);
                 // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
-                let initial_reds = CONTEXT_REDS - port.f_reds().load(Ordering::Acquire);
+                let initial_reds =
+                    port.locked_reds(port.lock().is_locked(), |reds| CONTEXT_REDS - *reds);
                 let reds = crate::port::io::dist_command(&port, initial_reds);
                 (reds, "dist_cmd")
             }
@@ -1293,7 +1310,11 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
         }
         vreds += CALLBACK_VREDS;
         let used = reds + CALLBACK_VREDS;
-        if port.f_reds().fetch_add(used, Ordering::AcqRel) + used >= CONTEXT_REDS {
+        let exhausted = port.locked_reds(port.lock().is_locked(), |reds| {
+            *reds += used;
+            *reds >= CONTEXT_REDS
+        });
+        if exhausted {
             break;
         }
     }
@@ -1302,7 +1323,7 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
         OUTSTANDING_IO_TASKS.fetch_sub(io_tasks_executed, Ordering::AcqRel);
     }
     let active = finalize_exec(port);
-    let reds = port.f_reds().load(Ordering::Acquire) - vreds;
+    let reds = port.locked_reds(port.lock().is_locked(), |reds| *reds - vreds);
     drop(guard);
     PortExecution { active, reds }
 }

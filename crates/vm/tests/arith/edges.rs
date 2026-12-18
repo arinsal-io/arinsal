@@ -1,6 +1,6 @@
 use super::common;
 use arinsal_arith::{self as arith, ArithError};
-use arinsal_term::{MAX_SMALL, ProcessHeap, Term, TermBuilder, VecHeap, from_owned, to_owned};
+use arinsal_term::{MAX_SMALL, ProcessHeap, Term, TermBuilder, VecHeap, exc, from_owned, to_owned};
 use common::{
     add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
     words_sub,
@@ -19,15 +19,16 @@ fn zero_addition_and_subtraction_still_check_operand_types() {
             .intern("arith_zero_type")
             .unwrap(),
     );
-    let mut heap = VecHeap::new();
+    let mut heap = ProcessHeap::new();
 
     assert_eq!(
-        arith::add(atom, small(0), &mut heap),
-        Err(ArithError::Badarith)
+        (arith::add(atom, small(0), &mut heap), heap.abi.exc.freason),
+        (Term::NON_VALUE, exc::EXC_BADARITH)
     );
+    heap.abi.exc.freason = 0;
     assert_eq!(
-        arith::add(small(0), atom, &mut heap),
-        Err(ArithError::Badarith)
+        (arith::add(small(0), atom, &mut heap), heap.abi.exc.freason),
+        (Term::NON_VALUE, exc::EXC_BADARITH)
     );
     assert_eq!(
         arith::sub(atom, small(0), &mut heap),
@@ -39,7 +40,8 @@ fn zero_addition_and_subtraction_still_check_operand_types() {
 fn process_heap_halloc_uses_fragment_fallback() {
     common::init_test_runtime();
     let mut heap = ProcessHeap::with_words(0);
-    let above_small = arith::add(small(MAX_SMALL), small(1), &mut heap).unwrap();
+    let above_small = arith::add(small(MAX_SMALL), small(1), &mut heap);
+    assert!(above_small != Term::NON_VALUE);
     let expected = arith::big::from_i64(MAX_SMALL + 1, &mut heap).unwrap();
     assert_eq!(
         arith::big::compare(above_small, expected),
@@ -56,7 +58,8 @@ fn process_heap_halloc_uses_fragment_fallback() {
 
 #[test]
 fn large_shifts_saturate_or_raise() {
-    let mut heap = VecHeap::new();
+    common::init_test_runtime();
+    let mut heap = ProcessHeap::new();
     let huge_value = owned_integer(false, &add_shifted(&words_pow2(63), 1, 63));
     assert_eq!(radix_string(&huge_value, 10), "18446744073709551616");
     let huge = from_owned(&huge_value, &mut heap).unwrap();
@@ -94,7 +97,8 @@ fn float_conversion_boundaries() {
 
 #[test]
 fn mixed_float_arithmetic_converts_integer_zero_like_otp() {
-    let mut heap = VecHeap::new();
+    common::init_test_runtime();
+    let mut heap = ProcessHeap::new();
     let zero = small(0);
     let one = small(1);
     let negative_one = TermBuilder::new(&mut heap).float(-1.0);
@@ -152,34 +156,4 @@ fn bignum_float_conversion_rounds_like_otp() {
         panic!("float/1 returned a non-float");
     };
     assert_eq!(actual.to_bits(), 5_183_643_171_103_440_897);
-}
-
-#[test]
-fn multiplication_reduction_charge_matches_general_arithmetic_charge() {
-    let values = [
-        arinsal_etf::OwnedTerm::Int(-2),
-        arinsal_etf::OwnedTerm::Int(-1),
-        arinsal_etf::OwnedTerm::Int(0),
-        arinsal_etf::OwnedTerm::Int(1),
-        arinsal_etf::OwnedTerm::Int(2),
-        owned_integer(false, &words_pow2(200)),
-        owned_integer(true, &words_pow2(130)),
-    ];
-    let mut heap = VecHeap::new();
-    let terms = values
-        .iter()
-        .map(|value| from_owned(value, &mut heap).unwrap())
-        .collect::<Vec<_>>();
-
-    for left in &terms {
-        for right in &terms {
-            similar_asserts::assert_eq!(
-                arith::mul_reduction_charge(*left, *right),
-                arith::reduction_charge("*", &[*left, *right]),
-                "{} * {}",
-                to_owned(*left).unwrap(),
-                to_owned(*right).unwrap()
-            );
-        }
-    }
 }

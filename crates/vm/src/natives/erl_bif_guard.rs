@@ -159,7 +159,7 @@ pub(crate) extern "C" fn is_integer_3(
 fn number_bif(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    body: fn(Term, &mut dyn arinsal_term::HeapAlloc) -> arinsal_arith::ArithResult,
+    body: impl FnOnce(Term, &mut FragmentOnlyHeap<'_>) -> arinsal_arith::ArithResult,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);

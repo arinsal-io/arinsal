@@ -1,4 +1,14 @@
 use arinsal_a64::enc::{Cond, Emitter, Extend, Extended, Gpr, Shift, Shifted, VecReg};
+use similar_asserts::assert_eq;
+
+#[test]
+fn logical_immediate_move_can_target_the_stack_pointer() {
+    let mut emitter = Emitter::new();
+    emitter
+        .mov_const(Gpr::sp(), 0xff00_ff00_ff00_ff00)
+        .expect("AsmJit encodes this as ORR SP, XZR, #0xff00ff00ff00ff00");
+    assert_eq!(emitter.words, [0xb208_9fff]);
+}
 
 fn fixture() -> Vec<u32> {
     include_str!("fixtures/enc.words")

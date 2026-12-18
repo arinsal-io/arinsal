@@ -185,8 +185,9 @@ pub use ptab::{
 };
 pub(crate) use ptab::{
     erts_debug_process_foreach, erts_init_process, erts_pix2proc_foreach, erts_proc,
-    erts_proc_lookup_raw_inc_refc, erts_proc_ptab_initialized, erts_ptab_delete_element,
-    proc_tab_index, proc_tab_lookup, proc_tab_lookup_raw, proc_tab_with_slot_range,
+    erts_proc_lookup_inc_refc, erts_proc_lookup_raw_inc_refc, erts_proc_ptab_initialized,
+    erts_ptab_delete_element, proc_tab_index, proc_tab_lookup, proc_tab_lookup_raw,
+    proc_tab_with_slot_range,
 };
 mod run_queue_ops;
 pub(crate) use run_queue_ops::{
@@ -629,23 +630,40 @@ mod dirty_state_tests {
         let pid = child.pid();
         let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let state = process.proc_state();
-        let esdp = erts_scheduler_ix(0);
         // The test thread is not a managed thread: as any such caller of
         // erts_proc_lookup_raw, it delays thread progress around the lookups.
         let _delay = crate::erts_thr_progress_unmanaged_delay();
 
         state.read_bor_nob(psflg::DIRTY_CPU_PROC);
-        assert!(!erts_internal_is_process_executing_dirty_1(esdp, pid));
+        assert!(!erts_internal_is_process_executing_dirty_1(pid));
 
         state.read_bor_nob(psflg::DIRTY_RUNNING);
-        assert!(erts_internal_is_process_executing_dirty_1(esdp, pid));
+        assert!(erts_internal_is_process_executing_dirty_1(pid));
 
         state.read_band_nob(!psflg::DIRTY_RUNNING);
         state.read_bor_nob(psflg::DIRTY_RUNNING_SYS);
-        assert!(erts_internal_is_process_executing_dirty_1(esdp, pid));
+        assert!(erts_internal_is_process_executing_dirty_1(pid));
 
         state.read_bor_nob(psflg::EXITING);
-        assert!(!erts_internal_is_process_executing_dirty_1(esdp, pid));
+        assert!(!erts_internal_is_process_executing_dirty_1(pid));
+    }
+
+    #[test]
+    fn ptab_counted_lookup_releases_unmanaged_delay() {
+        let scheduler = crate::boot::test_scheduler_unstarted(1);
+        let child = scheduler
+            .spawn_unscheduled_handle(Priority::Normal)
+            .unwrap();
+        let pid = child.pid();
+        let process = erts_proc_lookup_inc_refc(pid).unwrap();
+        #[cfg(debug_assertions)]
+        assert!(!thr_progress::erts_thr_progress_lc_is_delaying());
+
+        process.proc_state().read_bor_relb(psflg::EXITING);
+        assert!(erts_proc_lookup_inc_refc(pid).is_none());
+        assert!(erts_proc_lookup_raw_inc_refc(pid).is_some());
+        #[cfg(debug_assertions)]
+        assert!(!thr_progress::erts_thr_progress_lc_is_delaying());
     }
 
     /// Every entry, a proxy too, counts in `rq->len` and `prio_info[prio].len` from

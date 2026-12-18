@@ -57,6 +57,18 @@ map_cases() ->
      eqg(Hash, binary_to_term(term_to_binary(Hash))),
      eql(Hash, Hash#{a := 0.0}), eql(Hash, Hash#{a := 1}),
      eql({<<1:2>>, a}, {<<0:1>>, a}), eql({1, <<1:2>>}, {1.0, <<1:2>>})}.
+flatmap_key_cases() ->
+    Keys = [ok, [], 1.0, -0.0, 1, 0.0, 0, -1, 1 bsl 80, -(1 bsl 80),
+            {key, 1.0}, {key, 1}, {key, 1, 0}, {key, {nested, 1}},
+            {key, {nested, 1.0}}, {key, 1 bsl 80}, {key, -(1 bsl 80)},
+            <<1>>, <<1:1>>, [1], [1.0], #{key => 1}, #{key => 1.0}],
+    Pairs = lists:zip(Keys, lists:seq(1, length(Keys))),
+    A = maps:from_list(Pairs),
+    B = maps:from_list(lists:reverse(Pairs) ++ [{1, updated}, {{key, 1}, updated}]),
+    {maps:to_list(A), maps:to_list(B),
+     [maps:get(Key, B) || Key <- Keys],
+     maps:to_list(maps:merge(A, B)),
+     maps:to_list(maps:from_keys(Keys ++ [1, 1.0], present))}.
 run() ->
     Vs = [0, 1, -1, 5, 4, 6, 1 bsl 70, -(1 bsl 70), 0.0, 5.0, 4.9, ok, [], [1], {}, {1}, <<>>, self(), #{}, "a"],
     R = [{eq0(A), ne0(A), eqa(A), ge5(A), lt5(A),
@@ -64,7 +76,7 @@ run() ->
     I = [gei(A) || A <- [0, 5, 4, 6, 1 bsl 70, -(1 bsl 70)]],
     S = [gesm(A, B) || A <- [-9, 0, 5, 9], B <- [-9, 0, 5, 9, 1 bsl 70, -(1 bsl 70)]],
     B = [geib(A, T) || A <- [0, 1 bsl 70], T <- [{}, {1}]],
-    {R, I, S, B, boxed(), map_cases(),
+    {R, I, S, B, boxed(), map_cases(), flatmap_key_cases(),
      atom_eq(ok, ok), atom_eq(ok, 1), atom_eq(ok, {1}),
      atom_ne(1, ok), atom_ne(ok, ok),
      guard_atom(ok, ok), guard_atom(ok, error), guard_atom(1, 1)}.

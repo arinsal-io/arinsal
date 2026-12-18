@@ -274,7 +274,7 @@ fn access_sched_local_btm(
         }
         Term::atom(atoms::OK)
     };
-    crate::erts_proc_lookup(esdp, pid, |rp| access(Some(rp))).unwrap_or_else(|| access(None))
+    crate::erts_proc_lookup(pid, |rp| access(Some(rp))).unwrap_or_else(|| access(None))
 }
 
 /// The answer for a timer of another scheduler aimed at the caller, found in its own tree;

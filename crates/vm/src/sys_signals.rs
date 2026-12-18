@@ -286,7 +286,7 @@ pub(crate) fn erts_sys_prepare_crash_dump(secs: i32) -> bool {
         crate::port::port_tab_id2port_sflgs(id, crate::drv::SFLGS_INVALID_DRIVER_LOOKUP, |port| {
             let _lock = port.lock().lock();
             let mut buf = [8u8, 0];
-            port.output(&mut buf[..1], Term::NIL.tagged_word());
+            port.output(&mut buf[..1], Term::NIL);
         });
     }
 

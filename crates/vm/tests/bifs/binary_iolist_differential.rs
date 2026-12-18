@@ -1,6 +1,47 @@
 use arinsal_difftest::{CallResult, RefErl};
 
 #[test]
+fn binary_checksums_and_unicode_rest_preserve_writable_capacity() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(writable_binary_checksums).
+-export([run/0]).
+
+run() ->
+    [probe(F, 50000) || F <- [fun erlang:md5/1, fun erlang:crc32/1, fun erlang:adler32/1]]
+        ++ [unicode_rest(50000)].
+
+unicode_rest(N) ->
+    Bin = <<(grow(N, <<>>))/binary, 255>>,
+    Capacity = binary:referenced_byte_size(Bin),
+    {error, _, Rest} = unicode:characters_to_list(Bin),
+    {Rest, Capacity =:= binary:referenced_byte_size(Bin)}.
+
+probe(F, N) ->
+    Bin = grow(N, <<>>),
+    Capacity = binary:referenced_byte_size(Bin),
+    true = Capacity > byte_size(Bin),
+    Digest = F(Bin),
+    {Digest, Capacity =:= binary:referenced_byte_size(Bin)}.
+
+grow(0, Acc) -> Acc;
+grow(N, Acc) -> grow(N - 1, <<Acc/binary, (N rem 10 + $0)>>).
+"#;
+    let module = "writable_binary_checksums";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled(module, "run", &[], 1)
+        .unwrap_or_else(|error| panic!("writable binary checksum differential: {error}"));
+
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
 fn small_iolists_match_otp_at_heap_binary_and_walk_boundaries() {
     let reference = RefErl::start().expect("OTP 29 reference");
     let source = r#"
