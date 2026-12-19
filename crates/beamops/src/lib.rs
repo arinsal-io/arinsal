@@ -25,6 +25,7 @@ pub mod erts_tables;
 pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
+mod map_ownership;
 pub use load_code::{LoadCode, LoadCodeError, PLEASE_RECOMPILE, TeResult};
 pub use loader_state::{
     BifTable, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, ErtsActiveExportEntryFn,

@@ -899,6 +899,50 @@ unsafe extern "C" {
         map: arinsal_term::Term,
         result: *mut arinsal_term::Term,
     ) -> i32;
+    /// Beyond erts: `erts_maps_put` for an update proven to own its source
+    /// (`map_ownership`), which may write a flatmap source in place.
+    pub safe fn erts_maps_put_owned(
+        c_p: *mut crate::ProcessHeader,
+        key: arinsal_term::Term,
+        value: arinsal_term::Term,
+        map: arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: `erts_maps_update` for an update proven to own its source.
+    pub safe fn erts_maps_update_owned(
+        c_p: *mut crate::ProcessHeader,
+        key: arinsal_term::Term,
+        value: arinsal_term::Term,
+        map: arinsal_term::Term,
+        result: *mut arinsal_term::Term,
+    ) -> i32;
+    /// Beyond erts: `erts_gc_update_map_assoc` for an update proven to own its source.
+    pub safe fn erts_gc_update_map_assoc_owned(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        live: u64,
+        n: u64,
+        data: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: `erts_gc_update_map_exact` for an update proven to own its source.
+    pub safe fn erts_gc_update_map_exact_owned(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        live: u64,
+        n: u64,
+        data: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: `maps_put_3` for a `call_light_bif` proven to own its map argument.
+    pub safe fn maps_put_3_owned(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        i: arinsal_term::ErtsCodePtr,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: `maps_update_3` for a `call_light_bif` proven to own its map argument.
+    pub safe fn maps_update_3_owned(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        i: arinsal_term::ErtsCodePtr,
+    ) -> arinsal_term::Term;
 }
 const _: crate::common::beam_jit_common_hpp::ErtsGcNewMapFn = erts_gc_new_map;
 const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn = erts_gc_update_map_assoc;
@@ -908,6 +952,14 @@ const _: crate::common::beam_jit_common_hpp::GetMapElementHashFn = get_map_eleme
 const _: crate::common::beam_jit_common_hpp::BeamJitGetMapElementsFn = beam_jit_get_map_elements;
 const _: crate::common::beam_jit_common_hpp::ErtsMapsPutFn = erts_maps_put;
 const _: crate::common::beam_jit_common_hpp::ErtsMapsUpdateFn = erts_maps_update;
+const _: crate::common::beam_jit_common_hpp::ErtsMapsPutFn = erts_maps_put_owned;
+const _: crate::common::beam_jit_common_hpp::ErtsMapsUpdateFn = erts_maps_update_owned;
+const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
+    erts_gc_update_map_assoc_owned;
+const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =
+    erts_gc_update_map_exact_owned;
+const _: arinsal_spec::erl_bif_table::Bif = maps_put_3_owned;
+const _: arinsal_spec::erl_bif_table::Bif = maps_update_3_owned;
 
 // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:299-317, OTP-29.1.1.
 // SAFETY: the two signature aliases check these declarations against the VM definitions.

@@ -10,7 +10,9 @@ use arinsal_term::{ErtsCodeMfa, ExportEntry, Term, TermBuilder, atoms, exc};
 mod raw;
 #[cfg(test)]
 use raw::{
-    erts_gc_new_map, erts_gc_new_small_map_lit, erts_gc_update_map_assoc, erts_gc_update_map_exact,
+    erts_gc_new_map, erts_gc_new_small_map_lit, erts_gc_update_map_assoc,
+    erts_gc_update_map_assoc_owned, erts_gc_update_map_exact, erts_gc_update_map_exact_owned,
+    erts_maps_put_owned, erts_maps_update_owned,
 };
 
 /// `erts_proc_sched_data(c_p)->registers->x_reg_array`: the X register array of the scheduler
@@ -508,6 +510,160 @@ mod tests {
     use similar_asserts::assert_eq;
 
     #[test]
+    fn owned_map_stores_follow_the_flatmap_size_limit() {
+        crate::boot::init_test_node();
+        // Keep the growing maps on the young heap so this measures the size and key rules.
+        let mut process =
+            crate::EmptyProcess::with_heap(arinsal_term::ProcessHeap::with_words(16384));
+        let empty = arinsal_maps::erts_empty_map();
+        let addr = (empty.word() & !7) as usize;
+        let abi = &process.heap.abi;
+        assert!(addr < abi.high_water.addr() || addr >= abi.htop.addr());
+        assert!(empty.is_literal());
+
+        let small = |n| Term::small(n).unwrap();
+        let mut checkpoints = Vec::new();
+        let mut map = empty;
+        let mut stores = 0;
+        for n in 0..=100 {
+            if n > 0 {
+                let grown = erts_maps_put_owned(process.native_header(), small(n), small(n), map);
+                assert_ne!(grown, map, "inserting key {n} must allocate");
+                map = grown;
+                assert_eq!(map.is_hashmap(), n > 32, "representation at size {n}");
+            }
+            assert_eq!(arinsal_maps::size(map), Ok(n as usize));
+
+            let key = small(n);
+            let value = small(-n);
+            let words = process.heap.used_words();
+            let mut result = Term::NON_VALUE;
+            let found =
+                erts_maps_update_owned(process.native_header(), key, value, map, &mut result);
+            assert_eq!(found, i32::from(n > 0));
+            if n > 0 {
+                // A changed value can return the same term only if the owned update stored it.
+                let stored = result == map;
+                stores += usize::from(stored);
+                assert_eq!(stored, n <= 32, "existing key at size {n}");
+                assert_eq!(get_map_element(result, key), value);
+                if stored {
+                    assert_eq!(process.heap.used_words(), words);
+                }
+                map = result;
+            }
+            if matches!(n, 0 | 10 | 32 | 33 | 100) {
+                checkpoints.push((n, stores));
+                for key in 1..=n {
+                    assert_eq!(get_map_element(map, small(key)), small(-key));
+                }
+            }
+        }
+        assert_eq!(
+            checkpoints,
+            [(0, 0), (10, 10), (32, 32), (33, 32), (100, 32)]
+        );
+        assert_eq!(arinsal_maps::size(empty), Ok(0));
+        assert_eq!(arinsal_term::size_object(empty), 3);
+    }
+
+    /// The owned updates write a flatmap only when every key is in it, store nothing before
+    /// every key is found, and leave any other source to the stock update.
+    #[test]
+    fn owned_map_updates_write_only_flatmaps_holding_every_key() {
+        let mut process = crate::boot::test_empty_process();
+        let mut registers = arinsal_beamasm::SchedulerRegisters::default();
+        let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+        let small = |value| Term::small(value).unwrap();
+        let data = [1, 1, 2, 2, 3, 3].map(small);
+        let map = erts_gc_new_map(process.native_header(), reg, 0, 6, data.as_ptr());
+        let values = |map| [1, 2, 3].map(|k| get_map_element(map, small(k)));
+        let words = process.heap.used_words();
+
+        // The vector updates read their source from `X[live]`.
+        registers.x_reg_array[0] = map;
+        let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+        let data = [1, 11, 3, 33].map(small);
+        let updated =
+            erts_gc_update_map_exact_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_eq!(updated, map);
+        assert_eq!(values(map), [11, 2, 33].map(small));
+        assert_eq!(process.heap.used_words(), words);
+
+        // A missing second key: the first one is not stored, the stock update raises.
+        let data = [1, 9, 4, 4].map(small);
+        let missing =
+            erts_gc_update_map_exact_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_eq!(missing, Term::NON_VALUE);
+        assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
+        assert_eq!(values(map), [11, 2, 33].map(small));
+
+        // A new key: the stock update copies, the source keeps its values.
+        let data = [2, 20, 5, 5].map(small);
+        let grown =
+            erts_gc_update_map_assoc_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_ne!(grown, map);
+        assert_eq!(values(map), [11, 2, 33].map(small));
+        assert_eq!(values(grown), [11, 20, 33].map(small));
+        assert_eq!(get_map_element(grown, small(5)), small(5));
+        assert!(process.heap.used_words() > words);
+
+        let words = process.heap.used_words();
+        let single = erts_maps_put_owned(process.native_header(), small(2), small(22), map);
+        assert_eq!(single, map);
+        let mut single = Term::NON_VALUE;
+        assert_eq!(
+            erts_maps_update_owned(
+                process.native_header(),
+                small(3),
+                small(3),
+                map,
+                &mut single
+            ),
+            1,
+        );
+        assert_eq!(single, map);
+        assert_eq!(values(map), [11, 22, 3].map(small));
+        assert_eq!(process.heap.used_words(), words);
+        let mut single = Term::NON_VALUE;
+        assert_eq!(
+            erts_maps_update_owned(
+                process.native_header(),
+                small(7),
+                small(7),
+                map,
+                &mut single
+            ),
+            0,
+        );
+        assert_eq!(single, Term::NON_VALUE);
+
+        // Below the high-water mark (data a collection kept) an immediate or a literal is
+        // still stored (`all_safe`), a heap term never is.
+        process.heap.abi.high_water = process.heap.abi.htop;
+        let stored = erts_maps_put_owned(process.native_header(), small(1), small(100), map);
+        assert_eq!(stored, map);
+        let literal = arinsal_maps::erts_empty_map();
+        let data = [1, 101, 2, 0].map(small);
+        let data = [data[0], data[1], data[2], literal];
+        let stored =
+            erts_gc_update_map_exact_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_eq!(stored, map);
+        assert_eq!(values(map), [small(101), literal, small(3)]);
+        let boxed = grown;
+        let copied = erts_maps_put_owned(process.native_header(), small(1), boxed, map);
+        assert_ne!(copied, map);
+        assert_eq!(values(map), [small(101), literal, small(3)]);
+        assert_eq!(get_map_element(copied, small(1)), boxed);
+        let data = [small(1), small(1), small(2), boxed];
+        let copied =
+            erts_gc_update_map_exact_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_ne!(copied, map);
+        assert_eq!(values(map), [small(101), literal, small(3)]);
+        assert_eq!(values(copied), [small(1), boxed, small(3)]);
+    }
+
+    #[test]
     fn map_runtime_symbol_signatures_match_otp() {
         let _: extern "C" fn(*mut ProcessHeader, *mut Term, u64, u64, *const Term) -> Term =
             erts_gc_new_map;
@@ -520,9 +676,17 @@ mod tests {
         let _: extern "C" fn(Term, Term) -> Term = get_map_element;
         let _: extern "C" fn(Term, Term, u64) -> Term = get_map_element_hash;
         let _: extern "C" fn(Term, Term) -> *const Term = erts_maps_get;
-        let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term) -> Term = erts_maps_put;
+        let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term) -> Term =
+            crate::erl_map::erts_maps_put;
         let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term, *mut Term) -> i32 =
-            erts_maps_update;
+            crate::erl_map::erts_maps_update;
+        let _: extern "C" fn(*mut ProcessHeader, *mut Term, u64, u64, *const Term) -> Term =
+            erts_gc_update_map_assoc_owned;
+        let _: extern "C" fn(*mut ProcessHeader, *mut Term, u64, u64, *const Term) -> Term =
+            erts_gc_update_map_exact_owned;
+        let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term) -> Term = erts_maps_put_owned;
+        let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term, *mut Term) -> i32 =
+            erts_maps_update_owned;
         let _: extern "C" fn(
             *mut ProcessHeader,
             usize,
@@ -810,7 +974,8 @@ mod tests {
             arinsal_etf::OwnedTerm::tuple(vec![badkey.clone(), own(process.heap.abi.exc.fvalue)]);
 
         let empty = erts_gc_new_map(process.native_header(), reg, 0, 0, std::ptr::null());
-        assert_eq!(process.heap.used_words(), words + 3);
+        assert_eq!(empty, arinsal_maps::erts_empty_map());
+        assert_eq!(process.heap.used_words(), words);
         registers.x_reg_array[0] = empty;
         let float = TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).float(42.0);
         let data = [small(42), small(2), float, small(1)];

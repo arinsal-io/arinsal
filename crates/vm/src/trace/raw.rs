@@ -289,12 +289,12 @@ pub(super) fn with_tracer_options(
             len += 1;
         }
     }
-    let key_tuple = if len == 0 {
-        arinsal_term::global_empty_tuple()
-    } else {
-        keys[0] = (len as u64) << 6;
-        arinsal_term::raw::make_boxed(keys.as_mut_ptr())
-    };
+    if len == 0 {
+        send(arinsal_maps::erts_empty_map());
+        return;
+    }
+    keys[0] = (len as u64) << 6;
+    let key_tuple = arinsal_term::raw::make_boxed(keys.as_mut_ptr());
     map[0] = MAP_HEADER_FLATMAP;
     map[1] = len as u64;
     map[2] = key_tuple.word();

@@ -21,7 +21,8 @@ use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::{
     addr, beam_jit_get_map_elements, erts_gc_new_map, erts_gc_update_map_assoc,
-    erts_gc_update_map_exact, erts_maps_put, erts_maps_update, get_map_element,
+    erts_gc_update_map_assoc_owned, erts_gc_update_map_exact, erts_gc_update_map_exact_owned,
+    erts_maps_put, erts_maps_put_owned, erts_maps_update, erts_maps_update_owned, get_map_element,
     get_map_element_hash,
 };
 
@@ -257,26 +258,50 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:568-583
     // (emit_update_map_assoc_shared), OTP-29.1.1.
     pub(crate) fn emit_update_map_assoc_shared(&mut self) {
+        self.update_map_call_shared(addr(erts_gc_update_map_assoc as *const ()));
+    }
+
+    /// Beyond erts: `update_map_assoc_owned_shared`, `update_map_assoc_shared` for an update
+    /// proven to own its source (`map_ownership`).
+    pub(crate) fn emit_update_map_assoc_owned_shared(&mut self) {
+        self.update_map_call_shared(addr(erts_gc_update_map_assoc_owned as *const ()));
+    }
+
+    /// The body of the assoc update fragments: `function(c_p, ..)` with the X register array in
+    /// ARG2, reductions and the heap saved around it.
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:568-583
+    // (emit_update_map_assoc_shared), OTP-29.1.1.
+    fn update_map_call_shared(&mut self, function: usize) {
         self.asm.emit_enter_frame();
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
         self.asm.emit_enter_runtime(update);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm.load_x_reg_array(ARG2);
-        self.asm
-            .runtime_call(addr(erts_gc_update_map_assoc as *const ()));
+        self.asm.runtime_call(function);
         self.asm.emit_leave_runtime(update);
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.ret());
     }
 
-    /// `update_map_single_assoc_shared`: calls `erts_maps_put` for one key/value pair.
+    /// `update_map_single_assoc_shared`: ARG2 = key, ARG3 = value, ARG4 = map.
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:585-598
     // (emit_update_map_single_assoc_shared), OTP-29.1.1.
     pub(crate) fn emit_update_map_single_assoc_shared(&mut self) {
+        self.update_map_single_assoc_shared(addr(erts_maps_put as *const ()));
+    }
+
+    /// Beyond erts: `update_map_single_assoc_owned_shared`, for an update proven to own its
+    /// source (`map_ownership`).
+    pub(crate) fn emit_update_map_single_assoc_owned_shared(&mut self) {
+        self.update_map_single_assoc_shared(addr(erts_maps_put_owned as *const ()));
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:587, OTP-29.1.1.
+    fn update_map_single_assoc_shared(&mut self, function: usize) {
         self.asm.emit_enter_frame();
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
-        self.asm.runtime_call(addr(erts_maps_put as *const ()));
+        self.asm.runtime_call(function);
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.ret());
@@ -286,13 +311,24 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:628-646
     // (emit_update_map_exact_guard_shared), OTP-29.1.1.
     pub(crate) fn emit_update_map_exact_guard_shared(&mut self) {
+        self.update_map_exact_guard_shared(addr(erts_gc_update_map_exact as *const ()));
+    }
+
+    /// Beyond erts: `update_map_exact_guard_owned_shared`, for an update proven to own its
+    /// source (`map_ownership`).
+    pub(crate) fn emit_update_map_exact_guard_owned_shared(&mut self) {
+        self.update_map_exact_guard_shared(addr(erts_gc_update_map_exact_owned as *const ()));
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:628-646
+    // (emit_update_map_exact_guard_shared), OTP-29.1.1.
+    fn update_map_exact_guard_shared(&mut self, function: usize) {
         self.asm.emit_enter_frame();
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
         self.asm.emit_enter_runtime(update);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm.load_x_reg_array(ARG2);
-        self.asm
-            .runtime_call(addr(erts_gc_update_map_exact as *const ()));
+        self.asm.runtime_call(function);
         self.asm.emit_leave_runtime(update);
         self.asm.emit_leave_frame();
         self.asm.emit_test_the_non_value(RET);
@@ -303,14 +339,27 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:647-672
     // (emit_update_map_exact_body_shared), OTP-29.1.1.
     pub(crate) fn emit_update_map_exact_body_shared(&mut self) {
+        self.update_map_exact_body_shared(addr(erts_gc_update_map_exact as *const ()));
+    }
+
+    /// Beyond erts: `update_map_exact_body_owned_shared`, for an update proven to own its
+    /// source (`map_ownership`).
+    pub(crate) fn emit_update_map_exact_body_owned_shared(&mut self) {
+        self.update_map_exact_body_shared(addr(erts_gc_update_map_exact_owned as *const ()));
+    }
+
+    /// The body of the exact update fragments: `function(c_p, ..)` with the X register array in
+    /// ARG2; `THE_NON_VALUE` raises with ARG4 = 0.
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:647-672
+    // (emit_update_map_exact_body_shared), OTP-29.1.1.
+    fn update_map_exact_body_shared(&mut self, function: usize) {
         let error = self.asm.new_label();
         self.asm.emit_enter_frame();
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
         self.asm.emit_enter_runtime(update);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm.load_x_reg_array(ARG2);
-        self.asm
-            .runtime_call(addr(erts_gc_update_map_exact as *const ()));
+        self.asm.runtime_call(function);
         self.asm.emit_leave_runtime(update);
         self.asm.emit_leave_frame();
         self.asm.emit_test_the_non_value(RET);
@@ -322,18 +371,28 @@ impl BeamGlobalAssembler {
         self.asm.jmp(raise);
     }
 
-    /// `update_map_single_exact_body_shared`: performs one exact update and raises BADKEY on
-    /// failure, preserving the key across the runtime call.
+    /// `update_map_single_exact_body_shared`: ARG2 = key, ARG3 = value, ARG4 = map.
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:674-708
     // (emit_update_map_single_exact_body_shared), OTP-29.1.1.
     pub(crate) fn emit_update_map_single_exact_body_shared(&mut self) {
+        self.update_map_single_exact_body_shared(addr(erts_maps_update as *const ()));
+    }
+
+    /// Beyond erts: `update_map_single_exact_body_owned_shared`, for an update proven to own
+    /// its source (`map_ownership`).
+    pub(crate) fn emit_update_map_single_exact_body_owned_shared(&mut self) {
+        self.update_map_single_exact_body_shared(addr(erts_maps_update_owned as *const ()));
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:678, OTP-29.1.1.
+    fn update_map_single_exact_body_shared(&mut self, function: usize) {
         let error = self.asm.new_label();
         self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG2));
         self.asm.emit_enter_frame();
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(0)));
-        self.asm.runtime_call(addr(erts_maps_update as *const ()));
+        self.asm.runtime_call(function);
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.test_rr(RETD, RETD));
@@ -388,6 +447,9 @@ impl BeamModuleAssembler {
         args: &[ArgVal],
     ) {
         debug_assert_eq!(size.get(), args.len() as u64);
+        if args.is_empty() {
+            return self.mov_arg_word(dst.into(), arinsal_term::global_empty_map().word(), ARG1);
+        }
         let live = live.get();
         self.emit_gc_test(0, args.len() as u64 + MAP_HEADER_FLATMAP_SZ + 1, live);
 
@@ -625,6 +687,34 @@ impl BeamModuleAssembler {
         size: ArgWord,
         args: &[ArgVal],
     ) {
+        self.update_map_assoc(src, dst, live, size, args, MapUpdateFragments::STOCK);
+    }
+
+    /// Beyond erts: `put_map_assoc_owned`, the associative update of a source the loader
+    /// proved owned (`map_update_owned()`): the update calls the owned fragments, whose
+    /// runtime functions may write a young flatmap source in place.
+    pub fn emit_put_map_assoc_owned(
+        &mut self,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        args: &[ArgVal],
+    ) {
+        self.update_map_assoc(src, dst, live, size, args, MapUpdateFragments::OWNED);
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:600-626 (emit_update_map_assoc),
+    // OTP-29.1.1.
+    fn update_map_assoc(
+        &mut self,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        args: &[ArgVal],
+        fragments: MapUpdateFragments,
+    ) {
         debug_assert_eq!(size.get(), args.len() as u64);
         let live = live.get();
         let src = ArgVal::from(src);
@@ -632,14 +722,14 @@ impl BeamModuleAssembler {
             self.mov_arg_to_reg(ARG2, args[0]);
             self.mov_arg_to_reg(ARG3, args[1]);
             self.mov_arg_to_reg(ARG4, src);
-            let fragment = self.ga_get(GlobalLabels::UpdateMapSingleAssocShared);
+            let fragment = self.ga_get(fragments.single_assoc);
             self.safe_fragment_call(fragment);
         } else {
             self.mov_arg_to_mem(get_x_ref_at(live as u32, 8), src, ARG1);
             self.asm.mov_imm(ARG3, live);
             self.asm.mov_imm(ARG4, args.len() as u64);
             self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32);
-            let fragment = self.ga_get(GlobalLabels::UpdateMapAssocShared);
+            let fragment = self.ga_get(fragments.assoc);
             self.asm.fragment_call_abs(fragment);
         }
         self.mov_arg_from_reg(dst.into(), RET)
@@ -657,6 +747,38 @@ impl BeamModuleAssembler {
         size: ArgWord,
         args: &[ArgVal],
     ) {
+        let fragments = MapUpdateFragments::STOCK;
+        self.update_map_exact(src, fail, dst, live, size, args, fragments);
+    }
+
+    /// Beyond erts: `put_map_exact_owned`, the exact update of a source the loader proved owned
+    /// (`map_update_owned()`); see [`Self::emit_put_map_assoc_owned`].
+    pub fn emit_put_map_exact_owned(
+        &mut self,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        args: &[ArgVal],
+    ) {
+        let fragments = MapUpdateFragments::OWNED;
+        self.update_map_exact(src, fail, dst, live, size, args, fragments);
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:710-716 (emit_update_map_exact),
+    // OTP-29.1.1.
+    #[allow(clippy::too_many_arguments)]
+    fn update_map_exact(
+        &mut self,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
+        args: &[ArgVal],
+        fragments: MapUpdateFragments,
+    ) {
         debug_assert_eq!(size.get(), args.len() as u64);
         let live = live.get();
         let src = ArgVal::from(src);
@@ -664,7 +786,7 @@ impl BeamModuleAssembler {
             self.mov_arg_to_reg(ARG2, args[0]);
             self.mov_arg_to_reg(ARG3, args[1]);
             self.mov_arg_to_reg(ARG4, src);
-            let fragment = self.ga_get(GlobalLabels::UpdateMapSingleExactBodyShared);
+            let fragment = self.ga_get(fragments.single_exact_body);
             self.asm.fragment_call_abs(fragment);
         } else {
             self.mov_arg_to_mem(get_x_ref_at(live as u32, 8), src, ARG1);
@@ -672,17 +794,45 @@ impl BeamModuleAssembler {
             self.asm.mov_imm(ARG4, args.len() as u64);
             self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32);
             if fail.get() != 0 {
-                let fragment = self.ga_get(GlobalLabels::UpdateMapExactGuardShared);
+                let fragment = self.ga_get(fragments.exact_guard);
                 self.asm.fragment_call_abs(fragment);
                 let fail = self.resolve_beam_label(fail);
                 self.asm.jcc(CondCode::E, fail);
             } else {
-                let fragment = self.ga_get(GlobalLabels::UpdateMapExactBodyShared);
+                let fragment = self.ga_get(fragments.exact_body);
                 self.asm.fragment_call_abs(fragment);
             }
         }
         self.mov_arg_from_reg(dst.into(), RET)
     }
+}
+
+/// The fragments a map update instruction calls: erts' for `update_map_*`, and the owned ones
+/// (beyond erts) for `put_map_*_owned`, which differ only in their runtime function.
+#[derive(Clone, Copy)]
+struct MapUpdateFragments {
+    single_assoc: GlobalLabels,
+    assoc: GlobalLabels,
+    single_exact_body: GlobalLabels,
+    exact_guard: GlobalLabels,
+    exact_body: GlobalLabels,
+}
+
+impl MapUpdateFragments {
+    const STOCK: Self = Self {
+        single_assoc: GlobalLabels::UpdateMapSingleAssocShared,
+        assoc: GlobalLabels::UpdateMapAssocShared,
+        single_exact_body: GlobalLabels::UpdateMapSingleExactBodyShared,
+        exact_guard: GlobalLabels::UpdateMapExactGuardShared,
+        exact_body: GlobalLabels::UpdateMapExactBodyShared,
+    };
+    const OWNED: Self = Self {
+        single_assoc: GlobalLabels::UpdateMapSingleAssocOwnedShared,
+        assoc: GlobalLabels::UpdateMapAssocOwnedShared,
+        single_exact_body: GlobalLabels::UpdateMapSingleExactBodyOwnedShared,
+        exact_guard: GlobalLabels::UpdateMapExactGuardOwnedShared,
+        exact_body: GlobalLabels::UpdateMapExactBodyOwnedShared,
+    };
 }
 
 // `Section` is used by the byte-differential tests below. The test fixture definitions for
@@ -1037,8 +1187,7 @@ mod tests {
             &[ArgVal::yreg(0), ArgVal::yreg(1)],
         );
         let assoc_code = assoc.asm.a.bytes(Section::Code).to_vec();
-        // `call L335`: the module's dispatch-table thunk (5-byte `call rel32`), unbound until
-        // the table is emitted at the end of the module.
+        // The module's dispatch-table thunk is still unbound in this instruction dump.
         compare_code(
             &assoc_block,
             &assoc_code,

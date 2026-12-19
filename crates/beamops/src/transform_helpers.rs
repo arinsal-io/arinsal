@@ -239,6 +239,13 @@ pub(crate) mod predicates {
         st.line_breakpoints_enabled()
     }
 
+    /// Beyond erts: whether the map update at the head of the window was proven to own its
+    /// source (`map_ownership`): its `inplace` hint, as `update_record`'s `inplace` operand
+    /// marks a tuple update.
+    pub(crate) fn map_update_owned(st: &mut LoaderState) -> bool {
+        st.genop.is_some_and(|genop| st.ops.op(genop).inplace)
+    }
+
     pub(crate) fn is_empty_map(st: &mut LoaderState, lit: BeamOpArg) -> bool {
         if lit.ty != TAG_Q {
             return false;

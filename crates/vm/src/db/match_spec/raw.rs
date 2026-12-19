@@ -488,6 +488,9 @@ pub(super) fn reverse_terms(pointer: *mut u64, n: usize) {
 
 // Port of erts/emulator/beam/erl_db_util.c (db_prog_match: matchMkHashMap), OTP-29.1.1.
 pub(super) fn match_mk_hashmap(heap: &mut ProcessHeap, pairs: &[[Term; 2]]) -> Term {
+    if pairs.is_empty() {
+        return arinsal_maps::erts_empty_map();
+    }
     let leaves = heap.alloc_halloc(2 * pairs.len()).cast::<[Term; 2]>();
     let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
     // SAFETY: the live PAM arguments and the HAlloc block are disjoint. The committed
@@ -510,21 +513,15 @@ pub(super) fn match_mk_hashmap(heap: &mut ProcessHeap, pairs: &[[Term; 2]]) -> T
     }
 
     // Duplicate keys can bring the result below MAP_SMALL_MAP_LIMIT.
-    let key_words = n + usize::from(n != 0);
+    let key_words = n + 1;
     let mut factory = HeapFactory::proc_init(heap);
     let hp = factory.produce_heap(key_words + 3 + n, 0);
     let flatmap = hp.wrapping_add(key_words);
-    let keys = if n == 0 {
-        arinsal_term::global_empty_tuple()
-    } else {
-        boxed_term(hp)
-    };
+    let keys = boxed_term(hp);
     // SAFETY: the factory reserved the tuple, flatmap header and values as one block.
     // The iterator reads the live hashmap and yields exactly n pairs.
     unsafe {
-        if n != 0 {
-            hp.write((n as u64) << 6);
-        }
+        hp.write((n as u64) << 6);
         // MAP_HEADER_FLATMAP, erl_map.h.
         flatmap.write(0x12c);
         flatmap.add(1).write(n as u64);

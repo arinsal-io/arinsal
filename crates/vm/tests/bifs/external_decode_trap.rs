@@ -9,7 +9,7 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "external_decode_trap_test";
 
 const SOURCE: &str = r##"-module(external_decode_trap_test).
--export([run/1]).
+-export([cases/1, run/2]).
 term(list) -> lists:seq(1, 1000000);
 term(floats) -> [float(N) || N <- lists:seq(1, 200000)];
 term(tuple) -> deep(100000, a);
@@ -21,17 +21,18 @@ term(flat) -> [#{a => N, b => [N], N => x} || N <- lists:seq(1, 30000)];
 term(string) -> [lists:duplicate(60000, $a) | lists:duplicate(2000, "abc")];
 term(nested) -> [[N, [N, {N, [], {}}], #{}] || N <- lists:seq(1, 100000)];
 term(bigbin) -> {binary:copy(<<5>>, 3000000), << <<1:7>> || _ <- lists:seq(1, 100000) >>};
-term(kinds) ->
+term({kinds, Size}) ->
     Ext = binary_to_term(<<131, 88, 119, 4, "a@hh", 1:32, 2:32, 3:32>>),
     ExtPort = binary_to_term(<<131, 120, 119, 4, "a@hh", 7:64, 3:32>>),
     ExtRef = binary_to_term(<<131, 90, 0, 3, 119, 4, "a@hh", 3:32, 1:32, 2:32, 3:32>>),
-    [{fun lists:seq/2, fun deep/2, [fun lists:seq/2], Ext, ExtPort, ExtRef} | term(lkinds)];
+    [{fun lists:seq/2, fun deep/2, [fun lists:seq/2], Ext, ExtPort, ExtRef} | term({lkinds, Size})];
 %% Under LOCAL_EXT only local identities and no funs: erts 29.1.1 overflows its decode heap on
-%% funs there (external.c:2309).
-term(lkinds) ->
+%% funs there (external.c:2309). Each copy holds a map of `Size` keys.
+term({lkinds, Size}) ->
+    Map = maps:from_list([{K, K} || K <- lists:seq(1, Size)]),
     lists:duplicate(3000, {list_to_pid("<0.1.0>"), list_to_ref("#Ref<0.1.2.3>"),
         1 bsl 200, -(1 bsl 70), 1 bsl 59, 3.25, -0.0, "str", <<"bin">>, <<3:3>>,
-        'atom', 'ünï', [a | b], {}, #{}, [], 12345678901}).
+        'atom', 'ünï', [a | b], {}, Map, [], 12345678901}).
 deep(0, T) -> T;
 deep(N, T) -> deep(N - 1, {T}).
 encode(list, plain) -> term_to_binary(term(list));
@@ -45,17 +46,26 @@ encode(mixed, compressed) -> term_to_binary(term(mixed), [{compressed, 1}]);
 encode(list, bad) -> B = term_to_binary(term(list)), binary:part(B, 0, byte_size(B) - 5);
 encode(T, plain) -> term_to_binary(term(T));
 encode(T, local) -> term_to_binary(term(T), [local]).
-cases() ->
+cases(exact) ->
     [{list, plain, []}, {list, plain, [safe]}, {list, plain, [used]},
      {list, compressed, []}, {list, compressed, [used]}, {floats, plain, []},
      {tuple, plain, [safe]}, {binary, compressed, []}, {small, plain, []},
      {mixed, plain, [safe, used]}, {mixed, compressed, []}, {list, bad, [used]},
      {flat, plain, []}, {string, plain, []}, {nested, plain, []},
-     {kinds, plain, []}, {lkinds, local, []}, {bigbin, plain, []}, {hamt, local, [used]},
-     {kinds, plain, [safe]}].
+     {{lkinds, 0}, local, []}, {bigbin, plain, []}, {hamt, local, [used]}];
+%% The map size matrix. 32 and 33 keys only under LOCAL_EXT: the plain encodings hit the
+%% erts 29.1.1 DEBUG HRelease abort of `{hamt, plain, []}` (running trace HAllocs on the
+%% tracee while the trapped decode factory is open), which Arinsal keeps; 100 keys aborts
+%% there even under LOCAL_EXT and is covered untraced in the `maps` and `gc` tests.
+cases(sizes) ->
+    [{{kinds, 10}, plain, []}, {{lkinds, 10}, local, []}, {{kinds, 10}, plain, [safe]},
+     {{lkinds, 32}, local, []}, {{lkinds, 33}, local, []}];
+%% Decodes whose 3,000 empty maps are the empty map literal in Arinsal.
+cases(empty_map) ->
+    [{{kinds, 0}, plain, []}, {{kinds, 0}, plain, [safe]}].
 reds() -> element(2, process_info(self(), reductions)).
-run(Index) ->
-    {T, Enc, Opts} = lists:nth(Index, cases()),
+run(Set, Index) ->
+    {T, Enc, Opts} = lists:nth(Index, cases(Set)),
     Bin = encode(T, Enc),
     Parent = self(),
     %% A heap that holds the result: the decode charges no collection in either runtime.
@@ -111,41 +121,86 @@ count_in(Pid, Ref, N) ->
 // DEBUG emulator aborts in HRelease (erl_message.c erts_factory_close). Arinsal keeps that.
 #[test]
 fn binary_to_term_matches_otp_on_big_inputs() {
-    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
-    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
-    reference.load(MODULE, &beam).unwrap();
-    let mut vm = crate::common::node();
-    crate::common::load_fixture(&mut vm, &beam).unwrap();
-    for index in 1..=20i64 {
-        let CallResult::Ok(expected) = reference.call(MODULE, "run", &[OwnedTerm::Int(index)])
-        else {
-            panic!("OTP failed case {index}");
-        };
-        let actual = vm
-            .eval_scheduled(MODULE, "run", &[Term::small(index).unwrap()], 1)
-            .unwrap_or_else(|error| panic!("Arinsal failed case {index}: {error:?}"))
-            .term;
-        eprintln!("case {index}: erl {expected:?} arinsal {actual:?}");
-        let (OwnedTerm::Tuple(e), OwnedTerm::Tuple(a)) = (&expected, &actual) else {
-            panic!("case {index}: not tuples");
-        };
-        assert_eq!(e[0], a[0], "case {index}: result");
+    for (index, [e_reds, a_reds, e_in, a_in]) in compare_cases("exact", 18) {
         // The same units as erts (one per term in `decoded_size` and `dec_term`, 128 per
         // reduction): within 2% plus the BIF call itself.
-        let (OwnedTerm::Int(e_reds), OwnedTerm::Int(a_reds)) = (&e[1], &a[1]) else {
-            panic!("case {index}: reductions");
-        };
         assert!(
             (e_reds - a_reds).abs() <= e_reds / 50 + 10,
             "case {index}: reductions erl {e_reds} arinsal {a_reds}"
         );
         // Schedule-ins are exact: the `!` of the result yields as in erts, and every
         // schedule-in precedes `trace_delivered` since the decoder is down by then.
-        let (OwnedTerm::Int(e_in), OwnedTerm::Int(a_in)) = (&e[2], &a[2]) else {
-            panic!("case {index}: schedule-ins");
-        };
         assert_eq!(e_in, a_in, "case {index}: schedule-ins");
     }
+}
+
+/// Decodes holding maps of 10, 32 (flatmap) and 33 (HAMT) keys, traced.
+#[test]
+fn binary_to_term_map_sizes_match_otp() {
+    for (index, [e_reds, a_reds, e_in, a_in]) in compare_cases("sizes", 5) {
+        assert_eq!(e_reds, a_reds, "case {index}: decode reductions");
+        assert_eq!(e_in, a_in, "case {index}: schedule-ins");
+    }
+}
+
+/// The owner-approved difference of `docs/runtime/empty-map-literal.md`: a decoded `#{}` is
+/// the empty map literal, which a send does not copy. The result holds 3,000 of them, so the
+/// decoder's reply copies 9,000 fewer words than in erts and finishes within its slice: one
+/// schedule-in where erts has two. Result and decode reductions are those of erts.
+#[test]
+fn empty_map_reply_schedules_in_once_where_erts_twice() {
+    for (index, [e_reds, a_reds, e_in, a_in]) in compare_cases("empty_map", 2) {
+        assert_eq!(e_reds, a_reds, "case {index}: decode reductions");
+        assert_eq!(
+            (e_in, a_in),
+            (2, 1),
+            "case {index}: schedule-ins erl, Arinsal"
+        );
+    }
+}
+
+/// Runs the `count` cases of `cases(set)` on erl and Arinsal, asserts equal results and returns
+/// per case `[erl reductions, Arinsal reductions, erl schedule-ins, Arinsal schedule-ins]`.
+fn compare_cases(set: &str, count: i64) -> Vec<(i64, [i64; 4])> {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let CallResult::Ok(OwnedTerm::List { ref elems, .. }) =
+        reference.call(MODULE, "cases", &[OwnedTerm::Atom(set.into())])
+    else {
+        panic!("OTP failed cases({set})");
+    };
+    assert_eq!(elems.len() as i64, count, "cases({set})");
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let atom = Term::atom(arinsal_term::global_atoms().intern(set).unwrap());
+    (1..=count)
+        .map(|index| {
+            let args = [OwnedTerm::Atom(set.into()), OwnedTerm::Int(index)];
+            let CallResult::Ok(expected) = reference.call(MODULE, "run", &args) else {
+                panic!("OTP failed case {set} {index}");
+            };
+            let actual = vm
+                .eval_scheduled(MODULE, "run", &[atom, Term::small(index).unwrap()], 1)
+                .unwrap_or_else(|error| panic!("Arinsal failed case {set} {index}: {error:?}"))
+                .term;
+            eprintln!("case {set} {index}: erl {expected:?} arinsal {actual:?}");
+            let (OwnedTerm::Tuple(e), OwnedTerm::Tuple(a)) = (&expected, &actual) else {
+                panic!("case {set} {index}: not tuples");
+            };
+            assert_eq!(e[0], a[0], "case {set} {index}: result");
+            let [
+                OwnedTerm::Int(e_reds),
+                OwnedTerm::Int(a_reds),
+                OwnedTerm::Int(e_in),
+                OwnedTerm::Int(a_in),
+            ] = [&e[1], &a[1], &e[2], &a[2]].map(Clone::clone)
+            else {
+                panic!("case {set} {index}: reductions and schedule-ins");
+            };
+            (index, [e_reds, a_reds, e_in, a_in])
+        })
+        .collect()
 }
 
 const GC_MODULE: &str = "external_decode_gc_test";

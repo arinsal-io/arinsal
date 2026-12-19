@@ -6,6 +6,10 @@ use arinsal_vm as _;
 #[allow(dead_code)]
 mod common;
 
+#[allow(dead_code)]
+#[path = "../common/beyond_erts.rs"]
+mod beyond_erts;
+
 mod beam_file;
 mod corpus;
 mod erts_programs;

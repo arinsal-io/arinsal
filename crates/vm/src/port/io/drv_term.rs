@@ -192,7 +192,9 @@ pub(super) fn check<'a, 'b>(
                     return None;
                 }
                 depth = depth.checked_sub(keys.checked_mul(2)?)?;
-                need += if keys > MAP_SMALL_MAP_LIMIT {
+                need += if keys == 0 {
+                    0
+                } else if keys > MAP_SMALL_MAP_LIMIT {
                     // HASHMAP_ESTIMATED_HEAP_SIZE (erl_map.h).
                     3 * keys + 8 * keys / 10
                 } else {

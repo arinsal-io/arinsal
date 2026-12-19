@@ -107,10 +107,10 @@ pub use gc::{
     offset_heap, offset_off_heap_head, spawned_heap_words,
 };
 pub use global_literals::{
-    GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,
-    global_literal_allocate, global_literal_iterate_area, global_os_type, global_os_version,
-    init_global_literals, set_global_dflags_record, set_global_erl_file_suffix, set_global_os_type,
-    set_global_os_version,
+    GlobalLiteralBuild, global_dflags_record, global_empty_map, global_empty_tuple,
+    global_erl_file_suffix, global_literal_allocate, global_literal_iterate_area, global_os_type,
+    global_os_version, init_global_literals, set_global_dflags_record, set_global_erl_file_suffix,
+    set_global_os_type, set_global_os_version,
 };
 pub use hamt::{
     HxNode, build_hamt_from_unique, build_hamt_from_unique_with_random, flatmap_keys,

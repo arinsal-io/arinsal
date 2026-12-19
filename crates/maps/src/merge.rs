@@ -38,7 +38,7 @@ pub(crate) fn flatmap_from_sorted<H: HeapAlloc + ?Sized>(
     // Port of erts/emulator/beam/erl_map.c:379-457 (heap layout), OTP-29.1.1.
     let n = ks.len();
     if n == 0 {
-        return super::empty_flatmap(heap);
+        return super::erts_empty_map();
     }
     let (slice, ptr) = produce(heap, 4 + 2 * n);
     slice[0].write((n as u64) << 6);
@@ -66,7 +66,7 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Term {
     if size == 0 {
-        return super::empty_flatmap(heap);
+        return super::erts_empty_map();
     }
     let words = 4 + 2 * size;
     let (block, ptr) = produce(heap, words);
@@ -607,6 +607,9 @@ pub fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term 
     let size = map_size(res);
     if size > LIMIT {
         return res;
+    }
+    if size == 0 {
+        return super::erts_empty_map();
     }
     // Port of erl_map.c:555-588 (`hashmap_from_validated_list`): write the
     // iterator entries into the final flatmap block, then sort key/value slots

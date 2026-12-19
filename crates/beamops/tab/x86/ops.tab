@@ -558,6 +558,20 @@ is_function2 f s s
 call_light_bif/1
 
 #
+# Beyond erts: maps:put/3 and maps:update/3 on a map the load-time pre-pass proved
+# owned (map_update_owned()) call the BIF variants that may write a young flatmap
+# argument in place.
+#
+
+call_ext u Bif=u$bif:maps:put/3 | map_update_owned() =>
+    call_maps_put_owned Bif
+call_ext u Bif=u$bif:maps:update/3 | map_update_owned() =>
+    call_maps_update_owned Bif
+
+call_maps_put_owned e
+call_maps_update_owned e
+
+#
 # The load_nif/2 BIF is an instruction.
 #
 
@@ -1069,6 +1083,26 @@ apply_last t t
 # We KNOW that in OTP 18 and higher, a put_map_assoc instruction is
 # always preceded by an is_map test. That means that put_map_assoc can
 # never fail and does not need any failure label.
+
+# Beyond erts: a map update whose source the load-time pre-pass proved owned
+# (map_update_owned(), as the `inplace` hint of update_record) is lowered to an
+# instruction that may write a young flatmap source in place.
+
+put_map_assoc _Fail Src Dst Live Size Rest=* | map_update_owned() =>
+    i_put_map_assoc_owned Src Dst Live Size Rest
+put_map_exact Fail Src Dst Live Size Rest=* | map_update_owned() =>
+    i_put_map_exact_owned Fail Src Dst Live Size Rest
+
+i_put_map_assoc_owned/4
+i_put_map_assoc_owned Src Dst Live Size Rest=* | map_key_sort(Size, Rest) =>
+    put_map_assoc_owned Src Dst Live Size Rest
+
+i_put_map_exact_owned/5
+i_put_map_exact_owned Fail Src Dst Live Size Rest=* | map_key_sort(Size, Rest) =>
+    put_map_exact_owned Src Fail Dst Live Size Rest
+
+put_map_assoc_owned s d t I *
+put_map_exact_owned s j d t I *
 
 put_map_assoc _Fail Map Dst Live Size Rest=* =>
     i_put_map_assoc Map Dst Live Size Rest

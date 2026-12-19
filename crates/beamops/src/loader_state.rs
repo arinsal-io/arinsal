@@ -366,7 +366,12 @@ pub(crate) const fn bif_id(id: &str) -> u16 {
         let bif = &table[index];
         let matches = match bif.c_name {
             Some(c_name) => bytes_eq(c_name.as_bytes(), wanted),
-            None => name_arity_eq(bif.name.as_bytes(), bif.arity, wanted),
+            None => alias_eq(
+                bif.module.as_bytes(),
+                bif.name.as_bytes(),
+                bif.arity,
+                wanted,
+            ),
         };
         if matches {
             return bif.index;
@@ -388,6 +393,20 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
         at += 1;
     }
     true
+}
+
+/// Whether `id` is the default alias of `make_tables`: `<name>_<arity>` for `erlang`,
+/// `<module>_<name>_<arity>` for any other module.
+// Port of erts/emulator/utils/make_tables (the default `$alias` of a bif.tab line), OTP-29.1.1.
+const fn alias_eq(module: &[u8], name: &[u8], arity: u8, id: &[u8]) -> bool {
+    if bytes_eq(module, b"erlang") {
+        return name_arity_eq(name, arity, id);
+    }
+    if id.len() <= module.len() || id[module.len()] != b'_' {
+        return false;
+    }
+    let (prefix, rest) = id.split_at(module.len());
+    bytes_eq(prefix, module) && name_arity_eq(name, arity, rest.split_at(1).1)
 }
 
 /// Whether `id` is `<name>_<arity>`.

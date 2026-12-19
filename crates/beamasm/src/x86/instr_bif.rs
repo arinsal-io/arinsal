@@ -659,6 +659,22 @@ impl BeamModuleAssembler {
         self.asm.fragment_call_abs(fragment)
     }
 
+    /// Beyond erts: `call_maps_put_owned`, a `call_light_bif` of `maps:put/3` whose map
+    /// argument the loader proved owned (`map_update_owned()`): the direct call goes to
+    /// `maps_put_3_owned`, which may write a young flatmap argument in place; a traced export
+    /// or save_calls still calls the export.
+    pub fn emit_call_maps_put_owned(&mut self, export: ArgExport) {
+        let bif = addr(super::rt::maps_put_3_owned as *const ()) as u64;
+        self.emit_call_light_bif(ArgWord::new(bif), export);
+    }
+
+    /// Beyond erts: `call_maps_update_owned`, [`Self::emit_call_maps_put_owned`] for
+    /// `maps:update/3` (`maps_update_3_owned`).
+    pub fn emit_call_maps_update_owned(&mut self, export: ArgExport) {
+        let bif = addr(super::rt::maps_update_3_owned as *const ()) as u64;
+        self.emit_call_light_bif(ArgWord::new(bif), export);
+    }
+
     /// `send`: `call_light_bif_shared` with `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2`.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691-705 (emit_send), OTP-29.1.1.
     pub fn emit_send(&mut self) {
