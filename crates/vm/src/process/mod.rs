@@ -42,7 +42,6 @@ pub(crate) use self::spawn_eval::{
 };
 
 pub(crate) use self::executor::*;
-use self::gc::*;
 pub(crate) use self::max_heap::*;
 pub(crate) use self::message::*;
 pub(crate) use self::message_queue::*;

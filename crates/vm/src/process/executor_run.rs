@@ -31,6 +31,7 @@ pub(super) fn schedule_in_running_sys(
 ) -> bool {
     use crate::proc_create::raw;
     use crate::psflg;
+    use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC};
     if (*state).intersects(psflg::RUNNING_SYS) {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
         if (*state).intersects(psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) {
@@ -55,16 +56,29 @@ pub(super) fn schedule_in_running_sys(
         match c_p.process().running_sys_to_running() {
             Ok(n) => *state = n,
             Err(_) => {
-                collect_on_schedule_in(c_p, reds);
+                if raw::is_gc_desired(c_p)
+                    && !raw::process_flags(c_p).intersects(F_DELAY_GC | F_DISABLE_GC)
+                {
+                    *reds -= raw::scheduler_gc_proc(c_p.as_ptr(), *reds);
+                }
                 return false;
             }
         }
     }
-    // An exiting process continues at `beam_exit` or its exit continuation, and
-    // `ERTS_IS_GC_DESIRED` is not acted on.
-    // `if (ERTS_IS_GC_DESIRED(p)) { if (!(state & ERTS_PSFLG_EXITING) ...) scheduler_gc_proc`;
-    // `reds <= 0` or a dirty collection goes to sched_out_proc.
-    (*state).intersects(psflg::EXITING) || !collect_on_schedule_in(c_p, reds)
+    if raw::is_gc_desired(c_p)
+        && !state.intersects(psflg::EXITING)
+        && !raw::process_flags(c_p).intersects(F_DELAY_GC | F_DISABLE_GC)
+    {
+        let cost = raw::scheduler_gc_proc(c_p.as_ptr(), *reds);
+        // erl_process.c:10421: a heap-limit exit installs beam_exit during collection.
+        // The receive timeout branch must see the state from this read.
+        *state = c_p.process().proc_state().read_nob();
+        *reds -= cost;
+        if *reds <= 0 || raw::process_flags(c_p).intersects(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The signal handling of a `RUNNING_SYS` schedule-in: at most

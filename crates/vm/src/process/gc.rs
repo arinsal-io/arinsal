@@ -2,28 +2,6 @@
 
 use super::*;
 
-/// Collect when a slice starts and the heap wants it.
-///
-/// The caller has already drained the outer queue, so a message that woke this
-/// process is a message queue root. The new heap is sized from that message, the same
-/// way `scheduler_gc_proc` sizes from `mbuf` after `erts_proc_sig_handle_incoming`.
-// Port of erts/emulator/beam/erl_process.c:10415-10418 and 9558 (`scheduler_gc_proc`),
-// OTP-29.1.1.
-#[inline]
-pub(super) fn collect_on_schedule_in(c_p: &mut CP<'_>, reds: &mut i32) -> bool {
-    use crate::proc_create::raw;
-    use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC};
-    // A trapping BIF can leave dirty collection pending while it disables GC.
-    if !raw::is_gc_desired(c_p) || raw::process_flags(c_p).intersects(F_DELAY_GC | F_DISABLE_GC) {
-        return false;
-    }
-    *reds -= raw::scheduler_gc_proc(c_p.as_ptr(), *reds);
-    // `calls += cost; reds -= cost; if (reds <= 0) goto sched_out_proc;` and
-    // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
-    // collection leaves at once, before the process runs an instruction on this scheduler.
-    *reds <= 0 || raw::process_flags(c_p).intersects(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
-}
-
 impl CP<'_> {
     /// Set this process's `F_DISABLE_GC` equivalent and return its previous state.
     /// Port of erts/emulator/beam/erl_process.c:11823 (`erts_set_gc_state`), OTP-29.1.1.

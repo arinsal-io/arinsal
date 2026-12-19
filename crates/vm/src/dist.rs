@@ -4017,19 +4017,29 @@ run() ->
     #[test]
     fn dist_output_without_header_flags_is_pass_through() {
         crate::boot::test_init_atoms();
-        let mut state = TestConn::new(0);
         let mut heap = arinsal_term::VecHeap::new();
         let control = heap_term(
             &mut heap,
             &OwnedTerm::tuple(vec![OwnedTerm::Int(2), OwnedTerm::Atom("a".into())]),
         );
         let message = heap_term(&mut heap, &OwnedTerm::Int(9));
-        let obuf = queue(&state, control, Some(message));
-        let packet = pop_wire(&mut state, obuf);
-        assert_eq!(
-            packet,
-            vec![112, 131, 104, 2, 97, 2, 119, 1, b'a', 131, 97, 9]
-        );
+        // external.c:enc_atom uses ATOM_EXT for Latin-1 atoms with zero flags.
+        // A negotiated connection includes DFLAG_UTF8_ATOMS in DFLAG_DIST_MANDATORY.
+        for (flags, expected) in [
+            (
+                0,
+                &[112, 131, 104, 2, 97, 2, 100, 0, 1, b'a', 131, 97, 9][..],
+            ),
+            (
+                node_tables::DFLAG_DIST_MANDATORY,
+                &[112, 131, 104, 2, 97, 2, 119, 1, b'a', 131, 97, 9][..],
+            ),
+        ] {
+            let mut state = TestConn::new(flags);
+            let obuf = queue(&state, control, Some(message));
+            let packet = pop_wire(&mut state, obuf);
+            assert_eq!(packet, expected, "distribution flags {flags:#x}");
+        }
     }
 
     #[test]

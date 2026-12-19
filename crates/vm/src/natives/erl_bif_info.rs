@@ -405,26 +405,21 @@ pub(crate) extern "C" fn is_process_alive_1(
         }
         // `rp = erts_proc_lookup_raw(BIF_ARG_1)`; `state = erts_atomic32_read_acqb(&rp->state)`.
         let state = crate::erts_proc_lookup_raw(pid, |rp| rp.proc_ref().proc_state().read_acqb());
-        let Some(state) = state else {
-            return Term::atom(atoms::FALSE);
+        let result = match state {
+            None => atoms::FALSE,
+            // An exiting process or one with signals in its queue traps to
+            // `is_process_alive_trap`, which orders the answer after them.
+            Some(state)
+                if state.intersects(
+                    crate::psflg::EXITING | crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q,
+                ) =>
+            {
+                return alive_trap_return(p, arg);
+            }
+            Some(_) => atoms::TRUE,
         };
-        // An exiting process or one with signals in its queue traps to
-        // `is_process_alive_trap`, which orders the answer after them.
-        if state.intersects(crate::psflg::EXITING | crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q) {
-            return alive_trap_return(p, arg);
-        }
-        let result = atoms::TRUE;
-        // ERTS_PROC_HAS_INCOMING_SIGNALS(BIF_P): signals from the inspected process to us must
-        // be handled before the answer.
-        // Port of erts/emulator/beam/erl_bif_info.c:4096-4102
-        // (`ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`), OTP-29.1.1.
-        let incoming = p
-            .heap_mut()
-            .abi
-            .state
-            .read_acqb()
-            .intersects(crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q);
-        if incoming {
+        // The inspected process may have sent signals before its table entry was removed.
+        if p.process().has_incoming_signals() {
             return handle_alive_signals_return(p, arg, Term::atom(result));
         }
         return Term::atom(result);
