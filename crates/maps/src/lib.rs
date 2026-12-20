@@ -30,6 +30,7 @@ pub use merge::{
 pub use raw::flatmap_from_validated_list;
 pub use raw::{
     ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, erts_internal_map_next_3, update,
+    update_with_freshness,
 };
 use raw::{boxed, hashmap_delete, hashmap_insert};
 
@@ -127,26 +128,13 @@ impl CheckedFlatMap {
         raw::flatmap_ref(&self).pair(index)
     }
 
-    /// `Map#{Key => Value}` on this flatmap, without repeating the map tag check.
-    // Port of erts/emulator/beam/erl_map.c:2111-2222 (erts_maps_put, flatmap branch),
+    /// `Map#{Key => Value}` on this non-empty flatmap for a key the caller's own search of
+    /// its keys did not find: `erts_maps_put` after its key search.
+    // Port of erts/emulator/beam/erl_map.c:2163-2222 (erts_maps_put, "the map will grow"),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn put<H: HeapAlloc + ?Sized>(self, key: Term, value: Term, heap: &mut H) -> Term {
-        raw::flatmap_put(self.term(), key, value, heap)
-    }
-
-    /// `Map#{Key := Value}` on this flatmap, without repeating the map tag check. Reports
-    /// `Badkey` when the key is absent.
-    // Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update, flatmap branch),
-    // OTP-29.1.1.
-    #[inline(always)]
-    pub fn update<H: HeapAlloc + ?Sized>(
-        self,
-        key: Term,
-        value: Term,
-        heap: &mut H,
-    ) -> MapResult<Term> {
-        raw::flatmap_update(self.term(), key, value, heap)
+    pub fn put_absent<H: HeapAlloc + ?Sized>(self, key: Term, value: Term, heap: &mut H) -> Term {
+        raw::flatmap_put_absent(self.term(), key, value, heap)
     }
 }
 
@@ -481,6 +469,7 @@ const POS_BIG_SUBTAG: u64 = 0x08;
 
 /// `Map#{Key => Value}` / `maps:put/3`.
 // Port of erts/emulator/beam/erl_map.c:2105-2232 (erts_maps_put), OTP-29.1.1.
+#[inline(always)]
 pub fn put<H: HeapAlloc + ?Sized>(
     map: Term,
     key: Term,

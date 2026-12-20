@@ -128,7 +128,7 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:38 (emit_dispatch_return), OTP-29.1.1.
-    fn emit_dispatch_return(&mut self, set_i: bool) {
+    pub(super) fn emit_dispatch_return(&mut self, set_i: bool) {
         if set_i || arinsal_alloc::erts_alcu_enable_code_atags() {
             // See emit_i_test_yield.
             self.code
@@ -145,6 +145,21 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:59 (emit_return), OTP-29.1.1.
     pub fn emit_return(&mut self) {
         self.emit_return_do(false);
+    }
+
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `set_uniq_map Map`, after the `new_map` of a marked update of the empty
+    /// map: the fresh map is the process's map token.
+    pub fn emit_set_uniq_map(&mut self, map: ArgRegister) {
+        const UNIQ_MAP: u32 = std::mem::offset_of!(crate::ProcessHeader, uniq_map) as u32;
+        let map = self.source_reg_into(map.into(), TMP1);
+        self.code.emit(|e| e.str_uoff(map, C_P, UNIQ_MAP));
+    }
+
+    /// Beyond erts: `clear_uniq_map`, before an instruction through which a linear
+    /// function's value escapes: the process's map token is cleared.
+    pub fn emit_clear_uniq_map(&mut self) {
+        const UNIQ_MAP: u32 = std::mem::offset_of!(crate::ProcessHeader, uniq_map) as u32;
+        self.code.emit(|e| e.str_uoff(Gpr::xzr(), C_P, UNIQ_MAP));
     }
 
     /// Returns Y0 from a one-word frame while restoring its continuation.

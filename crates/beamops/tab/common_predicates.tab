@@ -230,10 +230,10 @@ pred.equal(Val1, Val2) {
     }
 }
 
-// Beyond erts: whether the map update at the head of the window was proven to own its
-// source by the load-time map ownership pre-pass (Arinsal beamops map_ownership), which
-// load_code's reader leaves on the generic instruction as its `inplace` hint, as the
-// compiler's `inplace` operand of update_record marks a tuple that may be updated in place.
+// Beyond erts: whether the loader's linearity analysis (Arinsal beamops map_ownership)
+// marked the map update at the head of the window, which it leaves on the generic
+// instruction as its `inplace` hint, as the compiler's `inplace` operand of update_record
+// marks a tuple that may be updated in place.
 pred.map_update_owned() {
     return S->genop->inplace;
 }

@@ -7,8 +7,8 @@ use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{self, CondCode, Mem, byte_ptr, dword_ptr, qword_ptr};
 
 use crate::common::args::{
-    ArgAtom, ArgExport, ArgLabel, ArgRegister, ArgSource, ArgVal, ArgWord, MAX_REG, Relation,
-    memory_relation,
+    ArgAtom, ArgExport, ArgLabel, ArgLambda, ArgRegister, ArgSource, ArgVal, ArgWord, MAX_REG,
+    Relation, memory_relation,
 };
 
 use super::beam_asm::register::{
@@ -638,9 +638,29 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:673 (emit_call_light_bif),
     // OTP-29.1.1.
     pub fn emit_call_light_bif(&mut self, bif: ArgWord, export: ArgExport) {
+        self.call_light_bif(bif, export, GlobalLabels::CallLightBifShared, None);
+    }
+
+    /// [`Self::emit_call_light_bif`] calling `fragment`: `call_light_bif_shared`, or (beyond
+    /// erts) a token test that falls into it.
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:673-689 (emit_call_light_bif),
+    // OTP-29.1.1.
+    fn call_light_bif(
+        &mut self,
+        bif: ArgWord,
+        export: ArgExport,
+        fragment: GlobalLabels,
+        linear: Option<(u32, ArgLambda)>,
+    ) {
         let entry = self.asm.new_label();
         self.asm.align_erlang_cp();
         self.asm.bind(entry);
+        // A linear fun's BIF loads its operands after `entry`, where a yield resumes: the
+        // token test's in ARG1, and its caller operands in ARG5, which the shared fragment leaves
+        // untouched up to the BIF call, so the linear BIF receives it as its fifth argument.
+        if let Some((frame, lambda)) = linear {
+            self.load_linear_map_operands(frame, lambda, ARG5);
+        }
         self.mov_arg_to_reg(ARG4, export.into());
         self.asm.mov_imm(RET, bif.get());
         self.asm
@@ -655,7 +675,7 @@ impl BeamModuleAssembler {
                 .a
                 .comment(&format!("BIF: {}:{}/{}", module, function, import.arity));
         }
-        let fragment = self.ga_get(GlobalLabels::CallLightBifShared);
+        let fragment = self.ga_get(fragment);
         self.asm.fragment_call_abs(fragment)
     }
 
@@ -664,15 +684,63 @@ impl BeamModuleAssembler {
     /// `maps_put_3_owned`, which may write a young flatmap argument in place; a traced export
     /// or save_calls still calls the export.
     pub fn emit_call_maps_put_owned(&mut self, export: ArgExport) {
-        let bif = addr(super::rt::maps_put_3_owned as *const ()) as u64;
-        self.emit_call_light_bif(ArgWord::new(bif), export);
+        let owned = addr(super::rt::maps_put_3_owned as *const ()) as u64;
+        self.emit_call_light_bif(ArgWord::new(owned), export);
+    }
+
+    /// Beyond erts: `call_maps_put_linear`, [`Self::emit_call_maps_put_owned`] in a linear fun
+    /// that returns the map, with the number of Y slots of its frame and its lambda: the
+    /// `call_light_bif` of the stock BIF through the token test `linear_call_maps_put`
+    /// ([`Self::linear_update_entry`]), which goes on in `call_maps_put_linear_shared` for an
+    /// activation the token word does not refuse.
+    pub fn emit_call_maps_put_linear(
+        &mut self,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        export: ArgExport,
+    ) {
+        self.call_maps_linear(frame, lambda, export, GlobalLabels::LinearCallMapsPut);
     }
 
     /// Beyond erts: `call_maps_update_owned`, [`Self::emit_call_maps_put_owned`] for
     /// `maps:update/3` (`maps_update_3_owned`).
     pub fn emit_call_maps_update_owned(&mut self, export: ArgExport) {
-        let bif = addr(super::rt::maps_update_3_owned as *const ()) as u64;
-        self.emit_call_light_bif(ArgWord::new(bif), export);
+        let owned = addr(super::rt::maps_update_3_owned as *const ()) as u64;
+        self.emit_call_light_bif(ArgWord::new(owned), export);
+    }
+
+    /// Beyond erts: `call_maps_update_linear`, [`Self::emit_call_maps_put_linear`] for
+    /// `maps:update/3`.
+    pub fn emit_call_maps_update_linear(
+        &mut self,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        export: ArgExport,
+    ) {
+        self.call_maps_linear(frame, lambda, export, GlobalLabels::LinearCallMapsUpdate);
+    }
+
+    fn call_maps_linear(
+        &mut self,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        export: ArgExport,
+        test: GlobalLabels,
+    ) {
+        // The stock BIF of the export, as the `b` operand of `call_light_bif` is resolved.
+        let import = self.beam_file.import_entry(export);
+        let atom = |term: Term| term.as_atom().expect("an import names atoms");
+        let mfa = (
+            atom(import.module),
+            atom(import.function),
+            import.arity as u32,
+        );
+        let stock = arinsal_beamops::erts_active_export_entry(mfa)
+            .and_then(|e| usize::try_from(e.bif_number()).ok())
+            .map(|number| arinsal_beamops::bif_table[number].f as usize as u64)
+            .expect("maps:put/3 and maps:update/3 are BIFs");
+        let linear = Some((super::instr_map::linear_frame(frame), lambda));
+        self.call_light_bif(ArgWord::new(stock), export, test, linear);
     }
 
     /// `send`: `call_light_bif_shared` with `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2`.
@@ -871,5 +939,30 @@ impl BeamModuleAssembler {
             self.safe_fragment_call(fragment);
         }
         self.mov_arg_from_reg(dst.into(), RET)
+    }
+}
+
+impl BeamGlobalAssembler {
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `call_maps_put_linear_shared`, a
+    /// linear fun's `maps:put/3` that its token test (`linear_call_maps_put`) did not refuse:
+    /// `call_light_bif_shared` with `maps_put_3_linear` as the BIF, which decides between the
+    /// in-place store and the stock BIF. A traced export or save_calls calls the export, so
+    /// the stock BIF, and the token is not touched.
+    pub(crate) fn emit_call_maps_put_linear_shared(&mut self) {
+        let bif = addr(super::rt::maps_put_3_linear as *const ());
+        self.call_maps_linear_shared(bif);
+    }
+
+    /// Beyond erts: `call_maps_update_linear_shared`; see
+    /// [`Self::emit_call_maps_put_linear_shared`].
+    pub(crate) fn emit_call_maps_update_linear_shared(&mut self) {
+        let bif = addr(super::rt::maps_update_3_linear as *const ());
+        self.call_maps_linear_shared(bif);
+    }
+
+    fn call_maps_linear_shared(&mut self, bif: usize) {
+        self.asm.mov_imm(RET, bif as u64);
+        let shared = self.label(GlobalLabels::CallLightBifShared);
+        self.asm.jmp(shared);
     }
 }

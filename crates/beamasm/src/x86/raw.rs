@@ -931,6 +931,59 @@ unsafe extern "C" {
         n: u64,
         data: *const arinsal_term::Term,
     ) -> arinsal_term::Term;
+    /// Beyond erts: a linear fun's `erts_maps_put` that its token test did not refuse
+    /// (docs/runtime/maps-in-place-update.md); `caller` points to the frame offset and lambda.
+    pub safe fn erts_maps_put_linear(
+        c_p: *mut crate::ProcessHeader,
+        key: arinsal_term::Term,
+        value: arinsal_term::Term,
+        map: arinsal_term::Term,
+        caller: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: a linear fun's `erts_maps_update`; see `erts_maps_put_linear`.
+    pub safe fn erts_maps_update_linear(
+        c_p: *mut crate::ProcessHeader,
+        key: arinsal_term::Term,
+        value: arinsal_term::Term,
+        map: arinsal_term::Term,
+        result: *mut arinsal_term::Term,
+        caller: *const arinsal_term::Term,
+    ) -> i32;
+    /// Beyond erts: a linear fun's `erts_gc_update_map_assoc`, whose update vector is followed
+    /// by the caller operands; see `erts_maps_put_linear`.
+    pub safe fn erts_gc_update_map_assoc_linear(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        live: u64,
+        n: u64,
+        data: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: a linear fun's `erts_gc_update_map_exact`; see
+    /// `erts_gc_update_map_assoc_linear`.
+    pub safe fn erts_gc_update_map_exact_linear(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        live: u64,
+        n: u64,
+        data: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: a linear fun's `maps_put_3`, the BIF of `call_maps_put_linear`; see
+    /// `LinearBif`.
+    pub safe fn maps_put_3_linear(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        i: arinsal_term::ErtsCodePtr,
+        bif: usize,
+        caller: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
+    /// Beyond erts: a linear fun's `maps_update_3`; see `maps_put_3_linear`.
+    pub safe fn maps_update_3_linear(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        i: arinsal_term::ErtsCodePtr,
+        bif: usize,
+        caller: *const arinsal_term::Term,
+    ) -> arinsal_term::Term;
     /// Beyond erts: `maps_put_3` for a `call_light_bif` proven to own its map argument.
     pub safe fn maps_put_3_owned(
         c_p: *mut crate::ProcessHeader,
@@ -958,6 +1011,14 @@ const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
     erts_gc_update_map_assoc_owned;
 const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =
     erts_gc_update_map_exact_owned;
+const _: crate::common::beam_jit_common_hpp::ErtsMapsPutLinearFn = erts_maps_put_linear;
+const _: crate::common::beam_jit_common_hpp::ErtsMapsUpdateLinearFn = erts_maps_update_linear;
+const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
+    erts_gc_update_map_assoc_linear;
+const _: crate::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =
+    erts_gc_update_map_exact_linear;
+const _: crate::common::beam_jit_common_hpp::LinearBif = maps_put_3_linear;
+const _: crate::common::beam_jit_common_hpp::LinearBif = maps_update_3_linear;
 const _: arinsal_spec::erl_bif_table::Bif = maps_put_3_owned;
 const _: arinsal_spec::erl_bif_table::Bif = maps_update_3_owned;
 

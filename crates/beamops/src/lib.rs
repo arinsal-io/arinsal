@@ -32,6 +32,7 @@ pub use loader_state::{
     ErtsSendErrorToLoggerFn, LineInstr, LoaderState, beam_load_purge_aux, bif_table,
     erts_active_export_entry,
 };
+pub use map_ownership::LinearModule;
 mod beam_code;
 pub use beam_code::{BeamCodeHeader, BeamDebugItem, BeamDebugTab, CoverageMode};
 mod transform_helpers;

@@ -329,6 +329,36 @@ pub type ErtsMapsUpdateFn = extern "C" fn(
     arinsal_term::Term,
     *mut arinsal_term::Term,
 ) -> i32;
+/// Beyond erts (docs/runtime/maps-in-place-update.md): [`ErtsMapsPutFn`] of a linear fun's
+/// update, with a pointer to its return-address offset and `ErlFunEntry`.
+pub type ErtsMapsPutLinearFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    *const Term,
+) -> arinsal_term::Term;
+/// Beyond erts: [`ErtsMapsUpdateFn`] of a linear fun's update; see [`ErtsMapsPutLinearFn`].
+pub type ErtsMapsUpdateLinearFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    arinsal_term::Term,
+    *mut arinsal_term::Term,
+    *const Term,
+) -> i32;
+/// Beyond erts: a linear fun's `maps:put/3` or `maps:update/3`, called by
+/// `call_light_bif_shared` as a BIF (`c_p, reg, I`). That fragment does not touch the fifth
+/// argument register up to the call, so the BIF receives the caller operands there. The
+/// fourth is what the fragment leaves in its register (the BIF on
+/// x86-64, the export on arm64).
+pub type LinearBif = extern "C" fn(
+    *mut crate::ProcessHeader,
+    *mut Term,
+    arinsal_term::ErtsCodePtr,
+    usize,
+    *const Term,
+) -> Term;
 /// `Eterm erts_mixed_div(Process *p, Eterm arg1, Eterm arg2)`.
 pub type ErtsMixedDivFn = extern "C" fn(
     *mut crate::ProcessHeader,

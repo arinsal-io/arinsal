@@ -22,6 +22,9 @@ pub(crate) struct Corpus<'a> {
     /// The module exports `op_shapes/0`: `[{Function, Arity, Op}]` whose compiled body must
     /// contain the map update instruction `Op`.
     pub op_shapes: bool,
+    /// The module's object code is put on the code path of both nodes, for cases that load
+    /// it again (`code:get_object_code/1`).
+    pub code_path: bool,
 }
 
 impl Corpus<'_> {
@@ -46,6 +49,18 @@ impl Corpus<'_> {
         let mut vm = crate::common::node();
         load_nif(&reference, &mut vm, &nif);
         crate::common::load_fixture(&mut vm, &beam).unwrap();
+        if self.code_path {
+            let dir = scratch.path().join("ebin");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{module}.beam")), &beam).unwrap();
+            let dir = [OwnedTerm::charlist(&dir.to_string_lossy())];
+            let added = OwnedTerm::atom("true");
+            assert_eq!(
+                reference.call("code", "add_patha", &dir),
+                CallResult::Ok(added.clone())
+            );
+            assert_eq!(vm.call("code", "add_patha", &dir), CallResult::Ok(added));
+        }
         let options = CallOptions {
             timeout_ms: Some(60_000),
             ..CallOptions::default()

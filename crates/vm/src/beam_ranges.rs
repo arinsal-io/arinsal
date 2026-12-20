@@ -206,6 +206,16 @@ pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<&'static ErtsCodeM
     fi.present().then(|| fi.mfa())
 }
 
+/// Beyond erts (docs/runtime/maps-in-place-update.md): the Y slot of the fun of the threading
+/// site whose return address is `ra`, from the site table of the module `ra` lies in
+/// (`BeamCodeHeader.linear_sites`), reached as [`erts_lookup_function_info`] reaches the
+/// function table: `None` when `ra` is in no loaded module or is no site of it.
+#[inline]
+pub(crate) fn erts_linear_site(ra: usize) -> Option<u16> {
+    let rp = hdr::RANGES.active().find_range(ra)?;
+    hdr::code_header_linear_site(rp.start, ra)
+}
+
 /// `erts_find_next_code_for_line(code_hdr, line, &start_from)`: the first code address at or
 /// after location item `start_from` whose line is `line`.
 // Port of erts/emulator/beam/beam_ranges.c:395-452, OTP-29.1.1.

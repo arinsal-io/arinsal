@@ -56,10 +56,11 @@ pub(crate) const ALC_NO_FIXED_SIZES: usize = ALC_N_MAX_A_FIXED_SIZE - ALC_N_MIN_
 
 /// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`. One word less without
 /// `ERLANG_FRAME_POINTERS` (anything but the x86-64 JIT on Linux), which drops `frame_pointer`.
+// Beyond erts: the map token and its caller metadata (docs/runtime/maps-in-place-update.md).
 pub const PROC_SIZE: usize = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    768
+    824
 } else {
-    760
+    816
 };
 
 /// `sizeof(ErtsRecvMarkerBlock)`; checked in `crates/term/src/erl_proc_sig_queue.rs`.

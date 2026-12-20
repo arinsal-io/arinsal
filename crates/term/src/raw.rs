@@ -610,25 +610,20 @@ pub unsafe fn deallocate_process_heap(p: *mut ProcessHeap) {
     // SAFETY: the caller owns the fragment word count, disjoint from the saved-message head.
     let mbuf_size = unsafe { &mut (*p).abi.mbuf_sz };
     crate::gc::deallocate_young_generation(heap, abandoned, fragments, msg_frag, mbuf_size);
-    // SAFETY: the caller owns the deallocated young generation's size.
-    unsafe { (*p).abi.heap_sz = 0 };
-    // SAFETY: the caller owns the deallocated young generation's limit.
-    unsafe { (*p).abi.hend = null };
-    // SAFETY: the caller owns the deallocated young generation's top.
-    unsafe { (*p).abi.htop = null };
-    // SAFETY: the caller owns the deallocated heap's stack cursor.
-    unsafe { (*p).abi.stop = null };
-    // SAFETY: the caller owns the deallocated young generation's collection boundary.
-    unsafe { (*p).abi.high_water = null };
-    // SAFETY: the caller owns the old generation's top.
-    unsafe { (*p).abi.old_htop = null };
-    // SAFETY: the caller owns the old generation's limit.
-    unsafe { (*p).abi.old_hend = null };
-    // SAFETY: the caller exclusively owns the old generation.
-    let old_heap = unsafe { std::mem::replace(&mut (*p).abi.old_heap, null) };
+    // SAFETY: the caller owns the heap fields and the token state. The process header
+    // permits concurrent writes to the other locks' fields through their own cells.
+    let abi = unsafe { &mut (*p).abi };
+    abi.heap_sz = 0;
+    abi.hend = null;
+    abi.htop = null;
+    abi.stop = null;
+    abi.high_water = null;
+    abi.clear_map_callers();
+    abi.old_htop = null;
+    abi.old_hend = null;
+    let old_heap = std::mem::replace(&mut abi.old_heap, null);
     heap_words::heap_free(ErtsAlcType::OLD_HEAP, old_heap);
-    // SAFETY: the caller owns the fragment boundary, whose fragments have been freed.
-    unsafe { (*p).abi.live_hf_end = INVALID_HFRAG_PTR };
+    abi.live_hf_end = INVALID_HFRAG_PTR;
 }
 
 /// `ERTS_IS_GC_DESIRED_INTERNAL`, with the live heap and stack cursor values.

@@ -653,6 +653,7 @@ impl ProcessHeap {
     ) {
         assert!(self.abi.old_heap.is_null());
         self.init_old_heap(old_words);
+        self.abi.uniq_map = 0;
 
         let literal_words = literal_area.used_words();
         let (old_start, old_end) = literal_area.range();
@@ -1102,6 +1103,7 @@ impl ProcessHeap {
         }
         // Port of erl_gc.c:578-581: the high-water mark points into the current heap.
         self.abi.high_water = next_heap;
+        self.abi.uniq_map = 0;
     }
 
     /// Old generation capacity in words.
@@ -1612,6 +1614,8 @@ impl ProcessHeap {
         if major {
             self.abi.high_water = to_htop;
         }
+        // Beyond erts (map token): every collection moves the token block.
+        self.abi.uniq_map = 0;
         // Port of erts/emulator/beam/erl_gc.c:203-217 (move_msgs_to_heap) as called at
         // erl_gc.c:1500-1501 and 1947-1948, OTP-29.1.1: after the copy, before the resize.
         if move_msgs {
@@ -2003,6 +2007,8 @@ impl ProcessHeap {
         }
         let base = heap_realloc(self.abi.heap, new_words);
         self.set_young_heap(base, new_words);
+        // Beyond erts (map token): the block may have moved with the heap.
+        self.abi.uniq_map = 0;
         self.set_high_water_index(high_water_index);
         let new_heap = base as usize;
         // The block may have moved: the cursors are addresses, so set them again from indexes.

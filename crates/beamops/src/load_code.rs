@@ -118,6 +118,25 @@ impl LoaderState {
     }
 }
 
+/// Beyond erts (map_ownership): whether the chain from `first` has a fun call followed, with
+/// only `move`s (and `line`s) between, by a tail call of a function of the module: the shape
+/// of an entry site.
+fn entry_shape(st: &LoaderState, first: OpId) -> bool {
+    let mut after_fun = false;
+    let mut cursor = Some(first);
+    while let Some(id) = cursor {
+        let o = st.ops.op(id);
+        match o.op {
+            GENOP_CALL_FUN_1 | GENOP_CALL_FUN2_3 => after_fun = true,
+            GENOP_MOVE_2 | GENOP_LINE_1 => {}
+            GENOP_CALL_LAST_3 | GENOP_CALL_ONLY_2 if after_fun => return true,
+            _ => after_fun = false,
+        }
+        cursor = o.next;
+    }
+    false
+}
+
 /// The locals of `load_code` that hold the chain: the code reader (`beamcodereader_new`) and
 /// `last_op_next`. `Some(tail)` is the last operation of the chain, `None` with an empty chain
 /// is `&stp->genop`; `tail_unknown` is C's NULL, found again by walking the chain.
@@ -126,21 +145,42 @@ pub struct LoadCode<'a> {
     reader: BeamCodeReader<'a>,
     tail: Option<OpId>,
     tail_unknown: bool,
-    /// Beyond erts: the map updates the pre-pass proved owned, hinted as the reader reads them.
-    owned: crate::map_ownership::MapOwnedUpdates,
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): whether the module's functions
+    /// may be analysed for linear maps (a property of its bytes).
+    linear: bool,
+    /// Beyond erts: the operations of the function being analysed.
+    func: crate::map_ownership::FunctionOps,
+    /// Beyond erts: what the analysis knows of the imports, and its buffers, reused for every
+    /// function of the module.
+    analysis: crate::map_ownership::Analysis,
+    /// Beyond erts: the linear loops and the entry sites of the module, as the analysis finds
+    /// them function by function; an entry site refers to a loop that may be defined after
+    /// it, as a label does.
+    module: crate::map_ownership::LinearModule,
+    /// Beyond erts: the read ahead stopped at a malformed operation, reported when the loader
+    /// asks for the next one.
+    read_error: bool,
 }
 
 impl<'a> LoadCode<'a> {
     /// `beamcodereader_new(&stp->beam, &stp->beam.code)`, `last_op_next = &stp->genop`.
-    /// Beyond erts: first the map ownership pre-pass over the code chunk.
     pub fn new(stp: &mut LoaderState, input: &'a [u8]) -> Self {
-        let owned = crate::map_ownership::read_map_ownership(stp, input);
         Self {
             reader: BeamCodeReader::new(stp.beam.code.slice(input), &stp.beam),
             tail: None,
             tail_unknown: false,
-            owned,
+            linear: crate::map_ownership::linear_allowed(stp),
+            func: crate::map_ownership::FunctionOps::default(),
+            analysis: crate::map_ownership::Analysis::new(stp),
+            module: Default::default(),
+            read_error: false,
         }
+    }
+
+    /// Beyond erts: the linear loops and entry sites of the functions read so far; complete
+    /// when the end of the code is loaded.
+    pub fn linear(&self) -> &crate::map_ownership::LinearModule {
+        &self.module
     }
 
     /// `get_next_instr:` the next generic instruction, put last in the chain, and
@@ -148,14 +188,11 @@ impl<'a> LoadCode<'a> {
     // Port of erts/emulator/beam/beam_load.c:470-490 (load_code), OTP-29.1.1.
     #[inline]
     pub fn get_next_instr(&mut self, st: &mut LoaderState) -> Result<(), LoadCodeError> {
-        let last_op = self
-            .reader
-            .next(&mut st.beam, &mut st.ops)
-            // `beamcodereader_next` fails on any malformed operation: `BeamLoadError0(stp,
-            // "invalid opcode")`.
-            .map_err(|ReadError| st.beam_load_error(436, "invalid opcode"))?;
-        if self.owned.read(st.ops.op(last_op).op) {
-            st.ops.op_mut(last_op).inplace = true;
+        // Beyond erts (map_ownership::read_ahead): the reader fills the chain to the end of
+        // the function, at most `AHEAD_CAP` operations; a malformed operation is reported
+        // when the loader asks for it, after the ones before it were loaded.
+        if self.read_error {
+            return Err(st.beam_load_error(436, "invalid opcode"));
         }
         // Create a new generic operation and put it last in the chain.
         if self.tail_unknown {
@@ -167,12 +204,92 @@ impl<'a> LoadCode<'a> {
             }
             self.tail_unknown = false;
         }
-        st.ops.op_mut(last_op).next = None;
-        match self.tail {
-            Some(previous) => st.ops.op_mut(previous).next = Some(last_op),
-            None => st.genop = Some(last_op),
+        use crate::map_ownership::class;
+        let mut classes = 0;
+        let mut count = 0;
+        let mut first = None;
+        let mut tail_calls: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+        loop {
+            let Ok(last_op) = self.reader.next(&mut st.beam, &mut st.ops) else {
+                // `beamcodereader_next` fails on any malformed operation: `BeamLoadError0(stp,
+                // "invalid opcode")`.
+                if count == 0 {
+                    return Err(st.beam_load_error(436, "invalid opcode"));
+                }
+                self.read_error = true;
+                break;
+            };
+            let o = st.ops.op_mut(last_op);
+            let op = o.op;
+            o.next = None;
+            first.get_or_insert(last_op);
+            let c = crate::map_ownership::OP_CLASS[op as usize];
+            if c != 0 {
+                match c {
+                    class::LOCAL_TAIL => tail_calls.push(o.a(1).val),
+                    class::CALL_EXT => {
+                        let import = o.a(1);
+                        if self.analysis.map_update(import) {
+                            classes |= class::MAP_UPDATE;
+                        }
+                    }
+                    _ => classes |= c,
+                }
+            }
+            match self.tail {
+                Some(previous) => st.ops.op_mut(previous).next = Some(last_op),
+                None => st.genop = Some(last_op),
+            }
+            self.tail = Some(last_op);
+            count += 1;
+            if op == GENOP_INT_FUNC_END_2
+                || op == GENOP_INT_CODE_END_0
+                || count == crate::map_ownership::AHEAD_CAP
+            {
+                break;
+            }
         }
-        self.tail = Some(last_op);
+        // The entry label is the operation after `int_func_start`.
+        if let Some(first) = first
+            && !tail_calls.is_empty()
+            && st.ops.op(first).op == GENOP_INT_FUNC_START_5
+            && let Some(entry) = st.ops.op(first).next
+            && st.ops.op(entry).op == GENOP_LABEL_1
+            && tail_calls.contains(&st.ops.op(entry).a(0).val)
+        {
+            classes |= class::SELF_TAIL;
+        }
+        // A function that is no loop and tail-calls a function of the module after a fun
+        // call, with only moves between, may hand the fun's result on to a linear loop (an
+        // entry site).
+        let entry = classes & (class::FUN_CALL | class::SELF_TAIL | class::TRY) == class::FUN_CALL
+            && !tail_calls.is_empty()
+            && first.is_some_and(|first| entry_shape(st, first));
+        if self.linear
+            && classes & class::TRY == 0
+            && (classes & class::MAP_UPDATE != 0
+                || classes & (class::SELF_TAIL | class::FUN_CALL)
+                    == class::SELF_TAIL | class::FUN_CALL
+                || entry)
+            && let Some(first) = first
+        {
+            self.func.read(st, first);
+            let self_tail = classes & class::SELF_TAIL != 0;
+            let map_update = classes & class::MAP_UPDATE != 0;
+            let marks = crate::map_ownership::linear_function(
+                st,
+                &self.func,
+                self_tail,
+                map_update,
+                entry,
+                &mut self.analysis,
+            );
+            let entries = self.module.entries();
+            for &mark in marks {
+                crate::map_ownership::apply_mark(st, &self.func, mark, entries);
+            }
+            self.module.add(&self.analysis.role);
+        }
         st.specific_op = -1;
         Ok(())
     }

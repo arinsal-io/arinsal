@@ -51,6 +51,13 @@ pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeErro
             }
         }
     })();
+    // Beyond erts (docs/runtime/maps-in-place-update.md): every function is analysed, so each
+    // entry site whose hand-offs all enter linear loops of the module is a threading site.
+    if result.is_ok()
+        && let Some(ba) = crate::raw::beamasm_ba_mut(stp)
+    {
+        ba.confirm_entry_sites(|entry| lc.linear().entry_site(entry));
+    }
     stp.beamopallocator_dtor();
     result
 }

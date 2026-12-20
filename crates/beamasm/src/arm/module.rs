@@ -4,7 +4,7 @@
 use super::beam_asm::{C_P, E, SCHEDULER_REGS, SUPER_TMP, XREGS};
 use crate::beam_asm_global::GlobalLabels;
 use crate::common::args::{
-    ArgAtom, ArgLabel, ArgLiteral, ArgWord, ArgXRegister, ArgYRegister, Type,
+    ArgAtom, ArgLabel, ArgLambda, ArgLiteral, ArgWord, ArgXRegister, ArgYRegister, Type,
 };
 pub use crate::common::beam_code::BeamCodeHeader;
 use crate::common::process;
@@ -56,7 +56,7 @@ pub(super) enum Patch {
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:158-165 (patch_lambda), OTP-29.1.1.
 #[derive(Default)]
 pub(super) struct LambdaPatch {
-    pub(super) patches: Vec<usize>,
+    pub(super) patches: Vec<Patch>,
     trampoline: Label,
 }
 
@@ -73,6 +73,13 @@ pub struct BeamModuleAssembler {
     pub(super) literals: crate::common::types::StdUnorderedMap<i64, Vec<Patch>>,
     /// `strings` patch offsets and their literal-pool relocation IDs.
     pub(super) strings: Vec<(u64, usize)>,
+    /// Beyond erts: the return address (as a text offset) and fun Y slot of every threading
+    /// site (`i_call_fun2_linear`), for the module's site table.
+    pub(super) linear_sites: Vec<(usize, u16)>,
+    /// Beyond erts: the return address (as a text offset), fun Y slot and number of every
+    /// entry site (`i_call_fun2_entry`), until the end of the module's code, where the loader
+    /// confirms the ones that are threading sites ([`Self::confirm_entry_sites`]).
+    pub(super) entry_sites: Vec<(usize, u16, u32)>,
     /// `imports[index].patches`: import table index to literal-pool relocation IDs.
     pub(super) imports: crate::common::types::StdUnorderedMap<u32, Vec<usize>>,
     pub(super) lambdas: StdUnorderedMap<u32, LambdaPatch>,
@@ -294,6 +301,24 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:104-141 (embed_vararg_rodata),
     // OTP-29.1.1.
     pub(super) fn embed_vararg_rodata(&mut self, args: &[ArgVal], reg: Gpr) {
+        self.embed_vararg_words(args, None, reg)
+    }
+
+    /// [`Self::embed_vararg_rodata`] followed (beyond erts, docs/runtime/maps-in-place-update.md)
+    /// by the frame offset and lambda of a linear map update.
+    pub(super) fn embed_vararg_rodata_linear(
+        &mut self,
+        args: &[ArgVal],
+        frame: u32,
+        lambda: ArgLambda,
+        reg: Gpr,
+    ) {
+        self.embed_vararg_words(args, Some((frame, lambda)), reg)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:104-141 (embed_vararg_rodata),
+    // OTP-29.1.1.
+    fn embed_vararg_words(&mut self, args: &[ArgVal], linear: Option<(u32, ArgLambda)>, reg: Gpr) {
         // erl_term.h: `make_loader_x_reg`, `make_loader_y_reg`.
         const LOADER_TAG_SIZE: u32 = 4;
         const LOADER_X_REG: u64 = 0x3;
@@ -302,6 +327,7 @@ impl BeamModuleAssembler {
             Value(u64),
             Literal(i64),
             Label(Label),
+            Lambda(u32),
         }
         let mut words = Vec::with_capacity(args.len());
         for arg in args {
@@ -319,7 +345,10 @@ impl BeamModuleAssembler {
                 _ => unreachable!("vararg rodata operand"),
             });
         }
-        if args.len() <= 6 {
+        if let Some((frame, lambda)) = linear {
+            words.extend([Word::Value(frame.into()), Word::Lambda(lambda.get() as u32)]);
+        }
+        if args.len() <= 6 && !(args.is_empty() && linear.is_some()) {
             let data = self.code.new_label();
             let next = self.code.new_label();
             self.code.adr(reg, data);
@@ -340,6 +369,11 @@ impl BeamModuleAssembler {
                     Word::Label(label) => {
                         self.code.data_u64(0);
                         self.code_label_patches.push((site, label));
+                    }
+                    Word::Lambda(index) => {
+                        self.code.data_u64(0);
+                        let patches = &mut self.lambdas.entry(index).or_default().patches;
+                        patches.push(Patch::Text(site));
                     }
                 }
             }
@@ -362,6 +396,11 @@ impl BeamModuleAssembler {
                     Word::Label(label) => {
                         self.rodata_words.push(0);
                         self.rodata_label_patches.push((index, label));
+                    }
+                    Word::Lambda(lambda) => {
+                        self.rodata_words.push(0);
+                        let patches = &mut self.lambdas.entry(lambda).or_default().patches;
+                        patches.push(Patch::Rodata(index));
                     }
                 }
             }
@@ -464,6 +503,8 @@ impl BeamModuleAssembler {
             rodata_pointer_patches: Vec::new(),
             literals: Default::default(),
             strings: Vec::new(),
+            linear_sites: Vec::new(),
+            entry_sites: Vec::new(),
             imports: Default::default(),
             lambdas: StdUnorderedMap::default(),
             beam_file: Default::default(),
@@ -907,7 +948,12 @@ impl BeamModuleAssembler {
         })
     }
 
-    fn light_bif_call(&mut self, fragment: usize, bif: usize, load_export: impl FnOnce(&mut Self)) {
+    pub(super) fn light_bif_call(
+        &mut self,
+        fragment: usize,
+        bif: usize,
+        load_export: impl FnOnce(&mut Self),
+    ) {
         let entry = self.code.new_label();
         self.code.bind(entry);
         // ARG4 = export and ARG8 = BIF, from the literal pool. ARG3 = this entry (the address
@@ -1184,6 +1230,34 @@ impl BeamModuleAssembler {
         placed.base + placed.labels[&label]
     }
 
+    /// Beyond erts: at the end of the module's code, each entry site `confirmed` holds for
+    /// becomes a threading site; the others stay the stock fun calls they are. The listing
+    /// ends with one `# entry site N confirmed` line per confirmed site.
+    pub fn confirm_entry_sites(&mut self, confirmed: impl Fn(u32) -> bool) {
+        for (offset, slot, entry) in std::mem::take(&mut self.entry_sites) {
+            if confirmed(entry) {
+                self.linear_sites.push((offset, slot));
+                if self.has_logger() {
+                    self.comment(&format!("entry site {entry} confirmed"));
+                }
+            }
+        }
+    }
+
+    /// Beyond erts: the number of threading sites, known once the module's code is emitted.
+    pub fn linear_site_count(&self) -> usize {
+        self.linear_sites.len()
+    }
+
+    /// Beyond erts: the return address and fun Y slot of every threading site, after codegen.
+    pub fn linear_sites(&self) -> Vec<(usize, u16)> {
+        let placed = self.placed();
+        self.linear_sites
+            .iter()
+            .map(|&(offset, slot)| (placed.base + offset, slot))
+            .collect()
+    }
+
     /// `getLambda(index)`: the code of lambda `index` (its trampoline).
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:79-82 (getLambda), OTP-29.1.1.
     pub fn get_lambda(&self, index: u32) -> Option<usize> {
@@ -1281,12 +1355,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:545-555 (patchLambda), OTP-29.1.1.
     pub fn patch_lambda(&self, rw: &mut [u8], index: u32, fe: usize) {
         let placed = self.placed();
-        for &relocation in &self.lambdas[&index].patches {
-            Self::store(
-                rw,
-                Self::literal_site(placed, relocation),
-                &fe.to_le_bytes(),
-            );
+        for &patch in &self.lambdas[&index].patches {
+            Self::store(rw, Self::patch_site(placed, patch), &fe.to_le_bytes());
         }
     }
 

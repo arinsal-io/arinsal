@@ -796,6 +796,16 @@ pub(crate) fn check_process_code(
     };
     let native = old;
     let in_native = |address| native.contains_code(address);
+    // Beyond erts: discard map caller metadata before the old image can be freed and its
+    // addresses reused. The metadata describes code but does not keep it alive.
+    for site in &mut heap.abi.map_callers {
+        if in_native(site.ra) {
+            site.ra = 0;
+        }
+    }
+    if heap.abi.uniq_map & 3 == 0 && in_native(heap.abi.uniq_map as usize) {
+        heap.abi.uniq_map = 0;
+    }
     // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
     // the current instruction pointer is checked after the two fixed reductions.
     if !heap.abi.i.is_null() && in_native(heap.abi.i.addr()) {

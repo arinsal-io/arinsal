@@ -112,6 +112,8 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
     code_ix: u32,
 ) -> usize {
     let p = &mut crate::CP::bif_p(c_p);
+    // Beyond erts (map token): the arguments go to `error_handler` code.
+    p.heap_mut().abi.clear_map_callers();
     let registers = crate::proc_create::raw::registers_at(reg.cast());
     let Some(arinsal_term::FunRef::Local { entry, .. }) = arinsal_term::raw::fun_view(&fun) else {
         return 0;

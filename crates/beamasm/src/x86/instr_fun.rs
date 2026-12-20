@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/jit/x86/instr_fun.cpp, OTP-29.1.1.
 
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
-use arinsal_x64::enc::{CondCode, Xmm, dword_ptr, qword_ptr, xmmword_ptr};
+use arinsal_x64::enc::{CondCode, Gp, Xmm, dword_ptr, qword_ptr, xmmword_ptr};
 
 use super::beam_asm::register::{
     ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG3, ARG4, ARG5, C_P, E, HTOP, RET,
@@ -448,6 +448,96 @@ impl BeamModuleAssembler {
             ArgVal::xreg(index).r#as(),
             deallocate,
         )
+    }
+
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `i_call_fun2_linear Tag Arity Func
+    /// Slot`, a threading site. The code is exactly `i_call_fun2`; its return address and the
+    /// Y slot of its fun go to the module's site list, which the loader writes into the
+    /// module's site table (`BeamCodeHeader.linear_sites`), as it writes the line table.
+    pub fn emit_i_call_fun2_linear(
+        &mut self,
+        tag: ArgVal,
+        arity: ArgWord,
+        func: ArgRegister,
+        slot: ArgWord,
+    ) {
+        self.emit_i_call_fun2(tag, arity, func);
+        self.linear_site(slot);
+    }
+
+    /// Beyond erts: `i_call_fun_linear Arity Slot`, a threading site that is exactly
+    /// `i_call_fun Arity`; see [`Self::emit_i_call_fun2_linear`].
+    pub fn emit_i_call_fun_linear(&mut self, arity: ArgWord, slot: ArgWord) {
+        self.emit_i_call_fun(arity);
+        self.linear_site(slot);
+    }
+
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `i_call_fun2_entry Tag Arity Func
+    /// Slot Entry`, an entry site. The code is exactly `i_call_fun2`; its return address and
+    /// the Y slot of its fun go to the site table when entry site `Entry` of the module hands
+    /// the fun's result on to a linear loop, which the loader knows at the end of the module.
+    pub fn emit_i_call_fun2_entry(
+        &mut self,
+        tag: ArgVal,
+        arity: ArgWord,
+        func: ArgRegister,
+        slot: ArgWord,
+        entry: ArgWord,
+    ) {
+        self.emit_i_call_fun2(tag, arity, func);
+        self.entry_site(slot, entry);
+    }
+
+    /// Beyond erts: `i_call_fun_entry Arity Slot Entry`, an entry site that is exactly
+    /// `i_call_fun Arity`; see [`Self::emit_i_call_fun2_entry`].
+    pub fn emit_i_call_fun_entry(&mut self, arity: ArgWord, slot: ArgWord, entry: ArgWord) {
+        self.emit_i_call_fun(arity);
+        self.entry_site(slot, entry);
+    }
+
+    /// Records the return address of the call just emitted as entry site `entry` of the
+    /// module, whose fun is in Y slot `slot`. The listing numbers it (`# entry site N`) for
+    /// the trailer [`Self::confirm_entry_sites`] writes.
+    fn entry_site(&mut self, slot: ArgWord, entry: ArgWord) {
+        let ret = self.asm.new_label();
+        self.asm.bind(ret);
+        let slot = u16::try_from(slot.get()).expect("a Y slot index");
+        let entry = u32::try_from(entry.get()).expect("an entry site number");
+        if self.asm.a.has_logger() {
+            self.asm.a.comment(&format!("entry site {entry}"));
+        }
+        self.entry_sites.push((ret, slot, entry));
+    }
+
+    /// Records the return address of the call just emitted as a threading site whose fun is
+    /// in Y slot `slot`.
+    fn linear_site(&mut self, slot: ArgWord) {
+        let ret = self.asm.new_label();
+        self.asm.bind(ret);
+        let slot = u16::try_from(slot.get()).expect("a Y slot index");
+        self.linear_sites.push((ret, slot));
+    }
+
+    /// Where the running function's return address is with `frame` Y slots: above them
+    /// under `RA`, above the frame pointer under `FP_RA`; the caller's `y(0)` is the word
+    /// after it.
+    fn linear_return_address(frame: u32) -> (Gp, i32) {
+        use super::beam_asm::{FrameLayout, erts_frame_layout, register::FRAME_POINTER};
+        if erts_frame_layout() == FrameLayout::FpRa {
+            (FRAME_POINTER, 8)
+        } else {
+            (E, (frame * 8) as i32)
+        }
+    }
+
+    /// Beyond erts: the entry of a token-checked update of a linear fun, after its operands
+    /// are loaded: the return address of the fun's activation into ARG1, for the token test
+    /// its fragment call enters (`linear_update_map_*`, `linear_call_maps_*`). The token word
+    /// holds the token block, or the return address of a linear fun whose caller check
+    /// failed, until the next clear: an activation it denies takes the stock update.
+    pub(crate) fn linear_update_entry(&mut self, frame: u32) {
+        let (base, at) = Self::linear_return_address(frame);
+        self.asm.emit(|e| e.mov_rm(ARG1, qword_ptr(base, at)));
     }
 
     /// `i_lambda_error`: this pseudo-instruction is never executed.

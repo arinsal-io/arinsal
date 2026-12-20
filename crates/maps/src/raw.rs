@@ -956,6 +956,47 @@ pub(crate) fn flatmap_put<H: HeapAlloc + ?Sized>(
         heap.hrelease(shp.wrapping_add(first), shp);
         return put_grow_to_hashmap(map, n, key, value, heap);
     }
+    flatmap_put_grow(n, ks, vs, key, shp, value, heap)
+}
+
+/// `erts_maps_put` with a key the flatmap is known not to hold (`1 <= n` keys): what
+/// `erts_maps_put` does after its key search missed, for a caller that has already searched.
+// Port of erts/emulator/beam/erl_map.c:2163-2222 (erts_maps_put, "the map will grow"),
+// OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn flatmap_put_absent<H: HeapAlloc + ?Sized>(
+    map: Term,
+    key: Term,
+    value: Term,
+    heap: &mut H,
+) -> Term {
+    let n = map_size(map);
+    if n >= LIMIT {
+        return put_grow_to_hashmap(map, n, key, value, heap);
+    }
+    let (keys, values) = flatmap_on_heap(map, heap).terms();
+    let ks = keys.as_ptr().cast();
+    let vs = values.as_ptr().cast();
+    // The allocation `erts_maps_put` makes for the values before its search.
+    let shp = heap.alloc_halloc(FLATMAP_HEADER_WORDS + n);
+    flatmap_put_grow(n, ks, vs, key, shp, value, heap)
+}
+
+/// The tail of `erts_maps_put` for a flatmap of `n < MAP_SMALL_MAP_LIMIT` keys that gains
+/// `key`: the first allocation (`shp`, `MAP_HEADER_FLATMAP_SZ + n` words) becomes the new key
+/// tuple, and the pairs are copied in key order into it and a new flatmap.
+// Port of erts/emulator/beam/erl_map.c:2171-2222 (erts_maps_put), OTP-29.1.1.
+#[inline(always)]
+fn flatmap_put_grow<H: HeapAlloc + ?Sized>(
+    n: usize,
+    ks: *const u64,
+    vs: *const u64,
+    key: Term,
+    shp: *mut u64,
+    value: Term,
+    heap: &mut H,
+) -> Term {
+    let raw_key = key.tagged_word();
     // Still a small map: the new key tuple reuses the first allocation.
     // SAFETY: shp is still reserved and holds the arity plus n + 1 keys.
     unsafe { shp.write(((n + 1) as u64) << 6) };
@@ -1050,25 +1091,27 @@ pub fn update<H: HeapAlloc + ?Sized>(
     value: Term,
     heap: &mut H,
 ) -> MapResult<Term> {
-    if crate::checked_header(map)?.map_kind() != 0 {
-        let updated = hashmap_insert(map, key, value, true, heap);
-        return (!updated.is_non_value())
-            .then_some(updated)
-            .ok_or(MapError::Badkey(key));
-    }
-    flatmap_update(map, key, value, heap)
+    update_with_freshness(map, key, value, heap).map(|(result, _)| result)
 }
 
-/// The flatmap branch of `erts_maps_update`.
+/// Exact update with the result's allocation status for the map token. `None` means
+/// the source was returned, `Some(true)` a fresh flatmap and `Some(false)` a fresh HAMT.
 // Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn flatmap_update<H: HeapAlloc + ?Sized>(
+pub fn update_with_freshness<H: HeapAlloc + ?Sized>(
     map: Term,
     key: Term,
     value: Term,
     heap: &mut H,
-) -> MapResult<Term> {
-    // SAFETY: the caller checked that the term is a live flatmap.
+) -> MapResult<(Term, Option<bool>)> {
+    if !map.is_flatmap() {
+        crate::checked_header(map)?;
+        let updated = hashmap_insert(map, key, value, true, heap);
+        return (!updated.is_non_value())
+            .then_some((updated, (updated != map).then_some(false)))
+            .ok_or(MapError::Badkey(key));
+    }
+    // SAFETY: the checked header selected the live flatmap branch.
     let mp = unsafe { map.raw_ptr() };
     let n = usize::try_from(read_word(mp, 1)).unwrap();
     if n == 0 {
@@ -1112,7 +1155,7 @@ pub(crate) fn flatmap_update<H: HeapAlloc + ?Sized>(
     }
     if read_word(vs, 0) == value.tagged_word() {
         heap.hrelease(start.wrapping_add(need), start);
-        return Ok(map);
+        return Ok((map, None));
     }
     // SAFETY: the key was found, so hp points to its reserved value slot.
     unsafe { hp.write(value.tagged_word()) };
@@ -1121,7 +1164,7 @@ pub(crate) fn flatmap_update<H: HeapAlloc + ?Sized>(
         // SAFETY: both disjoint arrays have n - i values after the replaced slot.
         unsafe { std::ptr::copy_nonoverlapping(vs.wrapping_add(1), hp.wrapping_add(1), n - i) };
     }
-    Ok(boxed(start))
+    Ok((boxed(start), Some(true)))
 }
 
 /// Returns the address of a value in a live flatmap or HAMT.

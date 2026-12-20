@@ -25,12 +25,13 @@ fn digest(spellings: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     format!("{hash:016x}")
 }
 
-/// The digest of a listing's instructions, an owned map update (`common::beyond_erts`) counted
-/// as the stock instruction erts loads in its place.
+/// The digest of a listing's instructions, each instruction beyond erts
+/// (`common::beyond_erts`) counted as the stock instruction erts loads in its place, or left
+/// out where erts loads none.
 fn listing_digest(ops: &[ListedOp]) -> String {
-    digest(ops.iter().map(|op| {
-        let (name, suffix) = crate::common::beyond_erts::stock(&op.name, &op.suffix);
-        spelling(name, suffix)
+    digest(ops.iter().filter_map(|op| {
+        let (name, suffix) = crate::common::beyond_erts::stock(&op.name, &op.suffix)?;
+        Some(spelling(name, suffix))
     }))
 }
 

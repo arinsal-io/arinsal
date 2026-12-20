@@ -57,6 +57,12 @@ pub enum GlobalLabels {
     BsInitBitsShared,
     /// `call_bif_shared`.
     CallBifShared,
+    /// Beyond erts: `linear_call_maps_update`, the token test of a linear fun's
+    /// `maps:update/3`, which falls into `linear_call_maps_put`.
+    LinearCallMapsUpdate,
+    /// Beyond erts: `linear_call_maps_put`, the token test of a linear fun's `maps:put/3`,
+    /// which falls into `call_light_bif_shared`.
+    LinearCallMapsPut,
     /// `call_light_bif_shared`.
     CallLightBifShared,
     /// `call_nif_early`.
@@ -207,14 +213,25 @@ pub enum GlobalLabels {
     UnaryMinusGuardShared,
     /// `unloaded_fun`.
     UnloadedFun,
+    /// Beyond erts: `linear_update_map_assoc`, the token test of a linear fun's update, which
+    /// falls into the fragment after it (`map_ownership`).
+    LinearUpdateMapAssoc,
     /// `update_map_assoc_shared`.
     UpdateMapAssocShared,
+    /// Beyond erts: `linear_update_map_exact_guard`, see [`Self::LinearUpdateMapAssoc`].
+    LinearUpdateMapExactGuard,
     /// `update_map_exact_guard_shared`.
     UpdateMapExactGuardShared,
+    /// Beyond erts: `linear_update_map_exact_body`, see [`Self::LinearUpdateMapAssoc`].
+    LinearUpdateMapExactBody,
     /// `update_map_exact_body_shared`.
     UpdateMapExactBodyShared,
+    /// Beyond erts: `linear_update_map_single_assoc`, see [`Self::LinearUpdateMapAssoc`].
+    LinearUpdateMapSingleAssoc,
     /// `update_map_single_assoc_shared`.
     UpdateMapSingleAssocShared,
+    /// Beyond erts: `linear_update_map_single_exact_body`, see [`Self::LinearUpdateMapAssoc`].
+    LinearUpdateMapSingleExactBody,
     /// `update_map_single_exact_body_shared`.
     UpdateMapSingleExactBodyShared,
     /// Beyond erts: `update_map_single_assoc_owned_shared`, the in-place variant (`map_ownership`).
@@ -227,6 +244,26 @@ pub enum GlobalLabels {
     UpdateMapExactGuardOwnedShared,
     /// Beyond erts: `update_map_exact_body_owned_shared`, the in-place variant (`map_ownership`).
     UpdateMapExactBodyOwnedShared,
+    /// Beyond erts: `update_map_single_assoc_linear_shared`, a linear fun's update that its
+    /// token test did not refuse (`map_ownership`).
+    UpdateMapSingleAssocLinearShared,
+    /// Beyond erts: `update_map_single_exact_body_linear_shared`, see
+    /// [`Self::UpdateMapSingleAssocLinearShared`].
+    UpdateMapSingleExactBodyLinearShared,
+    /// Beyond erts: `update_map_assoc_linear_shared`, see
+    /// [`Self::UpdateMapSingleAssocLinearShared`].
+    UpdateMapAssocLinearShared,
+    /// Beyond erts: `update_map_exact_guard_linear_shared`, see
+    /// [`Self::UpdateMapSingleAssocLinearShared`].
+    UpdateMapExactGuardLinearShared,
+    /// Beyond erts: `update_map_exact_body_linear_shared`, see
+    /// [`Self::UpdateMapSingleAssocLinearShared`].
+    UpdateMapExactBodyLinearShared,
+    /// Beyond erts: `call_maps_put_linear_shared`, a linear fun's `maps:put/3` that its token
+    /// test did not refuse.
+    CallMapsPutLinearShared,
+    /// Beyond erts: `call_maps_update_linear_shared`, see [`Self::CallMapsPutLinearShared`].
+    CallMapsUpdateLinearShared,
     /// `context_switch`.
     ContextSwitch,
     /// `context_switch_simplified`.
@@ -238,10 +275,10 @@ pub enum GlobalLabels {
 }
 
 /// Number of global fragments (`emitPtrs.size()`).
-pub const GLOBAL_FRAGMENT_COUNT: usize = 98;
+pub const GLOBAL_FRAGMENT_COUNT: usize = 112;
 
 /// Every label, in enum order.
-pub const GLOBAL_LABELS: [GlobalLabels; 102] = [
+pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
     GlobalLabels::ApplyFunShared,
     GlobalLabels::ArithCompareShared,
     GlobalLabels::ArithEqShared,
@@ -255,6 +292,8 @@ pub const GLOBAL_LABELS: [GlobalLabels; 102] = [
     GlobalLabels::BsGetUtf8ShortShared,
     GlobalLabels::BsInitBitsShared,
     GlobalLabels::CallBifShared,
+    GlobalLabels::LinearCallMapsUpdate,
+    GlobalLabels::LinearCallMapsPut,
     GlobalLabels::CallLightBifShared,
     GlobalLabels::CallNifEarly,
     GlobalLabels::CallNifShared,
@@ -330,16 +369,28 @@ pub const GLOBAL_LABELS: [GlobalLabels; 102] = [
     GlobalLabels::UnaryMinusBodyShared,
     GlobalLabels::UnaryMinusGuardShared,
     GlobalLabels::UnloadedFun,
+    GlobalLabels::LinearUpdateMapAssoc,
     GlobalLabels::UpdateMapAssocShared,
+    GlobalLabels::LinearUpdateMapExactGuard,
     GlobalLabels::UpdateMapExactGuardShared,
+    GlobalLabels::LinearUpdateMapExactBody,
     GlobalLabels::UpdateMapExactBodyShared,
+    GlobalLabels::LinearUpdateMapSingleAssoc,
     GlobalLabels::UpdateMapSingleAssocShared,
+    GlobalLabels::LinearUpdateMapSingleExactBody,
     GlobalLabels::UpdateMapSingleExactBodyShared,
     GlobalLabels::UpdateMapSingleAssocOwnedShared,
     GlobalLabels::UpdateMapSingleExactBodyOwnedShared,
     GlobalLabels::UpdateMapAssocOwnedShared,
     GlobalLabels::UpdateMapExactGuardOwnedShared,
     GlobalLabels::UpdateMapExactBodyOwnedShared,
+    GlobalLabels::UpdateMapSingleAssocLinearShared,
+    GlobalLabels::UpdateMapSingleExactBodyLinearShared,
+    GlobalLabels::UpdateMapAssocLinearShared,
+    GlobalLabels::UpdateMapExactGuardLinearShared,
+    GlobalLabels::UpdateMapExactBodyLinearShared,
+    GlobalLabels::CallMapsPutLinearShared,
+    GlobalLabels::CallMapsUpdateLinearShared,
     GlobalLabels::ContextSwitch,
     GlobalLabels::ContextSwitchSimplified,
     GlobalLabels::DoSchedule,
@@ -348,7 +399,7 @@ pub const GLOBAL_LABELS: [GlobalLabels; 102] = [
 
 /// erts `BeamGlobalAssembler::labelNames`, indexed by [`GlobalLabels`].
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (decl_label_names), OTP-29.1.1.
-pub const LABEL_NAMES: [&str; 102] = [
+pub const LABEL_NAMES: [&str; 116] = [
     "apply_fun_shared",
     "arith_compare_shared",
     "arith_eq_shared",
@@ -362,6 +413,8 @@ pub const LABEL_NAMES: [&str; 102] = [
     "bs_get_utf8_short_shared",
     "bs_init_bits_shared",
     "call_bif_shared",
+    "linear_call_maps_update",
+    "linear_call_maps_put",
     "call_light_bif_shared",
     "call_nif_early",
     "call_nif_shared",
@@ -437,16 +490,28 @@ pub const LABEL_NAMES: [&str; 102] = [
     "unary_minus_body_shared",
     "unary_minus_guard_shared",
     "unloaded_fun",
+    "linear_update_map_assoc",
     "update_map_assoc_shared",
+    "linear_update_map_exact_guard",
     "update_map_exact_guard_shared",
+    "linear_update_map_exact_body",
     "update_map_exact_body_shared",
+    "linear_update_map_single_assoc",
     "update_map_single_assoc_shared",
+    "linear_update_map_single_exact_body",
     "update_map_single_exact_body_shared",
     "update_map_single_assoc_owned_shared",
     "update_map_single_exact_body_owned_shared",
     "update_map_assoc_owned_shared",
     "update_map_exact_guard_owned_shared",
     "update_map_exact_body_owned_shared",
+    "update_map_single_assoc_linear_shared",
+    "update_map_single_exact_body_linear_shared",
+    "update_map_assoc_linear_shared",
+    "update_map_exact_guard_linear_shared",
+    "update_map_exact_body_linear_shared",
+    "call_maps_put_linear_shared",
+    "call_maps_update_linear_shared",
     "context_switch",
     "context_switch_simplified",
     "do_schedule",
@@ -633,6 +698,15 @@ impl BeamGlobalAssembler {
             G::UpdateMapAssocOwnedShared => Self::emit_update_map_assoc_owned_shared,
             G::UpdateMapExactGuardOwnedShared => Self::emit_update_map_exact_guard_owned_shared,
             G::UpdateMapExactBodyOwnedShared => Self::emit_update_map_exact_body_owned_shared,
+            G::UpdateMapSingleAssocLinearShared => Self::emit_update_map_single_assoc_linear_shared,
+            G::UpdateMapSingleExactBodyLinearShared => {
+                Self::emit_update_map_single_exact_body_linear_shared
+            }
+            G::UpdateMapAssocLinearShared => Self::emit_update_map_assoc_linear_shared,
+            G::UpdateMapExactGuardLinearShared => Self::emit_update_map_exact_guard_linear_shared,
+            G::UpdateMapExactBodyLinearShared => Self::emit_update_map_exact_body_linear_shared,
+            G::CallMapsPutLinearShared => Self::emit_call_maps_put_linear_shared,
+            G::CallMapsUpdateLinearShared => Self::emit_call_maps_update_linear_shared,
             // Port of erts/emulator/beam/jit/x86/instr_arith.cpp fragment registrations,
             // OTP-29.1.1.
             G::IBandBodyShared => Self::emit_i_band_body_shared,
@@ -677,6 +751,8 @@ impl BeamGlobalAssembler {
         let mut ga = Self::declare_labels(offsets, dump);
         for label in &GLOBAL_LABELS[..GLOBAL_FRAGMENT_COUNT] {
             if let Some(emit) = Self::emit_ptr(*label) {
+                // Beyond erts: the token tests of linear updates that fall into this fragment.
+                ga.emit_linear_tests(*label);
                 ga.asm.align_code(8);
                 ga.asm.bind(ga.label(*label));
                 emit(&mut ga);
@@ -1000,7 +1076,7 @@ mod tests {
         }
         assert_eq!(GlobalLabels::ApplyFunShared.name(), "apply_fun_shared");
         assert_eq!(
-            GlobalLabels::UpdateMapExactBodyOwnedShared as usize,
+            GlobalLabels::CallMapsUpdateLinearShared as usize,
             GLOBAL_FRAGMENT_COUNT - 1
         );
         assert_eq!(GlobalLabels::ContextSwitch as usize, GLOBAL_FRAGMENT_COUNT);
@@ -1008,6 +1084,12 @@ mod tests {
             GlobalLabels::ILineBreakpointCleanup.name(),
             "i_line_breakpoint_cleanup"
         );
+    }
+
+    /// Beyond erts: a linear fun's token test (`linear_*`) or linear fragment
+    /// (`*_linear_shared`).
+    fn beyond_erts_linear(name: &str) -> bool {
+        name.starts_with("linear_") || name.ends_with("_linear_shared")
     }
 
     /// The instruction lines of fragment `name` in the erts dump.
@@ -1093,12 +1175,13 @@ mod tests {
             .lines()
             .filter_map(|l| l.strip_prefix("global::")?.strip_suffix(':'))
             .collect();
-        // Beyond erts: the in-place map update fragments (`map_ownership`) have no erts
-        // counterpart in the table; their code is compared with the fragment they copy below.
+        // Beyond erts: the owned map update fragments, a linear fun's token tests and its
+        // linear fragments (`map_ownership`) have no erts counterpart in the table; the owned
+        // fragments are compared with the fragment they copy below.
         let mut fragments: Vec<&str> = LABEL_NAMES[..GLOBAL_FRAGMENT_COUNT]
             .iter()
             .copied()
-            .filter(|name| !name.ends_with("_owned_shared"))
+            .filter(|name| !beyond_erts_linear(name) && !name.ends_with("_owned_shared"))
             .collect();
         // The internal labels are bound inside process_main, right after its label.
         let main = fragments.iter().position(|n| *n == "process_main").unwrap();
@@ -1196,6 +1279,14 @@ mod tests {
             .collect();
         assert!(ranges.len() >= 21);
         for (label, range) in ranges {
+            if beyond_erts_linear(label.name()) {
+                // The token tests end where the stock fragment they fall into starts, which
+                // `emit_linear_tests` asserts.
+                if !label.name().starts_with("linear_") {
+                    assert_eq!(range.start % 8, 0);
+                }
+                continue;
+            }
             assert_eq!(range.start % 8, 0);
             if label == GlobalLabels::ProcessMain {
                 // Compared piecewise by `process_main_matches_erts_dump`.

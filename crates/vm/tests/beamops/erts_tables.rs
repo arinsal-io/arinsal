@@ -44,7 +44,7 @@ fn beamasm_protos_equal_the_ones_beam_makeops_generates() {
         .collect();
     let actual: Vec<(String, usize, bool)> = arinsal_beamops::BEAMASM_PROTOS
         .iter()
-        .filter(|(name, ..)| !SPECIFIC.iter().any(|(owned, ..)| owned == name))
+        .filter(|(name, ..)| !SPECIFIC.iter().any(|(ours, ..)| ours == name))
         .map(|(name, argc, varargs)| ((*name).to_owned(), *argc, *varargs))
         .collect();
     assert_eq!(actual, expected);
