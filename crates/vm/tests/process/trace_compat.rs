@@ -27,6 +27,7 @@ const SOURCE: &str = r#"
          scheduler_trace_events/0, schedule_in_drops_tracer/0, send_receive_order/0]).
 -export([d1/1, d2/1, id/1]).
 -export([k/1, f/1, g/1, w/1]).
+-export([global_export_frames/0, traced_export/1]).
 -export([trace_control_yields/0]).
 -export([receive_trace_pending/0, local_breakpoint_chain/0]).
 -export([receive_trace_preserves_seq_token/0]).
@@ -174,6 +175,28 @@ global_return() ->
     R2 = run_traced(fun() -> trace_compat_diff:k(1) end, [call, return_to]),
     off(global),
     {R, R2}.
+
+traced_export(return) -> returned;
+traced_export(raise) -> erlang:error(export_error).
+
+global_export_frames() ->
+    MFA = {trace_compat_diff, traced_export, 1},
+    1 = erlang:trace_pattern(MFA, [{'_', [], [{exception_trace}]}], [global]),
+    {Worker, Go} = traced(fun() ->
+        R = trace_compat_diff:traced_export(return),
+        E = try trace_compat_diff:traced_export(raise) catch error:Reason -> Reason end,
+        {R, E}
+    end, [call]),
+    Result = Go(),
+    Events = [list_to_tuple([trace | Payload]) ||
+                 Message <- collect([]), is_tuple(Message),
+                 [trace, Pid | Payload] <- [tuple_to_list(Message)], Pid =:= Worker],
+    1 = erlang:trace_pattern(MFA, false, [global]),
+    [{trace, call, {trace_compat_diff, traced_export, [return]}},
+     {trace, return_from, MFA, returned},
+     {trace, call, {trace_compat_diff, traced_export, [raise]}},
+     {trace, exception_from, MFA, {error, export_error}}] = Events,
+    {Result, Events}.
 
 %% An export with a global breakpoint that tail calls a local function.
 global_tail_call() ->
@@ -762,6 +785,11 @@ fn trace_self_toggle_and_flush_finish_under_send_contention() {
 #[test]
 fn global_return_trace_returns_to_the_caller() {
     check("global_return");
+}
+
+#[test]
+fn global_export_trace_frames_report_the_export_mfa() {
+    check("global_export_frames");
 }
 
 #[test]
