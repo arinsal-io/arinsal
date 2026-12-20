@@ -1465,3 +1465,37 @@ pub(crate) fn adjust_memory_break(psd: &mut Psd, adjustment: i64) {
         pbt = entry.next.as_deref_mut();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn trace_export_breakpoint_keeps_dispatch_address_at_staging() {
+        crate::nif_test_support::erl_init_test_runtime();
+        let atoms = arinsal_term::global_atoms();
+        let module = atoms.intern("trace_export_breakpoint_test").unwrap();
+        let function = atoms.intern("exported").unwrap();
+        let export = crate::export::erts_export_get_or_make_stub(module, function, 0);
+        let code = crate::beam_jit_main::beam_normal_exit().as_ptr().addr();
+        export.set_address(crate::code_ix::erts_active_code_ix(), code);
+        assert!(crate::export::set_export_trace_breakpoint(export));
+
+        let ci = std::ptr::from_ref(&export.info).addr();
+        set_function_break(
+            ci,
+            None,
+            crate::natives::erl_bif_trace::erts_trace_session_0(),
+            None,
+            BPF_GLOBAL_TRACE,
+            BreakOp::Set,
+            None,
+        );
+        assert_eq!(raw::head(ci).unwrap().orig_instr(), code);
+
+        // No scheduler is running, so the disabled active slot can be reclaimed now.
+        raw::consolidate(ci, None, false);
+        raw::erts_free_breakpoints();
+    }
+}
