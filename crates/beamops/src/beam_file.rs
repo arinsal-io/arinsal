@@ -1064,7 +1064,10 @@ pub fn iff_read_chunk<'a>(iff: &IffFile<'a>, id: u32) -> Option<&'a [u8]> {
 /// `beamfile_read`: reads the BEAM file `data` into `beam`. The code and the data-only chunks
 /// stay in `data` ([`DataChunk::slice`] reads them from it). On failure `beam` is freed.
 // Port of erts/emulator/beam/beam_file.c:1587-1838 (beamfile_read), OTP-29.1.1.
-pub fn beamfile_read(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFileReadError> {
+pub fn beamfile_read<'a>(
+    data: &'a [u8],
+    beam: &mut BeamFile,
+) -> Result<BeamFileChunks<'a>, BeamFileReadError> {
     let result = beamfile_read_chunks(data, beam);
     if result.is_err() {
         beamfile_free(beam);
@@ -1072,7 +1075,13 @@ pub fn beamfile_read(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFileRea
     result
 }
 
-fn beamfile_read_chunks(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFileReadError> {
+/// The chunk table gathered by `beamfile_read`; source capture reuses the same file views.
+pub struct BeamFileChunks<'a>([IffChunk<'a>; CHUNK_IDS.len()]);
+
+fn beamfile_read_chunks<'a>(
+    data: &'a [u8],
+    beam: &mut BeamFile,
+) -> Result<BeamFileChunks<'a>, BeamFileReadError> {
     use BeamFileReadError as E;
     beamfile_free(beam);
     *beam = BeamFile::default();
@@ -1094,6 +1103,44 @@ fn beamfile_read_chunks(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFile
         });
     }
     parse_atom_chunk(beam, chunks[UTF8_ATOM_CHUNK]).map_err(|_| E::CorruptAtomTable)?;
+    parse_chunks(beam, &chunks)?;
+    // The module checksum; all parsing is above this section.
+    let mut md5 = ErtsMd5State::new();
+    for chunk in [UTF8_ATOM_CHUNK, CODE_CHUNK, STR_CHUNK, IMP_CHUNK, EXP_CHUNK] {
+        md5.update(chunks[chunk]);
+    }
+    let lambdas = chunks[LAMBDA_CHUNK];
+    if !lambdas.is_empty() {
+        // `OldUniq` is left out: it comes from a broken, endian-dependent hash function.
+        let mut left = lambdas;
+        if left.len() >= 4 {
+            md5.update(&left[..4]);
+            left = &left[4..];
+            while left.len() >= 24 {
+                // Include Function Arity Index NumFree; OldUniq as zero.
+                md5.update(&left[..20]);
+                md5.update(&[0; 4]);
+                left = &left[24..];
+            }
+        }
+        if !left.is_empty() {
+            return Err(E::CorruptLambdaTable);
+        }
+    }
+    for chunk in [LITERAL_CHUNK, META_CHUNK, RECORD_CHUNK, DEBUG_CHUNK] {
+        if !chunks[chunk].is_empty() {
+            md5.update(chunks[chunk]);
+        }
+    }
+    beam.checksum = md5.finish();
+    Ok(BeamFileChunks(chunks))
+}
+
+fn parse_chunks(
+    beam: &mut BeamFile,
+    chunks: &[IffChunk<'_>; CHUNK_IFFS.len()],
+) -> Result<(), BeamFileReadError> {
+    use BeamFileReadError as E;
     if chunks[IMP_CHUNK].is_empty() {
         return Err(E::MissingImportTable);
     }
@@ -1128,34 +1175,151 @@ fn beamfile_read_chunks(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFile
     beam.strings = DataChunk::new(chunks[STR_CHUNK]);
     beam.attributes = DataChunk::new(chunks[ATTR_CHUNK]);
     beam.compile_info = DataChunk::new(chunks[COMPILE_CHUNK]);
-    // The module checksum; all parsing is above this section.
-    let mut md5 = ErtsMd5State::new();
-    for chunk in [UTF8_ATOM_CHUNK, CODE_CHUNK, STR_CHUNK, IMP_CHUNK, EXP_CHUNK] {
-        md5.update(chunks[chunk]);
-    }
-    let lambdas = chunks[LAMBDA_CHUNK];
-    if !lambdas.is_empty() {
-        // `OldUniq` is left out: it comes from a broken, endian-dependent hash function.
-        let mut left = lambdas;
-        if left.len() >= 4 {
-            md5.update(&left[..4]);
-            left = &left[4..];
-            while left.len() >= 24 {
-                // Include Function Arity Index NumFree; OldUniq as zero.
-                md5.update(&left[..20]);
-                md5.update(&[0; 4]);
-                left = &left[24..];
-            }
-        }
-        if !left.is_empty() {
-            return Err(E::CorruptLambdaTable);
-        }
-    }
-    for chunk in [LITERAL_CHUNK, META_CHUNK, RECORD_CHUNK, DEBUG_CHUNK] {
-        if !chunks[chunk].is_empty() {
-            md5.update(chunks[chunk]);
-        }
-    }
-    beam.checksum = md5.finish();
     Ok(())
+}
+
+/// The chunks `beamfile_read` decodes for the loader's front half, except the atom table (its
+/// atoms are kept resolved) and the literal chunk (the installed area supplies its values).
+/// `Line` and `Recs` stay although the replay emits no line or
+/// record code: their decoders add the dynamic literals (file names, record definitions)
+/// whose indices the code's literal operands follow.
+const REPLAY_CHUNKS: [usize; 9] = [
+    CODE_CHUNK,
+    STR_CHUNK,
+    IMP_CHUNK,
+    EXP_CHUNK,
+    LAMBDA_CHUNK,
+    LINE_CHUNK,
+    TYPE_CHUNK,
+    DEBUG_CHUNK,
+    RECORD_CHUNK,
+];
+
+/// Loader input saved for an optimizing-tier replay.
+pub struct BeamReplaySource {
+    /// Chunks concatenated in replay order.
+    pub chunks: Box<[u8]>,
+    /// End offset of each of the retained chunks.
+    pub chunk_ends: [u32; REPLAY_CHUNKS.len()],
+    /// Global atom indices in file order.
+    pub atoms: Box<[u32]>,
+    /// Installed terms in static, then dynamic, literal order.
+    pub literals: Box<[Term]>,
+    /// Number of static literals.
+    pub static_literals: u32,
+    /// Start and end of the literal area containing those terms.
+    pub literal_area: (usize, usize),
+}
+
+impl BeamReplaySource {
+    /// Bytes in the source's backing allocations.
+    pub fn retained_bytes(&self) -> usize {
+        self.chunks.len()
+            + std::mem::size_of_val(&*self.atoms)
+            + std::mem::size_of_val(&*self.literals)
+    }
+}
+
+/// A literal's placement after `beamfile_move_literals` has laid out the module's literal area
+/// in index order.
+// Port of erts/emulator/beam/beam_file.c (beamfile_move_literals), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleLiteral {
+    /// An immediate or a shared literal outside the module's area.
+    Fixed(u64),
+    /// Byte offset from the area's start, including the term's tag.
+    Area(usize),
+}
+
+impl ModuleLiteral {
+    /// The term in the area's copy at `area_start`.
+    pub fn term(self, area_start: usize) -> u64 {
+        match self {
+            Self::Fixed(word) => word,
+            Self::Area(offset) => (area_start + offset) as u64,
+        }
+    }
+}
+
+/// Keeps the loader's inputs for the optimizing tier's replay: a copy of the chunks it reads,
+/// the global index of each file atom and the installed literal words. Runs after
+/// `beam_load_finish_emit` has moved the literals into the module's literal area.
+pub fn capture_tier2_source(
+    beam: &BeamFile,
+    chunks: &BeamFileChunks<'_>,
+    literal_area: (usize, usize),
+) -> BeamReplaySource {
+    let chunks = &chunks.0;
+    let mut chunk_ends = [0; REPLAY_CHUNKS.len()];
+    let mut size = 0;
+    for (end, index) in chunk_ends.iter_mut().zip(REPLAY_CHUNKS) {
+        size += chunks[index].len();
+        *end = size as u32;
+    }
+    let mut bytes = Vec::with_capacity(size);
+    for index in REPLAY_CHUNKS {
+        bytes.extend_from_slice(chunks[index]);
+    }
+    let atoms = beam.atoms.entries()[1..]
+        .iter()
+        .map(|term| term.as_atom().expect("file atom").0)
+        .collect();
+    let statics = beam.static_literals.entries();
+    let dynamics = beam.dynamic_literals.entries();
+    let literals = statics
+        .iter()
+        .chain(dynamics)
+        .map(|entry| entry.value)
+        .collect();
+    BeamReplaySource {
+        chunks: bytes.into_boxed_slice(),
+        chunk_ends,
+        atoms,
+        literals,
+        static_literals: statics.len() as u32,
+        literal_area,
+    }
+}
+
+/// `beamfile_read` of a retained source: the same chunk decoders over the retained chunks,
+/// with the file atoms resolved as the load resolved them. Returns the installed place of
+/// every static and dynamic literal. The caller pins the installed literal area during replay.
+pub fn beamfile_read_tier2(
+    beam: &mut BeamFile,
+    source: &BeamReplaySource,
+) -> Result<Vec<(i64, ModuleLiteral)>, BeamFileReadError> {
+    let mut chunks = [&[][..]; CHUNK_IFFS.len()];
+    let mut start = 0;
+    for (&end, index) in source.chunk_ends.iter().zip(REPLAY_CHUNKS) {
+        chunks[index] = &source.chunks[start..end as usize];
+        start = end as usize;
+    }
+    parse_code_chunk(beam, chunks[CODE_CHUNK]).map_err(|_| BeamFileReadError::CorruptCodeChunk)?;
+    beam.atoms.alloc(source.atoms.len() + 1, Term::NON_VALUE);
+    for (slot, &atom) in beam.atoms.entries_mut()[1..].iter_mut().zip(&source.atoms) {
+        *slot = Term::atom(Atom(atom));
+    }
+    beam.module = beam.atoms.entries()[1];
+    let (statics, dynamics) = source.literals.split_at(source.static_literals as usize);
+    beam.borrow_literals(statics, &[]);
+    parse_chunks(beam, &chunks)?;
+
+    let (area_start, area_end) = source.literal_area;
+    let place = |&term: &Term| {
+        let word = term.word();
+        if !term.is_immed() && (area_start..area_end).contains(&(word as usize & !7)) {
+            ModuleLiteral::Area(word as usize - area_start)
+        } else {
+            ModuleLiteral::Fixed(word)
+        }
+    };
+    let statics = statics
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (i as i64, place(w)));
+    let dynamics = dynamics
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (!(i as i64), place(w)));
+    Ok(statics.chain(dynamics).collect())
 }

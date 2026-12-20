@@ -277,6 +277,51 @@ impl crate::module::ModuleInstance {
         }
     }
 
+    /// Beyond erts: links the tier-2 region at `region_entry` to the function whose
+    /// `ErtsCodeInfo` is at `ci`, which has no flag: sets `ERTS_ASM_BP_FLAG_TIER2` and replaces
+    /// the trampoline branch `b .next` with `b region` in one aligned 4-byte store, where
+    /// `erts_asm_bp_enable` stores `b .enabled`. The caller holds the code modification
+    /// permission, kept the erts word ([`Self::erts_asm_bp_prologue`]) for
+    /// [`Self::erts_asm_bp_unlink_region`], and published the region's bytes and PC span
+    /// behind a code barrier.
+    // Port of erts/emulator/beam/jit/beam_asm.h:185-242 (erts_asm_bp_enable,
+    // erts_asm_bp_set_flag), OTP-29.1.1.
+    pub(crate) fn erts_asm_bp_link_region(&self, ci: usize, region_entry: usize) {
+        let branch = ci + TRAMPOLINE_BRANCH_OFFSET;
+        debug_assert_eq!(self.erts_asm_bp_get_flags(ci), 0);
+        debug_assert_eq!(self.erts_asm_bp_prologue(ci), u64::from(BP_BRANCH_DISABLED));
+        let linked = arinsal_beamasm::tier2_exit::tier2_linked_prologue(branch, region_entry)
+            .expect("region placed in its module's window");
+        self.write_code(
+            ci + BREAKPOINT_FLAG_OFFSET,
+            &[arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_TIER2],
+        );
+        self.write_code(branch, &linked.to_le_bytes());
+    }
+
+    /// The trampoline branch word of the function whose `ErtsCodeInfo` is at `ci`.
+    pub(crate) fn erts_asm_bp_prologue(&self, ci: usize) -> u64 {
+        let mut word = [0u8; 4];
+        super::raw::read_code(ci + TRAMPOLINE_BRANCH_OFFSET, &mut word);
+        u64::from(u32::from_le_bytes(word))
+    }
+
+    /// Beyond erts: undoes [`Self::erts_asm_bp_link_region`], storing the erts branch word
+    /// back in one aligned 4-byte store, then clearing `ERTS_ASM_BP_FLAG_TIER2`. A core that
+    /// fetched the linked word still enters the region, which stays allocated until thread
+    /// progress; any other runs the baseline body.
+    // Port of erts/emulator/beam/jit/beam_asm.h:199-262 (erts_asm_bp_disable,
+    // erts_asm_bp_unset_flag), OTP-29.1.1.
+    pub(crate) fn erts_asm_bp_unlink_region(&self, ci: usize, prologue: u64) {
+        debug_assert_eq!(
+            self.erts_asm_bp_get_flags(ci),
+            arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_TIER2
+        );
+        let word = u32::try_from(prologue).expect("a 4-byte branch word");
+        self.write_code(ci + TRAMPOLINE_BRANCH_OFFSET, &word.to_le_bytes());
+        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[0]);
+    }
+
     /// Copies `call_nif` code over the function whose `ErtsCodeInfo` is at `ci`, from
     /// `prologue` bytes into its code on.
     // Port of erts/emulator/beam/erl_nif.c:5149-5160 (load_nif_1st_finisher: sys_memcpy behind
@@ -367,34 +412,6 @@ impl crate::module::ModuleInstance {
         );
         true
     }
-}
-
-/// Loads `beam` with the arm module assembler: `beam_load_prepare_emit` and `load_code` with
-/// `stp->ba`, then `beam_load_finish_emit` (`beamasm_codegen`, the literal and string patches,
-/// the code header's tables). The rest of the patches wait for `beam_load_finalize_code`
-/// ([`ModuleInstance::install`](crate::module::ModuleInstance::install)).
-// Port of erts/emulator/beam/beam_load.c (erts_prepare_loading, load_code) and
-// erts/emulator/beam/jit/asm_load.c:947-1132 (beam_load_finish_emit), OTP-29.1.1.
-pub(crate) fn compile(
-    state: &mut arinsal_beamops::LoaderState,
-    input: &[u8],
-    line_breakpoints: bool,
-) -> Result<(), arinsal_beamops::LoadCodeError> {
-    let ga = bga();
-    let module_name = global_atoms().text(state.beam.module_atom());
-    // Port of erts/emulator/beam/jit/asm_load.c:50-53 (beam_load_prepare_emit:
-    // `erts_jit_asm_dump` names the listing `<module>.asm`), OTP-29.1.1.
-    let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);
-    let asm_path = asm_dump.then(|| format!("{module_name}.asm"));
-    arinsal_beamjit::beam_load_prepare_emit(
-        ga,
-        state,
-        asm_path.as_deref(),
-        line_breakpoints,
-        crate::erl_init::erts_coverage_mode(),
-    )?;
-    arinsal_beamjit::load_code(state, input)?;
-    super::beam_load_finish_emit(state, input)
 }
 
 fn raw_word(term: Term) -> u64 {

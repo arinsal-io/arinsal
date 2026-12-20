@@ -9,7 +9,6 @@ mod atom_cache;
 mod beam_catches;
 mod beam_jit_common;
 mod beam_jit_main;
-#[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub use beam_jit_main::erts_bga;
 mod beamasm_integration;

@@ -395,6 +395,167 @@ fn uint_words(value: u64) -> usize {
     2 * usize::from(value > arinsal_term::MAX_SMALL as u64)
 }
 
+/// Beyond erts: `erts_debug:get_internal_state(tier2)`, the optimizing tier's counters:
+/// `[{sampled, N}, ..., {compiled, N}, {installed, N}, {unlinks, [{Cause, N}]}]`.
+/// Uses the `erts_bld_*` counter builders from erl_bif_info.c.
+fn tier2_internal_state(p: &mut crate::CP<'_>) -> Term {
+    use arinsal_tier2_rt::UNLINK_CAUSES;
+    let c = crate::beamasm_integration::tier2::erts_tier2().counters();
+    let scalars = [
+        ("sampled", c.sampled),
+        ("hot", c.hot),
+        ("images", c.images),
+        ("image_bytes", c.image_bytes),
+        ("compile_pending", c.compile_pending),
+        ("compiled", c.compiled),
+        ("excluded", c.excluded),
+        ("installed", c.installed),
+    ];
+    let lists: [(&str, &[&str], &[u64]); 1] = [("unlinks", &UNLINK_CAUSES, &c.unlinks)];
+    // A `{Name, N}` cell costs a cons, a 2-tuple and the integer.
+    let cell = |n: u64| 2 + 3 + uint_words(n);
+    let sz = scalars.iter().map(|&(_, n)| cell(n)).sum::<usize>()
+        + lists
+            .iter()
+            .map(|(_, _, values)| 2 + 3 + values.iter().map(|&n| cell(n)).sum::<usize>())
+            .sum::<usize>();
+    let mut hp = HeapReservation::new(p.heap_mut(), sz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for &(name, names, values) in lists.iter().rev() {
+        let mut items = Term::NIL;
+        for (&item, &n) in names.iter().zip(values).rev() {
+            let n = builder.int_from_u64(n);
+            let cell = builder.tuple2(crate::atom_cache::put(item), n);
+            items = builder.cons(cell, items);
+        }
+        let cell = builder.tuple2(crate::atom_cache::put(name), items);
+        res = builder.cons(cell, res);
+    }
+    for &(name, n) in scalars.iter().rev() {
+        let n = builder.int_from_u64(n);
+        let cell = builder.tuple2(crate::atom_cache::put(name), n);
+        res = builder.cons(cell, res);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
+}
+
+/// Beyond erts: `erts_debug:get_internal_state({tier2_image, Module})`, the function-image
+/// replay of the current instance of `Module` compared with its installed code:
+/// `{Functions, Instructions, ReplayNanoseconds}`, `none` without a current instance that
+/// kept an image source, or `{mismatch, Text}`.
+fn tier2_image_state(p: &mut crate::CP<'_>, module: arinsal_term::Atom) -> Term {
+    match crate::beamasm_integration::tier2::erts_tier2_check_image(module) {
+        Ok((functions, ops, nanos)) => {
+            let (functions, ops) = (functions as u64, ops as u64);
+            let sz = 4 + uint_words(functions) + uint_words(ops) + uint_words(nanos);
+            let mut hp = HeapReservation::new(p.heap_mut(), sz);
+            let mut builder = TermBuilder::new(&mut hp);
+            let functions = builder.int_from_u64(functions);
+            let ops = builder.int_from_u64(ops);
+            let nanos = builder.int_from_u64(nanos);
+            let res = builder.tuple3(functions, ops, nanos);
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            res
+        }
+        Err(None) => Term::atom(atoms::NONE),
+        Err(Some(text)) => {
+            let mut hp = HeapReservation::new(p.heap_mut(), 3 + 2 * text.len());
+            let mut builder = TermBuilder::new(&mut hp);
+            let mut list = Term::NIL;
+            for byte in text.bytes().rev() {
+                list = builder.cons(Term::make_small(i64::from(byte)), list);
+            }
+            let res = builder.tuple2(crate::atom_cache::put("mismatch"), list);
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            res
+        }
+    }
+}
+
+/// Beyond erts: `erts_debug:get_internal_state(tier2_regions)`, live region memory, table
+/// stats, IR-skip counts and unlink counters by cause:
+/// `{Allocations, Bytes, TableLen, RetiredLen, [{Reason, Count}, ...],
+/// [{purge, N}, {breakpoint, N}, {nif, N}, {exit_storm, N}]}`.
+fn tier2_regions_state(p: &mut crate::CP<'_>) -> Term {
+    use arinsal_tier2_rt::{SKIP_REASONS, UNLINK_CAUSES};
+    let (allocs, bytes, table_len, retired_len, skips) =
+        crate::beamasm_integration::tier2::erts_tier2_region_stats();
+    let unlinks = crate::beamasm_integration::tier2::erts_tier2()
+        .counters()
+        .unlinks;
+    let (table_len, retired_len) = (table_len as u64, retired_len as u64);
+    let cell = |n: u64| 2 + 3 + uint_words(n);
+    let sz = 7
+        + uint_words(allocs)
+        + uint_words(bytes)
+        + uint_words(table_len)
+        + uint_words(retired_len)
+        + skips.iter().map(|&n| cell(n)).sum::<usize>()
+        + unlinks.iter().map(|&n| cell(n)).sum::<usize>();
+    let mut hp = HeapReservation::new(p.heap_mut(), sz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let a = builder.int_from_u64(allocs);
+    let b = builder.int_from_u64(bytes);
+    let t = builder.int_from_u64(table_len);
+    let r = builder.int_from_u64(retired_len);
+    let mut skip_list = Term::NIL;
+    for (name, &count) in SKIP_REASONS.iter().zip(skips.iter()).rev() {
+        let count_term = builder.int_from_u64(count);
+        let pair = builder.tuple2(crate::atom_cache::put(name), count_term);
+        skip_list = builder.cons(pair, skip_list);
+    }
+    let mut unlink_list = Term::NIL;
+    for (&name, &n) in UNLINK_CAUSES.iter().zip(&unlinks).rev() {
+        let n = builder.int_from_u64(n);
+        let pair = builder.tuple2(crate::atom_cache::put(name), n);
+        unlink_list = builder.cons(pair, unlink_list);
+    }
+    let res = builder.tuple(&[a, b, t, r, skip_list, unlink_list]);
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
+}
+
+/// Beyond erts: `erts_debug:get_internal_state({tier2_install, M, F, A})`: `M:F/A` becomes hot
+/// now and its compile is queued for the compiler thread, which installs its region if the
+/// install rule admits it (`erts_tier2_request_mfa`): `true`, or `false` when nothing was
+/// queued. `tier2_idle` waits for the install.
+fn tier2_install_state(
+    p: &mut crate::CP<'_>,
+    module: arinsal_term::Atom,
+    function: arinsal_term::Atom,
+    arity_term: Term,
+) -> Term {
+    let Some(arity) =
+        arinsal_arith::big::term_to_uint(arity_term).and_then(|v| usize::try_from(v).ok())
+    else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let queued = crate::beamasm_integration::tier2::erts_tier2_request_mfa(module, function, arity);
+    Term::atom(if queued { atoms::TRUE } else { atoms::FALSE })
+}
+
+/// Beyond erts: `erts_debug:get_internal_state({tier2_installed, M, F, A})`, checks both the
+/// region table and the function's `ERTS_ASM_BP_FLAG_TIER2`.
+fn tier2_installed_state(
+    p: &mut crate::CP<'_>,
+    module: arinsal_term::Atom,
+    function: arinsal_term::Atom,
+    arity_term: Term,
+) -> Term {
+    let Some(arity) =
+        arinsal_arith::big::term_to_uint(arity_term).and_then(|v| usize::try_from(v).ok())
+    else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    match crate::beamasm_integration::tier2::erts_tier2_is_installed_mfa(module, function, arity) {
+        Some(true) => Term::atom(atoms::TRUE),
+        Some(false) => Term::atom(atoms::FALSE),
+        None => Term::atom(atoms::NONE),
+    }
+}
+
 fn scheduler_type_atom(kind: SchedulerType) -> Term {
     Term::atom(match kind {
         SchedulerType::Normal => arinsal_term::atoms::NORMAL,
@@ -1292,8 +1453,25 @@ fn gather_cinfo_abort(data: &mut GatherCinfoData) {
 /// Port of erts/emulator/beam/erl_bif_info.c:4591-4928 (`erts_debug_get_internal_state_1`,
 /// tuple selectors), OTP-29.1.1.
 fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
-    let (arity, fields) = crate::natives::raw::tuple_prefix::<3>(selector)?;
+    let (arity, fields) = crate::natives::raw::tuple_prefix::<4>(selector)?;
     let name = arg_name(fields[0])?;
+    if arity == 4 {
+        return match name {
+            "tier2_install" => Some(tier2_install_state(
+                p,
+                fields[1].as_atom()?,
+                fields[2].as_atom()?,
+                fields[3],
+            )),
+            "tier2_installed" => Some(tier2_installed_state(
+                p,
+                fields[1].as_atom()?,
+                fields[2].as_atom()?,
+                fields[3],
+            )),
+            _ => None,
+        };
+    }
     if arity == 3 {
         return match name {
             // Port of erts/emulator/beam/erl_bif_info.c:4920-4922, OTP-29.1.1.
@@ -1329,6 +1507,7 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
     }
     let value = fields[1];
     match name {
+        "tier2_image" => Some(tier2_image_state(p, value.as_atom()?)),
         // Port of erts/emulator/beam/erl_bif_info.c:4842-4852 ({atom, Ix}), OTP-29.1.1.
         "atom" => {
             let Some(index) = arinsal_arith::big::term_to_uint(value)
@@ -1373,6 +1552,29 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             }
             Some(crate::node_tables::references::erts_get_node_and_dist_references(p))
+        }
+        // Beyond erts: `{tier2_resume_point, Pid}`, whether the scheduled-out process `Pid` will
+        // resume in tier-2 region code: `true` or `false`. The MAIN lock is taken as
+        // erl_bif_info.c's `{link_list, Pid}` takes it: erts_pid2proc waits for it.
+        "tier2_resume_point" => {
+            let pid = crate::Pid::from_term(value)?;
+            let Some(remote) = crate::erts_pid2proc(
+                Some(p.proc_ptr()),
+                crate::ERTS_PROC_LOCK_MAIN,
+                pid,
+                crate::ERTS_PROC_LOCK_MAIN,
+            ) else {
+                return Some(Term::atom(atoms::UNDEFINED));
+            };
+            let mut main = crate::MainLock::from_held(remote.native_abi());
+            let pc = crate::CP::new(&remote, &mut main).heap().abi.i.addr();
+            Some(Term::atom(
+                if crate::beam_ranges::erts_tier2_resolve_pc(pc).is_some() {
+                    atoms::TRUE
+                } else {
+                    atoms::FALSE
+                },
+            ))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4602-4608 ({process_status, Pid}), OTP-29.1.1.
         "process_status" => {
@@ -1876,6 +2078,15 @@ pub(crate) fn internal_state_get(p: &mut crate::CP<'_>, selector: Term) -> Term 
             res
         }
         Some("mmap") => Term::atom(atoms::UNDEFINED),
+        Some("tier2") => tier2_internal_state(p),
+        Some("tier2_regions") => tier2_regions_state(p),
+        Some("tier2_idle") => {
+            if crate::beamasm_integration::tier2::erts_tier2_wait_idle(p) {
+                // The serving of the last request resumes the caller.
+                return crate::natives::bif::erts_bif_prep_yield_return(p, Term::atom(atoms::OK));
+            }
+            Term::atom(atoms::OK)
+        }
         // Port of erts/emulator/beam/erl_bif_info.c:4489-4503 (stack_check), OTP-29.1.1.
         Some("stack_check") => {
             use arinsal_alloc::ethr::stack_marker;

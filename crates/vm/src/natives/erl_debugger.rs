@@ -660,7 +660,10 @@ fn stack_frames(p: &mut crate::CP<'_>, pid_term: Term, max_size: Term) -> Term {
         let x = if is_return {
             target.stack_get(sp - 1).unwrap()
         } else {
-            target.heap.abi.i.make_cp()
+            arinsal_term::ErtsCodePtr::from_addr(crate::beam_ranges::erts_tier2_code_pc(
+                target.heap.abi.i.addr(),
+            ))
+            .make_cp()
         };
         if arinsal_term::is_cp(x.word()) {
             let address = arinsal_term::cp_val(x).addr();
@@ -720,7 +723,10 @@ fn peek_stack_frame_slot(
         let x = if is_return {
             target.stack_get(sp - 1).unwrap()
         } else {
-            target.heap.abi.i.make_cp()
+            arinsal_term::ErtsCodePtr::from_addr(crate::beam_ranges::erts_tier2_code_pc(
+                target.heap.abi.i.addr(),
+            ))
+            .make_cp()
         };
         if !arinsal_term::is_cp(x.word()) {
             yreg_count += 1;

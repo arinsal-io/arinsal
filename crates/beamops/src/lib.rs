@@ -13,9 +13,10 @@ mod beam_op;
 #[cfg(any(test, feature = "test-support"))]
 pub mod disasm;
 pub use beam_file::{
-    BeamFileReadError, ERTS_JIT_ASM_DUMP, ERTS_NO_LINE_INFO, IffFile, beamfile_read, iff_init,
-    iff_read_chunk,
+    BeamFileChunks, BeamFileReadError, ERTS_JIT_ASM_DUMP, ERTS_NO_LINE_INFO, IffFile,
+    beamfile_read, iff_init, iff_read_chunk,
 };
+pub use beam_file::{BeamReplaySource, ModuleLiteral, beamfile_read_tier2, capture_tier2_source};
 pub use beam_op::{
     BeamOpArg, MAX_REG, REG_TYPE_SHIFT, TAG_A, TAG_F, TAG_H, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P,
     TAG_Q, TAG_R, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X, TAG_Y, TAG_Z,
@@ -26,16 +27,29 @@ pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
 mod map_ownership;
-pub use load_code::{LoadCode, LoadCodeError, PLEASE_RECOMPILE, TeResult};
+pub use load_code::{LoadCode, LoadCodeError, PLEASE_RECOMPILE, ReadStep, TeResult};
 pub use loader_state::{
     BifTable, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, ErtsActiveExportEntryFn,
-    ErtsSendErrorToLoggerFn, LineInstr, LoaderState, beam_load_purge_aux, bif_table,
+    ErtsSendErrorToLoggerFn, LineInstr, LoaderState, beam_load_purge_aux, bif_id, bif_table,
     erts_active_export_entry,
 };
 pub use map_ownership::LinearModule;
 mod beam_code;
 pub use beam_code::{BeamCodeHeader, BeamDebugItem, BeamDebugTab, CoverageMode};
 mod transform_helpers;
+
+/// The loader's `is_exit_bif` predicate on import `index` of `st`: a BIF that always raises,
+/// whose `call_ext_only`/`call_ext_last` the loader turns into a `call_light_bif` with no
+/// `deallocate; return` after it.
+pub fn is_exit_bif_import(st: &mut LoaderState, index: usize) -> bool {
+    transform_helpers::predicates::is_exit_bif(
+        st,
+        BeamOpArg {
+            ty: beam_op::TAG_U,
+            val: index as u64,
+        },
+    )
+}
 
 #[cfg(test)]
 mod transform_helpers_tests;

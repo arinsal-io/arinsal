@@ -1,0 +1,2319 @@
+//! Lowering of a [`FunctionIr`] into native code via [`arinsal_beamasm::tier2_core`] and
+//! [`arinsal_beamasm::tier2_exit`].
+// Anchors: erts/emulator/beam/jit/x86/instr_common.cpp, instr_select.cpp, instr_arith.cpp;
+// V8 `maglev-ir.cc` (CheckedSmiUntag: a checked value stays known for the dominated graph);
+// V8 `maglev-code-generator.cc` (eager deopt stubs per ReexecPoint).
+
+use super::heap::HeapPlan;
+use super::homes::{
+    HomePlan, ValueLoc, for_each_covered_succ, has_fail_edge, heap_bytes, is_covered_terminator,
+    is_opaque_op, opaque_after_point, reg_to_home,
+};
+use super::{CodegenError, CodegenStats};
+use crate::facts::{
+    BlockFacts, FactStats, TestOutcome, eval_op_result, eval_test, narrow_test, switch_case_fact,
+    try_fold_switch,
+};
+use crate::image::ImageOp;
+use crate::install_rule::{PathEnd, PathRecords, PathVerdict};
+use crate::regalloc::{RegAlloc, RegAllocStats};
+use crate::self_loop::{LoopPlan, Rotation};
+use arinsal_beamasm::BeamModuleAssembler;
+use arinsal_beamasm::common::args::{ArgExport, ArgLabel, ArgVal};
+use arinsal_beamasm::tier2_bif::TIER2_ELEMENT_CLOBBER;
+use arinsal_beamasm::tier2_core::Label;
+use arinsal_beamasm::tier2_core::{
+    TIER2_MUL_ADD_CLOBBER, Tier2ArithBadarith, Tier2Clobber, Tier2EmitStats, Tier2Fact, Tier2Home,
+    Tier2IntOp, Tier2IntUnaryOp, Tier2Loc, Tier2Operand, Tier2Test, tier2_int_arith_clobber,
+    tier2_min_max_clobber, tier2_test_clobber,
+};
+use arinsal_beamasm::tier2_exit::{
+    Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
+};
+use arinsal_opt_ir::{
+    ArithOp, BlockId, Const, FunctionIr, IntRange, IrOp, PureBifOp, ReexecId, SwitchDefault,
+    SwitchKind, Terminator, TestOp, TypeFact, UnaryArithOp, ValueId, type_bits,
+};
+use arinsal_tier2_rt::{PcMapEntry, TrapCounters};
+use smallvec::SmallVec;
+use std::collections::{HashMap, HashSet};
+
+/// Converts a [`TypeFact`] into the compact [`Tier2Fact`] consumed by `tier2_core`.
+pub(crate) fn to_tier2_fact(tf: TypeFact) -> Tier2Fact {
+    let exact_tuple_arity = if tf.bits == type_bits::TUPLE && tf.tuple.exact {
+        Some(tf.tuple.arity)
+    } else {
+        None
+    };
+    Tier2Fact {
+        union_bits: tf.bits,
+        min: tf.int_range.min,
+        max: tf.int_range.max,
+        exact_tuple_arity,
+    }
+}
+
+/// Converts an IR [`TestOp`] into the matching [`Tier2Test`] for `tier2_core`.
+pub(crate) fn to_tier2_test(test: TestOp) -> Tier2Test {
+    match test {
+        TestOp::IsSmall => Tier2Test::IsSmall,
+        TestOp::IsInteger => Tier2Test::IsInteger,
+        TestOp::IsFloat => Tier2Test::IsFloat,
+        TestOp::IsNumber => Tier2Test::IsNumber,
+        TestOp::IsAtom => Tier2Test::IsAtom,
+        TestOp::IsPid => Tier2Test::IsPid,
+        TestOp::IsReference => Tier2Test::IsReference,
+        TestOp::IsPort => Tier2Test::IsPort,
+        TestOp::IsNil => Tier2Test::IsNil,
+        TestOp::IsBinary => Tier2Test::IsBinary,
+        TestOp::IsBitstr => Tier2Test::IsBitstr,
+        TestOp::IsList => Tier2Test::IsList,
+        TestOp::IsNonemptyList => Tier2Test::IsNonemptyList,
+        TestOp::IsTuple => Tier2Test::IsTuple,
+        TestOp::IsBoolean => Tier2Test::IsBoolean,
+        TestOp::IsFunction => Tier2Test::IsFunction,
+        TestOp::IsFunction2 => Tier2Test::IsFunction2,
+        TestOp::IsMap => Tier2Test::IsMap,
+        TestOp::IsTupleOfArity(n) => Tier2Test::IsTupleOfArity(n),
+        TestOp::TestArity(n) => Tier2Test::TestArity(n),
+        TestOp::IsTaggedTuple { arity, tag } => Tier2Test::IsTaggedTuple { arity, tag },
+        TestOp::IsLt => Tier2Test::IsLt,
+        TestOp::IsGe => Tier2Test::IsGe,
+        TestOp::IsEq => Tier2Test::IsEq,
+        TestOp::IsNe => Tier2Test::IsNe,
+        TestOp::IsEqExact => Tier2Test::IsEqExact,
+        TestOp::IsNeExact => Tier2Test::IsNeExact,
+        TestOp::IsIntInRange { min, max } => Tier2Test::IsIntInRange { min, max },
+        TestOp::IsIntGe { min } => Tier2Test::IsIntGe { min },
+        TestOp::IsSelfExport { export } => Tier2Test::IsSelfExport { export },
+    }
+}
+
+pub(super) struct EdgeTrampoline {
+    label: Label,
+    moves: Vec<(Tier2Loc, Tier2Operand)>,
+    /// Pending heap bytes the edge adds to `HTOP`.
+    commit: i32,
+    target: Label,
+}
+
+enum BadarithStubKind {
+    Binary {
+        op: Tier2IntOp,
+        lhs: Tier2Operand,
+        rhs: Tier2Operand,
+    },
+    Unary {
+        op: Tier2IntUnaryOp,
+        src: Tier2Operand,
+    },
+}
+
+struct BadarithStub {
+    /// Optional non-small dispatch label (absent for static non-number raises).
+    non_small: Option<Label>,
+    raise: Label,
+    exit: Label,
+    pending_heap: i32,
+    baseline_pc: u32,
+    kind: BadarithStubKind,
+}
+
+fn record_pc_entry(entries: &mut Vec<PcMapEntry>, offset: usize, baseline_pc: u32) {
+    if baseline_pc == 0 {
+        return;
+    }
+    let region_offset = offset as u32;
+    if let Some(last) = entries.last_mut() {
+        if last.region_offset == region_offset {
+            last.baseline_offset = baseline_pc;
+            return;
+        }
+        if last.baseline_offset == baseline_pc {
+            return;
+        }
+    }
+    entries.push(PcMapEntry {
+        region_offset,
+        baseline_offset: baseline_pc,
+    });
+}
+
+fn binary_arith_always_badarith(op: ArithOp, lf: TypeFact, rf: TypeFact) -> bool {
+    let valid = match op {
+        ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div => type_bits::NUMBER,
+        ArithOp::IntDiv
+        | ArithOp::Rem
+        | ArithOp::Band
+        | ArithOp::Bor
+        | ArithOp::Bxor
+        | ArithOp::Bsl
+        | ArithOp::Bsr => type_bits::INTEGER,
+    };
+    (lf.bits & valid == 0) || (rf.bits & valid == 0)
+}
+
+fn unary_arith_always_badarith(op: UnaryArithOp, sf: TypeFact) -> bool {
+    let valid = match op {
+        UnaryArithOp::Neg => type_bits::NUMBER,
+        UnaryArithOp::Bnot => type_bits::INTEGER,
+    };
+    sf.bits & valid == 0
+}
+
+/// The out-of-line exit stubs of a region, one per distinct (re-execution point, register
+/// snapshot, trap): exits that leave with the same values in the same places share a stub.
+pub(super) struct ExitStubs<'t> {
+    stubs: Vec<ExitStub>,
+    /// The region's trap counters; `None` for code that is never installed.
+    trap: Option<&'t TrapCounters>,
+}
+
+/// The out-of-line path of a heap test whose baseline state is complete: the collection the
+/// baseline `test_heap` runs, from the same roots, with its own need and `Live`.
+struct GcStub {
+    label: Label,
+    /// Baseline offset of the `test_heap`: the region PC map resolves the stub's call to it.
+    baseline_pc: u32,
+    /// The baseline's `X0..live-1` written back from where the region holds them.
+    spill: Vec<(Tier2Loc, Tier2Operand)>,
+    /// Words the baseline test asks for, and its `Live`.
+    words: u32,
+    live: u16,
+    /// When the inline test asked for more than `words` (it covers later tests of the
+    /// span): the exit taken when `words` alone fit, where the baseline runs the span's tests.
+    fits_exit: Option<Label>,
+    /// The roots back where the region code after the test reads them.
+    reload: Vec<(Tier2Loc, Tier2Operand)>,
+    resume: Label,
+}
+
+/// One exit stub: its re-execution point, register snapshot, label, and kind.
+type ExitStub = (ReexecId, Vec<(Tier2Home, Tier2Operand)>, Label, StubKind);
+
+/// What an exit stub counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StubKind {
+    /// A planned exit: counts the elided frames it rebuilds.
+    Planned,
+    /// A trap: bumps its point's trap counter, and counts the frames it rebuilds.
+    Trap,
+}
+
+impl<'t> ExitStubs<'t> {
+    fn new(trap: Option<&'t TrapCounters>) -> Self {
+        Self {
+            stubs: Vec::new(),
+            trap,
+        }
+    }
+
+    /// The stub label of a planned exit to `r` from the allocator's current state: a reduction
+    /// or heap check, an uncovered operation, a raise.
+    pub(super) fn label(
+        &mut self,
+        ba: &mut BeamModuleAssembler,
+        ra: &RegAlloc<'_>,
+        r: ReexecId,
+    ) -> Label {
+        self.stub(ba, ra, r, StubKind::Planned)
+    }
+
+    /// The stub label of a trap to `r` from the allocator's current state: the exit of a failed
+    /// test the region speculated on (a typed loop head's entry test, a guard, a small operand or
+    /// result). It counts against the region's trap limit.
+    fn trap(&mut self, ba: &mut BeamModuleAssembler, ra: &RegAlloc<'_>, r: ReexecId) -> Label {
+        let kind = if self.trap.is_some() {
+            StubKind::Trap
+        } else {
+            StubKind::Planned
+        };
+        self.stub(ba, ra, r, kind)
+    }
+
+    fn stub(
+        &mut self,
+        ba: &mut BeamModuleAssembler,
+        ra: &RegAlloc<'_>,
+        r: ReexecId,
+        kind: StubKind,
+    ) -> Label {
+        let slots = ra.exit_state(r);
+        if let Some(&(_, _, l, _)) = self
+            .stubs
+            .iter()
+            .find(|(sr, ss, _, sk)| *sr == r && *ss == slots && *sk == kind)
+        {
+            return l;
+        }
+        let l = ba.tier2_new_label();
+        self.stubs.push((r, slots, l, kind));
+        l
+    }
+}
+
+/// The small-integer interval a value can hold given `tf`, or `None` when no small integer
+/// is possible (the operation always exits).
+fn small_range(tf: TypeFact) -> Option<IntRange> {
+    if tf.bits & type_bits::INTEGER == 0 {
+        return None;
+    }
+    tf.int_range.meet(IntRange::SMALL)
+}
+
+/// Result interval of a small-integer `op` whose operands lie in `l` and `r`.
+fn arith_range(op: ArithOp, l: IntRange, r: IntRange) -> IntRange {
+    match op {
+        ArithOp::Add => l.bounds_add(r),
+        ArithOp::Sub => l.bounds_sub(r),
+        ArithOp::Mul => l.bounds_mul(r),
+        ArithOp::IntDiv => l.int_div(r),
+        ArithOp::Rem => l.bounds_rem(r),
+        ArithOp::Band => l.band(r),
+        ArithOp::Bor => l.bor(r),
+        ArithOp::Bxor => l.bxor(r),
+        ArithOp::Bsl => l.bsl(r),
+        ArithOp::Bsr => l.bsr(r),
+        ArithOp::Div => IntRange::ANY,
+    }
+}
+
+fn to_tier2_int_op(op: ArithOp) -> Tier2IntOp {
+    match op {
+        ArithOp::Add => Tier2IntOp::Add,
+        ArithOp::Sub => Tier2IntOp::Sub,
+        ArithOp::Mul => Tier2IntOp::Mul,
+        ArithOp::IntDiv => Tier2IntOp::IntDiv,
+        ArithOp::Rem => Tier2IntOp::Rem,
+        ArithOp::Band => Tier2IntOp::Band,
+        ArithOp::Bor => Tier2IntOp::Bor,
+        ArithOp::Bxor => Tier2IntOp::Bxor,
+        ArithOp::Bsl => Tier2IntOp::Bsl,
+        ArithOp::Bsr => Tier2IntOp::Bsr,
+        ArithOp::Div => unreachable!("`/` is not a small-integer op"),
+    }
+}
+
+/// Facts known on entry to a block from its already-emitted covered predecessors: the join of
+/// the facts on every incoming edge (a value proved small by a region tag test on every path
+/// stays small), or nothing when a predecessor is not emitted yet (a loop back edge). An
+/// emitted predecessor that recorded no edge into the block never takes it (its branch was
+/// decided the other way, or its path exits first), so it adds nothing to the join.
+fn incoming_facts(
+    plan: &HomePlan,
+    b: usize,
+    edge_facts: &HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)>,
+    done: &[bool],
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) -> (BlockFacts, HashSet<ValueId>) {
+    // The function entry is an implicit predecessor of the entry block.
+    if plan.entry == b {
+        return (BlockFacts::default(), HashSet::new());
+    }
+    let preds = &plan.preds[b];
+    let mut acc: Option<(BlockFacts, HashSet<ValueId>)> = None;
+    for p in preds {
+        let Some((f, spec)) = edge_facts.get(&(p.index(), b)) else {
+            if done[p.index()] {
+                continue;
+            }
+            return (BlockFacts::default(), HashSet::new());
+        };
+        acc = Some(match acc {
+            None => (f.clone(), spec.clone()),
+            Some((af, aspec)) => (
+                af.join(f, base_ty),
+                aspec.intersection(spec).copied().collect(),
+            ),
+        });
+    }
+    acc.unwrap_or_default()
+}
+
+/// The reachable blocks in reverse postorder, so that every predecessor over a forward edge is
+/// emitted (and has recorded its edge facts) before its successor. The depth-first walk visits
+/// successors last to first, so a block's first successor (the success path of a test, which
+/// BEAM code falls through to, as BeamAsm emits it) follows it whenever it has no other
+/// unemitted predecessor, and the branch to it is elided.
+pub(crate) fn emission_order(ir: &FunctionIr, plan: &HomePlan) -> Vec<usize> {
+    let nb = ir.blocks.len();
+    let succs = |b: usize| {
+        let mut out: Vec<usize> = Vec::new();
+        let blk = &ir.blocks[b];
+        if plan.block_stop[b].is_none() && is_covered_terminator(blk) {
+            for_each_covered_succ(blk, |s| out.push(s.index()));
+        }
+        out
+    };
+    let mut seen = vec![false; nb];
+    let mut post = Vec::with_capacity(nb);
+    // (block, successors still to visit): popped from the back, so the first successor last.
+    let mut stack: Vec<(usize, Vec<usize>)> = vec![(plan.entry, succs(plan.entry))];
+    seen[plan.entry] = true;
+    while let Some((b, pending)) = stack.last_mut() {
+        if let Some(s) = pending.pop() {
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, succs(s)));
+            }
+        } else {
+            post.push(*b);
+            stack.pop();
+        }
+    }
+    post.reverse();
+    debug_assert!(post.iter().all(|&b| plan.reachable[b]));
+    debug_assert_eq!(post.len(), plan.reachable.iter().filter(|&&r| r).count());
+    post
+}
+
+/// The facts on each covered edge out of `blk` when its terminator runs with `cur`, as the
+/// emitted terminator takes them: a decided branch takes one side, a switch passes `cur` to
+/// every target.
+pub(crate) fn term_edge_facts(
+    blk: &arinsal_opt_ir::Block,
+    cur: &BlockFacts,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) -> SmallVec<[(usize, BlockFacts); 2]> {
+    let mut out = SmallVec::new();
+    match &blk.term {
+        Terminator::Jump(t) => out.push((t.index(), cur.clone())),
+        Terminator::GuardFailBranch { ok_bb, fail_bb } => {
+            out.push((ok_bb.index(), cur.clone()));
+            if has_fail_edge(blk) {
+                out.push((fail_bb.index(), cur.clone()));
+            }
+        }
+        Terminator::Branch {
+            test,
+            args,
+            then_bb,
+            else_bb,
+        } => match eval_test(*test, args, cur, base_ty) {
+            TestOutcome::AlwaysTrue => out.push((then_bb.index(), cur.clone())),
+            TestOutcome::AlwaysFalse => out.push((else_bb.index(), cur.clone())),
+            // Both sides reaching one block are one edge of the map: it gets the join of the two
+            // narrowings, as the facts fixpoint records it.
+            TestOutcome::Unknown if then_bb == else_bb => {
+                let (then_f, else_f) = narrow_test(*test, args, cur, base_ty);
+                out.push((then_bb.index(), then_f.join(&else_f, base_ty)));
+            }
+            TestOutcome::Unknown => {
+                let (then_f, else_f) = narrow_test(*test, args, cur, base_ty);
+                out.push((then_bb.index(), then_f));
+                out.push((else_bb.index(), else_f));
+            }
+        },
+        Terminator::Switch { cases, default, .. } => {
+            for &(_, t) in cases.iter() {
+                out.push((t.index(), cur.clone()));
+            }
+            if let SwitchDefault::Block(t) = *default {
+                out.push((t.index(), cur.clone()));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The facts on each covered edge out of block `b` as emission records them: its entry facts
+/// (`entry`, else the join over the recorded `edges` into it from the `done` blocks), narrowed by its static facts,
+/// through [`facts_after`] for each covered instruction and [`term_edge_facts`]. `None` when
+/// no path through `b` reaches a covered terminator (an exit ends it).
+pub(crate) fn block_out_facts(
+    ir: &FunctionIr,
+    plan: &HomePlan,
+    b: usize,
+    edges: &HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)>,
+    done: &[bool],
+    entry: Option<&BlockFacts>,
+) -> Option<SmallVec<[(usize, BlockFacts); 2]>> {
+    let base_ty = |id: ValueId| ir.values[id.index()].ty;
+    let blk = &ir.blocks[b];
+    let mut cur = match entry {
+        Some(f) => f.clone(),
+        None => incoming_facts(plan, b, edges, done, base_ty).0,
+    };
+    for &(v, tf) in &blk.facts {
+        cur.narrow(v, tf, base_ty);
+    }
+    if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
+        return None;
+    }
+    let mut spec = HashSet::new();
+    for inst in &blk.insts {
+        if !facts_after(inst, &mut cur, &mut spec, base_ty) {
+            return None;
+        }
+    }
+    Some(term_edge_facts(blk, &cur, base_ty))
+}
+
+/// The highest X slot any value's home or any re-execution point names.
+fn max_x_slot(ir: &FunctionIr, plan: &HomePlan) -> u32 {
+    let homes = plan.locs.iter().filter_map(|l| match l {
+        Some(ValueLoc::Home(Tier2Home::X(x))) => Some(*x),
+        _ => None,
+    });
+    let points = ir
+        .reexecs
+        .iter()
+        .flat_map(|r| &r.regs)
+        .filter(|&&(reg, _)| reg < arinsal_opt_ir::Y0)
+        .map(|&(reg, _)| u32::from(reg));
+    // A tail call writes its arguments to `X0..` before the frames are rebuilt.
+    let tail_args = ir.blocks.iter().filter_map(|b| match &b.term {
+        Terminator::TailCallLocal { args, .. } | Terminator::TailCallExt { args, .. } => {
+            u32::try_from(args.len()).ok()?.checked_sub(1)
+        }
+        _ => None,
+    });
+    homes.chain(points).chain(tail_args).max().unwrap_or(0)
+}
+
+/// What lowering a region produces besides its code: statistics, the PC map, and the return loops'
+/// resume points with the continuation offset each stands for.
+pub type LoweredRegion = (CodegenStats, Vec<PcMapEntry>, Vec<(Label, u32)>);
+
+/// Lowers `ir` into `ba` (without finalizing/relocating). `op_hints` are the operand types of
+/// the arithmetic instructions by baseline offset; `image_ops` are the function's replayed
+/// instructions, which opaque instructions are emitted from ([`super::homes::is_opaque_op`]).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_ir_into_assembler(
+    ba: &mut BeamModuleAssembler,
+    ir: &FunctionIr,
+    targets: Tier2EntryTargets,
+    code_hdr: usize,
+    installed_labels: &HashMap<u32, usize>,
+    build_stats: FactStats,
+    op_hints: &HashMap<u32, [TypeFact; 2]>,
+    image_ops: &[ImageOp],
+    trap: Option<&TrapCounters>,
+    speculate: bool,
+) -> Result<LoweredRegion, CodegenError> {
+    let plan = HomePlan::build(ir)?;
+    let heap = HeapPlan::build(ir, &plan)?;
+    // A loop that builds a list front to back keeps its entry's heap top in the X slot above every
+    // register the function's state names.
+    let elided = ir.cons_loop.map(|c| Tier2ElidedFrames {
+        base_slot: 1 + max_x_slot(ir, &plan),
+        return_address: code_hdr + c.return_pc as usize,
+        counts: trap.map(|t| Tier2FrameCounts {
+            kept: t.frames_kept_addr(),
+            rebuilt: t.frames_rebuilt_addr(),
+        }),
+    });
+    // A region raises `badarith` itself only where its stack is erts' stack: inside a loop that
+    // builds a list, erts has the elided frames there, so the exit rebuilds them and the
+    // baseline raises.
+    let direct_raises = elided.is_none();
+    let nb = ir.blocks.len();
+    let mut ra = RegAlloc::new(ir, &plan);
+    let lp = LoopPlan::build(ir, &plan, speculate);
+    // The self loop's back edges re-run its head when that leaves the loop body on the taken side
+    // of the branch.
+    let rotated_head = lp.as_ref().and_then(|lp| {
+        let Terminator::Branch { test, .. } = ir.blocks[lp.head].term else {
+            return None;
+        };
+        match lp.rotation? {
+            Rotation::Else => Some(lp.head),
+            Rotation::Then => to_tier2_test(test).has_pass_form().then_some(lp.head),
+        }
+    });
+
+    // What each emitted block removes and how it ends, for the install rule.
+    let mut paths = PathRecords::new(nb);
+    // Every entry runs the linked prologue's `jmp rel32` on top of the `jmp short` the baseline
+    // prologue also runs, and the trap limit's entry count.
+    paths.entry_added = ba.emit_tier2_ir_entry(ArgLabel::new(ir.entry_label), targets);
+    if let Some(trap) = trap {
+        paths.entry_added += ba.emit_tier2_trap_count(trap.entries_addr());
+        debug_assert_eq!(paths.entry_added, super::REGION_ENTRY_ADDED);
+    }
+
+    let block_labels: Vec<Label> = (0..nb).map(|_| ba.tier2_new_label()).collect();
+    let mut exits = ExitStubs::new(trap);
+
+    let emitted_order = emission_order(ir, &plan);
+    let mut trampolines: Vec<EdgeTrampoline> = Vec::new();
+    let mut badarith_stubs: Vec<BadarithStub> = Vec::new();
+    let mut gc_stubs: Vec<GcStub> = Vec::new();
+    let mut pc_entries: Vec<PcMapEntry> = Vec::new();
+    // The return loops' resume points with the continuation each stands for.
+    let mut resume_points: Vec<(Label, u32)> = Vec::new();
+    let mut emit_stats = Tier2EmitStats::default();
+    let mut stats = CodegenStats {
+        all_native: plan.all_native,
+        blocks_emitted: emitted_order.len(),
+        exits_emitted: 0,
+        uncovered_exits: plan.uncovered_exits,
+        guards_omitted: build_stats.guards_eliminated,
+        branches_folded: build_stats.branches_folded,
+        switches_folded: build_stats.switches_folded,
+        dead_switch_arms_omitted: 0,
+        subchecks_omitted: 0,
+        code_size: 0,
+        body_code_size: 0,
+        arith_ops_emitted: 0,
+        arith_static_exits: 0,
+        tag_tests_emitted: 0,
+        tag_tests_removed_by_speculation: 0,
+        list_tuple_ops_emitted: 0,
+        heap_checks_emitted: 0,
+        heap_checks_combined: 0,
+        heap_gc_points: 0,
+        type_tests_emitted: 0,
+        type_tests_removed_by_speculation: 0,
+        regalloc: RegAllocStats::default(),
+        direct_raises_emitted: 0,
+        loop_typed_phis: lp.as_ref().map_or(0, |lp| lp.typed.len()),
+        loop_rotated: rotated_head.is_some(),
+        paths: PathVerdict::default(),
+        bifs_emitted: 0,
+        bif_args_stored: 0,
+        opaque_ops_emitted: 0,
+        opaque_state_moves: 0,
+    };
+    let mut call_light_bif = None;
+
+    let base_ty = |id: ValueId| ir.values[id.index()].ty;
+    let body_start = ba.tier2_offset();
+    // Facts on each emitted CFG edge, with the values proved small only by a region tag test or
+    // overflow check on the way (typed speculation).
+    let mut edge_facts: HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)> = HashMap::new();
+    // Speculated values of the call prediction (not counted).
+    let mut pred_spec: HashSet<ValueId> = HashSet::new();
+
+    // Blocks already emitted (or found dead), whose edges are all recorded.
+    let mut done = vec![false; nb];
+    for (order_pos, &b) in emitted_order.iter().enumerate() {
+        if let Some(&prev) = order_pos.checked_sub(1).and_then(|k| emitted_order.get(k)) {
+            done[prev] = true;
+        }
+        let blk = &ir.blocks[b];
+        let next_emitted = emitted_order.get(order_pos + 1).copied();
+        ba.tier2_bind(block_labels[b]);
+        if !ra.begin_block(b) {
+            // Every edge into `b` was folded away while emitting its predecessors.
+            stats.blocks_emitted -= 1;
+            continue;
+        }
+        paths.order.push(b);
+        if let Some(frames) = elided.filter(|_| b == ir.entry.index()) {
+            ba.emit_tier2_cons_loop_enter(frames);
+        }
+        let removed_before = removed_checks(&stats);
+        let added_before = added_work(&stats);
+        // The rotated copy of the head a back edge emits: counted once, at the head.
+        let mut removed_by_head_copy = 0;
+        if lp.as_ref().is_some_and(|lp| lp.head == b) {
+            let carried = blk
+                .phis
+                .iter()
+                .filter(|phi| ra.in_register(phi.dst))
+                .count();
+            paths.back_edge_removed =
+                u32::try_from(carried).expect("phi count") + u32::from(rotated_head == Some(b));
+        }
+        paths.blocks[b].commits = blk.insts[..plan.block_stop[b].unwrap_or(blk.insts.len())]
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Reexec(_)));
+        // How the block ends unless its terminator says otherwise.
+        let mut end = PathEnd::Exit;
+        let mut succs: SmallVec<[usize; 2]> = SmallVec::new();
+
+        // Seed per-block facts from the dominating edges (at the self loop head, the typed
+        // phis every edge into it proves), then from `Block::facts`.
+        let (mut cur_facts, mut spec_small) = match &lp {
+            Some(lp) if lp.head == b => (lp.head_facts(ir), lp.typed_small()),
+            _ => incoming_facts(&plan, b, &edge_facts, &done, base_ty),
+        };
+        // The block's own facts alone, to tell tests that only region checks proved.
+        let mut static_facts = BlockFacts::default();
+        for &(v, tf) in &blk.facts {
+            cur_facts.narrow(v, tf, base_ty);
+            static_facts.narrow(v, tf, base_ty);
+        }
+        let limit = plan.block_stop[b].unwrap_or(blk.insts.len());
+        mark_calls(
+            &plan,
+            &mut ra,
+            blk,
+            limit,
+            &cur_facts,
+            op_hints,
+            &mut pred_spec,
+            base_ty,
+        );
+
+        // Edges of this block's terminator that need moves or a heap commit go through a
+        // trampoline, shared per target.
+        let mut edge_tramp_cache: HashMap<BlockId, Label> = HashMap::new();
+
+        // Heap bytes built since the dominating re-execution point, not yet added to `HTOP`.
+        let mut pending = plan.entry_pending[b];
+
+        // Emit covered instructions up to the first uncovered op.
+        let mut block_terminated = false;
+        // The `get_tl` (or `get_hd`) a `get_list` pair already emitted.
+        let mut fused = None;
+        for (i, inst) in blk.insts[..limit].iter().enumerate() {
+            if fused == Some(i) {
+                continue;
+            }
+            ba.tier2_check_pending_stubs();
+            record_pc_entry(&mut pc_entries, ba.tier2_offset(), inst.baseline_pc);
+            narrow_by_op_hints(inst, &mut cur_facts, op_hints, base_ty);
+            // Every operation declares the value registers it writes (`ra.clobber`, through
+            // `use_*`); the ones that declare none write only `TMP1`.
+            ra.begin_inst(Tier2Clobber::NONE);
+            match &inst.op {
+                IrOp::Reexec(_) => {
+                    ba.emit_tier2_commit_htop(pending);
+                    pending = 0;
+                }
+                IrOp::TestHeap {
+                    words,
+                    live,
+                    regs,
+                    frame_size,
+                } => {
+                    if let Some(ask) = heap.checks[b][i] {
+                        let r = plan.inst_exit[b][i].expect("test_heap exit point");
+                        let exit = exits.label(ba, &ra, r);
+                        // The baseline state here is complete when the region has built
+                        // nothing uncommitted and every value read later is a root.
+                        let roots: SmallVec<[(Tier2Home, ValueId); 8]> =
+                            regs.iter().map(|&(reg, v)| (reg_to_home(reg), v)).collect();
+                        let gc =
+                            // Inside a loop that builds a list, erts has the elided frames on its
+                            // stack: never complete.
+                            (elided.is_none()
+                                && *frame_size == 0
+                                && pending == 0
+                                && regs.len() == usize::from(*live))
+                                .then(|| ra.gc_reload(i, &roots))
+                                .flatten();
+                        match gc {
+                            Some(reload) => {
+                                let retest = ba.tier2_new_label();
+                                ba.tier2_bind(retest);
+                                let label = ba.tier2_new_label();
+                                ba.emit_tier2_heap_check(pending, ask, label);
+                                let after = ba.tier2_new_label();
+                                ba.tier2_bind(after);
+                                let fits_exit = (ask > *words).then_some(exit);
+                                gc_stubs.push(GcStub {
+                                    label,
+                                    baseline_pc: inst.baseline_pc,
+                                    spill: roots
+                                        .iter()
+                                        .map(|&(slot, v)| {
+                                            (Tier2Loc::Home(slot), ra.flush_operand(v, slot))
+                                        })
+                                        .collect(),
+                                    words: *words,
+                                    live: *live,
+                                    fits_exit,
+                                    reload,
+                                    // After a collection the baseline test passes; a larger
+                                    // combined test runs again.
+                                    resume: if fits_exit.is_some() { retest } else { after },
+                                });
+                                stats.heap_gc_points += 1;
+                            }
+                            None => ba.emit_tier2_heap_check(pending, ask, exit),
+                        }
+                        stats.heap_checks_emitted += 1;
+                    } else {
+                        stats.heap_checks_combined += 1;
+                    }
+                    ra.end_inst(i);
+                }
+                IrOp::Allocate { slots, .. } => {
+                    if let Some(ask) = heap.checks[b][i] {
+                        let r = plan.inst_exit[b][i].expect("allocate exit point");
+                        let exit = exits.label(ba, &ra, r);
+                        ba.emit_tier2_heap_check(pending, ask, exit);
+                        stats.heap_checks_emitted += 1;
+                    } else {
+                        stats.heap_checks_combined += 1;
+                    }
+                    ba.emit_tier2_allocate_frame(*slots);
+                    // The baseline writes every Y slot (moves, `init_yregs`) before anything
+                    // that can collect or raise scans the frame; the region keeps Y values in
+                    // registers past such points, so the new frame holds terms from the start:
+                    // a raise or a collection never reads a word an earlier frame left there.
+                    let ys: SmallVec<[Tier2Home; 8]> =
+                        (0..u32::from(*slots)).map(Tier2Home::Y).collect();
+                    ba.emit_tier2_init_yregs(&ys);
+                }
+                IrOp::ClearUniqMap => ba.emit_clear_uniq_map(),
+                IrOp::InitYRegs(regs) => {
+                    let ys: SmallVec<[Tier2Home; 4]> =
+                        regs.iter().map(|&r| reg_to_home(r)).collect();
+                    ba.emit_tier2_init_yregs(&ys);
+                }
+                IrOp::PureBif {
+                    op: bif @ (PureBifOp::Min | PureBifOp::Max),
+                    args,
+                    ..
+                } => {
+                    let dst = inst.dst.expect("min/max defines a value");
+                    let facts = arg_facts(args, &cur_facts, base_ty);
+                    let clobber =
+                        tier2_min_max_clobber(to_tier2_fact(facts[0]), to_tier2_fact(facts[1]));
+                    let ops = use_operands(ba, &mut ra, args, i, clobber);
+                    ra.end_inst(i);
+                    let held = ra.held_values();
+                    let dst = ra.define(dst, i);
+                    ba.emit_tier2_min_max(
+                        matches!(bif, PureBifOp::Max),
+                        dst,
+                        (ops[0], to_tier2_fact(facts[0])),
+                        (ops[1], to_tier2_fact(facts[1])),
+                        &held,
+                        &mut emit_stats,
+                    );
+                    facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                }
+                IrOp::GuardBif { bif_fn, args, .. } => {
+                    let dst = inst.dst.expect("a BIF defines a value");
+                    let ops = use_operands(ba, &mut ra, args, i, Tier2Clobber::ALL);
+                    let fail = bif_fail_label(
+                        ba,
+                        &mut ra,
+                        &plan,
+                        &mut exits,
+                        FailEdge {
+                            cache: &mut edge_tramp_cache,
+                            trampolines: &mut trampolines,
+                            block_labels: &block_labels,
+                        },
+                        Site { b, blk, i },
+                    );
+                    ra.end_inst(i);
+                    let dst = ra.define(dst, i);
+                    stats.bif_args_stored += ba.emit_tier2_guard_bif(dst, &ops, *bif_fn, fail);
+                    stats.bifs_emitted += 1;
+                }
+                IrOp::PureBif {
+                    op: PureBifOp::Element,
+                    args,
+                    ..
+                } => {
+                    let dst = inst.dst.expect("element/2 defines a value");
+                    let facts = arg_facts(args, &cur_facts, base_ty);
+                    let ops = use_operands(ba, &mut ra, args, i, TIER2_ELEMENT_CLOBBER);
+                    let fail = bif_fail_label(
+                        ba,
+                        &mut ra,
+                        &plan,
+                        &mut exits,
+                        FailEdge {
+                            cache: &mut edge_tramp_cache,
+                            trampolines: &mut trampolines,
+                            block_labels: &block_labels,
+                        },
+                        Site { b, blk, i },
+                    );
+                    ra.end_inst(i);
+                    let dst = ra.define(dst, i);
+                    ba.emit_tier2_element(
+                        dst,
+                        (ops[0], to_tier2_fact(facts[0])),
+                        (ops[1], to_tier2_fact(facts[1])),
+                        fail,
+                        &mut emit_stats,
+                    );
+                    stats.bifs_emitted += 1;
+                    facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                    continue;
+                }
+                IrOp::GetHd(src) | IrOp::GetTl(src) => {
+                    let dst = inst.dst.expect("get_hd/get_tl defines a value");
+                    let tail = matches!(inst.op, IrOp::GetTl(_));
+                    // BEAM `get_list` builds the two halves next to each other; BeamAsm emits
+                    // them as one instruction that reads the cell once.
+                    let pair = blk.insts[..limit]
+                        .get(i + 1)
+                        .and_then(|next| match next.op {
+                            IrOp::GetTl(s) if !tail && s == *src => next.dst,
+                            IrOp::GetHd(s) if tail && s == *src => next.dst,
+                            _ => None,
+                        });
+                    if let Some(other) = pair {
+                        let (hd, tl) = if tail { (other, dst) } else { (dst, other) };
+                        let src_op = use_one(ba, &mut ra, *src, i + 1, Tier2Clobber::NONE);
+                        ra.end_inst(i + 1);
+                        let [hd, tl] = ra.define_all([hd, tl], i + 1);
+                        ba.emit_tier2_get_list(hd, tl, src_op);
+                        fused = Some(i + 1);
+                        stats.list_tuple_ops_emitted += 2;
+                    } else {
+                        let src_op = use_one(ba, &mut ra, *src, i, Tier2Clobber::NONE);
+                        ra.end_inst(i);
+                        let dst = ra.define(dst, i);
+                        ba.emit_tier2_get_list_field(dst, src_op, tail);
+                        stats.list_tuple_ops_emitted += 1;
+                    }
+                    continue;
+                }
+                IrOp::GetTupleElement { tuple, index } => {
+                    let dst = inst.dst.expect("get_tuple_element defines a value");
+                    let src_op = use_one(ba, &mut ra, *tuple, i, Tier2Clobber::NONE);
+                    ra.end_inst(i);
+                    let dst = ra.define(dst, i);
+                    ba.emit_tier2_get_tuple_element(dst, src_op, *index);
+                    stats.list_tuple_ops_emitted += 1;
+                }
+                IrOp::MakeCons { head, tail } => {
+                    let dst = inst.dst.expect("put_list defines a value");
+                    let ops = use_plain_operands(ba, &mut ra, &[*head, *tail], i);
+                    ra.end_inst(i);
+                    let dst = ra.define(dst, i);
+                    ba.emit_tier2_put_cons(dst, ops[0], ops[1], pending);
+                    pending += heap_bytes(&inst.op);
+                    stats.list_tuple_ops_emitted += 1;
+                }
+                IrOp::ConsCell { head } => {
+                    let r = plan.inst_exit[b][i].expect("cons cell exit point");
+                    let exit = exits.label(ba, &ra, r);
+                    let ops = use_plain_operands(ba, &mut ra, &[*head], i);
+                    ra.end_inst(i);
+                    ba.emit_tier2_cons_cell(ops[0], pending, exit);
+                    pending += heap_bytes(&inst.op);
+                    stats.list_tuple_ops_emitted += 1;
+                    stats.heap_checks_emitted += 1;
+                }
+                IrOp::MakeTuple(elems) => {
+                    let dst = inst.dst.expect("put_tuple2 defines a value");
+                    let ops = use_plain_operands(ba, &mut ra, elems, i);
+                    ra.end_inst(i);
+                    let dst = ra.define(dst, i);
+                    ba.emit_tier2_put_tuple(dst, &ops, pending);
+                    pending += heap_bytes(&inst.op);
+                    stats.list_tuple_ops_emitted += 1;
+                }
+                IrOp::CheckYield { cost, reexec } => {
+                    let exit = exits.label(ba, &ra, *reexec);
+                    ba.emit_tier2_check_yield(*cost, exit);
+                }
+                IrOp::Guard { test, args, reexec } => {
+                    count_type_test(*test, args, &cur_facts, &static_facts, base_ty, &mut stats);
+                    match eval_test(*test, args, &cur_facts, base_ty) {
+                        TestOutcome::AlwaysTrue => {
+                            stats.guards_omitted += 1;
+                        }
+                        TestOutcome::AlwaysFalse => {
+                            stats.guards_omitted += 1;
+                            let exit = exits.label(ba, &ra, *reexec);
+                            ba.tier2_jump(exit);
+                            // A guard fails only to `function_clause`.
+                            end = PathEnd::Raise;
+                            block_terminated = true;
+                            break;
+                        }
+                        TestOutcome::Unknown => {
+                            let ops = use_test_operands(
+                                ba,
+                                &mut ra,
+                                to_tier2_test(*test),
+                                args,
+                                i,
+                                &cur_facts,
+                                base_ty,
+                            );
+                            let exit = exits.trap(ba, &ra, *reexec);
+                            ba.emit_tier2_test(
+                                to_tier2_test(*test),
+                                &ops,
+                                exit,
+                                &ra.held_values(),
+                                &mut emit_stats,
+                            );
+                            facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                        }
+                    }
+                }
+                IrOp::Arith {
+                    op,
+                    lhs,
+                    rhs,
+                    raises,
+                    ..
+                } => {
+                    let r = plan.inst_exit[b][i].expect("arith exit point");
+                    let dst = inst.dst.expect("arith defines a value");
+                    let lf = cur_facts.get(*lhs, base_ty);
+                    let rf = cur_facts.get(*rhs, base_ty);
+                    let (Some(lr), Some(rr)) = (small_range(lf), small_range(rf)) else {
+                        let exit = exits.label(ba, &ra, r);
+                        if *raises
+                            && direct_raises
+                            && inst.baseline_pc != 0
+                            && *op != ArithOp::Div
+                            && binary_arith_always_badarith(*op, lf, rf)
+                        {
+                            let raise = ba.tier2_new_label();
+                            badarith_stubs.push(BadarithStub {
+                                non_small: None,
+                                raise,
+                                exit,
+                                pending_heap: pending,
+                                baseline_pc: inst.baseline_pc,
+                                kind: BadarithStubKind::Binary {
+                                    op: to_tier2_int_op(*op),
+                                    lhs: ra.operand(*lhs),
+                                    rhs: ra.operand(*rhs),
+                                },
+                            });
+                            stats.direct_raises_emitted += 1;
+                            ba.tier2_jump(raise);
+                        } else {
+                            // An operand is never a small integer: the baseline always runs it.
+                            stats.arith_static_exits += 1;
+                            ba.tier2_jump(exit);
+                        }
+                        block_terminated = true;
+                        break;
+                    };
+                    let res = arith_range(*op, lr, rr);
+                    // `rem` shares erts' quotient overflow exit (see `emit_tier2_int_arith`).
+                    let no_overflow = match op {
+                        ArithOp::Rem => lr.int_div(rr).is_small(),
+                        _ => res.is_small(),
+                    };
+                    for v in [*lhs, *rhs] {
+                        count_speculated(v, &spec_small, &mut stats);
+                    }
+                    let iop = to_tier2_int_op(*op);
+                    let clobber = tier2_int_arith_clobber(iop, ra.operand(*lhs), ra.operand(*rhs));
+                    let ops = use_operands(ba, &mut ra, &[*lhs, *rhs], i, clobber);
+                    let exit = exits.trap(ba, &ra, r);
+                    // The raise stubs read the operands where this instruction reads them: the
+                    // emitter writes no operand location before its tag and divisor checks.
+                    let badarith = if *raises && direct_raises && inst.baseline_pc != 0 {
+                        let non_small = ba.tier2_new_label();
+                        let raise = ba.tier2_new_label();
+                        badarith_stubs.push(BadarithStub {
+                            non_small: Some(non_small),
+                            raise,
+                            exit,
+                            pending_heap: pending,
+                            baseline_pc: inst.baseline_pc,
+                            kind: BadarithStubKind::Binary {
+                                op: iop,
+                                lhs: ops[0],
+                                rhs: ops[1],
+                            },
+                        });
+                        stats.direct_raises_emitted += 1;
+                        Some(Tier2ArithBadarith {
+                            non_small,
+                            div_zero: raise,
+                        })
+                    } else {
+                        None
+                    };
+                    let exit_regs = exit_registers(&ra, r);
+                    ra.end_inst(i);
+                    let dst_loc = ra.define(dst, i);
+                    // The result may be built in its register before the last check when no
+                    // exit reads that register, or it held an operand (restored on overflow).
+                    let early_dst = match dst_loc {
+                        Tier2Loc::Reg(d) => {
+                            !exit_regs.contains(&d) || ops.contains(&Tier2Operand::Reg(d))
+                        }
+                        Tier2Loc::Home(_) => false,
+                    };
+                    stats.tag_tests_emitted += ba.emit_tier2_int_arith_with_badarith(
+                        iop,
+                        dst_loc,
+                        (ops[0], to_tier2_fact(lf)),
+                        (ops[1], to_tier2_fact(rf)),
+                        no_overflow,
+                        early_dst,
+                        exit,
+                        badarith,
+                        &mut emit_stats,
+                    );
+                    stats.arith_ops_emitted += 1;
+                    facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                    continue;
+                }
+                IrOp::MulAdd {
+                    lhs, rhs, addend, ..
+                } => {
+                    let r = plan.inst_exit[b][i].expect("arith exit point");
+                    let dst = inst.dst.expect("arith defines a value");
+                    let fs = [*lhs, *rhs, *addend].map(|v| cur_facts.get(v, base_ty));
+                    let (Some(lr), Some(rr), Some(ar)) =
+                        (small_range(fs[0]), small_range(fs[1]), small_range(fs[2]))
+                    else {
+                        stats.arith_static_exits += 1;
+                        let exit = exits.label(ba, &ra, r);
+                        ba.tier2_jump(exit);
+                        block_terminated = true;
+                        break;
+                    };
+                    // The product must be small on its own (the region checks it before the
+                    // addition), so both partial ranges must fit.
+                    let prod = lr.bounds_mul(rr);
+                    let res = prod.bounds_add(ar);
+                    for v in [*lhs, *rhs, *addend] {
+                        count_speculated(v, &spec_small, &mut stats);
+                    }
+                    let ops = use_operands(
+                        ba,
+                        &mut ra,
+                        &[*lhs, *rhs, *addend],
+                        i,
+                        TIER2_MUL_ADD_CLOBBER,
+                    );
+                    let exit = exits.trap(ba, &ra, r);
+                    ra.end_inst(i);
+                    let dst_loc = ra.define(dst, i);
+                    stats.tag_tests_emitted += ba.emit_tier2_int_mul_add(
+                        dst_loc,
+                        (ops[0], to_tier2_fact(fs[0])),
+                        (ops[1], to_tier2_fact(fs[1])),
+                        (ops[2], to_tier2_fact(fs[2])),
+                        prod.is_small() && res.is_small(),
+                        exit,
+                        &mut emit_stats,
+                    );
+                    stats.arith_ops_emitted += 1;
+                    facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                    continue;
+                }
+                IrOp::UnaryArith {
+                    op, src, raises, ..
+                } => {
+                    let r = plan.inst_exit[b][i].expect("arith exit point");
+                    let dst = inst.dst.expect("arith defines a value");
+                    let sf = cur_facts.get(*src, base_ty);
+                    let top = match op {
+                        UnaryArithOp::Neg => Tier2IntUnaryOp::Neg,
+                        UnaryArithOp::Bnot => Tier2IntUnaryOp::Bnot,
+                    };
+                    let Some(sr) = small_range(sf) else {
+                        let exit = exits.label(ba, &ra, r);
+                        if *raises
+                            && direct_raises
+                            && inst.baseline_pc != 0
+                            && unary_arith_always_badarith(*op, sf)
+                        {
+                            let raise = ba.tier2_new_label();
+                            badarith_stubs.push(BadarithStub {
+                                non_small: None,
+                                raise,
+                                exit,
+                                pending_heap: pending,
+                                baseline_pc: inst.baseline_pc,
+                                kind: BadarithStubKind::Unary {
+                                    op: top,
+                                    src: ra.operand(*src),
+                                },
+                            });
+                            stats.direct_raises_emitted += 1;
+                            ba.tier2_jump(raise);
+                        } else {
+                            stats.arith_static_exits += 1;
+                            ba.tier2_jump(exit);
+                        }
+                        block_terminated = true;
+                        break;
+                    };
+                    let res = match op {
+                        UnaryArithOp::Neg => sr.bounds_neg(),
+                        UnaryArithOp::Bnot => sr.bnot(),
+                    };
+                    count_speculated(*src, &spec_small, &mut stats);
+                    let src_op = use_one(ba, &mut ra, *src, i, Tier2Clobber::SCRATCH);
+                    let exit = exits.trap(ba, &ra, r);
+                    let non_small_badarith = if *raises && direct_raises && inst.baseline_pc != 0 {
+                        let non_small = ba.tier2_new_label();
+                        let raise = ba.tier2_new_label();
+                        badarith_stubs.push(BadarithStub {
+                            non_small: Some(non_small),
+                            raise,
+                            exit,
+                            pending_heap: pending,
+                            baseline_pc: inst.baseline_pc,
+                            kind: BadarithStubKind::Unary {
+                                op: top,
+                                src: src_op,
+                            },
+                        });
+                        stats.direct_raises_emitted += 1;
+                        Some(non_small)
+                    } else {
+                        None
+                    };
+                    ra.end_inst(i);
+                    let dst_loc = ra.define(dst, i);
+                    stats.tag_tests_emitted += ba.emit_tier2_int_unary_with_badarith(
+                        top,
+                        dst_loc,
+                        (src_op, to_tier2_fact(sf)),
+                        res.is_small(),
+                        exit,
+                        non_small_badarith,
+                        &mut emit_stats,
+                    );
+                    stats.arith_ops_emitted += 1;
+                    facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                    continue;
+                }
+                op if is_opaque_op(op) => {
+                    // The instruction runs from the state of the point right before it, written to
+                    // the baseline registers, and the values read after it come back from the
+                    // baseline registers of the point after it.
+                    let r_at = plan.inst_exit[b][i].expect("opaque op point");
+                    let r_after = opaque_after_point(ir, b, i)
+                        .unwrap_or_else(|| unreachable!("HomePlan keeps the op's point after it"));
+                    debug_assert_eq!(pending, 0, "the point before an opaque op commits HTOP");
+                    // The instruction whose code is at the offset (a `line` before it has
+                    // none and starts there too).
+                    let image_op = image_ops
+                        .iter()
+                        .find(|op| op.code.start == inst.baseline_pc && !op.code.is_empty())
+                        .ok_or(CodegenError::MissingImageOp {
+                            pc: inst.baseline_pc,
+                        })?;
+                    // Materialize the baseline state directly from the incoming locations.
+                    // Its calls may collect, so only the after-point owns live terms afterwards.
+                    let spill: Vec<(Tier2Loc, Tier2Operand)> = ra
+                        .exit_state(r_at)
+                        .into_iter()
+                        .map(|(slot, src)| (Tier2Loc::Home(slot), src))
+                        .collect();
+                    stats.opaque_state_moves += count_move_instructions(&spill);
+                    ba.emit_tier2_parallel_moves(&spill);
+                    ra.clobber_opaque();
+                    let baseline = code_hdr + image_op.code.start as usize
+                        ..code_hdr + image_op.code.end as usize;
+                    ba.emit_tier2_light_bif(&image_op.args, baseline, &mut call_light_bif);
+                    ra.end_inst(i);
+                    let dst = inst.dst.map(|d| (d, ra.define(d, i)));
+                    let reload = ra.opaque_reload(i, r_after, dst);
+                    stats.opaque_state_moves += count_move_instructions(&reload);
+                    ba.emit_tier2_parallel_moves(&reload);
+                    stats.opaque_ops_emitted += 1;
+                    facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                    continue;
+                }
+                _ => unreachable!("uncovered op before block_stop"),
+            }
+            ra.end_inst(i);
+        }
+
+        if block_terminated {
+            paths.blocks[b].end = end;
+            paths.blocks[b].removed = removed_in_block(&stats, removed_before, 0, blk);
+            paths.blocks[b].added = added_in_block(&stats, added_before);
+            continue;
+        }
+
+        // If this block hit an uncovered op or terminator, exit to its dominating ReexecPoint.
+        if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
+            let r = plan.stop_reexec[b].ok_or(CodegenError::MissingReexec(blk.id))?;
+            let exit = exits.label(ba, &ra, r);
+            ba.tier2_jump(exit);
+            paths.blocks[b].end = PathEnd::Exit;
+            paths.blocks[b].removed = removed_in_block(&stats, removed_before, 0, blk);
+            paths.blocks[b].added = added_in_block(&stats, added_before);
+            continue;
+        }
+
+        // Emit covered terminator; its uses come after the last instruction.
+        let term_pos = limit;
+        end = PathEnd::Edges;
+        for (to, f) in term_edge_facts(blk, &cur_facts, base_ty) {
+            edge_facts.insert((b, to), (f, spec_small.clone()));
+            succs.push(to);
+        }
+        // A test or a jump declares what it writes itself; the other terminators (returns,
+        // tail calls, switches) use the emitter scratch.
+        ra.begin_inst(match blk.term {
+            Terminator::Jump(_)
+            | Terminator::GuardFailBranch { .. }
+            | Terminator::Branch { .. } => Tier2Clobber::NONE,
+            _ => Tier2Clobber::SCRATCH,
+        });
+        ba.emit_tier2_parallel_moves(&ra.take_moves());
+        'term: {
+            match &blk.term {
+                Terminator::Jump(target) | Terminator::GuardFailBranch { ok_bb: target, .. } => {
+                    if let Some(lp) = &lp {
+                        if b == lp.preheader && target.index() == lp.head {
+                            // The entry edge proves the typed phis' types.
+                            paths.entry_added += emit_entry_types(
+                                ba,
+                                &mut ra,
+                                ir,
+                                lp,
+                                &mut exits,
+                                term_pos,
+                                &cur_facts,
+                                &mut emit_stats,
+                            );
+                        } else if target.index() == lp.head
+                            && !lp.back_edge_proves(ir, blk.id, &cur_facts)
+                        {
+                            // The head runs without the checks the typed phis stand for.
+                            return Err(CodegenError::BackEdgeUnproven(blk.id));
+                        }
+                    }
+                    if rotated_head == Some(target.index())
+                        && Some(b) != lp.as_ref().map(|l| l.preheader)
+                    {
+                        let lp = lp.as_ref().expect("rotated loop");
+                        let moves = ra.edge_moves(blk.id, *target);
+                        if !moves.is_empty() {
+                            ba.emit_tier2_parallel_moves(&moves);
+                        }
+                        ba.emit_tier2_commit_htop(edge_commit(&plan, blk.id, *target));
+                        let before_copy = removed_checks(&stats);
+                        emit_rotated_head(
+                            ba,
+                            &mut ra,
+                            ir,
+                            &plan,
+                            lp,
+                            &mut exits,
+                            &block_labels,
+                            &mut trampolines,
+                            op_hints,
+                            &mut pred_spec,
+                            &mut stats,
+                            &mut emit_stats,
+                            next_emitted,
+                            targets.baseline_entry,
+                        );
+                        removed_by_head_copy = removed_checks(&stats) - before_copy;
+                    } else {
+                        emit_inline_jump(
+                            ba,
+                            &mut ra,
+                            &plan,
+                            blk.id,
+                            *target,
+                            &block_labels,
+                            next_emitted,
+                        );
+                    }
+                }
+                Terminator::Branch {
+                    test,
+                    args,
+                    then_bb,
+                    else_bb,
+                } => {
+                    count_type_test(*test, args, &cur_facts, &static_facts, base_ty, &mut stats);
+                    emit_branch(
+                        ba,
+                        &mut ra,
+                        &plan,
+                        &block_labels,
+                        &mut trampolines,
+                        &mut stats,
+                        &mut emit_stats,
+                        blk.id,
+                        (*test, args),
+                        (*then_bb, *else_bb),
+                        &cur_facts,
+                        term_pos,
+                        next_emitted,
+                        false,
+                        targets.baseline_entry,
+                    );
+                }
+                Terminator::Switch {
+                    src,
+                    kind,
+                    cases,
+                    default,
+                } => {
+                    if let Some(folded) = try_fold_switch(*src, *kind, cases, &cur_facts, base_ty) {
+                        stats.switches_folded += 1;
+                        succs.clear();
+                        match folded {
+                            Ok(target_bb) => {
+                                succs.push(target_bb.index());
+                                emit_inline_jump(
+                                    ba,
+                                    &mut ra,
+                                    &plan,
+                                    blk.id,
+                                    target_bb,
+                                    &block_labels,
+                                    next_emitted,
+                                );
+                            }
+                            Err(()) => match *default {
+                                SwitchDefault::Block(def_bb) => {
+                                    succs.push(def_bb.index());
+                                    emit_inline_jump(
+                                        ba,
+                                        &mut ra,
+                                        &plan,
+                                        blk.id,
+                                        def_bb,
+                                        &block_labels,
+                                        next_emitted,
+                                    );
+                                }
+                                SwitchDefault::Exit(r) => {
+                                    let exit = exits.label(ba, &ra, r);
+                                    ba.tier2_jump(exit);
+                                    // A switch fails only to raise.
+                                    end = PathEnd::Raise;
+                                }
+                            },
+                        }
+                        break 'term;
+                    }
+
+                    let src_op = use_one(ba, &mut ra, *src, term_pos, Tier2Clobber::SCRATCH);
+                    let src_tf = cur_facts.get(*src, base_ty);
+                    let src_t2 = to_tier2_fact(src_tf);
+                    let mut edge = |ba: &mut BeamModuleAssembler, ra: &mut RegAlloc<'_>, to| {
+                        edge_label(
+                            ba,
+                            ra,
+                            &plan,
+                            &mut edge_tramp_cache,
+                            &mut trampolines,
+                            &block_labels,
+                            blk.id,
+                            to,
+                        )
+                    };
+                    let default_lbl = match *default {
+                        SwitchDefault::Block(def_bb) => edge(ba, &mut ra, def_bb),
+                        SwitchDefault::Exit(r) => exits.label(ba, &ra, r),
+                    };
+
+                    match *kind {
+                        SwitchKind::Val => {
+                            let mut live_cases: Vec<(u64, Label)> = Vec::with_capacity(cases.len());
+                            for &(c, target_bb) in cases {
+                                let cf = switch_case_fact(SwitchKind::Val, c);
+                                if !cf.is_any() && src_tf.meet(cf).is_none() {
+                                    stats.dead_switch_arms_omitted += 1;
+                                    continue;
+                                }
+                                let Const::Immed(w) = c else {
+                                    unreachable!("non-immed filtered in is_native_terminator");
+                                };
+                                let lbl = edge(ba, &mut ra, target_bb);
+                                live_cases.push((w, lbl));
+                            }
+                            ba.emit_tier2_select_val(src_op, default_lbl, &live_cases);
+                        }
+                        SwitchKind::TupleArity => {
+                            let mut live_cases: Vec<(u64, Label)> = Vec::with_capacity(cases.len());
+                            for &(c, target_bb) in cases {
+                                let cf = switch_case_fact(SwitchKind::TupleArity, c);
+                                if !cf.is_any() && src_tf.meet(cf).is_none() {
+                                    stats.dead_switch_arms_omitted += 1;
+                                    continue;
+                                }
+                                let w = match c {
+                                    Const::Immed(w) | Const::Word(w) => w,
+                                    _ => unreachable!("filtered in is_native_terminator"),
+                                };
+                                let lbl = edge(ba, &mut ra, target_bb);
+                                live_cases.push((w, lbl));
+                            }
+                            ba.emit_tier2_select_tuple_arity(
+                                src_op,
+                                src_t2,
+                                default_lbl,
+                                &live_cases,
+                                &mut emit_stats,
+                            );
+                        }
+                        SwitchKind::JumpOnVal { base } => {
+                            let mut targets_lbl: Vec<Label> = Vec::with_capacity(cases.len());
+                            for &(_, target_bb) in cases {
+                                targets_lbl.push(edge(ba, &mut ra, target_bb));
+                            }
+                            ba.emit_tier2_jump_on_val(
+                                src_op,
+                                src_t2,
+                                base,
+                                default_lbl,
+                                &targets_lbl,
+                                &mut emit_stats,
+                            );
+                        }
+                    }
+                }
+                Terminator::Return(val) => {
+                    end = PathEnd::Leave { recursive: false };
+                    ba.emit_tier2_commit_htop(pending);
+                    let val = ra.flush_operand(*val, Tier2Home::X(0));
+                    match elided {
+                        Some(frames) => {
+                            let ret_loop = ba.emit_tier2_cons_loop_return(val, frames);
+                            // The return loop runs the continuation's steps and resumes there: its
+                            // PCs, the resume point's among them, resolve to the continuation.
+                            let continuation = u32::try_from(frames.return_address - code_hdr)
+                                .expect("continuation inside its module instance");
+                            record_pc_entry(&mut pc_entries, ba.tier2_offset(), continuation);
+                            let resume = ba.emit_tier2_cons_frames_return(frames, ret_loop);
+                            resume_points.push((resume, continuation));
+                        }
+                        None => ba.emit_tier2_return(val),
+                    }
+                }
+                Terminator::TailCallLocal {
+                    target_label,
+                    recursive,
+                    args,
+                } => {
+                    end = PathEnd::Leave {
+                        recursive: *recursive,
+                    };
+                    ba.emit_tier2_commit_htop(pending);
+                    let ops = flush_args(&ra, args);
+                    ba.emit_tier2_tail_call_local(ArgLabel::new(*target_label), &ops, elided);
+                }
+                Terminator::TailCallExt { export, args } => {
+                    end = PathEnd::Leave { recursive: false };
+                    ba.emit_tier2_commit_htop(pending);
+                    let ops = flush_args(&ra, args);
+                    let exp: ArgExport = ArgVal::export(*export).r#as();
+                    ba.emit_tier2_tail_call_ext(exp, &ops, elided);
+                }
+                Terminator::ExitToBaseline { reexec, .. } => {
+                    // Every `ExitToBaseline` reason raises.
+                    end = PathEnd::Raise;
+                    let exit = exits.label(ba, &ra, *reexec);
+                    ba.tier2_jump(exit);
+                }
+                _ => unreachable!("uncovered terminator handled above"),
+            }
+        }
+        paths.blocks[b].end = end;
+        paths.blocks[b].succs = succs;
+        paths.blocks[b].removed =
+            removed_in_block(&stats, removed_before, removed_by_head_copy, blk);
+        paths.blocks[b].added = added_in_block(&stats, added_before);
+    }
+    stats.paths = crate::install_rule::verdict(ir, &paths);
+
+    // Emit out-of-line phi-edge trampolines.
+    for tramp in trampolines {
+        ba.tier2_check_pending_stubs();
+        ba.tier2_bind(tramp.label);
+        ba.emit_tier2_parallel_moves(&tramp.moves);
+        ba.emit_tier2_commit_htop(tramp.commit);
+        ba.tier2_jump(tramp.target);
+    }
+    stats.body_code_size = ba.tier2_offset() - body_start;
+
+    // One exit stub per distinct exit state.
+    stats.exits_emitted = exits.stubs.len();
+    for (r_id, slots, label, kind) in exits.stubs {
+        let reexec = ir.reexec(r_id);
+        ba.tier2_check_pending_stubs();
+        record_pc_entry(&mut pc_entries, ba.tier2_offset(), reexec.baseline_pc);
+        let baseline_pc = code_hdr + reexec.baseline_pc as usize;
+        let trap_count = (kind == StubKind::Trap).then(|| {
+            trap.expect("trap stubs are emitted with trap counters")
+                .exit_addr(r_id.index())
+        });
+        // A schedule-out at the loop head: the process resumes in the region through the linked
+        // prologue, and the region's return loop returns the frames.
+        let schedules_out = targets.baseline_test_yield == Some(baseline_pc);
+        let state = Tier2ExitState {
+            // Every point but the region entry lies inside the loop.
+            elided: elided
+                .filter(|_| reexec.block != ir.entry)
+                .map(|frames| Tier2ElidedFrames {
+                    // A schedule-out's frames are returned by the region it resumes in: they
+                    // count as completed, so they do not tip the balance of rebuilt against
+                    // completed frames.
+                    counts: frames.counts.map(|c| {
+                        if schedules_out {
+                            Tier2FrameCounts {
+                                rebuilt: c.kept,
+                                ..c
+                            }
+                        } else {
+                            c
+                        }
+                    }),
+                    ..frames
+                }),
+            slots,
+            trap_count,
+            leave_frame: schedules_out,
+            cached: reexec
+                .cached
+                .iter()
+                .map(|&(reg, id)| (reg_to_home(reg), id))
+                .collect(),
+            baseline_pc,
+            fcalls_delta: reexec.fcalls_delta,
+        };
+        ba.emit_tier2_reexec_exit_stub(label, &state);
+    }
+
+    // Emit the collections of heap tests. Each stub maps to its `test_heap`, so `c_p->i` (the
+    // fragment's return address) resolves to the baseline instruction.
+    for stub in gc_stubs {
+        ba.tier2_check_pending_stubs();
+        record_pc_entry(&mut pc_entries, ba.tier2_offset(), stub.baseline_pc);
+        ba.tier2_bind(stub.label);
+        if let Some(fits) = stub.fits_exit {
+            ba.emit_tier2_heap_fits(stub.words, fits);
+        }
+        ba.emit_tier2_parallel_moves(&stub.spill);
+        ba.emit_tier2_garbage_collect(stub.words, stub.live);
+        ba.emit_tier2_parallel_moves(&stub.reload);
+        ba.tier2_jump(stub.resume);
+    }
+
+    // Emit cold body-context `badarith` raise stubs. Each raises at its baseline instruction's
+    // CP-aligned address in the module's code, as `emit_raise_exception(Label I, ...)`, so the
+    // exception PC, `c_p->i` and the saved stack trace hold module code only.
+    for stub in badarith_stubs {
+        ba.tier2_check_pending_stubs();
+        if let Some(non_small) = stub.non_small {
+            ba.tier2_bind(non_small);
+            match stub.kind {
+                BadarithStubKind::Binary { lhs, rhs, .. } => {
+                    ba.emit_tier2_arith_non_small_dispatch(&[lhs, rhs], stub.exit, stub.raise);
+                }
+                BadarithStubKind::Unary { src, .. } => {
+                    ba.emit_tier2_arith_non_small_dispatch(&[src], stub.exit, stub.raise);
+                }
+            }
+        }
+        let raise_pc =
+            code_hdr + super::align_baseline_offset(image_ops, stub.baseline_pc) as usize;
+        ba.tier2_bind(stub.raise);
+        match stub.kind {
+            BadarithStubKind::Binary { op, lhs, rhs } => {
+                ba.emit_tier2_raise_int_badarith(op, lhs, rhs, stub.pending_heap, raise_pc);
+            }
+            BadarithStubKind::Unary { op, src } => {
+                ba.emit_tier2_raise_unary_badarith(op, src, stub.pending_heap, raise_pc);
+            }
+        }
+    }
+
+    if let Some(paths) = call_light_bif {
+        ba.tier2_check_pending_stubs();
+        ba.emit_tier2_light_bif_tail(paths);
+    }
+
+    // Emit external BEAM label stubs for non-self local tail calls.
+    for &label in &plan.external_labels {
+        let target = *installed_labels
+            .get(&label)
+            .ok_or(CodegenError::MissingLabel { label })?;
+        ba.tier2_check_pending_stubs();
+        ba.emit_tier2_external_label_stub(ArgLabel::new(label), target);
+    }
+
+    stats.subchecks_omitted = emit_stats.subchecks_omitted;
+    stats.regalloc = ra.stats;
+    Ok((stats, pc_entries, resume_points))
+}
+
+/// Baseline checks the code generator has removed so far: tests and switch arms that facts
+/// decided, and arithmetic tag tests that only a dominating region check made unnecessary
+/// (`subchecks_omitted` is not counted: it includes tests the baseline omits too, for literal
+/// and `Type`-chunk operands).
+fn removed_checks(stats: &CodegenStats) -> u32 {
+    u32::try_from(
+        stats.guards_omitted
+            + stats.branches_folded
+            + stats.switches_folded
+            + stats.dead_switch_arms_omitted
+            + stats.tag_tests_removed_by_speculation
+            + stats.heap_checks_combined,
+    )
+    .expect("check count")
+}
+
+/// Instructions the region added in a block since `before`.
+fn added_in_block(stats: &CodegenStats, before: usize) -> u32 {
+    u32::try_from(added_work(stats) - before).expect("access count")
+}
+
+/// The instructions the region adds over the baseline for BIF arguments and state moves.
+fn added_work(stats: &CodegenStats) -> usize {
+    stats.bif_args_stored + stats.opaque_state_moves
+}
+
+/// Instructions needed by the copies in `moves`, before any cycle-breaking moves. A store
+/// without an encodable register or immediate source first reads the word into `TMP1`
+/// (`emit_tier2_move`). Baseline emitters already have their operands in the BEAM slots.
+fn count_move_instructions(moves: &[(Tier2Loc, Tier2Operand)]) -> usize {
+    moves
+        .iter()
+        .map(|&(dst, src)| match (dst, src) {
+            _ if Tier2Loc::of_operand(src) == Some(dst) => 0,
+            (Tier2Loc::Reg(_), _) | (_, Tier2Operand::Reg(_)) => 1,
+            (Tier2Loc::Home(_), Tier2Operand::Immed(w) | Tier2Operand::Word(w))
+                if i32::try_from(w as i64).is_ok() =>
+            {
+                1
+            }
+            (Tier2Loc::Home(_), _) => 2,
+        })
+        .sum()
+}
+
+/// The baseline checks removed in `blk`'s code: by the builder, and by the code generator since
+/// `before` except in the rotated copy of the loop head (`head_copy`, counted at the head).
+fn removed_in_block(
+    stats: &CodegenStats,
+    before: u32,
+    head_copy: u32,
+    blk: &arinsal_opt_ir::Block,
+) -> u32 {
+    removed_checks(stats) - before - head_copy + blk.removed_checks
+}
+
+/// Marks the positions of `blk` (entered with `facts`) whose operation the allocator should
+/// treat as a call, predicted with the facts each position will have.
+#[allow(clippy::too_many_arguments)]
+fn mark_calls(
+    plan: &HomePlan,
+    ra: &mut RegAlloc<'_>,
+    blk: &arinsal_opt_ir::Block,
+    limit: usize,
+    facts: &BlockFacts,
+    op_hints: &HashMap<u32, [TypeFact; 2]>,
+    pred_spec: &mut HashSet<ValueId>,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) {
+    let mut pred_facts = facts.clone();
+    pred_spec.clear();
+    for p in 0..=limit {
+        if p < limit {
+            narrow_by_op_hints(&blk.insts[p], &mut pred_facts, op_hints, base_ty);
+        }
+        if predicted_call(plan, blk, p, limit, &pred_facts, base_ty) {
+            ra.mark_call(p);
+        }
+        if p == limit || !facts_after(&blk.insts[p], &mut pred_facts, pred_spec, base_ty) {
+            break;
+        }
+    }
+}
+
+/// The value registers an exit to `r` from the current state reads.
+fn exit_registers(
+    ra: &RegAlloc<'_>,
+    r: ReexecId,
+) -> SmallVec<[arinsal_beamasm::tier2_core::Tier2Reg; 5]> {
+    ra.exit_state(r)
+        .into_iter()
+        .filter_map(|(_, op)| match op {
+            Tier2Operand::Reg(g) => Some(g),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Emits, at the end of the self loop's preheader, the test of each typed phi's entry value,
+/// exiting to the region entry when one has another type.
+#[allow(clippy::too_many_arguments)]
+fn emit_entry_types(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    ir: &FunctionIr,
+    lp: &LoopPlan,
+    exits: &mut ExitStubs<'_>,
+    term_pos: usize,
+    facts: &BlockFacts,
+    emit_stats: &mut Tier2EmitStats,
+) -> u32 {
+    let base_ty = |id: ValueId| ir.values[id.index()].ty;
+    let mut facts = facts.clone();
+    let mut emitted = 0;
+    for tp in &lp.typed {
+        let args = [tp.input];
+        if eval_test(tp.test, &args, &facts, base_ty) == TestOutcome::AlwaysTrue {
+            continue;
+        }
+        let test = to_tier2_test(tp.test);
+        let ops = use_test_operands(ba, ra, test, &args, term_pos, &facts, base_ty);
+        let exit = exits.trap(ba, ra, lp.entry_reexec);
+        ba.emit_tier2_test(test, &ops, exit, &ra.held_values(), emit_stats);
+        facts = narrow_test(tp.test, &args, &facts, base_ty).0;
+        emitted += 1;
+    }
+    emitted
+}
+
+/// Emits the self loop head again at the end of a back edge whose moves already brought the
+/// registers to the head's entry state: its reduction test and its branch, the loop body on the
+/// branch's taken side (loop rotation).
+#[allow(clippy::too_many_arguments)]
+fn emit_rotated_head(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    ir: &FunctionIr,
+    plan: &HomePlan,
+    lp: &LoopPlan,
+    exits: &mut ExitStubs<'_>,
+    block_labels: &[Label],
+    trampolines: &mut Vec<EdgeTrampoline>,
+    op_hints: &HashMap<u32, [TypeFact; 2]>,
+    pred_spec: &mut HashSet<ValueId>,
+    stats: &mut CodegenStats,
+    emit_stats: &mut Tier2EmitStats,
+    next_emitted: Option<usize>,
+    self_entry: usize,
+) {
+    let base_ty = |id: ValueId| ir.values[id.index()].ty;
+    let h = lp.head;
+    let blk = &ir.blocks[h];
+    let entered = ra.begin_block(h);
+    debug_assert!(entered, "the head's entry state is fixed by the preheader");
+    let mut facts = lp.head_facts(ir);
+    for &(v, tf) in &blk.facts {
+        facts.narrow(v, tf, base_ty);
+    }
+    let limit = blk.insts.len();
+    mark_calls(plan, ra, blk, limit, &facts, op_hints, pred_spec, base_ty);
+    let mut pending = plan.entry_pending[h];
+    for (i, inst) in blk.insts.iter().enumerate() {
+        // The head's own exits: the positions they write back are the head's.
+        match inst.op {
+            IrOp::Reexec(_) => {
+                ba.emit_tier2_commit_htop(pending);
+                pending = 0;
+            }
+            IrOp::CheckYield { cost, reexec } => {
+                let exit = exits.label(ba, ra, reexec);
+                ba.emit_tier2_check_yield(cost, exit);
+            }
+            _ => unreachable!("a rotated head only charges reductions"),
+        }
+        ra.end_inst(i);
+    }
+    let Terminator::Branch {
+        test,
+        args,
+        then_bb,
+        else_bb,
+    } = &blk.term
+    else {
+        unreachable!("a rotated head ends in a branch");
+    };
+    emit_branch(
+        ba,
+        ra,
+        plan,
+        block_labels,
+        trampolines,
+        stats,
+        emit_stats,
+        blk.id,
+        (*test, args),
+        (*then_bb, *else_bb),
+        &facts,
+        limit,
+        next_emitted,
+        lp.rotation == Some(Rotation::Then),
+        self_entry,
+    );
+}
+
+/// Emits a two-way branch of block `from` with the facts `facts` at its terminator
+/// (position `term_pos`): a decided test jumps to its side; otherwise the test jumps to the else
+/// side when it fails, or with `jump_on_pass` to the then side when it holds, and the other
+/// side follows (a jump unless it is `next_emitted`).
+#[allow(clippy::too_many_arguments)]
+fn emit_branch(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    plan: &HomePlan,
+    block_labels: &[Label],
+    trampolines: &mut Vec<EdgeTrampoline>,
+    stats: &mut CodegenStats,
+    emit_stats: &mut Tier2EmitStats,
+    from: BlockId,
+    (test, args): (TestOp, &[ValueId]),
+    (then_bb, else_bb): (BlockId, BlockId),
+    facts: &BlockFacts,
+    term_pos: usize,
+    next_emitted: Option<usize>,
+    jump_on_pass: bool,
+    self_entry: usize,
+) {
+    let ir = ra.ir();
+    let base_ty = |id: ValueId| ir.values[id.index()].ty;
+    let mut cache: HashMap<BlockId, Label> = HashMap::new();
+    match eval_test(test, args, facts, base_ty) {
+        TestOutcome::AlwaysTrue | TestOutcome::AlwaysFalse => {
+            stats.branches_folded += 1;
+            let to = if eval_test(test, args, facts, base_ty) == TestOutcome::AlwaysTrue {
+                then_bb
+            } else {
+                else_bb
+            };
+            emit_inline_jump(ba, ra, plan, from, to, block_labels, next_emitted);
+        }
+        TestOutcome::Unknown => {
+            let t2 = to_tier2_test(test);
+            let ops = use_test_operands(ba, ra, t2, args, term_pos, facts, base_ty);
+            let (taken, rest) = if jump_on_pass {
+                (then_bb, else_bb)
+            } else {
+                (else_bb, then_bb)
+            };
+            let lbl = edge_label(
+                ba,
+                ra,
+                plan,
+                &mut cache,
+                trampolines,
+                block_labels,
+                from,
+                taken,
+            );
+            if let Tier2Test::IsSelfExport { export } = t2 {
+                debug_assert!(!jump_on_pass, "a self export back edge is no rotated head");
+                ba.emit_tier2_self_export_test(export, self_entry, lbl);
+            } else if jump_on_pass {
+                ba.emit_tier2_test_pass(t2, &ops, lbl);
+            } else {
+                ba.emit_tier2_test(t2, &ops, lbl, &ra.held_values(), emit_stats);
+            }
+            emit_inline_jump(ba, ra, plan, from, rest, block_labels, next_emitted);
+        }
+    }
+}
+
+/// Emits the moves of the edge `from -> to`, the heap commit, and the jump (elided when `to` is
+/// the next emitted block).
+fn emit_inline_jump(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    plan: &HomePlan,
+    from: BlockId,
+    to: BlockId,
+    block_labels: &[Label],
+    next_emitted: Option<usize>,
+) {
+    let moves = ra.edge_moves(from, to);
+    if !moves.is_empty() {
+        ba.emit_tier2_parallel_moves(&moves);
+    }
+    ba.emit_tier2_commit_htop(edge_commit(plan, from, to));
+    if next_emitted != Some(to.index()) {
+        ba.tier2_jump(block_labels[to.index()]);
+    }
+}
+
+/// The branch target of the edge `from -> to`: the block itself, or a trampoline (shared per
+/// target) carrying the edge's moves and heap commit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn edge_label(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    plan: &HomePlan,
+    cache: &mut HashMap<BlockId, Label>,
+    trampolines: &mut Vec<EdgeTrampoline>,
+    block_labels: &[Label],
+    from: BlockId,
+    to: BlockId,
+) -> Label {
+    if let Some(&lbl) = cache.get(&to) {
+        return lbl;
+    }
+    let moves = ra.edge_moves(from, to);
+    let commit = edge_commit(plan, from, to);
+    let lbl = if moves.is_empty() && commit == 0 {
+        block_labels[to.index()]
+    } else {
+        let tramp = ba.tier2_new_label();
+        trampolines.push(EdgeTrampoline {
+            label: tramp,
+            moves,
+            commit,
+            target: block_labels[to.index()],
+        });
+        tramp
+    };
+    cache.insert(to, lbl);
+    lbl
+}
+
+struct FailEdge<'a> {
+    cache: &'a mut HashMap<BlockId, Label>,
+    trampolines: &'a mut Vec<EdgeTrampoline>,
+    block_labels: &'a [Label],
+}
+
+struct Site<'a> {
+    b: usize,
+    blk: &'a arinsal_opt_ir::Block,
+    i: usize,
+}
+
+/// The fail label of the BIF at `site`: its block's fail edge when it ends a guard block (the
+/// baseline jumps to its fail label), else the exit to its re-execution point, where the
+/// baseline instruction runs the BIF again and raises (`i_bif_body_shared`,
+/// `handle_element_error`).
+fn bif_fail_label(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    plan: &HomePlan,
+    exits: &mut ExitStubs,
+    edge: FailEdge<'_>,
+    site: Site<'_>,
+) -> Label {
+    let Site { b, blk, i } = site;
+    match blk.term {
+        Terminator::GuardFailBranch { fail_bb, .. }
+            if i + 1 == blk.insts.len() && has_fail_edge(blk) =>
+        {
+            edge_label(
+                ba,
+                ra,
+                plan,
+                edge.cache,
+                edge.trampolines,
+                edge.block_labels,
+                blk.id,
+                fail_bb,
+            )
+        }
+        _ => {
+            let r = plan.inst_exit[b][i].expect("a body BIF exits to its re-execution point");
+            exits.label(ba, ra, r)
+        }
+    }
+}
+
+/// Where the arguments of a call are read to write `X0..`.
+fn flush_args(ra: &RegAlloc<'_>, args: &[ValueId]) -> SmallVec<[Tier2Operand; 4]> {
+    args.iter()
+        .enumerate()
+        .map(|(i, &v)| ra.flush_operand(v, Tier2Home::X(i as u32)))
+        .collect()
+}
+
+/// The facts of `args`.
+fn arg_facts(
+    args: &[ValueId],
+    facts: &BlockFacts,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) -> SmallVec<[TypeFact; 3]> {
+    args.iter().map(|&v| facts.get(v, base_ty)).collect()
+}
+
+/// Whether position `p` of `blk` (its terminator at `limit`) writes every value register with
+/// the facts it has there. Comparisons that save their live registers keep their values.
+fn predicted_call(
+    plan: &HomePlan,
+    blk: &arinsal_opt_ir::Block,
+    p: usize,
+    limit: usize,
+    facts: &BlockFacts,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) -> bool {
+    let test_clobber = |test: TestOp, args: &[ValueId]| {
+        if !matches!(eval_test(test, args, facts, base_ty), TestOutcome::Unknown) {
+            return Tier2Clobber::SCRATCH;
+        }
+        let current: SmallVec<[(Tier2Operand, Tier2Fact); 2]> = args
+            .iter()
+            // Only a constant operand matters to the prediction; a value is in its home.
+            .map(|&v| {
+                let op = plan.loc(v).map(crate::codegen::homes::ValueLoc::to_operand);
+                (
+                    op.unwrap_or_else(|e| unreachable!("{e}")),
+                    to_tier2_fact(facts.get(v, base_ty)),
+                )
+            })
+            .collect();
+        tier2_test_clobber(to_tier2_test(test), &current)
+    };
+    let clobber = if p < limit {
+        match &blk.insts[p].op {
+            IrOp::Guard { test, args, .. } => test_clobber(*test, args),
+            IrOp::GuardBif { .. } => Tier2Clobber::ALL,
+            op if is_opaque_op(op) => Tier2Clobber::ALL,
+            _ => Tier2Clobber::SCRATCH,
+        }
+    } else {
+        match &blk.term {
+            Terminator::Branch { test, args, .. }
+                if p == blk.insts.len() && is_covered_terminator(blk) =>
+            {
+                test_clobber(*test, args)
+            }
+            _ => Tier2Clobber::SCRATCH,
+        }
+    };
+    clobber == Tier2Clobber::ALL
+}
+
+/// Operand of one use by instruction `i` of an operation writing `clobber`, after the
+/// allocator's moves for it are emitted.
+fn use_one(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    v: ValueId,
+    i: usize,
+    clobber: Tier2Clobber,
+) -> Tier2Operand {
+    ra.clobber(clobber);
+    let op = ra.use_value(v, i, clobber);
+    ba.emit_tier2_parallel_moves(&ra.take_moves());
+    op
+}
+
+/// Operands of instruction `i` that only stores them (`put_list`, `put_tuple2`): a value in
+/// memory is stored from memory, never loaded for the store alone. The stores write only
+/// `TMP1` ([`Tier2Clobber::NONE`]).
+fn use_plain_operands(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    args: &[ValueId],
+    i: usize,
+) -> SmallVec<[Tier2Operand; 4]> {
+    let ops = args
+        .iter()
+        .map(|&v| ra.use_value(v, i, Tier2Clobber::NONE))
+        .collect();
+    ba.emit_tier2_parallel_moves(&ra.take_moves());
+    ops
+}
+
+/// Operands of instruction `i` of an operation writing `clobber`: the registers it writes are
+/// freed first, then the operands are placed.
+fn use_operands(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    args: &[ValueId],
+    i: usize,
+    clobber: Tier2Clobber,
+) -> SmallVec<[Tier2Operand; 3]> {
+    ra.clobber(clobber);
+    let ops = args.iter().map(|&v| ra.use_value(v, i, clobber)).collect();
+    ba.emit_tier2_parallel_moves(&ra.take_moves());
+    ops
+}
+
+/// Operands and facts of a test at position `i`: the registers a generic comparison may write
+/// are freed first ([`tier2_test_clobber`]).
+fn use_test_operands(
+    ba: &mut BeamModuleAssembler,
+    ra: &mut RegAlloc<'_>,
+    test: Tier2Test,
+    args: &[ValueId],
+    i: usize,
+    facts: &BlockFacts,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) -> SmallVec<[(Tier2Operand, Tier2Fact); 2]> {
+    let current: SmallVec<[(Tier2Operand, Tier2Fact); 2]> = args
+        .iter()
+        .map(|&v| (ra.operand(v), to_tier2_fact(facts.get(v, base_ty))))
+        .collect();
+    let clobber = tier2_test_clobber(test, &current);
+    ra.clobber(clobber);
+    let ops = args
+        .iter()
+        .map(|&v| {
+            (
+                ra.use_value(v, i, clobber),
+                to_tier2_fact(facts.get(v, base_ty)),
+            )
+        })
+        .collect();
+    ba.emit_tier2_parallel_moves(&ra.take_moves());
+    ops
+}
+
+/// Pending heap bytes the edge `from -> to` adds to `HTOP` (`to` starts with a re-execution
+/// point).
+fn edge_commit(plan: &HomePlan, from: BlockId, to: BlockId) -> i32 {
+    plan.edge_commit
+        .get(&(from.index(), to.index()))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Counts a list or tuple type test: emitted, or removed because a dominating region test
+/// (not the block's static facts) decides it.
+fn count_type_test(
+    test: TestOp,
+    args: &[ValueId],
+    cur: &BlockFacts,
+    static_facts: &BlockFacts,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+    stats: &mut CodegenStats,
+) {
+    if !matches!(
+        test,
+        TestOp::IsList
+            | TestOp::IsNonemptyList
+            | TestOp::IsTuple
+            | TestOp::IsTupleOfArity(_)
+            | TestOp::TestArity(_)
+            | TestOp::IsTaggedTuple { .. }
+    ) {
+        return;
+    }
+    match eval_test(test, args, cur, base_ty) {
+        TestOutcome::Unknown => stats.type_tests_emitted += 1,
+        _ if matches!(
+            eval_test(test, args, static_facts, base_ty),
+            TestOutcome::Unknown
+        ) =>
+        {
+            stats.type_tests_removed_by_speculation += 1;
+        }
+        _ => {}
+    }
+}
+
+/// Narrows the operands of an arithmetic `inst` by the compiler's types at its baseline
+/// instruction (`arith_operand_type_hints`: the Type chunk entries BeamAsm's `instr_arith.cpp`
+/// reads as `exact_type`). Applied before both the call prediction and the emission, so the two
+/// see the same facts.
+fn narrow_by_op_hints(
+    inst: &arinsal_opt_ir::IrInst,
+    facts: &mut BlockFacts,
+    op_hints: &HashMap<u32, [TypeFact; 2]>,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) {
+    let Some(&[h0, h1]) = op_hints.get(&inst.baseline_pc) else {
+        return;
+    };
+    match &inst.op {
+        IrOp::Arith { lhs, rhs, .. } => {
+            facts.narrow(*lhs, h0, base_ty);
+            facts.narrow(*rhs, h1, base_ty);
+        }
+        IrOp::UnaryArith { src, .. } => {
+            facts.narrow(*src, h0, base_ty);
+        }
+        _ => {}
+    }
+}
+
+/// The facts the rest of the block has after `inst` ran natively and passed (typed
+/// speculation): a passed test narrows its operands; a small-integer operation leaves each
+/// operand small within its own range and its result small within the result range. Returns
+/// `false` when `inst` always leaves the region (a test that always fails, an operand that is
+/// never a small integer).
+fn facts_after(
+    inst: &arinsal_opt_ir::IrInst,
+    facts: &mut BlockFacts,
+    spec_small: &mut HashSet<ValueId>,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) -> bool {
+    match &inst.op {
+        IrOp::Guard { test, args, .. } => match eval_test(*test, args, facts, base_ty) {
+            TestOutcome::AlwaysTrue => true,
+            TestOutcome::AlwaysFalse => false,
+            TestOutcome::Unknown => {
+                *facts = narrow_test(*test, args, facts, base_ty).0;
+                true
+            }
+        },
+        IrOp::Arith { op, lhs, rhs, .. } => {
+            let (Some(lr), Some(rr)) = (
+                small_range(facts.get(*lhs, base_ty)),
+                small_range(facts.get(*rhs, base_ty)),
+            ) else {
+                return false;
+            };
+            let res = arith_range(*op, lr, rr);
+            speculate_small(*lhs, lr, facts, spec_small, base_ty);
+            speculate_small(*rhs, rr, facts, spec_small, base_ty);
+            speculate_result(inst, res, facts, spec_small, base_ty);
+            true
+        }
+        IrOp::MulAdd {
+            lhs, rhs, addend, ..
+        } => {
+            let ranges = [*lhs, *rhs, *addend].map(|v| small_range(facts.get(v, base_ty)));
+            let [Some(lr), Some(rr), Some(ar)] = ranges else {
+                return false;
+            };
+            let res = lr.bounds_mul(rr).bounds_add(ar);
+            for (v, r) in [(*lhs, lr), (*rhs, rr), (*addend, ar)] {
+                speculate_small(v, r, facts, spec_small, base_ty);
+            }
+            speculate_result(inst, res, facts, spec_small, base_ty);
+            true
+        }
+        IrOp::UnaryArith { op, src, .. } => {
+            let Some(sr) = small_range(facts.get(*src, base_ty)) else {
+                return false;
+            };
+            let res = match op {
+                UnaryArithOp::Neg => sr.bounds_neg(),
+                UnaryArithOp::Bnot => sr.bnot(),
+            };
+            speculate_small(*src, sr, facts, spec_small, base_ty);
+            speculate_result(inst, res, facts, spec_small, base_ty);
+            true
+        }
+        // `min`/`max` returns one of its operands: its result has their facts as the region
+        // has them here, speculated small operands included.
+        IrOp::PureBif {
+            op: PureBifOp::Min | PureBifOp::Max,
+            ..
+        } => {
+            let dst = inst.dst.expect("min/max defines a value");
+            let res = eval_op_result(&inst.op, facts, base_ty);
+            facts.narrow(dst, res, base_ty);
+            true
+        }
+        _ => true,
+    }
+}
+
+/// The result of a small-integer operation is small, within `res` where that fits.
+fn speculate_result(
+    inst: &arinsal_opt_ir::IrInst,
+    res: IntRange,
+    facts: &mut BlockFacts,
+    spec_small: &mut HashSet<ValueId>,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) {
+    let dst = inst.dst.expect("arithmetic defines a value");
+    let res_small = res.meet(IntRange::SMALL).unwrap_or(IntRange::SMALL);
+    speculate_small(dst, res_small, facts, spec_small, base_ty);
+}
+
+fn speculate_small(
+    v: ValueId,
+    range: IntRange,
+    facts: &mut BlockFacts,
+    spec_small: &mut HashSet<ValueId>,
+    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+) {
+    if !to_tier2_fact(facts.get(v, base_ty)).always_small() {
+        spec_small.insert(v);
+    }
+    facts.narrow(v, TypeFact::integer_range(range), base_ty);
+}
+
+/// Counts an operand whose tag test is gone only because a dominating region check proved it small
+/// (the static facts alone would have kept the test).
+fn count_speculated(v: ValueId, spec_small: &HashSet<ValueId>, stats: &mut CodegenStats) {
+    if spec_small.contains(&v) {
+        stats.tag_tests_removed_by_speculation += 1;
+    }
+}

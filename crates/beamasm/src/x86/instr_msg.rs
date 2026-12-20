@@ -36,7 +36,7 @@ const fn flags_ref() -> Mem {
 
 impl BeamModuleAssembler {
     /// `a.lea(reg, x86::qword_ptr(label))`.
-    fn lea_label(&mut self, reg: arinsal_x64::enc::Gp, label: arinsal_x64::buf::Label) {
+    pub(crate) fn lea_label(&mut self, reg: arinsal_x64::enc::Gp, label: arinsal_x64::buf::Label) {
         self.asm
             .a
             .emit_rip_label(label, |e| e.lea(reg, Mem::rip(0, 8)));

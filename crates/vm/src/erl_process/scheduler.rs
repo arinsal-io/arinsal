@@ -579,7 +579,22 @@ fn schedule_out_process(
             Some(dirty_run_queue(kind))
         }
         Some(_) => None,
-        None if enqueue != Enqueue::Not => Some(p.select_enqueue_run_queue(prio)),
+        None if enqueue != Enqueue::Not => {
+            // Beyond erts: the optimizing tier's hotness sample, taken where a normal scheduler
+            // puts a process that left its slice runnable back in a run queue, so waits and exits
+            // cost nothing. A process continuing its exit is no position: erts leaves its `current`
+            // at `&p->u.initial` (erl_create_process) or its last yield.
+            if !state.intersects(psflg::EXITING)
+                && let Some(ring) = esdp.tier2_samples.as_deref()
+            {
+                crate::beamasm_integration::tier2::erts_tier2_sample(
+                    esdp,
+                    ring,
+                    proc_ref::raw::current(p),
+                );
+            }
+            Some(p.select_enqueue_run_queue(prio))
+        }
         None => None,
     };
     if let Some(runq) = runq {

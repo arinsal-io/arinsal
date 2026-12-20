@@ -40,6 +40,9 @@ pub enum ExecError {
     InvalidSpan,
     /// The platform does not provide the requested mapping.
     UnsupportedTarget,
+    /// No executable mapping landed inside the window a span must lie in
+    /// ([`JitAllocator::alloc_within`]).
+    OutOfReach,
 }
 
 impl fmt::Display for ExecError {
@@ -64,6 +67,7 @@ impl fmt::Display for ExecError {
             Self::UnsupportedTarget => {
                 f.write_str("executable mapping is unsupported on this target")
             }
+            Self::OutOfReach => f.write_str("no executable mapping inside the requested window"),
         }
     }
 }
@@ -81,7 +85,9 @@ impl From<ExecError> for std::io::Error {
             }
             ExecError::InvalidSpan => Self::new(ErrorKind::NotFound, error),
             ExecError::UnsupportedTarget => Self::new(ErrorKind::Unsupported, error),
-            ExecError::ProtectionFailed(_) | ExecError::NotInitialized => Self::other(error),
+            ExecError::ProtectionFailed(_) | ExecError::NotInitialized | ExecError::OutOfReach => {
+                Self::other(error)
+            }
         }
     }
 }

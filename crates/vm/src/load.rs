@@ -73,8 +73,20 @@ pub(crate) fn code_table_bytes() -> CodeTableBytes {
         fun_table: crate::erl_fun::table().table_bytes() as u64,
         fun_list: crate::erl_fun::erts_fun_entries_sz() as u64,
         module_refs: crate::beam_ranges::erts_ranges_sz() as u64,
-        loaded_code: ERTS_TOTAL_CODE_SIZE.load(Ordering::Relaxed) as u64,
+        loaded_code: erts_total_code_size(),
     }
+}
+
+/// `erts_total_code_size`: the JIT code of the loaded modules and, beyond erts, of the tier-2
+/// regions. Both are executable memory the JIT allocates on its own (W^X), outside every
+/// allocator, so `erts_memory` adds them to `code` and to `total` (hence `system`) alike.
+// Port of erts/emulator/beam/erl_alloc.c (erts_memory: `size.code += erts_total_code_size`,
+// `size.total += erts_total_code_size` under BEAMASM), OTP-29.1.1.
+fn erts_total_code_size() -> u64 {
+    ERTS_TOTAL_CODE_SIZE.load(Ordering::Relaxed) as u64
+        + crate::beamasm_integration::tier2::erts_tier2()
+            .regions
+            .bytes()
 }
 
 /// The record definitions of the module: `erts_record_put` of each record of the `Recs`
@@ -166,9 +178,8 @@ pub(crate) fn erts_prepare_loading(
 ) -> Result<(), PrepareLoadingError> {
     stp.set_module(module, group_leader);
     let state = stp.stp_mut();
-    if let Err(error) = arinsal_beamops::beamfile_read(bytes, &mut state.beam) {
-        return Err(beamfile_read_error(state, error));
-    }
+    let chunks = arinsal_beamops::beamfile_read(bytes, &mut state.beam)
+        .map_err(|error| beamfile_read_error(state, error))?;
     let beam = &state.beam;
     if beam.module != Term::atom(module) {
         let mut text = b"module name in object code is ".to_vec();
@@ -197,7 +208,15 @@ pub(crate) fn erts_prepare_loading(
         );
         return Err(PrepareLoadingError::BadFile);
     }
-    crate::beam_load::load_code(state, bytes).map_err(|_| PrepareLoadingError::BadFile)
+    let line_breakpoints = crate::trace_bp::line_breakpoints_instrumented();
+    let coverage_mode = crate::erl_init::erts_coverage_mode();
+    crate::beam_load::load_code(state, bytes, line_breakpoints, coverage_mode)
+        .map_err(|_| PrepareLoadingError::BadFile)?;
+    // Beyond erts: the optimizing tier keeps the loader's inputs for a replay at tier-up.
+    let area = crate::code_ix::raw::code_header_literal_area_range(state.code_hdr as usize);
+    let source = arinsal_beamops::capture_tier2_source(&state.beam, &chunks, area);
+    state.set_tier2_source(source);
+    Ok(())
 }
 
 /// Installs the code prepared in `stp` into the open staging code index, then frees what the
@@ -217,6 +236,8 @@ pub(crate) fn erts_finish_loading(staging: &crate::code_ix::Staging, stp: &Loade
     } else if module_entry.curr().is_some() {
         crate::export::delete_code(module_name, ix);
         arinsal_term::delete_module_record_definitions(module_name);
+        // Beyond erts: the old instance keeps its tier-2 regions until its purge. A region
+        // calls other code through exports as the baseline does, so the load unlinks none.
         module_entry.make_current_old();
     }
     beam_load_finalize_code(stp, staging, module_entry, on_load);
@@ -245,7 +266,7 @@ fn beam_load_finalize_code(
     install_record_definitions(&prepared.beam);
     crate::native_bridge::update_perf_map(code_hdr, code_hdr + code_size);
     inst_p.erts_seal_module();
-    stp.release_code();
+    inst_p.set_tier2_source(stp.release_code());
     module_entry.install(inst_p, on_load);
 }
 

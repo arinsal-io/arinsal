@@ -1,0 +1,14 @@
+[package]
+name = "arinsal_opt_ir"
+description = "SSA IR with re-execution points and type facts for the optimizing JIT tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arinsal_term.workspace = true
+smallvec = "1.15.1"

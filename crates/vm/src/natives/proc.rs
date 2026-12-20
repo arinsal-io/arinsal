@@ -1502,7 +1502,10 @@ fn current_function(
 ) -> Term {
     let (mut current, i) = {
         let rp = src.read(p.process());
-        (rp.heap.abi.current, rp.heap.abi.i.addr())
+        (
+            rp.heap.abi.current,
+            crate::beam_ranges::erts_tier2_code_pc(rp.heap.abi.i.addr()),
+        )
     };
     let mut write_current = false;
     let mut current_info = std::mem::MaybeUninit::uninit();
@@ -1872,7 +1875,7 @@ pub(crate) fn erts_stack_dump(to: &mut impl std::io::Write, process: &Process) {
 pub(crate) fn erts_program_counter_info(to: &mut impl std::io::Write, process: &Process) {
     use crate::psflg;
 
-    let pc = process.heap.abi.i.addr();
+    let pc = crate::beam_ranges::erts_tier2_code_pc(process.heap.abi.i.addr());
     erts_print!(to, "Program counter: {pc:#018x} (");
     print_function_from_pc(to, pc);
     erts_print!(to, ")\n");

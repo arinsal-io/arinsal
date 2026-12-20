@@ -702,6 +702,14 @@ pub(crate) fn erts_install_breakpoints(functions: &[BpFunction]) {
             continue;
         }
         if mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP == 0 {
+            // A tier-2 region leaves the prologue first (the erts word and no flag), so the
+            // trampoline dispatches on the breakpoint flag alone. The install barrier precedes
+            // the switch to staged breakpoint data.
+            crate::beamasm_integration::tier2::erts_tier2_unlink_unsealed(
+                mi,
+                ci,
+                arinsal_tier2_rt::UnlinkCause::Breakpoint,
+            );
             // The breakpoint is disabled in the active data and enabled in the staging data:
             // it becomes enabled when the breakpoint index is switched.
             mi.erts_asm_bp_set_flag(ci, ERTS_ASM_BP_FLAG_BP);
@@ -728,6 +736,8 @@ pub(crate) fn erts_uninstall_breakpoints(functions: &[BpFunction]) {
 // Port of erts/emulator/beam/erl_bif_trace.c:2942 (install_exp_breakpoints), OTP-29.1.1.
 pub(crate) fn install_exp_breakpoints(exports: &[BpFunction]) {
     for function in exports {
+        // Beyond erts: a tier-2 region calls through the export as the baseline does, so a
+        // global breakpoint unlinks no region.
         let export = crate::natives::raw::export_of_info(function.code_info);
         crate::export::install_exp_breakpoint(export);
         raw::install_additional_session(function.code_info, None);

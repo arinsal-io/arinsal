@@ -30,4 +30,11 @@ pub mod process_main;
 #[allow(unsafe_code)]
 mod raw;
 pub mod rt;
+pub mod tier2_bif;
+pub mod tier2_core;
+pub mod tier2_exit;
+pub mod tier2_opaque;
+pub mod tier2_region;
+pub mod tier2_trap;
 pub use beam_asm::*;
+pub use beam_asm_module::BeamModuleAssembler;

@@ -36,9 +36,33 @@ pub(super) fn erts_write_code(instance: &crate::module::ModuleInstance, exec: us
     let rw = instance.erts_writable_code_ptr(exec);
     // SAFETY: `exec` and `rw` are the two views of the same bytes of the instance's live span
     // (checked above), unsealed by the caller. The writers of loaded code (breakpoints, line
-    // breakpoints, `gen_bp`, NIF loading) hold the code modification or the code load
-    // permission, as in erts, so no other thread writes the range meanwhile.
-    unsafe { arinsal_beamjit::write_code(exec as *const u8, rw as *mut u8, bytes) };
+    // breakpoints, `gen_bp`, NIF loading, tier-2 prologue install/unlink) hold the code
+    // modification or the code load permission, as in erts, so no other thread writes the
+    // range meanwhile. The prologue word (aligned 8 bytes on x86-64, an aligned 4-byte branch
+    // word on AArch64) and the flag byte are single Release stores, so concurrent instruction
+    // fetchers observe either the old or the new word, never a mix, as erts' one word store.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if bytes.len() == 8 && rw.is_multiple_of(8) {
+            let word = u64::from_ne_bytes(bytes.try_into().expect("8-byte code word"));
+            std::sync::atomic::AtomicU64::from_ptr(rw as *mut u64)
+                .store(word, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if bytes.len() == 4 && rw.is_multiple_of(4) {
+            let word = u32::from_ne_bytes(bytes.try_into().expect("4-byte code word"));
+            std::sync::atomic::AtomicU32::from_ptr(rw as *mut u32)
+                .store(word, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if bytes.len() == 1 {
+            std::sync::atomic::AtomicU8::from_ptr(rw as *mut u8)
+                .store(bytes[0], std::sync::atomic::Ordering::Release);
+            return;
+        }
+        arinsal_beamjit::write_code(exec as *const u8, rw as *mut u8, bytes);
+    };
 }
 
 /// Reads `bytes.len()` bytes of loaded code at `address`.
@@ -209,5 +233,43 @@ impl<'a> ModuleRw<'a> {
         let bytes = bytes.as_ref();
         let at = rx - self.rx_base;
         self.rw[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+/// Stores `word` at `offset` of the unlinked, unsealed region `memory` through its writable alias
+/// as one aligned atomic store, so a scheduler that jumps to the word meanwhile fetches either the
+/// old or the new instruction.
+// Anchor: as `erts_write_code` above (erts_asm_bp_enable: one aligned word store patches
+// running code), OTP-29.1.1.
+pub(super) fn store_region_word(
+    memory: &mut arinsal_tier2_rt::RegionMemory,
+    offset: usize,
+    word: arinsal_beamasm::tier2_exit::Tier2PatchWord,
+) {
+    #[cfg(target_arch = "x86_64")]
+    let bytes: [u8; 8] = word;
+    #[cfg(target_arch = "aarch64")]
+    let bytes = word.to_le_bytes();
+    let rw = memory
+        .writable(offset, bytes.len())
+        .expect("resume point inside its region")
+        .as_mut_ptr();
+    assert!(
+        rw.addr().is_multiple_of(bytes.len()),
+        "an aligned resume word"
+    );
+    // SAFETY: `rw` is the checked, aligned writable alias of the word's bytes the region owns;
+    // the caller holds the code modification permission, so no other thread writes them.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        std::sync::atomic::AtomicU64::from_ptr(rw.cast::<u64>()).store(
+            u64::from_le_bytes(bytes),
+            std::sync::atomic::Ordering::Release,
+        );
+        #[cfg(target_arch = "aarch64")]
+        std::sync::atomic::AtomicU32::from_ptr(rw.cast::<u32>()).store(
+            u32::from_le_bytes(bytes),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 }

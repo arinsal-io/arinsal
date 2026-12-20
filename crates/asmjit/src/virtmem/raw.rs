@@ -1,7 +1,6 @@
 //! Port of erts/emulator/asmjit/core/virtmem.cpp, OTP-29.1.1.
 
 use crate::ExecError;
-use core::ptr;
 
 #[cfg(target_os = "linux")]
 mod file;
@@ -15,8 +14,10 @@ pub(crate) struct DualMapping {
     pub(crate) rw: *mut u8,
 }
 
+/// Maps `size` bytes of RWX memory. `rx_hint` is null (erts) or, for a block of tier-2 region
+/// code, the address the caller would like the mapping at: a hint the kernel may ignore.
 // Port of erts/emulator/asmjit/core/virtmem.cpp (alloc), OTP-29.1.1.
-pub(crate) fn alloc(size: usize) -> Result<DualMapping, ExecError> {
+pub(crate) fn alloc(size: usize, rx_hint: *mut u8) -> Result<DualMapping, ExecError> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let map_jit = libc::MAP_JIT;
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
@@ -24,6 +25,7 @@ pub(crate) fn alloc(size: usize) -> Result<DualMapping, ExecError> {
     #[cfg(not(target_os = "macos"))]
     let map_jit = 0;
     let rx = map_memory(
+        rx_hint,
         size,
         libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
         libc::MAP_PRIVATE | libc::MAP_ANON | map_jit,
@@ -32,15 +34,16 @@ pub(crate) fn alloc(size: usize) -> Result<DualMapping, ExecError> {
     Ok(DualMapping { rx, rw: rx })
 }
 
+/// Maps the two aliases of `size` bytes, the RX one at `rx_hint` as [`alloc`] does.
 // Port of erts/emulator/asmjit/core/virtmem.cpp (alloc_dual_mapping), OTP-29.1.1.
-pub(crate) fn alloc_dual_mapping(size: usize) -> Result<DualMapping, ExecError> {
+pub(crate) fn alloc_dual_mapping(size: usize, rx_hint: *mut u8) -> Result<DualMapping, ExecError> {
     #[cfg(target_os = "linux")]
-    return file::alloc_dual_mapping_using_file(size);
+    return file::alloc_dual_mapping_using_file(size, rx_hint);
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return mach::alloc_dual_mapping_using_mach_vm_remap(size);
+    return mach::alloc_dual_mapping_using_mach_vm_remap(size, rx_hint);
     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "x86_64"))))]
     {
-        let _ = size;
+        let _ = (size, rx_hint);
         Err(ExecError::UnsupportedTarget)
     }
 }
@@ -54,9 +57,17 @@ pub(crate) fn release(mapping: &DualMapping, size: usize) {
 }
 
 // Port of erts/emulator/asmjit/core/virtmem.cpp (map_memory, unmap_memory), OTP-29.1.1.
-fn map_memory(size: usize, protection: i32, flags: i32, fd: i32) -> Result<*mut u8, ExecError> {
-    // SAFETY: null lets the kernel select a new mapping. fd is either live or -1 for MAP_ANON.
-    let address = unsafe { libc::mmap(ptr::null_mut(), size, protection, flags, fd, 0) };
+fn map_memory(
+    hint: *mut u8,
+    size: usize,
+    protection: i32,
+    flags: i32,
+    fd: i32,
+) -> Result<*mut u8, ExecError> {
+    // SAFETY: without MAP_FIXED the kernel selects a new mapping and takes `hint` (null in
+    // erts) only as a hint, never replacing a live mapping. fd is either live or -1 for
+    // MAP_ANON.
+    let address = unsafe { libc::mmap(hint.cast(), size, protection, flags, fd, 0) };
     if address == libc::MAP_FAILED {
         Err(ExecError::MappingFailed(std::io::Error::last_os_error()))
     } else {

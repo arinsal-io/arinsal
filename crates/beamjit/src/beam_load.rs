@@ -3,17 +3,106 @@
 //! selects the specific instruction and hands it directly to `beam_load_emit_op` of the JIT
 //! (jit/asm_load.c), which emits it into `stp->ba`.
 
-use arinsal_beamops::{LoadCode, LoadCodeError, LoaderState, TeResult};
+use arinsal_beamasm::common::args::ArgVal;
+use arinsal_beamops::{BeamOpArg, LoadCode, LoadCodeError, LoaderState, ReadStep, TeResult};
 
 /// `load_code(stp)`: the code of the module of `stp` (read from `input` by `beamfile_read`,
 /// prepared by `beam_load_prepare_emit`) emitted into `stp->ba`, one specific instruction at a
 /// time as the transformation engine produces them.
 // Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
 pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeError> {
+    load_code_with(stp, input, &mut Load)
+}
+
+/// Beyond erts: what the optimizing tier's replay of `load_code` does with the module's code.
+/// The replay emits only the functions it compiles; the others are loaded without emission
+/// (the transformation engine still runs, so the file's dynamic literals and the loader state
+/// stay as in the load) or only read.
+pub trait Replay {
+    /// A generic instruction the code reader produced (its opcode and operands).
+    fn read(&mut self, stp: &LoaderState, opcode: i32, args: &[BeamOpArg]) -> ReadStep;
+    /// Whether the selected instruction `specific` is emitted; before `true` the replay may
+    /// position `stp` and `stp->ba` at the instruction's function.
+    fn emit(&mut self, stp: &mut LoaderState, specific: u16) -> bool;
+    /// An emitted instruction, with the operands as `beam_load_emit_op` massaged them, after
+    /// its code is in `stp->ba`. `false` frees the rest of the chain: nothing after it is
+    /// emitted.
+    fn record(&mut self, stp: &LoaderState, specific: u16, args: &[ArgVal]) -> bool;
+}
+
+/// `load_code(stp)` replayed over a module's retained inputs for the optimizing tier: the same
+/// loop and emitter, with `replay` deciding per instruction (see [`Replay`]).
+// Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
+pub fn replay_code(
+    stp: &mut LoaderState,
+    input: &[u8],
+    replay: &mut impl Replay,
+) -> Result<(), LoadCodeError> {
+    load_code_with(stp, input, &mut Replaying(replay))
+}
+
+/// The steps of the `load_code` loop that differ between a load and a replay.
+trait LoadSteps {
+    fn read(&mut self, stp: &LoaderState, opcode: i32, args: &[BeamOpArg]) -> ReadStep;
+    /// Emits the selected instruction; `false` frees the rest of the chain.
+    fn emit(&mut self, stp: &mut LoaderState) -> Result<bool, LoadCodeError>;
+}
+
+/// A module load: every instruction is loaded and emitted.
+struct Load;
+
+impl LoadSteps for Load {
+    #[inline(always)]
+    fn read(&mut self, _: &LoaderState, _: i32, _: &[BeamOpArg]) -> ReadStep {
+        ReadStep::Load
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, stp: &mut LoaderState) -> Result<bool, LoadCodeError> {
+        beam_load_emit_genop(stp).map(|()| true)
+    }
+}
+
+struct Replaying<'r, R>(&'r mut R);
+
+impl<R: Replay> LoadSteps for Replaying<'_, R> {
+    #[inline(always)]
+    fn read(&mut self, stp: &LoaderState, opcode: i32, args: &[BeamOpArg]) -> ReadStep {
+        self.0.read(stp, opcode, args)
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, stp: &mut LoaderState) -> Result<bool, LoadCodeError> {
+        // Read before the emit: `int_code_end` ends the code by setting `specific_op` to -1.
+        let specific = stp.specific_op as u16;
+        if !self.0.emit(stp, specific) {
+            return Ok(true);
+        }
+        crate::raw::with_genop(stp, |op, operands, stp| {
+            let args = beam_load_emit_op(stp, op, operands)?;
+            Ok(self.0.record(stp, specific, args))
+        })
+    }
+}
+
+// Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
+#[inline]
+fn load_code_with(
+    stp: &mut LoaderState,
+    input: &[u8],
+    steps: &mut impl LoadSteps,
+) -> Result<(), LoadCodeError> {
     let mut lc = LoadCode::new(stp, input);
     let result = (|| -> Result<(), LoadCodeError> {
         'get_next_instr: loop {
-            lc.get_next_instr(stp)?;
+            match lc.get_next_instr_with(stp, |stp, opcode, args| steps.read(stp, opcode, args))? {
+                ReadStep::Load => {}
+                ReadStep::Drop => continue 'get_next_instr,
+                ReadStep::End => {
+                    lc.drop_chain(stp);
+                    return Ok(());
+                }
+            }
             'do_transform: loop {
                 if stp.genop_transform() {
                     if stp.genop_is_last() {
@@ -37,7 +126,10 @@ pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeErro
                 // From the collected generic instruction, find the specific instruction.
                 stp.select_specific()?;
 
-                beam_load_emit_genop(stp)?;
+                if !steps.emit(stp)? {
+                    lc.drop_chain(stp);
+                    continue 'get_next_instr;
+                }
 
                 if stp.specific_op != -1 {
                     // Delete the generic instruction just loaded.
@@ -65,16 +157,24 @@ pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeErro
 /// `beam_load_emit_op(stp, tmp_op)` with `tmp_op = stp->genop`, the instruction `load_code`
 /// selected `stp->specific_op` for: its operands are massaged in place and emitted into
 /// `stp->ba`.
-// Port of erts/emulator/beam/beam_load.c:648-650 (load_code) and jit/asm_load.c:357-772
-// (beam_load_emit_op), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_load.c:648-650 (load_code), OTP-29.1.1.
 #[inline]
-pub fn beam_load_emit_genop(stp: &mut LoaderState) -> Result<(), LoadCodeError> {
+fn beam_load_emit_genop(stp: &mut LoaderState) -> Result<(), LoadCodeError> {
+    crate::raw::with_genop(stp, |op, operands, stp| {
+        beam_load_emit_op(stp, op, operands).map(|_| ())
+    })
+}
+
+/// `beam_load_emit_op`, returning the operands as the massage left them.
+// Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
+#[inline(always)]
+fn beam_load_emit_op<'a>(
+    stp: &mut LoaderState,
+    _op: u16,
+    operands: &'a mut [arinsal_beamops::BeamOpArg],
+) -> Result<&'a [ArgVal], LoadCodeError> {
     #[cfg(target_arch = "x86_64")]
-    return crate::raw::with_genop(stp, |_, operands, stp| {
-        crate::x86::beam_load_emit_op(stp, operands)
-    });
+    return crate::x86::beam_load_emit_op(stp, operands);
     #[cfg(target_arch = "aarch64")]
-    return crate::raw::with_genop(stp, |op, operands, stp| {
-        crate::arm::beam_load_emit_op(stp, op, operands)
-    });
+    crate::arm::beam_load_emit_op(stp, _op, operands)
 }

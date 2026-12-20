@@ -1,0 +1,21 @@
+[package]
+name = "arinsal_tier2_rt"
+description = "Run-time state of the optimizing JIT tier: what the VM and generated code reach"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arinsal_beamops = { path = "../beamops" }
+arinsal_beamasm = { path = "../beamasm" }
+arinsal_term = { path = "../term" }
+arinsal_thr_progress.workspace = true
+
+[dev-dependencies]
+arinsal_asmjit = { path = "../asmjit" }
+arinsal_vm.workspace = true
+similar-asserts = "2"

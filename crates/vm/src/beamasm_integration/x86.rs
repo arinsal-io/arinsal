@@ -6,8 +6,10 @@
 // OTP-29.1.1.
 
 use super::*;
-use arinsal_beamasm::common::beam_asm_h::{BREAKPOINT_FLAG_OFFSET, ErtsCodeInfo};
-use arinsal_term::{Term, global_atoms};
+use arinsal_beamasm::common::beam_asm_h::{
+    BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_TIER2, ErtsCodeInfo,
+};
+use arinsal_term::Term;
 
 #[cfg(test)]
 mod tests;
@@ -91,6 +93,51 @@ impl crate::module::ModuleInstance {
         if next == 0 {
             self.erts_asm_bp_toggle(ci + std::mem::size_of::<ErtsCodeInfo>(), false);
         }
+    }
+
+    /// Beyond erts: links the tier-2 region at `region_entry` to the function whose
+    /// `ErtsCodeInfo` is at `ci`, which has no flag: sets `ERTS_ASM_BP_FLAG_TIER2` and replaces
+    /// the prologue word `EB 06 90 E8 <trampoline>` (`jmp short .next; nop; call
+    /// i_breakpoint_trampoline`) with `EB 01 90 E9 <region>` (`jmp short .enabled; nop; jmp
+    /// region`) in one aligned 8-byte store, where `erts_asm_bp_enable` stores the one
+    /// displacement byte. A core fetches either word whole, never a mix. The caller holds the
+    /// code modification permission, kept the erts word ([`Self::erts_asm_bp_prologue`]) for
+    /// [`Self::erts_asm_bp_unlink_region`], and published the region's bytes and PC span
+    /// behind a code barrier.
+    // Port of erts/emulator/beam/jit/beam_asm.h:185-242 (erts_asm_bp_enable,
+    // erts_asm_bp_set_flag) and erts/emulator/beam/jit/x86/beam_asm_module.cpp:207-231
+    // (emit_i_breakpoint_trampoline: the prologue bytes), OTP-29.1.1.
+    pub(crate) fn erts_asm_bp_link_region(&self, ci: usize, region_entry: usize) {
+        let code = ci + std::mem::size_of::<ErtsCodeInfo>();
+        debug_assert_eq!(self.erts_asm_bp_get_flags(ci), 0);
+        assert!(code.is_multiple_of(8), "an aligned prologue word");
+        debug_assert_eq!(
+            self.erts_asm_bp_prologue(ci).to_le_bytes()[..4],
+            [0xEB, 0x06, 0x90, 0xE8]
+        );
+        let linked = arinsal_beamasm::tier2_exit::tier2_linked_prologue(code, region_entry)
+            .expect("region placed in its module's window");
+        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[ERTS_ASM_BP_FLAG_TIER2]);
+        self.write_code(code, &linked);
+    }
+
+    /// The 8-byte prologue word of the function whose `ErtsCodeInfo` is at `ci`.
+    pub(crate) fn erts_asm_bp_prologue(&self, ci: usize) -> u64 {
+        self.read_u64(ci + std::mem::size_of::<ErtsCodeInfo>())
+    }
+
+    /// Beyond erts: undoes [`Self::erts_asm_bp_link_region`], storing the erts prologue word
+    /// back in one aligned 8-byte store, then clearing `ERTS_ASM_BP_FLAG_TIER2`. A core that
+    /// fetched the linked word still enters the region, which stays allocated until thread
+    /// progress; any other runs the baseline body.
+    // Port of erts/emulator/beam/jit/beam_asm.h:203-262 (erts_asm_bp_disable,
+    // erts_asm_bp_unset_flag), OTP-29.1.1.
+    pub(crate) fn erts_asm_bp_unlink_region(&self, ci: usize, prologue: u64) {
+        let code = ci + std::mem::size_of::<ErtsCodeInfo>();
+        debug_assert_eq!(self.erts_asm_bp_get_flags(ci), ERTS_ASM_BP_FLAG_TIER2);
+        debug_assert_eq!(self.read_byte(code + 3), 0xE9);
+        self.write_code(code, &prologue.to_le_bytes());
+        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[0]);
     }
 
     /// Address of the code entry for this version's `-on_load` function.
@@ -263,28 +310,4 @@ fn is_line_breakpoint_trampoline(instance: &crate::module::ModuleInstance, addre
     }
     let jump_offset = i32::from_le_bytes([thunk[2], thunk[3], thunk[4], thunk[5]]) as isize;
     target.wrapping_add_signed(6 + jump_offset) == expected_target
-}
-
-/// Loads `beam` with the x86 module assembler: `load_code` with `stp->ba`, then
-/// `beam_load_finish_emit` (`beamasm_codegen`, the literal and string patches). The
-/// rest of the patches wait for `beam_load_finalize_code` ([`ModuleInstance::install`](crate::module::ModuleInstance::install)).
-// Port of erts/emulator/beam/beam_load.c (erts_prepare_loading, load_code) and
-// erts/emulator/beam/jit/asm_load.c:972-1132 (beam_load_finish_emit), OTP-29.1.1.
-pub(crate) fn compile(
-    state: &mut arinsal_beamops::LoaderState,
-    input: &[u8],
-    line_breakpoints: bool,
-) -> Result<(), arinsal_beamops::LoadCodeError> {
-    let module_name = global_atoms().text(state.beam.module_atom());
-    let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);
-    let asm_path = asm_dump.then(|| format!("{module_name}.asm"));
-    arinsal_beamjit::beam_load_prepare_emit(
-        crate::beam_jit_main::bga(),
-        state,
-        asm_path.as_deref(),
-        line_breakpoints,
-        crate::erl_init::erts_coverage_mode(),
-    )?;
-    arinsal_beamjit::load_code(state, input)?;
-    super::beam_load_finish_emit(state, input)
 }

@@ -61,7 +61,14 @@ impl BeamGlobalAssembler {
             GlobalLabels::CallMapsPutLinearShared,
         );
         self.bind(GlobalLabels::CallLightBifShared);
-        emit_call_light_bif_shared(&mut self.code, context_switch, raise_exception_shared);
+        let paths = new_call_light_bif_labels(&mut self.code);
+        emit_call_light_bif_head(&mut self.code, paths);
+        emit_call_light_bif_tail(
+            &mut self.code,
+            context_switch,
+            raise_exception_shared,
+            paths,
+        );
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:176-229
         // (emit_i_breakpoint_trampoline_shared), OTP-29.1.1: the trampoline only calls this
         // fragment; it passes (c_p, identity, site) and a trap return to the helper. That is the
@@ -822,27 +829,25 @@ fn emit_dispatch_active_code_index(code: &mut CodeBuffer) {
     });
 }
 
-/// Shared body of every `call_light_bif`.
-///
-/// On entry ARG3 (`x2`) is the call's entry address, ARG4 (`x3`) is the export and ARG8
-/// (`x7`) is the BIF to call, as at erts' call site. With `helper_only` there is no BIF
-/// pointer (the export is one the helper dispatches) and ARG8 is not read.
-/// The fragment charges one reduction, calls the BIF, and either returns with
-/// the result in XREG0 or leaves native code on a trap, an error or a yield.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-593 (emit_call_light_bif_shared),
+use crate::common::tier2::LightBifLabels;
+
+pub(super) fn new_call_light_bif_labels(code: &mut CodeBuffer) -> LightBifLabels {
+    LightBifLabels {
+        trace: code.new_label(),
+        yield_bif: code.new_label(),
+        check_return: code.new_label(),
+        non_value: code.new_label(),
+        gc_after_bif: code.new_label(),
+    }
+}
+
+/// The head of `call_light_bif_shared`, up to `check_bif_return`: the spills of the entry
+/// (ARG3), the export (ARG4) and `c_p->mbuf`, the trace and `save_calls` test branching to
+/// `trace`, the reduction test branching to `yield_bif`, the call of the BIF in ARG8 and the
+/// collection test branching to `gc_after_bif`. Falls through with the result in x0.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-523 (emit_call_light_bif_shared),
 // OTP-29.1.1.
-fn emit_call_light_bif_shared(
-    code: &mut CodeBuffer,
-    context_switch: Label,
-    raise_exception_shared: Label,
-) {
-    let trace = code.new_label();
-    let yield_bif = code.new_label();
-    let store = code.new_label();
-    let check_return = code.new_label();
-    let gc_after_bif = code.new_label();
-    let not_value = code.new_label();
-    let trap = code.new_label();
+pub(super) fn emit_call_light_bif_head(code: &mut CodeBuffer, paths: LightBifLabels) {
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:379-386, OTP-29.1.1: spill everything
     // the error and GC paths need: `entry_mem` (TMP_MEM1q) = ARG3, `export_mem` (TMP_MEM2q) =
     // ARG4, `mbuf_mem` (TMP_MEM3q) = `c_p->mbuf`.
@@ -868,9 +873,9 @@ fn emit_call_light_bif_shared(
             Cond::Eq,
         )
     });
-    code.b_cond(Cond::Eq, trace);
+    code.b_cond(Cond::Eq, paths.trace);
     code.emit(|encoder| encoder.subs_imm(Gpr::w(22), Gpr::w(22), 1, false));
-    code.b_cond(Cond::Le, yield_bif);
+    code.b_cond(Cond::Le, paths.yield_bif);
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:437-440 (emit_enter_runtime_frame),
     // OTP-29.1.1.
     crate::raise_frag::enter_runtime_frame(code);
@@ -897,11 +902,31 @@ fn emit_call_light_bif_shared(
     // OTP-29.1.1: the test runs before the result is looked at, so a BIF that fails or traps
     // also collects the heap fragments that outgrew the free heap (erts_gc_after_bif_call_lhf
     // takes the non-value too).
-    emit_gc_desired_test(code, gc_after_bif);
+    emit_gc_desired_test(code, paths.gc_after_bif);
+}
+
+/// Handles collection, return, trap, raise, yield, and traced dispatch for a light BIF.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:516-593 (emit_call_light_bif_shared),
+// OTP-29.1.1.
+pub(super) fn emit_call_light_bif_tail(
+    code: &mut CodeBuffer,
+    context_switch: Label,
+    raise_exception_shared: Label,
+    paths: LightBifLabels,
+) {
+    let LightBifLabels {
+        trace,
+        yield_bif,
+        check_return,
+        non_value,
+        gc_after_bif,
+    } = paths;
+    let store = code.new_label();
+    let trap = code.new_label();
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:516-546 (check_bif_return), OTP-29.1.1.
     code.bind(check_return);
     code.cbnz(Gpr::x(0), store);
-    code.bind(not_value);
+    code.bind(non_value);
     code.emit(|encoder| {
         encoder.ldr_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
         encoder.cmp_imm(Gpr::x(9), TRAP_REASON, false)
@@ -921,11 +946,8 @@ fn emit_call_light_bif_shared(
     });
     code.b(raise_exception_shared);
     code.bind(store);
-    code.emit(|encoder| {
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:518-523, OTP-29.1.1.
-        encoder.mov_reg(Gpr::x(25), Gpr::x(0))?;
-        encoder.ret(Gpr::x(30))
-    });
+    emit_light_bif_result(code);
+    code.emit(|encoder| encoder.ret(Gpr::x(30)));
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:549-570 (gc_after_bif_call), OTP-29.1.1:
     // the runtime is entered as for the BIF, and the collection roots the result, or the
     // arguments when there is none; then check_bif_return looks at what it returned.
@@ -970,6 +992,11 @@ fn emit_call_light_bif_shared(
         encoder.ldr_regoff(SUPER_TMP, Gpr::x(0), Gpr::x(24), 3)?;
         encoder.br(SUPER_TMP)
     });
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:521, OTP-29.1.1.
+pub(super) fn emit_light_bif_result(code: &mut CodeBuffer) {
+    code.emit(|encoder| encoder.mov_reg(Gpr::x(25), Gpr::x(0)));
 }
 
 /// `i_breakpoint_trampoline_shared`, `generic_bp_local` and `debug_bp`.

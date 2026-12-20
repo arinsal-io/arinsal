@@ -134,15 +134,44 @@ impl crate::module::ModuleInstance {
     }
 }
 
+pub(crate) mod tier2;
+
 #[cfg(target_arch = "x86_64")]
 mod x86;
-#[cfg(target_arch = "x86_64")]
-pub(crate) use x86::*;
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arm::*;
+
+/// Emit the loaded module with the baseline assembler.
+// Port of erts/emulator/beam/beam_load.c (load_code) and jit/asm_load.c
+// (beam_load_prepare_emit, beam_load_finish_emit), OTP-29.1.1.
+pub(crate) fn compile(
+    state: &mut LoaderState,
+    input: &[u8],
+    line_breakpoints: bool,
+    coverage_mode: arinsal_beamops::CoverageMode,
+) -> Result<(), LoadCodeError> {
+    #[cfg(target_arch = "x86_64")]
+    let ga = crate::beam_jit_main::bga();
+    #[cfg(target_arch = "aarch64")]
+    let ga = bga();
+    let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);
+    let asm_path = asm_dump.then(|| {
+        let atoms = arinsal_term::global_atoms();
+        format!("{}.asm", atoms.text(state.beam.module_atom()))
+    });
+    jit::beam_load_prepare_emit(
+        ga,
+        state,
+        asm_path.as_deref(),
+        line_breakpoints,
+        coverage_mode,
+    )?;
+    jit::load_code(state, input)?;
+    beam_load_finish_emit(state, input)
+}
 
 /// Moves the code into its final region and finishes the prepared code header.
 // Port of erts/emulator/beam/jit/asm_load.c:947-1138 (beam_load_finish_emit), OTP-29.1.1.

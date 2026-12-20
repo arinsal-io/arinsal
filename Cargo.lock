@@ -68,6 +68,7 @@ version = "0.0.0"
 dependencies = [
  "arinsal_a64",
  "arinsal_alloc",
+ "arinsal_asmjit",
  "arinsal_beam",
  "arinsal_beamops",
  "arinsal_erts_process",
@@ -341,6 +342,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arinsal_opt_ir"
+version = "0.0.0"
+dependencies = [
+ "arinsal_term",
+ "smallvec",
+]
+
+[[package]]
 name = "arinsal_packet"
 version = "0.0.0"
 dependencies = [
@@ -414,6 +423,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "arinsal_tier2"
+version = "0.0.0"
+dependencies = [
+ "arinsal_beam",
+ "arinsal_beamasm",
+ "arinsal_beamjit",
+ "arinsal_beamops",
+ "arinsal_opt_ir",
+ "arinsal_spec",
+ "arinsal_term",
+ "arinsal_test_child",
+ "arinsal_thr_progress",
+ "arinsal_tier2_rt",
+ "arinsal_vm",
+ "arinsal_x64",
+ "similar-asserts",
+ "smallvec",
+]
+
+[[package]]
+name = "arinsal_tier2_rt"
+version = "0.0.0"
+dependencies = [
+ "arinsal_asmjit",
+ "arinsal_beamasm",
+ "arinsal_beamops",
+ "arinsal_term",
+ "arinsal_thr_progress",
+ "arinsal_vm",
+ "similar-asserts",
+]
+
+[[package]]
 name = "arinsal_vm"
 version = "0.0.0"
 dependencies = [
@@ -441,6 +483,7 @@ dependencies = [
  "arinsal_nif_tracer",
  "arinsal_nif_tty",
  "arinsal_nif_zlib",
+ "arinsal_opt_ir",
  "arinsal_packet",
  "arinsal_pterm",
  "arinsal_re",
@@ -448,6 +491,8 @@ dependencies = [
  "arinsal_term",
  "arinsal_test_child",
  "arinsal_thr_progress",
+ "arinsal_tier2",
+ "arinsal_tier2_rt",
  "arinsal_x64",
  "arinsal_zlib_sys",
  "cc",

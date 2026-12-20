@@ -126,6 +126,9 @@ pub(crate) fn debug_line_out_of_range(
 /// specific instruction's signature and massages them in place into the `ArgVal`s the
 /// emitters read. A failure is reported at its site (`BeamLoadError*`).
 // Port of erts/emulator/beam/jit/asm_load.c:357-620 (beam_load_emit_op), OTP-29.1.1.
+// Inlined into each `load_code` loop (the load and the optimizing tier's replay), so the
+// load compiles to one loop with the emitter in it, as with a single caller.
+#[inline(always)]
 pub(crate) fn beam_load_massage_op<'a>(
     state: &mut LoaderState,
     sign: &str,

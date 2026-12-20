@@ -6,7 +6,7 @@
 mod beam_asm;
 pub use beam_asm::*;
 mod beam_load;
-pub use beam_load::{beam_load_emit_genop, load_code};
+pub use beam_load::{Replay, load_code, replay_code};
 
 #[allow(unsafe_code)]
 mod raw;
@@ -21,3 +21,12 @@ pub use arm::*;
 mod x86;
 #[cfg(target_arch = "x86_64")]
 pub use x86::*;
+
+/// The global assembler state `beam_load_prepare_emit` resolves a module's fragment calls
+/// against (`bga` of beam_jit_main.cpp).
+#[cfg(target_arch = "x86_64")]
+pub type BeamJit = BeamAsm;
+/// The global assembler state `beam_load_prepare_emit` resolves a module's fragment calls
+/// against (`bga` of beam_jit_main.cpp).
+#[cfg(target_arch = "aarch64")]
+pub type BeamJit = arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;

@@ -27,6 +27,10 @@ pub const ERTS_ASM_BP_FLAG_BP: u8 = 1 << 1;
 /// See [`ERTS_ASM_BP_FLAG_NONE`]: both.
 pub const ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY: u8 =
     ERTS_ASM_BP_FLAG_CALL_NIF_EARLY | ERTS_ASM_BP_FLAG_BP;
+/// Beyond erts: the function's tier-2 region is entered through the shared breakpoint
+/// trampoline, as `call_nif_early` is. Never set together with the other flags: setting either
+/// of them unlinks the region first (`erts_install_breakpoints`, `patch_call_nif_early`).
+pub const ERTS_ASM_BP_FLAG_TIER2: u8 = 1 << 2;
 
 /// Minimum size, in words, of a function `load_nif` can replace: its body must hold the
 /// `call_nif` stub that `load_nif_1st_finisher` copies over it.

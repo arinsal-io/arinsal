@@ -68,6 +68,16 @@ pub struct LineInstr {
 /// `ERTS_SWORD_MAX`: a lambda whose literal fun has not been made.
 pub(crate) const NO_LAMBDA_LITERAL: i64 = i64::MAX;
 
+/// The prepared-code allocation holds the source until finalization transfers it
+/// with the executable region. The magic binary still has the size of `LoaderState_`.
+// Anchor: erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit, beam_load_prepared_dtor),
+// OTP-29.1.1.
+#[repr(C)]
+struct PreparedCodeHeader {
+    header: BeamCodeHeader,
+    tier2_source: Option<crate::BeamReplaySource>,
+}
+
 /// `struct LoaderState_` of the BeamAsm loader: the module file `beamfile_read` read (`beam`),
 /// the generic instruction chain and its allocator, and the tables the emit fills. erts keeps
 /// it in a magic binary (`erts_alloc_loader_state`); a node wraps it in its magic payload.
@@ -87,7 +97,7 @@ pub struct LoaderState {
     /// `code_hdr`: the `BeamCodeHeader` of the executable region, set by `beam_load_finish_emit`.
     pub code_hdr: *const u8,
     /// `load_hdr`: the code header the loader builds, in `ERTS_ALC_T_PREPARED_CODE`.
-    load_hdr: *mut BeamCodeHeader,
+    load_hdr: *mut PreparedCodeHeader,
     /// `codev_size`.
     pub codev_size: i32,
     /// `ci`.
@@ -243,12 +253,15 @@ impl LoaderState {
             }
             CoverageMode::None => {}
         }
-        self.load_hdr = prepared_new(1, |_| BeamCodeHeader {
-            num_functions: num_functions as u64,
-            debugger_flags,
-            coverage_mode: coverage_mode as u64,
-            line_coverage_len,
-            ..BeamCodeHeader::default()
+        self.load_hdr = prepared_new(1, |_| PreparedCodeHeader {
+            header: BeamCodeHeader {
+                num_functions: num_functions as u64,
+                debugger_flags,
+                coverage_mode: coverage_mode as u64,
+                line_coverage_len,
+                ..BeamCodeHeader::default()
+            },
+            tier2_source: None,
         });
         self.ci = num_functions as i32 + 1;
         // `init_label`.
@@ -438,6 +451,24 @@ impl LoaderState {
         tables_mut(self).load_hdr
     }
 
+    fn prepared_header_mut(&mut self) -> Option<&mut PreparedCodeHeader> {
+        // SAFETY: prepare_tables initializes this allocation, and the exclusive loader
+        // state borrow covers it until beam_load_prepared_dtor takes the pointer back.
+        unsafe { self.load_hdr.as_mut() }
+    }
+
+    /// Keep the replay source with the prepared code after native emission.
+    pub fn set_tier2_source(&mut self, source: crate::BeamReplaySource) {
+        self.prepared_header_mut()
+            .expect("captured source has a prepared header")
+            .tier2_source = Some(source);
+    }
+
+    /// Transfer the source to the loaded instance on finalization.
+    pub fn take_tier2_source(&mut self) -> Option<crate::BeamReplaySource> {
+        self.prepared_header_mut()?.tier2_source.take()
+    }
+
     /// `stp->load_hdr->are_nifs`, `None` while no function started with `nif_start`.
     pub(crate) fn are_nifs(&self) -> Option<&[u8]> {
         tables(self).are_nifs
@@ -477,6 +508,7 @@ impl LoaderState {
             coverage_free(std::mem::take(&mut hdr.line_coverage_valid) as *mut u8);
             coverage_free(std::mem::take(&mut hdr.loc_index_to_cover_id) as *mut u8);
         }
+        drop(self.take_tier2_source());
         prepared_free(std::mem::replace(&mut self.load_hdr, ptr::null_mut()));
         prepared_free(std::mem::replace(&mut self.labels, ptr::null_mut()));
         prepared_free(std::mem::replace(
@@ -596,7 +628,7 @@ fn tables(stp: &LoaderState) -> Tables<'_> {
     // until the dtor frees the tables; `are_nifs` is null or the `num_functions` bytes of
     // `set_are_nif`. The borrow of `stp` covers the views.
     unsafe {
-        let load_hdr = stp.load_hdr.as_ref();
+        let load_hdr = stp.load_hdr.as_ref().map(|prepared| &prepared.header);
         let are_nifs = load_hdr
             .map(|hdr| (hdr.are_nifs as *const u8, hdr.num_functions as usize))
             .filter(|(are_nifs, _)| !are_nifs.is_null())
@@ -647,7 +679,7 @@ fn tables_mut(stp: &mut LoaderState) -> TablesMut<'_> {
     // `transfer_coverage`. The tables are distinct blocks and `&mut stp` makes the views
     // exclusive.
     unsafe {
-        let load_hdr = stp.load_hdr.as_mut();
+        let load_hdr = stp.load_hdr.as_mut().map(|prepared| &mut prepared.header);
         let are_nifs = load_hdr
             .as_ref()
             .map(|hdr| (hdr.are_nifs as *mut u8, hdr.num_functions as usize))

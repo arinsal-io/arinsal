@@ -851,6 +851,29 @@ impl BeamFile {
         literals.allocated = count as i32;
         literals.count = count as i32;
     }
+
+    /// Points the tier-2 assembler's literal tables into the installed module's literal area.
+    /// The caller keeps that area alive for the lifetime of the assembler.
+    pub fn borrow_literals(&mut self, statics: &[Term], dynamics: &[Term]) {
+        for (table, values) in [
+            (&mut self.static_literals, statics),
+            (&mut self.dynamic_literals, dynamics),
+        ] {
+            if !table.entries.is_null() {
+                table.dtor();
+            }
+            table.heap_size = 0;
+            table.count = values.len() as i32;
+            table.allocated = table.count;
+            if values.is_empty() {
+                continue;
+            }
+            table.entries = Entries::alloc(values.len(), BeamFileLiteralEntry::EMPTY);
+            for (entry, &value) in table.entries.get_mut(values.len()).iter_mut().zip(values) {
+                entry.value = value;
+            }
+        }
+    }
 }
 
 /// Build `ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX`, the list `".erl"`.

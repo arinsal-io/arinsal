@@ -4,8 +4,10 @@
 // (beam_load_finish_emit, beam_load_finalize_code, beam_load_prepared_dtor), OTP-29.1.1.
 
 use arinsal_term::{Atom, Term};
+use arinsal_tier2_rt::ImageSource;
 use std::cell::UnsafeCell;
 use std::ptr;
+use std::sync::Arc;
 
 // Port of erts/emulator/beam/jit/asm_load.c:215-316 (beam_load_prepared_dtor), OTP-29.1.1.
 arinsal_term::magic_payload!(LoaderState => beam_load_prepared_dtor);
@@ -95,15 +97,17 @@ impl LoaderState {
     /// The transfer of `beam_load_finalize_code`: the executable region, and the literal area,
     /// `are_nifs` and coverage tables its code header points at, are no longer the loader's;
     /// the module instance holds them (`inst_p->executable_region`, `writable_region`,
-    /// `code_hdr`, `code_length`).
+    /// `code_hdr`, `code_length`). The source goes with the executable region.
     // Port of erts/emulator/beam/jit/asm_load.c:1266-1275 (beam_load_finalize_code), OTP-29.1.1.
-    pub(super) fn release_code(&self) {
+    pub(super) fn release_code(&self) -> Arc<ImageSource> {
         // SAFETY: the load-permission holder has finished patching and ended the borrow of stp.
         let stp = unsafe { &mut *self.0.get() };
         stp.release_code_tables();
         stp.executable_region = ptr::null();
         stp.writable_region = ptr::null_mut();
         stp.code_hdr = ptr::null();
+        let replay = stp.take_tier2_source().expect("prepared code source");
+        Arc::new(ImageSource::new(replay, stp.beam.code.function_count))
     }
 
     /// Frees what the loader still owns; safe to call more than once.

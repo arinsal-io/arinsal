@@ -147,7 +147,9 @@ extern "Rust" fn erts_current_alloc_origin(code_atags: bool, default_id: u32) ->
                     // `p->i` / `p->common.id` read in place: the slice running the process
                     // may hold it borrowed mutably further up this thread's stack.
                     term = if code_atags {
-                        (&raw const (*current_process).heap.abi.i).read().addr() as u64
+                        crate::beam_ranges::erts_tier2_code_pc(
+                            (&raw const (*current_process).heap.abi.i).read().addr(),
+                        ) as u64
                     } else {
                         (*current_process)
                             .heap

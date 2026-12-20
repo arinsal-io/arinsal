@@ -96,6 +96,8 @@ pub(crate) struct Module {
 pub(crate) struct ModuleInstance {
     /// `code_hdr`: the `BeamCodeHeader` in the executable region.
     code_hdr: AtomicUsize,
+    /// Optimizing-tier source with the same lifetime and code-index copies as `code_hdr`.
+    tier2_source: AtomicPtr<arinsal_tier2_rt::ImageSource>,
     /// `code_length`.
     code_length: AtomicUsize,
     /// `catches`.
@@ -262,6 +264,10 @@ impl ModuleInstance {
     fn copy_from(&self, source: &Self) {
         self.code_hdr
             .store(source.code_hdr.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.tier2_source.store(
+            source.tier2_source.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         self.code_length.store(
             source.code_length.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -350,6 +356,28 @@ impl ModuleInstance {
         self.code_hdr.load(Ordering::Relaxed)
     }
 
+    /// Transfer the record with the code when finalizing a module load.
+    pub(crate) fn set_tier2_source(&self, source: std::sync::Arc<arinsal_tier2_rt::ImageSource>) {
+        crate::beamasm_integration::tier2::erts_tier2()
+            .image_bytes
+            .fetch_add(source.retained_bytes() as u64, Ordering::Relaxed);
+        self.tier2_source.store(
+            std::sync::Arc::into_raw(source).cast_mut(),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Test the identity recorded by a request for this instance.
+    pub(crate) fn has_tier2_source(
+        &self,
+        source: &std::sync::Arc<arinsal_tier2_rt::ImageSource>,
+    ) -> bool {
+        std::ptr::eq(
+            self.tier2_source.load(Ordering::Relaxed),
+            std::sync::Arc::as_ptr(source),
+        )
+    }
+
     /// `inst_p->executable_region`.
     pub(crate) fn executable_region(&self) -> usize {
         self.executable_region.load(Ordering::Relaxed)
@@ -358,6 +386,11 @@ impl ModuleInstance {
     /// `inst_p->writable_region`.
     pub(crate) fn writable_region(&self) -> usize {
         self.writable_region.load(Ordering::Relaxed)
+    }
+
+    /// `inst_p->catches`, the head of the instance's catch chain.
+    pub(crate) fn catches(&self) -> u32 {
+        self.catches.load(Ordering::Relaxed)
     }
 
     /// `inst_p->catches`, set once the catches are patched in.

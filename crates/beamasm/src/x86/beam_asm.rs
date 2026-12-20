@@ -416,6 +416,14 @@ impl BeamAssembler {
         memory
     }
 
+    /// Beyond erts: records code a tier-2 region placed at `base` itself (its codegen into
+    /// region memory), so [`Self::get_code`], [`Self::label_offset_from_base`] and the patches
+    /// resolve against it as after [`Self::codegen`].
+    pub(crate) fn set_placed(&mut self, code: FinalizedCode, base: usize) {
+        self.code = Some(code);
+        self.base_address = Some(base);
+    }
+
     /// `getBaseAddress()`: the address the code was relocated to; `None` before codegen.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:78-81 (getBaseAddress), OTP-29.1.1.
     pub fn get_base_address(&self) -> Option<usize> {

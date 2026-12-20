@@ -16,6 +16,19 @@ const MODULE_SIZE: i32 = 50;
 const MODULE_LIMIT: i32 = 64 * 1024;
 
 impl ModuleInstance {
+    /// Pin the optimizing-tier source of this instance under the old-code lock or code
+    /// modification permission that keeps its executable region loaded.
+    pub(crate) fn tier2_source(&self) -> std::sync::Arc<arinsal_tier2_rt::ImageSource> {
+        let pointer = NonNull::new(self.tier2_source.load(Ordering::Relaxed))
+            .expect("installed module's replay source");
+        // SAFETY: this live instance owns a strong reference, and the caller excludes purge.
+        // Return a second reference for the compiler request.
+        unsafe {
+            std::sync::Arc::increment_strong_count(pointer.as_ptr());
+            std::sync::Arc::from_raw(pointer.as_ptr())
+        }
+    }
+
     /// Seals a previously unsealed module after flushing its instruction cache.
     /// The caller sets up the code barrier.
     // Port of erts/emulator/beam/module.c:229-247 (erts_seal_module), OTP-29.1.1.
@@ -143,6 +156,16 @@ pub(super) fn purge(
         code_ix,
     );
     crate::native_bridge::unregister_native_module(instance.code_hdr());
+    // Beyond erts: the optimizing tier forgets the instance with its code.
+    let tier2 = crate::beamasm_integration::tier2::erts_tier2();
+    crate::beamasm_integration::tier2::erts_tier2_purge(instance);
+    let source = instance.tier2_source.load(Ordering::Relaxed);
+    // SAFETY: purge uniquely releases the code allocation and its source reference.
+    // Copies of this instance in staging indices borrow that same reference.
+    let source = unsafe { std::sync::Arc::from_raw(source) };
+    tier2
+        .image_bytes
+        .fetch_sub(source.retained_bytes() as u64, Ordering::Relaxed);
     crate::beamasm_integration::beamasm_purge_module(
         instance.executable_region(),
         instance.writable_region(),

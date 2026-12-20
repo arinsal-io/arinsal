@@ -187,7 +187,7 @@ pub(crate) use ptab::{
     erts_debug_process_foreach, erts_init_process, erts_pix2proc_foreach, erts_proc,
     erts_proc_lookup_inc_refc, erts_proc_lookup_raw_inc_refc, erts_proc_ptab_initialized,
     erts_ptab_delete_element, proc_tab_index, proc_tab_lookup, proc_tab_lookup_raw,
-    proc_tab_with_slot_range,
+    proc_tab_with_slot_range, proc_tab_with_slot_range_limit,
 };
 mod run_queue_ops;
 pub(crate) use run_queue_ops::{
@@ -259,6 +259,7 @@ pub use sched_accounting::{
     erts_get_total_reductions, erts_sched_stats, erts_sched_wall_time_change,
 };
 mod aux_work;
+pub(crate) use aux_work::ssi_aux_work_flags::ERTS_SSI_AUX_WORK_TIER2;
 use aux_work::{
     DebugWaitLaterOp, aux_thread, aux_work_timeout, enqueue_later_op,
     erts_aux_work_timeout_late_init, erts_create_timer_wheel, handle_aux_work,

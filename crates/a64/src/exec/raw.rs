@@ -25,6 +25,16 @@ impl CodeMemory {
         unsafe { core::slice::from_raw_parts_mut(self.0.rw(), self.capacity()) }
     }
 
+    /// Copies bytes out through the writable alias, which is always readable.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamModuleAssembler::patchImport).
+    pub fn read(&self, offset: usize, bytes: &mut [u8]) -> Result<(), ExecError> {
+        let len = bytes.len();
+        self.check_range(offset, len)?;
+        // SAFETY: this span owns the checked readable range and bytes is a separate buffer.
+        unsafe { core::ptr::copy_nonoverlapping(self.0.rw().add(offset), bytes.as_mut_ptr(), len) };
+        Ok(())
+    }
+
     /// Modifies a byte range through the writable alias and flushes the executable alias.
     // Port of erts/emulator/asmjit/core/virtmem.h (ProtectJitReadWriteScope), OTP-29.1.1.
     pub fn write<R>(

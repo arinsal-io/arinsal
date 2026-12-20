@@ -855,6 +855,13 @@ fn publish_nif(instance: &ModuleInstance, lib: ModuleNifPtr) {
         // patch_call_nif_early.
         instance.erts_unseal_module();
         for stub in finish.as_ref().expect("prepared NIF stubs").stubs() {
+            // A tier-2 region leaves the prologue before call_nif_early takes it. The
+            // barrier drains running regions before load_nif_1st_finisher copies the body.
+            crate::beamasm_integration::tier2::erts_tier2_unlink_unsealed(
+                instance,
+                stub.code_info_ptr,
+                arinsal_tier2_rt::UnlinkCause::Nif,
+            );
             instance.erts_asm_bp_set_flag(
                 stub.code_info_ptr,
                 arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_CALL_NIF_EARLY,

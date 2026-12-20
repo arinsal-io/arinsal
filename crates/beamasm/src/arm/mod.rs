@@ -32,8 +32,15 @@ pub(crate) mod regcache;
 #[allow(unsafe_code)]
 pub mod rt;
 pub mod select;
+pub mod tier2_bif;
+pub mod tier2_core;
+pub mod tier2_exit;
+pub mod tier2_opaque;
+pub mod tier2_region;
+pub mod tier2_trap;
 
 pub use beam_asm::*;
+pub use module::BeamModuleAssembler;
 
 /// A native function whose executable mapping is kept alive by this borrow.
 pub struct NativeEntry<'a> {

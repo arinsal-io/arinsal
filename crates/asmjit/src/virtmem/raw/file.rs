@@ -172,6 +172,7 @@ fn detect_anonymous_memory_strategy() -> Result<AnonymousMemoryStrategy, ExecErr
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     memory.allocate(page_size)?;
     match map_memory(
+        core::ptr::null_mut(),
         page_size,
         libc::PROT_READ | libc::PROT_EXEC,
         libc::MAP_SHARED,
@@ -189,18 +190,23 @@ fn detect_anonymous_memory_strategy() -> Result<AnonymousMemoryStrategy, ExecErr
 }
 
 // Port of erts/emulator/asmjit/core/virtmem.cpp (alloc_dual_mapping_using_file), OTP-29.1.1.
-pub(super) fn alloc_dual_mapping_using_file(size: usize) -> Result<DualMapping, ExecError> {
+pub(super) fn alloc_dual_mapping_using_file(
+    size: usize,
+    rx_hint: *mut u8,
+) -> Result<DualMapping, ExecError> {
     let strategy = get_anonymous_memory_strategy()?;
     let memory = AnonymousMemory::open(strategy)?;
     memory.allocate(size)?;
     let fd = memory.fd.as_raw_fd();
     let rx = map_memory(
+        rx_hint,
         size,
         libc::PROT_READ | libc::PROT_EXEC,
         libc::MAP_SHARED,
         fd,
     )?;
     match map_memory(
+        core::ptr::null_mut(),
         size,
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_SHARED,
