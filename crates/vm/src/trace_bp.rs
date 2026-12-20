@@ -487,14 +487,7 @@ fn set_function_break(
                 // Do not insert a new breakpoint.
                 return;
             }
-            // The first `GenericBp` of a function: its code (`instr_word[2]` of an export's
-            // trampoline is stored when the trampoline is installed).
-            raw::insert_session(
-                ci,
-                instance,
-                session,
-                ci + std::mem::size_of::<arinsal_term::ErtsCodeInfo>(),
-            )
+            raw::insert_session(ci, instance, session)
         }
     };
     g.with_data_mut(ix, |bp| {
@@ -714,7 +707,7 @@ pub(crate) fn erts_install_breakpoints(functions: &[BpFunction]) {
             mi.erts_asm_bp_set_flag(ci, ERTS_ASM_BP_FLAG_BP);
             mi.add_num_breakpoints(1);
         }
-        raw::install_additional_session(ci, Some(mi), None);
+        raw::install_additional_session(ci, Some(mi));
     }
     prev_mi.seal();
 }
@@ -737,11 +730,7 @@ pub(crate) fn install_exp_breakpoints(exports: &[BpFunction]) {
     for function in exports {
         let export = crate::natives::raw::export_of_info(function.code_info);
         crate::export::install_exp_breakpoint(export);
-        raw::install_additional_session(
-            function.code_info,
-            None,
-            Some(export.trampoline_address()),
-        );
+        raw::install_additional_session(function.code_info, None);
     }
 }
 

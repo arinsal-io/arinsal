@@ -114,11 +114,11 @@ impl TraceFrameKind {
     }
 }
 
-/// `make_cp(&info->mfa.module)`: the MFA of the function at `function_pc`.
+/// `make_cp(&info->mfa.module)`: the MFA of the `ErtsCodeInfo` at `info`.
 // Port of erts/emulator/beam/beam_bp.c:1253, OTP-29.1.1.
-fn return_trace_mfa_term(function_pc: usize) -> Term {
+fn return_trace_mfa_term(info: usize) -> Term {
     arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(
-        function_pc.saturating_sub(core::mem::size_of::<arinsal_term::ErtsCodeMfa>()),
+        info + core::mem::offset_of!(arinsal_term::ErtsCodeInfo, mfa),
     ))
 }
 
@@ -1664,7 +1664,7 @@ fn find_session_ref(refs: &TracerRefs, session: raw::SessionPointer) -> Option<&
 fn do_call_trace(
     p: &mut crate::CP<'_>,
     mfa: (Atom, Atom),
-    function_pc: usize,
+    info: usize,
     reg: &mut [Term],
     local: bool,
     match_spec: Option<&crate::db::match_spec::MatchProgram>,
@@ -1683,7 +1683,7 @@ fn do_call_trace(
         };
         push_return_trace_frame(
             p,
-            function_pc,
+            info,
             flags & crate::db::match_spec::MATCH_SET_EXCEPTION_TRACE != 0,
             session,
             frame_tracer,
@@ -1731,7 +1731,7 @@ pub(crate) fn do_session_breakpoint(
         do_call_trace(
             p,
             mfa_atoms(mfa),
-            g.orig_instr(),
+            ci,
             reg,
             bp_flags & BPF_LOCAL_TRACE != 0,
             bp.local_ms.as_ref(),
@@ -1746,7 +1746,7 @@ pub(crate) fn do_session_breakpoint(
         let new_tracer = do_call_trace(
             p,
             mfa_atoms(mfa),
-            g.orig_instr(),
+            ci,
             reg,
             true,
             bp.meta_ms.as_ref(),
@@ -1891,12 +1891,13 @@ fn push_return_to_frame(p: &mut crate::CP<'_>, session: u64, objv: &mut [Term]) 
     );
 }
 
-/// The return_trace or exception_trace frame of the traced function at `function_pc`.
+/// The return_trace or exception_trace frame of the traced function whose (or whose export's)
+/// `ErtsCodeInfo` is at `info`.
 // Port of erts/emulator/beam/beam_bp.c:1252-1272 (do_call_trace, MATCH_SET_RX_TRACE), OTP-29.1.1:
 // an exception_trace frame also reports a normal return, like return_trace.
 fn push_return_trace_frame(
     p: &mut crate::CP<'_>,
-    function_pc: usize,
+    info: usize,
     exception_trace: bool,
     session: u64,
     tracer: Term,
@@ -1911,7 +1912,7 @@ fn push_return_trace_frame(
         p,
         kind,
         [
-            return_trace_mfa_term(function_pc),
+            return_trace_mfa_term(info),
             tracer,
             session_weak_id_term(session),
         ],

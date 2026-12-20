@@ -63,6 +63,7 @@ fn put_lambda(
 
 mod raw;
 pub(crate) use raw::beamasm_purge_module;
+pub(crate) use raw::read_code;
 
 impl crate::module::ModuleInstance {
     /// Registers the code range and patches the unsealed code through `stp->writable_region`.

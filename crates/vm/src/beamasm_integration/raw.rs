@@ -45,7 +45,8 @@ pub(super) fn erts_write_code(instance: &crate::module::ModuleInstance, exec: us
 pub(crate) fn read_code(address: usize, bytes: &mut [u8]) {
     // SAFETY: callers pass an address inside a module instance's live code (its
     // `ErtsCodeInfo`, code header or a line-breakpoint site), which stays mapped while the
-    // instance is reachable.
+    // instance is reachable, or inside the trampoline of an export entry, which is never
+    // freed.
     unsafe { std::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), bytes.len()) };
 }
 
