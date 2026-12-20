@@ -134,6 +134,7 @@ fn otp_corpus_lowers_with_small_int_arith() {
                             literals: &placeholders.literals,
                             imports: &placeholders.imports,
                             lambdas: &placeholders.lambdas,
+                            string_table: 0,
                         },
                     )?;
                     Ok::<_, arinsal_tier2::codegen::CodegenError>((stats, pc_entries))
@@ -295,6 +296,7 @@ fn bool_and_tl_bifs_lower_on_every_target() {
                     literals: &placeholders.literals,
                     imports: &placeholders.imports,
                     lambdas: &placeholders.lambdas,
+                    string_table: 0,
                 },
             )?;
             Ok::<_, arinsal_tier2::codegen::CodegenError>(stats.bifs_emitted)

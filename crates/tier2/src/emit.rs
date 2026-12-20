@@ -23,6 +23,8 @@ pub struct InstalledModule {
     pub imports: Vec<usize>,
     /// Installed `&'static FunEntry` pointer for each lambda index.
     pub lambdas: Vec<usize>,
+    /// Installed `rodata("str")` address (0 if the module has no string patches).
+    pub string_table: usize,
     /// Installed `(handler_pc, catch_term)` pairs in module emission order.
     pub catches: Vec<(usize, u32)>,
 }

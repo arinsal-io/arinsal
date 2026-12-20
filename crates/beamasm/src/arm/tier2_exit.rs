@@ -22,7 +22,7 @@ use crate::common::args::{ArgExport, ArgLabel, ArgVal, ArgWord};
 use crate::common::beam_asm_h::FUNC_INFO_BYTES;
 use crate::common::process;
 pub use crate::common::tier2::{
-    Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
+    Tier2CursorCommit, Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
 };
 
 /// `HTOP` (x23), the young heap top.
@@ -144,6 +144,10 @@ impl BeamModuleAssembler {
     // frame state from the register snapshot of its node); reuses `emit_tier2_exit_tail`.
     pub fn emit_tier2_reexec_exit_stub(&mut self, stub: Label, state: &Tier2ExitState) {
         self.code.bind(stub);
+        // The positions first: the moves may overwrite the slots the contexts are read from.
+        for c in &state.cursors {
+            self.emit_tier2_bs_cursor_commit_at(c.ctx, c.cursor, c.delta);
+        }
         // The count clobbers only `TMP1` and `TMP2`, which no exit state holds.
         if let Some(counter) = state.trap_count {
             self.emit_tier2_trap_count(counter);
@@ -710,6 +714,7 @@ mod tests {
                 (Tier2Home::X(0), Tier2Operand::Reg(Gpr::x(10))),
                 (Tier2Home::X(6), Tier2Operand::Home(Tier2Home::X(0))),
             ],
+            cursors: Vec::new(),
             trap_count: None,
             leave_frame: true,
             cached: vec![(Tier2Home::X(7), 11)],

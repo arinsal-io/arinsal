@@ -220,8 +220,7 @@ fn tier2_regions_match_erl_on_results_exceptions_and_reductions() {
     crate::tier2_erl::Tier2Diff {
         sources: &[("lev", &lev), ("tier2_region_driver", DRIVER_SOURCE)],
         flags: &[],
-        hot: "[tier2_region_driver, {lev, row, 6}, {lev, row_body, 5}, {lev, gen, 3}, \
-              {lists, reverse, 2}, {lists, reverse, 1}, \
+        hot: "[tier2_region_driver, lev, {lists, reverse, 2}, {lists, reverse, 1}, \
               {lists, foldl, 3}, {lists, foldl_1, 3}, {lists, sum, 1}, {lists, sum, 2}]",
         expr: "tier2_region_driver:run_all()",
     }
@@ -229,6 +228,10 @@ fn tier2_regions_match_erl_on_results_exceptions_and_reductions() {
         "tier2_region_driver:rev/2",
         "lev:row/6",
         "lev:row_body/5",
+        "lev:lev_rows_bin/4",
+        // Its hot path removes one x86-64 instruction and none on aarch64.
+        #[cfg(target_arch = "x86_64")]
+        "lev:row_bin/5",
         "lev:gen/3",
         "lists:sum/2",
     ]);

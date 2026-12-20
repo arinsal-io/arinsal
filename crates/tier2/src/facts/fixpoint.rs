@@ -7,8 +7,8 @@ use super::{
     try_fold_mul_add, try_fold_pure_bif, try_fold_switch, try_fold_unary_arith,
 };
 use arinsal_opt_ir::{
-    BlockId, Const, ExitReason, FunctionIr, IrOp, ReexecId, SwitchDefault, Terminator, TypeFact,
-    ValueId, ValueInfo,
+    BlockId, BsSize, Const, ExitReason, FunctionIr, IrOp, ReexecId, SwitchDefault, Terminator,
+    TypeFact, ValueId, ValueInfo, ValueKind,
 };
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -460,6 +460,55 @@ pub(crate) fn run_fixpoint_and_simplify(
                     apply_op_operand_facts(&inst.op, &mut cur_facts, |id| val_ty[id.index()]);
                     new_insts.push(inst);
                 }
+                IrOp::BsEnsureAtLeast {
+                    ctx, bits, unit, ..
+                } => {
+                    if cur_facts.bs_ctx(*ctx).can_satisfy(*bits, *unit) {
+                        stats.guards_eliminated += 1;
+                        last_folded_ok = true;
+                        continue;
+                    }
+                    apply_op_operand_facts(&inst.op, &mut cur_facts, |id| val_ty[id.index()]);
+                    new_insts.push(inst);
+                }
+                IrOp::BsEnsureExactly { ctx, bits, .. } => {
+                    if cur_facts.bs_ctx(*ctx).can_satisfy_exact(*bits) {
+                        stats.guards_eliminated += 1;
+                        last_folded_ok = true;
+                        continue;
+                    }
+                    apply_op_operand_facts(&inst.op, &mut cur_facts, |id| val_ty[id.index()]);
+                    new_insts.push(inst);
+                }
+                IrOp::BsGetInteger {
+                    ctx,
+                    size: BsSize::ConstBits(bits),
+                    checked,
+                    reexec,
+                    ..
+                }
+                | IrOp::BsGetBinary {
+                    ctx,
+                    size: BsSize::ConstBits(bits),
+                    checked,
+                    reexec,
+                    ..
+                }
+                | IrOp::BsSkip {
+                    ctx,
+                    size: BsSize::ConstBits(bits),
+                    checked,
+                    reexec,
+                    ..
+                } => {
+                    if *checked && cur_facts.bs_ctx(*ctx).can_satisfy(*bits, 1) {
+                        *checked = false;
+                        *reexec = None;
+                        last_folded_ok = true;
+                    }
+                    apply_op_operand_facts(&inst.op, &mut cur_facts, |id| val_ty[id.index()]);
+                    new_insts.push(inst);
+                }
                 _ => {
                     apply_op_operand_facts(&inst.op, &mut cur_facts, |id| val_ty[id.index()]);
                     new_insts.push(inst);
@@ -622,7 +671,11 @@ fn get_or_add_const(
     }
     let ty = TypeFact::from_const(c);
     let v = ValueId(func.values.len() as u32);
-    func.values.push(ValueInfo { type_index: 0, ty });
+    func.values.push(ValueInfo {
+        kind: ValueKind::Tagged,
+        type_index: 0,
+        ty,
+    });
     val_ty.push(ty);
     func.consts.push((v, c));
     const_map.insert(c, v);
@@ -753,7 +806,8 @@ pub(crate) fn cleanup_cfg(func: &mut FunctionIr) {
         let map_r = |r: &mut ReexecId| *r = old_to_new_r[r.index()];
         for blk in &mut new_blocks {
             for inst in &mut blk.insts {
-                // Update both the marker and every op that references its state.
+                // Every op that carries a point, as the IR itself lists them (the binary
+                // matching ops among them), and the marker that establishes one.
                 match &mut inst.op {
                     IrOp::Reexec(r) => map_r(r),
                     op => {
@@ -775,4 +829,115 @@ pub(crate) fn cleanup_cfg(func: &mut FunctionIr) {
         func.self_loop_head = (nl != BlockId(u32::MAX)).then_some(nl);
     }
     func.blocks = new_blocks;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_cfg;
+    use arinsal_opt_ir::{
+        Block, BlockId, FunctionIr, IrInst, IrOp, ReexecId, ReexecKind, ReexecPoint, Terminator,
+        TypeFact, ValueId, ValueInfo, ValueKind,
+    };
+    use smallvec::{SmallVec, smallvec};
+
+    fn point(id: u32, block: u32, baseline_pc: u32) -> ReexecPoint {
+        ReexecPoint {
+            id: ReexecId(id),
+            kind: ReexecKind::RegionEntry,
+            block: BlockId(block),
+            baseline_pc,
+            fcalls_delta: 0,
+            frame_size: 0,
+            regs: smallvec![(0, ValueId(0))],
+            cached: SmallVec::new(),
+        }
+    }
+
+    fn block(id: u32, insts: Vec<IrInst>) -> Block {
+        Block {
+            id: BlockId(id),
+            beam_label: None,
+            is_loop_header: false,
+            facts: SmallVec::new(),
+            phis: Vec::new(),
+            insts,
+            term: Terminator::Return(ValueId(0)),
+            removed_checks: 0,
+        }
+    }
+
+    /// A dropped block's re-execution point renumbers the points after it: a binary matching
+    /// op that exits to one of those must follow it to its new id, or it leaves the region
+    /// with another point's state.
+    #[test]
+    fn cleanup_renumbers_the_point_of_a_binary_matching_op() {
+        let ctx = ValueId(0);
+        // Point 0 belongs to block 1, which nothing reaches; point 1 to the entry block.
+        let entry = block(
+            0,
+            vec![
+                IrInst {
+                    dst: None,
+                    op: IrOp::Reexec(ReexecId(1)),
+                    baseline_pc: 32,
+                },
+                IrInst {
+                    dst: None,
+                    op: IrOp::BsEnsureAtLeast {
+                        ctx,
+                        cursor: None,
+                        bits: 8,
+                        unit: 1,
+                        reexec: Some(ReexecId(1)),
+                    },
+                    baseline_pc: 32,
+                },
+            ],
+        );
+        let dead = block(
+            1,
+            vec![IrInst {
+                dst: None,
+                op: IrOp::Reexec(ReexecId(0)),
+                baseline_pc: 16,
+            }],
+        );
+        let mut ir = FunctionIr {
+            module: 0,
+            function: 0,
+            arity: 1,
+            func_label: 1,
+            entry_label: 2,
+            entry: BlockId(0),
+            self_loop_head: None,
+            cons_loop: None,
+            params: vec![(0, ctx)],
+            consts: Vec::new(),
+            values: vec![ValueInfo {
+                kind: ValueKind::Tagged,
+                type_index: 0,
+                ty: TypeFact::ANY,
+            }],
+            reexecs: vec![point(0, 1, 16), point(1, 0, 32)],
+            blocks: vec![entry, dead],
+        };
+        cleanup_cfg(&mut ir);
+        assert_eq!(ir.blocks.len(), 1);
+        assert_eq!(ir.reexecs.len(), 1);
+        assert_eq!(ir.reexecs[0].baseline_pc, 32);
+        let ops: Vec<_> = ir.blocks[0].insts.iter().map(|i| i.op.clone()).collect();
+        assert!(matches!(ops[0], IrOp::Reexec(ReexecId(0))), "{:?}", ops[0]);
+        assert!(
+            matches!(
+                ops[1],
+                IrOp::BsEnsureAtLeast {
+                    reexec: Some(ReexecId(0)),
+                    ..
+                }
+            ),
+            "{:?}",
+            ops[1]
+        );
+        assert_eq!(ir.verify(), Ok(()));
+    }
 }

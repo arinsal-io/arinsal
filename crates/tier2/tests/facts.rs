@@ -3,16 +3,17 @@
 //! & narrowing), constant folding (arithmetic, bitwise, comparisons, `select_*`, type tests),
 //! Type-chunk seeding, and `json:string_ascii/7` unsupported-op confirmation.
 
+mod common;
+
 use arinsal_beamasm::common::types::{ArgType, type_id};
 use arinsal_opt_ir::{
     ArithOp, Block, BlockId, ConsTail, Const, ExitReason, FALSE_WORD, FunctionIr, IntRange, IrInst,
     IrOp, NIL_WORD, Phi, PureBifOp, ReexecId, ReexecKind, ReexecPoint, SwitchDefault, SwitchKind,
-    TRUE_WORD, Terminator, TestOp, TypeFact, UnaryArithOp, ValueId, ValueInfo, type_bits,
+    TRUE_WORD, Terminator, TestOp, TypeFact, UnaryArithOp, ValueId, ValueInfo, ValueKind,
+    type_bits,
 };
 use arinsal_term::{MAX_SMALL, MIN_SMALL, Term};
 use arinsal_tier2::facts::{optimize_ir, type_fact_from_arg_type};
-// The compiler resolves guard BIFs through the VM's generated table.
-use arinsal_vm as _;
 use similar_asserts::assert_eq;
 use smallvec::{SmallVec, smallvec};
 
@@ -45,6 +46,7 @@ impl HandIr {
         for r in 0..arity {
             let v = ValueId(ir.values.len() as u32);
             ir.values.push(ValueInfo {
+                kind: ValueKind::Tagged,
                 type_index: 0,
                 ty: TypeFact::ANY,
             });
@@ -59,7 +61,11 @@ impl HandIr {
 
     fn val(&mut self, ty: TypeFact) -> ValueId {
         let v = ValueId(self.ir.values.len() as u32);
-        self.ir.values.push(ValueInfo { type_index: 0, ty });
+        self.ir.values.push(ValueInfo {
+            kind: ValueKind::Tagged,
+            type_index: 0,
+            ty,
+        });
         v
     }
 
@@ -120,9 +126,11 @@ impl HandIr {
         reg: u16,
         inputs: SmallVec<[(BlockId, ValueId); 2]>,
     ) {
-        self.ir.blocks[block.index()]
-            .phis
-            .push(Phi { dst, reg, inputs });
+        self.ir.blocks[block.index()].phis.push(Phi {
+            dst,
+            reg: Some(reg),
+            inputs,
+        });
     }
 
     fn term(&mut self, block: BlockId, term: Terminator) {
@@ -1364,7 +1372,7 @@ fn eq_vs_eq_exact_number_soundness() {
 }
 
 #[test]
-fn type_chunk_conversion() {
+fn type_chunk_conversion_and_json_string_ascii_check() {
     // Verify `type_fact_from_arg_type` maps BEAM Type chunk entries accurately.
     let small_entry = ArgType {
         union_bits: type_id::INTEGER,
@@ -1398,4 +1406,64 @@ fn type_chunk_conversion() {
         .bits,
         type_bits::ATOM | type_bits::TUPLE
     );
+
+    // Confirm `json:string_ascii/7` status: it uses `bs_*` instructions not in the builder.
+    arinsal_vm::nif_test_support::erl_init_test_runtime();
+    {
+        use arinsal_term::global_atoms;
+        use arinsal_tier2::build::ModuleIndex;
+
+        let mut cmd = arinsal_test_child::timeout();
+        cmd.args([
+            "30",
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"~s\", [code:lib_dir(stdlib)]), halt().",
+        ]);
+        let out = arinsal_test_child::CommandExt::output_polled(&mut cmd)
+            .expect("erl prints the stdlib dir");
+        assert!(out.status.success(), "erl failed: {out:?}");
+        let stdlib = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let bytes = std::fs::read(format!("{stdlib}/ebin/json.beam")).expect("read json.beam");
+        let (recorded, _area, _source) = common::recorded(arinsal_vm::erts_bga(), &bytes);
+        let image = recorded.image;
+        assert!(
+            image.types.len() > 1,
+            "json.beam should retain a non-trivial Type chunk"
+        );
+        let index = ModuleIndex::new(&image);
+        let target_atom = global_atoms().intern("string_ascii").expect("atom");
+        let target_word = Term::atom(target_atom).tagged_word();
+        let fi = (0..image.functions.len())
+            .find(|&i| {
+                image.function_ops(i).iter().any(|op| {
+                    op.specific == arinsal_beamops::beam_opcodes::op_i_func_info_IaaI
+                        && op.args[2].val == target_word
+                        && op.args[3].val == 7
+                })
+            })
+            .expect("json:string_ascii/7");
+        let ir = index
+            .build_function(&image, fi)
+            .expect("json:string_ascii/7 builds with bs_* support");
+        ir.verify().expect("json:string_ascii/7 verifies");
+        assert!(ir.self_loop_head.is_some());
+        let saw_56_small = ir.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            matches!(
+                inst.op,
+                IrOp::BsGetInteger {
+                    size: arinsal_opt_ir::BsSize::ConstBits(56),
+                    checked: false,
+                    ..
+                }
+            ) && inst
+                .dst
+                .is_some_and(|d| ir.values[d.index()].ty.always_small())
+        });
+        assert!(
+            saw_56_small,
+            "expected unchecked 56-bit small BsGetInteger in json:string_ascii/7"
+        );
+    }
 }

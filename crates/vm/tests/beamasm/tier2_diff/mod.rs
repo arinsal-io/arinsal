@@ -13,9 +13,11 @@ use harness::diff;
 
 /// The functions of each fixture the compiler thread installs a region for, in
 /// `module_info(functions)` order.
-/// Both backends admit the core fixture's guard loop, which returns floats directly.
+/// The rule weighs each backend's own instructions: on aarch64 one of `guards_l/2`'s hot paths
+/// adds more than it removes.
 const TERMS: &[&str] = &[
     "tests_l/2",
+    #[cfg(target_arch = "x86_64")]
     "guards_l/2",
     "clauses_l/2",
     "sel_atom/2",
@@ -26,6 +28,8 @@ const TERMS: &[&str] = &[
     "sel_tag/2",
     "cmp_l/2",
     "cmp_const_l/2",
+    "-compare/0-lbc$^3/2-3-/2",
+    "-compare/0-lbc$^2/2-2-/2",
 ];
 
 const ARITH: &[&str] = &[
@@ -77,10 +81,12 @@ const GC: &[&str] = &[
     "cons_forever/1",
     "tuple_forever/2",
     "deep/1",
+    "bin_forever/2",
     "churn/4",
     "verify/3",
     "x_regs/9",
     "y_regs/2",
+    "grow_binary/2",
     "update_record/2",
 ];
 

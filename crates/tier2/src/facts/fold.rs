@@ -3,11 +3,11 @@
 
 use super::{BlockFacts, TestOutcome, eval_test};
 use arinsal_opt_ir::{
-    ArithOp, AtomInfo, BlockId, ConsTail, Const, FALSE_WORD, IntRange, IrOp, MAX_TUPLE_ARITY,
-    PureBifOp, SwitchKind, TRUE_WORD, TestOp, TypeFact, UnaryArithOp, ValueId, is_small_int,
-    type_bits,
+    ArithOp, AtomInfo, BSF_SIGNED, BlockId, BsSize, ConsTail, Const, FALSE_WORD, IntRange, IrOp,
+    MAX_TUPLE_ARITY, PureBifOp, SwitchKind, TRUE_WORD, TestOp, TypeFact, UnaryArithOp, ValueId,
+    is_small_int, type_bits,
 };
-use arinsal_term::Term;
+use arinsal_term::{MAX_SMALL, Term};
 
 /// Computes the exact result [`TypeFact`] for an IR instruction given active `facts`.
 pub fn eval_op_result(
@@ -105,6 +105,53 @@ pub fn eval_op_result(
         IrOp::GuardBif { bif_fn, args, .. } => {
             super::bif_types::guard_bif_type(*bif_fn, args, facts, base_ty)
         }
+        IrOp::BsStartMatch { src, .. } => {
+            let sf = facts.get(*src, base_ty);
+            let unit = if sf.bits & type_bits::BITSTRING != 0 {
+                sf.bitstring_unit
+            } else {
+                1
+            };
+            TypeFact::bitstring(unit)
+        }
+        IrOp::BsGetInteger { size, flags, .. } => {
+            let const_bits = match *size {
+                BsSize::ConstBits(b) => Some(b),
+                BsSize::Dynamic { size: sz, unit } => facts
+                    .get(sz, base_ty)
+                    .singleton_small()
+                    .filter(|&n| n >= 0)
+                    .and_then(|n| (n as u64).checked_mul(u64::from(unit))),
+            };
+            let signed = (*flags & BSF_SIGNED) != 0;
+            match (const_bits, signed) {
+                (Some(0), _) => TypeFact::small_exact(0),
+                (Some(bits), false) if bits <= 59 => TypeFact::small(0, (1i64 << bits) - 1),
+                (Some(_), false) | (None, false) => TypeFact::integer_range(IntRange {
+                    min: Some(0),
+                    max: None,
+                }),
+                (Some(bits), true) if bits <= 60 => {
+                    let half = 1i64 << (bits - 1);
+                    TypeFact::small(-half, half - 1)
+                }
+                (Some(_), true) | (None, true) => TypeFact::INTEGER,
+            }
+        }
+        IrOp::BsGetBinary { size, unit, .. } => {
+            let eff_unit = match *size {
+                BsSize::ConstBits(b) if b.is_multiple_of(8) => 8,
+                _ => *unit,
+            };
+            TypeFact::bitstring(eff_unit)
+        }
+        IrOp::BsGetBinaryAll { unit, .. } => TypeFact::bitstring(*unit),
+        IrOp::BsGetTail { ctx, .. } => TypeFact::bitstring(facts.bs_ctx(*ctx).remaining_unit),
+        IrOp::BsGetFloat { .. } => TypeFact::FLOAT,
+        IrOp::BsGetPosition { .. } => TypeFact::small(0, MAX_SMALL),
+        IrOp::BsGetUtf8 { .. } | IrOp::BsGetUtf16 { .. } => TypeFact::small(0, 0x10_FFFF),
+        IrOp::BsCreateBin { .. } => TypeFact::BITSTRING,
+        IrOp::BsInitWritable { .. } => TypeFact::BINARY,
         _ => TypeFact::ANY,
     }
 }
@@ -302,6 +349,77 @@ pub fn apply_op_operand_facts(
             }
             _ => {}
         },
+        IrOp::BsStartMatch { src, .. } => {
+            facts.narrow(*src, TypeFact::BITSTRING, base_ty);
+        }
+        IrOp::BsEnsureAtLeast {
+            ctx, bits, unit, ..
+        } => {
+            let next = facts.bs_ctx(*ctx).ensure_at_least(*bits, *unit);
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsEnsureExactly { ctx, bits, .. } => {
+            let next = facts.bs_ctx(*ctx).ensure_exactly(*bits);
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsGetInteger { ctx, size, .. }
+        | IrOp::BsGetBinary { ctx, size, .. }
+        | IrOp::BsGetFloat { ctx, size, .. }
+        | IrOp::BsSkip { ctx, size, .. } => {
+            let next = match *size {
+                BsSize::ConstBits(bits) => facts.bs_ctx(*ctx).advance_const(bits),
+                BsSize::Dynamic { size: sz, unit } => {
+                    facts.narrow(
+                        sz,
+                        TypeFact::integer_range(IntRange {
+                            min: Some(0),
+                            max: None,
+                        }),
+                        base_ty,
+                    );
+                    let sf = facts.get(sz, base_ty);
+                    let min_bits = sf
+                        .int_range
+                        .min
+                        .filter(|&v| v >= 0)
+                        .and_then(|v| (v as u64).checked_mul(u64::from(unit)))
+                        .unwrap_or(0);
+                    let max_bits = sf
+                        .int_range
+                        .max
+                        .filter(|&v| v >= 0)
+                        .and_then(|v| (v as u64).checked_mul(u64::from(unit)));
+                    facts.bs_ctx(*ctx).advance_dynamic(min_bits, max_bits, unit)
+                }
+            };
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsGetBinaryAll { ctx, .. } => {
+            let next = facts.bs_ctx(*ctx).consumed_all();
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsMatchEq { ctx, bits, .. } | IrOp::BsMatchString { ctx, bits, .. } => {
+            let next = facts.bs_ctx(*ctx).advance_const(*bits);
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsSetPosition { ctx, pos, .. } => {
+            let pf = facts.get(*pos, base_ty);
+            let pmin = pf.int_range.min.filter(|&v| v >= 0).map(|v| v as u64);
+            let pmax = pf.int_range.max.filter(|&v| v >= 0).map(|v| v as u64);
+            let next = facts.bs_ctx(*ctx).set_position(pmin, pmax);
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsGetUtf8 { ctx, .. } | IrOp::BsSkipUtf8 { ctx, .. } => {
+            let next = facts.bs_ctx(*ctx).advance_dynamic(8, Some(32), 8);
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsGetUtf16 { ctx, .. } | IrOp::BsSkipUtf16 { ctx, .. } => {
+            let next = facts.bs_ctx(*ctx).advance_dynamic(16, Some(32), 16);
+            facts.set_bs_ctx(*ctx, next);
+        }
+        IrOp::BsValidateUnicodeRetract { val, .. } => {
+            facts.narrow(*val, TypeFact::small(0, 0x10_FFFF), base_ty);
+        }
         _ => {}
     }
 }

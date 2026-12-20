@@ -28,10 +28,12 @@
 // desired registers, a value spilled to one slot that stays valid, fixup moves on merge
 // edges).
 
+use crate::codegen::bs_cursor::CursorExit;
 use crate::codegen::homes::{HomePlan, ValueLoc, reg_to_home};
 use arinsal_beamasm::tier2_core::{
     TIER2_VALUE_REGS, Tier2Clobber, Tier2Held, Tier2Home, Tier2Loc, Tier2Operand,
 };
+use arinsal_beamasm::tier2_exit::Tier2CursorCommit;
 use arinsal_opt_ir::{BlockId, FunctionIr, ReexecId, Terminator, ValueId};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -173,13 +175,15 @@ impl<'a> RegAlloc<'a> {
         }
     }
 
-    /// The values an exit to `r` reads, as in [`HomePlan`]'s liveness.
-    fn add_reexec_uses(&self, r: ReexecId, set: &mut HashSet<ValueId>) {
+    /// The values an exit to `r` at position `i` of block `b` reads (as
+    /// [`HomePlan`]'s liveness).
+    fn add_reexec_uses(&self, b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>) {
         for &(_, v) in &self.ir.reexec(r).regs {
             if !self.is_const(v) {
                 set.insert(v);
             }
         }
+        self.plan.cursor_exits.add_uses(b, i, r, set);
     }
 
     /// Enters block `b`: takes the state its first incoming edge fixed and computes the values
@@ -198,7 +202,7 @@ impl<'a> RegAlloc<'a> {
         let mut live: HashSet<ValueId> = self.plan.live_out[b].clone();
         if self.plan.block_stop[b].is_some() || !crate::codegen::homes::is_covered_terminator(blk) {
             if let Some(r) = self.plan.stop_reexec[b] {
-                self.add_reexec_uses(r, &mut live);
+                self.add_reexec_uses(b, limit, r, &mut live);
             }
         } else {
             blk.term.for_each_use(|v| {
@@ -207,7 +211,7 @@ impl<'a> RegAlloc<'a> {
                 }
             });
             if let Some(r) = blk.term.reexec_ref() {
-                self.add_reexec_uses(r, &mut live);
+                self.add_reexec_uses(b, limit, r, &mut live);
             }
         }
         // Index `limit` is the terminator: after it, what its successors read.
@@ -237,7 +241,7 @@ impl<'a> RegAlloc<'a> {
                 }
             });
             if let Some(r) = self.plan.inst_exit[b][i] {
-                self.add_reexec_uses(r, &mut live);
+                self.add_reexec_uses(b, i, r, &mut live);
             }
         }
         self.live_after = after;
@@ -391,6 +395,17 @@ impl<'a> RegAlloc<'a> {
         self.cur.held.fill(None);
     }
 
+    /// Records that the operation now emitted writes `v`'s location in place (a binary
+    /// op advancing its context's cursor): a register copy no longer matches its home.
+    pub(crate) fn mark_dirty(&mut self, v: ValueId) {
+        if let Some(k) = self.cur.reg_of(v) {
+            self.cur.held[k] = Some(Held {
+                value: v,
+                dirty: true,
+            });
+        }
+    }
+
     /// Drains the moves requested since the last call, in order.
     pub(crate) fn take_moves(&mut self) -> Vec<(Tier2Loc, Tier2Operand)> {
         std::mem::take(&mut self.moves)
@@ -454,18 +469,20 @@ impl<'a> RegAlloc<'a> {
     /// Where the values read after the opaque instruction `i` come back from: each from its
     /// baseline register at the point `after` that follows the instruction, into the register `dst`
     /// names for the instruction's result, else into its home. The instruction wrote every value
-    /// register, so no other value is in one.
+    /// register, so no other value is in one. The `cursors` the caller reads back from their
+    /// contexts are not among them ([`HomePlan::opaque_cursor_reloads`]).
     pub(crate) fn opaque_reload(
         &self,
         i: usize,
         after: ReexecId,
         dst: Option<(ValueId, Tier2Loc)>,
+        cursors: &[CursorExit],
     ) -> Vec<(Tier2Loc, Tier2Operand)> {
         let regs = &self.ir.reexec(after).regs;
         let mut live: Vec<ValueId> = self.live_after[i]
             .iter()
             .copied()
-            .filter(|&v| !self.is_const(v))
+            .filter(|&v| !self.is_const(v) && !cursors.iter().any(|e| e.cursor == v))
             .collect();
         live.sort_unstable();
         live.into_iter()
@@ -482,6 +499,42 @@ impl<'a> RegAlloc<'a> {
                 };
                 let from = Tier2Operand::Home(reg_to_home(reg));
                 (Tier2Loc::of_operand(from) != Some(to)).then_some((to, from))
+            })
+            .collect()
+    }
+
+    /// The cursors read after the opaque instruction `i` that come back from their contexts,
+    /// once [`Self::opaque_reload`]'s moves put the contexts in their homes: `(cursor home,
+    /// context, delta)` for `emit_tier2_bs_cursor_reload`.
+    pub(crate) fn opaque_cursor_reload(
+        &self,
+        i: usize,
+        cursors: &[CursorExit],
+    ) -> Vec<(Tier2Loc, Tier2Operand, i64)> {
+        cursors
+            .iter()
+            .filter(|e| self.live_after[i].contains(&e.cursor))
+            .map(|e| {
+                (
+                    Tier2Loc::Home(self.home(e.cursor)),
+                    self.operand(e.ctx),
+                    e.delta,
+                )
+            })
+            .collect()
+    }
+
+    /// The match positions an exit to `r` at `site` (`(block, instruction index)`) writes back from
+    /// here: each context with where its cursor is now and how far the cursor moved since the
+    /// point.
+    pub(crate) fn exit_cursors(&self, site: (usize, usize), r: ReexecId) -> Vec<Tier2CursorCommit> {
+        self.plan
+            .cursor_exits
+            .of(site.0, site.1, r)
+            .map(|e| Tier2CursorCommit {
+                ctx: self.operand(e.ctx),
+                cursor: self.operand(e.cursor),
+                delta: e.delta,
             })
             .collect()
     }

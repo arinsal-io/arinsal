@@ -122,7 +122,7 @@ g(map_size, X) when map_size(X) >= 0 -> map_size(X);
 g(element, X) when element(1, X) =:= element(1, X) -> yes;
 g(round, X) when round(X) =:= round(X) -> round(X);
 g(trunc, X) when trunc(X) =:= trunc(X) -> trunc(X);
-g(float, X) when float(X) =:= float(X) -> float(X);
+g(float, X) when float(X) =:= float(X) -> <<(float(X)):64/float>>;
 g(node, X) when node(X) =:= node() -> yes;
 g(plus, X) when X + 1 =:= X + 1 -> yes;
 g(minus, X) when -X =:= -X -> yes;
@@ -167,7 +167,7 @@ clause_nomap(T) ->
         {r, _, _} -> record;
         {_, _} -> pair;
         <<>> -> empty_binary;
-        B when is_binary(B) -> binary;
+        <<_, _/binary>> -> binary;
         ok -> ok;
         0 -> zero;
         1.0 -> one_float;
@@ -296,8 +296,8 @@ s_tag(X) ->
 compare() ->
     Terms = terms(),
     Pairs = [{A, B} || A <- Terms, B <- Terms],
-    Bits = lists:reverse(cmp_l(Pairs, [])),
-    Exact = lists:reverse(cmp_const_l(Terms, [])),
+    Bits = << <<X:16>> || X <- lists:reverse(cmp_l(Pairs, [])) >>,
+    Exact = << <<X:16>> || X <- lists:reverse(cmp_const_l(Terms, [])) >>,
     {length(Terms), Bits, Exact}.
 
 ?LOOP(cmp_l, {A, B}, cmp_bits(A, B)).

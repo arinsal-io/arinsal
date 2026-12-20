@@ -3,11 +3,15 @@
 // Anchors: V8 `maglev-code-generator.cc` (eager deopt states).
 
 use super::CodegenError;
+use super::bs_cursor::{self, CursorExit, CursorExits};
+use crate::build::extracted_bitstring_size;
+use arinsal_beamasm::tier2_bs::{TIER2_BS_MAX_IMM_BITS, tier2_bs_integer_is_small};
 use arinsal_beamasm::tier2_core::{Tier2Home, Tier2Operand};
 use arinsal_opt_ir::{
-    ArithOp, Block, BlockId, Const, FunctionIr, IrOp, PureBifOp, ReexecId, ReexecKind, Reg,
+    ArithOp, Block, BlockId, BsSize, Const, FunctionIr, IrOp, PureBifOp, ReexecId, ReexecKind, Reg,
     SwitchKind, Terminator, ValueId, Y0,
 };
+use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Maximum usable X register index (`SCRATCH_X_REG` is 1023).
@@ -79,6 +83,10 @@ pub(crate) fn is_covered_op(op: &IrOp) -> bool {
         }
         | IrOp::GuardBif { .. } => true,
         _ if is_opaque_op(op) => true,
+        IrOp::BsCursorLoad { .. } | IrOp::BsCursorCommit { .. } => true,
+        _ if bs_cursor::bs_ctx(op).is_some() || matches!(op, IrOp::BsStartMatch { .. }) => {
+            is_covered_bs_op(op)
+        }
         _ => is_native_op(op),
     }
 }
@@ -90,7 +98,10 @@ pub(crate) fn is_covered_op(op: &IrOp) -> bool {
 /// afterwards from the baseline registers of the point after it. [`HomePlan`] leaves it opaque (an
 /// exit to the point before it) where a value read after it is in no baseline register there.
 pub(crate) fn is_opaque_op(op: &IrOp) -> bool {
-    matches!(op, IrOp::CallLightBif { .. })
+    matches!(
+        op,
+        IrOp::BsCreateBin { .. } | IrOp::BsInitWritable { .. } | IrOp::CallLightBif { .. }
+    )
 }
 
 /// The re-execution point right after the opaque op at instruction `i` of block `b`: the
@@ -127,28 +138,70 @@ fn leaves_cons_loop(ir: &FunctionIr, b: BlockId, op: &IrOp) -> bool {
         }
 }
 
+/// Whether a binary-matching op is lowered natively: the shapes BeamAsm's
+/// `emit_i_bs_match_test_heap` handles inline (constant sizes, integers that are always smalls,
+/// units that are powers of two), the position ops, and the context's start. The others stay opaque
+/// and the region exits to their re-execution point: dynamic sizes, floats, UTF-8/16, strings,
+/// bignum integers, and `get_tail`, whose term size is known only at run time (a region adds to
+/// `HTOP` only amounts it knows when it emits them).
+fn is_covered_bs_op(op: &IrOp) -> bool {
+    let imm = |bits: u64| bits <= TIER2_BS_MAX_IMM_BITS;
+    if bs_cursor::bs_ctx(op).is_some() && op.bs_cursor().is_none() {
+        return false;
+    }
+    match *op {
+        IrOp::BsStartMatch { .. } => true,
+        IrOp::BsEnsureAtLeast { bits, unit, .. } => {
+            imm(bits) && (unit as u64).is_power_of_two() && unit <= 256
+        }
+        IrOp::BsEnsureExactly { bits, .. } => imm(bits),
+        IrOp::BsGetInteger {
+            size: BsSize::ConstBits(bits),
+            ..
+        } => tier2_bs_integer_is_small(bits),
+        IrOp::BsGetBinary {
+            size: BsSize::ConstBits(bits),
+            ..
+        } => imm(bits),
+        IrOp::BsSkip {
+            size: BsSize::ConstBits(bits),
+            ..
+        } => imm(bits),
+        IrOp::BsMatchEq { bits, .. } => bits <= 64,
+        IrOp::BsGetPosition { .. } | IrOp::BsSetPosition { .. } => true,
+        _ => false,
+    }
+}
+
 /// Bytes a covered op builds on the heap.
 pub(crate) fn heap_bytes(op: &IrOp) -> i32 {
     match op {
         IrOp::MakeCons { .. } | IrOp::ConsCell { .. } => 16,
         IrOp::MakeTuple(elems) => 8 * (1 + i32::try_from(elems.len()).expect("tuple arity")),
+        IrOp::BsGetBinary {
+            size: BsSize::ConstBits(bits),
+            ..
+        } => 8 * i32::try_from(extracted_bitstring_size(*bits)).expect("segment words"),
         _ => 0,
     }
 }
 
-/// Whether `blk` ends in a guard BIF or `element/2` with a native fail edge.
+/// Whether `blk` ends with a guard op whose fail edge the region branches to as erts does: a
+/// binary-matching guard op (`emit_i_bs_match_test_heap`), a guard BIF (`emit_i_bif` jumps
+/// to its fail label on a non-value) or `element/2` (`emit_bif_element`).
 pub(crate) fn has_fail_edge(blk: &Block) -> bool {
-    matches!(blk.term, Terminator::GuardFailBranch { .. })
-        && blk.insts.last().is_some_and(|i| {
-            matches!(
-                i.op,
-                IrOp::GuardBif { .. }
-                    | IrOp::PureBif {
-                        op: PureBifOp::Element,
-                        ..
-                    }
-            )
-        })
+    bs_cursor::is_bs_guard_block(blk)
+        || matches!(blk.term, Terminator::GuardFailBranch { .. })
+            && blk.insts.last().is_some_and(|i| {
+                matches!(
+                    i.op,
+                    IrOp::GuardBif { .. }
+                        | IrOp::PureBif {
+                            op: PureBifOp::Element,
+                            ..
+                        }
+                )
+            })
 }
 
 /// Returns whether `blk`'s terminator is lowered natively. A `GuardFailBranch` is covered
@@ -159,9 +212,14 @@ pub(crate) fn has_fail_edge(blk: &Block) -> bool {
 pub(crate) fn is_covered_terminator(blk: &Block) -> bool {
     match blk.term {
         Terminator::GuardFailBranch { .. } => blk.insts.last().is_some_and(|i| {
+            // An opaque op fails to its baseline label itself (`emit_i_bs_create_bin`), so
+            // only its success edge is a region edge.
             matches!(
                 i.op,
-                IrOp::Arith { .. } | IrOp::UnaryArith { .. } | IrOp::MulAdd { .. }
+                IrOp::Arith { .. }
+                    | IrOp::UnaryArith { .. }
+                    | IrOp::MulAdd { .. }
+                    | IrOp::BsCreateBin { .. }
             ) && is_covered_op(&i.op)
                 || has_fail_edge(blk) && is_covered_op(&i.op)
         }),
@@ -188,8 +246,15 @@ pub(crate) fn covered_inst_exit(
         IrOp::TestHeap { .. } | IrOp::Allocate { .. } | IrOp::ConsCell { .. } => {
             Some(cur_r.ok_or(CodegenError::MissingReexec(at))?)
         }
+        // A source that is not yet a match context re-executes from the dominating point: the
+        // baseline `bs_start_match3` builds the context.
+        IrOp::BsStartMatch { reexec, .. } => {
+            Some(reexec.or(cur_r).ok_or(CodegenError::MissingReexec(at))?)
+        }
         // The point right before an opaque op: the state the op runs from.
-        IrOp::CallLightBif { .. } => Some(cur_r.ok_or(CodegenError::MissingReexec(at))?),
+        IrOp::BsCreateBin { .. } | IrOp::BsInitWritable { .. } | IrOp::CallLightBif { .. } => {
+            Some(cur_r.ok_or(CodegenError::MissingReexec(at))?)
+        }
         // `min`/`max` compare generically in the region and never exit.
         IrOp::PureBif {
             op: PureBifOp::Min | PureBifOp::Max,
@@ -294,17 +359,29 @@ pub(crate) struct HomePlan {
     pub all_native: bool,
     /// Number of reachable blocks that ended early on an uncovered op or terminator.
     pub uncovered_exits: usize,
+    /// The match positions each exit writes back.
+    pub(crate) cursor_exits: CursorExits,
 }
 
 impl HomePlan {
     /// Computes the reachable native subgraph and assigns non-interfering BEAM X homes to all live
     /// SSA values (keeping every value referenced by any reachable [`ReexecPoint`] intact).
+    #[cfg(test)]
     pub(crate) fn build(ir: &FunctionIr) -> Result<Self, CodegenError> {
+        Self::build_with_cursor_exits(ir, CursorExits::default())
+    }
+
+    /// [`Self::build`] for an IR with cursors ([`bs_cursor::insert_cursors`]): its exits also
+    /// read the contexts and cursors whose positions they write back.
+    pub(crate) fn build_with_cursor_exits(
+        ir: &FunctionIr,
+        cursor_exits: CursorExits,
+    ) -> Result<Self, CodegenError> {
         // An opaque op left opaque ends its block, which changes liveness before it: repeat
         // until every remaining one keeps the values read after it in baseline registers.
         let mut opaque_stops = HashSet::new();
         loop {
-            let plan = Self::build_stopping(ir, &opaque_stops)?;
+            let plan = Self::build_stopping(ir, cursor_exits.clone(), &opaque_stops)?;
             let stale = plan.opaque_sites_left_stale(ir);
             if stale.is_empty() {
                 return Ok(plan);
@@ -318,12 +395,13 @@ impl HomePlan {
     /// (a collection) or the baseline does not keep it, so the op must stay opaque.
     fn opaque_sites_left_stale(&self, ir: &FunctionIr) -> Vec<(usize, usize)> {
         let is_const = |v: ValueId| matches!(self.locs[v.index()], Some(ValueLoc::Const(_)));
-        let add_uses = |r: ReexecId, set: &mut HashSet<ValueId>| {
+        let add_uses = |b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>| {
             for &(_, v) in &ir.reexec(r).regs {
                 if !is_const(v) {
                     set.insert(v);
                 }
             }
+            self.cursor_exits.add_uses(b, i, r, set);
         };
         let mut stale = Vec::new();
         for (b, blk) in ir.blocks.iter().enumerate() {
@@ -334,7 +412,7 @@ impl HomePlan {
             let mut cur = self.live_out[b].clone();
             if self.block_stop[b].is_some() || !is_covered_terminator(blk) {
                 if let Some(r) = self.stop_reexec[b] {
-                    add_uses(r, &mut cur);
+                    add_uses(b, limit, r, &mut cur);
                 }
             } else {
                 blk.term.for_each_use(|v| {
@@ -343,7 +421,7 @@ impl HomePlan {
                     }
                 });
                 if let Some(r) = blk.term.reexec_ref() {
-                    add_uses(r, &mut cur);
+                    add_uses(b, limit, r, &mut cur);
                 }
             }
             for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
@@ -352,10 +430,14 @@ impl HomePlan {
                         Some(IrOp::Reexec(r)) => Some(*r),
                         _ => None,
                     };
+                    let cursors = self.opaque_cursor_reloads(ir, b, i);
                     let reloadable = i.checked_sub(1).and_then(point).is_some()
                         && opaque_after_point(ir, b, i).is_some_and(|r| {
                             let regs = &ir.reexec(r).regs;
-                            cur.iter().all(|v| regs.iter().any(|&(_, u)| u == *v))
+                            cur.iter().all(|v| {
+                                regs.iter().any(|&(_, u)| u == *v)
+                                    || cursors.iter().any(|e| e.cursor == *v)
+                            })
                         });
                     if !reloadable {
                         stale.push((b, i));
@@ -370,17 +452,45 @@ impl HomePlan {
                     }
                 });
                 if let Some(r) = self.inst_exit[b][i] {
-                    add_uses(r, &mut cur);
+                    add_uses(b, i, r, &mut cur);
                 }
             }
         }
         stale
     }
 
-    /// [`Self::build`] with the opaque ops at `opaque_stops` ending their
+    /// The cursors the region reads back from their contexts after the opaque op at
+    /// instruction `i` of block `b` (`emit_tier2_bs_cursor_reload`): the ones the commit
+    /// before the op writes back whose context is in a baseline register of the point after
+    /// it, so the reload finds the context wherever a collection inside the op moved it. A
+    /// position is no term (no collection root can hold it), and erts keeps it in the
+    /// context itself (`ErlSubBits.start`), which the op does not change.
+    pub(crate) fn opaque_cursor_reloads(
+        &self,
+        ir: &FunctionIr,
+        b: usize,
+        i: usize,
+    ) -> SmallVec<[CursorExit; 2]> {
+        let (Some(r_at), Some(r_after)) = (
+            self.inst_exit[b].get(i).copied().flatten(),
+            opaque_after_point(ir, b, i),
+        ) else {
+            return SmallVec::new();
+        };
+        let regs = &ir.reexec(r_after).regs;
+        self.cursor_exits
+            .of(b, i, r_at)
+            .filter(|e| {
+                regs.iter().any(|&(_, u)| u == e.ctx) && !regs.iter().any(|&(_, u)| u == e.cursor)
+            })
+            .collect()
+    }
+
+    /// [`Self::build_with_cursor_exits`] with the opaque ops at `opaque_stops` ending their
     /// blocks.
     fn build_stopping(
         ir: &FunctionIr,
+        cursor_exits: CursorExits,
         opaque_stops: &HashSet<(usize, usize)>,
     ) -> Result<Self, CodegenError> {
         let nb = ir.blocks.len();
@@ -526,13 +636,14 @@ impl HomePlan {
         }
 
         // The values an exit to `r` at instruction `i` of block `b` reads: the point's live
-        // registers.
-        let add_reexec_uses = |r: ReexecId, set: &mut HashSet<ValueId>| {
+        // registers, and the contexts and cursors whose positions it writes back.
+        let add_reexec_uses = |b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>| {
             for &(_, v) in &ir.reexec(r).regs {
                 if !is_const[v.index()] {
                     set.insert(v);
                 }
             }
+            cursor_exits.add_uses(b, i, r, set);
         };
 
         // Precompute per-block phi defs and per-edge phi uses (only for active edges!).
@@ -590,7 +701,7 @@ impl HomePlan {
                 let limit = block_stop[b].unwrap_or(blk.insts.len());
                 if !term_covered {
                     if let Some(r) = stop_reexec[b] {
-                        add_reexec_uses(r, &mut cur);
+                        add_reexec_uses(b, limit, r, &mut cur);
                     }
                 } else {
                     blk.term.for_each_use(|v| {
@@ -599,7 +710,7 @@ impl HomePlan {
                         }
                     });
                     if let Some(r) = blk.term.reexec_ref() {
-                        add_reexec_uses(r, &mut cur);
+                        add_reexec_uses(b, limit, r, &mut cur);
                     }
                 }
                 for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
@@ -612,7 +723,7 @@ impl HomePlan {
                         }
                     });
                     if let Some(r) = inst_exit[b][i] {
-                        add_reexec_uses(r, &mut cur);
+                        add_reexec_uses(b, i, r, &mut cur);
                     }
                 }
 
@@ -669,7 +780,7 @@ impl HomePlan {
             let mut cur = live_out[b].clone();
             if block_stop[b].is_some() || !is_covered_terminator(blk) {
                 if let Some(r) = stop_reexec[b] {
-                    add_reexec_uses(r, &mut cur);
+                    add_reexec_uses(b, limit, r, &mut cur);
                 }
             } else {
                 blk.term.for_each_use(|v| {
@@ -678,7 +789,7 @@ impl HomePlan {
                     }
                 });
                 if let Some(r) = blk.term.reexec_ref() {
-                    add_reexec_uses(r, &mut cur);
+                    add_reexec_uses(b, limit, r, &mut cur);
                 }
             }
             for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
@@ -694,7 +805,7 @@ impl HomePlan {
                     }
                 });
                 if let Some(r) = inst_exit[b][i] {
-                    add_reexec_uses(r, &mut cur);
+                    add_reexec_uses(b, i, r, &mut cur);
                 }
             }
         }
@@ -721,8 +832,9 @@ impl HomePlan {
                         _ => None,
                     })
                     .collect();
-                let preferred = (phi.reg < Y0)
-                    .then_some(u32::from(phi.reg))
+                let preferred = phi
+                    .reg
+                    .and_then(|r| (r < Y0).then_some(u32::from(r)))
                     .filter(|x| !forbidden.contains(x));
                 let chosen = match preferred {
                     Some(x) => x,
@@ -815,6 +927,7 @@ impl HomePlan {
             live_out,
             all_native,
             uncovered_exits,
+            cursor_exits,
         })
     }
 

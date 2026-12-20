@@ -1,5 +1,6 @@
 //! Phase 2 forward RPO SSA construction with minimal Graal-style [`ReexecPoint`] placement.
 
+mod lower_bs;
 mod lower_data;
 mod lower_ops;
 
@@ -13,7 +14,7 @@ use crate::facts::{
 use crate::image::ModuleImage;
 use arinsal_opt_ir::{
     Block, BlockId, Const, ExitReason, FunctionIr, IrInst, IrOp, Phi, ReexecId, ReexecKind,
-    ReexecPoint, Reg, Regs, Terminator, TypeFact, ValueId, ValueInfo, Y0,
+    ReexecPoint, Reg, Regs, Terminator, TypeFact, ValueId, ValueInfo, ValueKind, Y0,
 };
 use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
@@ -148,9 +149,13 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    pub fn fresh_val(&mut self, type_index: u32, ty: TypeFact) -> ValueId {
+    pub fn fresh_val(&mut self, kind: ValueKind, type_index: u32, ty: TypeFact) -> ValueId {
         let id = ValueId(self.func.values.len() as u32);
-        self.func.values.push(ValueInfo { type_index, ty });
+        self.func.values.push(ValueInfo {
+            kind,
+            type_index,
+            ty,
+        });
         id
     }
 
@@ -162,7 +167,7 @@ impl<'a> IrBuilder<'a> {
             Const::Literal(idx) => self.image.literal_type(idx),
             other => TypeFact::from_const(other),
         };
-        let v = self.fresh_val(0, ty);
+        let v = self.fresh_val(ValueKind::Tagged, 0, ty);
         self.func.consts.push((v, c));
         self.const_map.insert(c, v);
         v
@@ -392,7 +397,7 @@ pub(super) fn build_ssa(
     // Create entry parameters.
     let mut entry_state = RegState::new(0, ReexecId(0), BlockFacts::default());
     for r in 0..hdr.arity {
-        let v = b.fresh_val(0, TypeFact::ANY);
+        let v = b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
         b.func.params.push((r, v));
         entry_state.set_reg(r, v);
     }
@@ -491,12 +496,12 @@ pub(super) fn build_ssa(
             let mut st = RegState::new(0, ReexecId(0), BlockFacts::default());
             let pre = preheader_id.expect("preheader");
             for r in 0..hdr.arity {
-                let phi_val = ctx.b.fresh_val(0, TypeFact::ANY);
+                let phi_val = ctx.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 let init_val = entry_state.get_reg(r).expect("param");
                 let phi_idx = ctx.b.func.blocks[ir_b.index()].phis.len();
                 ctx.b.func.blocks[ir_b.index()].phis.push(Phi {
                     dst: phi_val,
-                    reg: r,
+                    reg: Some(r),
                     inputs: smallvec![(pre, init_val)],
                 });
                 ctx.loop_phis[0].push(LoopPhi { phi_idx, reg: r });
@@ -532,7 +537,7 @@ pub(super) fn build_ssa(
             let preds = std::mem::take(&mut ctx.incoming[cfg_k]);
             let mut st = RegState::new(preds[0].1.frame_size, ReexecId(0), BlockFacts::default());
             for r in cfg.live[start].iter() {
-                let phi_val = ctx.b.fresh_val(0, TypeFact::ANY);
+                let phi_val = ctx.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 let mut inputs = SmallVec::with_capacity(preds.len() + 1);
                 for (pb, ps) in &preds {
                     inputs.push((*pb, ps.defined_reg(r)?));
@@ -540,7 +545,7 @@ pub(super) fn build_ssa(
                 let phi_idx = ctx.b.func.blocks[ir_b.index()].phis.len();
                 ctx.b.func.blocks[ir_b.index()].phis.push(Phi {
                     dst: phi_val,
-                    reg: r,
+                    reg: Some(r),
                     inputs,
                 });
                 ctx.loop_phis[cfg_k].push(LoopPhi { phi_idx, reg: r });
@@ -598,10 +603,10 @@ pub(super) fn build_ssa(
                         if phi_ty.is_none() {
                             phi_ty = TypeFact::ANY;
                         }
-                        let phi_val = ctx.b.fresh_val(0, phi_ty);
+                        let phi_val = ctx.b.fresh_val(ValueKind::Tagged, 0, phi_ty);
                         ctx.b.func.blocks[ir_b.index()].phis.push(Phi {
                             dst: phi_val,
-                            reg: r,
+                            reg: Some(r),
                             inputs,
                         });
                         st.set_reg(r, phi_val);
@@ -645,7 +650,9 @@ pub(super) fn build_ssa(
                 next_pc: decoded.get(idx + 1).map_or(d.end_pc, |next| next.pc),
                 live_after: cfg.live.get(idx + 1).copied().unwrap_or(Regs::EMPTY),
             };
-            if !ctx.lower_data_op(&mut state, &mut cur_b, &mut terminated, step, &d.op)? {
+            if !ctx.lower_data_op(&mut state, &mut cur_b, &mut terminated, step, &d.op)?
+                && !ctx.lower_bs_op(&mut state, &mut cur_b, &mut terminated, step, &d.op)?
+            {
                 ctx.lower_compute_op(&mut state, &mut cur_b, &mut terminated, step, &d.op)?;
             }
         }

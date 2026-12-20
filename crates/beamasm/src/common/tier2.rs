@@ -265,6 +265,8 @@ pub enum Tier2IntUnaryOp {
 pub struct Tier2ExitState {
     /// `(baseline register, value location)` for every live register of the point.
     pub slots: Vec<(Tier2Home, Tier2Operand)>,
+    /// The match contexts whose position at the point the stub writes back.
+    pub cursors: Vec<Tier2CursorCommit>,
     /// The trap counter a trap exit bumps; `None` for a planned exit.
     pub trap_count: Option<usize>,
     /// Whether the stub leaves the Erlang frame the region entry entered (the target is the
@@ -307,6 +309,19 @@ pub struct Tier2FrameCounts {
     pub rebuilt: usize,
 }
 
+/// A match context's position an exit stub writes back: the region keeps it in a cursor and
+/// advanced it by `delta` bits since the re-execution point, so the point's position is `ctx.start
+/// := cursor - delta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tier2CursorCommit {
+    /// Where the context is.
+    pub ctx: Tier2Operand,
+    /// Where its cursor is.
+    pub cursor: Tier2Operand,
+    /// Bits the cursor moved since the point.
+    pub delta: i64,
+}
+
 /// Installed baseline addresses needed by a tier-2 region entry sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tier2EntryTargets {
@@ -346,6 +361,8 @@ pub struct Tier2Installed<'a> {
     pub imports: &'a [usize],
     /// Installed `FunEntry` address of each lambda index.
     pub lambdas: &'a [usize],
+    /// Installed `rodata("str")` address.
+    pub string_table: usize,
 }
 
 /// The addresses a region of the module code at `module` may occupy: its prologue words branch
@@ -382,9 +399,13 @@ pub enum CachedSlot {
 }
 
 /// Where a loaded module's patch sites lie, read from its assembler before codegen, so a
-/// region emitted alone later binds the installed instance's lambda trampolines.
+/// region emitted alone later binds the installed instance's lambda trampolines and reads its
+/// string table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tier2ModuleLayout {
     /// Offset of each lambda trampoline from the code header (`None` if unbound).
     pub lambda_trampolines: Vec<Option<u32>>,
+    /// `(site, val_offs)` of the first string-table load, the site's offset from the code
+    /// header, when the module uses its string table: read by `tier2_string_table`.
+    pub string_site: Option<(usize, usize)>,
 }

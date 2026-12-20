@@ -7,6 +7,10 @@ mod arm;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arm::arith_operand_args;
 mod basic;
+mod bs;
+pub(crate) use bs::{
+    BUILD_SUB_BITSTRING_HEAP_NEED, ERL_SUB_BITS_SIZE, bs_int_heap_need, extracted_bitstring_size,
+};
 mod calls_bifs;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -37,6 +41,21 @@ impl Src {
             Self::Const(_) => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DecodedBsSize {
+    ConstBits(u64),
+    Dynamic { size: Src, unit: u16 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DecodedBsCreateSegment {
+    pub kind_atom: u64,
+    pub unit: u16,
+    pub flags: u8,
+    pub src: Option<Src>,
+    pub size: Option<Src>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +248,121 @@ pub(crate) enum DecodedOp {
     Send,
     /// `i_yield` (`erlang:yield/0`): schedules out, then `x0 := true`.
     Yield,
+    // Binary matching & opaque binary construction
+    BsStartMatch {
+        src: (Reg, u32),
+        live: u16,
+        fail: u32,
+        dst: Reg,
+    },
+    BsEnsureAtLeast {
+        fail: u32,
+        ctx: (Reg, u32),
+        bits: u64,
+        unit: u16,
+    },
+    BsEnsureExactly {
+        fail: u32,
+        ctx: (Reg, u32),
+        bits: u64,
+    },
+    BsGetInteger {
+        fail: u32,
+        ctx: (Reg, u32),
+        live: u16,
+        size: DecodedBsSize,
+        flags: u8,
+        dst: Reg,
+        in_bs_match: bool,
+    },
+    BsGetBinary {
+        fail: u32,
+        ctx: (Reg, u32),
+        live: u16,
+        size: DecodedBsSize,
+        unit: u16,
+        dst: Reg,
+        in_bs_match: bool,
+    },
+    BsGetBinaryAll {
+        fail: u32,
+        ctx: (Reg, u32),
+        live: u16,
+        unit: u16,
+        dst: Reg,
+    },
+    BsGetTail {
+        ctx: (Reg, u32),
+        live: u16,
+        dst: Reg,
+    },
+    BsGetFloat {
+        fail: u32,
+        ctx: (Reg, u32),
+        live: u16,
+        size: DecodedBsSize,
+        flags: u8,
+        dst: Reg,
+    },
+    BsSkip {
+        fail: u32,
+        ctx: (Reg, u32),
+        size: DecodedBsSize,
+        in_bs_match: bool,
+    },
+    BsMatchEq {
+        fail: u32,
+        ctx: (Reg, u32),
+        bits: u64,
+        value: u64,
+    },
+    BsMatchString {
+        fail: u32,
+        ctx: (Reg, u32),
+        bits: u64,
+        str_offset: u64,
+    },
+    BsGetPosition {
+        ctx: (Reg, u32),
+        dst: Reg,
+    },
+    BsSetPosition {
+        ctx: (Reg, u32),
+        pos: (Reg, u32),
+    },
+    BsGetUtf8 {
+        fail: u32,
+        ctx: (Reg, u32),
+        dst: Reg,
+    },
+    BsSkipUtf8 {
+        fail: u32,
+        ctx: (Reg, u32),
+    },
+    BsGetUtf16 {
+        fail: u32,
+        ctx: (Reg, u32),
+        flags: u8,
+        dst: Reg,
+    },
+    BsSkipUtf16 {
+        fail: u32,
+        ctx: (Reg, u32),
+        flags: u8,
+    },
+    BsValidateUnicodeRetract {
+        fail: u32,
+        val: Src,
+        ctx: (Reg, u32),
+    },
+    BsCreateBin {
+        fail: u32,
+        alloc: u32,
+        live: u16,
+        dst: Reg,
+        segments: Box<[DecodedBsCreateSegment]>,
+    },
+    BsInitWritable,
     Return,
     Exit {
         reason: ExitReason,
@@ -408,6 +542,7 @@ pub(super) fn decode_body(
     while i < ops.len() {
         let op = &ops[i];
         if !basic::decode_basic_op(op, i, &mut out)?
+            && !bs::decode_bs_op(op, i, image, &mut out)?
             && !calls_bifs::decode_ext_op(
                 op,
                 i,

@@ -133,6 +133,7 @@ fn assert_same_ops(name: &str, function: usize, full: &[ImageOp], part: &[ImageO
 #[derive(Default)]
 struct Coverage {
     trampolines: usize,
+    strings: usize,
 }
 
 /// Replays `requested` alone and compares it with `full`.
@@ -216,6 +217,25 @@ fn check_partial(
             }
         }
     }
+    // The string table is read at a string load of an emitted function (where the full replay
+    // has the same instruction).
+    if let Some((site, _)) = part.layout.string_site {
+        covered.strings += 1;
+        let op = pi
+            .ops
+            .iter()
+            .find(|op| op.code.contains(&(site as u32)))
+            .unwrap_or_else(|| panic!("{name} {requested:?}: string site {site} not emitted"));
+        let full_op = fi
+            .ops
+            .iter()
+            .find(|op| op.code.contains(&(site as u32)))
+            .expect("the full replay's instruction at the string site");
+        assert_eq!(
+            (op.specific, &op.args[..]),
+            (full_op.specific, &full_op.args[..])
+        );
+    }
 }
 
 fn check_module(covered: &mut Coverage, path: PathBuf) {
@@ -287,7 +307,7 @@ fn partial_replay_matches_full_stdlib() {
         "zip",
     ];
     let covered = check_app("stdlib", &modules);
-    assert!(covered.trampolines > 0);
+    assert!(covered.trampolines > 0 && covered.strings > 0);
 }
 
 #[test]

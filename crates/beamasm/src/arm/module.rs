@@ -71,8 +71,10 @@ pub struct BeamModuleAssembler {
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
     /// `literals[index].patches`: literal table index to the words holding the literal.
     pub(super) literals: crate::common::types::StdUnorderedMap<i64, Vec<Patch>>,
-    /// `strings` patch offsets and their literal-pool relocation IDs.
-    pub(super) strings: Vec<(u64, usize)>,
+    /// `strings` patch offsets and their literal-pool relocation IDs, with the offset of the
+    /// `ldr` that first loads each (beyond erts: where tier-2 reads the installed string
+    /// table, `Tier2ModuleLayout::string_site`).
+    pub(super) strings: Vec<(u64, usize, usize)>,
     /// Beyond erts: the return address (as a text offset) and fun Y slot of every threading
     /// site (`i_call_fun2_linear`), for the module's site table.
     pub(super) linear_sites: Vec<(usize, u16)>,
@@ -1461,7 +1463,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:569-579 (patchStrings), OTP-29.1.1.
     pub fn patch_strings(&self, rw: &mut [u8], string_table: usize) {
         let placed = self.placed();
-        for &(index, relocation) in &self.strings {
+        for &(index, relocation, _) in &self.strings {
             let pointer = string_table as u64 + index;
             Self::store(
                 rw,

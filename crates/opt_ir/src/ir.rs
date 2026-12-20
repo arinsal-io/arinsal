@@ -52,9 +52,51 @@ impl ReexecId {
     }
 }
 
+/// Representation kind of an SSA value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueKind {
+    /// A tagged BEAM term in a general-purpose register or BEAM home.
+    Tagged,
+    /// A binary match context (`ErlSubBits`: binary base, size, bit offset).
+    MatchCtx,
+}
+
+/// Bit-syntax flags (`erts/emulator/beam/erl_bits.h`, OTP-29.1.1).
+pub const BSF_ALIGNED: u8 = 1;
+pub const BSF_LITTLE: u8 = 2;
+pub const BSF_SIGNED: u8 = 4;
+pub const BSF_EXACT: u8 = 8;
+pub const BSF_NATIVE: u8 = 16;
+
+/// Size operand for binary-matching instructions (`BsGetInteger`, `BsGetBinary`, `BsGetFloat`,
+/// `BsSkip`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BsSize {
+    /// Constant total bit count (`size * unit` already multiplied).
+    ConstBits(u64),
+    /// Dynamic unit count (`size * unit` bits, where `size` is an SSA integer value).
+    Dynamic { size: ValueId, unit: u16 },
+}
+
+/// One segment of an opaque `i_bs_create_bin` construction instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsCreateSegment {
+    /// Segment kind atom word (`integer`, `binary`, `float`, `utf8`, `utf16`, `utf32`,
+    /// `string`, `append`, `private_append`).
+    pub kind_atom: u64,
+    pub unit: u16,
+    pub flags: u8,
+    /// Source value operand (`None` for `string` segments referencing the module string table).
+    pub src: Option<ValueId>,
+    /// Size value operand (`None` for constant word/string-length segments).
+    pub size: Option<ValueId>,
+}
+
 /// Metadata for one SSA value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValueInfo {
+    /// Representation kind (`Tagged` or `MatchCtx`).
+    pub kind: ValueKind,
     /// Optional type-table index carried on the defining BEAM operand (`0` = untyped).
     pub type_index: u32,
     /// Proved type fact for this value at its definition site (defaults to [`TypeFact::ANY`]).
@@ -87,8 +129,9 @@ pub enum ReexecKind {
     AfterImpure,
     /// Merge block whose predecessors have different dominating re-execution points.
     MergeAfterEffect,
-    /// State before a light BIF call, written to the baseline registers before the call
-    /// can collect, trap or raise.
+    /// Immediately before an opaque instruction the region runs through its baseline emitter
+    /// (binary construction): the baseline state the instruction collects, traps or raises
+    /// from, written to the baseline registers before it runs.
     BeforeOpaque,
 }
 
@@ -131,8 +174,8 @@ pub struct ReexecPoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Phi {
     pub dst: ValueId,
-    /// BEAM register this phi merges.
-    pub reg: Reg,
+    /// BEAM register this phi merges (`None` for a match cursor's phi).
+    pub reg: Option<Reg>,
     /// Incoming `(predecessor block, value)` pairs.
     pub inputs: SmallVec<[(BlockId, ValueId); 2]>,
 }
@@ -411,9 +454,222 @@ pub enum IrOp {
     Yield,
     /// Clear the process's in-place map update token before the map escapes.
     ClearUniqMap,
+
+    // Binary matching
+    /// `i_bs_start_match3`: creates or reuses a match context (`ValueKind::MatchCtx`) from `src`.
+    /// Allocates `heap_need` words (`ERL_SUB_BITS_SIZE` = 4) when `src` is a bitstring.
+    BsStartMatch {
+        src: ValueId,
+        live: u16,
+        heap_need: u32,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `ensure_at_least(bits, unit)`: verifies `remaining >= bits` and
+    /// `(remaining - bits) % unit == 0`.
+    BsEnsureAtLeast {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        bits: u64,
+        unit: u16,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `ensure_exactly(bits)` / `bs_test_tail2`: verifies `remaining == bits`.
+    BsEnsureExactly {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        bits: u64,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `integer` / `bs_get_integer2`: reads an integer and advances `ctx`.
+    /// `checked == false` when a dominating `BsEnsureAtLeast`/`BsEnsureExactly` proves bounds.
+    BsGetInteger {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        size: BsSize,
+        flags: u8,
+        live: u16,
+        heap_need: u32,
+        checked: bool,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `binary` / `i_bs_get_binary2`: reads a sub-binary/heap-binary and advances `ctx`.
+    BsGetBinary {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        size: BsSize,
+        unit: u16,
+        live: u16,
+        heap_need: u32,
+        checked: bool,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_get_binary_all2`: reads the remaining bits of `ctx` (multiple of `unit`).
+    BsGetBinaryAll {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        unit: u16,
+        live: u16,
+        heap_need: u32,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `get_tail` / `bs_get_tail`: extracts remaining bits as a sub-binary without
+    /// failing.
+    BsGetTail {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        live: u16,
+        heap_need: u32,
+    },
+    /// `i_bs_get_float2`: reads an IEEE-754 float (16/32/64 bits) and advances `ctx`.
+    BsGetFloat {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        size: BsSize,
+        flags: u8,
+        live: u16,
+        heap_need: u32,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `skip` / `i_bs_skip_bits2`: advances `ctx` by `size` bits.
+    BsSkip {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        size: BsSize,
+        checked: bool,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match` `=:=`: compares the next `bits` of `ctx` against `value` and advances `ctx`.
+    BsMatchEq {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        bits: u64,
+        value: u64,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_match_string`: compares the next `bits` of `ctx` against module string table at
+    /// `str_offset` and advances `ctx`.
+    BsMatchString {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        bits: u64,
+        str_offset: u64,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_get_position`: reads `ctx`'s current bit offset as an unsigned small integer.
+    BsGetPosition {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+    },
+    /// `bs_set_position`: restores `ctx`'s bit offset to `pos`.
+    BsSetPosition {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        pos: ValueId,
+    },
+    /// `i_bs_get_utf8`: decodes one UTF-8 scalar value (`0..=0x10FFFF`) and advances `ctx`.
+    BsGetUtf8 {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_skip_utf8`: validates and skips one UTF-8 codepoint in `ctx`.
+    BsSkipUtf8 {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_get_utf16`: decodes one UTF-16 scalar value (`0..=0x10FFFF`) and advances `ctx`.
+    BsGetUtf16 {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        flags: u8,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_skip_utf16`: validates and skips one UTF-16 codepoint in `ctx`.
+    BsSkipUtf16 {
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        flags: u8,
+        reexec: Option<ReexecId>,
+    },
+    /// `i_bs_validate_unicode_retract`: checks `val` is a valid Unicode scalar value; on failure,
+    /// retracts `ctx` by 32 bits and branches/exits.
+    BsValidateUnicodeRetract {
+        val: ValueId,
+        ctx: ValueId,
+        /// The region's match position of `ctx` (cursor pass), `None` as built.
+        cursor: Option<ValueId>,
+        reexec: Option<ReexecId>,
+    },
+
+    // Binary construction (opaque allocating impure ops; no codegen lowering)
+    /// `i_bs_create_bin`: opaque allocating binary construction (may mutate writable binary for
+    /// `private_append`).
+    /// Tier-2 position pass: the match position of `ctx` (`ErlSubBits.start`) as a tagged
+    /// small, the region's copy that the context's `cursor` operands advance in place.
+    BsCursorLoad {
+        ctx: ValueId,
+    },
+    /// Tier-2 position pass: stores `cursor` back to `ErlSubBits.start` of `ctx`, before a
+    /// re-execution point or a flush where the baseline reads the context.
+    BsCursorCommit {
+        ctx: ValueId,
+        cursor: ValueId,
+    },
+
+    BsCreateBin {
+        alloc: u32,
+        live: u16,
+        segments: Box<[BsCreateSegment]>,
+        reexec: Option<ReexecId>,
+    },
+    /// `bs_init_writable`: opaque allocating writable-binary constructor (`x0 -> x0`).
+    BsInitWritable {
+        size: ValueId,
+    },
 }
 
 impl IrOp {
+    /// The match context whose position a binary-matching op reads, if it is one.
+    pub fn match_ctx(&self) -> Option<ValueId> {
+        match self {
+            IrOp::BsEnsureAtLeast { ctx, .. }
+            | IrOp::BsEnsureExactly { ctx, .. }
+            | IrOp::BsGetInteger { ctx, .. }
+            | IrOp::BsGetBinary { ctx, .. }
+            | IrOp::BsGetBinaryAll { ctx, .. }
+            | IrOp::BsGetTail { ctx, .. }
+            | IrOp::BsGetFloat { ctx, .. }
+            | IrOp::BsSkip { ctx, .. }
+            | IrOp::BsMatchEq { ctx, .. }
+            | IrOp::BsMatchString { ctx, .. }
+            | IrOp::BsGetPosition { ctx, .. }
+            | IrOp::BsSetPosition { ctx, .. }
+            | IrOp::BsGetUtf8 { ctx, .. }
+            | IrOp::BsSkipUtf8 { ctx, .. }
+            | IrOp::BsGetUtf16 { ctx, .. }
+            | IrOp::BsSkipUtf16 { ctx, .. }
+            | IrOp::BsValidateUnicodeRetract { ctx, .. } => Some(*ctx),
+            _ => None,
+        }
+    }
+
     /// Whether this instruction has an observable side effect (or mutates a live frame) that
     /// prevents a later guard from rolling back across it.
     pub fn is_impure(&self) -> bool {
@@ -427,6 +683,8 @@ impl IrOp {
                 | Self::Send { .. }
                 | Self::Yield
                 | Self::ClearUniqMap
+                | Self::BsCreateBin { .. }
+                | Self::BsInitWritable { .. }
                 // A BIF builds its result in a heap fragment (`HeapFragOnlyAlloc`): running it
                 // again changes what the next collection sees.
                 | Self::GuardBif { .. }
@@ -441,7 +699,23 @@ impl IrOp {
             | Self::MulAdd { reexec, .. }
             | Self::UnaryArith { reexec, .. }
             | Self::PureBif { reexec, .. }
-            | Self::GuardBif { reexec, .. } => reexec,
+            | Self::GuardBif { reexec, .. }
+            | Self::BsStartMatch { reexec, .. }
+            | Self::BsEnsureAtLeast { reexec, .. }
+            | Self::BsEnsureExactly { reexec, .. }
+            | Self::BsGetInteger { reexec, .. }
+            | Self::BsGetBinary { reexec, .. }
+            | Self::BsGetBinaryAll { reexec, .. }
+            | Self::BsGetFloat { reexec, .. }
+            | Self::BsSkip { reexec, .. }
+            | Self::BsMatchEq { reexec, .. }
+            | Self::BsMatchString { reexec, .. }
+            | Self::BsGetUtf8 { reexec, .. }
+            | Self::BsSkipUtf8 { reexec, .. }
+            | Self::BsGetUtf16 { reexec, .. }
+            | Self::BsSkipUtf16 { reexec, .. }
+            | Self::BsValidateUnicodeRetract { reexec, .. }
+            | Self::BsCreateBin { reexec, .. } => reexec,
             _ => None,
         }
     }
@@ -454,14 +728,102 @@ impl IrOp {
             | Self::MulAdd { reexec, .. }
             | Self::UnaryArith { reexec, .. }
             | Self::PureBif { reexec, .. }
-            | Self::GuardBif { reexec, .. } => reexec.as_mut(),
+            | Self::GuardBif { reexec, .. }
+            | Self::BsStartMatch { reexec, .. }
+            | Self::BsEnsureAtLeast { reexec, .. }
+            | Self::BsEnsureExactly { reexec, .. }
+            | Self::BsGetInteger { reexec, .. }
+            | Self::BsGetBinary { reexec, .. }
+            | Self::BsGetBinaryAll { reexec, .. }
+            | Self::BsGetFloat { reexec, .. }
+            | Self::BsSkip { reexec, .. }
+            | Self::BsMatchEq { reexec, .. }
+            | Self::BsMatchString { reexec, .. }
+            | Self::BsGetUtf8 { reexec, .. }
+            | Self::BsSkipUtf8 { reexec, .. }
+            | Self::BsGetUtf16 { reexec, .. }
+            | Self::BsSkipUtf16 { reexec, .. }
+            | Self::BsValidateUnicodeRetract { reexec, .. }
+            | Self::BsCreateBin { reexec, .. } => reexec.as_mut(),
             _ => None,
         }
     }
 
+    /// The `cursor` operand of a binary-matching op on a match context, if the tier-2
+    /// position pass set one.
+    pub fn bs_cursor(&self) -> Option<ValueId> {
+        match self {
+            Self::BsEnsureAtLeast { cursor, .. }
+            | Self::BsEnsureExactly { cursor, .. }
+            | Self::BsGetInteger { cursor, .. }
+            | Self::BsGetBinary { cursor, .. }
+            | Self::BsGetBinaryAll { cursor, .. }
+            | Self::BsGetTail { cursor, .. }
+            | Self::BsGetFloat { cursor, .. }
+            | Self::BsSkip { cursor, .. }
+            | Self::BsMatchEq { cursor, .. }
+            | Self::BsMatchString { cursor, .. }
+            | Self::BsGetPosition { cursor, .. }
+            | Self::BsSetPosition { cursor, .. }
+            | Self::BsGetUtf8 { cursor, .. }
+            | Self::BsSkipUtf8 { cursor, .. }
+            | Self::BsGetUtf16 { cursor, .. }
+            | Self::BsSkipUtf16 { cursor, .. }
+            | Self::BsValidateUnicodeRetract { cursor, .. } => *cursor,
+            _ => None,
+        }
+    }
+
+    /// Sets the `cursor` operand of a binary-matching op on a match context; returns `false`
+    /// for any other op.
+    pub fn set_bs_cursor(&mut self, cursor: ValueId) -> bool {
+        match self.bs_cursor_slot() {
+            Some(slot) => {
+                *slot = Some(cursor);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn bs_cursor_slot(&mut self) -> Option<&mut Option<ValueId>> {
+        match self {
+            Self::BsEnsureAtLeast { cursor, .. }
+            | Self::BsEnsureExactly { cursor, .. }
+            | Self::BsGetInteger { cursor, .. }
+            | Self::BsGetBinary { cursor, .. }
+            | Self::BsGetBinaryAll { cursor, .. }
+            | Self::BsGetTail { cursor, .. }
+            | Self::BsGetFloat { cursor, .. }
+            | Self::BsSkip { cursor, .. }
+            | Self::BsMatchEq { cursor, .. }
+            | Self::BsMatchString { cursor, .. }
+            | Self::BsGetPosition { cursor, .. }
+            | Self::BsSetPosition { cursor, .. }
+            | Self::BsGetUtf8 { cursor, .. }
+            | Self::BsSkipUtf8 { cursor, .. }
+            | Self::BsGetUtf16 { cursor, .. }
+            | Self::BsSkipUtf16 { cursor, .. }
+            | Self::BsValidateUnicodeRetract { cursor, .. } => Some(cursor),
+            _ => None,
+        }
+    }
+
+    fn bs_cursor_mut(&mut self) -> Option<&mut ValueId> {
+        self.bs_cursor_slot().and_then(Option::as_mut)
+    }
+
     /// Visits every [`ValueId`] read by this operation.
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        if let Some(c) = self.bs_cursor() {
+            f(c);
+        }
         match self {
+            Self::BsCursorLoad { ctx } => f(*ctx),
+            Self::BsCursorCommit { ctx, cursor } => {
+                f(*ctx);
+                f(*cursor);
+            }
             Self::Reexec(_)
             | Self::CheckYield { .. }
             | Self::Allocate { .. }
@@ -518,12 +880,60 @@ impl IrOp {
                 f(*dest);
                 f(*msg);
             }
+            Self::BsStartMatch { src: v, .. }
+            | Self::BsEnsureAtLeast { ctx: v, .. }
+            | Self::BsEnsureExactly { ctx: v, .. }
+            | Self::BsGetBinaryAll { ctx: v, .. }
+            | Self::BsGetTail { ctx: v, .. }
+            | Self::BsMatchEq { ctx: v, .. }
+            | Self::BsMatchString { ctx: v, .. }
+            | Self::BsGetPosition { ctx: v, .. }
+            | Self::BsGetUtf8 { ctx: v, .. }
+            | Self::BsSkipUtf8 { ctx: v, .. }
+            | Self::BsGetUtf16 { ctx: v, .. }
+            | Self::BsSkipUtf16 { ctx: v, .. }
+            | Self::BsInitWritable { size: v } => f(*v),
+            Self::BsGetInteger { ctx, size, .. }
+            | Self::BsGetBinary { ctx, size, .. }
+            | Self::BsGetFloat { ctx, size, .. }
+            | Self::BsSkip { ctx, size, .. } => {
+                f(*ctx);
+                if let BsSize::Dynamic { size: sz, .. } = size {
+                    f(*sz);
+                }
+            }
+            Self::BsSetPosition { ctx, pos, .. } => {
+                f(*ctx);
+                f(*pos);
+            }
+            Self::BsValidateUnicodeRetract { val, ctx, .. } => {
+                f(*val);
+                f(*ctx);
+            }
+            Self::BsCreateBin { segments, .. } => {
+                for seg in segments {
+                    if let Some(s) = seg.src {
+                        f(s);
+                    }
+                    if let Some(sz) = seg.size {
+                        f(sz);
+                    }
+                }
+            }
         }
     }
 
     /// Mutably visits every [`ValueId`] read by this operation (for constant-fold substitution).
     pub fn for_each_use_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        if let Some(c) = self.bs_cursor_mut() {
+            f(c);
+        }
         match self {
+            Self::BsCursorLoad { ctx } => f(ctx),
+            Self::BsCursorCommit { ctx, cursor } => {
+                f(ctx);
+                f(cursor);
+            }
             Self::Reexec(_)
             | Self::CheckYield { .. }
             | Self::Allocate { .. }
@@ -577,6 +987,46 @@ impl IrOp {
             Self::Send { dest, msg } => {
                 f(dest);
                 f(msg);
+            }
+            Self::BsStartMatch { src: v, .. }
+            | Self::BsEnsureAtLeast { ctx: v, .. }
+            | Self::BsEnsureExactly { ctx: v, .. }
+            | Self::BsGetBinaryAll { ctx: v, .. }
+            | Self::BsGetTail { ctx: v, .. }
+            | Self::BsMatchEq { ctx: v, .. }
+            | Self::BsMatchString { ctx: v, .. }
+            | Self::BsGetPosition { ctx: v, .. }
+            | Self::BsGetUtf8 { ctx: v, .. }
+            | Self::BsSkipUtf8 { ctx: v, .. }
+            | Self::BsGetUtf16 { ctx: v, .. }
+            | Self::BsSkipUtf16 { ctx: v, .. }
+            | Self::BsInitWritable { size: v } => f(v),
+            Self::BsGetInteger { ctx, size, .. }
+            | Self::BsGetBinary { ctx, size, .. }
+            | Self::BsGetFloat { ctx, size, .. }
+            | Self::BsSkip { ctx, size, .. } => {
+                f(ctx);
+                if let BsSize::Dynamic { size: sz, .. } = size {
+                    f(sz);
+                }
+            }
+            Self::BsSetPosition { ctx, pos, .. } => {
+                f(ctx);
+                f(pos);
+            }
+            Self::BsValidateUnicodeRetract { val, ctx, .. } => {
+                f(val);
+                f(ctx);
+            }
+            Self::BsCreateBin { segments, .. } => {
+                for seg in segments {
+                    if let Some(s) = &mut seg.src {
+                        f(s);
+                    }
+                    if let Some(sz) = &mut seg.size {
+                        f(sz);
+                    }
+                }
             }
         }
     }
@@ -1385,21 +1835,27 @@ impl FunctionIr {
                         .expect("fmt");
                 }
                 out.push(']');
-                fmt::Write::write_fmt(&mut out, format_args!(" ({})", fmt_reg(phi.reg)))
-                    .expect("fmt");
+                if let Some(r) = phi.reg {
+                    fmt::Write::write_fmt(&mut out, format_args!(" ({})", fmt_reg(r)))
+                        .expect("fmt");
+                }
                 out.push('\n');
             }
             for inst in &b.insts {
                 out.push_str("    ");
                 if let Some(dst) = inst.dst {
                     let info = self.values[dst.index()];
+                    let kind = match info.kind {
+                        ValueKind::Tagged => "",
+                        ValueKind::MatchCtx => ":bs_ctx",
+                    };
                     if info.ty.is_any() {
-                        fmt::Write::write_fmt(&mut out, format_args!("v{} = ", dst.0))
+                        fmt::Write::write_fmt(&mut out, format_args!("v{}{kind} = ", dst.0))
                             .expect("fmt");
                     } else {
                         fmt::Write::write_fmt(
                             &mut out,
-                            format_args!("v{}:{} = ", dst.0, info.ty.fmt_with(&atom_name)),
+                            format_args!("v{}{kind}:{} = ", dst.0, info.ty.fmt_with(&atom_name)),
                         )
                         .expect("fmt");
                     }
@@ -1485,6 +1941,9 @@ fn fmt_op(
     atom_name: &impl Fn(u64) -> Option<String>,
 ) {
     use fmt::Write;
+    if let Some(c) = op.bs_cursor() {
+        write!(out, "@v{} ", c.0).expect("fmt");
+    }
     match op {
         IrOp::Reexec(id) => {
             let rp = reexecs[id];
@@ -1669,6 +2128,258 @@ fn fmt_op(
         }
         IrOp::Yield => out.push_str("yield"),
         IrOp::ClearUniqMap => out.push_str("clear_uniq_map"),
+        IrOp::BsStartMatch {
+            src,
+            live,
+            heap_need,
+            reexec,
+        } => {
+            write!(
+                out,
+                "bs_start_match(v{}, live={live}, heap={heap_need}w)",
+                src.0
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsEnsureAtLeast {
+            ctx,
+            bits,
+            unit,
+            reexec,
+            ..
+        } => {
+            write!(
+                out,
+                "bs_ensure_at_least(v{}, bits={bits}, unit={unit})",
+                ctx.0
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsEnsureExactly {
+            ctx, bits, reexec, ..
+        } => {
+            write!(out, "bs_ensure_exactly(v{}, bits={bits})", ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsGetInteger {
+            ctx,
+            size,
+            flags,
+            live,
+            heap_need,
+            checked,
+            reexec,
+            ..
+        } => {
+            let chk = if *checked { "checked" } else { "unchecked" };
+            write!(
+                out,
+                "bs_get_integer[{chk}, flags={flags:#x}, live={live}, heap={heap_need}w](v{}, {})",
+                ctx.0,
+                fmt_bs_size(*size)
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsGetBinary {
+            ctx,
+            size,
+            unit,
+            live,
+            heap_need,
+            checked,
+            reexec,
+            ..
+        } => {
+            let chk = if *checked { "checked" } else { "unchecked" };
+            write!(
+                out,
+                "bs_get_binary[{chk}, unit={unit}, live={live}, heap={heap_need}w](v{}, {})",
+                ctx.0,
+                fmt_bs_size(*size)
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsGetBinaryAll {
+            ctx,
+            unit,
+            live,
+            heap_need,
+            reexec,
+            ..
+        } => {
+            write!(
+                out,
+                "bs_get_binary_all[unit={unit}, live={live}, heap={heap_need}w](v{})",
+                ctx.0
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsGetTail {
+            ctx,
+            live,
+            heap_need,
+            ..
+        } => {
+            write!(
+                out,
+                "bs_get_tail[live={live}, heap={heap_need}w](v{})",
+                ctx.0
+            )
+            .expect("fmt");
+        }
+        IrOp::BsGetFloat {
+            ctx,
+            size,
+            flags,
+            live,
+            heap_need,
+            reexec,
+            ..
+        } => {
+            write!(
+                out,
+                "bs_get_float[flags={flags:#x}, live={live}, heap={heap_need}w](v{}, {})",
+                ctx.0,
+                fmt_bs_size(*size)
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsSkip {
+            ctx,
+            size,
+            checked,
+            reexec,
+            ..
+        } => {
+            let chk = if *checked { "checked" } else { "unchecked" };
+            write!(out, "bs_skip[{chk}](v{}, {})", ctx.0, fmt_bs_size(*size)).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsMatchEq {
+            ctx,
+            bits,
+            value,
+            reexec,
+            ..
+        } => {
+            write!(out, "bs_match_eq(v{}, bits={bits}, val={value:#x})", ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsMatchString {
+            ctx,
+            bits,
+            str_offset,
+            reexec,
+            ..
+        } => {
+            write!(
+                out,
+                "bs_match_string(v{}, bits={bits}, str={str_offset})",
+                ctx.0
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsCursorLoad { ctx } => {
+            write!(out, "bs_cursor_load(v{})", ctx.0).expect("fmt");
+        }
+        IrOp::BsCursorCommit { ctx, cursor } => {
+            write!(out, "bs_cursor_commit(v{}, v{})", ctx.0, cursor.0).expect("fmt");
+        }
+        IrOp::BsGetPosition { ctx, .. } => {
+            write!(out, "bs_get_position(v{})", ctx.0).expect("fmt");
+        }
+        IrOp::BsSetPosition { ctx, pos, .. } => {
+            write!(out, "bs_set_position(v{}, v{})", ctx.0, pos.0).expect("fmt");
+        }
+        IrOp::BsGetUtf8 { ctx, reexec, .. } => {
+            write!(out, "bs_get_utf8(v{})", ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsSkipUtf8 { ctx, reexec, .. } => {
+            write!(out, "bs_skip_utf8(v{})", ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsGetUtf16 {
+            ctx, flags, reexec, ..
+        } => {
+            write!(out, "bs_get_utf16[flags={flags:#x}](v{})", ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsSkipUtf16 {
+            ctx, flags, reexec, ..
+        } => {
+            write!(out, "bs_skip_utf16[flags={flags:#x}](v{})", ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsValidateUnicodeRetract {
+            val, ctx, reexec, ..
+        } => {
+            write!(out, "bs_validate_unicode_retract(v{}, v{})", val.0, ctx.0).expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsCreateBin {
+            alloc,
+            live,
+            segments,
+            reexec,
+        } => {
+            write!(
+                out,
+                "bs_create_bin[alloc={alloc}, live={live}, segs={}]",
+                segments.len()
+            )
+            .expect("fmt");
+            if let Some(r) = reexec {
+                write!(out, " -> R{}", r.0).expect("fmt");
+            }
+        }
+        IrOp::BsInitWritable { size } => {
+            write!(out, "bs_init_writable(v{})", size.0).expect("fmt");
+        }
+    }
+}
+
+fn fmt_bs_size(size: BsSize) -> String {
+    match size {
+        BsSize::ConstBits(bits) => format!("{bits}b"),
+        BsSize::Dynamic { size, unit } => format!("v{}*{unit}b", size.0),
     }
 }
 
@@ -1808,10 +2519,12 @@ mod tests {
             consts: Vec::new(),
             values: vec![
                 ValueInfo {
+                    kind: ValueKind::Tagged,
                     type_index: 0,
                     ty: TypeFact::ANY,
                 },
                 ValueInfo {
+                    kind: ValueKind::Tagged,
                     type_index: 0,
                     ty: TypeFact::ANY,
                 },

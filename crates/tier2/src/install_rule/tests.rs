@@ -253,7 +253,8 @@ fn may_remove_work_bounds_every_path_from_the_ir() {
 
 #[test]
 fn what_a_block_adds_is_charged_against_its_removals() {
-    // The body removes two instructions and adds one. The back edge removes another.
+    // The iteration removes 2 position accesses in the body but adds a cursor load there, and
+    // keeps the back edge's 1: net 2.
     let ir = loop_ir(Terminator::Jump(BlockId(1)));
     let mut body = block(PathEnd::Edges, 2, false, &[1]);
     body.added = 1;
@@ -270,7 +271,7 @@ fn what_a_block_adds_is_charged_against_its_removals() {
 }
 
 #[test]
-fn may_remove_work_counts_heap_tests() {
+fn may_remove_work_counts_heap_tests_and_match_positions() {
     use arinsal_opt_ir::{IrInst, IrOp, ValueId};
     let ret = || Terminator::Return(ValueId(0));
     let inst = |op: IrOp, baseline_pc: u32| IrInst {
@@ -296,4 +297,20 @@ fn may_remove_work_counts_heap_tests() {
     };
     assert!(!may_remove_work(&heap(3), 3));
     assert!(may_remove_work(&heap(4), 3));
+    // Two ops of one binary-matching instruction share its position load and store.
+    let mut f = ir(vec![ret()], false);
+    for _ in 0..2 {
+        f.blocks[0].insts.push(inst(
+            IrOp::BsSkip {
+                ctx: ValueId(0),
+                cursor: None,
+                size: arinsal_opt_ir::BsSize::ConstBits(8),
+                checked: true,
+                reexec: None,
+            },
+            7,
+        ));
+    }
+    assert!(!may_remove_work(&f, 2));
+    assert!(may_remove_work(&f, 1));
 }

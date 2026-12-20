@@ -215,6 +215,7 @@ fn reexec_exit_stub_restores_homes_fcalls_and_jumps() {
                 (Tier2Home::X(0), Tier2Operand::Home(Tier2Home::X(2))),
                 (Tier2Home::X(1), Tier2Operand::Immed(NIL as u64)),
             ],
+            cursors: Vec::new(),
             trap_count: None,
             leave_frame: false,
             baseline_pc: target,

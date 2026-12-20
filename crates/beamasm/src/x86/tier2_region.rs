@@ -3,7 +3,7 @@
 //! address and copied through its writable alias, then the region's literal, import, string
 //! and lambda sites are patched with the installed module instance's values.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:87-140 (BeamAssemblerCommon::codegen) and
-// :533-579 (patchImport, patchLambda, patchLiteral), OTP-29.1.1.
+// :533-579 (patchImport, patchLambda, patchLiteral, patchStrings), OTP-29.1.1.
 
 use super::beam_asm_module::BeamModuleAssembler;
 use super::tier2_core::Label;
@@ -11,6 +11,19 @@ use crate::common::tier2::{Tier2CodegenError, Tier2Installed, Tier2ModuleLayout}
 use crate::{RegionArea, RegionMemory};
 use arinsal_x64::buf::Section;
 use arinsal_x64::exec::ExecError;
+
+/// The installed string table of a module whose layout's `string_site` is `(site, val_offs)`
+/// at `code_hdr`: `patchStrings` set the `mov` immediate at `site` to
+/// `string_table + val_offs`. `read` reads installed code.
+pub fn tier2_string_table(
+    code_hdr: usize,
+    (site, val_offs): (usize, usize),
+    read: impl Fn(usize, &mut [u8]),
+) -> usize {
+    let mut word = [0u8; 8];
+    read(code_hdr + site, &mut word);
+    (u64::from_le_bytes(word) as usize).wrapping_sub(val_offs)
+}
 
 impl BeamModuleAssembler {
     /// Places the code emitted so far in region memory allocated for its size (plus
@@ -57,6 +70,8 @@ impl BeamModuleAssembler {
                 .ok_or(Tier2CodegenError::MissingImport { index })?;
             self.patch_import(rw, index, import);
         }
+        // The string segments of an opaque `bs_create_bin` (`patchStrings`).
+        self.patch_strings(rw, installed.string_table);
         for (&index, lambda) in &self.lambdas {
             if lambda.patches.is_empty() {
                 continue;
@@ -82,7 +97,15 @@ impl BeamModuleAssembler {
         let lambda_trampolines = (0..lambda_count as u32)
             .map(|index| code_offset(self.lambda_trampoline(index)).map(|offset| offset as u32))
             .collect();
-        Tier2ModuleLayout { lambda_trampolines }
+        // A string patch is the immediate of a `mov` in the text (`make_move_patch`).
+        let string_site = self.strings.first().map(|patch| {
+            let at = code_offset(patch.at).expect("bound patch label");
+            (at + patch.ptr_offs, patch.val_offs)
+        });
+        Tier2ModuleLayout {
+            lambda_trampolines,
+            string_site,
+        }
     }
 
     /// The offset of a bound `label` from the start of the placed region.

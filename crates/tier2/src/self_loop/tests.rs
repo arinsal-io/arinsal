@@ -5,7 +5,7 @@
 use super::*;
 use arinsal_opt_ir::{
     ArithOp, Block, BlockId, Const, FunctionIr, IrInst, IrOp, Phi, ReexecId, ReexecKind,
-    ReexecPoint, Terminator, TestOp, TypeFact, ValueId, ValueInfo,
+    ReexecPoint, Terminator, TestOp, TypeFact, ValueId, ValueInfo, ValueKind,
 };
 use smallvec::smallvec;
 
@@ -62,7 +62,7 @@ fn loop_ir(
 ) -> FunctionIr {
     let phi = |dst: u32, reg: u16, init: u32, next: u32| Phi {
         dst: v(dst),
-        reg,
+        reg: Some(reg),
         inputs: smallvec![(BlockId(0), v(init)), (BlockId(latch), v(next))],
     };
     let mut blocks = vec![
@@ -102,6 +102,7 @@ fn loop_ir(
         consts: Vec::new(),
         values: (0..n)
             .map(|_| ValueInfo {
+                kind: ValueKind::Tagged,
                 type_index: 0,
                 ty: TypeFact::ANY,
             })
@@ -294,6 +295,7 @@ mod plan_tests {
         let mut ir = ints_ir();
         // B2 branches: even path back with `Acc + N` (small), odd path back with `[N | Acc]`.
         ir.values.push(ValueInfo {
+            kind: ValueKind::Tagged,
             type_index: 0,
             ty: TypeFact::ANY,
         });

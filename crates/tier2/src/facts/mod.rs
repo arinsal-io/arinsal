@@ -18,7 +18,9 @@
 // `beam_jit_common.hpp`, OTP-29.1.1.
 
 use arinsal_beamasm::common::types::ArgType;
-use arinsal_opt_ir::{AtomInfo, ConsTail, IntRange, TupleInfo, TypeFact, ValueId, type_bits};
+use arinsal_opt_ir::{
+    AtomInfo, BsCtxInfo, ConsTail, IntRange, TupleInfo, TypeFact, ValueId, type_bits,
+};
 use smallvec::SmallVec;
 
 mod bif_types;
@@ -64,22 +66,51 @@ pub enum TestOutcome {
 }
 
 /// Per-block narrowed facts (`ValueId -> TypeFact`) strictly more specific than `values[v].ty`,
-/// sorted by `ValueId` for deterministic O(n + m) lattice joins.
+/// plus flow-sensitive binary match-context state (`ValueId -> BsCtxInfo`). Stored sorted by
+/// `ValueId` for deterministic O(n + m) lattice joins.
 // Anchor: V8 `maglev-known-node-aspects.h` (KnownNodeAspects).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockFacts {
     entries: Vec<(ValueId, TypeFact)>,
+    bs_ctx: Vec<(ValueId, BsCtxInfo)>,
 }
 
 impl BlockFacts {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.bs_ctx.is_empty()
     }
 
     #[inline]
     pub fn entries(&self) -> &[(ValueId, TypeFact)] {
         &self.entries
+    }
+
+    /// Returns the flow-sensitive [`BsCtxInfo`] for match context `v` (`BsCtxInfo::ANY` if unknown).
+    #[inline]
+    pub fn bs_ctx(&self, v: ValueId) -> BsCtxInfo {
+        match self.bs_ctx.binary_search_by_key(&v, |&(id, _)| id) {
+            Ok(idx) => self.bs_ctx[idx].1,
+            Err(_) => BsCtxInfo::ANY,
+        }
+    }
+
+    /// Sets the flow-sensitive [`BsCtxInfo`] for match context `v` (replacing any prior state).
+    pub fn set_bs_ctx(&mut self, v: ValueId, info: BsCtxInfo) {
+        match self.bs_ctx.binary_search_by_key(&v, |&(id, _)| id) {
+            Ok(idx) => {
+                if info.is_any() {
+                    self.bs_ctx.remove(idx);
+                } else {
+                    self.bs_ctx[idx].1 = info;
+                }
+            }
+            Err(idx) => {
+                if !info.is_any() {
+                    self.bs_ctx.insert(idx, (v, info));
+                }
+            }
+        }
     }
 
     /// Returns the active [`TypeFact`] for `v` in this block, falling back to `base_ty(v)`.
@@ -148,7 +179,28 @@ impl BlockFacts {
                 }
             }
         }
-        Self { entries: out }
+        let mut bs_out = Vec::new();
+        let (mut bi, mut bj) = (0, 0);
+        let ba = &self.bs_ctx;
+        let bb = &other.bs_ctx;
+        while bi < ba.len() && bj < bb.len() {
+            match ba[bi].0.cmp(&bb[bj].0) {
+                std::cmp::Ordering::Less => bi += 1,
+                std::cmp::Ordering::Greater => bj += 1,
+                std::cmp::Ordering::Equal => {
+                    let joined = ba[bi].1.join(bb[bj].1);
+                    if !joined.is_any() {
+                        bs_out.push((ba[bi].0, joined));
+                    }
+                    bi += 1;
+                    bj += 1;
+                }
+            }
+        }
+        Self {
+            entries: out,
+            bs_ctx: bs_out,
+        }
     }
 
     /// Loop-header widening of `self` (previous iteration) with `next`.
@@ -172,7 +224,28 @@ impl BlockFacts {
                 }
             }
         }
-        Self { entries: out }
+        let mut bs_out = Vec::new();
+        let (mut bi, mut bj) = (0, 0);
+        let ba = &self.bs_ctx;
+        let bb = &next.bs_ctx;
+        while bi < ba.len() && bj < bb.len() {
+            match ba[bi].0.cmp(&bb[bj].0) {
+                std::cmp::Ordering::Less => bi += 1,
+                std::cmp::Ordering::Greater => bj += 1,
+                std::cmp::Ordering::Equal => {
+                    let widened = ba[bi].1.widen(bb[bj].1);
+                    if !widened.is_any() {
+                        bs_out.push((ba[bi].0, widened));
+                    }
+                    bi += 1;
+                    bj += 1;
+                }
+            }
+        }
+        Self {
+            entries: out,
+            bs_ctx: bs_out,
+        }
     }
 
     /// Converts to the compact `Block::facts` representation.

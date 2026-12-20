@@ -4,11 +4,15 @@
 // V8 `maglev-ir.cc` (CheckedSmiUntag: a checked value stays known for the dominated graph);
 // V8 `maglev-code-generator.cc` (eager deopt stubs per ReexecPoint).
 
+use super::bs_cursor::{bs_ctx, insert_cursors, moves_cursor};
+use super::bs_peel::peel_loop_start_match;
+use super::bs_position::sink_positions;
 use super::heap::HeapPlan;
 use super::homes::{
     HomePlan, ValueLoc, for_each_covered_succ, has_fail_edge, heap_bytes, is_covered_terminator,
     is_opaque_op, opaque_after_point, reg_to_home,
 };
+use super::lower_bs;
 use super::{CodegenError, CodegenStats};
 use crate::facts::{
     BlockFacts, FactStats, TestOutcome, eval_op_result, eval_test, narrow_test, switch_case_fact,
@@ -28,7 +32,7 @@ use arinsal_beamasm::tier2_core::{
     tier2_min_max_clobber, tier2_test_clobber,
 };
 use arinsal_beamasm::tier2_exit::{
-    Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
+    Tier2CursorCommit, Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
 };
 use arinsal_opt_ir::{
     ArithOp, BlockId, Const, FunctionIr, IntRange, IrOp, PureBifOp, ReexecId, SwitchDefault,
@@ -37,6 +41,15 @@ use arinsal_opt_ir::{
 use arinsal_tier2_rt::{PcMapEntry, TrapCounters};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
+
+/// Whether `op` is lowered by [`lower_bs`]: a binary-matching op or a cursor op.
+fn is_bs_lowered(op: &IrOp) -> bool {
+    bs_ctx(op).is_some()
+        || matches!(
+            op,
+            IrOp::BsStartMatch { .. } | IrOp::BsCursorLoad { .. } | IrOp::BsCursorCommit { .. }
+        )
+}
 
 /// Converts a [`TypeFact`] into the compact [`Tier2Fact`] consumed by `tier2_core`.
 pub(crate) fn to_tier2_fact(tf: TypeFact) -> Tier2Fact {
@@ -165,6 +178,9 @@ fn unary_arith_always_badarith(op: UnaryArithOp, sf: TypeFact) -> bool {
 /// snapshot, trap): exits that leave with the same values in the same places share a stub.
 pub(super) struct ExitStubs<'t> {
     stubs: Vec<ExitStub>,
+    /// The `(block, instruction index)` whose exits are being emitted: the match positions an exit
+    /// writes back depend on it.
+    pub(super) site: (usize, usize),
     /// The region's trap counters; `None` for code that is never installed.
     trap: Option<&'t TrapCounters>,
 }
@@ -188,8 +204,15 @@ struct GcStub {
     resume: Label,
 }
 
-/// One exit stub: its re-execution point, register snapshot, label, and kind.
-type ExitStub = (ReexecId, Vec<(Tier2Home, Tier2Operand)>, Label, StubKind);
+/// One exit stub: its re-execution point, the `(baseline slot, value location)` snapshot and
+/// the match positions it writes back, its label, and its kind.
+type ExitStub = (
+    ReexecId,
+    Vec<(Tier2Home, Tier2Operand)>,
+    Vec<Tier2CursorCommit>,
+    Label,
+    StubKind,
+);
 
 /// What an exit stub counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +227,7 @@ impl<'t> ExitStubs<'t> {
     fn new(trap: Option<&'t TrapCounters>) -> Self {
         Self {
             stubs: Vec::new(),
+            site: (0, 0),
             trap,
         }
     }
@@ -239,15 +263,16 @@ impl<'t> ExitStubs<'t> {
         kind: StubKind,
     ) -> Label {
         let slots = ra.exit_state(r);
-        if let Some(&(_, _, l, _)) = self
+        let cursors = ra.exit_cursors(self.site, r);
+        if let Some(&(_, _, _, l, _)) = self
             .stubs
             .iter()
-            .find(|(sr, ss, _, sk)| *sr == r && *ss == slots && *sk == kind)
+            .find(|(sr, ss, sc, _, sk)| *sr == r && *ss == slots && *sc == cursors && *sk == kind)
         {
             return l;
         }
         let l = ba.tier2_new_label();
-        self.stubs.push((r, slots, l, kind));
+        self.stubs.push((r, slots, cursors, l, kind));
         l
     }
 }
@@ -492,7 +517,17 @@ pub fn emit_ir_into_assembler(
     trap: Option<&TrapCounters>,
     speculate: bool,
 ) -> Result<LoweredRegion, CodegenError> {
-    let plan = HomePlan::build(ir)?;
+    // The binary-matching ops keep their contexts' positions in cursors. A loop over a binary
+    // starts its match on the entry edges, so its cursor is a loop value.
+    // Each pass's output is lowered as it stands: an IR a pass left malformed is rejected.
+    let started = peel_loop_start_match(ir);
+    started.verify().map_err(CodegenError::BrokenIr)?;
+    let (peeled, bs_positions_dropped) = sink_positions(&started);
+    peeled.verify().map_err(CodegenError::BrokenIr)?;
+    let (with_cursors, cursor_exits) = insert_cursors(&peeled)?;
+    with_cursors.verify().map_err(CodegenError::BrokenIr)?;
+    let ir = &with_cursors;
+    let plan = HomePlan::build_with_cursor_exits(ir, cursor_exits)?;
     let heap = HeapPlan::build(ir, &plan)?;
     // A loop that builds a list front to back keeps its entry's heap top in the X slot above every
     // register the function's state names.
@@ -571,11 +606,20 @@ pub fn emit_ir_into_assembler(
         loop_typed_phis: lp.as_ref().map_or(0, |lp| lp.typed.len()),
         loop_rotated: rotated_head.is_some(),
         paths: PathVerdict::default(),
+        bs_ops_emitted: 0,
+        bs_cursor_commits: 0,
+        bs_position_removed: 0,
+        bs_position_added: 0,
+        bs_positions_dropped,
         bifs_emitted: 0,
         bif_args_stored: 0,
         opaque_ops_emitted: 0,
         opaque_state_moves: 0,
+        opaque_cursor_reloads: 0,
     };
+    // The BEAM labels the opaque instructions branch to, bound to the baseline labels.
+    let mut opaque_labels: Vec<ArgLabel> = Vec::new();
+    let mut opaque_error_thunks = Vec::new();
     let mut call_light_bif = None;
 
     let base_ty = |id: ValueId| ir.values[id.index()].ty;
@@ -606,6 +650,9 @@ pub fn emit_ir_into_assembler(
         }
         let removed_before = removed_checks(&stats);
         let added_before = added_work(&stats);
+        // The baseline binary-matching instruction the last cursor op came from, and whether
+        // its position store is counted.
+        let mut bs_inst: Option<(u32, bool)> = None;
         // The rotated copy of the head a back edge emits: counted once, at the head.
         let mut removed_by_head_copy = 0;
         if lp.as_ref().is_some_and(|lp| lp.head == b) {
@@ -659,10 +706,12 @@ pub fn emit_ir_into_assembler(
         let mut block_terminated = false;
         // The `get_tl` (or `get_hd`) a `get_list` pair already emitted.
         let mut fused = None;
+        let mut bs_read_end = 0;
         for (i, inst) in blk.insts[..limit].iter().enumerate() {
-            if fused == Some(i) {
+            if fused == Some(i) || i < bs_read_end {
                 continue;
             }
+            exits.site = (b, i);
             ba.tier2_check_pending_stubs();
             record_pc_entry(&mut pc_entries, ba.tier2_offset(), inst.baseline_pc);
             narrow_by_op_hints(inst, &mut cur_facts, op_hints, base_ty);
@@ -787,12 +836,12 @@ pub fn emit_ir_into_assembler(
                         &mut ra,
                         &plan,
                         &mut exits,
-                        FailEdge {
+                        lower_bs::FailEdge {
                             cache: &mut edge_tramp_cache,
                             trampolines: &mut trampolines,
                             block_labels: &block_labels,
                         },
-                        Site { b, blk, i },
+                        lower_bs::Site { b, blk, i },
                     );
                     ra.end_inst(i);
                     let dst = ra.define(dst, i);
@@ -812,12 +861,12 @@ pub fn emit_ir_into_assembler(
                         &mut ra,
                         &plan,
                         &mut exits,
-                        FailEdge {
+                        lower_bs::FailEdge {
                             cache: &mut edge_tramp_cache,
                             trampolines: &mut trampolines,
                             block_labels: &block_labels,
                         },
-                        Site { b, blk, i },
+                        lower_bs::Site { b, blk, i },
                     );
                     ra.end_inst(i);
                     let dst = ra.define(dst, i);
@@ -1186,6 +1235,9 @@ pub fn emit_ir_into_assembler(
                         })?;
                     // Materialize the baseline state directly from the incoming locations.
                     // Its calls may collect, so only the after-point owns live terms afterwards.
+                    for c in ra.exit_cursors((b, i), r_at) {
+                        ba.emit_tier2_bs_cursor_commit_at(c.ctx, c.cursor, c.delta);
+                    }
                     let spill: Vec<(Tier2Loc, Tier2Operand)> = ra
                         .exit_state(r_at)
                         .into_iter()
@@ -1196,14 +1248,57 @@ pub fn emit_ir_into_assembler(
                     ra.clobber_opaque();
                     let baseline = code_hdr + image_op.code.start as usize
                         ..code_hdr + image_op.code.end as usize;
-                    ba.emit_tier2_light_bif(&image_op.args, baseline, &mut call_light_bif);
+                    let (labels, error_thunk) = ba.emit_tier2_opaque(
+                        image_op.specific,
+                        &image_op.args,
+                        baseline,
+                        &mut call_light_bif,
+                    );
+                    opaque_labels.extend(labels);
+                    opaque_error_thunks.extend(error_thunk);
                     ra.end_inst(i);
                     let dst = inst.dst.map(|d| (d, ra.define(d, i)));
-                    let reload = ra.opaque_reload(i, r_after, dst);
+                    let cursors = plan.opaque_cursor_reloads(ir, b, i);
+                    let reload = ra.opaque_reload(i, r_after, dst, &cursors);
                     stats.opaque_state_moves += count_move_instructions(&reload);
                     ba.emit_tier2_parallel_moves(&reload);
+                    // The region's match positions, from the contexts now in their homes.
+                    for (to, ctx, delta) in ra.opaque_cursor_reload(i, &cursors) {
+                        ba.emit_tier2_bs_cursor_reload(to, ctx, delta);
+                        stats.opaque_state_moves += 1;
+                        stats.opaque_cursor_reloads += 1;
+                    }
                     stats.opaque_ops_emitted += 1;
                     facts_after(inst, &mut cur_facts, &mut spec_small, base_ty);
+                    continue;
+                }
+                op if is_bs_lowered(op) => {
+                    if let Some(end) = lower_bs::emit_integer_read(ba, &mut ra, blk, i, limit) {
+                        bs_read_end = end;
+                        stats.bs_ops_emitted += end - i;
+                        count_bs_position(op, inst.baseline_pc, &mut bs_inst, &mut stats);
+                        continue;
+                    }
+                    lower_bs::emit_bs_op(
+                        ba,
+                        &mut ra,
+                        &plan,
+                        &mut exits,
+                        lower_bs::FailEdge {
+                            cache: &mut edge_tramp_cache,
+                            trampolines: &mut trampolines,
+                            block_labels: &block_labels,
+                        },
+                        lower_bs::Site { b, blk, i },
+                        &mut pending,
+                        &cur_facts,
+                        base_ty,
+                        &mut emit_stats,
+                    );
+                    stats.bs_ops_emitted += 1;
+                    stats.bs_cursor_commits +=
+                        usize::from(matches!(op, IrOp::BsCursorCommit { .. }));
+                    count_bs_position(op, inst.baseline_pc, &mut bs_inst, &mut stats);
                     continue;
                 }
                 _ => unreachable!("uncovered op before block_stop"),
@@ -1217,6 +1312,7 @@ pub fn emit_ir_into_assembler(
             paths.blocks[b].added = added_in_block(&stats, added_before);
             continue;
         }
+        exits.site = (b, limit);
 
         // If this block hit an uncovered op or terminator, exit to its dominating ReexecPoint.
         if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
@@ -1520,7 +1616,7 @@ pub fn emit_ir_into_assembler(
 
     // One exit stub per distinct exit state.
     stats.exits_emitted = exits.stubs.len();
-    for (r_id, slots, label, kind) in exits.stubs {
+    for (r_id, slots, cursors, label, kind) in exits.stubs {
         let reexec = ir.reexec(r_id);
         ba.tier2_check_pending_stubs();
         record_pc_entry(&mut pc_entries, ba.tier2_offset(), reexec.baseline_pc);
@@ -1553,6 +1649,7 @@ pub fn emit_ir_into_assembler(
                     ..frames
                 }),
             slots,
+            cursors,
             trap_count,
             leave_frame: schedules_out,
             cached: reexec
@@ -1610,6 +1707,19 @@ pub fn emit_ir_into_assembler(
         }
     }
 
+    // The fail labels of opaque instructions continue in the baseline; their raises leave from
+    // the baseline instruction.
+    for label in opaque_labels {
+        let target = *installed_labels
+            .get(&label.get())
+            .ok_or(CodegenError::MissingLabel { label: label.get() })?;
+        ba.tier2_check_pending_stubs();
+        ba.emit_tier2_external_label_stub(label, target);
+    }
+    for (label, at) in opaque_error_thunks {
+        ba.tier2_check_pending_stubs();
+        ba.emit_tier2_baseline_error_thunk(label, at);
+    }
     if let Some(paths) = call_light_bif {
         ba.tier2_check_pending_stubs();
         ba.emit_tier2_light_bif_tail(paths);
@@ -1640,7 +1750,8 @@ fn removed_checks(stats: &CodegenStats) -> u32 {
             + stats.switches_folded
             + stats.dead_switch_arms_omitted
             + stats.tag_tests_removed_by_speculation
-            + stats.heap_checks_combined,
+            + stats.heap_checks_combined
+            + stats.bs_position_removed,
     )
     .expect("check count")
 }
@@ -1650,9 +1761,10 @@ fn added_in_block(stats: &CodegenStats, before: usize) -> u32 {
     u32::try_from(added_work(stats) - before).expect("access count")
 }
 
-/// The instructions the region adds over the baseline for BIF arguments and state moves.
+/// The instructions the region adds over the baseline so far: match-position accesses, an
+/// argument vector a BIF call fills, and moves to and from an opaque op's baseline slots.
 fn added_work(stats: &CodegenStats) -> usize {
-    stats.bif_args_stored + stats.opaque_state_moves
+    stats.bs_position_added + stats.bif_args_stored + stats.opaque_state_moves
 }
 
 /// Instructions needed by the copies in `moves`, before any cycle-breaking moves. A store
@@ -1672,6 +1784,31 @@ fn count_move_instructions(moves: &[(Tier2Loc, Tier2Operand)]) -> usize {
             (Tier2Loc::Home(_), _) => 2,
         })
         .sum()
+}
+
+/// Counts what a lowered binary-matching op of baseline instruction `pc` changes in match
+/// position accesses: the baseline instruction reads the position once and, when it moves
+/// it, writes it once (`instr_bs.cpp` `emit_i_bs_match`, `emit_bs_get_*`); the region keeps it
+/// in the cursor and adds a load where a context gets its cursor and a store where it commits.
+/// `last` is the instruction the previous op came from, and whether its store is counted.
+fn count_bs_position(op: &IrOp, pc: u32, last: &mut Option<(u32, bool)>, stats: &mut CodegenStats) {
+    match op {
+        IrOp::BsCursorLoad { .. } | IrOp::BsCursorCommit { .. } => stats.bs_position_added += 1,
+        _ if bs_ctx(op).is_some() => {
+            if last.is_none_or(|(p, _)| p != pc) {
+                *last = Some((pc, false));
+                stats.bs_position_removed += 1;
+            }
+            if moves_cursor(op)
+                && let Some((_, stored)) = last
+                && !*stored
+            {
+                *stored = true;
+                stats.bs_position_removed += 1;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The baseline checks removed in `blk`'s code: by the builder, and by the code generator since
@@ -1792,6 +1929,7 @@ fn emit_rotated_head(
     let mut pending = plan.entry_pending[h];
     for (i, inst) in blk.insts.iter().enumerate() {
         // The head's own exits: the positions they write back are the head's.
+        exits.site = (h, i);
         match inst.op {
             IrOp::Reexec(_) => {
                 ba.emit_tier2_commit_htop(pending);
@@ -1954,18 +2092,6 @@ pub(super) fn edge_label(
     lbl
 }
 
-struct FailEdge<'a> {
-    cache: &'a mut HashMap<BlockId, Label>,
-    trampolines: &'a mut Vec<EdgeTrampoline>,
-    block_labels: &'a [Label],
-}
-
-struct Site<'a> {
-    b: usize,
-    blk: &'a arinsal_opt_ir::Block,
-    i: usize,
-}
-
 /// The fail label of the BIF at `site`: its block's fail edge when it ends a guard block (the
 /// baseline jumps to its fail label), else the exit to its re-execution point, where the
 /// baseline instruction runs the BIF again and raises (`i_bif_body_shared`,
@@ -1975,10 +2101,10 @@ fn bif_fail_label(
     ra: &mut RegAlloc<'_>,
     plan: &HomePlan,
     exits: &mut ExitStubs,
-    edge: FailEdge<'_>,
-    site: Site<'_>,
+    edge: lower_bs::FailEdge<'_>,
+    site: lower_bs::Site<'_>,
 ) -> Label {
-    let Site { b, blk, i } = site;
+    let lower_bs::Site { b, blk, i } = site;
     match blk.term {
         Terminator::GuardFailBranch { fail_bb, .. }
             if i + 1 == blk.insts.len() && has_fail_edge(blk) =>
@@ -2050,7 +2176,7 @@ fn predicted_call(
             IrOp::Guard { test, args, .. } => test_clobber(*test, args),
             IrOp::GuardBif { .. } => Tier2Clobber::ALL,
             op if is_opaque_op(op) => Tier2Clobber::ALL,
-            _ => Tier2Clobber::SCRATCH,
+            op => lower_bs::bs_clobber(op),
         }
     } else {
         match &blk.term {

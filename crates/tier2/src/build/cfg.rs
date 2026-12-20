@@ -1,7 +1,7 @@
 //! Phase 1 CFG construction, Reverse Post-Order (RPO), loop-header detection,
 //! exact backward liveness over X and Y registers, and final IR block RPO ordering.
 
-use super::decode::{Decoded, DecodedOp, Src};
+use super::decode::{Decoded, DecodedBsSize, DecodedOp, Src};
 use super::{BuildError, FuncHeader};
 use arinsal_opt_ir::Regs;
 use smallvec::SmallVec;
@@ -104,7 +104,35 @@ pub(super) fn build_cfg(decoded: &[Decoded], hdr: &FuncHeader) -> Result<CfgInfo
             | DecodedOp::UnaryArith { fail, .. }
             | DecodedOp::DivRem { fail, .. }
             | DecodedOp::PureBif { fail, .. }
-            | DecodedOp::GuardBif { fail, .. } => {
+            | DecodedOp::GuardBif { fail, .. }
+            | DecodedOp::BsStartMatch { fail, .. }
+            | DecodedOp::BsEnsureAtLeast { fail, .. }
+            | DecodedOp::BsEnsureExactly { fail, .. }
+            | DecodedOp::BsGetInteger {
+                fail,
+                in_bs_match: false,
+                ..
+            }
+            | DecodedOp::BsGetBinary {
+                fail,
+                in_bs_match: false,
+                ..
+            }
+            | DecodedOp::BsGetBinaryAll { fail, .. }
+            | DecodedOp::BsGetFloat { fail, .. }
+            | DecodedOp::BsSkip {
+                fail,
+                in_bs_match: false,
+                ..
+            }
+            | DecodedOp::BsMatchEq { fail, .. }
+            | DecodedOp::BsMatchString { fail, .. }
+            | DecodedOp::BsGetUtf8 { fail, .. }
+            | DecodedOp::BsSkipUtf8 { fail, .. }
+            | DecodedOp::BsGetUtf16 { fail, .. }
+            | DecodedOp::BsSkipUtf16 { fail, .. }
+            | DecodedOp::BsValidateUnicodeRetract { fail, .. }
+            | DecodedOp::BsCreateBin { fail, .. } => {
                 if let Some(fl) = local_fail_target(*fail, hdr.func_label) {
                     s.push(resolve_fail(fl)?);
                 } else if *fail == hdr.func_label {
@@ -133,7 +161,35 @@ pub(super) fn build_cfg(decoded: &[Decoded], hdr: &FuncHeader) -> Result<CfgInfo
             | DecodedOp::UnaryArith { fail, .. }
             | DecodedOp::DivRem { fail, .. }
             | DecodedOp::PureBif { fail, .. }
-            | DecodedOp::GuardBif { fail, .. } => {
+            | DecodedOp::GuardBif { fail, .. }
+            | DecodedOp::BsStartMatch { fail, .. }
+            | DecodedOp::BsEnsureAtLeast { fail, .. }
+            | DecodedOp::BsEnsureExactly { fail, .. }
+            | DecodedOp::BsGetInteger {
+                fail,
+                in_bs_match: false,
+                ..
+            }
+            | DecodedOp::BsGetBinary {
+                fail,
+                in_bs_match: false,
+                ..
+            }
+            | DecodedOp::BsGetBinaryAll { fail, .. }
+            | DecodedOp::BsGetFloat { fail, .. }
+            | DecodedOp::BsSkip {
+                fail,
+                in_bs_match: false,
+                ..
+            }
+            | DecodedOp::BsMatchEq { fail, .. }
+            | DecodedOp::BsMatchString { fail, .. }
+            | DecodedOp::BsGetUtf8 { fail, .. }
+            | DecodedOp::BsSkipUtf8 { fail, .. }
+            | DecodedOp::BsGetUtf16 { fail, .. }
+            | DecodedOp::BsSkipUtf16 { fail, .. }
+            | DecodedOp::BsValidateUnicodeRetract { fail, .. }
+            | DecodedOp::BsCreateBin { fail, .. } => {
                 local_fail_target(*fail, hdr.func_label).is_some()
             }
             _ => !falls || s.len() != 1 || s[0] != Some(i + 1),
@@ -376,6 +432,64 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             for &s in args {
                 add_src(&mut uses, s);
             }
+        }
+        DecodedOp::BsStartMatch { src, dst, .. } => {
+            fall.remove(*dst);
+            uses.add(src.0);
+        }
+        DecodedOp::BsEnsureAtLeast { ctx, .. }
+        | DecodedOp::BsEnsureExactly { ctx, .. }
+        | DecodedOp::BsMatchEq { ctx, .. }
+        | DecodedOp::BsMatchString { ctx, .. }
+        | DecodedOp::BsSkipUtf8 { ctx, .. }
+        | DecodedOp::BsSkipUtf16 { ctx, .. } => {
+            uses.add(ctx.0);
+        }
+        DecodedOp::BsGetInteger { ctx, size, dst, .. }
+        | DecodedOp::BsGetBinary { ctx, size, dst, .. }
+        | DecodedOp::BsGetFloat { ctx, size, dst, .. } => {
+            fall.remove(*dst);
+            uses.add(ctx.0);
+            if let DecodedBsSize::Dynamic { size: sz, .. } = size {
+                add_src(&mut uses, *sz);
+            }
+        }
+        DecodedOp::BsGetBinaryAll { ctx, dst, .. }
+        | DecodedOp::BsGetTail { ctx, dst, .. }
+        | DecodedOp::BsGetPosition { ctx, dst }
+        | DecodedOp::BsGetUtf8 { ctx, dst, .. }
+        | DecodedOp::BsGetUtf16 { ctx, dst, .. } => {
+            fall.remove(*dst);
+            uses.add(ctx.0);
+        }
+        DecodedOp::BsSkip { ctx, size, .. } => {
+            uses.add(ctx.0);
+            if let DecodedBsSize::Dynamic { size: sz, .. } = size {
+                add_src(&mut uses, *sz);
+            }
+        }
+        DecodedOp::BsSetPosition { ctx, pos } => {
+            uses.add(ctx.0);
+            uses.add(pos.0);
+        }
+        DecodedOp::BsValidateUnicodeRetract { val, ctx, .. } => {
+            add_src(&mut uses, *val);
+            uses.add(ctx.0);
+        }
+        DecodedOp::BsCreateBin { dst, segments, .. } => {
+            fall.remove(*dst);
+            for seg in segments {
+                if let Some(s) = seg.src {
+                    add_src(&mut uses, s);
+                }
+                if let Some(sz) = seg.size {
+                    add_src(&mut uses, sz);
+                }
+            }
+        }
+        DecodedOp::BsInitWritable => {
+            fall.remove(0);
+            uses.add(0);
         }
         DecodedOp::CallLocal { arity, .. } => {
             fall.clear_x();

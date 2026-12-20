@@ -10,7 +10,7 @@ use crate::facts::{
 };
 use arinsal_opt_ir::{
     BlockId, Const, ExitReason, IrOp, NIL_WORD, ReexecKind, SwitchDefault, Terminator, TypeFact,
-    ValueId,
+    ValueId, ValueKind,
 };
 use smallvec::SmallVec;
 
@@ -386,13 +386,13 @@ impl SsaCtx<'_> {
             DecodedOp::GetList { src, hd, tl } => {
                 let src_v = self.b.read_src(state, *src, *cur_b)?;
                 let hd_v = hd.map(|_| {
-                    let v = self.b.fresh_val(0, TypeFact::ANY);
+                    let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                     self.b
                         .emit_typed(*cur_b, Some(v), IrOp::GetHd(src_v), step.pc, state, true);
                     v
                 });
                 let tl_v = tl.map(|_| {
-                    let v = self.b.fresh_val(0, TypeFact::ANY);
+                    let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                     self.b
                         .emit_typed(*cur_b, Some(v), IrOp::GetTl(src_v), step.pc, state, true);
                     v
@@ -407,7 +407,7 @@ impl SsaCtx<'_> {
             DecodedOp::PutCons { head, tail } => {
                 let h = self.b.read_src(state, *head, *cur_b)?;
                 let t = self.b.read_src(state, *tail, *cur_b)?;
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -424,7 +424,7 @@ impl SsaCtx<'_> {
                 let t = state
                     .pending_cons
                     .expect("`put_list2` decodes to `PutCons` first");
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -446,7 +446,7 @@ impl SsaCtx<'_> {
             DecodedOp::PutList { head, tail, dst } => {
                 let h = self.b.read_src(state, *head, *cur_b)?;
                 let t = self.b.read_src(state, *tail, *cur_b)?;
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -460,7 +460,7 @@ impl SsaCtx<'_> {
             }
             DecodedOp::GetTupleElement { tuple, index, dst } => {
                 let tv = self.b.read_src(state, *tuple, *cur_b)?;
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -481,7 +481,7 @@ impl SsaCtx<'_> {
                 dst2,
             } => {
                 let tv = self.b.read_src(state, *tuple, *cur_b)?;
-                let v1 = self.b.fresh_val(0, TypeFact::ANY);
+                let v1 = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v1),
@@ -493,7 +493,7 @@ impl SsaCtx<'_> {
                     state,
                     true,
                 );
-                let v2 = self.b.fresh_val(0, TypeFact::ANY);
+                let v2 = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v2),
@@ -516,7 +516,7 @@ impl SsaCtx<'_> {
             } => {
                 let tv = self.b.read_src(state, *tuple, *cur_b)?;
                 let old_other = state.get_reg(*other_dst);
-                let elem = self.b.fresh_val(0, TypeFact::ANY);
+                let elem = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(elem),
@@ -538,7 +538,7 @@ impl SsaCtx<'_> {
                     .iter()
                     .map(|&s| self.b.read_src(state, s, *cur_b))
                     .collect::<Result<_, _>>()?;
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 let words = 1 + u32::try_from(elems.len()).expect("tuple arity");
                 self.b
                     .emit_typed(*cur_b, Some(v), IrOp::MakeTuple(vals), step.pc, state, true);

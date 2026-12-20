@@ -49,6 +49,7 @@ pub fn placed_code(ba: &mut BeamModuleAssembler, placeholders: &Placeholders) ->
                 literals: &placeholders.literals,
                 imports: &placeholders.imports,
                 lambdas: &placeholders.lambdas,
+                string_table: 0,
             },
         )
         .expect("place the emitted code");
