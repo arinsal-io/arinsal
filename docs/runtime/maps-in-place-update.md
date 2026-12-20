@@ -259,6 +259,9 @@ of the map itself are those of OTP. These differences are observable and accepte
   `erlang:trace/3` with `garbage_collection`, in `erlang:statistics/1`, and in scheduling: a
   process runs more iterations per time slice, so the interleaving with other processes and
   `running` trace events differ.
+- **Process size.** Each process structure holds the token word and the two caller records,
+  56 bytes on 64-bit targets, so `process_info(Pid, memory)` and the `Memory` line of a crash
+  dump are 56 bytes larger than OTP's.
 - **Dead stack slots.** A Y register that held the map before an update, and is dead (never read
   again by the program), still points to the same block, so it shows the updated map. Tools that
   print the whole stack frame, including dead slots, show the new values where OTP shows the old

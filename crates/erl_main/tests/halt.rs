@@ -459,7 +459,8 @@ fn dumped_proc(dump: &std::path::Path) -> Vec<String> {
 
 /// break.c print_process_info prints `erts_process_memory(p, !0)`: a crash dump counts the
 /// monitor signal and the messages still in transit to a process (erts_proc_sig_fetch, then
-/// erts_proc_sig_signal_size over ERTS_FOREACH_SIG_PRIVQS), to the byte as OTP 29.
+/// erts_proc_sig_signal_size over ERTS_FOREACH_SIG_PRIVQS), to the byte as OTP 29, plus the
+/// process structure's words for in-place map updates (docs/runtime/maps-in-place-update.md).
 #[test]
 fn crash_dump_memory_counts_signals_in_transit_like_otp_29() {
     let dir = fixture();
@@ -483,7 +484,11 @@ fn crash_dump_memory_counts_signals_in_transit_like_otp_29() {
     };
     let expected = run(&otp_tool("erl"));
     assert_eq!(expected.status.code(), Some(1), "OTP: {expected:?}");
-    let expected = memory(&dumped_proc(&dump));
+    let otp = memory(&dumped_proc(&dump));
+    let otp: usize = otp["Memory: ".len()..].parse().expect("OTP memory");
+    let map_words = std::mem::size_of::<u64>()
+        + std::mem::size_of::<[arinsal_term::erl_process_h::LinearMapSite; 2]>();
+    let expected = format!("Memory: {}", otp + map_words);
     fs::remove_file(&dump).unwrap();
     let actual = run(env!("CARGO_BIN_EXE_arinsal"));
     assert_eq!(actual.status.code(), Some(1), "{actual:?}");
