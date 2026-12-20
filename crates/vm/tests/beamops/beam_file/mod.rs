@@ -19,5 +19,5 @@ pub(crate) fn read(bytes: &[u8]) -> Result<arinsal_beamops::disasm::Disassembly,
 /// `beamfile_read` of `bytes`; the test set up the runtime first.
 pub(crate) fn beamfile_read(bytes: &[u8]) -> Result<(), arinsal_beamops::BeamFileReadError> {
     let mut beam = arinsal_beam::BeamFile::default();
-    arinsal_beamops::beamfile_read(bytes, &mut beam)
+    arinsal_beamops::beamfile_read(bytes, &mut beam).map(drop)
 }

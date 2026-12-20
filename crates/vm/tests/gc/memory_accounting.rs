@@ -74,11 +74,17 @@ code_loading() ->
                                         {attribute, 2, export, Exports} | Funs], []),
         {Mod, Bin}
     end, lists:seq(1, N)),
+    %% Compiling makes compiler functions hot, and Arinsal's compiler thread installs their
+    %% regions meanwhile: region code counts in `loaded_code`, so an install between two
+    %% readings below would move `code` but not the areas read after it. The barrier lets the
+    %% compiles requested so far finish first (on erl it returns at once).
+    ok = tier2_sync:idle(),
     erlang:garbage_collect(),
     M0 = erlang:memory(),
     AA0 = CodeAreas(),
     LL0 = LL(),
     lists:foreach(fun({Mod, Bin}) -> {module, Mod} = code:load_binary(Mod, "mem", Bin) end, Beams),
+    ok = tier2_sync:idle(),
     erlang:garbage_collect(),
     M1 = erlang:memory(),
     AA1 = CodeAreas(),
@@ -109,6 +115,9 @@ code_loading() ->
     {DExpList, DRefs}.
 "#;
 
+/// The compile queue barrier `code_loading/0` measures behind.
+const TIER2_SYNC_SOURCE: &str = include_str!("../fixtures/tier2/tier2_sync.erl");
+
 fn eval(vm: &mut Vm, function: &str) -> CallResult {
     match vm.eval_scheduled("vm_memory_accounting", function, &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
@@ -130,8 +139,13 @@ fn run(function: &str) {
         .compile_named("vm_memory_accounting", SOURCE, &[])
         .unwrap();
     reference.load("vm_memory_accounting", &beam).unwrap();
+    let sync = reference
+        .compile_named("tier2_sync", TIER2_SYNC_SOURCE, &[])
+        .unwrap();
+    reference.load("tier2_sync", &sync).unwrap();
     let expected = reference.call("vm_memory_accounting", function, &[]);
     let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &sync);
     crate::common::load_fresh(&mut vm, &beam);
     let actual = eval(&mut vm, function);
     compare(&expected, &actual, CompareMode::Exact)

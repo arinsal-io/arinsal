@@ -900,3 +900,49 @@ fn internal_state_heap_terms_match_otp() {
     let (expected, actual) = run(&reference, "internal_state_heap_terms");
     assert_reference(expected, actual);
 }
+
+/// Beyond erts: `erts_debug:get_internal_state(tier2)` reads the optimizing tier's counters,
+/// created at boot by `erl_init` (`erts_tier2_init`). The loaded modules hold their image
+/// sources (`image_bytes`); no region exists yet, so the region counters are zero. Like the
+/// sampling counters, `compile_pending` depends on the hot sampling and is not compared.
+#[test]
+fn internal_state_tier2_counters_after_boot() {
+    let actual = crate::common::peer_eval(
+        &[],
+        &[],
+        "begin false = erts_debug:set_internal_state(available_internal_state, true), \
+         C = erts_debug:get_internal_state(tier2), \
+         {[K || {K, _} <- C], proplists:get_value(image_bytes, C) > 0, \
+          proplists:get_value(compiled, C), proplists:get_value(installed, C), \
+          list_to_binary(io_lib:format(\"~w\", [lists:nthtail(5, C)]))} end",
+    );
+    let keys = [
+        "sampled",
+        "hot",
+        "images",
+        "image_bytes",
+        "compile_pending",
+        "compiled",
+        "excluded",
+        "installed",
+        "unlinks",
+    ];
+    let expected_keys = OwnedTerm::List {
+        elems: keys.iter().map(|&k| OwnedTerm::atom(k)).collect(),
+        tail: Box::new(OwnedTerm::Nil),
+    };
+    similar_asserts::assert_eq!(
+        actual,
+        OwnedTerm::Tuple(vec![
+            expected_keys,
+            OwnedTerm::atom("true"),
+            OwnedTerm::Int(0),
+            OwnedTerm::Int(0),
+            OwnedTerm::Binary(
+                b"[{compiled,0},{excluded,0},{installed,0},\
+                  {unlinks,[{purge,0},{breakpoint,0},{nif,0},{exit_storm,0}]}]"
+                    .to_vec()
+            ),
+        ])
+    );
+}

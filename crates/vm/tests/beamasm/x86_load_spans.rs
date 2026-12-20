@@ -2,10 +2,10 @@
 //! `beam_load_prepare_emit`, the `load_code` loop with the transformation engine and
 //! `beam_load_emit_op`), recording the code each instruction emitted into `stp->ba`, so that
 //! the x86 code can be byte-compared with erts' `+JDdump` listing instruction by instruction.
-//! Port of the loop of erts/emulator/beam/beam_load.c (load_code), OTP-29.1.1; the emit is the
-//! node's own.
+//! The loop is the loader's own `load_code` (erts/emulator/beam/beam_load.c, OTP-29.1.1),
+//! recording through `arinsal_beamjit::replay_code`.
 
-use arinsal_beamops::{CoverageMode, LoadCode, LoaderState, TeResult};
+use arinsal_beamops::{CoverageMode, LoaderState};
 use arinsal_term::{Term, global_atoms};
 use arinsal_x64::buf::Section;
 use std::ops::Range;
@@ -62,6 +62,62 @@ fn offsets(stp: &LoaderState) -> (usize, usize) {
     (a.bytes(Section::Code).len(), a.bytes(Section::Data).len())
 }
 
+/// The spans of the instructions `load_code` emits, by function.
+struct Spans {
+    module: String,
+    function: String,
+    at: (usize, usize),
+    spans: Vec<OpSpan>,
+}
+
+/// Every instruction is loaded and emitted, as in the load.
+impl arinsal_beamjit::Replay for Spans {
+    fn read(
+        &mut self,
+        _: &LoaderState,
+        _: i32,
+        _: &[arinsal_beamops::BeamOpArg],
+    ) -> arinsal_beamops::ReadStep {
+        arinsal_beamops::ReadStep::Load
+    }
+
+    fn emit(&mut self, _: &mut LoaderState, _: u16) -> bool {
+        true
+    }
+
+    fn record(
+        &mut self,
+        stp: &LoaderState,
+        specific: u16,
+        _: &[arinsal_beamasm::common::args::ArgVal],
+    ) -> bool {
+        Spans::record(self, stp, specific);
+        true
+    }
+}
+
+impl Spans {
+    fn record(&mut self, stp: &LoaderState, specific: u16) {
+        let (name, _) = arinsal_beamops::specific_op(specific).expect("a specific instruction");
+        if name.starts_with("i_func_info") {
+            let function = Term::from_immed_word(stp.function)
+                .and_then(Term::as_atom)
+                .map(|atom| global_atoms().text(atom))
+                .unwrap_or("?");
+            self.function = format!("{}:{function}/{}", self.module, stp.arity);
+        }
+        let next = offsets(stp);
+        let (code_start, data_start) = std::mem::replace(&mut self.at, next);
+        let (code_end, data_end) = next;
+        self.spans.push(OpSpan {
+            function: self.function.clone(),
+            name,
+            code: code_start..code_end,
+            data: data_start..data_end,
+        });
+    }
+}
+
 /// Loads `bytes` up to the end of `load_code` on the running node (`crate::common::node()`
 /// must be up: the BIF imports and the send trap export are the node's).
 pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
@@ -79,54 +135,13 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
         CoverageMode::None,
     )
     .map_err(|error| error.to_string())?;
-    let module = global_atoms().text(stp.module_atom()).to_owned();
-    let mut function = String::new();
-    let mut lc = LoadCode::new(stp, bytes);
-    let spans = &mut loaded.spans;
-    let result = (|| -> Result<(), String> {
-        'get_next_instr: loop {
-            lc.get_next_instr(stp).map_err(|error| error.text)?;
-            'do_transform: loop {
-                if stp.genop_transform() {
-                    if stp.genop_is_last() {
-                        continue 'get_next_instr;
-                    }
-                    match lc.erts_transform_engine(stp, bytes) {
-                        TeResult::Fail => {}
-                        TeResult::Ok if stp.genop_is_empty() => continue 'get_next_instr,
-                        TeResult::Ok => continue 'do_transform,
-                        TeResult::ShortWindow => continue 'get_next_instr,
-                    }
-                }
-                stp.select_specific().map_err(|error| error.text)?;
-                let (name, _) = arinsal_beamops::specific_op(stp.specific_op as u16)
-                    .ok_or("no specific instruction")?;
-                let (code, data) = offsets(stp);
-                arinsal_beamjit::beam_load_emit_genop(stp).map_err(|error| error.text)?;
-                if name.starts_with("i_func_info") {
-                    let name = Term::from_immed_word(stp.function)
-                        .and_then(Term::as_atom)
-                        .map(|atom| global_atoms().text(atom))
-                        .unwrap_or("?");
-                    function = format!("{module}:{name}/{}", stp.arity);
-                }
-                let (code_end, data_end) = offsets(stp);
-                spans.push(OpSpan {
-                    function: function.clone(),
-                    name,
-                    code: code..code_end,
-                    data: data..data_end,
-                });
-                if stp.specific_op != -1 {
-                    if lc.delete_genop(stp) {
-                        continue 'do_transform;
-                    }
-                    continue 'get_next_instr;
-                }
-                return Ok(());
-            }
-        }
-    })();
-    stp.beamopallocator_dtor();
-    result.map(|()| loaded)
+    let mut spans = Spans {
+        module: global_atoms().text(stp.module_atom()).to_owned(),
+        function: String::new(),
+        at: offsets(stp),
+        spans: Vec::new(),
+    };
+    arinsal_beamjit::replay_code(stp, bytes, &mut spans).map_err(|error| error.text)?;
+    loaded.spans = spans.spans;
+    Ok(loaded)
 }

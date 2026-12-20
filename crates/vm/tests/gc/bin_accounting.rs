@@ -112,6 +112,7 @@ run(Path) ->
     _ = erts_debug:set_internal_state(wait, deallocations),
     Before = erlang:memory(binary),
     {module, bin_accounting_literal} = code:load_binary(bin_accounting_literal, File, Beam),
+    _ = erts_debug:set_internal_state(wait, deallocations),
     After = erlang:memory(binary),
     After - Before.
 "#;
