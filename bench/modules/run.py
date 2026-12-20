@@ -584,7 +584,7 @@ def pct(e, a):
     if e is None or a is None or e <= 0:
         return ""
     v = (a - e) / e * 100
-    return f" ({'+' if v > 0 else '−' if v < 0 else '±'}{abs(v):.1f}%)"
+    return f" ({'+' if v > 0 else '-' if v < 0 else '±'}{abs(v):.1f}%)"
 
 
 def geo_pct(rows, key):
@@ -597,7 +597,7 @@ def geo_pct(rows, key):
 
 
 def signed(v):
-    return f"{'+' if v > 0 else '−' if v < 0 else '±'}{abs(v):.1f}%"
+    return f"{'+' if v > 0 else '-' if v < 0 else '±'}{abs(v):.1f}%"
 
 
 VERDICT = {"faster": "faster", "slower": "**slower**", "same": "no difference"}
@@ -617,7 +617,7 @@ def render_md(rows, header, max_load):
            "",
            f"ns = wall-clock nanoseconds per loop iteration: one call plus the loop step, the "
            f"median over {STARTS} VM starts of each start's p50 ({SAMPLES} samples). The "
-           "percentage after an Arinsal value is its difference from ERTS: (Arinsal − ERTS) / "
+           "percentage after an Arinsal value is its difference from ERTS: (Arinsal - ERTS) / "
            "ERTS; negative means less time, CPU or memory than ERTS. **Difference** is the result "
            f"of the Mann-Whitney U test over the {STARTS} per-start p50s of each runtime at a "
            f"{FDR:.0%} false discovery rate (Benjamini-Hochberg over all cases): \"no difference\" "

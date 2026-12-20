@@ -22,9 +22,9 @@ The x86 benchmark used seven rotated runs of 30,000,000 iterations per operation
 
 | Operation | Runtime | ns per operation | Instructions per operation |
 |---|---|---:|---:|
-| `maps:from_list([])` | erts 29.1.1 | 6.72 [6.66–6.83] | 260.53 [260.48–261.08] |
-| | Arinsal, a new map each time | 4.72 [4.60–6.56] | 205.67 [204.95–206.35] |
-| | Arinsal, empty map literal | 2.80 [2.73–6.68] | 152.27 [152.13–152.32] |
-| Remove the last entry | erts 29.1.1 | 4.01 [3.93–4.08] | 194.20 [193.71–194.24] |
-| | Arinsal, a new map each time | 4.00 [3.86–4.62] | 200.74 [200.05–201.28] |
-| | Arinsal, empty map literal | 1.58 [1.56–3.53] | 118.27 [118.22–118.30] |
+| `maps:from_list([])` | erts 29.1.1 | 6.72 [6.66-6.83] | 260.53 [260.48-261.08] |
+| | Arinsal, a new map each time | 4.72 [4.60-6.56] | 205.67 [204.95-206.35] |
+| | Arinsal, empty map literal | 2.80 [2.73-6.68] | 152.27 [152.13-152.32] |
+| Remove the last entry | erts 29.1.1 | 4.01 [3.93-4.08] | 194.20 [193.71-194.24] |
+| | Arinsal, a new map each time | 4.00 [3.86-4.62] | 200.74 [200.05-201.28] |
+| | Arinsal, empty map literal | 1.58 [1.56-3.53] | 118.27 [118.22-118.30] |

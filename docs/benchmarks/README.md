@@ -111,22 +111,22 @@ VM pinned as in the method above. ERTS and Arinsal show the same effects.
 **The time of a case moves between VM starts, not within one.** Inside one
 start the samples of `binary:match/2` on 1 KB lie within 1% of each other
 (min, p50 and p90). Between starts the level jumps: in 8 starts the p50 was
-150.5–163.0 ns on ERTS and 98.1–112.6 ns on Arinsal. More samples in one start
+150.5-163.0 ns on ERTS and 98.1-112.6 ns on Arinsal. More samples in one start
 do not help; only more starts do. Two builds of the same Arinsal source,
 compared with 3 starts each, came out "slower" in 57 of 124 cases and
 "faster" in 67: with identical code, the sign of a difference is a coin
 toss, and single differences reached 10%.
 
 **What it is not.** Turning address space layout randomization off
-(`setarch -R`) left the spread unchanged (ERTS 150.5–162.9 ns, Arinsal
-98.3–110.7 ns). The clock frequency was the same in every start (cycles per
+(`setarch -R`) left the spread unchanged (ERTS 150.5-162.9 ns, Arinsal
+98.3-110.7 ns). The clock frequency was the same in every start (cycles per
 task-clock).
 
 **What it is.** The number of instructions a call executes differs between
 starts. In the same 8 starts of `binary:match/2`, the fast starts of Arinsal
-executed 23.2 billion user-space instructions and the slow ones 24.5–25.0
-billion; per call, the published run measured 3,665–4,109 instructions on
-ERTS and 2,512–2,749 on Arinsal over 10 starts each. A profile per start shows where the difference is: the
+executed 23.2 billion user-space instructions and the slow ones 24.5-25.0
+billion; per call, the published run measured 3,665-4,109 instructions on
+ERTS and 2,512-2,749 on Arinsal over 10 starts each. A profile per start shows where the difference is: the
 memory allocator. The work to find and free a block depends on the state of
 the allocator's free lists and trees, which every start builds differently
 while the runtime boots (threads start and allocate in a slightly different
@@ -134,14 +134,14 @@ order each time). So does the place in memory where each block lands, which
 changes cache behaviour.
 
 **Garbage collection adds a second effect.** `binary_to_list/1` on 1 KB makes
-garbage fast enough that the process collects its heap every 5 calls (2,398–
+garbage fast enough that the process collects its heap every 5 calls (2,398-
 2,401 collections in each 10 ms sample, the same in every sample), yet the
 sample time varied from 9.25 to 10.30 ms within one start: the cost of each
 collection depends on where the new heap lands. Across starts the same case is
 bimodal: each start settles into one of two regimes and stays there. In the
-published run, 10 starts each: 20,990–21,010 or 27,481–27,587 instructions per
-call on ERTS (568–640 or 798–869 ns), 17,683–17,696 or 23,976–24,076 on
-Arinsal (592–601 or 799–905 ns). Part of the gap is the heap shrink after each
+published run, 10 starts each: 20,990-21,010 or 27,481-27,587 instructions per
+call on ERTS (568-640 or 798-869 ns), 17,683-17,696 or 23,976-24,076 on
+Arinsal (592-601 or 799-905 ns). Part of the gap is the heap shrink after each
 collection: the allocator either shrinks the heap block in place or moves it,
 depending on the free blocks it holds, and a moved heap is copied and its
 pointers rewritten (about 3,600 instructions per call). Both runtimes do this
@@ -212,8 +212,8 @@ directory), `--cpus <list>` (taskset CPU list, empty for no pinning),
   runtimes different for this case; "no difference" when this run cannot tell
   them apart, whatever the sign of the percentage.
 - **(%)** after an Arinsal value: its difference from ERTS in the same column,
-  (Arinsal − ERTS) / ERTS. Negative means Arinsal takes less time, CPU or
-  memory; −50% means a call takes half the time on Arinsal. The summary line
+  (Arinsal - ERTS) / ERTS. Negative means Arinsal takes less time, CPU or
+  memory; -50% means a call takes half the time on Arinsal. The summary line
   gives the geometric mean of these ratios over all cases.
 - **p99**: the 99th percentile of the samples of all 10 starts; it
   shows how stable the timing is, including garbage collection.
