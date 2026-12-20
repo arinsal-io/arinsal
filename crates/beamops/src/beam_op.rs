@@ -110,9 +110,9 @@ pub(crate) struct BeamOp {
     a: *mut BeamOpArg,
     /// Default buffer for arguments.
     def_args: [BeamOpArg; ERTS_BEAM_MAX_OPARGS],
-    /// Beyond erts: the in-place hint of a map update the load-time pre-pass proved to own its
-    /// source (`map_ownership`), set by `load_code`'s reader and read by `map_update_owned()`,
-    /// as the compiler's `inplace` operand marks an `update_record`.
+    /// Beyond erts: the in-place hint of a map update the loader's linearity analysis marked
+    /// (`map_ownership`), read by `map_update_owned()`, as the compiler's `inplace` operand
+    /// marks an `update_record`.
     pub(crate) inplace: bool,
 }
 

@@ -29,11 +29,14 @@ fn process_allocation_layout() {
 
     assert_eq!(offset_of!(Process, heap.abi), 0);
     let otp_size = 768 - NO_FRAME_POINTER_SHIFT;
-    assert_eq!(size_of::<NativeAbi>(), otp_size);
+    // Beyond erts: the map token and its caller metadata follow `struct process`.
+    let size =
+        otp_size + size_of::<u64>() + size_of::<[arinsal_term::erl_process_h::LinearMapSite; 2]>();
+    assert_eq!(size_of::<NativeAbi>(), size);
     assert_eq!(align_of::<Process>(), 8);
     assert_eq!(size_of::<ErtsPTabAlive>(), 40);
     assert_eq!(size_of::<Process>(), Process::ALLOCATION_SIZE);
-    assert_eq!(size_of::<Process>(), otp_size);
+    assert_eq!(size_of::<Process>(), size);
     eprintln!(
         "sizeof(Process): OTP {otp_size}, Arinsal {} (native prefix {}, heap {})",
         size_of::<Process>(),
@@ -115,6 +118,8 @@ fn process_allocation_layout() {
         "trace_msg_q", trace_msg_q => 688;
         "lock", lock => 696;
         "paused_bif_timers", paused_bif_timers => 760;
+        "uniq_map (beyond erts)", uniq_map => 768;
+        "map_callers (beyond erts)", map_callers => 776;
     };
     let overlays = [
         (

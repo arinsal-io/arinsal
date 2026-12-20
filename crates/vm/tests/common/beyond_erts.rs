@@ -1,38 +1,117 @@
 //! The loader instructions and transformation rules Arinsal adds to erts' `tab/<arch>/ops.tab`:
-//! the in-place map updates (`docs/runtime/maps-in-place-update.md`). The tests that compare
-//! the loader with erts (the tables and programs `beam_makeops` generates, the instructions a
-//! module loads into) remove exactly these and compare everything else exactly.
+//! the in-place map updates and the map token (`docs/runtime/maps-in-place-update.md`). The
+//! tests that compare the loader with erts (the tables and programs `beam_makeops` generates,
+//! the instructions a module loads into) remove exactly these and compare everything else
+//! exactly.
 
 use std::collections::BTreeMap;
 
 /// The generic instructions `ops.tab` declares beyond erts.
-pub(crate) const GENERIC: [&str; 6] = [
+pub(crate) const GENERIC: [&str; 20] = [
+    "call_maps_put_linear",
     "call_maps_put_owned",
+    "call_maps_update_linear",
     "call_maps_update_owned",
+    "clear_uniq_map",
+    "i_call_ext_linear",
+    "i_call_fun2_entry",
+    "i_call_fun2_linear",
+    "i_call_fun_entry",
+    "i_call_fun_linear",
+    "i_put_map_assoc_linear",
     "i_put_map_assoc_owned",
+    "i_put_map_exact_linear",
     "i_put_map_exact_owned",
+    "put_map_assoc_linear",
     "put_map_assoc_owned",
+    "put_map_exact_linear",
     "put_map_exact_owned",
+    "set_uniq_map",
+    "sorted_put_map_assoc_owned",
 ];
 
-/// The specific instructions beyond erts, each with the stock instruction (and its operand
-/// types) that erts loads in its place.
-pub(crate) const SPECIFIC: [(&str, &str, &str, &str); 4] = [
-    ("call_maps_put_owned", "e", "call_light_bif", "be"),
-    ("call_maps_update_owned", "e", "call_light_bif", "be"),
-    ("put_map_assoc_owned", "sdtI", "update_map_assoc", "sdtI"),
-    ("put_map_exact_owned", "sjdtI", "update_map_exact", "sjdtI"),
+/// A specific instruction: its name and operand types.
+type Specific = (&'static str, &'static str);
+
+/// The specific instructions beyond erts, each with the stock instruction that erts loads in
+/// its place; `None` for an instruction the loader's linearity analysis inserts, where erts
+/// loads nothing.
+pub(crate) const SPECIFIC: [(&str, &str, Option<Specific>); 16] = [
+    (
+        "call_maps_put_linear",
+        "tFe",
+        Some(("call_light_bif", "be")),
+    ),
+    ("call_maps_put_owned", "e", Some(("call_light_bif", "be"))),
+    (
+        "call_maps_update_linear",
+        "tFe",
+        Some(("call_light_bif", "be")),
+    ),
+    (
+        "call_maps_update_owned",
+        "e",
+        Some(("call_light_bif", "be")),
+    ),
+    ("clear_uniq_map", "", None),
+    ("i_call_fun2_entry", "atStt", Some(("i_call_fun2", "atS"))),
+    ("i_call_fun2_entry", "FtStt", Some(("i_call_fun2", "FtS"))),
+    ("i_call_fun2_linear", "atSt", Some(("i_call_fun2", "atS"))),
+    ("i_call_fun2_linear", "FtSt", Some(("i_call_fun2", "FtS"))),
+    ("i_call_fun_entry", "ttt", Some(("i_call_fun", "t"))),
+    ("i_call_fun_linear", "tt", Some(("i_call_fun", "t"))),
+    (
+        "put_map_assoc_linear",
+        "sdttFI",
+        Some(("update_map_assoc", "sdtI")),
+    ),
+    (
+        "put_map_assoc_owned",
+        "sdtI",
+        Some(("update_map_assoc", "sdtI")),
+    ),
+    (
+        "put_map_exact_linear",
+        "sjdttFI",
+        Some(("update_map_exact", "sjdtI")),
+    ),
+    (
+        "put_map_exact_owned",
+        "sjdtI",
+        Some(("update_map_exact", "sjdtI")),
+    ),
+    ("set_uniq_map", "S", None),
 ];
 
 /// The predicate of the rules that select them, ahead of erts' rules for the same instruction.
 const PREDICATE: &str = "pred map_update_owned";
 
-/// The stock spelling erts loads for an instruction of the listing.
-pub(crate) fn stock<'a>(name: &'a str, suffix: &'a str) -> (&'a str, &'a str) {
+/// `opc[].name`: the instruction's name, then its operand types after `_` when it has any.
+fn print_name(name: &str, types: &str) -> String {
+    if types.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}_{types}")
+    }
+}
+
+/// The stock spelling erts loads for an instruction of the listing; `None` for an instruction
+/// erts has no counterpart of.
+pub(crate) fn stock<'a>(name: &'a str, suffix: &'a str) -> Option<(&'a str, &'a str)> {
     SPECIFIC
         .iter()
-        .find(|(owned, types, _, _)| *owned == name && *types == suffix)
-        .map_or((name, suffix), |&(_, _, stock, types)| (stock, types))
+        .find(|(ours, types, _)| *ours == name && *types == suffix)
+        .map_or(Some((name, suffix)), |&(.., stock)| stock)
+}
+
+/// For the listing spelling of an instruction beyond erts, the spelling of the stock
+/// instruction erts loads in its place (`None` inside: erts loads none); `None` for a stock
+/// instruction.
+pub(crate) fn stock_spelling(spelling: &str) -> Option<Option<String>> {
+    SPECIFIC
+        .iter()
+        .find(|(ours, types, _)| print_name(ours, types) == spelling)
+        .map(|&(.., stock)| stock.map(|(name, types)| print_name(name, types)))
 }
 
 /// The erts numbering of the generic (`gen`) and specific (`opc`) instructions of a
@@ -64,7 +143,7 @@ impl Numbering {
             specific: renumber("opc ", &|name| {
                 SPECIFIC
                     .iter()
-                    .any(|(owned, types, ..)| name == format!("{owned}_{types}"))
+                    .any(|(ours, types, _)| name == print_name(ours, types))
             }),
         }
     }
@@ -119,18 +198,19 @@ impl Numbering {
     }
 
     /// The `erts_programs_dump` erts' rules make: the programs of the generic instructions
-    /// beyond erts and the rules that select them removed, the instruction numbers the other
-    /// rules build renumbered.
+    /// beyond erts and the rules that select, match or build them removed, the instruction
+    /// numbers the other rules build renumbered.
     pub(crate) fn programs(&self, programs: &str) -> String {
         // KEY blocks of RULE sections, each section its header and instructions.
         let mut out = String::new();
         let mut skip_key = false;
         let mut rule: Vec<String> = Vec::new();
         let flush = |rule: &mut Vec<String>, out: &mut String| {
-            if !rule
-                .iter()
-                .any(|line| line.trim_start().starts_with(PREDICATE))
-            {
+            // A rule beyond erts: selected by the predicate, or matching or building an
+            // instruction beyond erts.
+            if !rule.iter().any(|line| {
+                line.trim_start().starts_with(PREDICATE) || line.ends_with(" beyond-erts")
+            }) {
                 for line in rule.iter() {
                     out.push_str(line);
                     out.push('\n');
@@ -164,6 +244,11 @@ impl Numbering {
                 ] => {
                     let indent = &line[..line.len() - line.trim_start().len()];
                     format!("{indent}{op} {}", self.generic(index))
+                }
+                // `skip_unless Op Rules`: the second instruction's number.
+                ["skip_unless", index, rules] => {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    format!("{indent}skip_unless {} {rules}", self.generic(index))
                 }
                 _ => line.to_owned(),
             };

@@ -612,9 +612,9 @@ is_function2 f s s
 call_light_bif/1
 
 #
-# Beyond erts: maps:put/3 and maps:update/3 on a map the load-time pre-pass proved
-# owned (map_update_owned()) call the BIF variants that may write a young flatmap
-# argument in place.
+# Beyond erts: maps:put/3 and maps:update/3 the loader's linearity analysis marked
+# (map_update_owned()) call the BIF variants that write a young flatmap argument in place
+# when it is the process's map token block.
 #
 
 call_ext u Bif=u$bif:maps:put/3 | map_update_owned() =>
@@ -624,6 +624,27 @@ call_ext u Bif=u$bif:maps:update/3 | map_update_owned() =>
 
 call_maps_put_owned e
 call_maps_update_owned e
+
+# Beyond erts: the same calls in a linear fun that returns the map, with the fun's frame size
+# and lambda (`i_call_ext_linear Frame Lambda Arity Bif`, which the linearity analysis writes
+# in place of `call_ext`): the update decides at its entry whether it may make the token.
+
+i_call_ext_linear/4
+i_call_ext_linear Frame Lambda u Bif=u$bif:maps:put/3 =>
+    call_maps_put_linear Frame Lambda Bif
+i_call_ext_linear Frame Lambda u Bif=u$bif:maps:update/3 =>
+    call_maps_update_linear Frame Lambda Bif
+
+call_maps_put_linear t F e
+call_maps_update_linear t F e
+
+#
+# Beyond erts: the loader's linearity analysis puts `clear_uniq_map` before an instruction
+# through which a linear function's value escapes (stored, passed to a call or a BIF that may
+# keep it): the callee and whatever it hands the value to see an ordinary shared map.
+#
+
+clear_uniq_map
 
 #
 # The load_nif/2 BIF is an instruction.
@@ -892,6 +913,20 @@ call_fun2 Safe Arity Func =>
 
 i_call_fun2 aF t S
 i_call_fun2_last aF t S t
+
+# Beyond erts: a threading site, exactly `i_call_fun2` (or `i_call_fun`), whose return
+# address and fun Y slot go to the code index's site table. A linear fun checks its caller
+# where an update makes the token (`put_map_assoc_linear` and the others), so its return is
+# `return`. The loader's linearity analysis writes them into the chain.
+i_call_fun2_linear aF t S t
+i_call_fun_linear t t
+
+# Beyond erts: an entry site, exactly `i_call_fun2` (or `i_call_fun`): the fun call of a
+# function that hands the fun's result on to a linear loop of the module. Its return address
+# and fun Y slot go to the site table when the loop it hands on to turns out to be one (the
+# last operand: the number of the entry site in the module).
+i_call_fun2_entry aF t S t t
+i_call_fun_entry t t t
 
 #
 # A fun with an empty environment can be converted to a literal.
@@ -1166,9 +1201,9 @@ apply_last t t
 # always preceded by an is_map test. That means that put_map_assoc can
 # never fail and does not need any failure label.
 
-# Beyond erts: a map update whose source the load-time pre-pass proved owned
-# (map_update_owned(), as the `inplace` hint of update_record) is lowered to an
-# instruction that may write a young flatmap source in place.
+# Beyond erts: a map update the loader's linearity analysis marked (map_update_owned(), as
+# the `inplace` hint of update_record) is lowered to an instruction that writes a young
+# flatmap source in place when it is the process's map token block.
 
 put_map_assoc _Fail Src Dst Live Size Rest=* | map_update_owned() =>
     i_put_map_assoc_owned Src Dst Live Size Rest
@@ -1176,7 +1211,15 @@ put_map_exact Fail Src Dst Live Size Rest=* | map_update_owned() =>
     i_put_map_exact_owned Fail Src Dst Live Size Rest
 
 i_put_map_assoc_owned/4
+sorted_put_map_assoc_owned/4
 i_put_map_assoc_owned Src Dst Live Size Rest=* | map_key_sort(Size, Rest) =>
+    sorted_put_map_assoc_owned Src Dst Live Size Rest
+
+# A marked update of the empty map builds a fresh map as erts does, and that map is the
+# process's map token: its later marked updates write it in place.
+sorted_put_map_assoc_owned Map Dst Live Size Rest=* | is_empty_map(Map) =>
+    new_map Dst Live Size Rest | set_uniq_map Dst
+sorted_put_map_assoc_owned Src Dst Live Size Rest=* =>
     put_map_assoc_owned Src Dst Live Size Rest
 
 i_put_map_exact_owned/5
@@ -1185,6 +1228,23 @@ i_put_map_exact_owned Fail Src Dst Live Size Rest=* | map_key_sort(Size, Rest) =
 
 put_map_assoc_owned s d t I *
 put_map_exact_owned s j d t I *
+set_uniq_map S
+
+# Beyond erts: a map update of a linear fun that returns the map, which the linearity analysis
+# writes with the fun's frame size and lambda as operands (as the `inplace` hint of
+# update_record): it decides at its entry whether the fun's caller is refused, the source is
+# the token, or its copy may become the token.
+
+i_put_map_assoc_linear/7
+i_put_map_assoc_linear Frame Lambda _Fail Src Dst Live Size Rest=* | map_key_sort(Size, Rest) =>
+    put_map_assoc_linear Src Dst Live Frame Lambda Size Rest
+
+i_put_map_exact_linear/7
+i_put_map_exact_linear Frame Lambda Fail Src Dst Live Size Rest=* | map_key_sort(Size, Rest) =>
+    put_map_exact_linear Src Fail Dst Live Frame Lambda Size Rest
+
+put_map_assoc_linear s d t t F I *
+put_map_exact_linear s j d t t F I *
 
 put_map_assoc _Fail Map Dst Live Size Rest=* =>
     i_put_map_assoc Map Dst Live Size Rest

@@ -901,6 +901,10 @@ pub extern "C" fn erts_generic_breakpoint(
 ) -> usize {
     let ci = info as usize;
     let p = &mut crate::CP::bif_p(c_p);
+    // Beyond erts (map token): a breakpoint hands the arguments to code no linearity proof
+    // covers: a trace match program (`{set_seq_token, label, '$1'}` keeps one in the
+    // process), a tracer module, the debugger.
+    p.heap_mut().abi.clear_map_callers();
     // Sensitive processes skip all session and debugger breakpoints.
     if crate::trace::c_p_trace_flags(p.process()) & crate::trace::F_SENSITIVE == 0 {
         let mfa = &crate::natives::raw::code_info(ci).mfa;

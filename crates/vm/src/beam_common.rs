@@ -259,6 +259,9 @@ pub extern "C" fn handle_error(
     bif_mfa: *const arinsal_term::ErtsCodeMfa,
 ) -> usize {
     let p = &mut crate::CP::bif_p(c_p);
+    // Beyond erts (map token): a raise hands the frame's values (arguments,
+    // `{badmatch, V}`, a handler's variables) to code no linearity proof covers.
+    p.heap_mut().abi.clear_map_callers();
     let mut value = p.heap().abi.exc.fvalue;
     let mut args = Term::atom(atoms::TRUE);
     debug_assert_ne!(p.heap().abi.exc.freason, exc::TRAP);
@@ -567,8 +570,10 @@ mod tests {
         assert_eq!(arinsal_term::size_object(empty), 3);
     }
 
-    /// The owned updates write a flatmap only when every key is in it, store nothing before
-    /// every key is found, and leave any other source to the stock update.
+    /// The token-checked updates (docs/runtime/maps-in-place-update.md) write a flatmap only when it
+    /// is the process's token block and holds every key, store nothing before every key is
+    /// found, leave any other source to the stock update, and make the stock update's fresh
+    /// flatmap the token.
     #[test]
     fn owned_map_updates_write_only_flatmaps_holding_every_key() {
         let mut process = crate::boot::test_empty_process();
@@ -576,11 +581,21 @@ mod tests {
         let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| Term::small(value).unwrap();
         let data = [1, 1, 2, 2, 3, 3].map(small);
-        let map = erts_gc_new_map(process.native_header(), reg, 0, 6, data.as_ptr());
+        let built = erts_gc_new_map(process.native_header(), reg, 0, 6, data.as_ptr());
         let values = |map| [1, 2, 3].map(|k| get_map_element(map, small(k)));
+
+        // A source that is not the token is copied, and the copy becomes the token. The vector
+        // updates read their source from `X[live]`.
+        assert_eq!(process.heap.abi.uniq_map, 0);
+        registers.x_reg_array[0] = built;
+        let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+        let data = [1, 10, 3, 30].map(small);
+        let map = erts_gc_update_map_exact_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_ne!(map, built);
+        assert_eq!(values(built), [1, 2, 3].map(small));
+        assert_eq!(process.heap.abi.uniq_map, map.word());
         let words = process.heap.used_words();
 
-        // The vector updates read their source from `X[live]`.
         registers.x_reg_array[0] = map;
         let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
         let data = [1, 11, 3, 33].map(small);
@@ -607,6 +622,9 @@ mod tests {
         assert_eq!(values(grown), [11, 20, 33].map(small));
         assert_eq!(get_map_element(grown, small(5)), small(5));
         assert!(process.heap.used_words() > words);
+        assert_eq!(process.heap.abi.uniq_map, grown.word());
+        // The cases below update `map` as the token block again.
+        process.heap.abi.uniq_map = map.word();
 
         let words = process.heap.used_words();
         let single = erts_maps_put_owned(process.native_header(), small(2), small(22), map);
@@ -653,6 +671,7 @@ mod tests {
         let boxed = grown;
         let copied = erts_maps_put_owned(process.native_header(), small(1), boxed, map);
         assert_ne!(copied, map);
+        assert_eq!(process.heap.abi.uniq_map, copied.word());
         assert_eq!(values(map), [small(101), literal, small(3)]);
         assert_eq!(get_map_element(copied, small(1)), boxed);
         let data = [small(1), small(1), small(2), boxed];
@@ -661,6 +680,81 @@ mod tests {
         assert_ne!(copied, map);
         assert_eq!(values(map), [small(101), literal, small(3)]);
         assert_eq!(values(copied), [small(1), boxed, small(3)]);
+    }
+
+    /// An owned associative update of the token that meets a key the map lacks continues
+    /// erts' merge where its in-place walk stopped (docs/runtime/maps-in-place-update.md): the
+    /// result equals the stock update's, wherever the new key falls, and the source keeps its
+    /// values.
+    #[test]
+    fn owned_assoc_update_continues_the_stock_merge() {
+        let mut process = crate::boot::test_empty_process();
+        let mut registers = arinsal_beamasm::SchedulerRegisters::default();
+        let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+        let small = |value| Term::small(value).unwrap();
+        let data = [1, 1, 3, 3, 5, 5].map(small);
+        let built = erts_gc_new_map(process.native_header(), reg, 0, 6, data.as_ptr());
+        let pairs = |map| {
+            let keys = [0, 1, 2, 3, 4, 5, 6, 9];
+            keys.map(|k| get_map_element(map, small(k)))
+        };
+        for update in [
+            [0, 7, 3, 30],
+            [3, 30, 4, 40],
+            [1, 10, 9, 90],
+            [2, 20, 6, 60],
+        ] {
+            registers.x_reg_array[0] = built;
+            let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+            let data = update.map(small);
+            let stock = erts_gc_update_map_assoc(process.native_header(), reg, 0, 4, data.as_ptr());
+            process.heap.abi.uniq_map = built.word();
+            let owned =
+                erts_gc_update_map_assoc_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+            assert_ne!(owned, built, "{update:?}");
+            assert_eq!(pairs(owned), pairs(stock), "{update:?}");
+            assert_eq!(
+                arinsal_term::size_object(owned),
+                arinsal_term::size_object(stock)
+            );
+            assert_eq!(process.heap.abi.uniq_map, owned.word(), "{update:?}");
+            assert_eq!(
+                [1, 3, 5].map(|k| get_map_element(built, small(k))),
+                [1, 3, 5].map(small)
+            );
+        }
+
+        // Every key is the token's: the values go in its block and nothing is allocated.
+        registers.x_reg_array[0] = built;
+        let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+        process.heap.abi.uniq_map = built.word();
+        let words = process.heap.used_words();
+        let data = [1, 10, 5, 50].map(small);
+        let owned =
+            erts_gc_update_map_assoc_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_eq!(owned, built);
+        assert_eq!(
+            [1, 3, 5].map(|k| get_map_element(built, small(k))),
+            [10, 3, 50].map(small)
+        );
+        assert_eq!(process.heap.used_words(), words);
+        assert_eq!(process.heap.abi.uniq_map, built.word());
+
+        // Below the high-water mark a heap value is never stored: the stock update copies and
+        // its copy is the token.
+        process.heap.abi.high_water = process.heap.abi.htop;
+        let pair = [7, 7].map(small);
+        let boxed = erts_gc_new_map(process.native_header(), reg, 0, 2, pair.as_ptr());
+        registers.x_reg_array[0] = built;
+        let reg: *mut Term = registers.x_reg_array.as_mut_ptr().cast();
+        let data = [small(1), boxed, small(3), small(3)];
+        let copied =
+            erts_gc_update_map_assoc_owned(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_ne!(copied, built);
+        assert_eq!(process.heap.abi.uniq_map, copied.word());
+        assert_eq!(get_map_element(built, small(1)), small(10));
+        assert_eq!(get_map_element(copied, small(1)), boxed);
+        assert_eq!(get_map_element(copied, small(5)), small(50));
     }
 
     #[test]

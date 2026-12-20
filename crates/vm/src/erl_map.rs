@@ -26,10 +26,7 @@ pub extern "C" fn erts_maps_update(
     map: Term,
     result: *mut Term,
 ) -> i32 {
-    let p = &mut crate::CP::bif_p(c_p);
-    // HAlloc: the young heap, else a heap fragment; erts_maps_update never fails to allocate.
-    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
-    if let Ok(updated) = arinsal_maps::update(map, key, value, &mut heap) {
+    if let Ok((updated, _)) = maps_update(c_p, key, value, map) {
         crate::raw::beam_common_ffi::write_term(result, updated);
         1
     } else {
@@ -37,6 +34,24 @@ pub extern "C" fn erts_maps_update(
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsUpdateFn = erts_maps_update;
+
+// Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn maps_update(
+    c_p: *mut ProcessHeader,
+    key: Term,
+    value: Term,
+    map: Term,
+) -> arinsal_maps::MapResult<(Term, Option<bool>)> {
+    let p = &mut crate::CP::bif_p(c_p);
+    // HAlloc reserves from the young heap or a heap fragment.
+    arinsal_maps::update_with_freshness(
+        map,
+        key,
+        value,
+        &mut crate::ProcessHeapHandle(p.heap_mut()),
+    )
+}
 
 /// Inserts or replaces one key in a map.
 // Port of erts/emulator/beam/erl_map.c:2105-2232 (erts_maps_put), OTP-29.1.1.
@@ -47,6 +62,13 @@ pub extern "C" fn erts_maps_put(
     value: Term,
     map: Term,
 ) -> Term {
+    maps_put(c_p, key, value, map)
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsPutFn = erts_maps_put;
+
+// Port of erts/emulator/beam/erl_map.c:2105-2232 (erts_maps_put), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn maps_put(c_p: *mut ProcessHeader, key: Term, value: Term, map: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     // HAlloc: the young heap, else a heap fragment; erts_maps_put never fails to allocate.
     let mut heap = crate::ProcessHeapHandle(p.heap_mut());
@@ -55,7 +77,6 @@ pub extern "C" fn erts_maps_put(
         Err(error) => crate::beam_common::set_map_error(p, error),
     }
 }
-const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsPutFn = erts_maps_put;
 
 /// Heap words required for a flatmap with `size` entries (`1..=32`): key tuple + flatmap object.
 // Port of erts/emulator/beam/erl_map.h (MAP_HEADER_FLATMAP_SZ), OTP-29.1.1.

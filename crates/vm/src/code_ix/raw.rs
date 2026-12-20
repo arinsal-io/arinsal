@@ -659,6 +659,37 @@ pub(crate) fn lookup_function(
     None
 }
 
+/// Beyond erts (docs/runtime/maps-in-place-update.md): the Y slot of site `ra` in the
+/// threading-site table of the module image `hdr` (`hdr->linear_sites`: the number of sites,
+/// then `(return address, slot)` pairs sorted by return address), by the binary search
+/// [`lookup_function`] makes over `functions[]`: an address below the pair's goes left, its
+/// own address is the hit.
+#[inline]
+pub(crate) fn code_header_linear_site(hdr: usize, ra: usize) -> Option<u16> {
+    // SAFETY: `hdr` is a live module image from `find_range`; its `linear_sites` is 0 or the
+    // table `beam_load_finish_emit` filled in the image, which lives as long as the image:
+    // its count word, then that many pairs of words. `low..high` always spans whole pairs.
+    unsafe {
+        let table = (*(hdr as *const BeamCodeHeader)).linear_sites as *const usize;
+        if table.is_null() {
+            return None;
+        }
+        let mut low = table.add(1);
+        let mut high = low.add(2 * *table);
+        while low < high {
+            let mid = low.add(high.offset_from_unsigned(low) / 4 * 2);
+            if ra < *mid {
+                high = mid;
+            } else if ra == *mid {
+                return Some(*mid.add(1) as u16);
+            } else {
+                low = mid.add(2);
+            }
+        }
+    }
+    None
+}
+
 /// `hdr->line_table`: the address of the `BeamCodeLineTab`, or 0.
 pub(crate) fn code_header_line_table(hdr: usize) -> usize {
     // SAFETY: as for [`code_header_functions`].

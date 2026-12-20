@@ -227,6 +227,18 @@ pub fn beamasm_get_lambda(ba: &BeamModuleAssembler, index: u32) -> usize {
         .expect("a bound lambda trampoline after codegen")
 }
 
+/// Beyond erts: the number of threading sites of the module, before codegen, for the size of
+/// its site table (`BeamCodeHeader.linear_sites`).
+pub fn beamasm_linear_site_count(ba: &BeamModuleAssembler) -> usize {
+    ba.linear_site_count()
+}
+
+/// Beyond erts: the return address and fun Y slot of every threading site of the module, after
+/// codegen, for its site table (`BeamCodeHeader.linear_sites`).
+pub fn beamasm_linear_sites(ba: &BeamModuleAssembler) -> Vec<(usize, u16)> {
+    ba.linear_sites()
+}
+
 /// `beamasm_get_rodata(instance, label)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:598-601 (beamasm_get_rodata), OTP-29.1.1.
 pub fn beamasm_get_rodata(ba: &BeamModuleAssembler, label: &str) -> usize {

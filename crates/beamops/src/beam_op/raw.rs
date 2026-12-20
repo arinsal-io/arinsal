@@ -261,6 +261,26 @@ impl BeamOp {
         self.arity = arity;
     }
 
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): puts `front` before the arguments,
+    /// as the loader's linearity analysis gives an update its frame and lambda. The arguments
+    /// move to a `LOADER_TMP` block when they no longer fit `def_args`.
+    pub(crate) fn prepend(&mut self, front: &[BeamOpArg]) {
+        let (k, arity) = (front.len(), self.arity);
+        if self.uses_def_args() && arity + k <= ERTS_BEAM_MAX_OPARGS {
+            self.args_mut().copy_within(0..arity, k);
+            self.args_mut()[..k].copy_from_slice(front);
+            self.arity = arity + k;
+            return;
+        }
+        let old = self.args();
+        let a = crate::loader_state::alloc_new(ErtsAlcType::LOADER_TMP, arity + k, |i| {
+            if i < k { front[i] } else { old[i - k] }
+        });
+        self.free_args();
+        self.a = a;
+        self.arity = arity + k;
+    }
+
     /// `if (op->a != op->def_args) erts_free(ERTS_ALC_T_LOADER_TMP, op->a)`.
     // Port of erts/emulator/beam/beam_file.h:377-385 (beamopallocator_free_op), OTP-29.1.1.
     #[inline(always)]

@@ -51,6 +51,35 @@ const BOOT_MODULES: &[&str] = &[
     "code_server",
 ];
 
+/// `ops` with every instruction beyond erts (`common::beyond_erts`: token-checked updates,
+/// threading sites, linear returns, token clears) mapped to the stock instruction erts emits
+/// for the same generic operation or left out where erts emits none, and whether there was
+/// one. A function holding one differs from erts by design: it is compared by operation
+/// after this mapping, not by bytes (the token checks shift every label after them).
+fn stock_ops(ops: &[OpSpan]) -> (Vec<OpSpan>, bool) {
+    let mut beyond = false;
+    let stock = ops
+        .iter()
+        .filter_map(
+            |span| match crate::common::beyond_erts::stock_spelling(span.name) {
+                None => Some(span.clone()),
+                Some(erts) => {
+                    beyond = true;
+                    erts.map(|spelling| OpSpan {
+                        name: (0..)
+                            .map_while(arinsal_beamops::specific_op)
+                            .map(|(name, _)| name)
+                            .find(|name| *name == spelling)
+                            .expect("a stock instruction"),
+                        ..span.clone()
+                    })
+                }
+            },
+        )
+        .collect();
+    (stock, beyond)
+}
+
 /// stdlib/kernel modules beyond the boot set, dumped from the same `+JDdump` node.
 const EXTRA_MODULES: &[&str] = &["compile", "gen_statem", "ets"];
 
@@ -427,7 +456,11 @@ fn hex_window(bytes: &[u8], at: usize) -> String {
 struct ModuleReport {
     #[allow(dead_code)]
     module: &'static str,
+    /// Functions equal: byte-equal, or (the [`Self::linear`] ones) equal by operation after
+    /// [`stock_ops`].
     equal: usize,
+    /// Of `equal`, the functions holding an instruction beyond erts.
+    linear: usize,
     total: usize,
     diffs: Vec<String>,
     examples: Vec<String>,
@@ -448,6 +481,7 @@ fn compare_module(module: &'static str) -> ModuleReport {
     let fail = |error: String| ModuleReport {
         module,
         equal: 0,
+        linear: 0,
         total: 0,
         diffs: Vec::new(),
         examples: Vec::new(),
@@ -520,6 +554,13 @@ fn compare_module(module: &'static str) -> ModuleReport {
     if let Some(function) = current.take() {
         by_function.push(function);
     }
+    let mut linear_functions = vec![false; by_function.len()];
+    for ((_, ops), linear) in by_function.iter_mut().zip(&mut linear_functions) {
+        let (stock, any) = stock_ops(ops);
+        *ops = stock;
+        *linear = any;
+    }
+    let is_linear = |index: usize| linear_functions.get(index).copied().unwrap_or(false);
     let spans_for = |index: usize| {
         by_function
             .get(index)
@@ -536,7 +577,7 @@ fn compare_module(module: &'static str) -> ModuleReport {
         .zip(&differences)
         .enumerate()
         .filter_map(|(index, (function, difference))| {
-            if difference.is_some() {
+            if difference.is_some() || is_linear(index) {
                 return None;
             }
             let spans = spans_for(index);
@@ -571,7 +612,11 @@ fn compare_module(module: &'static str) -> ModuleReport {
     let mut layout = 0;
     let mut not_layout = 0;
     let mut not_layout_diffs = Vec::new();
+    let mut linear = 0;
     for (index, (dump_function, difference)) in dump_functions.iter().zip(differences).enumerate() {
+        if difference.is_none() && is_linear(index) {
+            linear += 1;
+        }
         if let Some(diff) = difference {
             let ours = spans_for(index);
             if dump_uses_erts_catches(&dump_function.ops) {
@@ -628,6 +673,7 @@ fn compare_module(module: &'static str) -> ModuleReport {
     ModuleReport {
         module,
         equal,
+        linear,
         total,
         diffs,
         examples,
@@ -674,7 +720,10 @@ fn boot_modules_match_erts_dump_function_by_function() {
         for diff in report.not_layout_diffs {
             not_layout_diffs.push(format!("{module} {diff}"));
         }
-        counts.push(format!("{}: {}/{}", module, report.equal, report.total));
+        counts.push(format!(
+            "{}: {}/{} ({} linear)",
+            module, report.equal, report.total, report.linear
+        ));
         examples.extend(report.examples);
         for diff in report.diffs {
             diffs.push(format!("{module} {diff}"));
@@ -810,7 +859,10 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
         }
         equal += report.equal;
         total += report.total;
-        counts.push(format!("{}: {}/{}", module, report.equal, report.total));
+        counts.push(format!(
+            "{}: {}/{} ({} linear)",
+            module, report.equal, report.total, report.linear
+        ));
         for diff in report.diffs {
             diffs.push(format!("{module} {diff}"));
         }

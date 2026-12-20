@@ -64,6 +64,21 @@ impl BeamModuleAssembler {
         self.emit_return_do(false)
     }
 
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `set_uniq_map Map`, after the `new_map` of a marked update of the empty
+    /// map: the fresh map is the process's map token.
+    pub fn emit_set_uniq_map(&mut self, map: crate::common::args::ArgRegister) {
+        let uniq_map = core::mem::offset_of!(crate::ProcessHeader, uniq_map) as i32;
+        self.mov_arg_to_reg(ARG1, map.into());
+        self.asm.emit(|e| e.mov_mr(process_ref(uniq_map, 8), ARG1));
+    }
+
+    /// Beyond erts: `clear_uniq_map`, before an instruction through which a linear
+    /// function's value escapes: the process's map token is cleared.
+    pub fn emit_clear_uniq_map(&mut self) {
+        let uniq_map = core::mem::offset_of!(crate::ProcessHeader, uniq_map) as i32;
+        self.asm.emit(|e| e.mov_mi(process_ref(uniq_map, 8), 0));
+    }
+
     /// `emit_return_do(set_I)`: the reduction test stays in module code as in erts.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:47-80 (emit_return_do), OTP-29.1.1.
     pub fn emit_return_do(&mut self, set_i: bool) {

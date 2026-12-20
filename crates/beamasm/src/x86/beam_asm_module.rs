@@ -306,6 +306,13 @@ pub struct BeamModuleAssembler {
     pub(crate) beam_file: crate::common::raw::BeamFileRef,
     /// `strings`: every string patch.
     pub strings: Vec<Patch>,
+    /// Beyond erts: the return label and fun Y slot of every threading site
+    /// (`i_call_fun2_linear`), for the module's site table.
+    pub(crate) linear_sites: Vec<(Label, u16)>,
+    /// Beyond erts: the return address label, fun Y slot and number of every entry site
+    /// (`i_call_fun2_entry`), until the end of the module's code, where the loader confirms
+    /// the ones that are threading sites ([`Self::confirm_entry_sites`]).
+    pub(crate) entry_sites: Vec<(Label, u16, u32)>,
     /// `CodeHolder::label_by_name`: addresses of named read-only data embedded in this module.
     rodata_labels: HashMap<String, Label>,
     /// `reg_cache`: `RegisterCache<20, x86::Mem, x86::Gp>` over X slots from `registers` and
@@ -516,6 +523,8 @@ impl BeamModuleAssembler {
             #[cfg(test)]
             test_file,
             strings: Vec::new(),
+            linear_sites: Vec::new(),
+            entry_sites: Vec::new(),
             rodata_labels: HashMap::new(),
             reg_cache: RegisterCache::with_temporaries(
                 REGISTERS,
@@ -1495,6 +1504,36 @@ impl BeamModuleAssembler {
     pub fn get_code(&self, label: u32) -> Option<usize> {
         self.asm
             .get_code(self.resolve_beam_label(ArgLabel::new(label)))
+    }
+
+    /// Beyond erts: at the end of the module's code, each entry site `confirmed` holds for
+    /// becomes a threading site; the others stay the stock fun calls they are. The listing
+    /// ends with one `# entry site N confirmed` line per confirmed site.
+    pub fn confirm_entry_sites(&mut self, confirmed: impl Fn(u32) -> bool) {
+        for (label, slot, entry) in std::mem::take(&mut self.entry_sites) {
+            if confirmed(entry) {
+                self.linear_sites.push((label, slot));
+                if self.asm.a.has_logger() {
+                    self.asm.a.comment(&format!("entry site {entry} confirmed"));
+                }
+            }
+        }
+    }
+
+    /// Beyond erts: the number of threading sites, known once the module's code is emitted.
+    pub fn linear_site_count(&self) -> usize {
+        self.linear_sites.len()
+    }
+
+    /// Beyond erts: the return address and fun Y slot of every threading site, after codegen.
+    pub fn linear_sites(&self) -> Vec<(usize, u16)> {
+        self.linear_sites
+            .iter()
+            .map(|&(label, slot)| {
+                let cp = self.asm.get_code(label).expect("a bound site label");
+                (cp, slot)
+            })
+            .collect()
     }
 
     /// `getCodeHeader()`.

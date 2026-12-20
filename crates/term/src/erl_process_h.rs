@@ -720,12 +720,34 @@ pub struct NativeAbi {
     /// `ERTS_PROC_LOCK_BTM`.
     // Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
     pub paused_bif_timers: UnsafeCell<*mut crate::erl_hl_timer::ErtsPausedBifTimers>,
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): the map token word. It holds one of
+    /// three things: 0 (no token); the boxed word of the one flatmap block known to have a
+    /// single live reference (the token); or the return address of a linear fun whose caller
+    /// check failed (a refused caller), which is 4-byte aligned and so never equals a term.
+    /// Set and consumed by the linear map updates; cleared by every collection or heap move,
+    /// every raise and the unloaded-fun path, at an escape of a linear value, and by a linear
+    /// function's return of the block unless it returns to a threading site of its own fun.
+    pub uniq_map: u64,
+    /// Last threading sites at which the live caller's lambda matched or differed.
+    pub map_callers: [LinearMapSite; 2],
     /// The prefix is shared memory, as erts' `Process *`: other threads write `refc`, `all_trace_flags`,
     /// `state`, `xstate`, `timer`, `next`, `run_queue`, `schedule_count` and `rcount` while the
     /// process's own thread holds MAIN and a `&mut` to the process. `!Unpin` takes the
     /// uniqueness (`noalias`) assumption off every `&mut` that covers the prefix, which C's
     /// `Process *` never has; it is the stable form of `UnsafePinned` (RFC 3467) on those words.
     pub _shared: std::marker::PhantomData<std::marker::PhantomPinned>,
+}
+
+/// Beyond erts: metadata for a map update's caller. A zero return address is empty.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LinearMapSite {
+    /// Return address in the calling module's code image.
+    pub ra: usize,
+    /// The update's `ErlFunEntry` address, used as an identity only.
+    pub lambda: u64,
+    /// The calling frame's Y slot for its fun.
+    pub slot: u16,
 }
 
 /// The `p->rcount` word. Its cell is private: a `&mut` to the process must not reach the
@@ -735,6 +757,13 @@ pub struct NativeAbi {
 pub struct Rcount(UnsafeCell<u32>);
 
 impl NativeAbi {
+    /// Forget map ownership and caller metadata before entering a debugger or error path.
+    pub fn clear_map_callers(&mut self) {
+        self.uniq_map = 0;
+        self.map_callers[0].ra = 0;
+        self.map_callers[1].ra = 0;
+    }
+
     /// `&p->rcount` of the prefix at `abi`; the caller reads and writes it only under the
     /// process's STATUS lock.
     // Port of erts/emulator/beam/erl_process.h (`Process.rcount`), OTP-29.1.1.
@@ -858,6 +887,8 @@ impl Default for NativeAbi {
             scheduler_data: UnsafeCell::new(std::ptr::null()),
             run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             paused_bif_timers: UnsafeCell::new(std::ptr::null_mut()),
+            uniq_map: 0,
+            map_callers: [LinearMapSite::default(); 2],
             _shared: std::marker::PhantomData,
         }
     }
@@ -877,7 +908,8 @@ pub const NO_FRAME_POINTER_SHIFT: usize = if cfg!(all(target_arch = "x86_64", ta
 
 // erts 29.1.1 x86_64 Linux `struct process` (gdb `ptype /o`, `erl +JDdump true` `[r13+N]`),
 // less `NO_FRAME_POINTER_SHIFT` after `frame_pointer`.
-const _: () = assert!(std::mem::size_of::<NativeAbi>() == 768 - NO_FRAME_POINTER_SHIFT);
+// Beyond erts: `uniq_map` and its caller metadata follow the erts layout.
+const _: () = assert!(std::mem::size_of::<NativeAbi>() == 824 - NO_FRAME_POINTER_SHIFT);
 const _: () =
     assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484 - NO_FRAME_POINTER_SHIFT);

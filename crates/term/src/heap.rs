@@ -324,6 +324,9 @@ impl ProcessHeap {
         self.abi.abandoned_heap = process.abi.abandoned_heap;
         self.abi.heap_sz = process.abi.heap_sz;
         self.abi.high_water = process.abi.high_water;
+        // Beyond erts (map token): the shadow runs no Erlang code, so it holds no
+        // token; a copy would let two process structures name the same block as unique.
+        self.abi.uniq_map = 0;
         self.abi.old_heap = process.abi.old_heap;
         self.abi.old_htop = process.abi.old_htop;
         self.abi.old_hend = process.abi.old_hend;

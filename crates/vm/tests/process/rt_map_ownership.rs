@@ -22,6 +22,7 @@ fn rt_corpus_map_ownership_match_erl() {
         groups: &["ownership"],
         classify,
         op_shapes: true,
+        code_path: false,
     }
     .run();
 }
@@ -37,6 +38,7 @@ fn rt_corpus_map_ownership_bif_match_erl() {
         groups: &["ownership"],
         classify,
         op_shapes: true,
+        code_path: false,
     }
     .run();
 }

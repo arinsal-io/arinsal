@@ -33,6 +33,7 @@ fn corpus(group: &str) {
         groups: GROUPS,
         classify,
         op_shapes: false,
+        code_path: false,
     }
     .run();
 }

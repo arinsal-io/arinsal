@@ -41,7 +41,7 @@ impl BeamModuleAssembler {
                 .entry(lambda.get() as u32)
                 .or_default()
                 .patches
-                .push(relocation);
+                .push(super::module::Patch::Pool(relocation));
         }
         let header = FUN_SUBTAG | (arity.get() << FUN_HEADER_ARITY_OFFS) | (num_free.get() << 16);
         self.code.emit(|e| {
@@ -186,6 +186,78 @@ impl BeamModuleAssembler {
             self.code.b(trampoline);
         }
         self.code.mark_unreachable();
+    }
+
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `i_call_fun2_linear Tag Arity Func
+    /// Slot`, a threading site. The code is exactly `i_call_fun2`; its return address and the
+    /// Y slot of its fun go to the module's site list, which the loader writes into the
+    /// module's site table (`BeamCodeHeader.linear_sites`), as it writes the line table.
+    pub fn emit_i_call_fun2_linear(
+        &mut self,
+        tag: ArgVal,
+        arity: ArgWord,
+        func: ArgRegister,
+        slot: ArgWord,
+    ) {
+        self.emit_i_call_fun2(tag, arity, func);
+        self.linear_site(slot);
+    }
+
+    /// Beyond erts: `i_call_fun_linear Arity Slot`, a threading site that is exactly
+    /// `i_call_fun Arity`; see [`Self::emit_i_call_fun2_linear`].
+    pub fn emit_i_call_fun_linear(&mut self, arity: ArgWord, slot: ArgWord) {
+        self.emit_i_call_fun(arity);
+        self.linear_site(slot);
+    }
+
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): `i_call_fun2_entry Tag Arity Func
+    /// Slot Entry`, an entry site. The code is exactly `i_call_fun2`; its return address and
+    /// the Y slot of its fun go to the site table when entry site `Entry` of the module hands
+    /// the fun's result on to a linear loop, which the loader knows at the end of the module.
+    pub fn emit_i_call_fun2_entry(
+        &mut self,
+        tag: ArgVal,
+        arity: ArgWord,
+        func: ArgRegister,
+        slot: ArgWord,
+        entry: ArgWord,
+    ) {
+        self.emit_i_call_fun2(tag, arity, func);
+        self.entry_site(slot, entry);
+    }
+
+    /// Beyond erts: `i_call_fun_entry Arity Slot Entry`, an entry site that is exactly
+    /// `i_call_fun Arity`; see [`Self::emit_i_call_fun2_entry`].
+    pub fn emit_i_call_fun_entry(&mut self, arity: ArgWord, slot: ArgWord, entry: ArgWord) {
+        self.emit_i_call_fun(arity);
+        self.entry_site(slot, entry);
+    }
+
+    /// Records the return address of the call just emitted as entry site `entry` of the
+    /// module, whose fun is in Y slot `slot` (see [`Self::linear_site`]). The listing numbers
+    /// it (`# entry site N`) for the trailer [`Self::confirm_entry_sites`] writes.
+    fn entry_site(&mut self, slot: ArgWord, entry: ArgWord) {
+        let slot = u16::try_from(slot.get()).expect("a Y slot index");
+        let entry = u32::try_from(entry.get()).expect("an entry site number");
+        self.entry_sites.push((self.code.offset(), slot, entry));
+        if self.has_logger() {
+            self.comment(&format!("entry site {entry}"));
+        }
+    }
+
+    /// Records the return address of the call just emitted as a threading site whose fun is
+    /// in Y slot `slot`. The `blr`/`bl` is the last instruction emitted: the return address is
+    /// the offset after it, before anything (a literal pool) can be placed there.
+    fn linear_site(&mut self, slot: ArgWord) {
+        let slot = u16::try_from(slot.get()).expect("a Y slot index");
+        self.linear_sites.push((self.code.offset(), slot));
+    }
+
+    /// Beyond erts (docs/runtime/maps-in-place-update.md): the operand of a linear fun's token
+    /// test, the return address of the fun's activation (the word above its `frame` Y slots,
+    /// which `emit_enter_erlang_frame` pushed), in ARG1.
+    pub(crate) fn linear_update_entry(&mut self, frame: u32) {
+        self.code.emit(|e| e.ldr_uoff(ARG1, E, frame * 8));
     }
 
     /// `i_lambda_error Dummy`: a pseudo-instruction that signals a lambda load error and

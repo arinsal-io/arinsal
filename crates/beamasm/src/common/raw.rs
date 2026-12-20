@@ -73,9 +73,9 @@ impl BeamFileRef {
         self.file().lambdas.entries()
     }
 
-    /// The imported MFA annotated by the x86 assembler when dumping an import call.
+    /// The imported MFA of an import: annotated by the x86 assembler when dumping an import
+    /// call, and resolved to its BIF by an owned `maps:put/3` of a linear fun (beyond erts).
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:684-687, OTP-29.1.1.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn import_entry(
         &self,
         import: super::args::ArgExport,

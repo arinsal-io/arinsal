@@ -6,7 +6,7 @@ use super::raise_frag::{enter_runtime_frame, leave_runtime_frame};
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, runtime_call};
 use crate::bif::{AND_MFA, NOT_MFA, OR_MFA};
 use crate::common::args::{
-    ArgConstant, ArgLabel, ArgLiteral, ArgRegister, ArgSource, ArgWord, ArgXRegister,
+    ArgConstant, ArgLabel, ArgLambda, ArgLiteral, ArgRegister, ArgSource, ArgWord, ArgXRegister,
 };
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_a64::{
@@ -61,16 +61,28 @@ impl BeamGlobalAssembler {
         emit_i_get_map_element_shared(&mut self.code);
         self.bind(GlobalLabels::IGetMapElementHashShared);
         emit_i_get_map_element_hash_shared(&mut self.code);
+        self.emit_linear_test(
+            GlobalLabels::LinearUpdateMapSingleExactBody,
+            GlobalLabels::UpdateMapSingleExactBodyLinearShared,
+        );
         self.bind(GlobalLabels::UpdateMapSingleExactBodyShared);
         emit_update_map_single_exact_body_shared(
             &mut self.code,
             addr(crate::rt::erts_maps_update as *const ()),
             raise_exception,
         );
+        self.emit_linear_test(
+            GlobalLabels::LinearUpdateMapSingleAssoc,
+            GlobalLabels::UpdateMapSingleAssocLinearShared,
+        );
         self.bind(GlobalLabels::UpdateMapSingleAssocShared);
         emit_update_map_single_assoc_shared(
             &mut self.code,
             addr(crate::rt::erts_maps_put as *const ()),
+        );
+        self.emit_linear_test(
+            GlobalLabels::LinearUpdateMapAssoc,
+            GlobalLabels::UpdateMapAssocLinearShared,
         );
         self.bind(GlobalLabels::UpdateMapAssocShared);
         emit_map_shared(
@@ -80,6 +92,10 @@ impl BeamGlobalAssembler {
             ARG2,
             None,
         );
+        self.emit_linear_test(
+            GlobalLabels::LinearUpdateMapExactGuard,
+            GlobalLabels::UpdateMapExactGuardLinearShared,
+        );
         self.bind(GlobalLabels::UpdateMapExactGuardShared);
         emit_map_shared(
             &mut self.code,
@@ -87,6 +103,10 @@ impl BeamGlobalAssembler {
             vector_update,
             ARG2,
             None,
+        );
+        self.emit_linear_test(
+            GlobalLabels::LinearUpdateMapExactBody,
+            GlobalLabels::UpdateMapExactBodyLinearShared,
         );
         self.bind(GlobalLabels::UpdateMapExactBodyShared);
         emit_map_shared(
@@ -134,12 +154,81 @@ impl BeamGlobalAssembler {
             ARG2,
             Some(raise_exception),
         );
+        // Beyond erts: the fragments of a linear fun's update that its token test did not
+        // refuse, the stock fragments calling the runtime's linear entries, which decide in
+        // place or copy and check the copy against the caller operands: addressed by ARG5
+        // (one pair, `:=` in ARG6) or stored after the update vector.
+        self.bind(GlobalLabels::UpdateMapSingleExactBodyLinearShared);
+        emit_update_map_single_exact_body_shared(
+            &mut self.code,
+            addr(crate::rt::erts_maps_update_linear as *const ()),
+            raise_exception,
+        );
+        self.bind(GlobalLabels::UpdateMapSingleAssocLinearShared);
+        emit_update_map_single_assoc_shared(
+            &mut self.code,
+            addr(crate::rt::erts_maps_put_linear as *const ()),
+        );
+        self.bind(GlobalLabels::UpdateMapAssocLinearShared);
+        emit_map_shared(
+            &mut self.code,
+            addr(crate::rt::erts_gc_update_map_assoc_linear as *const ()),
+            vector_update,
+            ARG2,
+            None,
+        );
+        self.bind(GlobalLabels::UpdateMapExactGuardLinearShared);
+        emit_map_shared(
+            &mut self.code,
+            addr(crate::rt::erts_gc_update_map_exact_linear as *const ()),
+            vector_update,
+            ARG2,
+            None,
+        );
+        self.bind(GlobalLabels::UpdateMapExactBodyLinearShared);
+        emit_map_shared(
+            &mut self.code,
+            addr(crate::rt::erts_gc_update_map_exact_linear as *const ()),
+            vector_update,
+            ARG2,
+            Some(raise_exception),
+        );
+        self.bind(GlobalLabels::CallMapsPutLinearShared);
+        self.emit_call_maps_linear_shared(addr(crate::rt::maps_put_3_linear as *const ()));
+        self.bind(GlobalLabels::CallMapsUpdateLinearShared);
+        self.emit_call_maps_linear_shared(addr(crate::rt::maps_update_3_linear as *const ()));
         self.bind(GlobalLabels::HandleAndError);
         super::dispatch::emit_raise_badarg(&mut self.code, raise_exception, &AND_MFA);
         self.bind(GlobalLabels::HandleNotError);
         super::dispatch::emit_raise_badarg(&mut self.code, raise_exception, &NOT_MFA);
         self.bind(GlobalLabels::HandleOrError);
         super::dispatch::emit_raise_badarg(&mut self.code, raise_exception, &OR_MFA);
+    }
+
+    /// Beyond erts: `test`, the token test a linear fun's update calls with the return
+    /// address of the fun's activation in ARG1, falling into the stock fragment bound next:
+    /// an activation the token word refuses (its own return address there) runs the stock
+    /// fragment with no taken branch more than the stock update; any other goes on in
+    /// `linear`, the update's linear fragment.
+    pub(super) fn emit_linear_test(&mut self, test: GlobalLabels, linear: GlobalLabels) {
+        const UNIQ_MAP: u32 = std::mem::offset_of!(crate::ProcessHeader, uniq_map) as u32;
+        let linear = self.label(linear);
+        self.bind(test);
+        self.code.emit(|e| {
+            e.ldr_uoff(TMP1, Gpr::x(21), UNIQ_MAP)?;
+            e.cmp_reg(ARG1, TMP1, Shift::Lsl, 0)
+        });
+        self.code.b_cond(Cond::Ne, linear);
+    }
+
+    /// Beyond erts: `call_maps_put_linear_shared` and `call_maps_update_linear_shared`,
+    /// `call_light_bif_shared` of `bif`, the BIF's linear entry, for a linear fun's call that
+    /// its token test did not refuse. The entry decides as a linear map update does; a traced
+    /// export or save_calls still calls the export.
+    pub(super) fn emit_call_maps_linear_shared(&mut self, bif: usize) {
+        let shared = self.label(GlobalLabels::CallLightBifShared);
+        self.code.ldr_literal(Gpr::x(7), bif as u64);
+        self.code.b(shared);
     }
 
     /// Entry of `new_map_shared`: live X count in X2, number of key/value terms in X3, the
@@ -197,6 +286,7 @@ const ARG2: Gpr = Gpr::x(1);
 const ARG3: Gpr = Gpr::x(2);
 const ARG4: Gpr = Gpr::x(3);
 const ARG5: Gpr = Gpr::x(4);
+const ARG6: Gpr = Gpr::x(5);
 const TMP1: Gpr = Gpr::x(8);
 const TMP2: Gpr = Gpr::x(9);
 const TMP3: Gpr = Gpr::x(10);
@@ -605,7 +695,15 @@ impl BeamModuleAssembler {
         size: ArgWord,
         updates: &[ArgVal],
     ) {
-        self.update_map_assoc(src, dst, live, size, updates, MapUpdateFragments::STOCK);
+        self.update_map_assoc(
+            src,
+            dst,
+            live,
+            size,
+            updates,
+            MapUpdateFragments::STOCK,
+            None,
+        );
     }
 
     /// Beyond erts: `put_map_assoc_owned`, the associative update of a source the loader
@@ -619,10 +717,39 @@ impl BeamModuleAssembler {
         size: ArgWord,
         updates: &[ArgVal],
     ) {
-        self.update_map_assoc(src, dst, live, size, updates, MapUpdateFragments::OWNED);
+        self.update_map_assoc(
+            src,
+            dst,
+            live,
+            size,
+            updates,
+            MapUpdateFragments::OWNED,
+            None,
+        );
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:576, OTP-29.1.1.
+    /// Beyond erts: `put_map_assoc_linear`, [`Self::emit_put_map_assoc_owned`] in a linear fun
+    /// that returns the map, with the number of Y slots of its frame and its lambda: the
+    /// update calls the token test of its stock fragment ([`Self::linear_update`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_put_map_assoc_linear(
+        &mut self,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        size: ArgWord,
+        updates: &[ArgVal],
+    ) {
+        let linear = Some((linear_frame(frame), lambda));
+        let fragments = MapUpdateFragments::OWNED;
+        self.update_map_assoc(src, dst, live, size, updates, fragments, linear);
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:576-597 (emit_update_map_assoc),
+    // OTP-29.1.1.
+    #[allow(clippy::too_many_arguments)]
     fn update_map_assoc(
         &mut self,
         src: ArgSource,
@@ -631,20 +758,53 @@ impl BeamModuleAssembler {
         size: ArgWord,
         updates: &[ArgVal],
         fragments: MapUpdateFragments,
+        linear: Option<(u32, ArgLambda)>,
     ) {
         debug_assert_eq!(size.get() as usize, updates.len());
         if let [key, value] = updates {
             self.emit_load_args(key.r#as(), ARG2, value.r#as(), ARG3, src, ARG4);
+            let fragments = self.linear_update(linear, fragments, Some(ARG5));
             self.fragment_call(self.ga(fragments.single_assoc));
         } else {
             let source = self.source_reg_into(src.into(), TMP1);
-            self.embed_vararg_rodata(updates, ARG5);
+            self.embed_update_vector(updates, linear);
             self.mov_reg_to_arg(ArgXRegister::new(live.get() as u32).into(), source);
             self.mov_arg_to_reg(ARG3, live.into());
             self.code.emit(|e| e.mov_const(ARG4, updates.len() as u64));
+            let fragments = self.linear_update(linear, fragments, None);
             self.fragment_call(self.ga(fragments.assoc));
         }
         self.mov_reg_to_arg(dst.into(), ARG1)
+    }
+
+    /// The fragments a map update calls: `fragments`, or for an update of a linear fun
+    /// (`linear`: its frame size and lambda, beyond erts) the token tests that fall into the
+    /// stock fragments, with their operand loaded ([`Self::linear_update_entry`]). The frame
+    /// offset and lambda are embedded operands: via `operand_reg`, or after the update vector
+    /// (`None`, [`Self::embed_update_vector`]).
+    fn linear_update(
+        &mut self,
+        linear: Option<(u32, ArgLambda)>,
+        fragments: MapUpdateFragments,
+        operand_reg: Option<Gpr>,
+    ) -> MapUpdateFragments {
+        let Some((frame, lambda)) = linear else {
+            return fragments;
+        };
+        if let Some(reg) = operand_reg {
+            self.embed_vararg_rodata_linear(&[], frame, lambda, reg);
+        }
+        self.linear_update_entry(frame);
+        MapUpdateFragments::LINEAR
+    }
+
+    /// The update vector of a map update into ARG5, followed for a linear fun's update (beyond
+    /// erts) by its frame offset and lambda.
+    fn embed_update_vector(&mut self, updates: &[ArgVal], linear: Option<(u32, ArgLambda)>) {
+        match linear {
+            Some((frame, lambda)) => self.embed_vararg_rodata_linear(updates, frame, lambda, ARG5),
+            None => self.embed_vararg_rodata(updates, ARG5),
+        }
     }
 
     /// Emits exact map update and routes missing keys to `fail` when supplied.
@@ -659,7 +819,7 @@ impl BeamModuleAssembler {
         updates: &[ArgVal],
     ) {
         let fragments = MapUpdateFragments::STOCK;
-        self.update_map_exact(src, fail, dst, live, size, updates, fragments);
+        self.update_map_exact(src, fail, dst, live, size, updates, fragments, None);
     }
 
     /// Beyond erts: `put_map_exact_owned`, the exact update of a source the loader proved owned
@@ -674,7 +834,26 @@ impl BeamModuleAssembler {
         updates: &[ArgVal],
     ) {
         let fragments = MapUpdateFragments::OWNED;
-        self.update_map_exact(src, fail, dst, live, size, updates, fragments);
+        self.update_map_exact(src, fail, dst, live, size, updates, fragments, None);
+    }
+
+    /// Beyond erts: `put_map_exact_linear`, [`Self::emit_put_map_exact_owned`] in a linear fun
+    /// that returns the map; see [`Self::emit_put_map_assoc_linear`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_put_map_exact_linear(
+        &mut self,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        size: ArgWord,
+        updates: &[ArgVal],
+    ) {
+        let linear = Some((linear_frame(frame), lambda));
+        let fragments = MapUpdateFragments::OWNED;
+        self.update_map_exact(src, fail, dst, live, size, updates, fragments, linear);
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_map.cpp:687, OTP-29.1.1.
@@ -688,19 +867,22 @@ impl BeamModuleAssembler {
         size: ArgWord,
         updates: &[ArgVal],
         fragments: MapUpdateFragments,
+        linear: Option<(u32, ArgLambda)>,
     ) {
         debug_assert_eq!(size.get() as usize, updates.len());
         if let [key, value] = updates
             && fail.get() == 0
         {
             self.emit_load_args(key.r#as(), ARG2, value.r#as(), ARG3, src, ARG4);
+            let fragments = self.linear_update(linear, fragments, Some(ARG6));
             self.fragment_call(self.ga(fragments.single_exact_body));
         } else {
             let source = self.source_reg_into(src.into(), ARG4);
-            self.embed_vararg_rodata(updates, ARG5);
+            self.embed_update_vector(updates, linear);
             self.mov_reg_to_arg(ArgXRegister::new(live.get() as u32).into(), source);
             self.mov_arg_to_reg(ARG3, live.into());
             self.code.emit(|e| e.mov_const(ARG4, updates.len() as u64));
+            let fragments = self.linear_update(linear, fragments, None);
             if fail.get() != 0 {
                 self.fragment_call(self.ga(fragments.exact_guard));
                 let fail_label = self.resolve_beam_label(fail);
@@ -850,6 +1032,11 @@ impl BeamModuleAssembler {
     }
 }
 
+/// The frame operand of a linear update: the number of Y slots below the fun's return address.
+pub(crate) fn linear_frame(frame: ArgWord) -> u32 {
+    u32::try_from(frame.get()).expect("a frame size")
+}
+
 /// The fragments a map update instruction calls: erts' for `update_map_*`, and the owned ones
 /// (beyond erts) for `put_map_*_owned`, which differ only in their runtime function.
 #[derive(Clone, Copy)]
@@ -875,6 +1062,15 @@ impl MapUpdateFragments {
         single_exact_body: GlobalLabels::UpdateMapSingleExactBodyOwnedShared,
         exact_guard: GlobalLabels::UpdateMapExactGuardOwnedShared,
         exact_body: GlobalLabels::UpdateMapExactBodyOwnedShared,
+    };
+    /// The token tests of a linear fun's update (beyond erts), which fall into the stock
+    /// fragments.
+    const LINEAR: Self = Self {
+        single_assoc: GlobalLabels::LinearUpdateMapSingleAssoc,
+        assoc: GlobalLabels::LinearUpdateMapAssoc,
+        single_exact_body: GlobalLabels::LinearUpdateMapSingleExactBody,
+        exact_guard: GlobalLabels::LinearUpdateMapExactGuard,
+        exact_body: GlobalLabels::LinearUpdateMapExactBody,
     };
 }
 

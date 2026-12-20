@@ -4,7 +4,7 @@ use arinsal_a64::enc::{Cond, Gpr};
 
 use super::beam_asm::{TMP1, x_ref};
 use crate::beam_asm_global::{GlobalLabels, runtime_call};
-use crate::common::args::{ArgExport, ArgLabel, ArgRegister, ArgSource, ArgWord};
+use crate::common::args::{ArgExport, ArgLabel, ArgLambda, ArgRegister, ArgSource, ArgWord};
 use crate::module::BeamModuleAssembler;
 use crate::rt::addr;
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -241,15 +241,66 @@ impl BeamModuleAssembler {
     /// `maps_put_3_owned`, which may write a young flatmap argument in place; a traced export
     /// or save_calls still calls the export.
     pub fn emit_call_maps_put_owned(&mut self, exp: ArgExport) {
-        let bif = addr(crate::rt::maps_put_3_owned as *const ()) as u64;
-        self.emit_call_light_bif(ArgWord::new(bif), exp)
+        let owned = addr(crate::rt::maps_put_3_owned as *const ()) as u64;
+        self.emit_call_light_bif(ArgWord::new(owned), exp)
     }
 
     /// Beyond erts: `call_maps_update_owned`, [`Self::emit_call_maps_put_owned`] for
     /// `maps:update/3` (`maps_update_3_owned`).
     pub fn emit_call_maps_update_owned(&mut self, exp: ArgExport) {
-        let bif = addr(crate::rt::maps_update_3_owned as *const ()) as u64;
-        self.emit_call_light_bif(ArgWord::new(bif), exp)
+        let owned = addr(crate::rt::maps_update_3_owned as *const ()) as u64;
+        self.emit_call_light_bif(ArgWord::new(owned), exp)
+    }
+
+    /// Beyond erts: `call_maps_put_linear`, [`Self::emit_call_maps_put_owned`] in a linear fun
+    /// that returns the map, with the number of Y slots of its frame and its lambda: the
+    /// `call_light_bif` of the stock BIF through the token test `linear_call_maps_put`
+    /// ([`Self::linear_update_entry`]), which goes on in `call_maps_put_linear_shared` for an
+    /// activation the token word does not refuse.
+    pub fn emit_call_maps_put_linear(&mut self, frame: ArgWord, lambda: ArgLambda, exp: ArgExport) {
+        self.call_maps_linear(frame, lambda, exp, GlobalLabels::LinearCallMapsPut)
+    }
+
+    /// Beyond erts: `call_maps_update_linear`, [`Self::emit_call_maps_put_linear`] for
+    /// `maps:update/3`.
+    pub fn emit_call_maps_update_linear(
+        &mut self,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        exp: ArgExport,
+    ) {
+        self.call_maps_linear(frame, lambda, exp, GlobalLabels::LinearCallMapsUpdate)
+    }
+
+    fn call_maps_linear(
+        &mut self,
+        frame: ArgWord,
+        lambda: ArgLambda,
+        exp: ArgExport,
+        test: GlobalLabels,
+    ) {
+        // The stock BIF of the export, as the `b` operand of `call_light_bif` is resolved.
+        let import = self.beam_file.import_entry(exp);
+        let atom = |term: arinsal_term::Term| term.as_atom().expect("an import names atoms");
+        let mfa = (
+            atom(import.module),
+            atom(import.function),
+            import.arity as u32,
+        );
+        let stock = arinsal_beamops::erts_active_export_entry(mfa)
+            .and_then(|e| usize::try_from(e.bif_number()).ok())
+            .map(|number| arinsal_beamops::bif_table[number].f as usize)
+            .expect("maps:put/3 and maps:update/3 are BIFs");
+        let frame = crate::arm::map::linear_frame(frame);
+        let import = exp.get() as u32;
+        // The operands are loaded after the entry, where a yield resumes: the token test's in
+        // ARG1, and the caller operands in ARG5, which the shared fragment leaves untouched up to
+        // the BIF call, so the linear BIF receives it as its fifth argument.
+        self.light_bif_call(self.ga(test), stock, |this| {
+            this.embed_vararg_rodata_linear(&[], frame, lambda, Gpr::x(4));
+            this.linear_update_entry(frame);
+            this.load_import(Gpr::x(3), import)
+        })
     }
 
     /// `call_bif Func`: only for opcode compatibility with the interpreter; never emitted.

@@ -154,7 +154,15 @@ fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), Load
     let compile_info = beam.compile_info.slice(input);
     let checksum = beam.checksum;
     let ba = jit::beamasm_ba_mut(stp).expect("stp->ba of beam_load_prepare_emit");
-    for (label, size) in [("line", line_size), ("debug", debug_size)] {
+    // Beyond erts: the threading-site table, its count and a pair of words per site, first,
+    // where the section starts word-aligned.
+    let sites = jit::beamasm_linear_site_count(ba);
+    let sites_size = (sites > 0).then_some(8 + 16 * sites);
+    for (label, size) in [
+        ("linear", sites_size),
+        ("line", line_size),
+        ("debug", debug_size),
+    ] {
         if let Some(size) = size {
             ba.embed_bss(label, size);
         }
@@ -221,6 +229,19 @@ fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), Load
             0
         };
         header_rw.put(code_hdr + offset_of!(BeamCodeHeader, debug), debug as u64);
+        let linear = if sites_size.is_some() {
+            finish_linear_sites(
+                &mut header_rw,
+                rodata("linear"),
+                jit::beamasm_linear_sites(ba),
+            )
+        } else {
+            0
+        };
+        header_rw.put(
+            code_hdr + offset_of!(BeamCodeHeader, linear_sites),
+            linear as u64,
+        );
         if !attributes.is_empty() {
             header_rw.put(
                 code_hdr + offset_of!(BeamCodeHeader, attr_ptr),
@@ -279,6 +300,25 @@ fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), Load
         module_size,
     );
     result
+}
+
+/// Beyond erts (docs/runtime/maps-in-place-update.md): fills the threading-site table at
+/// `table` (`BeamCodeHeader.linear_sites`): the number of sites, then their `(return address,
+/// Y slot)` pairs sorted by return address, which [`crate::beam_ranges::erts_linear_site`]
+/// searches as `erts_lookup_function_info` searches the function table.
+fn finish_linear_sites(
+    header_rw: &mut raw::ModuleRw<'_>,
+    table: usize,
+    mut sites: Vec<(usize, u16)>,
+) -> usize {
+    debug_assert!(table.is_multiple_of(8), "a word-aligned site table");
+    sites.sort_unstable_by_key(|&(ra, _)| ra);
+    header_rw.put(table, sites.len() as u64);
+    for (index, (ra, slot)) in sites.into_iter().enumerate() {
+        header_rw.put(table + 8 + 16 * index, ra as u64);
+        header_rw.put(table + 16 + 16 * index, u64::from(slot));
+    }
+    table
 }
 
 /// The size of the `line` BSS `beam_load_finish_emit` embeds: the `BeamCodeLineTab` with its

@@ -11,7 +11,7 @@ use arinsal_x64::buf::Section;
 use std::ops::Range;
 
 /// The code one specific instruction emitted.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct OpSpan {
     /// `module:function/arity` of the function the instruction belongs to (empty before the
     /// first `i_func_info`).

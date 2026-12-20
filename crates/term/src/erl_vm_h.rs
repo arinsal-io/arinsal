@@ -291,8 +291,8 @@ pub enum ErtsFrameLayout {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-static ERTS_FRAME_LAYOUT: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(ErtsFrameLayout::Ra as u8);
+static ERTS_FRAME_LAYOUT: arinsal_thr_progress::InitOnceStatic<ErtsFrameLayout> =
+    arinsal_thr_progress::InitOnceStatic::with_value(ErtsFrameLayout::Ra);
 
 /// Returns the active Erlang stack frame layout (`erts_frame_layout`).
 // Port of erts/emulator/beam/erl_vm.h:80-86, OTP-29.1.1.
@@ -300,10 +300,7 @@ static ERTS_FRAME_LAYOUT: std::sync::atomic::AtomicU8 =
 pub fn erts_frame_layout() -> ErtsFrameLayout {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        match ERTS_FRAME_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => ErtsFrameLayout::Ra,
-            _ => ErtsFrameLayout::FpRa,
-        }
+        *ERTS_FRAME_LAYOUT.get()
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
@@ -316,7 +313,7 @@ pub fn erts_frame_layout() -> ErtsFrameLayout {
 pub fn set_erts_frame_layout(layout: ErtsFrameLayout) {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        ERTS_FRAME_LAYOUT.store(layout as u8, std::sync::atomic::Ordering::Relaxed);
+        ERTS_FRAME_LAYOUT.init(layout);
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
