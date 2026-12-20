@@ -8,6 +8,7 @@ use crate::virtmem::{self, DualMapping};
 use arinsal_thr_progress::ethread::EthrMutex;
 use core::cell::UnsafeCell;
 use core::mem::{ManuallyDrop, size_of};
+use core::ops::Range;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -131,6 +132,22 @@ impl JitAllocator {
     /// Allocates a span of at least `size` bytes.
     // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator::alloc), OTP-29.1.1.
     pub fn alloc(&self, size: usize) -> Result<Span<'_>, ExecError> {
+        self.alloc_in(size, None)
+    }
+
+    /// Beyond erts: allocates a span of at least `size` bytes whose executable alias lies in
+    /// `window`. A tier-2 region is entered from its function's prologue and left through its
+    /// resume points by direct branches (`jmp rel32`, `b`), so it must lie within branch reach
+    /// of its module. Module code is mapped anywhere, as erts maps it ([`Self::alloc`]); only
+    /// the blocks wholly inside `window` serve this request, and a new block is mapped with an
+    /// address hint next to one of them. `OutOfReach` when no block lands inside.
+    pub fn alloc_within(&self, size: usize, window: Range<usize>) -> Result<Span<'_>, ExecError> {
+        self.alloc_in(size, Some(&window))
+    }
+
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator::alloc), OTP-29.1.1.
+    #[inline]
+    fn alloc_in(&self, size: usize, window: Option<&Range<usize>>) -> Result<Span<'_>, ExecError> {
         let size = size.wrapping_add(GRANULARITY - 1) & !(GRANULARITY - 1);
         if size.wrapping_sub(1) >= MAX_REQUEST_SIZE {
             return Err(if size == 0 {
@@ -144,7 +161,7 @@ impl JitAllocator {
         let _lock = unsafe { Pin::new_unchecked(&imp.lock) }.lock();
         // SAFETY: the lock grants exclusive access to both disjoint fields.
         let (state, pool) = unsafe { (&mut *imp.state.get(), &mut *imp.pool.get()) };
-        let (block, start) = state.alloc(pool, (size >> GRANULARITY_LOG2) as u32, size)?;
+        let (block, start) = state.alloc(pool, (size >> GRANULARITY_LOG2) as u32, size, window)?;
         // SAFETY: alloc returned a live block with a span beginning at start.
         Ok(unsafe { self.span(block, start, size) })
     }
@@ -286,26 +303,38 @@ impl Drop for Span<'_> {
 }
 
 impl AllocatorState {
+    /// Beyond erts: with a `window` ([`JitAllocator::alloc_within`]) only blocks wholly inside
+    /// it serve the request, and a new block is mapped with a hint right after or right before
+    /// each of them, then anywhere, and kept only when it lands inside.
     // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator::alloc), OTP-29.1.1.
     fn alloc(
         &mut self,
         pool: &mut Pool,
         area_size: u32,
         size: usize,
+        window: Option<&Range<usize>>,
     ) -> Result<(*mut Block, u32), ExecError> {
         let initial = pool.cursor;
         let mut block = initial;
+        let mut neighbours = Vec::new();
         while !block.is_null() {
             // SAFETY: block is reached from this pool's list and the allocator is locked.
             let current = unsafe { &mut *block };
-            if let Some(start) = current.find_area(area_size) {
-                if current.flags & EMPTY != 0 {
-                    pool.empty_block_count -= 1;
-                    current.flags &= !EMPTY;
+            if window.is_none_or(|window| current.inside(window)) {
+                if let Some(start) = current.find_area(area_size) {
+                    if current.flags & EMPTY != 0 {
+                        pool.empty_block_count -= 1;
+                        current.flags &= !EMPTY;
+                    }
+                    self.allocation_count += 1;
+                    current.mark_allocated_area(pool, start, start + area_size);
+                    return Ok((block, start));
                 }
-                self.allocation_count += 1;
-                current.mark_allocated_area(pool, start, start + area_size);
-                return Ok((block, start));
+                if window.is_some() {
+                    neighbours.push(
+                        current.mapping.rx.addr()..current.mapping.rx.addr() + current.block_size,
+                    );
+                }
             }
             block = if current.next.is_null() {
                 pool.first
@@ -318,7 +347,11 @@ impl AllocatorState {
         }
 
         let block_size = Self::ideal_block_size(pool, size);
-        block = Block::new(ptr::from_mut(pool), block_size, self.dual_mapping)?;
+        let mapping = match window {
+            None => Block::map(block_size, self.dual_mapping, ptr::null_mut())?,
+            Some(window) => Block::map_within(block_size, self.dual_mapping, window, &neighbours)?,
+        };
+        block = Block::new(ptr::from_mut(pool), block_size, self.dual_mapping, mapping)?;
         self.insert_block(pool, block);
         // SAFETY: the newly linked block is live and accessible under the allocator lock.
         let current = unsafe { &mut *block };
@@ -397,13 +430,48 @@ impl AllocatorState {
 }
 
 impl Block {
-    // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator_new_block, clear_block).
-    fn new(pool: *mut Pool, size: usize, dual_mapping: bool) -> Result<*mut Self, ExecError> {
-        let mapping = if dual_mapping {
-            virtmem::alloc_dual_mapping(size)?
+    /// The mapping of a new block: `rx_hint` is null as in erts, or where
+    /// [`Self::map_within`] would like the executable alias.
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator_new_block), OTP-29.1.1.
+    fn map(size: usize, dual_mapping: bool, rx_hint: *mut u8) -> Result<DualMapping, ExecError> {
+        if dual_mapping {
+            virtmem::alloc_dual_mapping(size, rx_hint)
         } else {
-            virtmem::alloc(size)?
-        };
+            virtmem::alloc(size, rx_hint)
+        }
+    }
+
+    /// Beyond erts: the mapping of a new block whose executable alias lies wholly in `window`,
+    /// tried right after and right before each of the `neighbours` (blocks inside it), then
+    /// anywhere. `OutOfReach` when none lands inside.
+    fn map_within(
+        size: usize,
+        dual_mapping: bool,
+        window: &Range<usize>,
+        neighbours: &[Range<usize>],
+    ) -> Result<DualMapping, ExecError> {
+        let hints = neighbours
+            .iter()
+            .flat_map(|block| [block.end, block.start.wrapping_sub(size)])
+            .chain([0]);
+        for hint in hints {
+            let mapping = Self::map(size, dual_mapping, ptr::without_provenance_mut(hint))?;
+            let rx = mapping.rx.addr();
+            if window.start <= rx && rx + size <= window.end {
+                return Ok(mapping);
+            }
+            virtmem::release(&mapping, size);
+        }
+        Err(ExecError::OutOfReach)
+    }
+
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator_new_block, clear_block).
+    fn new(
+        pool: *mut Pool,
+        size: usize,
+        dual_mapping: bool,
+        mapping: DualMapping,
+    ) -> Result<*mut Self, ExecError> {
         let area_size = (size >> GRANULARITY_LOG2) as u32;
         // SAFETY: malloc returns storage aligned for Block and its trailing u64 words.
         let block = unsafe { libc::malloc(Self::allocation_size(area_size)).cast::<Self>() };
@@ -449,6 +517,12 @@ impl Block {
             virtmem::release(&(*block).mapping, (*block).block_size);
             libc::free(block.cast());
         }
+    }
+
+    /// Whether the whole executable alias lies in `window`.
+    fn inside(&self, window: &Range<usize>) -> bool {
+        let rx = self.mapping.rx.addr();
+        window.start <= rx && rx + self.block_size <= window.end
     }
 
     fn word_count(area_size: u32) -> usize {
@@ -577,6 +651,25 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_within_a_window_come_from_blocks_inside_it() {
+        let allocator = JitAllocator::new(false).unwrap();
+        let module = allocator.alloc(GRANULARITY).unwrap();
+        let reach = 128 << 20;
+        let window = module.rx().addr() - reach..module.rx().addr() + reach;
+        let inside = |span: &Span<'_>| {
+            window.start <= span.rx().addr() && span.rx().addr() + span.size() <= window.end
+        };
+        // An area of the module's block, then a new block mapped next to it.
+        let small = allocator.alloc_within(GRANULARITY, window.clone()).unwrap();
+        let large = allocator.alloc_within(BLOCK_SIZE, window.clone()).unwrap();
+        assert!(inside(&small) && inside(&large));
+        assert!(matches!(
+            allocator.alloc_within(GRANULARITY, 0..GRANULARITY),
+            Err(ExecError::OutOfReach)
+        ));
+    }
 
     #[test]
     fn fragmented_span_reuses_a_run_crossing_bitmap_words() {

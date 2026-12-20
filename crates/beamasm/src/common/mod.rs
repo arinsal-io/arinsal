@@ -13,4 +13,5 @@ pub mod process_offsets;
 pub(crate) mod raw;
 pub use raw::BeamFileRef;
 pub mod register_cache;
+pub mod tier2;
 pub mod types;

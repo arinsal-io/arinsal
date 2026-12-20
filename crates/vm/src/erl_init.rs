@@ -264,6 +264,8 @@ pub(crate) fn erl_init(
     crate::register::init_register_table();
     arinsal_term::message::erts_init_message::<crate::Event>(workers);
     crate::beam_jit_main::beamasm_init();
+    // Beyond erts: the optimizing tier's state, next to the baseline JIT's.
+    crate::beamasm_integration::tier2::erts_tier2_init();
     // erts_bif_info_init puts its exports before init_emulator installs the BIFs: the export
     // table lists exports in creation order.
     crate::natives::erl_bif_info::erts_bif_info_init();
@@ -308,6 +310,7 @@ pub(crate) fn erl_init(
     crate::natives::bif::init_delay_trap();
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
     crate::erl_trace::erts_init_trace();
+    crate::beamasm_integration::tier2::erts_start_tier2_compiler();
     // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the

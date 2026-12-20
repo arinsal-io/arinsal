@@ -10,6 +10,17 @@ use crate::loader_state::{LoaderState, erts_transform_engine};
 
 pub use crate::loader_state::TeResult;
 
+/// What `load_code` does with a generic instruction the code reader produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadStep {
+    /// Put it last in the chain: it is transformed, selected and emitted.
+    Load,
+    /// Free it: only the reader's side effects (the file's dynamic literals) remain.
+    Drop,
+    /// Free it and end the loop.
+    End,
+}
+
 /// Why a module cannot be loaded: a `BeamLoadError*` of `load_code`, already reported to the
 /// logger by `beam_load_report_error` at its site; the caller only frees and returns
 /// `{error, badfile}` (`goto load_error`).
@@ -183,11 +194,15 @@ impl<'a> LoadCode<'a> {
         &self.module
     }
 
-    /// `get_next_instr:` the next generic instruction, put last in the chain, and
-    /// `stp->specific_op = -1`.
+    /// `get_next_instr:` offer each generic instruction to `step` before linking it.
+    /// Replay can discard instructions for functions it has finished emitting.
     // Port of erts/emulator/beam/beam_load.c:470-490 (load_code), OTP-29.1.1.
-    #[inline]
-    pub fn get_next_instr(&mut self, st: &mut LoaderState) -> Result<(), LoadCodeError> {
+    #[inline(always)]
+    pub fn get_next_instr_with(
+        &mut self,
+        st: &mut LoaderState,
+        mut step: impl FnMut(&LoaderState, i32, &[BeamOpArg]) -> ReadStep,
+    ) -> Result<ReadStep, LoadCodeError> {
         // Beyond erts (map_ownership::read_ahead): the reader fills the chain to the end of
         // the function, at most `AHEAD_CAP` operations; a malformed operation is reported
         // when the loader asks for it, after the ones before it were loaded.
@@ -219,8 +234,14 @@ impl<'a> LoadCode<'a> {
                 self.read_error = true;
                 break;
             };
-            let o = st.ops.op_mut(last_op);
+            let o = st.ops.op(last_op);
             let op = o.op;
+            let read = step(st, op, o.args());
+            if read != ReadStep::Load {
+                st.ops.free_op(last_op);
+                return Ok(read);
+            }
+            let o = st.ops.op_mut(last_op);
             o.next = None;
             first.get_or_insert(last_op);
             let c = crate::map_ownership::OP_CLASS[op as usize];
@@ -291,7 +312,18 @@ impl<'a> LoadCode<'a> {
             self.module.add(&self.analysis.role);
         }
         st.specific_op = -1;
-        Ok(())
+        Ok(ReadStep::Load)
+    }
+
+    /// Frees every instruction left in the chain (`stp->genop = NULL`, `last_op_next =
+    /// &stp->genop`): the replay stops loading the module's remaining functions.
+    pub fn drop_chain(&mut self, st: &mut LoaderState) {
+        while let Some(genop) = st.genop {
+            st.genop = st.ops.op(genop).next;
+            st.ops.free_op(genop);
+        }
+        self.tail = None;
+        self.tail_unknown = false;
     }
 
     /// `erts_transform_engine(stp)` on the window at the head of the chain. After `TE_OK` the

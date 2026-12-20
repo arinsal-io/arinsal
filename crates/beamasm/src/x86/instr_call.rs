@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/jit/x86/instr_call.cpp, OTP-29.1.1.
 
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
+use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{CondCode, Mem, dword_ptr, qword_ptr};
 
 use super::beam_asm::register::{ARG1, ARG1D, ARG2, ARG3, ARG4, ARG5, C_P, E, FCALLS, RET};
@@ -82,6 +83,23 @@ impl BeamModuleAssembler {
     /// `emit_return_do(set_I)`: the reduction test stays in module code as in erts.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:47-80 (emit_return_do), OTP-29.1.1.
     pub fn emit_return_do(&mut self, set_i: bool) {
+        self.emit_return_reductions(set_i);
+        self.asm.emit(|e| e.ret());
+    }
+
+    /// The part of `emit_return_do` before its `ret`: leaves the frame and charges the return's
+    /// reduction, scheduling out through `dispatch_return` when none is left. A tier-2 region that
+    /// returns through elided frames runs it per frame.
+    pub fn emit_return_reductions(&mut self, set_i: bool) {
+        let dispatch_return = self.ga_get(GlobalLabels::DispatchReturn);
+        let target = self.resolve_fragment(dispatch_return);
+        self.emit_return_reductions_to(set_i, target);
+    }
+
+    /// [`Self::emit_return_reductions`] scheduling out through `dispatch_return`: the label the
+    /// reduction test jumps to when none is left. A tier-2 return loop passes its own yield, which
+    /// hands `dispatch_return` the loop's resume point.
+    pub fn emit_return_reductions_to(&mut self, set_i: bool, dispatch_return: Label) {
         self.asm.emit_leave_frame();
         if set_i || arinsal_alloc::erts_alcu_enable_code_atags() {
             self.asm.emit(|e| e.mov_rm(ARG3, qword_ptr(E, 0)));
@@ -89,10 +107,7 @@ impl BeamModuleAssembler {
                 .emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3));
         }
         self.asm.emit(|e| e.dec_r(FCALLS));
-        let dispatch_return = self.ga_get(GlobalLabels::DispatchReturn);
-        let target = self.resolve_fragment(dispatch_return);
-        self.asm.jcc(CondCode::L, target);
-        self.asm.emit(|e| e.ret());
+        self.asm.jcc(CondCode::L, dispatch_return);
     }
 
     /// `i_call CallDest`.

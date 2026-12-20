@@ -298,6 +298,8 @@ const HEADER_MAP_SUBTAG_MASK: u64 = 0xfc;
 const HAMT_SUBTAG_HEAD_FLATMAP: u16 = 0x2c;
 /// `MAP_HEADER_FLATMAP` (erl_map.h:185): subtag 0x2c, arity field 1.
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
+/// `MAP_HEADER_FLATMAP_SZ` (erl_map.h): the header, size and keys words of `flatmap_t`.
+const MAP_HEADER_FLATMAP_SZ: u64 = 3;
 const HAMT_MAX_LEVEL: u16 = 16;
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:316-361 (emit_i_get_map_element_shared),
@@ -638,8 +640,12 @@ impl BeamModuleAssembler {
         if values.is_empty() {
             return self.move_(ArgVal::word(arinsal_term::global_empty_map().word()), dst);
         }
-        self.emit_gc_test(ArgWord::new(0), ArgWord::new(values.len() as u64 + 3), live);
-        let mut data = Vec::with_capacity(values.len() + 3);
+        self.emit_gc_test(
+            ArgWord::new(0),
+            ArgWord::new(values.len() as u64 + MAP_HEADER_FLATMAP_SZ + 1),
+            live,
+        );
+        let mut data = Vec::with_capacity(values.len() + MAP_HEADER_FLATMAP_SZ as usize + 1);
         data.extend([ArgVal::word(MAP_HEADER_FLATMAP), size.into(), keys.into()]);
         data.extend_from_slice(values);
 

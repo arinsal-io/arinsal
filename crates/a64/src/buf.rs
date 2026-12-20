@@ -361,6 +361,8 @@ pub struct CodeBuffer {
     /// The names of named labels, filled only by [`Self::new_named_label`] (asmjit's label
     /// entry name).
     label_names: Vec<Option<String>>,
+    /// The first failure [`Self::handle_error`] reported, retained for every `finish` call.
+    error: Option<BufferError>,
 }
 
 impl CodeBuffer {
@@ -858,7 +860,10 @@ impl CodeBuffer {
 
     /// The error handler erts installs on its code holder (`code.set_error_handler(this)`):
     /// asmjit's `report_error` hands every assembler or label error to it, and emission goes
-    /// on. Only a debug build stops on it (`ASSERT`).
+    /// on. A debug build stops on it (`ASSERT`), and the first one is kept for the `finish`
+    /// calls, which fail with it as `codegen` fails when `flatten` does (`ERTS_ASSERT(!err)`
+    /// for module code; a tier-2 region is rejected): no word an encoding failure left stale
+    /// is installed.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:151-160 (BeamAssemblerCommon::
     // handleError) and erts/emulator/asmjit/core/emitter.cpp:124-136 (BaseEmitter::
     // _report_error), OTP-29.1.1.
@@ -867,6 +872,7 @@ impl CodeBuffer {
     fn handle_error(&mut self, error: BufferError) {
         self.comment(&error.to_string());
         debug_assert!(false, "Failed to encode instruction: {error}");
+        self.error.get_or_insert(error);
     }
 
     /// Attach the logger to the CodeHolder.
@@ -1175,6 +1181,9 @@ impl CodeBuffer {
     pub fn finish_with_labels_and_relocations(
         &mut self,
     ) -> Result<(Vec<u32>, LabelTable, Vec<usize>), BufferError> {
+        if let Some(error) = self.error.clone() {
+            return Err(error);
+        }
         self.try_flush_pending_stubs(usize::MAX / 2)?;
         if let Some(fixup) = self.fixups.iter().find(|fixup| !fixup.resolved) {
             return Err(BufferError::UnboundLabel(fixup.label));
@@ -1222,6 +1231,7 @@ impl Default for CodeBuffer {
             due_fixups: Vec::new(),
             logger: None,
             label_names: Vec::new(),
+            error: None,
         }
     }
 }
@@ -1250,6 +1260,17 @@ fn branch_fits(kind: BranchKind, site: usize, target: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn encoding_failure_rejects_every_finish() {
+        let mut buffer = CodeBuffer::new();
+        buffer.emit(|emitter| emitter.movz(Gpr::x(0), 0, 1));
+
+        let error = BufferError::Encode(EncodeError::InvalidShift(1));
+        similar_asserts::assert_eq!(buffer.finish(), Err(error.clone()));
+        similar_asserts::assert_eq!(buffer.finish(), Err(error));
+    }
 
     #[test]
     fn resolves_a_float_literal_label() {

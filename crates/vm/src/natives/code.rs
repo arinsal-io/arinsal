@@ -808,7 +808,8 @@ pub(crate) fn check_process_code(
     }
     // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
     // the current instruction pointer is checked after the two fixed reductions.
-    if !heap.abi.i.is_null() && in_native(heap.abi.i.addr()) {
+    if !heap.abi.i.is_null() && in_native(crate::beam_ranges::erts_tier2_code_pc(heap.abi.i.addr()))
+    {
         return (true, 2);
     }
     // Port of erts/emulator/beam/beam_bif_load.c (check_process_code:

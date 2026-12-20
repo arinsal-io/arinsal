@@ -25,7 +25,7 @@ const ERTS_SSI_FLGS_MAX: u32 = 6;
 /// `ERTS_SSI_AUX_WORK_*_IX`.
 // Port of erts/emulator/beam/erl_process.c (erts_pre_init_process) and erl_process.h:298-317
 // (ERTS_SSI_AUX_WORK_*_IX), OTP-29.1.1.
-const ERTS_AUX_WORK_FLAG_DESCR: [&str; 17] = [
+const ERTS_AUX_WORK_FLAG_DESCR: [&str; 18] = [
     "DELAYED_AW_WAKEUP",
     "DD",
     "DD_THR_PRGR",
@@ -43,6 +43,8 @@ const ERTS_AUX_WORK_FLAG_DESCR: [&str; 17] = [
     "YIELD",
     "REAP_PORTS",
     "DEBUG_WAIT_COMPLETED",
+    // Beyond erts: the optimizing tier's sample ring.
+    "TIER2",
 ];
 
 /// `ERTS_RUNQ_FLG_MAX`: `ERTS_RUNQ_FLG_BASE2 + 12`.
@@ -240,7 +242,7 @@ fn print_current_process_info(
     erts_printf_buf(to, b"Current Process Internal State: ");
     crate::erl_process_dump::erts_dump_extended_process_state(to, flg);
 
-    let pc = p.heap.abi.i.addr();
+    let pc = crate::beam_ranges::erts_tier2_code_pc(p.heap.abi.i.addr());
     erts_print!(to, "Current Process Program counter: {pc:#018x} (");
     crate::natives::proc::print_function_from_pc(to, pc);
     erts_printf_buf(to, b")\n");

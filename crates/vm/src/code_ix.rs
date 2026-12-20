@@ -31,6 +31,8 @@ impl CodePermission {
         aux_func: Option<ErtsMiscAuxWorkFunction>,
         aux_arg: usize,
     ) -> bool {
+        debug_assert_ne!(c_p.is_some(), aux_func.is_some());
+        debug_assert_eq!(aux_arg != 0, aux_func.is_some());
         let probe = c_p;
         if let Some(probe) = probe {
             let xstate = probe.proc_xstate();

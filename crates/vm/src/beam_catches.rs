@@ -161,3 +161,22 @@ pub(crate) fn beam_catches_delmod(head: u32, code_start: usize, code_bytes: usiz
         i = next;
     }
 }
+
+/// Returns `(handler_pc, catch_term)` for every catch of a loaded module instance in
+/// emission order (reversing the linked list rooted at `head`).
+pub(crate) fn module_catches(head: u32, code_ix: usize) -> Vec<(usize, u32)> {
+    let pool = &BCCIX[code_ix];
+    let table = pool.beam_catches.load(Relaxed);
+    let tabsize = pool.tabsize.load(Relaxed);
+    let mut out = Vec::new();
+    let mut i = head;
+    while i != BEAM_CATCHES_NIL {
+        assert!(i < tabsize, "module catch index {i:#x} out of range");
+        let cp = raw::cp(table, i);
+        let term = Term::catch(u64::from(i)).word() as u32;
+        out.push((cp, term));
+        i = raw::cdr(table, i);
+    }
+    out.reverse();
+    out
+}

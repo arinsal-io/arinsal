@@ -13,6 +13,10 @@ pub mod common;
 pub use arinsal_term::exc;
 pub use arinsal_term::exc::ExcFields;
 pub use common::types;
+mod pc_map;
+mod region;
+pub use pc_map::{PcMapEntry, RegionPcSpan, RegionResumePoint};
+pub use region::{RegionArea, RegionMemory};
 
 /// `ERTS_X_REGS_ALLOCATED`: erts reserves three X slots for guard and trapping-length state.
 // Port of erts/emulator/beam/erl_vm.h:64, OTP-29.1.1.

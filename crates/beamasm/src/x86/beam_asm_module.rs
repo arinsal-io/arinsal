@@ -287,6 +287,8 @@ impl super::beam_asm_global::BeamGlobalAssembler {
     }
 }
 
+pub use crate::common::tier2::CachedSlot;
+
 /// erts `class BeamModuleAssembler : public BeamAssembler, public BeamModuleAssemblerCommon`.
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1130-1875 and
 // erts/emulator/beam/jit/beam_jit_common.hpp:130-198 (BeamModuleAssemblerCommon), OTP-29.1.1.
@@ -317,10 +319,10 @@ pub struct BeamModuleAssembler {
     rodata_labels: HashMap<String, Label>,
     /// `reg_cache`: `RegisterCache<20, x86::Mem, x86::Gp>` over X slots from `registers` and
     /// Y slots from `E`. ARG2 is excluded as it points to the currently active tuple.
-    reg_cache: RegisterCache<20, Mem, Gp>,
+    pub(in crate::x86) reg_cache: RegisterCache<20, Mem, Gp>,
     /// `_dispatchTable`: the module-local label of every global fragment called, bound to a
     /// thunk jumping to the fragment.
-    dispatch_table: DispatchTable,
+    pub(super) dispatch_table: DispatchTable,
     /// `last_error_offset`: the last code offset that may raise.
     pub last_error_offset: usize,
     /// `ga`: the address of every global fragment (`ga->get_<fragment>()`), indexed by
@@ -605,6 +607,23 @@ impl BeamModuleAssembler {
         m
     }
 
+    /// Assembles against `ga` and `beam` without a `BeamCodeHeader` (`beamasm_emit_call_nif`
+    /// and tier-2 single-function emission).
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:275-368
+    // (BeamModuleAssembler::BeamModuleAssembler(ga, mod, num_labels, file)), OTP-29.1.1.
+    pub fn new_function(
+        ga: &BeamGlobalAssembler,
+        num_labels: u32,
+        module: Option<Atom>,
+        beam: BeamFileRef,
+    ) -> Self {
+        let mut m = Self::new_with_label_names(num_labels, None, beam);
+        m.ga = ga.ptrs().to_vec();
+        m.offsets = ga.offsets;
+        m.module = module;
+        m
+    }
+
     /// `beamfile_get_literal(beam, index)`.
     // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal), OTP-29.1.1.
     pub fn beamfile_get_literal(&self, index: i64) -> u64 {
@@ -693,6 +712,31 @@ impl BeamModuleAssembler {
     pub fn find_cache(&mut self, mem: Mem) -> Option<Gp> {
         let offset = self.offset();
         self.reg_cache.find(offset, mem)
+    }
+
+    /// The BEAM registers `reg_cache` holds in machine registers at the current offset, as
+    /// `(slot, machine register id)`: the next instruction may read them from the machine
+    /// register instead of the slot, so code entering there must load them first. Empty
+    /// where the cache is not valid (after a label, a call, any code that is not cached).
+    pub fn cached_beam_registers(&self) -> impl Iterator<Item = (CachedSlot, u8)> + '_ {
+        let entries = if self.reg_cache.valid_at(self.offset()) {
+            &self.reg_cache.entries[..]
+        } else {
+            &[]
+        };
+        let x0 = super::beam_asm::x_ref_disp(0);
+        entries.iter().filter_map(move |&(mem, gp)| {
+            let slot = match mem.base {
+                Some(MemBase::Gp(b)) if b.id == REGISTERS.id => {
+                    CachedSlot::X(u32::try_from((mem.disp - x0) / 8).ok()?)
+                }
+                Some(MemBase::Gp(b)) if b.id == E.id => {
+                    CachedSlot::Y(u32::try_from(mem.disp / 8).ok()?)
+                }
+                _ => return None,
+            };
+            Some((slot, gp.id))
+        })
     }
 
     /// `store_cache(src, mem_dst)`: stores a register and records it in the cache.
@@ -1890,5 +1934,22 @@ mod tests {
             ],
             [normal_fptr as u64, lib as u64, dirty_fptr as u64]
         );
+    }
+
+    #[test]
+    fn new_function_assembles_without_code_header() {
+        crate::init_test_runtime();
+        let mut ga =
+            BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64);
+        let _global_code = ga.codegen();
+        let mut ba = BeamModuleAssembler::new_function(&ga, 4, None, BeamFileRef::default());
+        assert!(ba.get_code_header().is_none());
+        let entry = ba.resolve_beam_label(ArgLabel::new(2));
+        ba.asm.bind(entry);
+        ba.emit_return();
+        ba.emit_dispatch_table();
+        let code = ba.asm.a.finish().expect("resolve labels");
+        assert!(code.code_size() > 0);
+        assert_eq!(code.label_offset_from_base(entry), Some(0));
     }
 }

@@ -313,7 +313,9 @@ impl Process {
         in_native: impl Fn(usize) -> bool,
     ) -> bool {
         // Port of beam_bif_load.c:1164 (`ErtsInArea(rp->i, mod_start, mod_size)`), OTP-29.1.1.
-        if !heap.abi.i.is_null() && in_native(heap.abi.i.addr()) {
+        if !heap.abi.i.is_null()
+            && in_native(crate::beam_ranges::erts_tier2_code_pc(heap.abi.i.addr()))
+        {
             return true;
         }
         for index in 0..heap.stack_words() {

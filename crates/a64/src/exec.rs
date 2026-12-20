@@ -18,6 +18,13 @@ impl CodeMemory {
         allocator().alloc(capacity).map(Self)
     }
 
+    /// Beyond erts: allocates a span of at least `capacity` bytes inside `window`, for tier-2
+    /// region code that must lie within branch reach of its module
+    /// ([`arinsal_asmjit::JitAllocator::alloc_within`]).
+    pub fn new_within(capacity: usize, window: core::ops::Range<usize>) -> Result<Self, ExecError> {
+        allocator().alloc_within(capacity, window).map(Self)
+    }
+
     /// Returns the allocator-rounded capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.0.size()

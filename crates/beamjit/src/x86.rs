@@ -187,6 +187,41 @@ pub fn beamasm_new_assembler(
     )
 }
 
+/// Runs `f` with a single-function `BeamModuleAssembler` (no `BeamCodeHeader`) borrowing
+/// `stp->beam`, dropping the assembler before returning so `BeamFileRef` cannot outlive `stp`.
+// Anchor: erts/emulator/beam/jit/beam_jit_main.cpp:542-574 (beamasm_emit_call_nif), OTP-29.1.1.
+pub fn with_function_assembler<R>(
+    jit: &BeamAsm,
+    stp: &beamops::LoaderState,
+    f: impl FnOnce(&mut BeamModuleAssembler) -> R,
+) -> R {
+    let beam = &stp.beam;
+    let mut ba = BeamModuleAssembler::new_function(
+        &jit.bga,
+        beam.code.label_count as u32,
+        Some(beam.module_atom()),
+        crate::raw::stp_beam(stp),
+    );
+    f(&mut ba)
+}
+
+/// Runs `f` with a `BeamModuleAssembler` of `num_labels` labels tied to no module, as the stub
+/// assembler of `beamasm_emit_call_nif`.
+// Anchor: erts/emulator/beam/jit/beam_jit_main.cpp:542-574 (beamasm_emit_call_nif:
+// `BeamModuleAssembler ba(bga, mod, 4)`), OTP-29.1.1.
+pub fn with_stub_assembler<R>(
+    jit: &BeamAsm,
+    num_labels: u32,
+    f: impl FnOnce(&mut BeamModuleAssembler) -> R,
+) -> R {
+    f(&mut BeamModuleAssembler::new_function(
+        &jit.bga,
+        num_labels,
+        None,
+        arinsal_beamasm::common::BeamFileRef::default(),
+    ))
+}
+
 /// `beamasm_emit(instance, specific_op, op)` after the operands are converted to `ArgVal`s:
 /// `ba->emit(specific_op, args)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:519-532 (beamasm_emit) and
@@ -307,6 +342,9 @@ pub use arinsal_beamops::CoverageMode;
 /// tables of `stp`. `line_breakpoints` is `erts_debugger_flags`, `erts_coverage_mode` the
 /// node's coverage mode.
 // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
+// Inlined into each module load (the load and the optimizing tier's replay), as with a
+// single caller.
+#[inline(always)]
 pub fn beam_load_prepare_emit(
     jit: &BeamAsm,
     stp: &mut beamops::LoaderState,
@@ -357,6 +395,9 @@ fn emit_coverage(
 /// counters after it, and the function count check at the end of the code.
 // Port of erts/emulator/beam/jit/asm_load.c:609-772 (beam_load_emit_op, after the operand
 // massaging), OTP-29.1.1.
+// Inlined into each `load_code` loop (the load and the optimizing tier's replay), so the
+// load compiles to one loop with the emitter in it, as with a single caller.
+#[inline(always)]
 fn emit_specific(
     ba: &mut BeamModuleAssembler,
     state: &mut beamops::LoaderState,
@@ -430,15 +471,18 @@ fn emit_specific(
 
 /// `beam_load_emit_op(stp, tmp_op)` into `stp->ba`: the specific instruction
 /// `stp->specific_op` with its `operands`, which the massage rewrites in place into the
-/// `ArgVal`s `beamasm_emit` reads. A failure is reported at its site.
+/// `ArgVal`s `beamasm_emit` reads, and which it returns. A failure is reported at its site.
 // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
-#[inline]
-pub(crate) fn beam_load_emit_op(
+// Inlined into each `load_code` loop (the load and the optimizing tier's replay), so the
+// load compiles to one loop with the emitter in it, as with a single caller.
+#[inline(always)]
+pub(crate) fn beam_load_emit_op<'a>(
     state: &mut beamops::LoaderState,
-    operands: &mut [BeamOpArg],
-) -> Result<(), LoadCodeError> {
+    operands: &'a mut [BeamOpArg],
+) -> Result<&'a [ArgVal], LoadCodeError> {
     let specific = state.specific_op as u16;
     let (_, sign) = beamops::specific_op(specific).expect("opc[stp->specific_op]");
     let args = beam_load_massage_op(state, sign, operands)?;
-    crate::raw::with_ba(state, |ba, state| emit_specific(ba, state, specific, args))
+    crate::raw::with_ba(state, |ba, state| emit_specific(ba, state, specific, args))?;
+    Ok(args)
 }

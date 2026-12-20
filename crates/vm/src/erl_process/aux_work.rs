@@ -35,7 +35,7 @@ pub(crate) fn erts_sched_set_wake_cleanup_threshold(arg: &str) -> i32 {
 
 /// The SSI flag positions from OTP-29.1.1, erl_process.h:299-316.
 #[allow(dead_code)]
-pub(super) mod ssi_aux_work_flags {
+pub(crate) mod ssi_aux_work_flags {
     pub use arinsal_erts_process::ERTS_SSI_AUX_WORK_DD;
     pub use arinsal_erts_process::ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP;
     pub const ERTS_SSI_AUX_WORK_DD_THR_PRGR: u32 = 1 << 2;
@@ -56,6 +56,8 @@ pub(super) mod ssi_aux_work_flags {
     pub const ERTS_SSI_AUX_WORK_YIELD: u32 = 1 << 14;
     pub const ERTS_SSI_AUX_WORK_REAP_PORTS: u32 = 1 << 15;
     pub const ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED: u32 = 1 << 16;
+    /// Beyond erts: the optimizing tier's sample ring has filled.
+    pub const ERTS_SSI_AUX_WORK_TIER2: u32 = 1 << 17;
 }
 
 /// Wait kinds of `erts_debug:set_internal_state(wait, _)`.
@@ -546,6 +548,21 @@ pub(super) fn handle_aux_work(
     if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_REAP_PORTS != 0 {
         let esdp = esdp.expect("port reaping is notified on normal schedulers");
         aux_work = handle_reap_ports(esdp, aux_work);
+        if aux_work & !ignore == 0 {
+            return aux_work;
+        }
+    }
+    // Beyond erts: count the samples of the optimizing tier's ring.
+    ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_TIER2;
+    if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_TIER2 != 0 {
+        // erl_process.c:unset_aux_work_flags, OTP-29.1.1. This ring is scheduler-local.
+        ssi.aux_work.fetch_and(
+            !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_TIER2,
+            Ordering::Relaxed,
+        );
+        let esdp = esdp.expect("sample rings belong to normal schedulers");
+        crate::beamasm_integration::tier2::handle_tier2_aux_work(esdp);
+        aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_TIER2;
         if aux_work & !ignore == 0 {
             return aux_work;
         }

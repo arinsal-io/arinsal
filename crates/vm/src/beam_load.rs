@@ -7,10 +7,8 @@ use arinsal_beamops::LoadCodeError;
 pub(crate) fn load_code(
     state: &mut arinsal_beamops::LoaderState,
     input: &[u8],
+    line_breakpoints: bool,
+    coverage_mode: arinsal_beamops::CoverageMode,
 ) -> Result<(), LoadCodeError> {
-    crate::beamasm_integration::compile(
-        state,
-        input,
-        crate::trace_bp::line_breakpoints_instrumented(),
-    )
+    crate::beamasm_integration::compile(state, input, line_breakpoints, coverage_mode)
 }

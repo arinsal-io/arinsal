@@ -359,7 +359,10 @@ fn erts_build_stacktrace(
     );
     let trace = crate::raw::stacktrace::StackTrace::initialize_temporary(&mut trace, max_depth);
     if include_i && max_depth > 0 {
-        let i = c_p.heap().abi.i.addr();
+        // A process scheduled out at a region's resume point has `c_p->i` there while its
+        // stack holds the baseline frames: `c_p->i` is the baseline PC it stands for, as for
+        // every other reader of `c_p->i`.
+        let i = crate::beam_ranges::erts_tier2_code_pc(c_p.heap().abi.i.addr());
         if i != 0 {
             trace.push(i);
         }

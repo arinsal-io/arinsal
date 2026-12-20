@@ -127,6 +127,9 @@ pub struct ErtsSchedulerData {
     /// (`erts_get_atom_cache_map`).
     // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.atom_cache_map), OTP-29.1.1.
     pub(crate) atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap,
+    /// Beyond erts: `c_p->current` samples for the optimizing tier's hotness, taken at
+    /// schedule-out and counted by this scheduler's aux work.
+    pub(crate) tier2_samples: Option<Box<arinsal_tier2_rt::SampleRing>>,
 }
 
 /// `esdp->io` of one scheduler: owner-only counters, as erts' plain `Uint64` fields.
@@ -453,6 +456,7 @@ pub(super) fn build_normal_scheduler_data(
         worker_count: workers,
         // init_scheduler_data: erts_init_atom_cache_map(&esdp->atom_cache_map).
         atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap::default(),
+        tier2_samples: Some(Box::new(arinsal_tier2_rt::SampleRing::new())),
         virtual_reds: Cell::new(0),
         rand_state: Cell::new(0),
         nif_select_fds: [const { Cell::new(-1) }; 5],
@@ -514,6 +518,7 @@ pub(super) fn build_dirty_scheduler_data(
         worker_count: workers,
         // init_scheduler_data: erts_init_atom_cache_map(&esdp->atom_cache_map).
         atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap::default(),
+        tier2_samples: None,
         virtual_reds: Cell::new(0),
         rand_state: Cell::new(0),
         nif_select_fds: [const { Cell::new(-1) }; 5],

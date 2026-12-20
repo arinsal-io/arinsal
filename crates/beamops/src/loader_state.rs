@@ -124,6 +124,13 @@ impl LoaderState {
         self.function_number as usize
     }
 
+    /// Beyond erts: the optimizing tier's replay, which emits only the functions it compiles,
+    /// positions the loader at function `index`: the `index` functions before it count as
+    /// accepted (`stp->function_number`), as after their `i_func_info` in a whole load.
+    pub fn seek_function(&mut self, index: usize) {
+        self.function_number = index as i32;
+    }
+
     /// Marks a label as defined (`stp->labels[label].value = 1`) in `beam_load_emit_op`.
     // Port of erts/emulator/beam/jit/asm_load.c:511-531 (beam_load_emit_op, case 'L'), OTP-29.1.1.
     #[inline(always)]
@@ -358,7 +365,7 @@ pub(crate) const fn am(name: &str) -> u64 {
 
 /// `BIF_<id>` of erts: the index of the BIF named `id` (`<name>_<arity>`, or the explicit name
 /// of `bif.tab`) in `bif_table`.
-pub(crate) const fn bif_id(id: &str) -> u16 {
+pub const fn bif_id(id: &str) -> u16 {
     let wanted = id.as_bytes();
     let table = &arinsal_spec::BIFS;
     let mut index = 0;

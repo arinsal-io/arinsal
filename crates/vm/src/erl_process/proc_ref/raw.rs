@@ -1093,33 +1093,36 @@ pub(crate) fn common_id(process: &Process) -> Term {
     unsafe { id.read() }
 }
 
-/// `p->current` and `p->i`: the task's two code-location words at `Process::CURRENT_OFFSET` and
-/// `Process::CODE_I_OFFSET` from `c_p`, read by another thread without the main lock. A task without
-/// either word reads zero.
-///
-/// Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc: "We possibly don't have
-/// the MAIN_LOCK for the process p here. We assume that we can read from p->current and p->i
-/// atomically"), OTP-29.1.1.
+#[inline]
+fn read_code_location_word(process: &Process, offset: usize) -> usize {
+    let word = std::ptr::from_ref(process)
+        .cast::<u8>()
+        .wrapping_add(offset)
+        .cast::<usize>()
+        .cast_mut();
+    // SAFETY: the task is the first member of the process struct (asserted above) and its
+    // implementation declares a pointer-sized, pointer-aligned word at the offset, written
+    // in place before publication. The running thread rewrites it with plain stores, the
+    // way erts' `p->current` and `p->i` are; the read is one aligned word, so it sees an
+    // old or a new value, which is what erts assumes.
+    unsafe {
+        std::sync::atomic::AtomicUsize::from_ptr(word).load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The function that the yield fragment stored in `p->current`.
+// Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_i_test_yield_shared), OTP-29.1.1.
+#[inline]
+pub(crate) fn current(process: &Process) -> usize {
+    read_code_location_word(process, crate::Process::CURRENT_OFFSET)
+}
+
+/// `p->current` and `p->i`, read by the process profiler without the main lock.
+// Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
 pub(crate) fn code_location(process: &Process) -> (usize, usize) {
-    let read = |offset: usize| {
-        let word = std::ptr::from_ref(process)
-            .cast::<u8>()
-            .wrapping_add(offset)
-            .cast::<usize>()
-            .cast_mut();
-        // SAFETY: the task is the first member of the process struct (asserted above) and its
-        // implementation declares a pointer-sized, pointer-aligned word at the offset, written
-        // in place before publication. The running thread rewrites it with plain stores, the
-        // way erts' `p->current` and `p->i` are; the read is one aligned word, so it sees an
-        // old or a new value, which is what erts assumes.
-        unsafe {
-            std::sync::atomic::AtomicUsize::from_ptr(word)
-                .load(std::sync::atomic::Ordering::Relaxed)
-        }
-    };
     (
-        read(crate::Process::CURRENT_OFFSET),
-        read(crate::Process::CODE_I_OFFSET),
+        current(process),
+        read_code_location_word(process, crate::Process::CODE_I_OFFSET),
     )
 }
 

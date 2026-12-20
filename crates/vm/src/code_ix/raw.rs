@@ -199,6 +199,8 @@ pub(crate) struct CodeRanges {
     write_ptr: UnsafeCell<*mut Range>,
     /// `erts_dump_lit_areas` and `erts_dump_num_lit_areas`.
     dump_lit_areas: UnsafeCell<DumpLitAreas>,
+    /// Beyond erts: the published tier-2 region ranges, rotated apart from the code index.
+    pub(crate) regions: RegionRanges,
 }
 
 /// The crash dump's preallocated array of module literal areas, at least as long as the
@@ -211,6 +213,8 @@ struct DumpLitAreas {
 
 // SAFETY: the code staging permission serializes structural writes. Readers use only the
 // active slot, until a thread-progress point. Startup before the first rotation is single-threaded.
+// The region ranges are written under the code modification permission, and read as the module
+// ranges are (see `RegionRanges`).
 unsafe impl Sync for CodeRanges {}
 
 /// Statically owned module ranges, selected by the active code index.
@@ -223,6 +227,37 @@ pub(crate) static RANGES: CodeRanges = CodeRanges::new();
 pub(crate) struct CodeRangeSlot {
     modules: UnsafeCell<RangeArray>,
     mid: AtomicPtr<Range>,
+}
+
+/// Beyond erts: one published tier-2 region, a `Range` of the region area whose PCs map to the
+/// baseline instructions of its module through `span`.
+// Shaped as erts/emulator/beam/beam_ranges.c (`Range`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct RegionRange {
+    start: usize,
+    /// As `Range::end`: unpublishing sets `end = start` in the active code index.
+    end: AtomicUsize,
+    /// The map in the region's memory, freed only after the range is unpublished and a
+    /// thread-progress round has passed.
+    span: NonNull<arinsal_tier2_rt::RegionPcSpan>,
+}
+
+impl RegionRange {
+    /// A range for the staging index over the published `span`.
+    pub(crate) fn new(span: &arinsal_tier2_rt::RegionPcSpan) -> Self {
+        Self {
+            start: span.start,
+            end: AtomicUsize::new(span.end),
+            span: NonNull::from(span),
+        }
+    }
+
+    /// The PC map of the region.
+    pub(crate) fn span(&self) -> &arinsal_tier2_rt::RegionPcSpan {
+        // SAFETY: a range found live in the active index points at a span that stays allocated
+        // until a thread-progress round after the range was unpublished.
+        unsafe { self.span.as_ref() }
+    }
 }
 
 #[repr(C)]
@@ -253,6 +288,7 @@ impl CodeRanges {
                 base: ptr::null_mut(),
                 num: 0,
             }),
+            regions: RegionRanges::new(),
         }
     }
 
@@ -450,6 +486,154 @@ impl CodeRangeSlot {
             }
         }
         None
+    }
+}
+
+/// Beyond erts: the published tier-2 region ranges, in three arrays rotated by the region
+/// publications alone, as the module ranges are by the code index: erts rotates the code index
+/// only to load, delete and purge modules, so a region publication leaves the module tables and
+/// their range arrays as erts has them. A publication stages the next array (the live ranges of
+/// the active one and the new regions, sorted), ends staging, passes a code barrier and commits;
+/// the slot it stages was active two commits ago, and the barrier before the last commit came
+/// after every reader of it, as for `erts_start_staging_ranges`. The caller holds the code
+/// modification permission from staging to the commit, which also orders the unpublishing
+/// (`retire_region`) of the purge and the unlink with the copy of the live ranges.
+// Shaped as erts/emulator/beam/beam_ranges.c (`r[ix]`, erts_start_staging_ranges,
+// erts_end_staging_ranges) and code_ix.c (erts_commit_staging_code_ix), OTP-29.1.1.
+pub(crate) struct RegionRanges {
+    slots: [RegionRangeSlot; super::ERTS_NUM_CODE_IX],
+    /// The index of the published array.
+    active: AtomicUsize,
+}
+
+/// One array of [`RegionRanges`], sorted by `start`.
+pub(crate) struct RegionRangeSlot {
+    regions: UnsafeCell<Vec<RegionRange>>,
+    /// The last successful midpoint of `regions`, as `CodeRangeSlot::mid`.
+    mid: AtomicUsize,
+}
+
+impl RegionRanges {
+    const fn new() -> Self {
+        Self {
+            slots: [const {
+                RegionRangeSlot {
+                    regions: UnsafeCell::new(Vec::new()),
+                    mid: AtomicUsize::new(0),
+                }
+            }; super::ERTS_NUM_CODE_IX],
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    fn staging_ix(&self) -> usize {
+        (self.active.load(Ordering::Relaxed) + 1) % super::ERTS_NUM_CODE_IX
+    }
+
+    /// The published array. The borrow must end before a thread-progress point.
+    #[inline(always)]
+    pub(crate) fn active(&self) -> &RegionRangeSlot {
+        &self.slots[self.active.load(Ordering::Relaxed)]
+    }
+
+    /// The staging array, written by the holder of the code modification permission alone.
+    fn with_staging<R>(&self, write: impl FnOnce(&mut Vec<RegionRange>) -> R) -> R {
+        // SAFETY: the code modification permission makes the caller the only writer, and no
+        // reader uses the staging slot (see `RegionRanges`).
+        write(unsafe { &mut *self.slots[self.staging_ix()].regions.get() })
+    }
+
+    /// Frees the staging array of its last active generation and starts the next one.
+    // Shaped as erts/emulator/beam/beam_ranges.c:118-134 (erts_start_staging_ranges), OTP-29.1.1.
+    pub(crate) fn start_staging(&self) {
+        self.with_staging(Vec::clear);
+    }
+
+    /// Adds a tier-2 region to the staging array, as `erts_update_ranges` a module.
+    pub(crate) fn push_staging(&self, range: RegionRange) {
+        self.with_staging(|regions| regions.push(range));
+    }
+
+    /// Copies the live ranges of the active array, orders the staging array and sets its
+    /// initial search midpoint. The `end` words of the active array only change under the
+    /// permission this writer holds.
+    // Shaped as erts/emulator/beam/beam_ranges.c:137-180 (erts_end_staging_ranges), OTP-29.1.1.
+    pub(crate) fn end_staging(&self) {
+        let mid = self.with_staging(|regions| {
+            regions.extend(
+                self.active()
+                    .published()
+                    .iter()
+                    .filter(|r| r.start < r.end.load(Ordering::Relaxed))
+                    .map(|r| RegionRange {
+                        start: r.start,
+                        end: AtomicUsize::new(r.end.load(Ordering::Relaxed)),
+                        span: r.span,
+                    }),
+            );
+            regions.sort_unstable_by_key(|r| r.start);
+            regions.len() / 2
+        });
+        self.slots[self.staging_ix()]
+            .mid
+            .store(mid, Ordering::Relaxed);
+    }
+
+    /// Publishes the ended staging array.
+    // Shaped as erts/emulator/beam/code_ix.c (erts_commit_staging_code_ix), OTP-29.1.1.
+    pub(crate) fn commit(&self) {
+        self.active.store(self.staging_ix(), Ordering::Relaxed);
+    }
+}
+
+impl RegionRangeSlot {
+    /// Only `end` is written through the result, atomically.
+    #[inline]
+    fn published(&self) -> &[RegionRange] {
+        // SAFETY: an active array is only rewritten by a staging two commits later, after a
+        // code barrier that every reader of it passed.
+        unsafe { &*self.regions.get() }
+    }
+
+    /// Borrows the published tier-2 region ranges.
+    #[cfg(test)]
+    pub(crate) fn with_regions<R>(&self, read: impl FnOnce(&[RegionRange]) -> R) -> R {
+        read(self.published())
+    }
+
+    /// The published tier-2 region containing `pc`, searched as `find_range` searches the
+    /// modules.
+    // Shaped as erts/emulator/beam/beam_ranges.c:307-327 (find_range), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn find_region(&self, pc: usize) -> Option<&RegionRange> {
+        let regions = self.published();
+        let (mut low, mut high) = (0, regions.len());
+        let mut mid = self.mid.load(Ordering::Relaxed);
+        while low < high {
+            let range = &regions[mid];
+            if pc < range.start {
+                high = mid;
+            } else if pc >= range.end.load(Ordering::Relaxed) {
+                low = mid + 1;
+            } else {
+                self.mid.store(mid, Ordering::Relaxed);
+                return Some(range);
+            }
+            mid = low + (high - low) / 2;
+        }
+        None
+    }
+
+    /// Ends the range of an unlinked or purged tier-2 region at its start, as
+    /// `erts_remove_from_ranges` ends a purged module's. The caller holds the code modification
+    /// permission, so no region staging copies the active ranges meanwhile.
+    // Shaped as erts/emulator/beam/beam_ranges.c:221-227 (erts_remove_from_ranges), OTP-29.1.1.
+    pub(crate) fn retire_region(&self, start: usize) {
+        let regions = self.published();
+        let at = regions
+            .binary_search_by_key(&start, |r| r.start)
+            .expect("range of a published region");
+        regions[at].end.store(start, Ordering::Relaxed);
     }
 }
 
@@ -712,7 +896,6 @@ pub(crate) fn check_is_nifable(hdr: usize, func_ix: usize) -> bool {
 
 /// `hdr->coverage_mode`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (coverage_mode), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
 pub(crate) fn code_header_coverage_mode(hdr: usize) -> u64 {
     // SAFETY: `hdr` is the start of a registered module range, as for `code_header_functions`.
     unsafe { (*(hdr as *const BeamCodeHeader)).coverage_mode }
@@ -794,19 +977,25 @@ pub(crate) fn code_header_literal_area(hdr: usize) -> usize {
     unsafe { (*(hdr as *const BeamCodeHeader)).literal_area as usize }
 }
 
-/// `(lit->end - lit->start) * sizeof(Eterm)` of `hdr->literal_area`, 0 without one.
-// Port of erts/emulator/beam/break.c (code_size), OTP-29.1.1.
-pub(crate) fn code_header_literal_area_bytes(hdr: usize) -> usize {
+/// `[hdr->literal_area->start, hdr->literal_area->end)` as byte addresses, or `(0, 0)`.
+// Port of erts/emulator/beam/global.h (ErtsLiteralArea), OTP-29.1.1.
+pub(crate) fn code_header_literal_area_range(hdr: usize) -> (usize, usize) {
     // SAFETY: as for [`code_header_functions`]; a non-null `literal_area` is the module's
     // initialized `ErtsLiteralArea`, owned by the header until purge.
     unsafe {
         let area = (*(hdr as *const BeamCodeHeader)).literal_area;
         if area.is_null() {
-            return 0;
+            return (0, 0);
         }
-        let (start, end) = (*area).range();
-        end - start
+        (*area).range()
     }
+}
+
+/// `(lit->end - lit->start) * sizeof(Eterm)` of `hdr->literal_area`, 0 without one.
+// Port of erts/emulator/beam/break.c (code_size), OTP-29.1.1.
+pub(crate) fn code_header_literal_area_bytes(hdr: usize) -> usize {
+    let (start, end) = code_header_literal_area_range(hdr);
+    end - start
 }
 
 /// `hdr->attr_ptr[0..attr_size]` with `hdr->attr_size_on_heap`,

@@ -39,6 +39,11 @@ pub enum ErtsProcSysTaskType {
     PrioSig,
     /// `erts_internal:request_system_task/3,4` `system_task_test` (erts `ERTS_PSTT_TEST`).
     SystemTaskTest,
+    /// Beyond erts: the resume scan of unlinked tier-2 regions, on the code purger.
+    Tier2ResumeScan,
+    /// Beyond erts: a process the resume scan asked moves its own `c_p->i` out of the unlinked
+    /// tier-2 regions (as `ERTS_PSTT_CPC` checks the process's own code).
+    Tier2ResumeCheck,
 }
 
 /// `MAX_BIT`, `HIGH_BIT`, `NORMAL_BIT`, `LOW_BIT`: bit `1 << prio` of a `qmask`.

@@ -109,12 +109,11 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
         // SAFETY: the generated scheduler holds MAIN for this live process. The event needs
         // only its current PC and immutable common.id.
         let (i, id) = unsafe { ((*c_p).i.addr(), (*c_p.cast::<crate::Process>()).id()) };
+        // Both are `c_p->i` values (`start_time_i` as the slice began), so either can be a
+        // region resume point.
+        let pcs = [start_time_i, i].map(crate::beam_ranges::erts_tier2_code_pc);
         if let Some(pid) = crate::Pid::from_term(id) {
-            crate::natives::erts_debug::monitor_long_schedule_proc(
-                pid,
-                elapsed as u64,
-                [start_time_i, i],
-            );
+            crate::natives::erts_debug::monitor_long_schedule_proc(pid, elapsed as u64, pcs);
         }
     }
 }

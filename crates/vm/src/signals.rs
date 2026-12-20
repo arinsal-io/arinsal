@@ -528,6 +528,23 @@ fn run_request(
     if matches!(pending.ty(), ErtsProcSysTaskType::FreeEtsFixation) {
         return raw::execute_free_fixation(c_p, pending.arg(0).word() as usize);
     }
+    // Beyond erts: the tier-2 resume scan goes on a reduction budget at a time, queued again
+    // as `ERTS_PSTT_PRIO_SIG` is until its work is done.
+    if matches!(pending.ty(), ErtsProcSysTaskType::Tier2ResumeScan) {
+        let (reds, over) = crate::beamasm_integration::tier2::tier2_resume_scan(p, esdp, in_reds);
+        if !over {
+            let queued = p
+                .proc_ptr()
+                .schedule_process_sys_task(priority, pending, crate::psflg::EXITING)
+                .is_ok();
+            debug_assert!(queued, "the code purger never exits");
+        }
+        return reds;
+    }
+    if matches!(pending.ty(), ErtsProcSysTaskType::Tier2ResumeCheck) {
+        crate::beamasm_integration::tier2::tier2_resume_check(p, esdp);
+        return 1;
+    }
     // Port of erts/emulator/beam/erl_process.c:10829-10833 and 10878-10895 (execute_sys_tasks,
     // F_DISABLE_GC with ERTS_PSTT_GC_MAJOR/MINOR/CLA), OTP-29.1.1: the task waits (reply
     // included) in the delayed queue until `erts_set_gc_state(1)` moves it back.
@@ -800,6 +817,10 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
                 arinsal_term::atoms::TRUE
             }
             ErtsProcSysTaskType::CopyLiteralArea => arinsal_term::atoms::OK,
+            ErtsProcSysTaskType::Tier2ResumeCheck => {
+                crate::beamasm_integration::tier2::tier2_resume_checked(esdp);
+                arinsal_term::atoms::FALSE
+            }
             _ => arinsal_term::atoms::FALSE,
         };
         reds -= notify_sys_task_executed(c_p, esdp, pending, Term::atom(result));

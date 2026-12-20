@@ -16,7 +16,8 @@ use super::beam_asm::register::{
     RET,
 };
 use super::beam_asm::{
-    ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
+    BeamAssembler, ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_x_ref_at, process,
+    process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
@@ -26,11 +27,13 @@ use super::rt::{
 };
 use crate::common::beam_asm_h::ErtsCodeInfo;
 use crate::common::beam_asm_h::{BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_ASM_NFUNC_SIZE};
+use crate::common::tier2::LightBifLabels;
 use arinsal_term::{EXPORT_MFA_OFFSET, ExportEntry};
 
 /// `offsetof(Export, is_bif_traced)`.
 // Port of erts/emulator/beam/export.h:57-58 (Export.is_bif_traced), OTP-29.1.1.
-const EXPORT_IS_BIF_TRACED: i32 = core::mem::offset_of!(ExportEntry, is_bif_traced) as i32;
+pub(super) const EXPORT_IS_BIF_TRACED: i32 =
+    core::mem::offset_of!(ExportEntry, is_bif_traced) as i32;
 /// `offsetof(Export, info.mfa)`.
 const EXPORT_MFA: i32 = EXPORT_MFA_OFFSET as i32;
 /// `offsetof(Export, info.mfa.arity)`.
@@ -47,7 +50,7 @@ const NATIVE_FUNC_MFA_FROM_CALL: i32 =
 /// `offsetof(ErtsNativeFunc, trampoline.dfunc) - offsetof(...call_bif_nif)`.
 const NATIVE_FUNC_DFUNC_FROM_CALL: i32 = BEAM_ASM_NFUNC_SIZE as i32;
 /// `F_FORCE_GC | F_DISABLE_GC` of `c_p->flags`.
-const F_FORCE_OR_DISABLE_GC: i64 = arinsal_term::pflags::F_FORCE_GC
+pub(super) const F_FORCE_OR_DISABLE_GC: i64 = arinsal_term::pflags::F_FORCE_GC
     .union(arinsal_term::pflags::F_DISABLE_GC)
     .bits() as i64;
 
@@ -456,12 +459,32 @@ impl BeamGlobalAssembler {
     // OTP-29.1.1. Release build: no `debug_call_light_bif`, no `ERTS_CCONV_DEBUG`
     // trampoline, no `ERTS_MSACC_EXTENDED_STATES`.
     pub(crate) fn emit_call_light_bif_shared(&mut self) {
+        let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
+        let raise_exception = self.label(GlobalLabels::RaiseExceptionShared);
+        let paths = self.asm.new_call_light_bif_labels();
+        self.asm.emit_call_light_bif_head(paths);
+        self.asm
+            .emit_call_light_bif_tail(paths, context_switch, raise_exception);
+    }
+}
+
+const LIGHT_BIF_UPDATE: Update = Update::REDUCTIONS.union(Update::STACK).union(Update::HEAP);
+
+impl BeamAssembler {
+    pub(super) fn new_call_light_bif_labels(&mut self) -> LightBifLabels {
+        LightBifLabels {
+            trace: self.new_label(),
+            yield_bif: self.new_label(),
+            check_return: self.new_label(),
+            non_value: self.new_label(),
+            gc_after_bif: self.new_label(),
+        }
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:420-554, OTP-29.1.1.
+    pub(super) fn emit_call_light_bif_head(&mut self, paths: LightBifLabels) {
         let (entry_mem, export_mem, mbuf_mem) = (tmp_mem_q(0), tmp_mem_q(1), tmp_mem_q(2));
-        let context_switch_simplified = self.label(GlobalLabels::ContextSwitchSimplified);
-        let raise_exception_shared = self.label(GlobalLabels::RaiseExceptionShared);
-        let a = &mut self.asm;
-        let trace = a.new_label();
-        let r#yield = a.new_label();
+        let a = self;
 
         a.emit_enter_frame();
 
@@ -471,46 +494,53 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.mov_mr(mbuf_mem, ARG1));
 
         a.emit(|e| e.cmp_mi(dword_ptr(ARG4, EXPORT_IS_BIF_TRACED), 0));
-        a.jcc(CondCode::NE, trace);
+        a.jcc(CondCode::NE, paths.trace);
         a.emit(|e| e.cmp_ri(ACTIVE_CODE_IX, i64::from(ERTS_SAVE_CALLS_CODE_IX)));
-        a.jcc(CondCode::E, trace);
+        a.jcc(CondCode::E, paths.trace);
 
         a.emit(|e| e.dec_r(FCALLS));
-        a.jcc(CondCode::LE, r#yield);
+        a.jcc(CondCode::LE, paths.yield_bif);
 
         {
-            let check_bif_return = a.new_label();
-            let gc_after_bif_call = a.new_label();
-            let spec = Update::REDUCTIONS.union(Update::STACK).union(Update::HEAP);
-
-            a.emit_enter_runtime(spec);
+            a.emit_enter_runtime(LIGHT_BIF_UPDATE);
             a.emit(|e| e.mov_rr(ARG1, C_P));
             a.load_x_reg_array(ARG2);
             a.emit(|e| e.mov_rr(ARG4, RET));
             a.dynamic_runtime_call(ARG4);
-            a.emit_leave_runtime(spec.union(Update::CODE_INDEX));
+            a.emit_leave_runtime(LIGHT_BIF_UPDATE.union(Update::CODE_INDEX));
 
             a.emit(|e| e.test_mi(process_ref(process::FLAGS, 4), F_FORCE_OR_DISABLE_GC));
-            a.jcc(CondCode::NE, gc_after_bif_call);
+            a.jcc(CondCode::NE, paths.gc_after_bif);
             a.emit(|e| e.mov_rm(ARG1, process_ref(process::BIN_VHEAP_SZ, 8)));
             a.emit(|e| e.cmp_mr(process_ref(process::OFF_HEAP_OVERHEAD, 8), ARG1));
-            a.jcc(CondCode::A, gc_after_bif_call);
+            a.jcc(CondCode::A, paths.gc_after_bif);
             a.emit(|e| e.mov_rm(ARG2, process_ref(process::MBUF_SZ, 8)));
             a.emit(|e| e.lea(ARG1, Mem::base_index(HTOP, ARG2, 0, 3, 8)));
             a.emit(|e| e.cmp_rr(E, ARG1));
-            a.jcc(CondCode::L, gc_after_bif_call);
+            a.jcc(CondCode::L, paths.gc_after_bif);
+        }
+    }
 
-            a.bind(check_bif_return);
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:558-671, OTP-29.1.1.
+    pub(super) fn emit_call_light_bif_tail(
+        &mut self,
+        paths: LightBifLabels,
+        context_switch_simplified: Label,
+        raise_exception_shared: Label,
+    ) {
+        let (entry_mem, export_mem, mbuf_mem) = (tmp_mem_q(0), tmp_mem_q(1), tmp_mem_q(2));
+        let a = self;
+        {
+            a.bind(paths.check_return);
             {
-                let trap = a.new_label();
                 let error = a.new_label();
                 a.emit_test_the_non_value(RET);
-                a.short_jcc(CondCode::E, trap);
-                a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
+                a.short_jcc(CondCode::E, paths.non_value);
+                a.emit_light_bif_result();
                 a.emit_leave_frame();
                 a.emit(|e| e.ret());
 
-                a.bind(trap);
+                a.bind(paths.non_value);
                 a.emit(|e| {
                     e.cmp_mi(
                         process_ref(process::FREASON, 8),
@@ -533,31 +563,36 @@ impl BeamGlobalAssembler {
                 a.jmp(raise_exception_shared);
             }
 
-            a.bind(gc_after_bif_call);
+            a.bind(paths.gc_after_bif);
             a.emit(|e| e.mov_rm(ARG2, mbuf_mem));
             a.emit(|e| e.mov_rm(ARG5, export_mem));
             a.emit(|e| e.movzx_rm(ARG5D, byte_ptr(ARG5, EXPORT_MFA_ARITY)));
-            a.emit_enter_runtime(spec);
+            a.emit_enter_runtime(LIGHT_BIF_UPDATE);
             a.emit(|e| e.mov_rr(ARG1, C_P));
             a.emit(|e| e.mov_rr(ARG3, RET));
             a.load_x_reg_array(ARG4);
             a.runtime_call(addr(erts_gc_after_bif_call_lhf as *const ()));
-            a.emit_leave_runtime(spec);
-            a.jmp(check_bif_return);
+            a.emit_leave_runtime(LIGHT_BIF_UPDATE);
+            a.jmp(paths.check_return);
         }
 
-        a.bind(trace);
+        a.bind(paths.trace);
         a.emit_leave_frame();
         let destination = a.emit_setup_dispatchable_call_active(ARG4);
         a.emit(|e| e.jmp_m(destination));
 
-        a.bind(r#yield);
+        a.bind(paths.yield_bif);
         a.emit(|e| e.movzx_rm(ARG2D, byte_ptr(ARG4, EXPORT_MFA_ARITY)));
         a.emit(|e| e.lea(ARG4, qword_ptr(ARG4, EXPORT_MFA)));
         a.emit(|e| e.mov_mr(process_ref(process::ARITY, 1), ARG2.r8()));
         a.emit(|e| e.mov_mr(process_ref(process::CURRENT, 8), ARG4));
         a.emit_unwind_frame();
         a.jmp(context_switch_simplified);
+    }
+
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:567, OTP-29.1.1.
+    pub(super) fn emit_light_bif_result(&mut self) {
+        self.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
     }
 }
 

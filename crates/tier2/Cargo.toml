@@ -1,0 +1,30 @@
+[package]
+name = "arinsal_tier2"
+description = "The optimizing JIT tier: function image, IR passes, region code generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arinsal_beam.workspace = true
+arinsal_beamasm = { path = "../beamasm" }
+arinsal_beamjit = { path = "../beamjit" }
+arinsal_beamops = { path = "../beamops" }
+arinsal_opt_ir.workspace = true
+arinsal_spec.workspace = true
+arinsal_term.workspace = true
+arinsal_thr_progress.workspace = true
+arinsal_tier2_rt.workspace = true
+smallvec = "1.15.1"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+arinsal_x64 = { path = "../x64" }
+
+[dev-dependencies]
+arinsal_test_child.workspace = true
+arinsal_vm.workspace = true
+similar-asserts = "2"

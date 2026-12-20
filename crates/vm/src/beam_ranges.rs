@@ -132,6 +132,91 @@ impl Range {
     }
 }
 
+/// Beyond erts: an open staging of the tier-2 region ranges ([`hdr::RegionRanges`]). The caller
+/// holds the code modification permission until the commit; dropping it without
+/// [`RegionStaging::end`] leaves the published ranges as they are.
+pub(crate) struct RegionStaging {
+    /// The open stage can only be written by the thread that started it.
+    _owner: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// A region staging after [`RegionStaging::end`], published by [`EndedRegionStaging::commit`]
+/// after a code barrier (or with thread progress blocked).
+#[must_use = "an ended region staging is published by `commit`"]
+pub(crate) struct EndedRegionStaging(());
+
+/// Beyond erts: starts staging the tier-2 region ranges, as `erts_start_staging_ranges` the
+/// module ranges.
+// Shaped as erts/emulator/beam/beam_ranges.c:118-134 (erts_start_staging_ranges), OTP-29.1.1.
+pub(crate) fn erts_tier2_start_staging_ranges() -> RegionStaging {
+    hdr::RANGES.regions.start_staging();
+    RegionStaging {
+        _owner: std::marker::PhantomData,
+    }
+}
+
+impl RegionStaging {
+    /// Publishes a tier-2 region's PC map with this staging, so its range becomes visible at
+    /// the commit, as a loaded module's does with `erts_update_ranges`.
+    pub(crate) fn add_region_range(&self, span: &arinsal_tier2_rt::RegionPcSpan) {
+        hdr::RANGES
+            .regions
+            .push_staging(hdr::RegionRange::new(span));
+    }
+
+    /// Adds the live ranges of the published array and orders the staged one.
+    // Shaped as erts/emulator/beam/beam_ranges.c:137-180 (erts_end_staging_ranges), OTP-29.1.1.
+    pub(crate) fn end(self) -> EndedRegionStaging {
+        hdr::RANGES.regions.end_staging();
+        EndedRegionStaging(())
+    }
+}
+
+impl EndedRegionStaging {
+    /// Makes the staged ranges the published ones.
+    // Shaped as erts/emulator/beam/code_ix.c (erts_commit_staging_code_ix), OTP-29.1.1.
+    pub(crate) fn commit(self) {
+        hdr::RANGES.regions.commit();
+    }
+}
+
+/// Beyond erts: maps a tier-2 region PC to the baseline PC it stands for in the owning module
+/// instance, or `None` when `pc` is in no published region. Lock-free, as `find_range`.
+#[inline]
+pub(crate) fn erts_tier2_resolve_pc(pc: usize) -> Option<usize> {
+    hdr::RANGES
+        .regions
+        .active()
+        .find_region(pc)
+        .map(|range| range.span().lookup(pc))
+}
+
+/// `c_p->i` as erts has it, always module code: a process scheduled out at a region's resume
+/// point has there the baseline continuation the point stands for (erts' `dispatch_return`
+/// pops it into `c_p->i`), and a region position stored by a fragment the region calls (the
+/// garbage collection's return address) stands for the baseline instruction it was emitted
+/// for. Every other address is itself. The readers of `c_p->i` go through this, so no region
+/// PC reaches `erts_lookup_function_info`, as none reaches the saved stack traces (a region
+/// raises at the baseline PC of the instruction).
+#[inline]
+pub(crate) fn erts_tier2_code_pc(pc: usize) -> usize {
+    hdr::RANGES
+        .regions
+        .active()
+        .find_region(pc)
+        .map_or(pc, |range| {
+            let span = range.span();
+            span.resume_target(pc).unwrap_or_else(|| span.lookup(pc))
+        })
+}
+
+/// Beyond erts: unpublishes the tier-2 region starting at `start`, as `erts_remove_from_ranges`
+/// a purged module. The caller holds the code modification permission and frees the region's
+/// memory only after a thread-progress round.
+pub(crate) fn erts_tier2_remove_from_ranges(start: usize) {
+    hdr::RANGES.regions.active().retire_region(start);
+}
+
 /// `erts_lookup_function_info(fi, pc, full_info)`: the function containing `pc` in the active
 /// code index, with its source location when `full_info`.
 // Port of erts/emulator/beam/beam_ranges.c:245-289, OTP-29.1.1.
@@ -194,6 +279,16 @@ pub(crate) fn erts_set_current_function(
         loc: LINE_INVALID_LOCATION,
         fname_ptr: MaybeUninit::uninit(),
     })
+}
+
+/// Beyond erts: the code header and function index of the function containing `pc` in the
+/// active code index, as `erts_lookup_function_info` finds them, for the optimizing tier's
+/// samples. The caller keeps the code alive (old-code lock of the active index).
+pub(crate) fn erts_lookup_code_index(pc: usize) -> Option<(usize, usize)> {
+    let rp = hdr::RANGES.active().find_range(pc)?;
+    let code_hdr = rp.start;
+    let (_, index) = hdr::lookup_function(code_hdr, pc)?;
+    Some((code_hdr, index))
 }
 
 /// `erts_find_function_from_pc(pc)`: `{module, function, arity}` of the function containing
@@ -450,5 +545,136 @@ mod tests {
             erts_find_next_code_for_line(base, 20, &mut start),
             Some(0x1150)
         );
+    }
+
+    #[test]
+    fn tier2_region_pc_resolves_through_beam_ranges_and_retires() {
+        crate::boot::test_init_atoms();
+        erts_code_ix_init();
+        crate::erl_fun::erts_init_fun_table();
+        crate::export::init_export_table();
+        arinsal_term::erts_record_init_table();
+        crate::module::init_module_table();
+        crate::beam_catches::beam_catches_init();
+        erts_init_ranges();
+        crate::trace::init_tracer_nif();
+
+        // Build a synthetic module image whose function and line addresses lie inside
+        // `[base, base + 0x2000)` so `RANGES.active().find_range(baseline_pc)` finds it.
+        use arinsal_beamasm::common::beam_code::BeamCodeHeader;
+        let layout = CodeHeaderLayout {
+            num_functions: 2,
+            num_lines: 3,
+            num_names: 1,
+        };
+        let mut words = vec![0u64; layout.total() / 8];
+        let base = words.as_ptr() as usize;
+        let head = BeamCodeHeader {
+            num_functions: 2,
+            line_table: base + layout.line_tab(),
+            ..Default::default()
+        };
+        for (i, v) in head.head_words().into_iter().enumerate() {
+            words[i] = v;
+        }
+        let f_off = std::mem::offset_of!(BeamCodeHeader, functions);
+        for (i, rel) in [0x1000usize, 0x1100, 0x1200].into_iter().enumerate() {
+            words[(f_off + i * 8) / 8] = (base + rel) as u64;
+        }
+        let lt = layout.line_tab();
+        words[lt / 8] = (base + layout.fnames()) as u64;
+        words[(lt + 8) / 8] = 4;
+        words[(lt + 16) / 8] = (base + layout.locs()) as u64;
+        let items = base + layout.items();
+        for (i, first) in [0usize, 2, 3].into_iter().enumerate() {
+            words[(layout.func_tab() + i * 8) / 8] = (items + first * 8) as u64;
+        }
+        for (i, rel) in [0x1050usize, 0x1080, 0x1150, 0x1200]
+            .into_iter()
+            .enumerate()
+        {
+            words[(layout.items() + i * 8) / 8] = (base + rel) as u64;
+        }
+        for (i, loc) in [10u32, 11, 20].into_iter().enumerate() {
+            let at = layout.locs() + i * 4;
+            let (hi, lo) = (at / 8, (at % 8) * 8);
+            words[hi] |= u64::from(loc) << lo;
+        }
+
+        erts_start_staging_code_ix(0).end().commit();
+        let region_start = 0x7000_0000usize;
+        let span = arinsal_tier2_rt::RegionPcSpan {
+            start: region_start,
+            end: region_start + 0x80,
+            code_hdr: base,
+            baseline_entry: base + 0x1050,
+            entries: vec![
+                arinsal_tier2_rt::PcMapEntry {
+                    region_offset: 0x10,
+                    baseline_offset: 0x1060,
+                },
+                arinsal_tier2_rt::PcMapEntry {
+                    region_offset: 0x30,
+                    baseline_offset: 0x1090,
+                },
+                arinsal_tier2_rt::PcMapEntry {
+                    region_offset: 0x50,
+                    baseline_offset: 0x1160,
+                },
+            ]
+            .into_boxed_slice(),
+            resume_points: Box::new([]),
+        };
+        let staging = erts_start_staging_code_ix(1);
+        staging.add_code_range(Range::new(base, base + 0x1200));
+        staging.end().commit();
+        let modules = hdr::RANGES.size();
+        let regions = erts_tier2_start_staging_ranges();
+        regions.add_region_range(&span);
+        // Staged, not yet committed: no reader sees the region.
+        assert!(erts_tier2_resolve_pc(region_start + 0x14).is_none());
+        regions.end().commit();
+        // The region publication leaves the module range arrays as they were.
+        similar_asserts::assert_eq!(hdr::RANGES.size(), modules);
+
+        // A region PC is mapped to the baseline instruction it stands for before any lookup:
+        // the lookup itself, as erts', finds module code only.
+        let mfa_off = std::mem::offset_of!(arinsal_term::ErtsCodeInfo, mfa);
+        let lookup = |pc: usize| {
+            let mut fi = MaybeUninit::uninit();
+            let res = erts_lookup_function_info(&mut fi, pc, true);
+            res.present()
+                .then(|| (res.mfa as usize - mfa_off - base, loc_line(res.loc())))
+        };
+        similar_asserts::assert_eq!(lookup(region_start + 0x14), None);
+        similar_asserts::assert_eq!(
+            erts_tier2_resolve_pc(region_start + 0x14),
+            Some(base + 0x1060)
+        );
+        similar_asserts::assert_eq!(
+            lookup(erts_tier2_code_pc(region_start + 0x14)),
+            Some((0x1000, 10))
+        );
+        similar_asserts::assert_eq!(
+            lookup(erts_tier2_code_pc(region_start + 0x38)),
+            Some((0x1000, 11))
+        );
+        similar_asserts::assert_eq!(
+            lookup(erts_tier2_code_pc(region_start + 0x58)),
+            Some((0x1100, 20))
+        );
+        similar_asserts::assert_eq!(erts_tier2_code_pc(base + 0x1060), base + 0x1060);
+
+        // Once unpublished, readers never see the range; the next region staging drops it.
+        erts_tier2_remove_from_ranges(region_start);
+        assert!(erts_tier2_resolve_pc(region_start + 0x14).is_none());
+        similar_asserts::assert_eq!(erts_tier2_code_pc(region_start + 0x14), region_start + 0x14);
+        erts_tier2_start_staging_ranges().end().commit();
+        hdr::RANGES
+            .regions
+            .active()
+            .with_regions(|regions| assert!(regions.is_empty()));
+        drop(span);
+        drop(words);
     }
 }

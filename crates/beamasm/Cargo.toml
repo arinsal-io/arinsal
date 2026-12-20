@@ -25,6 +25,7 @@ arinsal_erts_process = { path = "../erts_process" }
 arinsal_test_child = { workspace = true, optional = true }
 
 [dev-dependencies]
+arinsal_asmjit = { path = "../asmjit" }
 arinsal_beamops = { path = "../beamops", features = ["test-support"] }
 arinsal_test_child.workspace = true
 similar-asserts = "2"

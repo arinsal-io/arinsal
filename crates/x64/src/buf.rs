@@ -433,6 +433,8 @@ pub struct CodeBuffer {
     relocations: Vec<Relocation>,
     /// `_address_table_entries`: distinct external `call`/`jmp` targets.
     address_table: Vec<u64>,
+    /// The first failure [`Self::handle_error`] reported, retained for every [`Self::finish`].
+    error: Option<BufferError>,
 }
 
 impl Default for CodeBuffer {
@@ -450,6 +452,7 @@ impl Default for CodeBuffer {
             unresolved_fixups: 0,
             relocations: Vec::new(),
             address_table: Vec::new(),
+            error: None,
         }
     }
 }
@@ -881,8 +884,10 @@ impl CodeBuffer {
 
     /// The error handler erts installs on its code holder (`code.set_error_handler(this)`):
     /// asmjit's `report_error` hands every assembler or label error to it, and emission goes
-    /// on. The failure is written into the logged text as a comment, and only a debug build
-    /// stops on it (`ASSERT`).
+    /// on. The failure is written into the logged text as a comment, a debug build stops on it
+    /// (`ASSERT`), and the first one is kept for [`Self::finish`], which fails with it as
+    /// `codegen` fails when `flatten` does (`ERTS_ASSERT(!err)` for module code; a tier-2 region
+    /// is rejected).
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:151-160 (BeamAssemblerCommon::
     // handleError) and erts/emulator/asmjit/core/emitter.cpp:124-136 (BaseEmitter::
     // _report_error), OTP-29.1.1.
@@ -891,6 +896,7 @@ impl CodeBuffer {
     fn handle_error(&mut self, error: BufferError) {
         self.comment(&error.to_string());
         debug_assert!(false, "Failed to encode instruction: {error}");
+        self.error.get_or_insert(error);
     }
 
     /// Attach the CodeHolder's logger to its emitter.
@@ -1397,6 +1403,9 @@ impl CodeBuffer {
     // Port of erts/emulator/asmjit/core/codeholder.cpp:826 (resolve_cross_section_fixups),
     // OTP-29.1.1.
     pub fn finish(&mut self) -> Result<FinalizedCode, BufferError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         let data_offset = self
             .code
             .len()

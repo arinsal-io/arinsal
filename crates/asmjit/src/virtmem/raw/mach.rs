@@ -39,6 +39,7 @@ fn has_hardened_runtime() -> bool {
         // SAFETY: sysconf has no pointer arguments and SC_PAGESIZE is always available on macOS.
         let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         flag = match map_memory(
+            core::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
             libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -69,12 +70,14 @@ fn has_mapjit_support() -> bool {
 // Port of erts/emulator/asmjit/core/virtmem.cpp (alloc_dual_mapping_using_mach_vm_remap).
 pub(super) fn alloc_dual_mapping_using_mach_vm_remap(
     size: usize,
+    rx_hint: *mut u8,
 ) -> Result<DualMapping, ExecError> {
     const VM_FLAGS_ANYWHERE: i32 = 1;
     const VM_FLAGS_RANDOM_ADDR: i32 = 8;
     const VM_INHERIT_DEFAULT: u32 = 1;
 
     let rx = map_memory(
+        rx_hint,
         size,
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_PRIVATE | libc::MAP_ANON,

@@ -36,6 +36,9 @@ members = [
     "crates/args",
     "crates/erts_etc",
     "crates/erts_process",
+    "crates/opt_ir",
+    "crates/tier2",
+    "crates/tier2_rt",
 ]
 
 [workspace.package]
@@ -71,6 +74,9 @@ arinsal_vm = { path = "crates/vm" }
 arinsal_thr_progress = { path = "crates/thr_progress" }
 arinsal_args = { path = "crates/args" }
 arinsal_pterm = { path = "crates/pterm" }
+arinsal_opt_ir = { path = "crates/opt_ir" }
+arinsal_tier2 = { path = "crates/tier2" }
+arinsal_tier2_rt = { path = "crates/tier2_rt" }
 
 num-bigint = "0.4"
 num-traits = "0.2"

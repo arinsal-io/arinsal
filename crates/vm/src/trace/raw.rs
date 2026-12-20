@@ -224,7 +224,7 @@ pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
     // SAFETY: the scheduled process holds MAIN for the instruction pointer, current MFA,
     // NIF trap-wrapper slot and heap allocator fields used here.
     unsafe {
-        let i = (*p).heap.abi.i.addr();
+        let i = crate::beam_ranges::erts_tier2_code_pc((*p).heap.abi.i.addr());
         let mut current = (*p).heap.abi.current;
         if current.is_null()
             && let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(i)
