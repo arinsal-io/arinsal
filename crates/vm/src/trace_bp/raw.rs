@@ -192,8 +192,14 @@ pub(super) fn insert_session(
     ci: usize,
     instance: Option<&ModuleInstance>,
     session: SessionPointer,
-    orig_instr: usize,
 ) -> &'static GenericBp {
+    // `instr_word[2]` of the code after `ci`: in an export's trampoline, the address global
+    // tracing continues with, which `set_export_trace_breakpoint` stored before this. Local
+    // breakpoints never read it.
+    let code = ci + std::mem::size_of::<ErtsCodeInfo>();
+    let mut instr_word = [0u8; std::mem::size_of::<usize>()];
+    crate::beamasm_integration::read_code(code + 2 * instr_word.len(), &mut instr_word);
+    let orig_instr = usize::from_ne_bytes(instr_word);
     let g = Box::into_raw(Box::new(GenericBp {
         session,
         orig_instr: AtomicUsize::new(orig_instr),
@@ -221,25 +227,16 @@ pub(super) fn insert_session(
 /// Link the prepared additional session first, once every scheduler can see its data.
 // Port of erts/emulator/beam/beam_bp.c:565-580 (erts_install_additional_session_bp),
 // OTP-29.1.1.
-pub(super) fn install_additional_session(
-    ci: usize,
-    instance: Option<&ModuleInstance>,
-    orig_instr: Option<usize>,
-) {
+pub(super) fn install_additional_session(ci: usize, instance: Option<&ModuleInstance>) {
     let Some(first) = head(ci) else {
         return;
     };
     let to_insert = first.to_insert.load(Ordering::Acquire);
-    if let Some(g) = deref(to_insert) {
-        if let Some(orig_instr) = orig_instr {
-            g.orig_instr.store(orig_instr, Ordering::Relaxed);
-        }
+    if !to_insert.is_null() {
         set_head(ci, instance, to_insert as usize);
         first
             .to_insert
             .store(std::ptr::null_mut(), Ordering::Release);
-    } else if let Some(orig_instr) = orig_instr {
-        first.orig_instr.store(orig_instr, Ordering::Relaxed);
     }
 }
 
