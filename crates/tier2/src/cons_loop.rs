@@ -108,7 +108,7 @@ impl ConsLoop {
             return Err(NotConsLoop::BaseAllocates);
         }
         if let Some(head) = func.self_loop_head {
-            let carried = |r| func.block(head).phis.iter().any(|p| p.reg == r);
+            let carried = |r| func.block(head).phis.iter().any(|p| p.reg == Some(r));
             if !(0..func.arity).all(carried) {
                 return Err(NotConsLoop::LoopHead);
             }
@@ -205,7 +205,7 @@ impl ConsLoop {
         });
         blk.term = Terminator::Jump(head);
         for phi in &mut func.blocks[head.index()].phis {
-            let r = phi.reg;
+            let r = phi.reg.expect("argument phi");
             phi.inputs.push((call_block, args[usize::from(r)]));
         }
         func.cons_loop = Some(ConsLoopFrames { return_pc });
@@ -249,7 +249,7 @@ fn enter_through_preheader(func: &mut FunctionIr) -> BlockId {
         renamed.push((v, q));
         phis.push(Phi {
             dst: q,
-            reg,
+            reg: Some(reg),
             inputs: smallvec![(func.entry, v)],
         });
     }
@@ -473,5 +473,12 @@ fn is_frame_or_heap_op(op: &IrOp) -> bool {
             | IrOp::Trim { .. }
             | IrOp::InitYRegs(_)
             | IrOp::TestHeap { .. }
+            | IrOp::BsStartMatch { .. }
+            | IrOp::BsGetInteger { .. }
+            | IrOp::BsGetBinary { .. }
+            | IrOp::BsGetBinaryAll { .. }
+            | IrOp::BsGetTail { .. }
+            | IrOp::BsGetFloat { .. }
+            | IrOp::BsCreateBin { .. }
     )
 }

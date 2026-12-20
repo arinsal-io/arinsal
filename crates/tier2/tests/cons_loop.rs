@@ -240,10 +240,15 @@ fn lev_row_body() {
     let cont = ir.reexec(found.cont);
     assert_eq!(cont.frame_size, 1);
     assert_eq!(cont.regs[1], (arinsal_opt_ir::Y0, found.head));
-    // The tail-recursive row is the self loop.
+    // The tail-recursive row is the self loop; the bit-syntax row's match may collect on the
+    // descent (`i_bs_start_match3` tests the heap with its `Live`).
     assert_eq!(
         detect(&build_named(&bytes, "row", 6)),
         Err(NotConsLoop::NoBodySelfCall)
+    );
+    assert_eq!(
+        detect(&build_named(&bytes, "row_bin", 5)),
+        Err(NotConsLoop::Descent)
     );
 }
 

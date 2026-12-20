@@ -2,7 +2,7 @@
 //!
 //! A worker module (compiled from source at run time, so the harness can load it again) has a
 //! loop over a list (`sum/2`), a body recursion that builds a list (`cat/2`, run as a loop
-//! whose returns schedule out in the region and resume there).
+//! whose returns schedule out in the region and resume there) and a binary scan (`scan/2`).
 //! On one scheduler (`+S 1`), a high-priority sampler that traces the worker's `running` and `procs`
 //! events from its spawn reads `process_info/2` at every schedule-out; the samples, the trace
 //! events and the results equal erl 29.1.1's. Then the worker is suspended at a schedule-out in its returns
@@ -25,7 +25,7 @@ const RESUME_SOURCE: &str = r#"
 
 w_source() -> "
 -module(tier2_resume_w).
--export([sum/2, cat/2]).
+-export([sum/2, cat/2, scan/2]).
 
 sum([], A) -> A;
 sum([H | T], A) -> sum(T, A + H).
@@ -33,13 +33,16 @@ sum([H | T], A) -> sum(T, A + H).
 cat([], L) -> L;
 cat([H | T], L) -> [H | cat(T, L)].
 
+scan(<<>>, N) -> N;
+scan(<<B, R/binary>>, N) when B > 100 -> scan(R, N + 1);
+scan(<<_, R/binary>>, N) -> scan(R, N).
 ".
 
 %% Loads the worker module again through the tier-2 load barrier: on Arinsal its three loops
 %% are requested as hot functions and the barrier returns those with a region once the compiler
 %% thread served them (erl: `none`).
 load_w() ->
-    tier2_sync:install(fun load_raw/0, [{?W, sum, 2}, {?W, cat, 2}]).
+    tier2_sync:install(fun load_raw/0, [{?W, sum, 2}, {?W, cat, 2}, {?W, scan, 2}]).
 
 load_raw() ->
     {ok, Toks, _} = erl_scan:string(w_source()),
@@ -76,8 +79,10 @@ info(W) ->
 %% Run with `+S 1`: the sampler, at high priority, reads the worker before it runs again.
 run(samples) ->
     load_w(),
+    Bin = list_to_binary([I rem 251 || I <- lists:seq(1, 300000)]),
     [{F, samples(F, Args)} || {F, Args} <- [{sum, [lists:seq(1, 300000), 0]},
-                                            {cat, [lists:seq(1, 40000), []]}]];
+                                            {cat, [lists:seq(1, 40000), []]},
+                                            {scan, [Bin, 0]}]];
 run({suspended, Action}) ->
     suspended(Action);
 run({parked, N}) ->
@@ -309,10 +314,10 @@ fn run_part(part: &str) -> (OwnedTerm, OwnedTerm) {
     )
 }
 
-/// The worker loops the load barrier returns with a region on Arinsal.
+/// The worker loops the load barrier returns with a region on Arinsal: all three.
 fn worker_regions() -> OwnedTerm {
     OwnedTerm::list(
-        ["sum", "cat"]
+        ["sum", "cat", "scan"]
             .into_iter()
             .map(|f| {
                 OwnedTerm::Tuple(vec![

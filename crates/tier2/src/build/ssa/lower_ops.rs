@@ -11,6 +11,7 @@ use crate::facts::{
 };
 use arinsal_opt_ir::{
     ArithOp, BlockId, Const, IrOp, PureBifOp, ReexecKind, Terminator, TestOp, TypeFact, ValueId,
+    ValueKind,
 };
 use smallvec::SmallVec;
 
@@ -52,7 +53,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::Arith {
                         op: *aop,
@@ -124,7 +125,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::MulAdd {
                         lhs: lv,
@@ -191,7 +192,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::UnaryArith {
                         op: *uop,
@@ -268,8 +269,8 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let qv = self.b.fresh_val(0, TypeFact::INTEGER);
-                let mv = self.b.fresh_val(0, TypeFact::INTEGER);
+                let qv = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
+                let mv = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let qop = IrOp::Arith {
                         op: ArithOp::IntDiv,
@@ -374,7 +375,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 let infallible = matches!(
                     bop,
                     PureBifOp::Min
@@ -436,7 +437,7 @@ impl SsaCtx<'_> {
                     .iter()
                     .map(|&s| self.b.read_src(state, s, *cur_b))
                     .collect::<Result<_, _>>()?;
-                let v = self.b.fresh_val(0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 // A BIF that returns a value may have built it in a heap fragment: the region
                 // re-executes from after it (an `AfterImpure` point), never runs it twice. One
                 // that fails has built nothing, so its fail edge keeps the point before it.
@@ -504,7 +505,7 @@ impl SsaCtx<'_> {
             // --- Impure instructions (establish AfterImpure ReexecPoint right after) ---
             DecodedOp::CallLocal { target, arity } => {
                 let args = collect_x_args(state, *arity)?;
-                let ret = self.b.fresh_val(0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -529,7 +530,7 @@ impl SsaCtx<'_> {
             }
             DecodedOp::CallExt { export, arity } => {
                 let args = collect_x_args(state, *arity)?;
-                let ret = self.b.fresh_val(0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -569,7 +570,7 @@ impl SsaCtx<'_> {
                 );
                 state.reexec = r_at;
                 let args = collect_x_args(state, *arity)?;
-                let ret = self.b.fresh_val(0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -601,7 +602,7 @@ impl SsaCtx<'_> {
                 let args = collect_x_args(state, *arity)?;
                 let (f_reg, f_ti) = fun_reg.unwrap_or((*arity, 0));
                 let fun_val = self.b.read_typed_reg(state, f_reg, f_ti, *cur_b)?;
-                let ret = self.b.fresh_val(0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -634,7 +635,7 @@ impl SsaCtx<'_> {
                     module,
                     function,
                 } = collect_apply_args(state, *arity, *fixed_arity, *has_module)?;
-                let ret = self.b.fresh_val(0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -660,7 +661,7 @@ impl SsaCtx<'_> {
             DecodedOp::Send => {
                 let dest = state.defined_reg(0)?;
                 let msg = state.defined_reg(1)?;
-                let ret = self.b.fresh_val(0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
                 self.b
                     .emit(*cur_b, Some(ret), IrOp::Send { dest, msg }, step.pc);
                 state.clear_x();

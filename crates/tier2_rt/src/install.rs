@@ -116,6 +116,8 @@ pub struct SnapshotRequest {
 pub struct TablesRequest {
     /// Every literal index of the module with its place in the module's literal area.
     pub literals: Vec<(i64, ModuleLiteral)>,
+    /// Optional `(site_offset_from_code_hdr, val_offs)` of the module's string table.
+    pub string_site: Option<(usize, usize)>,
     /// `(module_word, function_word, arity)` for each entry of `beam.imports`.
     pub imports_mfa: Vec<(u64, u64, u32)>,
     /// `(arity, index, uniq, old_uniq, old_index)` for each entry of `beam.lambdas`.
@@ -138,6 +140,8 @@ pub struct InstanceTables {
     pub code_length: usize,
     /// `(literal_index, moved_literal_eterm_word)`.
     pub literals: Vec<(i64, u64)>,
+    /// Installed `.rodata("str")` address (0 when absent).
+    pub string_table: usize,
     /// Installed `ExportEntry` addresses for every import.
     pub imports: Vec<usize>,
     /// Installed `FunEntry` addresses for every lambda.

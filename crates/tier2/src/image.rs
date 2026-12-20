@@ -12,8 +12,8 @@ use arinsal_beamops::beam_opcodes::{
 };
 use arinsal_beamops::{BeamOpArg, LoaderState, ReadStep, TAG_F};
 use arinsal_beamops::{BeamReplaySource, ModuleLiteral};
-use arinsal_opt_ir::{Reg, TypeFact};
-use arinsal_term::Term;
+use arinsal_opt_ir::{BSF_LITTLE, BSF_SIGNED, Reg, TypeFact};
+use arinsal_term::{Term, atoms};
 use arinsal_thr_progress::{UnmanagedDelay, erts_thr_progress_unmanaged_delay};
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -108,6 +108,10 @@ pub struct ModuleImage {
     /// Type facts for the module's dynamic literals (`Const::Literal(idx)` for `idx < 0`,
     /// indexed by `(!idx) as usize`).
     pub dynamic_literal_types: Box<[TypeFact]>,
+    /// Bit-syntax flag masks (`BSF_LITTLE | BSF_SIGNED`) decoded from literal flag lists
+    /// (`[little, signed, ...]`) for `i_bs_match` integer/binary commands.
+    pub static_literal_bs_flags: Box<[u8]>,
+    pub dynamic_literal_bs_flags: Box<[u8]>,
     /// The end of the code (`functions[num_functions]`), as an offset from the code header.
     pub code_end: u32,
 }
@@ -131,7 +135,7 @@ fn cached_registers(stp: &LoaderState) -> ImageCache {
 }
 
 /// Patch-site layout extracted from a replayed module assembler before it is deleted, so a
-/// single-function emit can read installed literals from the loaded code and
+/// single-function emit can read installed literals and strings from the loaded code and
 /// bind external labels and catch tags to the installed instance's exact addresses.
 #[derive(Clone, Debug)]
 pub struct ModulePatchLayout {
@@ -139,6 +143,8 @@ pub struct ModulePatchLayout {
     pub labels: HashMap<u32, u32>,
     /// Offset of every lambda trampoline relative to `code_hdr` (`None` if unbound).
     pub lambda_trampolines: Vec<Option<u32>>,
+    /// One `(site_offset_from_code_hdr, val_offs)` if the module references its string table.
+    pub string_site: Option<(usize, usize)>,
     /// Total number of `PatchCatch` entries in the module.
     pub catch_count: usize,
 }
@@ -328,6 +334,16 @@ impl ReplayedModule {
             statics.iter().copied().map(TypeFact::from_term).collect();
         self.image.dynamic_literal_types =
             dynamics.iter().copied().map(TypeFact::from_term).collect();
+        self.image.static_literal_bs_flags = statics
+            .iter()
+            .copied()
+            .map(decode_literal_bs_flags)
+            .collect();
+        self.image.dynamic_literal_bs_flags = dynamics
+            .iter()
+            .copied()
+            .map(decode_literal_bs_flags)
+            .collect();
     }
 }
 
@@ -376,6 +392,7 @@ fn extract_layout(
     ModulePatchLayout {
         labels,
         lambda_trampolines,
+        string_site: layout.string_site,
         catch_count,
     }
 }
@@ -659,4 +676,37 @@ impl ModuleImage {
                 .unwrap_or(TypeFact::ANY)
         }
     }
+
+    /// Decoded bit-syntax flags (`BSF_LITTLE | BSF_SIGNED`) for literal table index `index`.
+    #[inline]
+    pub fn literal_bs_flags(&self, index: i64) -> u8 {
+        if index >= 0 {
+            self.static_literal_bs_flags
+                .get(index as usize)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.dynamic_literal_bs_flags
+                .get((!index) as usize)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// Decodes a literal bit-syntax flag list (`[little, signed, native, ...]`) into `BSF_*` bits.
+// Port of `erts/emulator/beam/jit/beam_jit_bs.cpp` (`beam_jit_bs_get_flags`), OTP-29.1.1.
+fn decode_literal_bs_flags(mut term: Term) -> u8 {
+    use arinsal_term::raw::Cons;
+    let mut flags = 0u8;
+    while let Ok(cell) = Cons::try_from(term) {
+        let elem = cell.head();
+        if elem == Term::atom(atoms::LITTLE) || elem == Term::atom(atoms::NATIVE) {
+            flags |= BSF_LITTLE;
+        } else if elem == Term::atom(atoms::SIGNED) {
+            flags |= BSF_SIGNED;
+        }
+        term = cell.tail();
+    }
+    if term == Term::NIL { flags } else { 0 }
 }

@@ -49,10 +49,10 @@ const TAG_IMMED1_SMALL: i64 = 0x0f;
 const TAG_PRIMARY_MASK: i64 = 0x3;
 const TAG_PRIMARY_LIST: i64 = 0x1;
 /// `TAG_PTR_MASK__` (erl_term.h, `ARCH_64`).
-const TAG_PTR_MASK: i64 = 0x7;
+pub(super) const TAG_PTR_MASK: i64 = 0x7;
 const TAG_HEADER_MASK: i64 = 0x3f;
 const TAG_HEADER_HEAP_BITS: u64 = 0x20;
-const BITSTRING_TAG_MASK: i64 = 0x3b;
+pub(super) const BITSTRING_TAG_MASK: i64 = 0x3b;
 const POS_BIG_SUBTAG: i64 = 0x08;
 const NEG_BIG_SUBTAG: i64 = 0x0c;
 const HEADER_ARITY_OFFS: u32 = 6;
@@ -61,16 +61,17 @@ const MAX_SMALL: i64 = (1 << (SMALL_BITS - 1)) - 1;
 /// `ERL_UNIT_BITS` (erl_bits.h).
 const ERL_UNIT_BITS: u64 = 8;
 /// `ERL_SUB_BITS_FLAG_MASK` and `ERL_SUB_BITS_FLAGS_MATCH_CONTEXT` (erl_bits.h).
-const ERL_SUB_BITS_FLAG_MASK: i64 = 3;
-const ERL_SUB_BITS_FLAGS_MATCH_CONTEXT: i64 = 1;
+pub(super) const ERL_SUB_BITS_FLAG_MASK: i64 = 3;
+pub(super) const ERL_SUB_BITS_FLAGS_MATCH_CONTEXT: i64 = 1;
 /// `HEADER_SUB_BITS`: `_make_header(ERL_SUB_BITS_SIZE - 1, _TAG_HEADER_SUB_BITS)`.
-const HEADER_SUB_BITS: i64 = (((ERL_SUB_BITS_SIZE - 1) << HEADER_ARITY_OFFS) | 0x24) as i64;
+pub(super) const HEADER_SUB_BITS: i64 =
+    (((ERL_SUB_BITS_SIZE - 1) << HEADER_ARITY_OFFS) | 0x24) as i64;
 /// `FLOAT_SIZE_OBJECT` (erl_term.h): `DOUBLE_DATA_WORDS + 1`.
 const FLOAT_SIZE_OBJECT: u64 = 2;
 /// `BSF_LITTLE`, `BSF_SIGNED`, `BSF_NATIVE` (erl_bits.h).
-const BSF_LITTLE: u64 = 2;
-const BSF_SIGNED: u64 = 4;
-const BSF_NATIVE: u64 = 16;
+pub(super) const BSF_LITTLE: u64 = 2;
+pub(super) const BSF_SIGNED: u64 = 4;
+pub(super) const BSF_NATIVE: u64 = 16;
 
 // Port of std::gcd use in erts/emulator/beam/jit/x86/instr_bs.cpp:1639-2672,
 // (emit_i_bs_create_bin), OTP-29.1.1.
@@ -88,10 +89,10 @@ fn atom_arg(atom: Atom) -> ArgVal {
 
 /// `offsetof(ErlSubBits, field)` (erl_bits.h): `thing_word`, `base_flags`, `start`, `end`,
 /// `orig`, one word each.
-const SUB_BITS_BASE_FLAGS: i32 = 8;
-const SUB_BITS_START: i32 = 16;
-const SUB_BITS_END: i32 = 24;
-const SUB_BITS_ORIG: i32 = 32;
+pub(super) const SUB_BITS_BASE_FLAGS: i32 = 8;
+pub(super) const SUB_BITS_START: i32 = 16;
+pub(super) const SUB_BITS_END: i32 = 24;
+pub(super) const SUB_BITS_ORIG: i32 = 32;
 
 const fn make_small(value: u64) -> i64 {
     ((value << TAG_IMMED1_SIZE) | TAG_IMMED1_SMALL as u64) as i64
@@ -103,7 +104,7 @@ const fn make_header(size: u64, tag: u64) -> u64 {
 }
 
 /// `header_heap_bits(num_bits)` (erl_bits.h).
-fn header_heap_bits(bits: u64) -> i64 {
+pub(super) fn header_heap_bits(bits: u64) -> i64 {
     make_header(heap_bits_size(bits) - 1, TAG_HEADER_HEAP_BITS) as i64
 }
 
@@ -118,7 +119,7 @@ const fn index_ptr(index: Gp, shift: u8) -> Mem {
     }
 }
 
-fn boxed(src: Gp, offset: i32) -> Mem {
+pub(super) fn boxed(src: Gp, offset: i32) -> Mem {
     emit_boxed_val(src, offset, 8)
 }
 
@@ -845,7 +846,7 @@ impl BeamModuleAssembler {
     /// Reads `bits` (at most 64) from `bin_base` at the bit offset in `bin_offset` (RCX) into
     /// the most significant bits of `bitdata`.
     // Port of erts/emulator/beam/jit/x86/instr_bs.cpp:2673-2799 (emit_read_bits), OTP-29.1.1.
-    fn emit_read_bits(&mut self, bits: u64, bin_base: Gp, bin_offset: Gp, bitdata: Gp) {
+    pub(super) fn emit_read_bits(&mut self, bits: u64, bin_base: Gp, bin_offset: Gp, bitdata: Gp) {
         let movbe = BeamAssembler::has_cpu_feature(CpuFeature::Movbe);
         let a = &mut self.asm;
         let read_done = a.new_label();
@@ -976,6 +977,20 @@ impl BeamModuleAssembler {
         flags: u64,
         bits: u64,
         dst: ArgVal,
+    ) {
+        self.emit_read_integer_ret(bin_base, bin_offset, tmp, flags, bits);
+        self.mov_arg_from_reg(dst, RET)
+    }
+
+    /// [`Self::emit_read_integer`] leaving the tagged small in RET (the region emitters store
+    /// it themselves).
+    pub(super) fn emit_read_integer_ret(
+        &mut self,
+        bin_base: Gp,
+        bin_offset: Gp,
+        tmp: Gp,
+        flags: u64,
+        bits: u64,
     ) {
         let movbe = BeamAssembler::has_cpu_feature(CpuFeature::Movbe);
         let signed = flags & BSF_SIGNED != 0;
@@ -1108,7 +1123,6 @@ impl BeamModuleAssembler {
         a.bind(store);
         a.emit(|e| e.shl_ri(RET, TAG_IMMED1_SIZE));
         a.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
-        self.mov_arg_from_reg(dst, RET)
     }
 
     /// Extracts the integer in the most significant `bits` of `bitdata` into `dst`, as a
@@ -1128,7 +1142,12 @@ impl BeamModuleAssembler {
             // Needed for correctness when matching a zero-size signed segment.
             return self.mov_arg_word(dst, make_small(0) as u64, ARG1);
         }
+        self.emit_extract_integer_ret(bitdata, tmp, flags, bits);
+        self.mov_arg_from_reg(dst, RET)
+    }
 
+    /// [`Self::emit_extract_integer`] of a segment of 1 to 64 bits, leaving the term in RET.
+    pub(super) fn emit_extract_integer_ret(&mut self, bitdata: Gp, tmp: Gp, flags: u64, bits: u64) {
         let mut flags = flags;
         let a = &mut self.asm;
         let big = a.new_label();
@@ -1231,7 +1250,6 @@ impl BeamModuleAssembler {
         }
 
         a.bind(done);
-        self.mov_arg_from_reg(dst, RET)
     }
 
     /// Builds a heap bitstring of the most significant `bits` of `bitdata`. Clobbers RET.

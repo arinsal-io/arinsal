@@ -15,12 +15,13 @@ pub mod ir;
 mod reg;
 
 pub use facts::{
-    AtomInfo, ConsTail, FALSE_WORD, IntRange, MAX_TUPLE_ARITY, NIL_WORD, TRUE_WORD, TupleInfo,
-    TypeFact, is_small_int, type_bits,
+    AtomInfo, BsCtxInfo, ConsTail, FALSE_WORD, IntRange, MAX_TUPLE_ARITY, NIL_WORD, TRUE_WORD,
+    TupleInfo, TypeFact, is_small_int, type_bits,
 };
 pub use ir::{
-    ArithOp, Block, BlockId, ConsLoopFrames, Const, ExitReason, FunctionIr, IrInst, IrOp, Phi,
+    ArithOp, BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED, Block, BlockId,
+    BsCreateSegment, BsSize, ConsLoopFrames, Const, ExitReason, FunctionIr, IrInst, IrOp, Phi,
     PureBifOp, ReexecId, ReexecKind, ReexecPoint, SwitchDefault, SwitchKind, Terminator, TestOp,
-    UnaryArithOp, ValueId, ValueInfo, VerifyError,
+    UnaryArithOp, ValueId, ValueInfo, ValueKind, VerifyError,
 };
 pub use reg::{REGS, Reg, Regs, Y0};

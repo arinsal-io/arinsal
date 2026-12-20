@@ -33,6 +33,7 @@ pub(crate) mod regcache;
 pub mod rt;
 pub mod select;
 pub mod tier2_bif;
+pub mod tier2_bs;
 pub mod tier2_core;
 pub mod tier2_exit;
 pub mod tier2_opaque;

@@ -107,6 +107,20 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2496, OTP-29.1.1.
     pub(super) fn emit_read_bits(&mut self, bits: u64, base: Gpr, offset: Gpr, bitdata: Gpr) {
+        self.emit_read_bits_with(bits, base, offset, bitdata, [TMP2, TMP4, TMP5]);
+    }
+
+    /// `emit_read_bits` with its scratch registers `[ptr, bit_offset, tmp]` (erts' `TMP2`,
+    /// `TMP4`, `TMP5`) given by the caller. `offset` is read before any of them is written.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2496 (emit_read_bits), OTP-29.1.1.
+    pub(super) fn emit_read_bits_with(
+        &mut self,
+        bits: u64,
+        base: Gpr,
+        offset: Gpr,
+        bitdata: Gpr,
+        scratch: [Gpr; 3],
+    ) {
         let handle_partial = self.code.new_label();
         let rev64 = self.code.new_label();
         let shift = self.code.new_label();
@@ -115,9 +129,8 @@ impl BeamModuleAssembler {
         let mut need_rev64 = false;
         let mut need_shift = true;
 
-        let ptr = TMP2;
-        let bit_offset = TMP4;
-        let tmp_w = Gpr::w(12);
+        let [ptr, bit_offset, tmp] = scratch;
+        let tmp_w = Gpr::w(tmp.number);
         let bitdata_w = Gpr::w(bitdata.number);
         let num_partial = (bits % 8) as u16;
         debug_assert!((1..=64).contains(&bits));
@@ -166,7 +179,7 @@ impl BeamModuleAssembler {
                         bitdata,
                         bitdata,
                         Shifted {
-                            reg: TMP5,
+                            reg: tmp,
                             shift: Shift::Lsl,
                             amount: 40,
                         },
@@ -189,7 +202,7 @@ impl BeamModuleAssembler {
                     bitdata,
                     bitdata,
                     Shifted {
-                        reg: TMP5,
+                        reg: tmp,
                         shift: Shift::Lsl,
                         amount: 16,
                     },
@@ -226,7 +239,7 @@ impl BeamModuleAssembler {
                         bitdata,
                         bitdata,
                         Shifted {
-                            reg: TMP5,
+                            reg: tmp,
                             shift: Shift::Lsl,
                             amount: 24,
                         },
@@ -252,7 +265,7 @@ impl BeamModuleAssembler {
                     bitdata,
                     bitdata,
                     Shifted {
-                        reg: TMP5,
+                        reg: tmp,
                         shift: Shift::Lsl,
                         amount: 24,
                     },
@@ -272,7 +285,7 @@ impl BeamModuleAssembler {
                         bitdata,
                         bitdata,
                         Shifted {
-                            reg: TMP5,
+                            reg: tmp,
                             shift: Shift::Lsl,
                             amount: 16,
                         },
@@ -288,7 +301,7 @@ impl BeamModuleAssembler {
                     bitdata,
                     bitdata,
                     Shifted {
-                        reg: TMP5,
+                        reg: tmp,
                         shift: Shift::Lsl,
                         amount: 32,
                     },
@@ -309,7 +322,7 @@ impl BeamModuleAssembler {
                         bitdata,
                         bitdata,
                         Shifted {
-                            reg: TMP5,
+                            reg: tmp,
                             shift: Shift::Lsl,
                             amount: 8,
                         },
@@ -355,12 +368,12 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| {
                     e.ldrb_uoff(tmp_w, ptr, 8)?;
                     e.lsl_reg(bitdata, bitdata, bit_offset)?;
-                    e.lsl_reg(TMP5, TMP5, bit_offset)?;
+                    e.lsl_reg(tmp, tmp, bit_offset)?;
                     e.orr_reg(
                         bitdata,
                         bitdata,
                         Shifted {
-                            reg: TMP5,
+                            reg: tmp,
                             shift: Shift::Lsr,
                             amount: 8,
                         },
@@ -430,60 +443,7 @@ impl BeamModuleAssembler {
 
         let big = self.code.new_label();
         let done = self.code.new_label();
-        let num_partial = (bits % 8) as u8;
-        let num_complete = (8 * (bits / 8)) as u8;
-
-        let mut data_reg = match bits {
-            0 => Gpr::xzr(),
-            64 => bitdata,
-            _ => {
-                match flags & (BSF_SIGNED | BSF_LITTLE) {
-                    BSF_SIGNED => self
-                        .code
-                        .emit(|e| e.sbfx(TMP2, bitdata, position as u8, bits as u8)),
-                    _ => self
-                        .code
-                        .emit(|e| e.ubfx(TMP2, bitdata, position as u8, bits as u8)),
-                }
-                TMP2
-            }
-        };
-
-        // If this segment is little-endian, reverse endianness.
-        if flags & BSF_LITTLE != 0 {
-            if bits == 16 {
-                self.code.emit(|e| e.rev16(TMP2, data_reg));
-            } else if bits == 32 {
-                self.code.emit(|e| e.rev32(TMP2, data_reg));
-            } else if num_partial == 0 {
-                self.code.emit(|e| {
-                    e.rev64(TMP2, data_reg)?;
-                    e.lsr_imm(TMP2, TMP2, (64 - bits) as u8)
-                });
-            } else {
-                self.code.emit(|e| {
-                    e.ubfiz(TMP3, data_reg, num_complete, num_partial)?;
-                    e.ubfx(TMP2, data_reg, num_partial, num_complete)?;
-                    e.rev64(TMP2, TMP2)?;
-                    e.orr_reg(
-                        TMP2,
-                        TMP3,
-                        Shifted {
-                            reg: TMP2,
-                            shift: Shift::Lsr,
-                            amount: 64 - num_complete,
-                        },
-                    )
-                });
-            }
-            data_reg = TMP2;
-        }
-
-        // Sign-extend the number if the segment is signed and little-endian.
-        if flags & (BSF_SIGNED | BSF_LITTLE) == (BSF_SIGNED | BSF_LITTLE) && 0 < bits && bits < 64 {
-            self.code.emit(|e| e.sbfx(TMP2, data_reg, 0, bits as u8));
-            data_reg = TMP2;
-        }
+        let data_reg = self.emit_extract_integer_data(bitdata, flags, position, bits, [TMP2, TMP3]);
 
         // Handle segments whose values might not fit in a small integer.
         if bits >= SMALL_BITS {
@@ -548,6 +508,77 @@ impl BeamModuleAssembler {
         }
         self.code.bind(done);
         self.store_register(dst, dst_reg)
+    }
+
+    /// The integer value of the `bits` at `position` of `bitdata` (`flags` with `BSF_LITTLE`
+    /// already cleared for a byte or less), endianness and sign applied: the first steps of
+    /// `emit_extract_integer`, up to its small test. Writes the scratch `[t2, t3]` (erts' `TMP2`
+    /// and `TMP3`) and returns the register holding the value (`t2`, `bitdata` or `xzr`).
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2750 (emit_extract_integer), OTP-29.1.1.
+    pub(super) fn emit_extract_integer_data(
+        &mut self,
+        bitdata: Gpr,
+        flags: u64,
+        position: u64,
+        bits: u64,
+        scratch: [Gpr; 2],
+    ) -> Gpr {
+        let [t2, t3] = scratch;
+        let num_partial = (bits % 8) as u8;
+        let num_complete = (8 * (bits / 8)) as u8;
+
+        let mut data_reg = match bits {
+            0 => Gpr::xzr(),
+            64 => bitdata,
+            _ => {
+                match flags & (BSF_SIGNED | BSF_LITTLE) {
+                    BSF_SIGNED => self
+                        .code
+                        .emit(|e| e.sbfx(t2, bitdata, position as u8, bits as u8)),
+                    _ => self
+                        .code
+                        .emit(|e| e.ubfx(t2, bitdata, position as u8, bits as u8)),
+                }
+                t2
+            }
+        };
+
+        // If this segment is little-endian, reverse endianness.
+        if flags & BSF_LITTLE != 0 {
+            if bits == 16 {
+                self.code.emit(|e| e.rev16(t2, data_reg));
+            } else if bits == 32 {
+                self.code.emit(|e| e.rev32(t2, data_reg));
+            } else if num_partial == 0 {
+                self.code.emit(|e| {
+                    e.rev64(t2, data_reg)?;
+                    e.lsr_imm(t2, t2, (64 - bits) as u8)
+                });
+            } else {
+                self.code.emit(|e| {
+                    e.ubfiz(t3, data_reg, num_complete, num_partial)?;
+                    e.ubfx(t2, data_reg, num_partial, num_complete)?;
+                    e.rev64(t2, t2)?;
+                    e.orr_reg(
+                        t2,
+                        t3,
+                        Shifted {
+                            reg: t2,
+                            shift: Shift::Lsr,
+                            amount: 64 - num_complete,
+                        },
+                    )
+                });
+            }
+            data_reg = t2;
+        }
+
+        // Sign-extend the number if the segment is signed and little-endian.
+        if flags & (BSF_SIGNED | BSF_LITTLE) == (BSF_SIGNED | BSF_LITTLE) && 0 < bits && bits < 64 {
+            self.code.emit(|e| e.sbfx(t2, data_reg, 0, bits as u8));
+            data_reg = t2;
+        }
+        data_reg
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2881, OTP-29.1.1.

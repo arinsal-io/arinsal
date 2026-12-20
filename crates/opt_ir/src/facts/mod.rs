@@ -14,7 +14,7 @@ use std::fmt;
 mod parts;
 mod range;
 
-pub use parts::{AtomInfo, ConsTail, TupleInfo};
+pub use parts::{AtomInfo, BsCtxInfo, ConsTail, TupleInfo};
 use parts::{gcd_u16, lcm_u16};
 pub use range::IntRange;
 /// `BEAM_TYPE_*` tag union bits (`erts/emulator/beam/beam_types.h`).

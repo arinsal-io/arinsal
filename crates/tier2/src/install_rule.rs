@@ -45,7 +45,8 @@ pub struct PathBlock {
     pub end: PathEnd,
     /// Baseline checks removed in the block's code.
     pub removed: u32,
-    /// Instructions the block adds, including copies into or out of baseline registers.
+    /// Instructions the block's code adds to the baseline's, including cursor accesses and
+    /// copies into or out of baseline registers.
     pub added: u32,
     /// Whether the block starts at a re-execution point (a later exit keeps what came before).
     pub commits: bool,
@@ -244,6 +245,8 @@ pub fn may_remove_work(ir: &FunctionIr, entry_added: u32) -> bool {
     let mut most: i64 = 0;
     for blk in &ir.blocks {
         most += i64::from(blk.removed_checks);
+        // The baseline binary-matching instruction the last op came from.
+        let mut bs_pc = None;
         for inst in &blk.insts {
             // What `lower.rs` counts as removed: a decided guard, an operand tag test a
             // dominating region check made unnecessary, a heap test an earlier one covers.
@@ -259,6 +262,22 @@ pub fn may_remove_work(ir: &FunctionIr, entry_added: u32) -> bool {
                 } => 3,
                 _ => 0,
             };
+            // A binary-matching instruction's position load and store, which a cursor
+            // replaces (`lower.rs` `count_bs_position`).
+            if inst.op.match_ctx().is_some() && bs_pc != Some(inst.baseline_pc) {
+                bs_pc = Some(inst.baseline_pc);
+                most += 2;
+            }
+        }
+        // The `bs_start_match3` of a loop head over a binary moves onto the entry edges
+        // (`codegen/bs_peel.rs`): its context test leaves every iteration.
+        if blk.is_loop_header
+            && blk
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, Op::BsStartMatch { .. }))
+        {
+            most += 1;
         }
         most += match &blk.term {
             Terminator::Branch { .. } => 1,

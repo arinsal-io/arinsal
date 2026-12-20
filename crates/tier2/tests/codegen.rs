@@ -8,7 +8,7 @@ mod native;
 use arinsal_opt_ir::{
     Block, BlockId, Const, ExitReason, FALSE_WORD, FunctionIr, IrInst, IrOp, NIL_WORD, Phi,
     PureBifOp, ReexecId, ReexecKind, ReexecPoint, SwitchDefault, SwitchKind, TRUE_WORD, Terminator,
-    TestOp, TypeFact, ValueId, ValueInfo,
+    TestOp, TypeFact, ValueId, ValueInfo, ValueKind,
 };
 use arinsal_term::{Term, global_atoms};
 use arinsal_test_child::CommandExt as _;
@@ -66,6 +66,7 @@ fn base_ir(arity: u16) -> FunctionIr {
     for r in 0..arity {
         let v = ValueId(values.len() as u32);
         values.push(ValueInfo {
+            kind: ValueKind::Tagged,
             type_index: 0,
             ty: TypeFact::ANY,
         });
@@ -101,6 +102,7 @@ fn base_ir(arity: u16) -> FunctionIr {
 fn push_const(ir: &mut FunctionIr, c: Const) -> ValueId {
     let v = ValueId(ir.values.len() as u32);
     ir.values.push(ValueInfo {
+        kind: ValueKind::Tagged,
         type_index: 0,
         ty: TypeFact::from_const(c),
     });
@@ -245,6 +247,7 @@ fn hand_ir_duplicate_guards_omitted_and_phi_reexec_non_clobbering() {
     let (v0, v1) = (ir.params[0].1, ir.params[1].1);
     let v_phi = ValueId(ir.values.len() as u32);
     ir.values.push(ValueInfo {
+        kind: ValueKind::Tagged,
         type_index: 0,
         ty: TypeFact::ANY,
     });
@@ -326,7 +329,7 @@ fn hand_ir_duplicate_guards_omitted_and_phi_reexec_non_clobbering() {
             facts: smallvec![],
             phis: vec![Phi {
                 dst: v_phi,
-                reg: 0, // prefers x0, but v0 is still live in R0!
+                reg: Some(0), // prefers x0, but v0 is still live in R0!
                 inputs: smallvec![(BlockId(1), v0), (BlockId(2), v1)],
             }],
             insts: vec![IrInst {
@@ -424,6 +427,7 @@ fn hand_ir_switches_tail_calls_and_uncovered_exit() {
     let v0 = ir2.params[0].1;
     let v_hd = ValueId(ir2.values.len() as u32);
     ir2.values.push(ValueInfo {
+        kind: ValueKind::Tagged,
         type_index: 0,
         ty: TypeFact::ANY,
     });
@@ -872,6 +876,7 @@ fn installed_verdict(
         literals: placeholders.literals,
         imports: placeholders.imports,
         lambdas: placeholders.lambdas,
+        string_table: 0,
         catches: Vec::new(),
     };
     let (ir, build_stats) = index
@@ -1077,6 +1082,7 @@ fn hand_ir_list_test_speculation_removes_later_type_test() {
     let fresh = |ir: &mut FunctionIr| {
         let v = ValueId(ir.values.len() as u32);
         ir.values.push(ValueInfo {
+            kind: ValueKind::Tagged,
             type_index: 0,
             ty: TypeFact::ANY,
         });

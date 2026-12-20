@@ -4,18 +4,22 @@
 //! erts raises with a PC in module code (`emit_raise_exception(Label I, ...)`), so a saved
 //! trace stays valid while the module is loaded. A region raises with the PC of its baseline
 //! instruction in the same way, so the trace built after the region's memory is gone still has
-//! every frame. `f/2` raises `badarith` from its region's arithmetic. `t/3` saves the trace,
-//! unlinks the region in an `after` clause
+//! every frame. `f/2` raises `badarith` from its region's arithmetic and `g/3` `badarg` from its
+//! region's binary construction; `t/3` saves the trace, unlinks the region in an `after` clause
 //! (a call-count breakpoint) and waits until its memory is freed, then builds the trace.
 //!
 //! Compared against erl 29.1.1.
 
 const SOURCE: &str = r#"-module(region_stacktrace).
--export([run/0, f/2, t/3]).
+-export([run/0, f/2, g/3, t/3]).
 
 %% `badarith` from the region's arithmetic.
 f([{A, B} | Rest], Acc) -> f(Rest, [A + B | Acc]);
 f([], Acc) -> Acc.
+
+%% `badarg` from the region's binary construction (an opaque `bs_create_bin`).
+g(0, _, Acc) -> Acc;
+g(N, X, Acc) -> g(N - 1, X, [<<N:16, X:8>> | Acc]).
 
 %% The live region allocations of the node (none in erl).
 regions() ->
@@ -58,8 +62,8 @@ t(Fun, Args, Unlink) ->
     end.
 
 run() ->
-    Live = t(f, [[{1, 2}, {a, 1}], []], false),
-    Freed = t(f, [[{1, 2}, {a, 1}], []], true),
+    Live = [t(f, [[{1, 2}, {a, 1}], []], false), t(g, [3, foo, []], false)],
+    Freed = [t(f, [[{1, 2}, {a, 1}], []], true), t(g, [3, foo, []], true)],
     {Live, Freed}.
 "#;
 
@@ -70,8 +74,8 @@ fn region_raise_trace_survives_region_free_matches_erl() {
     crate::tier2_erl::Tier2Diff {
         sources: &[("region_stacktrace", SOURCE)],
         flags: &[],
-        hot: "[{region_stacktrace, f, 2}]",
+        hot: "[{region_stacktrace, f, 2}, {region_stacktrace, g, 3}]",
         expr: "region_stacktrace:run()",
     }
-    .assert_matches_erl(&["region_stacktrace:f/2"]);
+    .assert_matches_erl(&["region_stacktrace:f/2", "region_stacktrace:g/3"]);
 }

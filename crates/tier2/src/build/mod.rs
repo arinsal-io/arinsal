@@ -21,7 +21,8 @@ mod decode;
 mod error;
 mod ssa;
 
-pub(crate) use decode::arith_operand_args;
+// The region lowering sizes its heap bytes with the decoder's erts size.
+pub(crate) use decode::{arith_operand_args, extracted_bitstring_size};
 pub use error::BuildError;
 
 use crate::facts::FactStats;

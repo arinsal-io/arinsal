@@ -21,7 +21,7 @@ use super::tier2_core::{Tier2Home, Tier2Loc, Tier2Operand};
 use crate::common::args::{ArgLabel, ArgVal};
 use crate::common::beam_asm_h::FUNC_INFO_BYTES;
 pub use crate::common::tier2::{
-    Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
+    Tier2CursorCommit, Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
 };
 
 /// The prologue word linking a function to its tier-2 region: `EB 01 90 E9 <rel32>` (`jmp
@@ -126,6 +126,10 @@ impl BeamModuleAssembler {
     // frame state from the register snapshot of its node); reuses `emit_tier2_exit_tail`.
     pub fn emit_tier2_reexec_exit_stub(&mut self, stub: Label, state: &Tier2ExitState) {
         self.asm.bind(stub);
+        // The positions first: the moves may overwrite the slots the contexts are read from.
+        for c in &state.cursors {
+            self.emit_tier2_bs_cursor_commit_at(c.ctx, c.cursor, c.delta);
+        }
         // The count clobbers only `TMP1`, which no exit state holds.
         if let Some(counter) = state.trap_count {
             self.emit_tier2_trap_count(counter);
@@ -601,6 +605,7 @@ mod tests {
                 (Tier2Home::X(2), Tier2Operand::Home(Tier2Home::X(0))),
                 (Tier2Home::X(3), Tier2Operand::Home(Tier2Home::X(3))),
             ],
+            cursors: Vec::new(),
             trap_count: None,
             leave_frame: false,
             baseline_pc: 0x0000_1234_5678_0058,

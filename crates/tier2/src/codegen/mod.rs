@@ -12,9 +12,13 @@
 // Anchors: erts/emulator/beam/jit/x86/instr_common.cpp, instr_select.cpp;
 // V8 `src/maglev/maglev-code-generator.cc` (eager deopt stubs per ReexecPoint), OTP-29.1.1.
 
+pub(crate) mod bs_cursor;
+pub(crate) mod bs_peel;
+pub(crate) mod bs_position;
 pub(crate) mod heap;
 pub(crate) mod homes;
 pub(crate) mod lower;
+pub(crate) mod lower_bs;
 
 pub use homes::is_all_native_ir;
 
@@ -96,6 +100,19 @@ pub struct CodegenStats {
     pub paths: crate::install_rule::PathVerdict,
     /// Body-context arithmetic ops wired to raise `badarith` directly from the region.
     pub direct_raises_emitted: usize,
+    /// Binary-matching ops lowered natively, cursor loads and commits included.
+    pub bs_ops_emitted: usize,
+    /// Cursor commits emitted inline (`BsCursorCommit`); exit stubs write the others back.
+    pub bs_cursor_commits: usize,
+    /// Match-position accesses of the baseline the cursors replace: each binary-matching
+    /// instruction reads `ErlSubBits.start` once and, when it moves the position, writes it once
+    /// (install rule).
+    pub bs_position_removed: usize,
+    /// Match-position accesses the region adds: cursor loads and inline commits.
+    pub bs_position_added: usize,
+    /// `bs_get_position`/`bs_set_position` instructions the region dropped: a position read
+    /// computed only where it is read, and a set back to it at an unmoved cursor ([`bs_position`]).
+    pub bs_positions_dropped: usize,
     /// Guard BIF calls and `element/2` lowered in the region.
     pub bifs_emitted: usize,
     /// Arguments the region's BIF calls store into the argument vector (install rule).
@@ -105,6 +122,8 @@ pub struct CodegenStats {
     pub opaque_ops_emitted: usize,
     /// Instructions those ops' state writes and reloads add (install rule).
     pub opaque_state_moves: usize,
+    /// Match cursors read back from their contexts after an opaque op.
+    pub opaque_cursor_reloads: usize,
 }
 
 impl CodegenStats {
@@ -185,6 +204,8 @@ pub enum CodegenError {
     OutOfReach,
     /// The install rule rejects the function from its IR: no hot path can remove work.
     RemovesNoWork,
+    /// A match context with a moved cursor leaves the region where no commit is exact.
+    BsCursorEscape(BlockId),
     /// An opaque instruction at this baseline offset has no replayed instruction to emit.
     MissingImageOp {
         pc: u32,
@@ -226,6 +247,13 @@ impl fmt::Display for CodegenError {
             Self::Alloc(msg) => write!(f, "region alloc: {msg}"),
             Self::OutOfReach => write!(f, "no region memory within branch reach of the module"),
             Self::RemovesNoWork => write!(f, "no hot path can remove baseline work"),
+            Self::BsCursorEscape(b) => {
+                write!(
+                    f,
+                    "block B{}: match context leaves with an uncommitted position",
+                    b.0
+                )
+            }
         }
     }
 }
@@ -415,6 +443,7 @@ pub fn emit_compiled_ir(
                 literals: &installed.literals,
                 imports: &installed.imports,
                 lambdas: &installed.lambdas,
+                string_table: installed.string_table,
             },
         )?;
         stats.code_size = code_size;

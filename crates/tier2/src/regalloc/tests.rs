@@ -5,7 +5,7 @@ use super::*;
 use arinsal_beamasm::tier2_core::{TIER2_VALUE_REGS, Tier2Clobber, Tier2Home, Tier2Loc, Tier2Reg};
 use arinsal_opt_ir::{
     ArithOp, Block, BlockId, FunctionIr, IrInst, IrOp, Phi, ReexecId, ReexecKind, ReexecPoint,
-    Terminator, TestOp, TypeFact, ValueId, ValueInfo,
+    Terminator, TestOp, TypeFact, ValueId, ValueInfo, ValueKind,
 };
 use smallvec::smallvec;
 
@@ -90,6 +90,7 @@ fn ir_with_values(arity: u16, n: u32) -> FunctionIr {
         consts: Vec::new(),
         values: (0..n)
             .map(|_| ValueInfo {
+                kind: ValueKind::Tagged,
                 type_index: 0,
                 ty: TypeFact::ANY,
             })
@@ -114,7 +115,7 @@ fn sum_ir() -> FunctionIr {
     ];
     let phi = |dst: u32, reg: u16, init: u32, next: u32| Phi {
         dst: v(dst),
-        reg,
+        reg: Some(reg),
         inputs: smallvec![(BlockId(0), v(init)), (BlockId(3), v(next))],
     };
     ir.blocks = vec![

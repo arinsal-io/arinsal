@@ -328,6 +328,7 @@ fn compile_regions(
     let layout = &replayed.layout;
     let tables = arinsal_tier2_rt::TablesRequest {
         literals: replayed.literals.clone(),
+        string_site: layout.string_site,
         imports_mfa: beam
             .imports
             .entries()
@@ -402,6 +403,7 @@ fn compile_regions(
         literals: tables.literals.into_iter().collect(),
         imports: tables.imports,
         lambdas: tables.lambdas,
+        string_table: tables.string_table,
         catches: tables.catches,
     };
 
@@ -567,6 +569,9 @@ fn build_module_snapshot(
     let req = req.tables;
 
     let literals = module_literals(&req.literals, code_hdr);
+    let string_table = req.string_site.map_or(0, |site| {
+        arinsal_beamasm::tier2_region::tier2_string_table(code_hdr, site, super::raw::read_code)
+    });
 
     let mut imports = Vec::with_capacity(req.imports_mfa.len());
     // The load put an export entry for each import in every code index (`erts_export_put`),
@@ -610,6 +615,7 @@ fn build_module_snapshot(
         tables: Some(arinsal_tier2_rt::InstanceTables {
             code_length: instance.code_length(),
             literals,
+            string_table,
             imports,
             lambdas,
             catches,

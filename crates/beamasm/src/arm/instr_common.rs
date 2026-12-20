@@ -817,11 +817,12 @@ impl BeamModuleAssembler {
             Type::BytePtr => {
                 let index = src.val;
                 self.preserve_cache(&[scratch], |this| {
+                    let ldr = this.code.offset();
                     if let Some(relocation) =
                         this.code
                             .ldr_patched_constant(scratch, Type::BytePtr as u8, index)
                     {
-                        this.strings.push((index, relocation));
+                        this.strings.push((index, relocation, ldr));
                     }
                 });
                 scratch
