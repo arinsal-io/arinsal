@@ -83,3 +83,16 @@ that use baseline code, but it does not inline functions across module versions.
 dominated by message handling or calls to runtime helpers has less work for the optimizer
 to remove. Repeated exits can cause a speculative region to be unlinked and recompiled
 once without speculation. If exits still dominate, the function continues in the baseline.
+
+## Binary kernels
+
+A region can keep the bit position of an `ErlSubBits` match context in a register. In eligible
+loops, it moves match initialization to the incoming edges and carries the position across
+iterations. Consecutive integer fields can share a read of up to 64 bits. The region writes
+the position required by the baseline before exiting. If a call moves a live context during
+collection, the region reads the position back from the relocated context.
+
+Binary construction uses the baseline emitter with the installed module's literal and string
+references. It uses the baseline heap check and continues at the original failure label or
+raises at the original instruction. Matching operations outside the region's supported shapes
+continue in BeamAsm with their match state restored.
