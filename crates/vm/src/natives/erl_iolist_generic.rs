@@ -147,12 +147,102 @@ fn should_copy<const UNIT: usize>(threshold: usize, start_bit: usize, bit_len: u
     bit_len <= threshold || !start_bit.is_multiple_of(UNIT)
 }
 
-/// `generic_iolist_size(state, VecThreshold, Unit, 1)`.
+/// Bytes of the call-local stage of a fresh unit-8 list conversion.
+pub(crate) const STAGE_BYTES: usize = 4096;
+
+/// Call-local output of a fresh `list_to_binary`-family conversion, filled by the sizing walk.
+///
+/// While `active`, the first `len` bytes are exactly the output of the visited prefix. Byte
+/// heads and leaves shorter than one copy quantum (`ERTS_IOLIST_COPY_BITS_PER_YIELD_COUNT`) are
+/// collected; a longer leaf, a full stage or a suspension ends collection, and the ordinary
+/// copy pass then produces the result. The stage holds no terms and never outlives the call.
+/// Speed deviation from erts (docs/runtime/byte-list-building.md): erts always walks twice.
+pub(crate) struct ByteStage {
+    len: usize,
+    active: bool,
+    /// Visits of the completed sizing walk (`init - yield_count`).
+    visits: i32,
+    buf: [std::mem::MaybeUninit<u8>; STAGE_BYTES],
+}
+
+impl ByteStage {
+    pub(crate) fn new() -> Self {
+        Self {
+            len: 0,
+            active: true,
+            visits: 0,
+            buf: [const { std::mem::MaybeUninit::uninit() }; STAGE_BYTES],
+        }
+    }
+
+    /// The uninitialized remainder of an active stage.
+    #[inline(always)]
+    fn room(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
+        &mut self.buf[self.len..]
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, byte: Term) {
+        if self.active && self.len < STAGE_BYTES {
+            self.buf[self.len].write((byte.word() >> 4) as u8);
+            self.len += 1;
+        } else {
+            self.active = false;
+        }
+    }
+
+    /// Stage a whole-byte leaf below one copy quantum, or end collection.
+    #[inline(always)]
+    fn push_leaf(&mut self, (source, start, bits): (*const u8, usize, usize)) {
+        let bytes = bits / 8;
+        if self.active && bits < COPY_BITS_PER_YIELD && bytes <= STAGE_BYTES - self.len {
+            raw::stage_leaf(&mut self.buf[self.len..self.len + bytes], source, start);
+            self.len += bytes;
+        } else {
+            self.active = false;
+        }
+    }
+}
+
+/// The bytes of a run of byte-headed cells from `*obj`, at most `limit` cells, stored into
+/// `out` when `STORE`. `*obj` is left at the first cell not consumed (or the final tail).
+// Speed deviation from erts/emulator/beam/erl_iolist.c (generic_iolist_size): the visit credit,
+// overflow bound and stage room are folded into one limit computed before the run.
+#[inline(always)]
+fn byte_run<const STORE: bool>(
+    obj: &mut Term,
+    limit: usize,
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> usize {
+    let limit = if STORE { out.len().min(limit) } else { limit };
+    let mut cur = *obj;
+    let mut n = 0;
+    while n < limit {
+        let Some(cell) = Cons::list_val(cur) else {
+            break;
+        };
+        let (head, tail) = cell.pair();
+        if !arinsal_term::raw::is_byte(head) {
+            break;
+        }
+        if STORE {
+            out[n].write((head.word() >> 4) as u8);
+        }
+        n += 1;
+        cur = tail;
+    }
+    *obj = cur;
+    n
+}
+
+/// `generic_iolist_size(state, VecThreshold, Unit, 1)`; a fresh unit-8 conversion also passes
+/// its [`ByteStage`].
 // Port of erts/emulator/beam/erl_iolist.c:114 (generic_iolist_size), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
     state: &mut IolistState,
     p: &mut crate::CP<'_>,
+    mut stage: Option<&mut ByteStage>,
 ) -> IolistAction {
     if state.reds_left <= 0 {
         return IolistAction::Yield;
@@ -172,15 +262,35 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
             if yield_count <= 0 {
                 break 'traverse IolistAction::Yield;
             }
-            let (head, tail) = cell.pair();
+            let (head, mut tail) = cell.pair();
             if arinsal_term::raw::is_byte(head) {
                 if size > usize::MAX - 8 {
                     break 'traverse IolistAction::Overflow;
                 }
                 size += 8;
+                if let Some(stage) = stage.as_deref_mut() {
+                    stage.push_byte(head);
+                    // A conversion continues with a run when the next head is a byte too.
+                    // Each cell is one visit; the run stops before the visit that exhausts
+                    // the credit or overflows the size, which the per-cell code takes exactly
+                    // as erts does.
+                    if let Some(next) = Cons::list_val(tail)
+                        && arinsal_term::raw::is_byte(next.head())
+                    {
+                        let limit = ((yield_count - 1) as usize).min((usize::MAX - size) / 8);
+                        let n = if stage.active {
+                            let n = byte_run::<true>(&mut tail, limit, stage.room());
+                            stage.len += n;
+                            n
+                        } else {
+                            byte_run::<false>(&mut tail, limit, &mut [])
+                        };
+                        yield_count -= n as i32;
+                        size += 8 * n;
+                    }
+                }
             } else {
-                let (mut start, mut bits) = (0, 0);
-                if raw::get_bitstring(head, &mut start, &mut bits) {
+                if let Some(leaf @ (_, start, bits)) = raw::get_bitstring(head) {
                     if bits % UNIT != 0 {
                         break 'traverse IolistAction::Type;
                     }
@@ -189,6 +299,9 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
                             break 'traverse IolistAction::Overflow;
                         }
                         size += bits;
+                        if let Some(stage) = stage.as_deref_mut() {
+                            stage.push_leaf(leaf);
+                        }
                     }
                 } else if Cons::list_val(head).is_some() {
                     stack.push(tail);
@@ -204,8 +317,7 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
         if yield_count <= 0 {
             break IolistAction::Yield;
         }
-        let (mut start, mut bits) = (0, 0);
-        if raw::get_bitstring(obj, &mut start, &mut bits) {
+        if let Some(leaf @ (_, start, bits)) = raw::get_bitstring(obj) {
             if bits % UNIT != 0 {
                 break IolistAction::Type;
             }
@@ -214,6 +326,9 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
                     break IolistAction::Overflow;
                 }
                 size += bits;
+                if let Some(stage) = stage.as_deref_mut() {
+                    stage.push_leaf(leaf);
+                }
             }
         } else if obj != Term::NIL {
             break IolistAction::Type;
@@ -228,6 +343,9 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
             if action == IolistAction::Ok {
                 state.have_size = true;
                 state.size = size;
+                if let Some(stage) = stage {
+                    stage.visits = init - yield_count;
+                }
             }
             drop(stack);
             state.finish_reds(p, init, yield_count);
@@ -245,6 +363,30 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
         }
     }
     action
+}
+
+/// Complete a fresh conversion from its stage when the copy pass would finish in this call:
+/// copy the staged bytes into the result and charge the copy pass's reductions.
+///
+/// The copy pass would revisit the same `V` nodes with `8 * R` yield counts, where `R` is the
+/// local reductions left after sizing; it neither yields nor stops early when `R > 0` and
+/// `V < 8 * R`, and staged leaves are below one copy quantum, so they add no copy ticks.
+// Speed deviation from erts/emulator/beam/erl_iolist.c (list_to_bitstring_engine): erts runs
+// generic_iolist_copy; the reductions, result and traps are those of that pass.
+pub(crate) fn publish_stage(
+    stage: &ByteStage,
+    copy: &mut CopyState,
+    p: &mut crate::CP<'_>,
+) -> bool {
+    let reds_left = copy.iolist.reds_left;
+    let init = YIELDS_PER_RED * reds_left;
+    if !stage.active || reds_left <= 0 || stage.visits >= init {
+        return false;
+    }
+    debug_assert_eq!(stage.len * 8, copy.iolist.size);
+    raw::publish_stage(copy.to_base, &stage.buf[..stage.len]);
+    copy.iolist.finish_reds(p, init, init - stage.visits);
+    true
 }
 
 /// `generic_iolist_copy(copy_state, VecThreshold, Unit, 0, 1)`.

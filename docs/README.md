@@ -18,5 +18,6 @@ Reference documentation for Arinsal, for users and contributors.
   - [Tier-2 JIT](runtime/tier2-jit.md)
   - [Flat copy-out for ETS rows](runtime/ets-flat-copy.md)
   - [Inet port protocol](runtime/inet-port-protocol.md)
+  - [Building binaries from byte lists](runtime/byte-list-building.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

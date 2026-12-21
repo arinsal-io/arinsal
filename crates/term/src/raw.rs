@@ -3019,13 +3019,17 @@ pub unsafe fn erts_build_sub_bitstring(
 // Port of erts/emulator/beam/erl_term.h (is_bitstring) and erl_bits.h (ERTS_GET_BITSTRING),
 // OTP-29.1.1.
 #[inline(always)]
-pub unsafe fn get_bitstring(term: Term, start_bit: &mut usize, bit_size: &mut usize) -> bool {
-    let Some((_, start, size)) = erts_get_bitstring(term) else {
-        return false;
-    };
-    *start_bit = start;
-    *bit_size = size;
-    true
+pub unsafe fn get_bitstring(term: Term) -> Option<(*const u8, usize, usize)> {
+    // A live term cannot have the header tag, so bit 0 distinguishes boxed terms.
+    if term.0 & 1 != 0 {
+        return None;
+    }
+    let header = boxed_word(term, 0);
+    if header & crate::BITSTRING_TAG_MASK != HEAP_BITS {
+        return None;
+    }
+    let view = BinRef::from_header(term, header);
+    Some((view.base as *const u8, view.start_bit(), view.bit_len()))
 }
 
 /// `is_byte(x)`: a small integer from zero through 255, tested in the tagged word.

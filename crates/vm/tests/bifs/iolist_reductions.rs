@@ -38,3 +38,35 @@ loop(F, X, N) -> F(X), loop(F, X, N - 1).
         .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+#[test]
+fn iolist_copy_finishes_at_yield_after_the_last_output_byte() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(iolist_copy_yield).
+-export([run/0]).
+
+run() ->
+    Empty = lists:duplicate(40000, []),
+    [measure([42 | Empty]), measure([Empty, 42])].
+
+measure(Input) ->
+    %% Start on a fresh timeslice so fixture construction cannot affect the trap point.
+    erlang:yield(),
+    {reductions, Before} = process_info(self(), reductions),
+    <<42>> = iolist_to_binary(Input),
+    {reductions, After} = process_info(self(), reductions),
+    After - Before.
+"#;
+    let beam = reference
+        .compile_named("iolist_copy_yield", source, &[])
+        .unwrap();
+    reference.load("iolist_copy_yield", &beam).unwrap();
+    let expected = reference.call("iolist_copy_yield", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("iolist_copy_yield", "run", &[], 1)
+        .unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}

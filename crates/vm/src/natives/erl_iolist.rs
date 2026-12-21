@@ -13,7 +13,8 @@
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_error_trapped, erts_bif_prep_trap};
 use crate::natives::erl_iolist_generic::{
-    CopyState, IolistAction, IolistState, NO_VEC, generic_iolist_copy, generic_iolist_size,
+    ByteStage, CopyState, IolistAction, IolistState, NO_VEC, generic_iolist_copy,
+    generic_iolist_size, publish_stage,
 };
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
@@ -100,7 +101,8 @@ struct L2bState {
     arg: Term,
     /// `ErtsL2BState.bif`: the BIF export whose error frame a resumed walk restores.
     bif: &'static arinsal_term::ExportEntry,
-    iolist_to_buf_size: fn(&mut IolistState, &mut crate::CP<'_>) -> IolistAction,
+    iolist_to_buf_size:
+        fn(&mut IolistState, &mut crate::CP<'_>, Option<&mut ByteStage>) -> IolistAction,
     iolist_to_buf: fn(&mut CopyState, &mut crate::CP<'_>) -> IolistAction,
 }
 
@@ -207,7 +209,7 @@ fn iolist_size_dispatch(
 ) -> Term {
     let gc_disabled = !mref.is_non_value();
     let error = loop {
-        match generic_iolist_size::<NO_VEC, 8>(&mut state.iolist, p) {
+        match generic_iolist_size::<NO_VEC, 8>(&mut state.iolist, p, None) {
             IolistAction::Yield => {
                 if !gc_disabled {
                     let parked = SizeState {
@@ -379,7 +381,10 @@ fn list_to_bitstring_bif(
         },
     };
     state.copy.iolist.reds_left = reds_left;
-    list_to_bitstring_dispatch(p, reg, &mut state, None)
+    // Only unit-8 output is staged: unit-1 output is bit-packed.
+    let mut stage = ByteStage::new();
+    let stage = (unit == 8).then_some(&mut stage);
+    list_to_bitstring_dispatch(p, reg, &mut state, None, stage)
 }
 
 /// `erts_internal:list_to_bitstring_continue/1`.
@@ -393,14 +398,18 @@ pub(crate) extern "C" fn list_to_bitstring_continue_1(
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
         holder.copy.iolist.set_reds_left(p);
-        list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref))
+        list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref), None)
     })
     .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
 }
 
 // Port of erts/emulator/beam/erl_iolist.c:837 (list_to_binary_size), OTP-29.1.1.
-fn list_to_binary_size(state: &mut IolistState, p: &mut crate::CP<'_>) -> IolistAction {
-    generic_iolist_size::<NO_VEC, 8>(state, p)
+fn list_to_binary_size(
+    state: &mut IolistState,
+    p: &mut crate::CP<'_>,
+    stage: Option<&mut ByteStage>,
+) -> IolistAction {
+    generic_iolist_size::<NO_VEC, 8>(state, p, stage)
 }
 
 // Port of erts/emulator/beam/erl_iolist.c:842 (list_to_binary_copy), OTP-29.1.1.
@@ -409,8 +418,13 @@ fn list_to_binary_copy(state: &mut CopyState, p: &mut crate::CP<'_>) -> IolistAc
 }
 
 // Port of erts/emulator/beam/erl_iolist.c:847 (list_to_bitstring_size), OTP-29.1.1.
-fn list_to_bitstring_size(state: &mut IolistState, p: &mut crate::CP<'_>) -> IolistAction {
-    generic_iolist_size::<NO_VEC, 1>(state, p)
+fn list_to_bitstring_size(
+    state: &mut IolistState,
+    p: &mut crate::CP<'_>,
+    stage: Option<&mut ByteStage>,
+) -> IolistAction {
+    debug_assert!(stage.is_none());
+    generic_iolist_size::<NO_VEC, 1>(state, p, None)
 }
 
 // Port of erts/emulator/beam/erl_iolist.c:852 (list_to_bitstring_copy), OTP-29.1.1.
@@ -418,19 +432,31 @@ fn list_to_bitstring_copy(state: &mut CopyState, p: &mut crate::CP<'_>) -> Iolis
     generic_iolist_copy::<1>(state, p, NO_VEC)
 }
 
-/// `list_to_bitstring_engine`.
+/// `list_to_bitstring_engine`. The first call of a conversion passes its [`ByteStage`]; when
+/// sizing finishes with the whole output staged and the copy pass could not yield, the staged
+/// bytes are the copy (docs/runtime/byte-list-building.md).
 // Port of erts/emulator/beam/erl_iolist.c (list_to_bitstring_engine), OTP-29.1.1.
 #[inline]
-fn list_to_bitstring_engine(sp: &mut L2bState, p: &mut crate::CP<'_>) -> IolistAction {
+fn list_to_bitstring_engine(
+    sp: &mut L2bState,
+    p: &mut crate::CP<'_>,
+    stage: Option<&mut ByteStage>,
+) -> IolistAction {
     // have_size == 0 until iolist_to_buf_size finishes.
     if !sp.copy.iolist.have_size {
-        let action = (sp.iolist_to_buf_size)(&mut sp.copy.iolist, p);
+        let mut stage = stage;
+        let action = (sp.iolist_to_buf_size)(&mut sp.copy.iolist, p, stage.as_deref_mut());
         if action != IolistAction::Ok {
             return action;
         }
         (sp.result, sp.copy.to_base) = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
             .bitstring_with_address(sp.copy.iolist.size);
         if sp.copy.iolist.size == 0 {
+            return IolistAction::Ok;
+        }
+        if let Some(stage) = stage
+            && publish_stage(stage, &mut sp.copy, p)
+        {
             return IolistAction::Ok;
         }
         sp.copy.iolist.obj = sp.arg;
@@ -451,9 +477,10 @@ fn list_to_bitstring_dispatch(
     reg: *mut Term,
     state: &mut L2bState,
     mref: Option<Term>,
+    stage: Option<&mut ByteStage>,
 ) -> Term {
     let gc_disabled = mref.is_some();
-    match list_to_bitstring_engine(state, p) {
+    match list_to_bitstring_engine(state, p, stage) {
         IolistAction::Ok => {
             if gc_disabled {
                 p.set_gc_enabled(true);
@@ -559,7 +586,8 @@ pub(crate) extern "C" fn iolist_to_iovec_continue_1(
 fn iolist_to_iovec_engine(state: &mut VecState, p: &mut crate::CP<'_>) -> IolistAction {
     // have_size == 0 until iolist_to_iovec_size finishes.
     if !state.copy.iolist.have_size {
-        let action = generic_iolist_size::<IOL2V_COPY_THRESHOLD, 8>(&mut state.copy.iolist, p);
+        let action =
+            generic_iolist_size::<IOL2V_COPY_THRESHOLD, 8>(&mut state.copy.iolist, p, None);
         if action != IolistAction::Ok {
             return action;
         }
