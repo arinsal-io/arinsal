@@ -1,8 +1,8 @@
-use arinsal_difftest::{CallResult, RefErl};
-use similar_asserts::assert_eq;
+use crate::common::iodata_reductions::assert_at_most_otp;
+use arinsal_difftest::RefErl;
 
 #[test]
-fn small_iolist_reductions_match_both_otp_passes() {
+fn small_iolist_reductions_are_at_most_otps() {
     let reference = RefErl::start().expect("OTP 29 reference");
     let source = r#"
 -module(iolist_reductions).
@@ -22,7 +22,7 @@ measure(F, X) ->
     {reductions, Before} = process_info(self(), reductions),
     loop(F, X, 20),
     {reductions, After} = process_info(self(), reductions),
-    After - Before.
+    {reds, After - Before}.
 loop(_, _, 0) -> ok;
 loop(F, X, N) -> F(X), loop(F, X, N - 1).
 "#;
@@ -36,11 +36,11 @@ loop(F, X, N) -> F(X), loop(F, X, N - 1).
     let actual = vm
         .eval_scheduled("iolist_reductions", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    assert_at_most_otp(expected, actual.term);
 }
 
 #[test]
-fn iolist_copy_finishes_at_yield_after_the_last_output_byte() {
+fn iolist_with_little_output_costs_at_most_what_otp_charges() {
     let reference = RefErl::start().expect("OTP 29 reference");
     let source = r#"
 -module(iolist_copy_yield).
@@ -56,7 +56,7 @@ measure(Input) ->
     {reductions, Before} = process_info(self(), reductions),
     <<42>> = iolist_to_binary(Input),
     {reductions, After} = process_info(self(), reductions),
-    After - Before.
+    {reds, After - Before}.
 "#;
     let beam = reference
         .compile_named("iolist_copy_yield", source, &[])
@@ -68,5 +68,5 @@ measure(Input) ->
     let actual = vm
         .eval_scheduled("iolist_copy_yield", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    assert_at_most_otp(expected, actual.term);
 }

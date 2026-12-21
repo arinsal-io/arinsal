@@ -7,6 +7,7 @@ use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_trap_export};
 use crate::natives::raw::{cons, link_cell, set_result_cdr};
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::raw::cons_run::{CellAreas, count_cells, reverse_cells};
 use arinsal_term::raw::{Cons, SubtractUnion, Tuple};
 use arinsal_term::{
     ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch,
@@ -16,10 +17,7 @@ use arinsal_term::{HeapAlloc, ProcessHeapHandle};
 use std::cell::Cell;
 
 mod raw;
-use raw::{
-    SubtractTree, reverse_alloc_loop, reverse_lookahead_loop, reverse_onheap_loop,
-    subtract_set_build, subtract_set_finish,
-};
+use raw::{SubtractTree, subtract_set_build, subtract_set_finish};
 
 /// `sizeof(ErtsAppendContext)` on a 64-bit build.
 // Port of erts/emulator/beam/erl_bif_lists.c (ErtsAppendContext), OTP-29.1.1.
@@ -864,7 +862,8 @@ fn lists_reverse_onheap(
     let alloc_end = alloc_start
         .wrapping_add(max_cells * 2)
         .min(heap_limit.wrapping_sub(2));
-    let (alloc_top, list, tail) = reverse_onheap_loop(alloc_start, alloc_end, list, tail);
+    let areas = || CellAreas::new(p.heap());
+    let (alloc_top, list, tail) = reverse_cells(areas, alloc_start, alloc_end, list, tail);
     let cells = (alloc_top as usize - alloc_start as usize) / 16;
     p.heap_mut().abi.htop = alloc_top;
     bump_reds(p, (cells / REVERSE_ONHEAP_PER_RED) as i32);
@@ -906,19 +905,19 @@ fn lists_reverse_alloc(
     tail: Term,
 ) -> Term {
     let max_cells = REVERSE_ALLOC_PER_RED * bif_reds_left(p);
-    let (lookahead, cells_left) = reverse_lookahead_loop(list, max_cells);
-    let cells = max_cells - cells_left;
+    let areas = CellAreas::new(p.heap());
+    let (cells, lookahead) = count_cells(|| areas, list, max_cells);
     bump_reds(p, (cells / REVERSE_ALLOC_PER_RED) as i32);
     if lookahead != Term::NIL && !is_list(lookahead) {
         return bif_badarg(c_p);
     }
     let alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
-    let (list, tail) = reverse_alloc_loop(alloc_top, alloc_end, list, tail);
+    let (_, list, tail) = reverse_cells(|| areas, alloc_top, alloc_end, list, tail);
     if list == Term::NIL {
         return tail;
     }
-    debug_assert!(cells_left == 0 && (cells == 0 || is_list(tail)));
+    debug_assert!(cells == max_cells);
     lists_reverse_trap(c_p, i, list, tail)
 }
 

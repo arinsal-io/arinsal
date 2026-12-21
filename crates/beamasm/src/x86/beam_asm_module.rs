@@ -1080,6 +1080,41 @@ impl BeamModuleAssembler {
         }
     }
 
+    /// The machine registers holding the X/Y slots `first` and `second`: their cached copies, else
+    /// ARG1 / ARG2 after one 8-byte load each. Both values are read before the caller writes any
+    /// slot, so sources and destinations may overlap.
+    ///
+    /// erts loads two adjacent slots with one 16-byte `vmovups` / `vpermilpd`. The slots are
+    /// usually written just before by two 8-byte stores; the CPU cannot forward those to one wider
+    /// load, which then waits until both have left the store queue.
+    // Speed deviation from erts/emulator/beam/jit/x86/instr_common.cpp (emit_move_two_words,
+    // emit_swap), OTP-29.1.1: docs/runtime/jit-slot-pair-moves.md.
+    pub fn load_slot_pair(&mut self, first: ArgVal, second: ArgVal) -> (Gp, Gp) {
+        let (m1, m2) = (Self::arg_ref(first), Self::arg_ref(second));
+        let cached2 = self.find_cache(m2);
+        let r1 = self.find_cache(m1).unwrap_or_else(|| {
+            let to = if cached2 == Some(ARG1) { ARG2 } else { ARG1 };
+            self.load_cached(to, m1);
+            to
+        });
+        let r2 = cached2.unwrap_or_else(|| {
+            let to = if r1 == ARG2 { ARG1 } else { ARG2 };
+            self.load_cached(to, m2);
+            to
+        });
+        (r1, r2)
+    }
+
+    /// Writes the adjacent X/Y slots `first` and `second` to the two words at `to`.
+    // Speed deviation from the 16-byte moves of erts/emulator/beam/jit/x86/instr_common.cpp
+    // (emit_put_cons, emit_put_tuple2), instr_fun.cpp (emit_i_make_fun3) and instr_map.cpp
+    // (emit_i_new_small_map_lit), OTP-29.1.1: see `load_slot_pair`.
+    pub fn mov_slot_pair_to_mem(&mut self, to: Mem, first: ArgVal, second: ArgVal) {
+        let (r1, r2) = self.load_slot_pair(first, second);
+        self.mov_preserve_cache_store(to, r1);
+        self.mov_preserve_cache_store(to.adjusted(8), r2);
+    }
+
     /// `mov_arg(ArgRegister to, Gp from, spill)`: stores and caches.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1764-1769 (mov_arg), OTP-29.1.1.
     pub fn mov_arg_from_reg(&mut self, to: ArgVal, from: Gp) {

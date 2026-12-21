@@ -20,6 +20,10 @@ pub(crate) fn read_size_word(ptr: *const u64) -> u64 {
     unsafe { ptr.read() }
 }
 
+/// `DEF_ESTACK_SIZE` (global.h): the inline length of `DECLARE_ESTACK` and the size of the
+/// block `ESTACK_SAVE` parks inline entries in.
+pub const DEF_ESTACK_SIZE: usize = 16;
+
 /// Saved `ErtsEStack` pointers for a yielding traversal.
 // Port of erts/emulator/beam/global.h (ErtsEStack / ESTACK_SAVE), OTP-29.1.1.
 pub struct ErtsSavedEStack<T, const N: usize> {
@@ -219,6 +223,13 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         self.sp = unsafe { self.sp.add(4) };
     }
 
+    /// The entries from the first pushed to the last.
+    #[inline(always)]
+    pub fn entries(&self) -> &[T] {
+        // SAFETY: the entries from `start` up to `sp` are initialized and borrowed with `self`.
+        unsafe { std::slice::from_raw_parts(self.start, self.len()) }
+    }
+
     /// The array the entries start at: the caller's default array or the grown block.
     #[inline(always)]
     pub(crate) fn start(&self) -> *mut T {
@@ -242,17 +253,24 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         saved.alloc_type.write(self.alloc_type);
         if self.start == self.default {
             let used = (self.sp as usize - self.start as usize) / std::mem::size_of::<T>();
-            let bytes = N * std::mem::size_of::<T>();
+            // erts parks inline entries in a DEF_ESTACK_SIZE block. A longer inline array
+            // parks them in the smallest doubling of that size that holds them, so a shallow
+            // trap does not allocate the whole inline length.
+            let mut capacity = N.min(DEF_ESTACK_SIZE);
+            while capacity < used {
+                capacity *= 2;
+            }
+            let bytes = capacity * std::mem::size_of::<T>();
             let block = erts_alloc(self.alloc_type, bytes);
             let start = block.as_ptr().cast::<T>();
             // SAFETY: the first `used` entries of the inline array are initialized and the
-            // allocator returned a distinct block with room for all `N` entries.
+            // allocator returned a distinct block with room for `capacity >= used` entries.
             unsafe { std::ptr::copy_nonoverlapping(self.start, start, used) };
             saved.start = start;
-            // SAFETY: `used <= N`, so this pointer stays within the new allocation.
+            // SAFETY: `used <= capacity`, so this pointer stays within the new allocation.
             saved.sp.write(unsafe { start.add(used) });
-            // SAFETY: the allocation contains exactly `N` entries.
-            saved.end.write(unsafe { start.add(N) });
+            // SAFETY: the allocation contains exactly `capacity` entries.
+            saved.end.write(unsafe { start.add(capacity) });
             saved.default.write(std::ptr::null_mut());
         } else {
             saved.start = self.start;

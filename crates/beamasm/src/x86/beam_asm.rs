@@ -658,26 +658,6 @@ impl BeamAssembler {
         self.align_code(4)
     }
 
-    /// `vmovups(dst, src)` to memory: `vmovups` with AVX, `movups` otherwise.
-    // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1002-1009 (vmovups), OTP-29.1.1.
-    pub fn vmovups_mx(&mut self, dst: Mem, src: enc::Xmm) {
-        if Self::has_cpu_feature(CpuFeature::Avx) {
-            self.emit(|e| e.vmovups_mx(dst, src))
-        } else {
-            self.emit(|e| e.movups_mx(dst, src))
-        }
-    }
-
-    /// `vmovups(dst, src)` from memory.
-    // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1002-1009 (vmovups), OTP-29.1.1.
-    pub fn vmovups_xm(&mut self, dst: enc::Xmm, src: Mem) {
-        if Self::has_cpu_feature(CpuFeature::Avx) {
-            self.emit(|e| e.vmovups_xm(dst, src))
-        } else {
-            self.emit(|e| e.movups_xm(dst, src))
-        }
-    }
-
     /// `emit_enter_runtime<Spec>()` with `NATIVE_ERLANG_STACK`:
     /// publishes what `Spec` names and switches to the runtime stack.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:699-816 (emit_enter_runtime),

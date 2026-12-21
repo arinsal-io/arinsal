@@ -15,7 +15,6 @@
 // (emit_garbage_collect), OTP-29.1.1.
 
 use super::{Tier2Home, Tier2Loc, Tier2Operand, fits_i32};
-use crate::common::args::{Relation, memory_relation};
 use crate::x86::beam_asm::register::{ARG3, ARG4, E, HTOP, TMP1};
 use crate::x86::beam_asm::{
     BeamAssembler, CpuFeature, TAG_PRIMARY_BOXED, TAG_PRIMARY_LIST, emit_boxed_val, get_car_ref,
@@ -99,29 +98,13 @@ impl BeamModuleAssembler {
         self.tier2_load_field(dst, qword_ptr(cons, offset));
     }
 
-    /// `get_list` of a value proved to be a cons cell: `hd := CAR(src)`, `tl := CDR(src)`, both
-    /// read before either is written. Adjacent destination slots take one 16-byte load and
-    /// store. Writes no value register but `hd`'s and `tl`'s ([`super::Tier2Clobber::NONE`]).
+    /// `get_list` of a value proved to be a cons cell: `hd := CAR(src)`, `tl := CDR(src)`. Each
+    /// half moves as one word, never as the 16-byte pair of erts (see [`Self::load_slot_pair`]).
+    /// Writes no value register but `hd`'s and `tl`'s ([`super::Tier2Clobber::NONE`]).
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_get_list), OTP-29.1.1.
     pub fn emit_tier2_get_list(&mut self, hd: Tier2Loc, tl: Tier2Loc, src: Tier2Operand) {
         let cons = self.tier2_read_reg(src, TMP1);
         let cons = self.asm.emit_ptr_val(cons, cons);
-        if let (Tier2Loc::Home(h), Tier2Loc::Home(t)) = (hd, tl) {
-            match memory_relation(h.to_arg_val(), t.to_arg_val()) {
-                Relation::Consecutive => {
-                    self.asm.vmovups_xm(Xmm(0), get_car_ref(cons, 16));
-                    self.asm.vmovups_mx(h.mem(16), Xmm(0));
-                    return;
-                }
-                Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                    self.asm
-                        .emit(|e| e.vpermilpd_xmi(Xmm(0), get_car_ref(cons, 16), 1));
-                    self.asm.vmovups_mx(t.mem(16), Xmm(0));
-                    return;
-                }
-                Relation::None | Relation::ReverseConsecutive => {}
-            }
-        }
         // A destination register may be the cell's own register (the list dies here): that
         // half is loaded last.
         if hd == Tier2Loc::Reg(cons) {
@@ -156,8 +139,8 @@ impl BeamModuleAssembler {
     }
 
     /// `put_cons` / `append_cons`: writes the cell `[head | tail]` at `HTOP + offset` and stores
-    /// its tagged pointer in `dst`. Head and tail in adjacent slots move as one 16-byte pair, as
-    /// BeamAsm does. `HTOP` itself is advanced by [`Self::emit_tier2_commit_htop`].
+    /// its tagged pointer in `dst`. Head and tail move as two words even from adjacent slots (see
+    /// [`Self::load_slot_pair`]). `HTOP` itself is advanced by [`Self::emit_tier2_commit_htop`].
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_put_cons, emit_append_cons,
     // emit_store_cons), OTP-29.1.1.
     pub fn emit_tier2_put_cons(
@@ -167,31 +150,8 @@ impl BeamModuleAssembler {
         tail: Tier2Operand,
         offset: i32,
     ) {
-        let cell = Mem::base_disp(HTOP, offset, 16);
-        match (head, tail) {
-            (Tier2Operand::Home(h), Tier2Operand::Home(t)) => {
-                match memory_relation(h.to_arg_val(), t.to_arg_val()) {
-                    Relation::Consecutive => {
-                        self.asm.vmovups_xm(Xmm(0), h.mem(16));
-                        self.asm.vmovups_mx(cell, Xmm(0));
-                    }
-                    Relation::ReverseConsecutive
-                        if BeamAssembler::has_cpu_feature(CpuFeature::Avx) =>
-                    {
-                        self.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), t.mem(16), 1));
-                        self.asm.vmovups_mx(cell, Xmm(0));
-                    }
-                    Relation::None | Relation::ReverseConsecutive => {
-                        self.tier2_store_mem(qword_ptr(HTOP, offset), head);
-                        self.tier2_store_mem(qword_ptr(HTOP, offset + 8), tail);
-                    }
-                }
-            }
-            _ => {
-                self.tier2_store_mem(qword_ptr(HTOP, offset), head);
-                self.tier2_store_mem(qword_ptr(HTOP, offset + 8), tail);
-            }
-        }
+        self.tier2_store_mem(qword_ptr(HTOP, offset), head);
+        self.tier2_store_mem(qword_ptr(HTOP, offset + 8), tail);
         self.tier2_store_heap_ptr(dst, offset + i32::from(TAG_PRIMARY_LIST));
     }
 

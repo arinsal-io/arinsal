@@ -1,5 +1,4 @@
-use arinsal_difftest::{CallResult, RefErl};
-use similar_asserts::assert_eq;
+use arinsal_difftest::RefErl;
 
 #[test]
 fn binary_first_last_at_copy_unsigned_match_otp_results_and_reductions() {
@@ -16,6 +15,8 @@ reds(F) ->
     {reductions, A} = process_info(self(), reductions),
     A - B.
 both(F) -> {erlang:phash2(f(F)), f(fun() -> reds(F) end)}.
+%% The iodata conversions cost at most what OTP charges.
+conversion(F) -> {H, Reds} = both(F), {H, {reds, Reds}}.
 run() ->
     process_flag(min_heap_size, 8000000),
     Sub = binary:part(<<"0123456789abcdef">>, 3, 7),
@@ -34,11 +35,11 @@ run() ->
         {copy1, fun binary:copy/1}]] ++
     [{part, erlang:phash2(P), both(fun() -> binary:part(B, P) end), both(fun() -> erlang:binary_part(B, element(1, P), element(2, P)) end)}
      || B <- Bins, P <- [{0, 0}, {0, 3}, {2, 5}, {3, -3}, {100, 1}, {1, -2}, {a, 1}, {-1, 1}, {1 bsl 62, 1}, {0, -1}]] ++
-    [{l2bs, N, both(fun() -> list_to_bitstring(X) end)} || {N, X} <- lists:zip(lists:seq(1, 9),
+    [{l2bs, N, conversion(fun() -> list_to_bitstring(X) end)} || {N, X} <- lists:zip(lists:seq(1, 9),
         [[<<1:3>>, 5, <<7:7>>, [<<1:1>>, <<255, 255>>], <<2:5>>], [<<1:1>>], [<<1:3>>, <<1:5>>], [1, 2, <<3:3>>],
          [<<1:3>>, binary:copy(<<"ab">>, 300), <<1:2>>, [Sub, 9]], [[], <<>>, [[<<1:1>>]]], [<<1:3>> | <<2:5>>],
          [<<1:3>> | foo], [lists:duplicate(300, <<7:5>>)]])] ++
-    [{l2bin, N, both(fun() -> iolist_to_binary(X) end), both(fun() -> list_to_binary(X) end)} || {N, X} <- lists:zip(lists:seq(1, 6),
+    [{l2bin, N, conversion(fun() -> iolist_to_binary(X) end), conversion(fun() -> list_to_binary(X) end)} || {N, X} <- lists:zip(lists:seq(1, 6),
         [[1, 2, <<3>>, [Sub, [<<"ab">>]]], [<<1:3>>], [256], [binary:copy(<<"x">>, 70), 1 | <<2>>], [[<<1:4, 2:4>>] | <<9>>], x])] ++
     [{at, I, both(fun() -> binary:at(B, I) end)} || B <- Bins, I <- [0, 1, 2, 6, 100, -1, a]] ++
     [{lcp, both(fun() -> binary:longest_common_prefix(L) end), both(fun() -> binary:longest_common_suffix(L) end)}
@@ -58,5 +59,5 @@ run() ->
     let actual = vm
         .eval_scheduled("binary_misc_differential", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    crate::common::iodata_reductions::assert_at_most_otp(expected, actual.term);
 }

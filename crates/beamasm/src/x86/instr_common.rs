@@ -215,72 +215,35 @@ impl BeamModuleAssembler {
         dst2: ArgRegister,
     ) {
         let (src1, dst1, src2, dst2) = (src1.into(), dst1.into(), src2.into(), dst2.into());
-        let reg = |arg| get_arg_ref(arg, 8);
-        let src_ptr = reg(src1).with_size(16);
         debug_assert!(
             memory_relation(src1, src2) == Relation::Consecutive,
             "move_two_words sources not consecutive"
         );
-        let (d1, d2) = (reg(dst1), reg(dst2));
-        match memory_relation(dst1, dst2) {
-            Relation::Consecutive => {
-                let dst_ptr = d1.with_size(16);
-                self.preserve_cache(&[], &[d1, d2], |m| {
-                    m.asm.vmovups_xm(Xmm(0), src_ptr);
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                })
-            }
-            Relation::ReverseConsecutive => {
-                let dst_ptr = d2.with_size(16);
-                if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-                    // "(moving and swapping)": load and swap.
-                    self.preserve_cache(&[], &[d1, d2], |m| {
-                        m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), src_ptr, 1));
-                        {
-                            m.asm.emit(|e| e.vmovups_mx(dst_ptr, Xmm(0)));
-                        }
-                    })
-                } else {
-                    self.mov_arg_to_reg(ARG1, src1);
-                    self.mov_arg_to_reg(ARG2, src2);
-                    self.mov_arg_from_reg(dst1, ARG1);
-                    self.mov_arg_from_reg(dst2, ARG2)
-                }
-            }
-            Relation::None => debug_assert!(false, "move_two_words destinations not adjacent"),
-        }
+        debug_assert!(
+            memory_relation(dst1, dst2) != Relation::None,
+            "move_two_words destinations not adjacent"
+        );
+        // erts moves the pair with one 16-byte `vmovups` / `vpermilpd` load and store.
+        let (r1, r2) = self.load_slot_pair(src1, src2);
+        self.mov_arg_from_reg(dst1, r1);
+        self.mov_arg_from_reg(dst2, r2)
     }
 
     /// `swap R1 R2`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:709-748 (emit_swap), OTP-29.1.1.
     pub fn emit_swap(&mut self, r1: ArgRegister, r2: ArgRegister) {
         let (r1, r2) = (r1.into(), r2.into());
-        let reg = |arg| get_arg_ref(arg, 8);
-        let (m1, m2) = (reg(r1), reg(r2));
-        let relation = if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-            memory_relation(r1, r2)
-        } else {
-            Relation::None
-        };
-        let ptr = match relation {
-            Relation::Consecutive => m1.with_size(16),
-            Relation::ReverseConsecutive => m2.with_size(16),
+        let (v1, v2) = match memory_relation(r1, r2) {
+            // erts swaps adjacent slots with one 16-byte `vpermilpd` load and store.
+            Relation::Consecutive | Relation::ReverseConsecutive => self.load_slot_pair(r1, r2),
             Relation::None => {
                 self.mov_arg_to_reg(ARG1, r1);
                 self.mov_arg_to_reg(ARG2, r2);
-                self.mov_arg_from_reg(r2, ARG1);
-                return self.mov_arg_from_reg(r1, ARG2);
+                (ARG1, ARG2)
             }
         };
-        // "(swapping using AVX)": load and swap, then store back.
-        self.preserve_cache(&[], &[m1, m2], |m| {
-            m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), ptr, 1));
-            {
-                m.asm.emit(|e| e.vmovups_mx(ptr, Xmm(0)));
-            }
-        })
+        self.mov_arg_from_reg(r2, v1);
+        self.mov_arg_from_reg(r1, v2)
     }
 
     /// `i_trim Words`.
@@ -317,40 +280,14 @@ impl BeamModuleAssembler {
     ) {
         let (hd, tl) = (hd.into(), tl.into());
         let boxed_ptr = self.asm.emit_ptr_val(src, src);
-        let hd_ref = arg_ref(hd, 8);
-        let tl_ref = arg_ref(tl, 8);
-        match memory_relation(hd, tl) {
-            Relation::Consecutive => {
-                let dst_ptr = arg_ref(hd, 16);
-                let src_ptr = get_car_ref(boxed_ptr, 16);
-                self.preserve_cache(&[], &[hd_ref, tl_ref], |m| {
-                    m.asm.vmovups_xm(Xmm(0), src_ptr);
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                });
-            }
-            Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                let dst_ptr = arg_ref(tl, 16);
-                let src_ptr = get_car_ref(boxed_ptr, 16);
-                self.preserve_cache(&[], &[hd_ref, tl_ref], |m| {
-                    m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), src_ptr, 1));
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                });
-            }
-            Relation::None | Relation::ReverseConsecutive => {
-                self.preserve_cache(&[ARG2, ARG3], &[], |m| {
-                    m.asm.emit(|e| e.mov_rm(ARG2, get_car_ref(boxed_ptr, 8)));
-                    {
-                        m.asm.emit(|e| e.mov_rm(ARG3, get_cdr_ref(boxed_ptr, 8)));
-                    }
-                });
-                self.mov_arg_from_reg(hd, ARG2);
-                self.mov_arg_from_reg(tl, ARG3);
-            }
-        }
+        // erts loads a cell with adjacent destinations as 16 bytes. Two words here: the cell is
+        // often fresh, written by two 8-byte stores, and the halves stay in the register cache.
+        self.preserve_cache(&[ARG2, ARG3], &[], |m| {
+            m.asm.emit(|e| e.mov_rm(ARG2, get_car_ref(boxed_ptr, 8)));
+            m.asm.emit(|e| e.mov_rm(ARG3, get_cdr_ref(boxed_ptr, 8)));
+        });
+        self.mov_arg_from_reg(hd, ARG2);
+        self.mov_arg_from_reg(tl, ARG3)
     }
 
     /// `get_list Src Hd Tl`.
@@ -495,69 +432,36 @@ impl BeamModuleAssembler {
             .expect("tuple element displacement")
             .get();
         let (dst1, dst2) = (dst1.into(), dst2.into());
-        let element_ptr = emit_boxed_val(ARG2, element, 16);
+        let load = |m: &mut Self| {
+            m.asm
+                .emit(|e| e.mov_rm(ARG1, emit_boxed_val(ARG2, element, 8)));
+            m.asm
+                .emit(|e| e.mov_rm(ARG3, emit_boxed_val(ARG2, element + 8, 8)));
+        };
+        // erts loads elements with adjacent destinations as 16 bytes and keeps the register
+        // cache; see `emit_get_list_from_reg`.
         match memory_relation(dst1, dst2) {
-            Relation::Consecutive => {
-                let dst_ptr = arg_ref(dst1, 16);
-                let first = arg_ref(dst1, 8);
-                let second = arg_ref(dst2, 8);
-                self.preserve_cache(&[], &[first, second], |m| {
-                    m.asm.vmovups_xm(Xmm(0), element_ptr);
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                });
+            Relation::Consecutive | Relation::ReverseConsecutive => {
+                self.preserve_cache(&[ARG1, ARG3], &[], load);
             }
-            Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                let dst_ptr = arg_ref(dst2, 16);
-                let first = arg_ref(dst1, 8);
-                let second = arg_ref(dst2, 8);
-                self.preserve_cache(&[], &[first, second], |m| {
-                    m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), element_ptr, 1));
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                });
-            }
-            Relation::None | Relation::ReverseConsecutive => {
-                self.asm
-                    .emit(|e| e.mov_rm(ARG1, emit_boxed_val(ARG2, element, 8)));
-                self.asm
-                    .emit(|e| e.mov_rm(ARG3, emit_boxed_val(ARG2, element + 8, 8)));
-                self.mov_arg_from_reg(dst1, ARG1);
-                self.mov_arg_from_reg(dst2, ARG3);
-            }
+            Relation::None => load(self),
         }
+        self.mov_arg_from_reg(dst1, ARG1);
+        self.mov_arg_from_reg(dst2, ARG3)
     }
 
     /// Writes a cons cell at HTOP and leaves its tagged pointer in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:763-801 (emit_put_cons), OTP-29.1.1.
     pub fn emit_put_cons(&mut self, hd: ArgSource, tl: ArgSource) {
         let (hd, tl) = (hd.into(), tl.into());
+        let cell = Mem::base_disp(HTOP, 0, 8);
         match memory_relation(hd, tl) {
-            Relation::Consecutive => {
-                let src_ptr = arg_ref(hd, 16);
-                let dst_ptr = Mem::base_disp(HTOP, 0, 16);
-                self.preserve_cache(&[], &[], |m| {
-                    m.asm.vmovups_xm(Xmm(0), src_ptr);
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                });
+            Relation::Consecutive | Relation::ReverseConsecutive => {
+                self.mov_slot_pair_to_mem(cell, hd, tl);
             }
-            Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                let src_ptr = arg_ref(tl, 16);
-                let dst_ptr = Mem::base_disp(HTOP, 0, 16);
-                self.preserve_cache(&[], &[], |m| {
-                    m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), src_ptr, 1));
-                    {
-                        m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                    }
-                });
-            }
-            Relation::None | Relation::ReverseConsecutive => {
-                self.mov_arg_to_mem(Mem::base_disp(HTOP, 0, 8), hd, ARG1);
-                self.mov_arg_to_mem(Mem::base_disp(HTOP, 8, 8), tl, ARG1);
+            Relation::None => {
+                self.mov_arg_to_mem(cell, hd, ARG1);
+                self.mov_arg_to_mem(cell.adjusted(8), tl, ARG1);
             }
         }
         self.preserve_cache(&[ARG2], &[], |m| {
@@ -586,61 +490,34 @@ impl BeamModuleAssembler {
                 index += 1;
                 continue;
             }
-            match memory_relation(args[index], args[index + 1]) {
-                Relation::Consecutive => {
-                    let src_ptr = arg_ref(args[index], 16);
-                    let dst_ptr = dst_ptr.with_size(16);
-                    self.preserve_cache(&[], &[], |m| {
-                        m.asm.vmovups_xm(Xmm(0), src_ptr);
-                        {
-                            m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                        }
-                    });
-                    index += 2;
-                }
-                Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                    let src_ptr = arg_ref(args[index + 1], 16);
-                    let dst_ptr = dst_ptr.with_size(16);
-                    self.preserve_cache(&[], &[], |m| {
-                        m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), src_ptr, 1));
-                        {
-                            m.asm.vmovups_mx(dst_ptr, Xmm(0));
-                        }
-                    });
-                    index += 2;
-                }
-                Relation::ReverseConsecutive => {
-                    self.mov_arg_to_mem(dst_ptr, args[index], ARG1);
-                    index += 1;
-                }
-                Relation::None => {
-                    if repeated_value == args[index] {
-                        self.mov_preserve_cache_store(dst_ptr, RET);
-                        index += 1;
-                        continue;
-                    }
-                    let mut end = index + 1;
-                    while end < args.len() && args[index] == args[end] {
-                        end += 1;
-                    }
-                    if end - index < 2 {
-                        self.mov_arg_to_mem(dst_ptr, args[index], ARG1);
-                    } else {
-                        repeated_value = args[index];
-                        self.mov_arg_to_reg(RET, repeated_value);
-                        while index < end {
-                            let offset =
-                                Disp::try_from((index + 1) * 8).expect("tuple field displacement");
-                            let element_dst = Mem::base_disp(HTOP, offset.get(), 8);
-                            self.preserve_cache(&[], &[], |m| {
-                                m.asm.emit(|e| e.mov_mr(element_dst, RET));
-                            });
-                            index += 1;
-                        }
-                        continue;
-                    }
-                    index += 1;
-                }
+            if memory_relation(args[index], args[index + 1]) != Relation::None {
+                self.mov_slot_pair_to_mem(dst_ptr, args[index], args[index + 1]);
+                index += 2;
+                continue;
+            }
+            if repeated_value == args[index] {
+                self.mov_preserve_cache_store(dst_ptr, RET);
+                index += 1;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < args.len() && args[index] == args[end] {
+                end += 1;
+            }
+            if end - index < 2 {
+                self.mov_arg_to_mem(dst_ptr, args[index], ARG1);
+                index += 1;
+                continue;
+            }
+            repeated_value = args[index];
+            self.mov_arg_to_reg(RET, repeated_value);
+            while index < end {
+                let offset = Disp::try_from((index + 1) * 8).expect("tuple field displacement");
+                let element_dst = Mem::base_disp(HTOP, offset.get(), 8);
+                self.preserve_cache(&[], &[], |m| {
+                    m.asm.emit(|e| e.mov_mr(element_dst, RET));
+                });
+                index += 1;
             }
         }
 

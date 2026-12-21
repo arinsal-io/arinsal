@@ -5,7 +5,7 @@ use crate::heap::{
 };
 use crate::literal::LiteralAreas;
 use crate::raw::DEF_WSTACK_SIZE;
-use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
+use crate::raw::estack::{DEF_EQUEUE_SIZE, DEF_ESTACK_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, ErlOffHeap, FUN, HEAP_BITS,
     HeapAlloc, HeapWithOffHeap, MAP, Node, RECORD, REF, SUB_BITS, Term, size_object,
@@ -1083,8 +1083,6 @@ fn heap_bits_words(num_bits: usize) -> usize {
     2 + nbytes.div_ceil(8)
 }
 
-/// `DEF_ESTACK_SIZE` (global.h:322): the default array of the sharing table.
-const DEF_ESTACK_SIZE: usize = 16;
 /// `TAG_PRIMARY_HEADER`, `_TAG_PRIMARY_MASK` and `_HEADER_SUBTAG_MASK` (erl_term.h).
 const TAG_PRIMARY_HEADER: u64 = 0;
 const HEADER_SUBTAG_MASK: u64 = 0x3c;

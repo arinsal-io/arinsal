@@ -1,14 +1,14 @@
 //! Port of erts/emulator/beam/jit/x86/instr_fun.cpp, OTP-29.1.1.
 
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
-use arinsal_x64::enc::{CondCode, Gp, Xmm, dword_ptr, qword_ptr, xmmword_ptr};
+use arinsal_x64::enc::{CondCode, Gp, dword_ptr, qword_ptr};
 
 use super::beam_asm::register::{
     ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG3, ARG4, ARG5, C_P, E, HTOP, RET,
 };
 use super::beam_asm::{
-    BeamAssembler, CpuFeature, Distance, Update, emit_boxed_val, get_arg_ref, get_car_ref,
-    get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
+    Distance, Update, emit_boxed_val, get_car_ref, get_cdr_ref, get_x_ref_at, process, process_ref,
+    tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
@@ -224,12 +224,14 @@ impl BeamModuleAssembler {
         self.asm.bind(trampoline);
         let fun_thing = self.asm.emit_ptr_val(ARG4, ARG4);
         debug_assert!(num_free > 0);
-        self.asm.emit_copy_words(
-            emit_boxed_val(fun_thing, FUN_ENV_OFFSET, 8),
-            get_x_ref_at(effective_arity, 8),
-            num_free,
-            RET,
-        );
+        // erts copies with `emit_copy_words`. Word by word here: a fun is often called right after
+        // it is made, and a vector load cannot forward from the stores that wrote its environment.
+        for index in 0..num_free {
+            let src = emit_boxed_val(fun_thing, FUN_ENV_OFFSET + index * 8, 8);
+            self.asm.emit(|e| e.mov_rm(RET, src));
+            let dst = get_x_ref_at(effective_arity + index as u32, 8);
+            self.asm.emit(|e| e.mov_mr(dst, RET));
+        }
         let target = self.resolve_beam_label(label);
         self.asm.jmp(target);
     }
@@ -262,36 +264,14 @@ impl BeamModuleAssembler {
 
         let mut index = 0;
         while index < env.len() {
+            let destination = qword_ptr(HTOP, FUN_ENV_OFFSET + (index as i32 * 8));
             let next = env.get(index + 1).copied().unwrap_or(ArgVal::immed(0x3b));
-            match memory_relation(env[index], next) {
-                Relation::Consecutive => {
-                    let source = get_arg_ref(env[index], 16);
-                    let destination = xmmword_ptr(HTOP, FUN_ENV_OFFSET + (index as i32 * 8));
-                    self.preserve_cache(&[], &[], |m| {
-                        m.asm.vmovups_xm(Xmm(0), source);
-                        {
-                            m.asm.vmovups_mx(destination, Xmm(0));
-                        }
-                    });
-                    index += 2;
-                }
-                Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                    let source_arg = env[index + 1];
-                    let source = get_arg_ref(source_arg, 16);
-                    let destination = xmmword_ptr(HTOP, FUN_ENV_OFFSET + (index as i32 * 8));
-                    self.preserve_cache(&[], &[], |m| {
-                        m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), source, 1));
-                        {
-                            m.asm.emit(|e| e.vmovups_mx(destination, Xmm(0)));
-                        }
-                    });
-                    index += 2;
-                }
-                Relation::None | Relation::ReverseConsecutive => {
-                    let destination = qword_ptr(HTOP, FUN_ENV_OFFSET + (index as i32 * 8));
-                    self.mov_arg_to_mem(destination, env[index], ARG1);
-                    index += 1;
-                }
+            if memory_relation(env[index], next) != Relation::None {
+                self.mov_slot_pair_to_mem(destination, env[index], next);
+                index += 2;
+            } else {
+                self.mov_arg_to_mem(destination, env[index], ARG1);
+                index += 1;
             }
         }
 

@@ -268,7 +268,9 @@ fn crash_dump_scheduler_blocks_match_otp() {
                 .expect("a section follows the scheduler block");
         assert!(lines[next].starts_with('='), "{program:?}: {}", lines[next]);
         // Values (flags, lengths, addresses) differ between runs; field names, section
-        // headers and the functions of the stack trace do not.
+        // headers and the functions of the stack trace do not. The offset in a function's
+        // native code (`+ 604`) is the length of our code, not of erts'
+        // (docs/runtime/jit-slot-pair-moves.md).
         lines
             .iter()
             .map(|line| {
@@ -276,6 +278,9 @@ fn crash_dump_scheduler_blocks_match_otp() {
                     (*line).to_owned()
                 } else if line.starts_with("0x") {
                     let function = line.find(" (").map_or("", |at| &line[at..]);
+                    let function = function
+                        .split_once(" + ")
+                        .map_or(function, |(name, _)| name);
                     format!("<sp>:SReturn addr <cp>{function}")
                 } else {
                     line.split_once(':')

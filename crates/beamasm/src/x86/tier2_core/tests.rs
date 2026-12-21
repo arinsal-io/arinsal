@@ -570,54 +570,59 @@ fn t2_6_min_max_cmov_and_small_facts_drop_generic_path() {
     }
 }
 
-/// `get_list` reads the cell once; adjacent destinations (and adjacent `put_cons` operands) move
-/// as one 16-byte pair, swapped with `vpermilpd` when reversed, as `emit_get_list` and
-/// `emit_put_cons` do.
+/// `get_list` reads the cell pointer once and moves each half as one word, for adjacent
+/// destinations too, and `put_cons` stores adjacent operands word by word: a 16-byte load of two
+/// words written apart waits for both stores (docs/runtime/jit-slot-pair-moves.md).
 #[test]
-fn t2_6_get_list_and_paired_put_cons_use_beamasm_pair_forms() {
-    use crate::x86::beam_asm::{BeamAssembler, CpuFeature};
+fn t2_6_get_list_and_put_cons_move_word_by_word() {
     let x0 = Tier2Operand::Home(Tier2Home::X(0));
     let x1 = Tier2Operand::Home(Tier2Home::X(1));
     let x2 = Tier2Operand::Home(Tier2Home::X(2));
-    // mov r10,[rbx]; vmovq xmm0,[r10-1]; vmovq [rbx+0x18],xmm0; vmovq xmm0,[r10+7];
-    // vmovq [rbx],xmm0: the cell pointer stays in r10 and the halves go through xmm0, so no
-    // value register is written and the head may land before the tail is read.
-    assert_eq!(
-        t2_6_hex(&t2_6_code(|ba, _| ba.emit_tier2_get_list(
-            Tier2Loc::Home(Tier2Home::X(3)),
-            Tier2Loc::Home(Tier2Home::X(0)),
-            x0
-        ))),
-        "4c 8b 13 c4 c1 7a 7e 42 ff c5 f9 d6 43 18 c4 c1 7a 7e 42 07 c5 f9 d6 03"
-    );
-    // The pair forms below are the VEX encodings of an AVX host (the x86 gate machine).
-    if !BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
+    if !super::super::beam_asm::BeamAssembler::has_cpu_feature(
+        super::super::beam_asm::CpuFeature::Avx,
+    ) {
         return;
     }
-    // Consecutive: mov r10,[rbx]; vmovups xmm0,[r10-1]; vmovups [rbx+8],xmm0
-    let pair = t2_6_code(|ba, _| {
-        ba.emit_tier2_get_list(
-            Tier2Loc::Home(Tier2Home::X(1)),
-            Tier2Loc::Home(Tier2Home::X(2)),
-            x0,
-        )
-    });
-    assert_eq!(t2_6_hex(&pair), "4c 8b 13 c4 c1 78 10 42 ff c5 f8 11 43 08");
-    // Reversed pair in X1/X2 as `rev/2` has it: vpermilpd xmm0,[rbx+8],1; vmovups [r15],xmm0;
-    // lea r10,[r15+1]; mov [rbx+8],r10.
+    // mov r10,[rbx]; vmovq xmm0,[r10-1]; vmovq [hd],xmm0; vmovq xmm0,[r10+7]; vmovq [tl],xmm0: the
+    // cell pointer stays in r10 and the halves go through xmm0, so no value register is written
+    // and the head may land before the tail is read.
+    for (hd, tl, code) in [
+        (
+            3,
+            0,
+            "4c 8b 13 c4 c1 7a 7e 42 ff c5 f9 d6 43 18 c4 c1 7a 7e 42 07 c5 f9 d6 03",
+        ),
+        (
+            1,
+            2,
+            "4c 8b 13 c4 c1 7a 7e 42 ff c5 f9 d6 43 08 c4 c1 7a 7e 42 07 c5 f9 d6 43 10",
+        ),
+        (
+            2,
+            1,
+            "4c 8b 13 c4 c1 7a 7e 42 ff c5 f9 d6 43 10 c4 c1 7a 7e 42 07 c5 f9 d6 43 08",
+        ),
+    ] {
+        let (hd, tl) = (Tier2Home::X(hd), Tier2Home::X(tl));
+        let ours =
+            t2_6_code(|ba, _| ba.emit_tier2_get_list(Tier2Loc::Home(hd), Tier2Loc::Home(tl), x0));
+        assert_eq!(t2_6_hex(&ours), code);
+    }
+    // Reversed pair in X1/X2 as `rev/2` has it: mov r10,[rbx+16]; mov [r15],r10; mov r10,[rbx+8];
+    // mov [r15+8],r10; lea r10,[r15+1]; mov [rbx+8],r10.
     let cons =
         t2_6_code(|ba, _| ba.emit_tier2_put_cons(Tier2Loc::Home(Tier2Home::X(1)), x2, x1, 0));
     assert_eq!(
         t2_6_hex(&cons),
-        "c4 e3 79 05 43 08 01 c4 c1 78 11 07 4d 8d 57 01 4c 89 53 08"
+        "4c 8b 53 10 4d 89 17 4c 8b 53 08 4d 89 57 08 4d 8d 57 01 4c 89 53 08"
     );
-    // Consecutive operands at a pending offset: vmovups xmm0,[rbx+8]; vmovups [r15+16],xmm0;
-    // lea r10,[r15+17]; mov [rbx+24],r10.
+    // Consecutive operands at a pending offset: mov r10,[rbx+8]; mov [r15+16],r10;
+    // mov r10,[rbx+16]; mov [r15+24],r10; lea r10,[r15+17]; mov [rbx+24],r10.
     let cons =
         t2_6_code(|ba, _| ba.emit_tier2_put_cons(Tier2Loc::Home(Tier2Home::X(3)), x1, x2, 16));
     assert_eq!(
         t2_6_hex(&cons),
-        "c5 f8 10 43 08 c4 c1 78 11 47 10 4d 8d 57 11 4c 89 53 18"
+        "4c 8b 53 08 4d 89 57 10 4c 8b 53 10 4d 89 57 18 4d 8d 57 11 4c 89 53 18"
     );
 }
 

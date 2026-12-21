@@ -15,7 +15,7 @@ use super::beam_asm::register::{
 };
 use super::beam_asm::{
     BeamAssembler, CpuFeature, TAG_PRIMARY_LIST, TAG_PRIMARY_MASK, Update, emit_boxed_val,
-    get_arg_ref, get_car_ref, get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
+    get_car_ref, get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
@@ -543,52 +543,18 @@ impl BeamModuleAssembler {
         self.asm
             .emit(|e| e.mov_mi(qword_ptr(HTOP, 0), MAP_HEADER_FLATMAP as i64));
 
-        let mut i = 1;
-        while i < size - 1 {
-            let dst0 = qword_ptr(HTOP, (i * 8) as i32);
-            let dst1 = qword_ptr(HTOP, ((i + 1) * 8) as i32);
-            let first = data[i];
-            let second = data[i + 1];
-            match memory_relation(first, second) {
-                Relation::Consecutive => {
-                    let src = get_arg_ref(first, 16);
-                    self.asm.vmovups_xm(enc::Xmm(0), src);
-                    self.asm.vmovups_mx(dst0.with_size(16), enc::Xmm(0));
+        // The size and the keys, then the values two by two.
+        for (index, pair) in data[1..].chunks(2).enumerate() {
+            let to = qword_ptr(HTOP, ((2 * index + 1) * 8) as i32);
+            match *pair {
+                [first, second] if memory_relation(first, second) != Relation::None => {
+                    self.mov_slot_pair_to_mem(to, first, second);
                 }
-                Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                    let src = get_arg_ref(second, 16);
-                    self.asm.emit(|e| e.vpermilpd_xmi(enc::Xmm(0), src, 1));
-                    self.asm.vmovups_mx(dst0.with_size(16), enc::Xmm(0));
-                }
-                Relation::ReverseConsecutive | Relation::None => {
-                    for (dst, value) in [(dst0, first), (dst1, second)] {
-                        if let ArgVal {
-                            ty: Type::Word,
-                            val: value,
-                        } = value
-                            && i32::try_from(value).is_ok()
-                        {
-                            self.asm.emit(|e| e.mov_mi(dst, value as i64));
-                        } else {
-                            self.mov_arg_to_mem(dst, value, ARG1);
-                        }
+                _ => {
+                    for (offset, &value) in pair.iter().enumerate() {
+                        self.mov_arg_to_mem(to.adjusted((offset * 8) as i32), value, ARG1);
                     }
                 }
-            }
-            i += 2;
-        }
-
-        if i < size {
-            let dst = qword_ptr(HTOP, (i * 8) as i32);
-            if let ArgVal {
-                ty: Type::Word,
-                val: value,
-            } = data[i]
-                && i32::try_from(value).is_ok()
-            {
-                self.asm.emit(|e| e.mov_mi(dst, value as i64));
-            } else {
-                self.mov_arg_to_mem(dst, data[i], ARG1);
             }
         }
         self.asm

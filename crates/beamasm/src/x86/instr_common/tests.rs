@@ -466,6 +466,156 @@ fn move_reuses_cached_register() {
     }
 }
 
+fn asm(lines: &[&str]) -> Option<Vec<u8>> {
+    gnu_as(&lines.iter().map(|line| (*line).into()).collect::<Vec<_>>())
+}
+
+// No instruction loads two X/Y slots, or the two words of a cell or a tuple, as 16 bytes, whatever
+// the relation of its operands: both sources are read before a slot is written, and every value
+// stays in the register cache for the next instruction.
+#[test]
+fn slot_pairs_move_word_by_word() {
+    let (x, y) = (ArgVal::xreg, ArgVal::yreg);
+    let check = |emit: &dyn Fn(&mut BeamModuleAssembler), expected: &[&str]| {
+        if let Some(expected_bytes) = asm(expected) {
+            assert_eq!(emitted(emit), expected_bytes, "{expected:?}");
+        }
+    };
+    let load_x1_x2 = ["mov rdi, qword ptr [rbx+8]", "mov rsi, qword ptr [rbx+16]"];
+    // Overlapping, reversed and Y destinations.
+    for (dst1, dst2, store1, store2) in [
+        (x(2), x(3), "[rbx+16]", "[rbx+24]"),
+        (x(1), x(0), "[rbx+8]", "[rbx]"),
+        (y(0), y(1), "[rsp]", "[rsp+8]"),
+    ] {
+        let store1 = format!("mov qword ptr {store1}, rdi");
+        let store2 = format!("mov qword ptr {store2}, rsi");
+        check(
+            &|m| m.emit_move_two_words(x(1).r#as(), dst1.r#as(), x(2).r#as(), dst2.r#as()),
+            &[load_x1_x2[0], load_x1_x2[1], &store1, &store2],
+        );
+    }
+    check(
+        &|m| m.emit_swap(x(1).r#as(), x(2).r#as()),
+        &[
+            load_x1_x2[0],
+            load_x1_x2[1],
+            "mov qword ptr [rbx+16], rdi",
+            "mov qword ptr [rbx+8], rsi",
+        ],
+    );
+    check(
+        &|m| m.emit_put_cons(x(2).r#as(), x(1).r#as()),
+        &[
+            "mov rdi, qword ptr [rbx+16]",
+            "mov rsi, qword ptr [rbx+8]",
+            "mov qword ptr [r15], rdi",
+            "mov qword ptr [r15+8], rsi",
+            "lea rsi, [r15+1]",
+        ],
+    );
+    // {x2, y0, y1}: the pair starts at the second element.
+    check(
+        &|m| {
+            m.emit_put_tuple2(
+                x(0).r#as(),
+                ArgVal::word(3 << 6).r#as(),
+                &[x(2), y(0), y(1)],
+            )
+        },
+        &[
+            "mov qword ptr [r15], 192",
+            "mov rdi, qword ptr [rbx+16]",
+            "mov qword ptr [r15+8], rdi",
+            "mov rdi, qword ptr [rsp]",
+            "mov rsi, qword ptr [rsp+8]",
+            "mov qword ptr [r15+16], rdi",
+            "mov qword ptr [r15+24], rsi",
+            "lea r10, [r15+2]",
+            "add r15, 32",
+            "mov qword ptr [rbx], r10",
+        ],
+    );
+    // The words of a cell or a tuple, for adjacent and reversed destinations.
+    for (dst1, dst2, store1, store2) in [
+        (x(1), x(2), "[rbx+8]", "[rbx+16]"),
+        (x(2), x(1), "[rbx+16]", "[rbx+8]"),
+    ] {
+        let store = |to: &str, from: &str| format!("mov qword ptr {to}, {from}");
+        check(
+            &|m| m.emit_get_list(x(0).r#as(), dst1.r#as(), dst2.r#as()),
+            &[
+                "mov rdi, qword ptr [rbx]",
+                "mov rsi, qword ptr [rdi-1]",
+                "mov rdx, qword ptr [rdi+7]",
+                &store(store1, "rsi"),
+                &store(store2, "rdx"),
+            ],
+        );
+        check(
+            &|m| {
+                m.emit_get_two_tuple_elements(
+                    x(0).r#as(),
+                    ArgVal::word(8).r#as(),
+                    dst1.r#as(),
+                    dst2.r#as(),
+                )
+            },
+            &[
+                "mov rdi, qword ptr [rsi+6]",
+                "mov rdx, qword ptr [rsi+14]",
+                &store(store1, "rdi"),
+                &store(store2, "rdx"),
+            ],
+        );
+    }
+    // A swap leaves both slots cached: the second one swaps the names of the registers, and the
+    // constructor stores from them.
+    check(
+        &|m| {
+            m.emit_swap(x(1).r#as(), x(2).r#as());
+            m.emit_swap(x(1).r#as(), x(2).r#as());
+            m.emit_put_cons(x(1).r#as(), x(2).r#as())
+        },
+        &[
+            load_x1_x2[0],
+            load_x1_x2[1],
+            "mov qword ptr [rbx+16], rdi",
+            "mov qword ptr [rbx+8], rsi",
+            "mov qword ptr [rbx+16], rsi",
+            "mov qword ptr [rbx+8], rdi",
+            "mov qword ptr [r15], rdi",
+            "mov qword ptr [r15+8], rsi",
+            "lea rsi, [r15+1]",
+        ],
+    );
+    // One value cached in either scratch register: the other is loaded into the free one.
+    check(
+        &|m| {
+            m.mov_arg_to_reg(ARG1, x(2));
+            m.emit_swap(x(1).r#as(), x(2).r#as());
+        },
+        &[
+            "mov rdi, qword ptr [rbx+16]",
+            "mov rsi, qword ptr [rbx+8]",
+            "mov qword ptr [rbx+16], rsi",
+            "mov qword ptr [rbx+8], rdi",
+        ],
+    );
+    check(
+        &|m| {
+            m.mov_arg_to_reg(ARG2, x(1));
+            m.emit_swap(x(1).r#as(), x(2).r#as());
+        },
+        &[
+            "mov rsi, qword ptr [rbx+8]",
+            "mov rdi, qword ptr [rbx+16]",
+            "mov qword ptr [rbx+16], rsi",
+            "mov qword ptr [rbx+8], rdi",
+        ],
+    );
+}
+
 fn dump_blocks(op: &str) -> Option<Vec<Vec<String>>> {
     let dumps = MODULES
         .iter()
@@ -787,6 +937,63 @@ fn assert_block_matches_with_labels(
     emitted_with_labels(label_count, emit).is_some_and(|ours| ours == expected)
 }
 
+/// erts' 16-byte pair moves as the word moves Arinsal emits for them
+/// (docs/runtime/jit-slot-pair-moves.md): `vmovups xmm0, [src]` / `vpermilpd xmm0, [src], 1`
+/// followed by `vmovups [dst], xmm0`. Every other line stays as erts dumped it.
+fn pair_moves_as_words(block: &[String]) -> Vec<String> {
+    let pair = |lines: &[String]| -> Option<[String; 4]> {
+        let [load, store] = lines else { return None };
+        let reversed = load.starts_with("vpermilpd xmm0, ");
+        let load = load
+            .strip_prefix("vpermilpd xmm0, ")
+            .and_then(|src| src.strip_suffix(", 1"))
+            .or_else(|| load.strip_prefix("vmovups xmm0, "))?;
+        let store = store.strip_prefix("vmovups ")?.strip_suffix(", xmm0")?;
+        let (src, src_disp) = parse_mem(load)?;
+        let (dst, dst_disp) = parse_mem(store)?;
+        // The scratch registers of erts' own word-by-word form of each instruction.
+        let (first, second) = match (src, dst) {
+            ("rdi", _) => ("rsi", "rdx"),
+            ("rsi", _) => ("rdi", "rdx"),
+            _ => ("rdi", "rsi"),
+        };
+        let word = |base: &str, disp: i32| format!("qword ptr [{base}{disp:+}]");
+        let load1 = format!("mov {first}, {}", word(src, src_disp));
+        let load2 = format!("mov {second}, {}", word(src, src_disp + 8));
+        let store1 = format!("mov {}, {first}", word(dst, dst_disp));
+        let store2 = format!("mov {}, {second}", word(dst, dst_disp + 8));
+        Some(match (reversed, dst == "r15") {
+            (false, _) => [load1, load2, store1, store2],
+            // A constructor reads its operands in the order of its words, any other move in the
+            // order of its sources.
+            (true, true) => [
+                format!("mov {first}, {}", word(src, src_disp + 8)),
+                format!("mov {second}, {}", word(src, src_disp)),
+                store1,
+                store2,
+            ],
+            (true, false) => [
+                load1,
+                load2,
+                format!("mov {}, {first}", word(dst, dst_disp + 8)),
+                format!("mov {}, {second}", word(dst, dst_disp)),
+            ],
+        })
+    };
+    let mut lines = Vec::new();
+    let mut index = 0;
+    while index < block.len() {
+        if let Some(words) = block.get(index..index + 2).and_then(pair) {
+            lines.extend(words);
+            index += 2;
+        } else {
+            lines.push(block[index].clone());
+            index += 1;
+        }
+    }
+    lines
+}
+
 fn expected_block_bytes(block: &[String]) -> Option<(Vec<u8>, usize)> {
     const FILLER: usize = 48;
     let labels = external_labels(block);
@@ -794,7 +1001,7 @@ fn expected_block_bytes(block: &[String]) -> Option<(Vec<u8>, usize)> {
         .iter()
         .filter_map(|line| line.strip_suffix(':'))
         .collect();
-    let mut expected_lines: Vec<String> = block
+    let mut expected_lines: Vec<String> = pair_moves_as_words(block)
         .iter()
         .map(|line| crate::x86::jdump::erts_to_arinsal(line))
         .collect();
@@ -1057,7 +1264,7 @@ fn mem_operand(text: &str) -> Option<ArgVal> {
 }
 
 fn assert_matches(block: &[String], ours: Vec<u8>) {
-    let text: Vec<String> = block
+    let text: Vec<String> = pair_moves_as_words(block)
         .iter()
         .map(|l| {
             l.replace("rep stos qword ptr [rdi], rax", "rep stosq")
@@ -1128,7 +1335,7 @@ fn init_yregs_matches_erts_dump() {
     assert!(compared > 50, "compared {compared}");
 }
 
-// move_two_words and swap on an AVX host: one `vmovups`/`vpermilpd` load and one store.
+// move_two_words and swap: erts' `vmovups`/`vpermilpd` pairs, compared as word moves.
 #[test]
 fn move_two_words_and_swap_match_erts_dump() {
     let (Some(moves), Some(swaps)) = (dump_blocks("move_two_words_sdsd"), dump_blocks("swap_dd"))

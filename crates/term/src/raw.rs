@@ -922,6 +922,8 @@ pub use copy::{
     copy_struct_litopt_at, for_each_off_heap_binary, for_each_off_heap_binary_comp,
     header_is_thing,
 };
+pub mod byte_stage;
+pub mod cons_run;
 pub mod estack;
 pub mod heap_frag;
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h), the `live_hf_end` of a collection no BIF epilogue started.

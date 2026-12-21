@@ -83,6 +83,34 @@ fn stock_ops(ops: &[OpSpan]) -> (Vec<OpSpan>, bool) {
 /// stdlib/kernel modules beyond the boot set, dumped from the same `+JDdump` node.
 const EXTRA_MODULES: &[&str] = &["compile", "gen_statem", "ets"];
 
+/// The instructions whose adjacent operands erts moves with 16-byte loads and Arinsal word by
+/// word (docs/runtime/jit-slot-pair-moves.md).
+const WORD_MOVE_OPS: [&str; 10] = [
+    "get_list_",
+    "get_two_tuple_elements_",
+    "i_lambda_trampoline_",
+    "i_make_fun3_",
+    "i_new_small_map_lit_",
+    "is_nonempty_list_get_list_",
+    "move_two_words_",
+    "put_cons_",
+    "put_tuple2_",
+    "swap_",
+];
+
+/// Whether erts moves two slots at once in the function. The word moves leave other values in the
+/// register cache, so the instructions after them differ too: such a function is compared by
+/// operation, as the ones [`stock_ops`] maps. `instr_common::tests` compares the bytes of each of
+/// these instructions, `jit_slot_pairs` their results.
+fn has_pair_moves(ops: &[(String, Vec<String>)]) -> bool {
+    ops.iter().any(|(name, lines)| {
+        WORD_MOVE_OPS.iter().any(|op| name.starts_with(op))
+            && lines
+                .iter()
+                .any(|line| line.starts_with("vmovups ") || line.starts_with("vpermilpd "))
+    })
+}
+
 fn otp_root() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -456,11 +484,13 @@ fn hex_window(bytes: &[u8], at: usize) -> String {
 struct ModuleReport {
     #[allow(dead_code)]
     module: &'static str,
-    /// Functions equal: byte-equal, or (the [`Self::linear`] ones) equal by operation after
-    /// [`stock_ops`].
+    /// Functions equal: byte-equal, or (the [`Self::linear`] and [`Self::pairs`] ones) equal by
+    /// operation after [`stock_ops`].
     equal: usize,
     /// Of `equal`, the functions holding an instruction beyond erts.
     linear: usize,
+    /// Of `equal`, the functions with a pair move of erts ([`has_pair_moves`]), equal by operation.
+    pairs: usize,
     total: usize,
     diffs: Vec<String>,
     examples: Vec<String>,
@@ -482,6 +512,7 @@ fn compare_module(module: &'static str) -> ModuleReport {
         module,
         equal: 0,
         linear: 0,
+        pairs: 0,
         total: 0,
         diffs: Vec::new(),
         examples: Vec::new(),
@@ -577,7 +608,7 @@ fn compare_module(module: &'static str) -> ModuleReport {
         .zip(&differences)
         .enumerate()
         .filter_map(|(index, (function, difference))| {
-            if difference.is_some() || is_linear(index) {
+            if difference.is_some() || is_linear(index) || has_pair_moves(&function.ops) {
                 return None;
             }
             let spans = spans_for(index);
@@ -613,9 +644,12 @@ fn compare_module(module: &'static str) -> ModuleReport {
     let mut not_layout = 0;
     let mut not_layout_diffs = Vec::new();
     let mut linear = 0;
+    let mut pairs = 0;
     for (index, (dump_function, difference)) in dump_functions.iter().zip(differences).enumerate() {
         if difference.is_none() && is_linear(index) {
             linear += 1;
+        } else if difference.is_none() && has_pair_moves(&dump_function.ops) {
+            pairs += 1;
         }
         if let Some(diff) = difference {
             let ours = spans_for(index);
@@ -674,6 +708,7 @@ fn compare_module(module: &'static str) -> ModuleReport {
         module,
         equal,
         linear,
+        pairs,
         total,
         diffs,
         examples,
@@ -721,8 +756,8 @@ fn boot_modules_match_erts_dump_function_by_function() {
             not_layout_diffs.push(format!("{module} {diff}"));
         }
         counts.push(format!(
-            "{}: {}/{} ({} linear)",
-            module, report.equal, report.total, report.linear
+            "{}: {}/{} ({} linear, {} with pair moves)",
+            module, report.equal, report.total, report.linear, report.pairs
         ));
         examples.extend(report.examples);
         for diff in report.diffs {
@@ -860,8 +895,8 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
         equal += report.equal;
         total += report.total;
         counts.push(format!(
-            "{}: {}/{} ({} linear)",
-            module, report.equal, report.total, report.linear
+            "{}: {}/{} ({} linear, {} with pair moves)",
+            module, report.equal, report.total, report.linear, report.pairs
         ));
         for diff in report.diffs {
             diffs.push(format!("{module} {diff}"));

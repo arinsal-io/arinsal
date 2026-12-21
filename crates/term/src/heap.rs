@@ -510,6 +510,14 @@ impl ProcessHeap {
             .map(|bp| (bp.mem() as usize, bp.used_size()))
     }
 
+    /// `[mem, mem + used_size)` of the newest heap fragment, empty without one.
+    #[inline]
+    pub(crate) fn newest_fragment(&self) -> (u64, u64) {
+        self.mbufs().next().map_or((0, 0), |(mem, used)| {
+            (mem as u64, (mem + used * size_of::<u64>()) as u64)
+        })
+    }
+
     /// `p->off_heap.first`, then `bp->off_heap.first` of each fragment of `p->mbuf`: the lists
     /// `insert_process` hands to `insert_offheap` as `HEAP_REF`.
     // Port of erts/emulator/beam/erl_node_tables.c (insert_process), OTP-29.1.1.

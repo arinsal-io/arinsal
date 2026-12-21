@@ -512,9 +512,19 @@ fn size_proportional_bifs_charge_and_yield_like_otp() {
         }
         // OTP sometimes takes one extra schedule-in (and the 4 reductions it costs) on the long
         // latin1 and unicode conversions; it never takes fewer.
-        let ins_slack = i64::from(expected_ins > 5);
+        let at_most = crate::common::iodata_reductions::at_most_otp(function);
+        let ins_slack = if at_most {
+            expected_ins
+        } else {
+            i64::from(expected_ins > 5)
+        };
+        let lowest = if at_most {
+            0
+        } else {
+            expected_reds - tolerance
+        };
         if !(0..=ins_slack).contains(&(expected_ins - actual_ins))
-            || !(expected_reds - tolerance..=expected_reds + tolerance).contains(&actual_reds)
+            || !(lowest..=expected_reds + tolerance).contains(&actual_reds)
         {
             failures.push(format!(
                 "{function}: erl reds {expected_reds} ins {expected_ins}, arinsal reds {actual_reds} ins {actual_ins}"

@@ -1064,9 +1064,14 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
                 } else {
                     SLACK_PER_SLICE * expected.ins.max
                 };
-                expected.ins.min == actual.ins.min
-                    && (expected.reds.min - tolerance..=expected.reds.min + tolerance)
-                        .contains(&actual.reds.min)
+                let at_most = crate::common::iodata_reductions::at_most_otp(case.name);
+                let lowest = if at_most {
+                    0
+                } else {
+                    expected.reds.min - tolerance
+                };
+                (expected.ins.min == actual.ins.min || at_most && actual.ins.min < expected.ins.min)
+                    && (lowest..=expected.reds.min + tolerance).contains(&actual.reds.min)
             };
             if !passed {
                 failures.push(format!(

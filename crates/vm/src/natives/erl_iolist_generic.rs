@@ -1,17 +1,23 @@
-//! `generic_iolist_size` and `generic_iolist_copy` of erl_iolist.c.
+//! The walks of the iolist BIFs: sizing (`iolist_size/1`) and gathering (`iolist_to_binary/1`
+//! and friends, `iolist_to_iovec/1`).
 //!
-//! Port of erts/emulator/beam/erl_iolist.c (ErtsIOListState, ErtsIOListCopyState,
-//! generic_iolist_size, generic_iolist_copy, generic_iolist_copy_bitstring,
-//! generic_iolist_copy_vec_enqueue), OTP-29.1.1. erts instantiates both functions through
-//! `ERTS_FORCE_INLINE` with constant `VecThreshold`, `Unit`, `ErrorSupport` and `YieldSupport`;
-//! the yielding callers of this port (`iolist_size/1`, `list_to_binary/1` and friends,
-//! `iolist_to_iovec/1`) use `YieldSupport = 1`, `ErrorSupport = 0`.
+//! Port of erts/emulator/beam/erl_iolist.c (ErtsIOListState, generic_iolist_size),
+//! OTP-29.1.1, with a speed deviation (docs/runtime/byte-list-building.md): where erts walks the
+//! list again to copy (generic_iolist_copy), the conversions here collect bytes and short leaves
+//! in a [`ByteStage`] and longer leaves as references during the one walk, then allocate the
+//! exact result and publish into it. The visiting order, the checks of each element and their
+//! precedence are those of generic_iolist_size.
 
 mod raw;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::Cons;
+use arinsal_term::raw::byte_stage::{
+    ByteStage, Output, STAGE_INLINE, SavedStage, StagedBytes, StagedLeaf,
+};
+use arinsal_term::raw::cons_run::{CellAreas, count_byte_run};
 use arinsal_term::raw::estack::{ErtsEStack, ErtsSavedEStack};
-use arinsal_term::{ConsHeapChain, Term};
+use arinsal_term::{ConsHeapChain, ProcessHeap, ProcessHeapHandle, Term};
+use std::mem::MaybeUninit;
 
 pub(crate) use raw::copy_bits;
 
@@ -19,8 +25,14 @@ pub(crate) use raw::copy_bits;
 const YIELDS_PER_RED: i32 = 8;
 /// `ERTS_IOLIST_COPY_BITS_PER_YIELD_COUNT`.
 const COPY_BITS_PER_YIELD: usize = 32 * 8;
-/// `ERTS_UINT_MAX` as the `VecThreshold` that suppresses the iovec logic.
-pub(crate) const NO_VEC: usize = usize::MAX;
+/// `IOL2V_COPY_THRESHOLD`: `ERL_ONHEAP_BITS_LIMIT * 8` bits.
+const IOL2V_COPY_THRESHOLD: usize = 64 * 8 * 8;
+
+/// Inline entries of the stack of list tails. erts has 16; a list nested deeper on its head
+/// side than that would allocate (docs/runtime/byte-list-building.md).
+const TAILS: usize = 256;
+/// Inline entries of the stack of leaf references.
+const REFS: usize = 64;
 
 /// `enum iolist_action`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,231 +43,71 @@ pub(crate) enum IolistAction {
     Yield,
 }
 
-/// `ErtsIOListState`.
-pub(crate) struct IolistState {
-    pub(crate) estack: ErtsSavedEStack<Term, 16>,
-    pub(crate) obj: Term,
-    /// In bits.
-    pub(crate) size: usize,
-    pub(crate) have_size: bool,
-    pub(crate) reds_left: i32,
+/// `BUMP_REDS` for the yield counts used of `init`.
+// Port of erts/emulator/beam/erl_iolist.c:246-250 (L_return), OTP-29.1.1.
+#[inline(always)]
+fn finish_reds(p: &mut crate::CP<'_>, init: i32, left: i32) -> i32 {
+    let reds = (init - left - 1) / YIELDS_PER_RED + 1;
+    crate::natives::bif::bump_reds(p, reds);
+    reds
 }
 
-impl IolistState {
-    /// `ERTS_IOLIST_STATE_INITER`.
-    pub(crate) fn new(obj: Term) -> Self {
+/// The cursor of a walk: `estack` and `obj` of `ErtsIOListState`.
+struct Cursor {
+    tails: ErtsSavedEStack<Term, TAILS>,
+    obj: Term,
+}
+
+impl Cursor {
+    fn new(obj: Term) -> Self {
         Self {
-            estack: ErtsSavedEStack::new(),
+            tails: ErtsSavedEStack::new(),
             obj,
-            size: 0,
-            have_size: false,
-            reds_left: 0,
-        }
-    }
-
-    /// `state.reds_left = ERTS_BIF_REDS_LEFT(c_p)`.
-    pub(crate) fn set_reds_left(&mut self, p: &crate::CP<'_>) {
-        self.reds_left = p.heap().abi.fcalls;
-    }
-
-    /// `BUMP_REDS` for `used` yield counts and the reductions left.
-    #[inline(always)]
-    fn finish_reds(&mut self, p: &mut crate::CP<'_>, init: i32, yield_count: i32) {
-        let reds = (init - yield_count - 1) / YIELDS_PER_RED + 1;
-        crate::natives::bif::bump_reds(p, reds);
-        self.reds_left -= reds;
-    }
-
-    /// `L_yield`: `BUMP_ALL_REDS`, `reds_left = 0`, keep the cursor.
-    // Port of erts/emulator/beam/erl_iolist.c:283,643 (L_yield), OTP-29.1.1.
-    fn yield_pass(&mut self, p: &mut crate::CP<'_>, obj: Term) {
-        crate::natives::bif::bump_all_reds(p);
-        self.reds_left = 0;
-        self.obj = obj;
-    }
-}
-
-/// A binary leaf copied in several yields: `from_base`, `from_offset` and `from_size`.
-#[derive(Default)]
-struct PartialLeaf {
-    base: usize,
-    offset: usize,
-    size: usize,
-}
-
-/// The iovec part of `ErtsIOListCopyState`: `bin_ref`, `vec_start` and `vec_tail`.
-struct Vec2 {
-    bin_ref: Term,
-    vec_start: usize,
-    vec_tail: ConsHeapChain,
-}
-
-/// `ErtsIOListCopyState`.
-pub(crate) struct CopyState {
-    pub(crate) iolist: IolistState,
-    vec: Vec2,
-    from: PartialLeaf,
-    /// The allocation's payload address. The result term keeps it alive while GC is disabled.
-    pub(crate) to_base: usize,
-    to_offset: usize,
-}
-
-impl CopyState {
-    /// `ERTS_IOLIST_COPY_STATE_INITER`.
-    pub(crate) fn new(obj: Term) -> Self {
-        Self {
-            iolist: IolistState::new(obj),
-            vec: Vec2 {
-                bin_ref: Term::NIL,
-                vec_start: 0,
-                vec_tail: ConsHeapChain::new(),
-            },
-            from: PartialLeaf::default(),
-            to_base: 0,
-            to_offset: 0,
-        }
-    }
-
-    /// The common off-heap binary that `iolist_to_iovec` copies into: `state->copy.bin_ref` and
-    /// `to_base`.
-    pub(crate) fn set_vec_output(&mut self, bin_ref: Term, to_base: usize) {
-        self.vec.bin_ref = bin_ref;
-        self.to_base = to_base;
-    }
-
-    /// `state->copy.vec_tail = &state->result`.
-    pub(crate) fn start_vec_result(&mut self) {
-        self.vec.vec_tail = ConsHeapChain::new();
-    }
-
-    /// The finished list of `iolist_to_iovec` (`state->result`).
-    pub(crate) fn take_vec_result(&mut self) -> Term {
-        std::mem::replace(&mut self.vec.vec_tail, ConsHeapChain::new()).finish(Term::NIL)
-    }
-}
-
-/// `is_byte` followed by `unsigned_val` for the copy pass.
-// Port of erts/emulator/beam/erl_iolist.c:481-492, OTP-29.1.1.
-#[inline(always)]
-fn as_byte(term: Term) -> Option<u8> {
-    arinsal_term::raw::is_byte(term).then(|| (term.word() >> 4) as u8)
-}
-
-/// `IOL_SHOULD_COPY(VecThreshold, Unit, offset, size)`.
-#[inline(always)]
-fn should_copy<const UNIT: usize>(threshold: usize, start_bit: usize, bit_len: usize) -> bool {
-    bit_len <= threshold || !start_bit.is_multiple_of(UNIT)
-}
-
-/// Bytes of the call-local stage of a fresh unit-8 list conversion.
-pub(crate) const STAGE_BYTES: usize = 4096;
-
-/// Call-local output of a fresh `list_to_binary`-family conversion, filled by the sizing walk.
-///
-/// While `active`, the first `len` bytes are exactly the output of the visited prefix. Byte
-/// heads and leaves shorter than one copy quantum (`ERTS_IOLIST_COPY_BITS_PER_YIELD_COUNT`) are
-/// collected; a longer leaf, a full stage or a suspension ends collection, and the ordinary
-/// copy pass then produces the result. The stage holds no terms and never outlives the call.
-/// Speed deviation from erts (docs/runtime/byte-list-building.md): erts always walks twice.
-pub(crate) struct ByteStage {
-    len: usize,
-    active: bool,
-    /// Visits of the completed sizing walk (`init - yield_count`).
-    visits: i32,
-    buf: [std::mem::MaybeUninit<u8>; STAGE_BYTES],
-}
-
-impl ByteStage {
-    pub(crate) fn new() -> Self {
-        Self {
-            len: 0,
-            active: true,
-            visits: 0,
-            buf: [const { std::mem::MaybeUninit::uninit() }; STAGE_BYTES],
-        }
-    }
-
-    /// The uninitialized remainder of an active stage.
-    #[inline(always)]
-    fn room(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
-        &mut self.buf[self.len..]
-    }
-
-    #[inline(always)]
-    fn push_byte(&mut self, byte: Term) {
-        if self.active && self.len < STAGE_BYTES {
-            self.buf[self.len].write((byte.word() >> 4) as u8);
-            self.len += 1;
-        } else {
-            self.active = false;
-        }
-    }
-
-    /// Stage a whole-byte leaf below one copy quantum, or end collection.
-    #[inline(always)]
-    fn push_leaf(&mut self, (source, start, bits): (*const u8, usize, usize)) {
-        let bytes = bits / 8;
-        if self.active && bits < COPY_BITS_PER_YIELD && bytes <= STAGE_BYTES - self.len {
-            raw::stage_leaf(&mut self.buf[self.len..self.len + bytes], source, start);
-            self.len += bytes;
-        } else {
-            self.active = false;
         }
     }
 }
 
-/// The bytes of a run of byte-headed cells from `*obj`, at most `limit` cells, stored into
-/// `out` when `STORE`. `*obj` is left at the first cell not consumed (or the final tail).
-// Speed deviation from erts/emulator/beam/erl_iolist.c (generic_iolist_size): the visit credit,
-// overflow bound and stage room are folded into one limit computed before the run.
-#[inline(always)]
-fn byte_run<const STORE: bool>(
-    obj: &mut Term,
-    limit: usize,
-    out: &mut [std::mem::MaybeUninit<u8>],
-) -> usize {
-    let limit = if STORE { out.len().min(limit) } else { limit };
-    let mut cur = *obj;
-    let mut n = 0;
-    while n < limit {
-        let Some(cell) = Cons::list_val(cur) else {
-            break;
-        };
-        let (head, tail) = cell.pair();
-        if !arinsal_term::raw::is_byte(head) {
-            break;
-        }
-        if STORE {
-            out[n].write((head.word() >> 4) as u8);
-        }
-        n += 1;
-        cur = tail;
-    }
-    *obj = cur;
-    n
+/// What a walk does with the elements it visits.
+trait Sink {
+    /// Whether the walk uses exactly the yield counts of generic_iolist_size. The error frame of
+    /// `iolist_to_iovec/1` names the continuation once the walk has trapped, so where it traps
+    /// is visible there.
+    const ERTS_COUNTS: bool = false;
+
+    /// Take the byte of a head, or report that the size overflows.
+    fn byte(&mut self, head: Term) -> bool;
+
+    /// Take byte heads from `*list`, the tail of the cell `prev`, for at most `ticks` yield
+    /// counts; returns the counts used.
+    fn run(
+        &mut self,
+        areas: impl Fn() -> CellAreas,
+        prev: Term,
+        list: &mut Term,
+        ticks: usize,
+    ) -> usize;
+
+    /// Take a bitstring, or say why not: `Type` for a bitstring of the wrong unit.
+    fn leaf(&mut self, term: Term) -> Option<IolistAction>;
 }
 
-/// `generic_iolist_size(state, VecThreshold, Unit, 1)`; a fresh unit-8 conversion also passes
-/// its [`ByteStage`].
+/// Visit the elements from the cursor in the order of generic_iolist_size: one yield count per
+/// cell and per list end, or per block of eight adjacent byte cells unless `S::ERTS_COUNTS`.
 // Port of erts/emulator/beam/erl_iolist.c:114 (generic_iolist_size), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
-    state: &mut IolistState,
-    p: &mut crate::CP<'_>,
-    mut stage: Option<&mut ByteStage>,
+fn walk<S: Sink>(
+    cursor: &mut Cursor,
+    left: &mut i32,
+    heap: &ProcessHeap,
+    sink: &mut S,
 ) -> IolistAction {
-    if state.reds_left <= 0 {
-        return IolistAction::Yield;
-    }
-    let init = YIELDS_PER_RED * state.reds_left;
-    let mut yield_count = init;
-    let mut obj = state.obj;
-    let mut size = state.size;
-    let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
-    let mut stack = ErtsEStack::new(&mut default);
+    let mut inline = [const { MaybeUninit::uninit() }; TAILS];
+    let mut stack = ErtsEStack::new(&mut inline);
     // Port of erts/emulator/beam/erl_iolist.c:138 (generic_iolist_size), OTP-29.1.1.
     stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-    stack.restore(&mut state.estack);
+    stack.restore(&mut cursor.tails);
+    let mut obj = cursor.obj;
+    let mut yield_count = *left;
     let action = 'traverse: loop {
         while let Some(cell) = Cons::list_val(obj) {
             yield_count -= 1;
@@ -264,51 +116,33 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
             }
             let (head, mut tail) = cell.pair();
             if arinsal_term::raw::is_byte(head) {
-                if size > usize::MAX - 8 {
+                if !sink.byte(head) {
                     break 'traverse IolistAction::Overflow;
                 }
-                size += 8;
-                if let Some(stage) = stage.as_deref_mut() {
-                    stage.push_byte(head);
-                    // A conversion continues with a run when the next head is a byte too.
-                    // Each cell is one visit; the run stops before the visit that exhausts
-                    // the credit or overflows the size, which the per-cell code takes exactly
-                    // as erts does.
-                    if let Some(next) = Cons::list_val(tail)
-                        && arinsal_term::raw::is_byte(next.head())
-                    {
-                        let limit = ((yield_count - 1) as usize).min((usize::MAX - size) / 8);
-                        let n = if stage.active {
-                            let n = byte_run::<true>(&mut tail, limit, stage.room());
-                            stage.len += n;
-                            n
-                        } else {
-                            byte_run::<false>(&mut tail, limit, &mut [])
-                        };
-                        yield_count -= n as i32;
-                        size += 8 * n;
-                    }
+                // Look for a run where at least two cells follow. It stops before the count that
+                // yields.
+                if let Some(next) = Cons::list_val(tail)
+                    && let (byte, after) = next.pair()
+                    && arinsal_term::raw::is_byte(byte)
+                    && Cons::list_val(after).is_some()
+                {
+                    let ticks = (yield_count - 1) as usize;
+                    yield_count -= sink.run(|| CellAreas::new(heap), obj, &mut tail, ticks) as i32;
                 }
             } else {
-                if let Some(leaf @ (_, start, bits)) = raw::get_bitstring(head) {
-                    if bits % UNIT != 0 {
-                        break 'traverse IolistAction::Type;
-                    }
-                    if should_copy::<UNIT>(THRESHOLD, start, bits) {
-                        if size > usize::MAX - bits {
-                            break 'traverse IolistAction::Overflow;
+                match sink.leaf(head) {
+                    Some(IolistAction::Ok) => {}
+                    Some(action) => break 'traverse action,
+                    None if Cons::list_val(head).is_some() => {
+                        // An empty tail has nothing to come back for.
+                        if S::ERTS_COUNTS || tail != Term::NIL {
+                            stack.push(tail);
                         }
-                        size += bits;
-                        if let Some(stage) = stage.as_deref_mut() {
-                            stage.push_leaf(leaf);
-                        }
+                        obj = head;
+                        continue;
                     }
-                } else if Cons::list_val(head).is_some() {
-                    stack.push(tail);
-                    obj = head;
-                    continue;
-                } else if head != Term::NIL {
-                    break 'traverse IolistAction::Type;
+                    None if head == Term::NIL => {}
+                    None => break 'traverse IolistAction::Type,
                 }
             }
             obj = tail;
@@ -317,84 +151,504 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
         if yield_count <= 0 {
             break IolistAction::Yield;
         }
-        if let Some(leaf @ (_, start, bits)) = raw::get_bitstring(obj) {
-            if bits % UNIT != 0 {
-                break IolistAction::Type;
+        if obj != Term::NIL {
+            match sink.leaf(obj) {
+                Some(IolistAction::Ok) => {}
+                Some(action) => break action,
+                None => break IolistAction::Type,
             }
-            if should_copy::<UNIT>(THRESHOLD, start, bits) {
-                if size > usize::MAX - bits {
-                    break IolistAction::Overflow;
-                }
-                size += bits;
-                if let Some(stage) = stage.as_deref_mut() {
-                    stage.push_leaf(leaf);
-                }
-            }
-        } else if obj != Term::NIL {
-            break IolistAction::Type;
         }
         if stack.is_empty() {
             break IolistAction::Ok;
         }
         obj = stack.pop();
     };
-    match action {
-        IolistAction::Ok | IolistAction::Type => {
-            if action == IolistAction::Ok {
-                state.have_size = true;
-                state.size = size;
-                if let Some(stage) = stage {
-                    stage.visits = init - yield_count;
-                }
-            }
-            drop(stack);
-            state.finish_reds(p, init, yield_count);
+    if matches!(action, IolistAction::Yield | IolistAction::Overflow) {
+        cursor.obj = obj;
+        let mut tails = ErtsSavedEStack::new();
+        stack.save(&mut tails);
+        cursor.tails = tails;
+    }
+    *left = yield_count;
+    action
+}
+
+// ---- iolist_size -------------------------------------------------------------------------
+
+/// `ErtsIOListState` of `iolist_size/1`.
+pub(crate) struct IolistState {
+    cursor: Cursor,
+    /// In bits.
+    pub(crate) size: usize,
+    pub(crate) reds_left: i32,
+}
+
+impl IolistState {
+    /// `ERTS_IOLIST_STATE_INITER`.
+    pub(crate) fn new(obj: Term) -> Self {
+        Self {
+            cursor: Cursor::new(obj),
+            size: 0,
+            reds_left: 0,
         }
-        IolistAction::Overflow => {
-            stack.save(&mut state.estack);
-            state.size = size;
-            state.obj = obj;
-            state.finish_reds(p, init, yield_count);
+    }
+}
+
+/// The size in bits of what was visited.
+struct SizeSink(usize);
+
+/// [`count_byte_run`] apart from the walk, whose few values then stay in registers.
+#[inline(never)]
+fn size_run(
+    areas: impl Fn() -> CellAreas,
+    prev: Term,
+    mut list: Term,
+    cells: usize,
+    ticks: usize,
+) -> (usize, usize, Term) {
+    let (cells, used) = count_byte_run(areas, prev, &mut list, cells, ticks);
+    (cells, used, list)
+}
+
+impl Sink for SizeSink {
+    #[inline(always)]
+    fn byte(&mut self, _head: Term) -> bool {
+        let Some(size) = self.0.checked_add(8) else {
+            return false;
+        };
+        self.0 = size;
+        true
+    }
+
+    #[inline(always)]
+    fn run(
+        &mut self,
+        areas: impl Fn() -> CellAreas,
+        prev: Term,
+        list: &mut Term,
+        ticks: usize,
+    ) -> usize {
+        let (cells, used, next) = size_run(areas, prev, *list, (usize::MAX - self.0) / 8, ticks);
+        self.0 += 8 * cells;
+        *list = next;
+        used
+    }
+
+    #[inline(always)]
+    fn leaf(&mut self, term: Term) -> Option<IolistAction> {
+        let (_, _, bits) = raw::get_bitstring(term)?;
+        if bits % 8 != 0 {
+            return Some(IolistAction::Type);
         }
-        IolistAction::Yield => {
-            state.size = size;
-            state.yield_pass(p, obj);
-            stack.save(&mut state.estack);
-        }
+        let Some(size) = self.0.checked_add(bits) else {
+            return Some(IolistAction::Overflow);
+        };
+        self.0 = size;
+        Some(IolistAction::Ok)
+    }
+}
+
+/// `generic_iolist_size(state, ERTS_UINT_MAX, 8, 1)`. After `Overflow` the cursor is at the
+/// element that did not fit.
+// Port of erts/emulator/beam/erl_iolist.c:114 (generic_iolist_size), OTP-29.1.1.
+pub(crate) fn generic_iolist_size(state: &mut IolistState, p: &mut crate::CP<'_>) -> IolistAction {
+    if state.reds_left <= 0 {
+        return IolistAction::Yield;
+    }
+    let init = YIELDS_PER_RED * state.reds_left;
+    let mut left = init;
+    let mut sink = SizeSink(state.size);
+    let action = walk(&mut state.cursor, &mut left, p.heap(), &mut sink);
+    state.size = sink.0;
+    if action == IolistAction::Yield {
+        crate::natives::bif::bump_all_reds(p);
+        state.reds_left = 0;
+    } else {
+        state.reds_left -= finish_reds(p, init, left);
     }
     action
 }
 
-/// Complete a fresh conversion from its stage when the copy pass would finish in this call:
-/// copy the staged bytes into the result and charge the copy pass's reductions.
-///
-/// The copy pass would revisit the same `V` nodes with `8 * R` yield counts, where `R` is the
-/// local reductions left after sizing; it neither yields nor stops early when `R > 0` and
-/// `V < 8 * R`, and staged leaves are below one copy quantum, so they add no copy ticks.
-// Speed deviation from erts/emulator/beam/erl_iolist.c (list_to_bitstring_engine): erts runs
-// generic_iolist_copy; the reductions, result and traps are those of that pass.
-pub(crate) fn publish_stage(
-    stage: &ByteStage,
-    copy: &mut CopyState,
-    p: &mut crate::CP<'_>,
-) -> bool {
-    let reds_left = copy.iolist.reds_left;
-    let init = YIELDS_PER_RED * reds_left;
-    if !stage.active || reds_left <= 0 || stage.visits >= init {
-        return false;
-    }
-    debug_assert_eq!(stage.len * 8, copy.iolist.size);
-    raw::publish_stage(copy.to_base, &stage.buf[..stage.len]);
-    copy.iolist.finish_reds(p, init, init - stage.visits);
-    true
+// ---- conversions -------------------------------------------------------------------------
+
+/// A leaf published from where it is, and the staged bytes in front of it.
+#[derive(Clone, Copy)]
+struct LeafRef {
+    at: usize,
+    leaf: Term,
 }
 
-/// `generic_iolist_copy(copy_state, VecThreshold, Unit, 0, 1)`.
-// Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy), OTP-29.1.1.
-pub(crate) fn generic_iolist_copy<const UNIT: usize>(
-    copy: &mut CopyState,
-    p: &mut crate::CP<'_>,
-    threshold: usize,
+/// A parked conversion. The process does not collect while its magic binary holds one, so the
+/// terms in it stay valid; dropping it frees everything else.
+pub(crate) enum GatherState {
+    Walking(Walking),
+    Publishing(Publishing),
+}
+
+/// A conversion parked in its walk.
+pub(crate) struct Walking {
+    cursor: Cursor,
+    refs: ErtsSavedEStack<LeafRef, REFS>,
+    stage: SavedStage,
+    ref_bits: usize,
+}
+
+/// A conversion parked in its publication.
+pub(crate) struct Publishing {
+    refs: ErtsSavedEStack<LeafRef, REFS>,
+    stage: SavedStage,
+    publication: Publication,
+}
+
+/// What a call of a conversion comes to.
+pub(crate) enum Gathered {
+    Done(Term),
+    /// `BUMP_ALL_REDS` is done; call [`resume`] with the state.
+    Yield(GatherState),
+    SystemLimit,
+    Badarg,
+}
+
+/// `IOL_SHOULD_COPY(VecThreshold, Unit, offset, size)`.
+#[inline(always)]
+fn should_copy<const VEC: bool>(start: usize, bits: usize) -> bool {
+    !VEC || bits <= IOL2V_COPY_THRESHOLD || !start.is_multiple_of(8)
+}
+
+/// Whether `iolist_to_iovec/1` copies a referenced leaf.
+fn copies_leaf(leaf: Term) -> bool {
+    let (_, start, bits) = raw::get_bitstring(leaf).expect("a bitstring leaf");
+    should_copy::<true>(start, bits)
+}
+
+/// Collects a conversion's output; `UNIT` is 1 for `list_to_bitstring/1`, else 8, and `VEC`
+/// holds for `iolist_to_iovec/1`.
+struct GatherSink<'a, const UNIT: usize, const VEC: bool> {
+    stage: ByteStage<'a>,
+    refs: ErtsEStack<'a, LeafRef, REFS>,
+    /// Bits of the referenced leaves that are copied.
+    ref_bits: usize,
+}
+
+/// Reference a leaf that is not staged, with `at` bytes staged before it.
+#[inline(always)]
+fn reference<const UNIT: usize, const VEC: bool>(
+    refs: &mut ErtsEStack<'_, LeafRef, REFS>,
+    ref_bits: &mut usize,
+    at: usize,
+    leaf: Term,
+    (start, bits): (usize, usize),
 ) -> IolistAction {
-    raw::generic_iolist_copy::<UNIT>(copy, p, threshold)
+    if !bits.is_multiple_of(UNIT) {
+        return IolistAction::Type;
+    }
+    if should_copy::<VEC>(start, bits) {
+        let Some(sum) = ref_bits.checked_add(bits) else {
+            return IolistAction::Overflow;
+        };
+        *ref_bits = sum;
+    }
+    refs.push(LeafRef { at, leaf });
+    IolistAction::Ok
+}
+
+impl<const UNIT: usize, const VEC: bool> Sink for GatherSink<'_, UNIT, VEC> {
+    const ERTS_COUNTS: bool = VEC;
+
+    #[inline(always)]
+    fn byte(&mut self, head: Term) -> bool {
+        self.stage.push_byte(head);
+        true
+    }
+
+    #[inline(always)]
+    fn run(
+        &mut self,
+        areas: impl Fn() -> CellAreas,
+        prev: Term,
+        list: &mut Term,
+        ticks: usize,
+    ) -> usize {
+        let most = if Self::ERTS_COUNTS { ticks } else { usize::MAX };
+        let (cells, used) = self.stage.push_run(areas, prev, list, most, ticks);
+        if Self::ERTS_COUNTS { cells } else { used }
+    }
+
+    #[inline(always)]
+    fn leaf(&mut self, term: Term) -> Option<IolistAction> {
+        match self.stage.push_leaf(term) {
+            StagedLeaf::Staged => Some(IolistAction::Ok),
+            StagedLeaf::NotBitstring => None,
+            StagedLeaf::Large(start, bits) => {
+                let at = self.stage.len();
+                let (refs, ref_bits) = (&mut self.refs, &mut self.ref_bits);
+                Some(reference::<UNIT, VEC>(
+                    refs,
+                    ref_bits,
+                    at,
+                    term,
+                    (start, bits),
+                ))
+            }
+        }
+    }
+}
+
+/// The result being filled.
+pub(crate) struct Publication {
+    /// The bitstring or, for `iolist_to_iovec/1`, the `BinRef` of the common binary (NIL when
+    /// nothing is copied) and in the end the list.
+    result: Term,
+    output: Option<Output>,
+    /// Staged bytes published.
+    staged: usize,
+    /// References published and the bits copied of the next one.
+    refs: usize,
+    leaf_bits: usize,
+    /// `vec_start` and `vec_tail` of `ErtsIOListCopyState`.
+    vec_start: usize,
+    vec_tail: ConsHeapChain,
+}
+
+impl Publication {
+    /// `list_to_bitstring_engine` and `iolist_to_iovec_engine` after sizing: allocate the exact
+    /// output. We cannot fail from here on.
+    #[inline(always)]
+    fn new<const VEC: bool>(p: &mut crate::CP<'_>, bits: usize) -> Self {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
+        let (result, output) = if !VEC {
+            let (term, output) = Output::bitstring(&mut heap, bits);
+            (term, Some(output))
+        } else if bits != 0 {
+            let (bin_ref, output) = Output::iovec_binary(&mut heap, bits / 8);
+            (bin_ref, Some(output))
+        } else {
+            (Term::NIL, None)
+        };
+        Self {
+            result,
+            output,
+            staged: 0,
+            refs: 0,
+            leaf_bits: 0,
+            vec_start: 0,
+            vec_tail: ConsHeapChain::new(),
+        }
+    }
+
+    /// Append the copied bytes since the last element, then `leaf`, to the vector.
+    // Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy_vec_enqueue), OTP-29.1.1.
+    fn vec_enqueue(&mut self, p: &mut crate::CP<'_>, leaf: Option<Term>) {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
+        if let Some(output) = &self.output
+            && self.vec_start < output.filled()
+        {
+            let copied = output.filled_since(&mut heap, self.result, self.vec_start);
+            self.vec_start = output.filled();
+            self.vec_tail.push(&mut heap, copied, 0).expect("HAlloc");
+        }
+        if let Some(leaf) = leaf {
+            self.vec_tail.push(&mut heap, leaf, 0).expect("HAlloc");
+        }
+    }
+
+    /// Fill the output: one yield count per reference and per 32 bytes copied. Whether it is
+    /// complete.
+    // The yield counts are those of erts/emulator/beam/erl_iolist.c (generic_iolist_copy,
+    // generic_iolist_copy_bitstring), OTP-29.1.1, without the visits of cells.
+    #[inline(always)]
+    fn publish<const VEC: bool>(
+        &mut self,
+        p: &mut crate::CP<'_>,
+        left: &mut i32,
+        bytes: &mut StagedBytes<'_>,
+        refs: &[LeafRef],
+    ) -> bool {
+        loop {
+            let next = refs.get(self.refs).copied();
+            let ahead = next.map_or(bytes.len(), |next| next.at - self.staged);
+            if ahead != 0 {
+                if *left <= 0 {
+                    return false;
+                }
+                let n = ahead.min((*left as usize + 1) * (COPY_BITS_PER_YIELD / 8));
+                let output = self.output.as_mut().expect("staged bytes have an output");
+                output.append_staged(bytes, n);
+                self.staged += n;
+                if n != ahead {
+                    return false;
+                }
+                *left -= (n / (COPY_BITS_PER_YIELD / 8)) as i32;
+            }
+            let Some(LeafRef { leaf, .. }) = next else {
+                break;
+            };
+            *left -= 1;
+            if *left <= 0 {
+                return false;
+            }
+            if VEC && !copies_leaf(leaf) {
+                self.vec_enqueue(p, Some(leaf));
+            } else {
+                let most = (*left as usize + 1) * COPY_BITS_PER_YIELD;
+                let output = self.output.as_mut().expect("copied leaves have an output");
+                let (n, rest) = output.append_leaf(leaf, self.leaf_bits, most);
+                if rest != 0 {
+                    self.leaf_bits += n;
+                    return false;
+                }
+                self.leaf_bits = 0;
+                *left -= (n / COPY_BITS_PER_YIELD) as i32;
+            }
+            self.refs += 1;
+        }
+        if VEC {
+            self.vec_enqueue(p, None);
+            self.result =
+                std::mem::replace(&mut self.vec_tail, ConsHeapChain::new()).finish(Term::NIL);
+        }
+        true
+    }
+}
+
+/// Convert `obj`, or stop at an error or when `reds_left` is used.
+///
+/// The walk uses at most the yield counts of generic_iolist_size and publication at most those
+/// of generic_iolist_copy, so a call costs at most the reductions it costs in erts.
+#[inline(always)]
+pub(crate) fn gather<const UNIT: usize, const VEC: bool>(
+    p: &mut crate::CP<'_>,
+    reds_left: i32,
+    obj: Term,
+) -> Gathered {
+    let cursor = Cursor::new(obj);
+    walk_and_publish::<UNIT, VEC>(p, reds_left, cursor, None)
+}
+
+/// Continue a parked conversion.
+#[inline(never)]
+pub(crate) fn resume<const UNIT: usize, const VEC: bool>(
+    p: &mut crate::CP<'_>,
+    reds_left: i32,
+    state: GatherState,
+) -> Gathered {
+    match state {
+        GatherState::Walking(walking) => {
+            let Walking {
+                cursor,
+                refs,
+                stage,
+                ref_bits,
+            } = walking;
+            walk_and_publish::<UNIT, VEC>(p, reds_left, cursor, Some((refs, stage, ref_bits)))
+        }
+        GatherState::Publishing(mut parked) => {
+            if reds_left <= 0 {
+                return Gathered::Yield(GatherState::Publishing(parked));
+            }
+            let init = YIELDS_PER_RED * reds_left;
+            let mut inline = [const { MaybeUninit::uninit() }; REFS];
+            let mut refs = ErtsEStack::new(&mut inline);
+            refs.restore(&mut parked.refs);
+            let bytes = parked.stage.into_bytes();
+            publish::<VEC>(p, (init, init), parked.publication, bytes, refs)
+        }
+    }
+}
+
+#[inline(always)]
+fn walk_and_publish<const UNIT: usize, const VEC: bool>(
+    p: &mut crate::CP<'_>,
+    reds_left: i32,
+    mut cursor: Cursor,
+    parked: Option<(ErtsSavedEStack<LeafRef, REFS>, SavedStage, usize)>,
+) -> Gathered {
+    let mut array = [const { MaybeUninit::uninit() }; STAGE_INLINE];
+    let mut inline = [const { MaybeUninit::uninit() }; REFS];
+    let mut sink = GatherSink::<UNIT, VEC> {
+        stage: ByteStage::new(&mut array),
+        refs: ErtsEStack::new(&mut inline),
+        ref_bits: 0,
+    };
+    sink.refs.change_allocator(ErtsAlcType::SAVED_ESTACK);
+    if let Some((mut refs, stage, ref_bits)) = parked {
+        sink.refs.restore(&mut refs);
+        if !stage.is_empty() {
+            sink.stage = ByteStage::resume(stage);
+        }
+        sink.ref_bits = ref_bits;
+    }
+    let init = YIELDS_PER_RED * reds_left.max(0);
+    let mut left = init;
+    // Without reductions the walk is parked where it is, as in erts.
+    let action = walk(&mut cursor, &mut left, p.heap(), &mut sink);
+    let GatherSink {
+        stage,
+        refs,
+        ref_bits,
+    } = sink;
+    if action == IolistAction::Yield {
+        return park_walk(p, reds_left, cursor, stage, refs, ref_bits);
+    }
+    // Staged bytes count towards the size here only: an overflow they caused came before the
+    // element the walk stopped at.
+    let error = match (action, ref_bits.checked_add(8 * stage.len())) {
+        (IolistAction::Ok, Some(bits)) => {
+            let publication = Publication::new::<VEC>(p, bits);
+            return publish::<VEC>(p, (init, left), publication, stage.finish(), refs);
+        }
+        (IolistAction::Overflow, _) | (_, None) => Gathered::SystemLimit,
+        _ => Gathered::Badarg,
+    };
+    finish_reds(p, init, left);
+    error
+}
+
+/// `L_yield` of the walk.
+#[cold]
+#[inline(never)]
+fn park_walk(
+    p: &mut crate::CP<'_>,
+    reds_left: i32,
+    cursor: Cursor,
+    stage: ByteStage<'_>,
+    stack: ErtsEStack<'_, LeafRef, REFS>,
+    ref_bits: usize,
+) -> Gathered {
+    if reds_left > 0 {
+        crate::natives::bif::bump_all_reds(p);
+    }
+    let mut refs = ErtsSavedEStack::new();
+    if !stack.is_empty() {
+        stack.save(&mut refs);
+    }
+    Gathered::Yield(GatherState::Walking(Walking {
+        cursor,
+        refs,
+        stage: stage.save(),
+        ref_bits,
+    }))
+}
+
+/// Publish with the yield counts `(init, left)` of this call.
+#[inline(always)]
+fn publish<const VEC: bool>(
+    p: &mut crate::CP<'_>,
+    (init, mut left): (i32, i32),
+    mut publication: Publication,
+    mut bytes: StagedBytes<'_>,
+    refs: ErtsEStack<'_, LeafRef, REFS>,
+) -> Gathered {
+    if publication.publish::<VEC>(p, &mut left, &mut bytes, refs.entries()) {
+        finish_reds(p, init, left);
+        return Gathered::Done(publication.result);
+    }
+    crate::natives::bif::bump_all_reds(p);
+    let mut saved = ErtsSavedEStack::new();
+    refs.save(&mut saved);
+    Gathered::Yield(GatherState::Publishing(Publishing {
+        refs: saved,
+        stage: bytes.save(),
+        publication,
+    }))
 }

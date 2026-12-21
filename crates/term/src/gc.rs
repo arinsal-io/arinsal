@@ -8,6 +8,7 @@
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
 use crate::message::{erts_foreach_sig_privqs, erts_heap_altact_from_mut, erts_msg_mut};
+use crate::raw::cons_run::{CellAreas, move_run};
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{OffHeapHeader, OffHeapSlot, copy_words};
@@ -250,6 +251,10 @@ struct Copier<'a> {
     old: Area,
     /// `erts_literals_start`/`erts_literals_size`, read once for the collection.
     literals: Area,
+    /// From-space whose cells all move to the top being swept, for [`Copier::move_cells`]: the
+    /// young heap outside `mature` with the old heap of a full sweep, and for the sweep of the
+    /// tenured area the whole young heap; both with the newest heap fragment, which is young.
+    cells: [CellAreas; 2],
     n_htop: HeapTop,
     old_htop: HeapTop,
     /// To-space still lives in the collector's locals while the heap is swept.
@@ -292,7 +297,9 @@ impl Copier<'_> {
         old_htop: &mut HeapTop,
     ) {
         match gval & 3 {
-            1 => self.evacuate_list::<MATURE, INTO_OLD>(gval, orig, n_htop, old_htop),
+            1 => {
+                self.evacuate_list::<MATURE, INTO_OLD>(gval, orig, n_htop, old_htop);
+            }
             2 => {
                 self.evacuate_boxed::<MATURE, INTO_OLD>(gval, orig, n_htop, old_htop);
             }
@@ -300,6 +307,7 @@ impl Copier<'_> {
         }
     }
 
+    /// Evacuate a cell. Returns its head, or `THE_NON_VALUE` unless it moved to the swept space.
     // Port of erts/emulator/beam/erl_gc.c:1701-1711 (do_minor, TAG_PRIMARY_LIST), OTP-29.1.1.
     #[inline(always)]
     fn evacuate_list<const MATURE: bool, const INTO_OLD: bool>(
@@ -308,7 +316,7 @@ impl Copier<'_> {
         orig: HeapAddr,
         n_htop: &mut HeapTop,
         old_htop: &mut HeapTop,
-    ) {
+    ) -> u64 {
         let address = usize::try_from(gval - 1).unwrap();
         let source = HeapAddr::from_addr(address);
         let car = source.read();
@@ -319,7 +327,9 @@ impl Copier<'_> {
         } else if self.in_young_gen(address) {
             let top = if INTO_OLD { old_htop } else { n_htop };
             move_cons(source, car, top, orig);
+            return car;
         }
+        crate::THE_NON_VALUE
     }
 
     // Port of erts/emulator/beam/erl_gc.c:1688-1699 (do_minor, TAG_PRIMARY_BOXED), OTP-29.1.1.
@@ -398,9 +408,39 @@ impl Copier<'_> {
             // matching erts's switch lowering, with IMMED1 (0b11) and LIST (0b01) on bit 0 = 1.
             if gval & 1 != 0 {
                 if gval & 2 == 0 {
-                    self.evacuate_list::<MATURE, INTO_OLD>(gval, n_hp, &mut n_htop, &mut old_htop);
+                    let car = self.evacuate_list::<MATURE, INTO_OLD>(
+                        gval,
+                        n_hp,
+                        &mut n_htop,
+                        &mut old_htop,
+                    );
                     #[cfg(debug_assertions)]
                     self.verify_swept_term(Term(n_hp.read()));
+                    if car & 3 == 3 {
+                        let (top, mature) = if INTO_OLD {
+                            (old_htop, n_htop)
+                        } else {
+                            (n_htop, old_htop)
+                        };
+                        let cdr = n_hp.add(2);
+                        if cdr.addr() + 8 == top.at.addr() {
+                            // The cell went right behind its reference and its head needs no
+                            // scan: go on with its tail, the last word below the top.
+                            n_hp = cdr;
+                            let next = cdr.read();
+                            if next & 3 == 1 {
+                                let (at, top, mature) =
+                                    self.move_cells::<MATURE, INTO_OLD>(next, cdr, top, mature);
+                                (n_htop, old_htop) = if INTO_OLD {
+                                    (mature, top)
+                                } else {
+                                    (top, mature)
+                                };
+                                n_hp = at;
+                            }
+                            continue;
+                        }
+                    }
                 }
             } else if gval & 2 != 0 {
                 self.evacuate_boxed::<MATURE, INTO_OLD>(gval, n_hp, &mut n_htop, &mut old_htop);
@@ -426,6 +466,71 @@ impl Copier<'_> {
         }
         self.n_htop = n_htop;
         self.old_htop = old_htop;
+    }
+
+    /// Evacuate the list `gval` whose reference `at` is the last word below `top`. The first
+    /// cell goes right behind it, so while heads need no scan the sweep would copy the
+    /// following cells there one after another; they are moved in one loop instead, whole
+    /// blocks at a time when they are adjacent. Object order, tenuring and forwarding cells are
+    /// those of the cell-by-cell sweep. Returns the next word to scan and the new tops.
+    // Speed deviation from erts/emulator/beam/erl_gc.c (do_minor and sweep), which returns to
+    // the scan pointer after every cell. A call by value: the sweep keeps its own few variables
+    // in registers.
+    #[inline(never)]
+    fn move_cells<const MATURE: bool, const INTO_OLD: bool>(
+        &self,
+        mut gval: u64,
+        mut at: HeapAddr,
+        mut top: HeapTop,
+        mut mature_top: HeapTop,
+    ) -> (HeapAddr, HeapTop, HeapTop) {
+        // Cells left before the next look for a block; a failed one means the run breaks soon.
+        let mut singles = 1;
+        let next_scanned = loop {
+            let address = usize::try_from(gval - 1).unwrap();
+            let source = HeapAddr::from_addr(address);
+            let car = source.read();
+            if car == crate::THE_NON_VALUE {
+                at.write(source.add(1).read());
+                break at.add(1);
+            }
+            if MATURE && self.mature.contains(address) {
+                move_cons(source, car, &mut mature_top, at);
+                break at.add(1);
+            }
+            if !self.in_young_gen(address) {
+                break at.add(1);
+            }
+            let cell = top.at;
+            move_cons(source, car, &mut top, at);
+            if car & 3 != 3 {
+                break cell;
+            }
+            at = cell.add(1);
+            let mut next = at.read();
+            singles -= 1;
+            if singles == 0 {
+                singles = 8;
+                if next & 3 == 1 {
+                    let cells = &self.cells[usize::from(INTO_OLD)];
+                    let (list, end) = move_run(cells, gval, next, top.at.addr() as u64);
+                    let end = HeapAddr::from_ptr(end as *mut u64);
+                    if end.addr() != top.at.addr() {
+                        at.write(top.at.addr() as u64 + 1);
+                        top.at = end;
+                        debug_assert!(end.addr() <= top.end.addr());
+                        at = HeapAddr::from_addr(end.addr() - 8);
+                        at.write(list);
+                        next = list;
+                    }
+                }
+            }
+            if next & 3 != 1 {
+                break at;
+            }
+            gval = next;
+        };
+        (next_scanned, top, mature_top)
     }
 
     #[cfg(debug_assertions)]
@@ -1493,7 +1598,23 @@ impl ProcessHeap {
             (self.abi.old_htop as usize, self.abi.old_hend as usize)
         };
         let (to_htop, promoted) = {
+            let young_end = self.abi.htop as u64;
+            let from_old = if major {
+                (self.abi.old_heap as u64, self.abi.old_htop as u64)
+            } else {
+                (0, 0)
+            };
+            let young_from = if mature.start == young_start {
+                mature.end
+            } else {
+                young_start
+            };
+            let fragment = self.newest_fragment();
             let mut copier = Copier {
+                cells: [
+                    CellAreas::from_space((young_from as u64, young_end), from_old, fragment),
+                    CellAreas::from_space((young_start as u64, young_end), (0, 0), fragment),
+                ],
                 n_htop: HeapTop {
                     at: HeapAddr::from_ptr(to_heap),
                     end: HeapAddr::from_ptr(to_stop),

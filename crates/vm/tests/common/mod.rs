@@ -1,5 +1,7 @@
 #[allow(dead_code)]
 pub(crate) mod beyond_erts;
+#[allow(dead_code)]
+pub(crate) mod iodata_reductions;
 
 use arinsal_difftest::child::CommandExt as _;
 use std::ffi::OsString;

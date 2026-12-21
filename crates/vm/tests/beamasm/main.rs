@@ -24,6 +24,7 @@ mod jit_const_arith;
 mod jit_gc_header;
 #[cfg(target_arch = "aarch64")]
 mod jit_register_roots;
+mod jit_slot_pairs;
 mod jit_spawn;
 mod jit_trap_args;
 mod jit_update_record;

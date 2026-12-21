@@ -19,5 +19,6 @@ Reference documentation for Arinsal, for users and contributors.
   - [Flat copy-out for ETS rows](runtime/ets-flat-copy.md)
   - [Inet port protocol](runtime/inet-port-protocol.md)
   - [Building binaries from byte lists](runtime/byte-list-building.md)
+  - [Slot pair moves in the x86 JIT](runtime/jit-slot-pair-moves.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)
