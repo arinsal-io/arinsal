@@ -256,3 +256,63 @@ fn tier2_bs_matches_erl() {
         "tier2_bs:-run/0-lc$^0/1-0-/1",
     ]);
 }
+
+const STOP_SOURCE: &str = r#"
+-module(tier2_bs_stop).
+-export([run/0, ctx_scan/3, tail_scan/3]).
+
+%% `$` hands the loop's context to a function that matches on (the compiler passes the
+%% context): the frame and `init_yregs` run in the region before the call stops it.
+ctx_scan(<<>>, Cur, Toks) -> flush(Cur, Toks);
+ctx_scan(<<$$, Rest/binary>>, Cur, Toks) ->
+    case ctx_tag(Rest) of
+        {ok, T, R} -> [{dollar, T, R} | flush(Cur, Toks)];
+        error -> ctx_scan(Rest, [$$ | Cur], Toks)
+    end;
+ctx_scan(<<C, Rest/binary>>, Cur, Toks) -> ctx_scan(Rest, [C | Cur], Toks).
+
+ctx_tag(<<"$", R/binary>>) -> {ok, <<"$">>, R};
+ctx_tag(_) -> error.
+
+%% As Elixir compiles a scanner that hands its rest to a regular expression: the callee needs
+%% a binary, so `bs_get_tail` (left to the baseline) follows `init_yregs` and its heap test.
+tail_scan(<<>>, Cur, Toks) -> flush(Cur, Toks);
+tail_scan(<<$', Rest/binary>>, Cur, Toks) -> [{quote, Rest} | flush(Cur, Toks)];
+tail_scan(<<"--", Rest/binary>>, Cur, Toks) -> [{comment, Rest} | flush(Cur, Toks)];
+tail_scan(<<$$, Rest/binary>>, Cur, Toks) ->
+    case tail_tag(Rest) of
+        {ok, T, R} -> [{dollar, T, R} | flush(Cur, Toks)];
+        error -> tail_scan(Rest, [$$ | Cur], Toks)
+    end;
+tail_scan(<<C, Rest/binary>>, Cur, Toks) -> tail_scan(Rest, [C | Cur], Toks).
+
+tail_tag(R) ->
+    case binary:match(R, <<"$">>) of
+        {0, 1} -> {ok, <<"$">>, binary:part(R, 1, byte_size(R) - 1)};
+        _ -> error
+    end.
+
+flush([], Toks) -> Toks;
+flush(Cur, Toks) -> [{code, lists:reverse(Cur)} | Toks].
+
+run() ->
+    Ins = [<<"AB$CD">>, <<"SELECT $1::bigint + $2::bigint AS sum">>, <<"x$$y">>, <<"$">>,
+           <<"$$">>, <<"a$b$c$$d">>, <<"it's -- $1">>, binary:copy(<<"ab$1 ">>, 2000)],
+    [{F, I, lists:usort([?MODULE:F(I, [], []) || _ <- lists:seq(1, 50)])}
+     || F <- [ctx_scan, tail_scan], I <- Ins].
+"#;
+
+/// A block that an op left to the baseline stops right after its last re-execution point, and
+/// the exit writes the match position back there: a frame, `init_yregs` and a heap test before
+/// the call or the `bs_get_tail` that stops the block do not keep the context's position stale
+/// (smolquery's SQL scanner restarted its scan at a stale position and never finished).
+#[test]
+fn tier2_bs_stop_writes_position_back() {
+    crate::tier2_erl::Tier2Diff {
+        sources: &[("tier2_bs_stop", STOP_SOURCE)],
+        flags: &[],
+        hot: "[tier2_bs_stop]",
+        expr: "tier2_bs_stop:run()",
+    }
+    .assert_matches_erl(&["tier2_bs_stop:ctx_scan/3", "tier2_bs_stop:tail_scan/3"]);
+}

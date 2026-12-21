@@ -209,8 +209,14 @@ fn bs_matches_lower_natively() {
         // The scan loops start their match on the entry edge: the cursor stays in a register and
         // only exits write it back. `words` starts with a guard start (its fail edge is the next
         // clause): the loop's entry edge alone can take that edge.
-        if matches!(name, "scan" | "sum8" | "cnt" | "i16" | "words") {
+        if matches!(name, "scan" | "sum8" | "i16" | "words") {
             assert_eq!(stats.bs_cursor_commits, 0, "{name}/{arity}");
+        }
+        // `cnt`'s `function_clause` block is entered from fail edges whose cursors moved by 0 and
+        // by 8 bits since the loop head, and exits at its start, before its `bs_set_position`:
+        // the loop head commits the cursor, as for any exit that cannot know how far it moved.
+        if name == "cnt" {
+            assert_eq!(stats.bs_cursor_commits, 1, "{name}/{arity}");
         }
         // The clause's position read is read only by its fail path's restore, which runs at the
         // same cursor: neither is emitted. `cnt` restores it also after the cursor moved, so its

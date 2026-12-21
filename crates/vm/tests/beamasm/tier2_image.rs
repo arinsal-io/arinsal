@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// The Elixir `lib` directory (the parent of every Elixir application): `ARINSAL_ELIXIR_ROOT`
 /// or the `elixir` on `PATH`, as the BeamAsm corpus test finds it.
-fn elixir_lib() -> PathBuf {
+pub(crate) fn elixir_lib() -> PathBuf {
     std::env::var_os("ARINSAL_ELIXIR_ROOT")
         .map(|root| PathBuf::from(root).join("lib"))
         .or_else(|| {

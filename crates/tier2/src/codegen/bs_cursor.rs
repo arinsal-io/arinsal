@@ -28,7 +28,7 @@
 // OTP-29.1.1; V8 src/maglev (deopt state written back only at deopt points).
 
 use super::CodegenError;
-use super::homes::{covered_inst_exit, is_covered_op, is_covered_terminator};
+use super::homes::{covered_inst_exit, is_covered_terminator, is_opaque_op, stops_block};
 use arinsal_opt_ir::{
     BsSize, FunctionIr, IrInst, IrOp, Phi, ReexecId, Terminator, TypeFact, ValueId, ValueInfo,
     ValueKind,
@@ -444,6 +444,11 @@ impl Pass<'_> {
                 out.push(load.clone());
             }
         };
+        // Where the block exits when an op stops it, and the state there: right after its last
+        // re-execution point so far, before that point's commits and loads (at its start
+        // without one), as `HomePlan` stops it. The exit writes back what memory lacks there,
+        // not what it lacks at the stopping op: the ops between them do not run.
+        let mut stop_at = (0, st.clone());
         if !leading_reexec {
             push_loads(&mut out, &mut st, &plan.start);
         }
@@ -455,13 +460,19 @@ impl Pass<'_> {
             if let Some(q) = q {
                 inst.op.set_bs_cursor(q);
             }
-            if !stopped && !is_covered_op(&inst.op) {
-                // The region exits to the dominating point before this op; the rest of the
-                // block runs in the baseline (it keeps its cursors for the IR's sake only).
-                if let Some(r) = st.epoch {
-                    self.exit(r, &st, (b, out.len()), sink);
+            if !stopped {
+                // An op that stops the block exits to the dominating point at `stop_at`; the rest
+                // of the block runs in the baseline (it keeps its cursors for the IR's sake only).
+                // An opaque op stops it only where `HomePlan` leaves the op opaque (always when no
+                // point is right before it), and otherwise exits as a covered op below.
+                let stops = stops_block(self.ir, blk.id, &inst.op);
+                let (site, ref at) = stop_at;
+                if (stops || (is_opaque_op(&inst.op) && site != out.len()))
+                    && let Some(r) = at.epoch
+                {
+                    self.exit(r, at, (b, site), sink);
                 }
-                stopped = true;
+                stopped = stops;
             }
             if stopped {
                 out.push(inst);
@@ -531,6 +542,12 @@ impl Pass<'_> {
             if let Some(r) = reexec {
                 st.epoch = Some(r);
                 st.positions.clear();
+                let mut at = st.clone();
+                for (&q, c) in &mut at.cursors {
+                    c.exact = self.member_in(r, q).is_none() || !c.dirty;
+                    c.delta = Some(0);
+                }
+                stop_at = (out.len(), at);
                 let keys: Vec<ValueId> = st.cursors.keys().copied().collect();
                 for q in keys {
                     let held = self.member_in(r, q);

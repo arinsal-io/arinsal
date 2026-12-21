@@ -46,6 +46,7 @@ mod tier2_bs_create;
 mod tier2_cons_loop;
 mod tier2_core;
 mod tier2_diff;
+mod tier2_elixir;
 mod tier2_erl;
 mod tier2_far_branch;
 mod tier2_frame_init;

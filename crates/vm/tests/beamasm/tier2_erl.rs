@@ -57,9 +57,9 @@ pub(crate) fn assert_matches_erl(actual: &OwnedTerm, expected: &OwnedTerm, what:
 /// `tier2_sync.erl`, the load barrier every tier-2 differential run loads first.
 pub(crate) const TIER2_SYNC_SOURCE: &str = include_str!("../fixtures/tier2/tier2_sync.erl");
 
-/// A tier-2 differential run: Erlang (or BEAM assembly) `sources` compiled by `erlc` onto one
-/// code path with `tier2_sync`, and one expression evaluated in a one-shot `erl` and a one-shot `arinsal`
-/// started with `flags`.
+/// A tier-2 differential run: Erlang (or BEAM assembly) `sources` compiled by `erlc`, and Elixir
+/// ones (a module named `Elixir.*`) by `elixirc`, onto one code path with `tier2_sync`, and one
+/// expression evaluated in a one-shot `erl` and a one-shot `arinsal` started with `flags`.
 pub(crate) struct Tier2Diff<'a> {
     pub sources: &'a [(&'a str, &'a str)],
     pub flags: &'a [&'a str],
@@ -95,17 +95,27 @@ impl Tier2Diff<'_> {
         {
             // BEAM assembly (`erlc -S` output) is assembled as `erlc +from_asm` does.
             let asm = source.starts_with("{module,");
-            let file = dir
-                .0
-                .join(format!("{module}.{}", if asm { "S" } else { "erl" }));
+            let elixir = module.starts_with("Elixir.");
+            let extension = match (asm, elixir) {
+                (true, _) => "S",
+                (false, true) => "ex",
+                (false, false) => "erl",
+            };
+            let file = dir.0.join(format!("{module}.{extension}"));
             std::fs::write(&file, source).expect("write source");
-            let output = std::process::Command::new("erlc")
-                .args(asm.then_some("+from_asm"))
+            let mut compiler = if elixir {
+                std::process::Command::new(crate::tier2_image::elixir_lib().join("../bin/elixirc"))
+            } else {
+                let mut erlc = std::process::Command::new("erlc");
+                erlc.args(asm.then_some("+from_asm"));
+                erlc
+            };
+            let output = compiler
                 .arg("-o")
                 .arg(&dir.0)
                 .arg(&file)
                 .output_polled()
-                .expect("erlc on PATH");
+                .expect("erlc and elixirc run");
             assert!(
                 output.status.success(),
                 "erlc {module}: {}{}",

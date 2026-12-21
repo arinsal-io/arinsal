@@ -119,6 +119,14 @@ pub(crate) fn opaque_after_point(ir: &FunctionIr, b: usize, i: usize) -> Option<
     }
 }
 
+/// Whether `op` in block `b` ends the block's coverage whatever the opaque ops around it do: an
+/// uncovered op, or one that leaves a cons loop. The block then exits right after its last
+/// re-execution point before `op` (at its start without one), which
+/// [`bs_cursor`](super::bs_cursor) writes the match positions back for.
+pub(crate) fn stops_block(ir: &FunctionIr, b: BlockId, op: &IrOp) -> bool {
+    !is_covered_op(op) || leaves_cons_loop(ir, b, op)
+}
+
 /// Whether `op` in block `b` ends the region's coverage inside a loop that builds a list front to
 /// back. The cells stand for erts frames only while nothing else is on the heap above them or on
 /// the stack: so the only baseline state an exit inside the loop returns to is the loop head's (the
@@ -516,9 +524,7 @@ impl HomePlan {
                 .iter()
                 .enumerate()
                 .position(|(i, inst)| {
-                    !is_covered_op(&inst.op)
-                        || leaves_cons_loop(ir, bid, &inst.op)
-                        || opaque_stops.contains(&(bid.index(), i))
+                    stops_block(ir, bid, &inst.op) || opaque_stops.contains(&(bid.index(), i))
                 })
                 .map(|s| {
                     blk.insts[..s]
