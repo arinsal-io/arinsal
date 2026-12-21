@@ -693,6 +693,7 @@ pub fn deregister(registration: Registration) {
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
 fn poll_thread_main(thread_data: &'static PollThread) {
     let id = thread_data.id();
+    crate::drv::port_task::erts_port_task_pre_alloc_init_thread();
     crate::drv::erts_msacc_init_thread("poll", id, false);
     let tpd = raw::register_poll_thread(thread_data);
     // erl_check_io.c:erts_create_pollset_thread.

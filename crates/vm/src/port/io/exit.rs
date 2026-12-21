@@ -30,9 +30,10 @@ pub(in crate::port) fn deliver_result(
             drop(hp);
         }
     };
-    if io::with_port_receiver(to, |receiver| deliver(Some(receiver))).is_none() {
-        deliver(None);
-    }
+    let mut refc = None;
+    let scheduler = arinsal_erts_process::erts_get_scheduler_id() != 0;
+    let rp = io::erts_port_receiver(scheduler, to, &mut refc);
+    deliver(rp.as_deref());
 }
 
 // Port of erts/emulator/beam/io.c:2324 (set_port_connected), OTP-29.1.1.
@@ -319,7 +320,13 @@ pub(in crate::port) fn port_unlink_ack(handle: Port, operation: UnlinkOp) {
 /// to the connected process.
 pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
     let to = handle.owner_pid();
-    io::with_port_receiver(to, |receiver| {
+    let mut refc = None;
+    let scheduler = arinsal_erts_process::erts_get_scheduler_id() != 0;
+    let Some(rp) = io::erts_port_receiver(scheduler, to, &mut refc) else {
+        return;
+    };
+    let receiver: &crate::ProcRef = &rp;
+    {
         let build = |heap: &mut HeapFactory| {
             let mut builder = TermBuilder::new(heap);
             let event = builder.tuple2(
@@ -343,5 +350,5 @@ pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
         }
         crate::erts_queue_message(receiver, rp_locks, mp, msg, id, None);
         drop(hp);
-    });
+    }
 }

@@ -17,10 +17,6 @@ use arinsal_drv::erl_drv_thread::{
 use arinsal_drv::erl_io_queue::ErtsIOVec;
 
 /// Whether `port` names a live port, for functions that return a default.
-fn port_id_of(word: usize) -> Option<crate::drv::PortRef> {
-    crate::port::port_by_id(termspec::port_id(word)?)
-}
-
 /// Port of io.c:6442 (driver_outputv, the skip loop) and erl_io_queue.c (skip): index of the
 /// first element of `vec` left after `skip` bytes. As in erts the driver's own vector is
 /// edited: the element that is cut keeps only its remainder.
@@ -629,40 +625,52 @@ export! {
         if port.closing() {
             return 0;
         }
-        port.send_spec(None, mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
+        let data = mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0));
+        crate::port::io::driver_deliver_term(Some(port), port.connected_word(), data)
     }
 
     /// Port of io.c:6301 (driver_send_term).
     fn driver_send_term(port: *mut c_void, to: usize, data: *mut usize, len: c_int) -> c_int {
-        let Some(port) = erts_drvport2port(port) else {
-            return -1;
-        };
-        if port.closing() {
-            return 0;
+        // Only a managed thread may look at `drvport`; an unmanaged one delivers without it.
+        let mut prt = None;
+        if arinsal_thr_progress::is_managed_thread() {
+            let Some(port) = erts_drvport2port(port) else {
+                return -1;
+            };
+            if port.closing() {
+                return 0;
+            }
+            prt = Some(port);
         }
-        port.send_spec(Some(to), mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
+        let data = mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0));
+        crate::port::io::driver_deliver_term(prt, to, data)
     }
 
     /// Port of io.c:6248 (erl_drv_output_term): the port is named by its id word.
     fn erl_drv_output_term(port_id: usize, data: *mut usize, len: c_int) -> c_int {
-        let Some(port) = port_id_of(port_id) else {
+        let Some(id) = termspec::port_id(port_id) else {
             return -1;
         };
-        if port.closing() {
-            return 0;
-        }
-        port.send_spec(None, mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
+        let (prt, connected) = match crate::port::io::deliver_term_check_port(id, true) {
+            Ok(checked) => checked,
+            Err(res) => return res,
+        };
+        let to = connected.map_or(0, |pid| pid.word() as usize);
+        let data = mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0));
+        crate::port::io::driver_deliver_term(prt, to, data)
     }
 
     /// Port of io.c:6283 (erl_drv_send_term).
     fn erl_drv_send_term(port_id: usize, to: usize, data: *mut usize, len: c_int) -> c_int {
-        let Some(port) = port_id_of(port_id) else {
+        let Some(id) = termspec::port_id(port_id) else {
             return -1;
         };
-        if port.closing() {
-            return 0;
-        }
-        port.send_spec(Some(to), mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
+        let prt = match crate::port::io::deliver_term_check_port(id, false) {
+            Ok((prt, _)) => prt,
+            Err(res) => return res,
+        };
+        let data = mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0));
+        crate::port::io::driver_deliver_term(prt, to, data)
     }
 
     /// Port of io.c:7318 (driver_lock_driver).

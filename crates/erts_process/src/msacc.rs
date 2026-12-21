@@ -64,6 +64,15 @@ pub fn erts_msacc_push_and_set_state(state: MsaccState) -> MsAccStateGuard {
 /// Restores the state saved by erts_msacc_push_and_set_state.
 pub struct MsAccStateGuard(Option<raw::CachedMsAccState>);
 
+impl MsAccStateGuard {
+    /// Switch the state through the accounting this guard cached when it pushed.
+    // Port of erts/emulator/beam/erl_msacc.h (ERTS_MSACC_SET_STATE_CACHED_M), OTP-29.1.1.
+    #[inline]
+    pub fn set_state_cached(&self, state: MsaccState) {
+        raw::set_cached_state(self.0.as_ref(), state);
+    }
+}
+
 impl Drop for MsAccStateGuard {
     fn drop(&mut self) {
         raw::restore_state(self.0.take());

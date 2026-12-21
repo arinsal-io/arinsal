@@ -169,17 +169,19 @@ pub(crate) fn call_driver_control<'a>(
     port: Port,
     control: ControlFn,
     command: c_uint,
-    data: &mut [u8],
+    bufp: *mut c_char,
+    size: usize,
     resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
 ) -> Option<ControlReply<'a>> {
     let mut resp_bufp = resp_buf.as_mut_ptr().cast::<c_char>();
-    // SAFETY: drv_data belongs to the locked port and both buffers remain live across the call.
+    // SAFETY: drv_data belongs to the locked port; `bufp` holds `size` bytes the caller keeps
+    // live (a pinned bitstring or its own block) and resp_buf outlives the call.
     let cres = unsafe {
         control(
             port.data(),
             command,
-            data.as_mut_ptr().cast(),
-            data.len(),
+            bufp,
+            size,
             &mut resp_bufp,
             resp_buf.len(),
         )

@@ -94,10 +94,16 @@ impl Drop for B2tStates<'_> {
 }
 
 // Port of erts/emulator/beam/io.c:5914-6153 (driver_deliver_term).
-pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -> Option<Term> {
+// The words are the ones `check` accepted.
+pub(super) fn build<'a>(
+    data: &'a [usize],
+    b2t: &mut B2tStates<'a>,
+    heap: &mut HeapFactory,
+    esdp: Option<&crate::ErtsSchedulerData>,
+) -> Option<Term> {
     let mut def_stack = [MaybeUninit::uninit(); DEF_ESTACK_SIZE];
     let mut stack = ErtsEStack::new(&mut def_stack);
-    let range = checked.words.as_ptr_range();
+    let range = data.as_ptr_range();
     let mut p = range.start;
     while p != range.end {
         // SAFETY: check accepted every opcode and its operand count. The build traverses
@@ -120,11 +126,11 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
                     // SAFETY: the checked operand points to a live Sint64 for this call.
                     unsafe { (arg(0) as *const i64).read() }
                 };
-                let hp = heap.alloc_halloc_with_extra(BIG_UINT_HEAP_SIZE, HEAP_EXTRA);
+                let hp = heap.reserve_heap(BIG_UINT_HEAP_SIZE);
                 let term = if let Some(small) = Term::small(value) {
-                    heap.hrelease(hp.wrapping_add(BIG_UINT_HEAP_SIZE), hp);
                     small
                 } else {
+                    heap.set_cursor(hp.wrapping_add(BIG_UINT_HEAP_SIZE));
                     // SAFETY: hp holds the reserved header and single magnitude digit.
                     unsafe { big(hp, value < 0, value.unsigned_abs()) }
                 };
@@ -137,11 +143,11 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
                     // SAFETY: the checked operand points to a live Uint64 for this call.
                     unsafe { (arg(0) as *const u64).read() }
                 };
-                let hp = heap.alloc_halloc_with_extra(BIG_UINT_HEAP_SIZE, HEAP_EXTRA);
+                let hp = heap.reserve_heap(BIG_UINT_HEAP_SIZE);
                 let term = if value <= arinsal_term::MAX_SMALL as u64 {
-                    heap.hrelease(hp.wrapping_add(BIG_UINT_HEAP_SIZE), hp);
                     Term::make_small(value as i64)
                 } else {
+                    heap.set_cursor(hp.wrapping_add(BIG_UINT_HEAP_SIZE));
                     // SAFETY: hp holds the reserved header and single magnitude digit.
                     unsafe { big(hp, false, value) }
                 };
@@ -149,7 +155,7 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
             }
             BINARY => {
                 let (bin, size, offset) = (arg(0) as *mut crate::drv::ErlDrvBinary, arg(1), arg(2));
-                crate::port::io::erts_io_bytes_in(size);
+                io_bytes_in(esdp, size);
                 let bytes = crate::drv::binary::bytes_ptr(bin);
                 let term = if size <= ERL_ONHEAP_BINARY_LIMIT {
                     let hp = heap.alloc_halloc_with_extra(binary_need(size), HEAP_EXTRA);
@@ -165,7 +171,7 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
             }
             BUF2BINARY => {
                 let (buf, size) = (arg(0) as *const u8, arg(1));
-                crate::port::io::erts_io_bytes_in(size);
+                io_bytes_in(esdp, size);
                 let term = if size <= ERL_ONHEAP_BINARY_LIMIT {
                     let hp = heap.alloc_halloc_with_extra(binary_need(size), HEAP_EXTRA);
                     // SAFETY: nonempty data has a live pointer supplied by the driver;
@@ -193,7 +199,7 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
             STRING | STRING_CONS => {
                 let size = arg(1);
                 let mut tail = if tag == STRING {
-                    crate::port::io::erts_io_bytes_in(size);
+                    io_bytes_in(esdp, size);
                     Term::NIL
                 } else {
                     stack.pop()
@@ -254,7 +260,7 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
                 };
                 (float, 1)
             }
-            EXT2TERM => (checked.b2t.next().create(heap)?, 2),
+            EXT2TERM => (b2t.next().create(heap)?, 2),
             MAP => (build_map(heap, &mut stack, arg(0))?, 1),
             _ => unreachable!("checked driver term tag"),
         };
@@ -262,6 +268,16 @@ pub(super) fn build(checked: &mut CheckedSpec<'_, '_>, heap: &mut HeapFactory) -
         stack.push(mess);
     }
     Some(stack.pop())
+}
+
+/// `if (esdp) esdp->io.in += size; else erts_atomic64_add_nob(&bytes_in, size)` with the
+/// `esdp` driver_deliver_term read on entry.
+#[inline(always)]
+fn io_bytes_in(esdp: Option<&crate::ErtsSchedulerData>, size: usize) {
+    match esdp {
+        Some(esdp) => esdp.io.add_in(size as u64),
+        None => crate::port::io::erts_io_bytes_in(size),
+    }
 }
 
 // Port of erts/emulator/beam/erl_term.h (CONS), OTP-29.1.1.

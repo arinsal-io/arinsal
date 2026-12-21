@@ -46,6 +46,14 @@ impl TreeRoot {
         counters.read_centralized(NITEMS_COUNTER_ID) as usize
     }
 
+    /// Reset the table's static stack under the exclusive write lock.
+    // Port of erts/emulator/beam/erl_db_tree.c (reset_static_stack), OTP-29.1.1.
+    #[inline]
+    fn reset_static_stack(&mut self) {
+        self.static_stack.get_mut().reset();
+        *self.is_stack_busy.get_mut() = 0;
+    }
+
     /// Run the ordered mutation traversal with the table's static stack.
     // Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_tree, db_select_replace_tree),
     // OTP-29.1.1.
@@ -59,6 +67,7 @@ impl TreeRoot {
             &StoredTerm,
         ) -> Result<Option<crate::db::catree::SelectModifyAction>, EtsError>,
     ) -> Result<super::TreeModifyEnd, EtsError> {
+        *self.is_stack_busy.get_mut() = 0;
         let stack = self.static_stack.get_mut();
         stack.reset();
         let mut end = super::TreeModifyEnd::new(bound.is_some());
@@ -79,6 +88,7 @@ impl TreeRoot {
     // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree,
     // do_free_tree_continue), OTP-29.1.1.
     pub(super) fn free_table_continue(&mut self, counters: &FlxCtr, reds: &mut isize) {
+        *self.is_stack_busy.get_mut() = 0;
         let stack = self.static_stack.get_mut();
         stack.free_table_continue(&mut self.root, &mut self.deletion, counters, reds);
         if *reds >= 0 {
@@ -91,6 +101,7 @@ impl TreeRoot {
         self.free_table_continue(counters, reds);
         if *reds >= 0 {
             *self.static_stack.get_mut() = DbTreeStack::create_static(counters);
+            *self.is_stack_busy.get_mut() = 0;
             self.deletion = 0;
             counters.reset(NITEMS_COUNTER_ID);
         }
@@ -113,7 +124,7 @@ impl TreeRoot {
         keypos: usize,
         key_clash_fail: bool,
     ) -> InsertResult {
-        self.static_stack.get_mut().reset();
+        self.reset_static_stack();
         let result = put_dbterm_tree(
             counters,
             &mut self.root,
@@ -140,7 +151,7 @@ impl TreeRoot {
         compressed: bool,
         key_clash_fail: bool,
     ) -> InsertResult {
-        self.static_stack.get_mut().reset();
+        self.reset_static_stack();
         put_tree_term(
             counters,
             &mut self.root,
@@ -184,7 +195,7 @@ impl TreeRoot {
         mut matches: impl FnMut(&StoredTerm) -> bool,
     ) -> Option<TreeDbTerm> {
         let removed = tree_linkout(&mut self.root, key, keypos, &mut matches)?;
-        self.static_stack.get_mut().reset();
+        self.reset_static_stack();
         counters.add(NITEMS_COUNTER_ID, -1);
         Some(removed)
     }
@@ -226,6 +237,14 @@ impl TreeRoot {
 
     // Port of erts/emulator/beam/erl_db_tree.c (find_node, cmp_key_eq), OTP-29.1.1.
     pub(super) fn get(&self, counters: &FlxCtr, key: Term, keypos: usize) -> Option<&StoredTerm> {
+        if self.has_cached_stack() {
+            return self.get_with_stack(counters, key, keypos);
+        }
+        Node::get(&self.root, key, keypos)
+    }
+
+    #[inline(never)]
+    fn get_with_stack(&self, counters: &FlxCtr, key: Term, keypos: usize) -> Option<&StoredTerm> {
         let stack = self.get_static_stack(counters);
         let top = stack.as_ref().and_then(|stack| stack.top(&self.root));
         let found = top.filter(|node| {
@@ -315,16 +334,61 @@ impl Node {
     #[inline(always)]
     pub(super) fn get(root: &Link, key: Term, keypos: usize) -> Option<&StoredTerm> {
         let mut node = root.as_deref()?;
+        if key.tagged_word() & 15 == 15 {
+            let key_i64 = key.tagged_word() as i64;
+            loop {
+                let obj_key = node.key(keypos);
+                if obj_key.tagged_word() & 15 == 15 {
+                    let obj_i64 = obj_key.tagged_word() as i64;
+                    if key_i64 == obj_i64 {
+                        return Some(node);
+                    }
+                    node = if key_i64 < obj_i64 {
+                        node.prefix.left.as_deref()?
+                    } else {
+                        node.prefix.right.as_deref()?
+                    };
+                } else {
+                    let res = arinsal_term::cmp_compound(key, obj_key, false, false);
+                    if res == 0 {
+                        return Some(node);
+                    }
+                    node = if res < 0 {
+                        node.prefix.left.as_deref()?
+                    } else {
+                        node.prefix.right.as_deref()?
+                    };
+                }
+            }
+        }
+        if let Some(key_atom) = key.as_atom() {
+            loop {
+                let obj_key = node.key(keypos);
+                if key == obj_key {
+                    return Some(node);
+                }
+                let res = if let Some(obj_atom) = obj_key.as_atom() {
+                    arinsal_term::global_atoms().cmp_atoms(key_atom, obj_atom)
+                } else {
+                    arinsal_term::cmp_compound(key, obj_key, false, false)
+                };
+                node = if res < 0 {
+                    node.prefix.left.as_deref()?
+                } else {
+                    node.prefix.right.as_deref()?
+                };
+            }
+        }
         loop {
             let res = cmp(key, node.key(keypos));
             if res == 0 {
                 return Some(node);
             }
-            if res < 0 {
-                node = node.prefix.left.as_deref()?;
+            node = if res < 0 {
+                node.prefix.left.as_deref()?
             } else {
-                node = node.prefix.right.as_deref()?;
-            }
+                node.prefix.right.as_deref()?
+            };
         }
     }
 
@@ -567,12 +631,12 @@ pub(super) fn db_get_tree(
     tb: &TableReadGuard<'_>,
     key: Term,
     mut ret: ProcessHeapHandle<'_>,
-) -> Result<Term, EtsError> {
+) -> Term {
     let keypos = tb.keypos();
-    Ok(match tb.tree().get(&tb.common().counters, key, keypos) {
-        Some(object) => object.copy_cons(keypos, TREE_DBTERM_OFFSET, &mut ret)?,
+    match tb.tree().get(&tb.common().counters, key, keypos) {
+        Some(object) => object.copy_cons(keypos, TREE_DBTERM_OFFSET, &mut ret),
         None => Term::NIL,
-    })
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_get_element_tree, db_get_element_tree_common),
@@ -661,7 +725,10 @@ pub(super) fn db_take_tree(
     };
     let copied = this.copy_cons(keypos, TREE_DBTERM_OFFSET, ret);
     db_free_term(counters, this);
-    copied
+    if copied.is_non_value() {
+        return Err(EtsError::BadArg);
+    }
+    Ok(copied)
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c

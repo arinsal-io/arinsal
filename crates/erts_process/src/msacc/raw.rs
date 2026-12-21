@@ -247,6 +247,12 @@ pub(super) struct CachedMsAccState {
     previous: MsaccState,
 }
 
+pub(super) fn set_cached_state(cached: Option<&CachedMsAccState>, state: MsaccState) {
+    if let Some(cached) = cached {
+        switch_state(cached.msacc, state);
+    }
+}
+
 pub(super) fn restore_state(cached: Option<CachedMsAccState>) {
     if let Some(cached) = cached {
         switch_state(cached.msacc, cached.previous);

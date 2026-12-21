@@ -250,6 +250,8 @@ impl ErtsAlcType {
     pub const DRV_BINARY: Self = Self::named("DRV_BINARY");
     /// Driver command buffers (`ERTS_ALC_T_DRV_CMD_DATA`).
     pub const DRV_CMD_DATA: Self = Self::named("DRV_CMD_DATA");
+    /// Driver control data of a scheduled control (`ERTS_ALC_T_DRV_CTRL_DATA`).
+    pub const DRV_CTRL_DATA: Self = Self::named("DRV_CTRL_DATA");
     /// `ErlDrvThreadOpts` (`ERTS_ALC_T_DRV_THR_OPTS`).
     pub const DRV_THR_OPTS: Self = Self::named("DRV_THR_OPTS");
     /// `ErtsAsync` driver async jobs (`ERTS_ALC_T_ASYNC`).

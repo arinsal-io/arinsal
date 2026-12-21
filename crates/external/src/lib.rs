@@ -29,7 +29,7 @@ pub use raw::{
 
 use arinsal_term::erl_term::{TagValDef, tag_val_def};
 use arinsal_term::{
-    Atom, FunRef, HeapAlloc, Identity, RefcBinary, Term, TermBuilder, TermKind, atoms, cmp_exact,
+    Atom, FunRef, HeapAlloc, RefcBinary, Term, TermBuilder, TermKind, atoms, cmp_exact,
     global_atoms,
 };
 use flate2::{Compress, Compression, FlushCompress, Status};
@@ -1441,120 +1441,139 @@ pub fn encode_term_to_binary(term: Term) -> Result<Vec<u8>, EncodeError> {
     Ok(out)
 }
 
-// Port of erts/emulator/beam/external.c:3244 (enc_term, local pid/port/ref identity), OTP-29.1.1.
-fn local_identity(identity: Identity, internal: bool, local: bool) -> Identity {
-    if !internal || local {
-        return identity;
-    }
-    // `internal_pid_node_name`: `erts_this_node` is read without any lock.
-    let (local_node, local_creation) = arinsal_term::this_node();
-    match identity {
-        Identity::Pid {
-            node,
-            creation: 0,
-            index,
-            serial,
-        } if node == atoms::NONAME => Identity::Pid {
-            node: local_node,
-            creation: local_creation,
-            index,
-            serial,
-        },
-        Identity::Port {
-            node,
-            creation: 0,
-            id,
-        } if node == atoms::NONAME => Identity::Port {
-            node: local_node,
-            creation: local_creation,
-            id,
-        },
-        Identity::Ref {
-            node,
-            creation: 0,
-            ids,
-        } if node == atoms::NONAME => Identity::Ref {
-            node: local_node,
-            creation: local_creation,
-            ids,
-        },
-        other => other,
-    }
-}
-
-// Port of is_internal_pid/is_internal_port/is_internal_ref in
-// erts/emulator/beam/external.c (enc_term_int), OTP-29.1.1.
-fn is_internal_identity(term: Term) -> bool {
-    match term.classify() {
-        TermKind::Pid => term.as_pid().is_some(),
-        TermKind::Port => term.as_port().is_some(),
-        TermKind::Ref => term.local_ref_numbers().is_some() || term.is_magic_ref(),
-        _ => false,
-    }
-}
-
 /// `enc_pid`: `enc_internal_pid` / `enc_external_pid`.
-// Port of erts/emulator/beam/external.c (enc_pid, enc_internal_pid, enc_external_pid), OTP-29.1.1.
+// Port of erts/emulator/beam/external.c:2967-3030 (enc_internal_pid, enc_external_pid,
+// enc_pid), OTP-29.1.1.
 fn enc_pid(table: Atoms<'_>, pid: Term, ep: Ep, dflags: u64) -> Result<Ep, EncodeError> {
-    let internal = is_internal_identity(pid);
-    let local = dflags & DFLAG_LOCAL_EXT != 0;
-    let Identity::Pid {
-        node,
-        creation,
-        index,
-        serial,
-    } = local_identity(pid.identity().ok_or(EncodeError::BadArg)?, internal, local)
-    else {
-        return Err(EncodeError::BadArg);
+    let mut ep = ep.put_int8(88);
+    let (number, serial, creation) = if let Some((number, serial)) = pid.as_pid() {
+        let creation = if dflags & (DFLAG_ETS_COMPRESSED | DFLAG_LOCAL_EXT) != 0 {
+            // INTERNAL_LOCAL_NODE
+            ep = ep.put_int8(106);
+            0
+        } else {
+            let (sysname, creation) = arinsal_term::this_node();
+            ep = enc_atom(table, sysname, ep, dflags);
+            creation
+        };
+        (number, serial, creation)
+    } else {
+        let (number, serial) = pid.external_pid_number_serial();
+        let (sysname, creation) = pid.external_node_name_creation();
+        ep = enc_atom(table, sysname, ep, dflags);
+        (number, serial, creation)
     };
-    let ep = ep.put_int8(88);
-    // Port of erts/emulator/beam/external.c:3651 (local pid node), OTP-29.1.1.
-    let ep = enc_node(table, node, ep, internal, dflags)?;
-    let ep = ep.put_int32(index);
-    let ep = ep.put_int32(serial);
-    Ok(ep.put_int32(local_creation(creation, internal, dflags)))
+    ep = ep.put_int32(number);
+    ep = ep.put_int32(serial);
+    Ok(ep.put_int32(creation))
 }
 
 /// `encode_pid_size`: `encode_internal_pid_size` / `encode_external_pid_size`.
-// Port of erts/emulator/beam/external.c (encode_pid_size), OTP-29.1.1.
+// Port of erts/emulator/beam/external.c:5529-5555 (encode_pid_size), OTP-29.1.1.
 fn encode_pid_size(table: Atoms<'_>, pid: Term, dflags: u64) -> Result<usize, EncodeError> {
-    let internal = is_internal_identity(pid);
-    let local = dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0;
-    let Identity::Pid { node, .. } =
-        local_identity(pid.identity().ok_or(EncodeError::BadArg)?, internal, local)
-    else {
-        return Err(EncodeError::BadArg);
+    let nlen = if pid.as_pid().is_some() {
+        if dflags & (DFLAG_ETS_COMPRESSED | DFLAG_LOCAL_EXT) != 0 {
+            1
+        } else {
+            atom_size_in(table, arinsal_term::this_node().0, dflags)?
+        }
+    } else {
+        atom_size_in(table, pid.external_node_name_creation().0, dflags)?
     };
-    let node_size = if local && internal {
+    Ok(1 + nlen + 4 + 4 + 4)
+}
+
+/// `PORT_DEF` / `EXTERNAL_PORT_DEF` of `enc_term_int`.
+// Port of erts/emulator/beam/external.c:3670-3704 (enc_term_int, PORT_DEF), OTP-29.1.1.
+fn enc_port(table: Atoms<'_>, port: Term, ep: Ep, dflags: u64) -> Ep {
+    let mut ep = ep.put_int8(120);
+    let (number, creation) = if let Some(number) = port.as_port() {
+        let creation = if dflags & (DFLAG_ETS_COMPRESSED | DFLAG_LOCAL_EXT) != 0 {
+            // INTERNAL_LOCAL_NODE
+            ep = ep.put_int8(106);
+            0
+        } else {
+            let (sysname, creation) = arinsal_term::this_node();
+            ep = enc_atom(table, sysname, ep, dflags);
+            creation
+        };
+        (number, creation)
+    } else {
+        let (sysname, creation) = port.external_node_name_creation();
+        ep = enc_atom(table, sysname, ep, dflags);
+        (port.external_port_number(), creation)
+    };
+    ep = ep.put_int64(number);
+    ep.put_int32(creation)
+}
+
+/// `PORT_DEF` / `EXTERNAL_PORT_DEF` of `encode_size_struct_int`.
+// Port of erts/emulator/beam/external.c:5680-5695 (encode_size_struct_int, PORT_DEF),
+// OTP-29.1.1.
+fn encode_port_size(table: Atoms<'_>, port: Term, dflags: u64) -> Result<usize, EncodeError> {
+    let nlen = if port.as_port().is_some() {
+        if dflags & (DFLAG_ETS_COMPRESSED | DFLAG_LOCAL_EXT) != 0 {
+            1
+        } else {
+            atom_size_in(table, arinsal_term::this_node().0, dflags)?
+        }
+    } else {
+        atom_size_in(table, port.external_node_name_creation().0, dflags)?
+    };
+    Ok(1 + nlen + 8 + 4)
+}
+
+/// `EXTERNAL_REF_DEF` of `enc_term_int`.
+// Port of erts/emulator/beam/external.c:3610-3624, 3654-3669 (enc_term_int,
+// EXTERNAL_REF_DEF), OTP-29.1.1.
+fn enc_external_ref(table: Atoms<'_>, obj: Term, ep: Ep, dflags: u64) -> Ep {
+    let mut ep = ep.put_int8(90);
+    let (ref_num, i) = obj.external_ref_numbers_n();
+    ep = ep.put_int16(i as u16);
+    let (sysname, creation) = obj.external_node_name_creation();
+    ep = enc_atom(table, sysname, ep, dflags);
+    ep = ep.put_int32(creation);
+    for num in &ref_num[..i] {
+        ep = ep.put_int32(*num);
+    }
+    ep
+}
+
+/// `REF_DEF` of `encode_size_struct_int`: an internal reference read in place.
+// Port of erts/emulator/beam/external.c:5662-5679 (encode_size_struct_int, REF_DEF), OTP-29.1.1.
+#[inline(never)]
+fn internal_ref_size(table: Atoms<'_>, obj: Term, dflags: u64) -> Result<usize, EncodeError> {
+    let (_, i) = obj.internal_ref_numbers_n();
+    let nlen = if dflags & (DFLAG_ETS_COMPRESSED | DFLAG_LOCAL_EXT) != 0 {
         1
     } else {
-        atom_size_in(table, node, dflags)?
+        atom_size_in(table, arinsal_term::this_node().0, dflags)?
     };
-    Ok(1 + node_size + 12)
+    Ok(1 + 2 + nlen + 4 + 4 * i)
 }
 
-// Port of erts/emulator/beam/external.c:2974-3019, 3651, 3686, OTP-29.1.1.
-fn enc_node(
-    atoms: Atoms<'_>,
-    node: arinsal_term::Atom,
-    ep: Ep,
-    internal: bool,
-    dflags: u64,
-) -> Result<Ep, EncodeError> {
-    if dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0 && internal {
-        Ok(ep.put_int8(106))
-    } else {
-        Ok(enc_atom(atoms, node, ep, dflags))
-    }
-}
-
-// Port of erts/emulator/beam/external.c:2978-3019, 3651, 3686, OTP-29.1.1.
-fn local_creation(creation: u32, internal: bool, dflags: u64) -> u32 {
-    if dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0 && internal {
+/// `REF_DEF` of `enc_term_int`: `NEWER_REFERENCE_EXT` of an internal reference read in place.
+// Port of erts/emulator/beam/external.c:3626-3667 (enc_term_int, REF_DEF), OTP-29.1.1.
+#[inline(never)]
+fn enc_internal_ref(table: Atoms<'_>, term: Term, ep: Ep, dflags: u64) -> Ep {
+    let mut ep = ep.put_int8(90);
+    term.save_magic_ref();
+    let (ref_num, i) = term.internal_ref_numbers_n();
+    ep = ep.put_int16(i as u16);
+    let creation = if dflags & (DFLAG_ETS_COMPRESSED | DFLAG_LOCAL_EXT) != 0 {
+        // INTERNAL_LOCAL_NODE
+        ep = ep.put_int8(106);
         0
     } else {
+        let (sysname, creation) = arinsal_term::this_node();
+        ep = enc_atom(table, sysname, ep, dflags);
         creation
+    };
+    ep = ep.put_int32(creation);
+    for num in &ref_num[..i] {
+        ep = ep.put_int32(*num);
     }
+    ep
 }
 
 /// What `encode_size_struct_int` returns: whether it finished, `*reds` and `*res`.
@@ -1753,31 +1772,15 @@ fn encode_size_struct_int(
             TagValDef::Ref if dflags & DFLAG_ETS_COMPRESSED != 0 && obj.is_magic_ref() => {
                 result += 1 + MAGIC_REF_BYTES;
             }
-            TagValDef::Port | TagValDef::ExternalPort | TagValDef::Ref | TagValDef::ExternalRef => {
-                // Port of erts/emulator/beam/external.c:5613-5636 (REF_DEF sizing), OTP-29.1.1.
-                let internal = is_internal_identity(obj);
-                let local = dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0;
-                let identity = obj.identity().ok_or(EncodeError::BadArg)?;
-                let identity = local_identity(identity, internal, local);
-                let node_size = if local && internal {
-                    1
-                } else {
-                    atom_size_in(
-                        table,
-                        match identity {
-                            Identity::Pid { node, .. }
-                            | Identity::Port { node, .. }
-                            | Identity::Ref { node, .. } => node,
-                        },
-                        dflags,
-                    )?
-                };
-                let size = match identity {
-                    Identity::Pid { .. } => unreachable!("pids are sized by encode_pid_size"),
-                    Identity::Port { .. } => 1 + node_size + 12,
-                    Identity::Ref { ids, .. } => 1 + 2 + node_size + 4 + 4 * ids.len(),
-                };
-                add!(size);
+            TagValDef::Ref => add!(internal_ref_size(table, obj, dflags)?),
+            TagValDef::Port | TagValDef::ExternalPort => {
+                add!(encode_port_size(table, obj, dflags)?)
+            }
+            TagValDef::ExternalRef => {
+                // Port of erts/emulator/beam/external.c:5654-5661 (EXTERNAL_REF_DEF), OTP-29.1.1.
+                let nlen = atom_size_in(table, obj.external_node_name_creation().0, dflags)?;
+                let (_, i) = obj.external_ref_numbers_n();
+                add!(1 + 2 + nlen + 4 + 4 * i);
             }
             TagValDef::Fun => {
                 let fun = fun_view(&obj).ok_or(EncodeError::BadArg)?;
@@ -2186,43 +2189,9 @@ fn enc_term_int(
                     }
                 }
                 TagValDef::Pid | TagValDef::ExternalPid => ep = enc_pid(table, term, ep, dflags)?,
-                TagValDef::Port
-                | TagValDef::ExternalPort
-                | TagValDef::Ref
-                | TagValDef::ExternalRef => {
-                    let internal = is_internal_identity(term);
-                    let local = dflags & DFLAG_LOCAL_EXT != 0;
-                    let identity = local_identity(
-                        term.identity().ok_or(EncodeError::BadArg)?,
-                        internal,
-                        local,
-                    );
-                    match identity {
-                        Identity::Pid { .. } => unreachable!("pids are written by enc_pid"),
-                        Identity::Port { node, creation, id } => {
-                            ep = ep.put_int8(120);
-                            ep = enc_node(table, node, ep, internal, dflags)?;
-                            ep = ep.put_int64(id);
-                            ep = ep.put_int32(local_creation(creation, internal, dflags));
-                        }
-                        Identity::Ref {
-                            node,
-                            creation,
-                            ids,
-                        } => {
-                            // Port of erts/emulator/beam/external.c (enc_term, reference
-                            // case), OTP-29.1.1: the numbers leave the term.
-                            term.save_magic_ref();
-                            ep = ep.put_int8(90);
-                            ep = ep.put_int16(ids.len() as u16);
-                            ep = enc_node(table, node, ep, internal, dflags)?;
-                            ep = ep.put_int32(local_creation(creation, internal, dflags));
-                            for id in ids {
-                                ep = ep.put_int32(id);
-                            }
-                        }
-                    }
-                }
+                TagValDef::Ref => ep = enc_internal_ref(table, term, ep, dflags),
+                TagValDef::Port | TagValDef::ExternalPort => ep = enc_port(table, term, ep, dflags),
+                TagValDef::ExternalRef => ep = enc_external_ref(table, term, ep, dflags),
                 TagValDef::Fun => match fun_view(&term).ok_or(EncodeError::BadArg)? {
                     FunRef::Export { entry } => {
                         ep = ep.put_int8(113);

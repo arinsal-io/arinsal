@@ -112,6 +112,65 @@ impl Term {
         [num0, num1, num2]
     }
 
+    /// `internal_ref_numbers(x)` with `internal_ref_no_numbers(x)` of an internal reference,
+    /// read in place: a pid reference continues its three numbers with the two `Uint32`
+    /// halves of its creator pid (`ERTS_PID_REF_NUMBERS`).
+    // Port of erts/emulator/beam/erl_term.h (internal_ref_no_numbers, internal_ref_numbers),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn internal_ref_numbers_n(self) -> ([u32; 5], usize) {
+        let header = self.header().unwrap();
+        let [num0, num1, num2] = self.internal_ref_numbers_from_header(header);
+        if header == crate::PID_REF_THING_HEADER {
+            let [num3, num4] = ui32_pair(boxed_word(self, 3));
+            ([num0, num1, num2, num3, num4], 5)
+        } else {
+            ([num0, num1, num2, 0, 0], 3)
+        }
+    }
+
+    /// `external_node(x)->sysname` and `->creation` of an external pid, port or reference
+    /// (`external_pid_node_name`, `external_port_creation`, ...), read in place.
+    // Port of erts/emulator/beam/erl_term.h and erl_node_tables.h (external_node_name,
+    // external_pid_creation, external_port_creation, external_ref_creation), OTP-29.1.1.
+    #[inline]
+    pub fn external_node_name_creation(self) -> (Atom, u32) {
+        let node = external_thing_node(self);
+        (node.sysname(), node.creation())
+    }
+
+    /// `external_pid_number(x)`, `external_pid_serial(x)`: `data.pid.num`, `data.pid.ser`.
+    // Port of erts/emulator/beam/erl_term.h (external_pid_number, external_pid_serial),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn external_pid_number_serial(self) -> (u32, u32) {
+        let [number, serial] = ui32_pair(external_thing_data(self));
+        (number, serial)
+    }
+
+    /// `external_port_number(x)`: `data.port.id`.
+    // Port of erts/emulator/beam/erl_term.h (external_port_number), OTP-29.1.1.
+    #[inline]
+    pub fn external_port_number(self) -> u64 {
+        external_thing_data(self)
+    }
+
+    /// `external_ref_numbers(x)` with `external_ref_no_numbers(x)`: `data.ui32[0]` numbers
+    /// follow it in `data.ui32[1 ..]`.
+    // Port of erts/emulator/beam/erl_term.h (external_ref_no_numbers, external_ref_numbers),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn external_ref_numbers_n(self) -> ([u32; 5], usize) {
+        let [count, num0] = ui32_pair(external_thing_data(self));
+        let count = count as usize;
+        debug_assert!(count <= 5);
+        let mut numbers = [num0, 0, 0, 0, 0];
+        for index in 2..=count {
+            numbers[index - 1] = ui32_pair(boxed_word(self, 3 + index / 2))[index % 2];
+        }
+        (numbers, count)
+    }
+
     /// Read an identity as owned numeric fields.
     // Port of erts/emulator/beam/external.c (`enc_term`, `REF_DEF`), OTP-29.1.1: a local PID
     // reference contributes its three ref numbers and the two words of its creator PID.

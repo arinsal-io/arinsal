@@ -193,9 +193,7 @@ fn execute_port(esdp: &ErtsSchedulerData, rq: &mut run_queue::RqHold<'_>) {
     let pp = port_ref(&port);
     debug_assert!(esdp.current_port.get().is_null());
     esdp.current_port.set(pp.as_ptr().cast_const());
-    crate::msacc::erts_msacc_set_state(MsaccState::Port);
     let crate::drv::ports::PortExecution { active, reds } = pp.execute(id);
-    crate::msacc::erts_msacc_set_state(MsaccState::Other);
     // Port of erts/emulator/beam/erl_port_task.c:1881 (`*curr_port_pp = NULL`), OTP-29.1.1.
     debug_assert_eq!(esdp.current_port.get(), pp.as_ptr().cast_const());
     esdp.current_port.set(std::ptr::null());

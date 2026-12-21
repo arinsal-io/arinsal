@@ -107,10 +107,12 @@ pub(crate) fn erts_open_driver(
     let mut error_type = 0;
     let mut error_number = 0;
     if let Some(start) = driver.start {
+        let msacc = erts_msacc_push_state();
         io::trace_sched_port(&drv_port, true, Some("open"));
         drv_port.set_caller(pid.into());
         // `name_buf` is NUL-terminated for the driver.
         name.push(0);
+        msacc.set_state_cached(MsaccState::Port);
         drv_data = drv_port.call_driver_start(
             start,
             &mut name,
@@ -127,9 +129,12 @@ pub(crate) fn erts_open_driver(
             error_type = ERR_TYPE_ARGS;
             error_number = BADARG;
         }
+        drop(msacc);
         drv_port.clear_caller();
         io::trace_sched_port(&drv_port, false, Some("open"));
-        drv_port.erts_port_handle_xports();
+        if drv_port.has_xports() {
+            drv_port.erts_port_handle_xports();
+        }
     }
     if error_type != 0 {
         // Must clean up the port.

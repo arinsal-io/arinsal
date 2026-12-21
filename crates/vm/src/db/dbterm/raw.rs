@@ -1,18 +1,22 @@
 //! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
 use super::{
-    BlockHeap, COMPRESSED_BIT, DIR_END, DbTerm, DbTreeStack, EtsError, OwnedStackSlots, Prefix,
-    STACK_NEED, Slot, StackStorage, StoredTerm, Term, TreeNode,
+    BlockHeap, COMPRESSED_BIT, DIR_END, DbTerm, DbTreeStack, EtsError, FLAT_IMMED_BIT,
+    OwnedStackSlots, Prefix, STACK_NEED, Slot, StackStorage, StoredTerm, Term, TreeNode,
 };
 use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_free};
 use crate::db::flxctr::FlxCtr;
+use crate::db::hash::HashNode;
 use crate::db::tree::TreeRoot;
+use crate::db::{DB_BAG, DB_DUPLICATE_BAG, HASH_DBTERM_OFFSET};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{erts_encode_ext_ets, erts_encode_ext_size_ets};
 use arinsal_term::raw::{
     Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
 };
-use arinsal_term::{HeapFactory, HeapWithOffHeap, copy_term, size_object};
+use arinsal_term::{
+    HeapAlloc, HeapFactory, HeapWithOffHeap, ProcessHeapHandle, copy_term, exact_eq, size_object,
+};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
@@ -254,22 +258,119 @@ impl Drop for TmpDbTerm {
     }
 }
 
+/// Copy the contiguous range starting at the first live matching hash row.
+// Port of erts/emulator/beam/erl_db_hash.c (get_term_list), OTP-29.1.1.
+#[inline(always)]
+pub(in crate::db) fn get_term_list(
+    first: &HashNode,
+    status: u32,
+    keypos: usize,
+    key: Term,
+    hash: u64,
+    dst: &mut ProcessHeapHandle<'_>,
+) -> Term {
+    let next = first.prefix.next.as_deref();
+    let mut end = next;
+    let mut size = first.alloc_words() + 2;
+    if status & (DB_BAG | DB_DUPLICATE_BAG) != 0 {
+        while let Some(node) = end {
+            if node.prefix.hvalue() != hash || !exact_eq(key, node.key(keypos)) {
+                break;
+            }
+            if !node.prefix.pseudo_deleted() {
+                size += node.alloc_words() + 2;
+            }
+            end = node.prefix.next.as_deref();
+        }
+    }
+    build_term_list(first, next, end, size, keypos, dst)
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
+#[inline(always)]
+fn build_term_list(
+    first: &HashNode,
+    next: Option<&HashNode>,
+    end: Option<&HashNode>,
+    size: usize,
+    keypos: usize,
+    dst: &mut ProcessHeapHandle<'_>,
+) -> Term {
+    let mut node = first;
+    let mut next = next.map_or(std::ptr::null(), std::ptr::from_ref);
+    let end = end.map_or(std::ptr::null(), std::ptr::from_ref);
+    let mut hp = dst.alloc_halloc(size);
+    // SAFETY: HAlloc reserved exactly `size` words starting at hp.
+    let hend = unsafe { hp.add(size) };
+    let mut list = Term::NIL;
+    // db_get_hash supplies the first live row. Advance across tombstones after each copy.
+    'copy: loop {
+        let (copied, cursor) = node.copy_cons_at(keypos, HASH_DBTERM_OFFSET, hp, dst, list);
+        hp = cursor;
+        match copied {
+            Ok(copied) => list = copied,
+            Err(_) => {
+                list = Term::NON_VALUE;
+                break;
+            }
+        }
+        while next != end {
+            // SAFETY: the bucket stays locked and the sizing walk reached end along these links.
+            node = unsafe { &*next };
+            next = node
+                .prefix
+                .next
+                .as_ref()
+                .map_or(std::ptr::null(), |next| next.ptr.as_ptr().cast_const());
+            if !node.prefix.pseudo_deleted() {
+                continue 'copy;
+            }
+        }
+        break;
+    }
+    dst.hrelease(hend, hp);
+    list
+}
+
 impl StoredTerm {
-    // Port of erts/emulator/beam/erl_db_util.h:425 (db_copy_object_from_ets), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_db_util.h:425 (db_copy_object_from_ets), OTP-29.1.1,
+    // with the beyond-erts FLAT_IMMED_BIT copy path (docs/runtime/ets-flat-copy.md).
     #[inline(always)]
     pub(in crate::db) fn db_copy_object_from_ets<H: HeapWithOffHeap>(
         &self,
         keypos: usize,
         offset: usize,
-        hpp: &mut *mut u64,
+        hp: *mut u64,
         dst: &mut H,
-    ) -> Result<Term, EtsError> {
-        if self.is_compressed() {
-            return self.copy_from_comp(keypos, offset, hpp, dst);
+    ) -> (Result<Term, EtsError>, *mut u64) {
+        if self.is_flat_immed() {
+            let src = std::ptr::from_ref(self).wrapping_add(1).cast::<u8>();
+            let bytes = self.term_size_words() * std::mem::size_of::<u64>();
+            // SAFETY: the row contains only its tuple header and immediate fields. The
+            // private heap block has room for all its bytes and is disjoint from the row.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, hp.cast::<u8>(), bytes);
+                return (Ok(Term::from_raw_bits(hp as u64 | 2)), hp.byte_add(bytes));
+            }
         }
-        let tuple = arinsal_term::raw::copy_shallow_x(self.words(), hpp, dst.off_heap());
-        // SAFETY: this DbTerm starts at a tuple header, copied into the destination.
-        Ok(unsafe { Term::from_raw_bits(tuple as u64 | 2) })
+        if self.is_compressed() {
+            let mut next = hp;
+            let copy = self.copy_from_comp(keypos, offset, &mut next, dst);
+            return (copy, next);
+        }
+        let src = std::ptr::from_ref(self).wrapping_add(1).cast::<u64>();
+        let len = self.term_size_words();
+        let mut next = hp;
+        // SAFETY: the uncompressed row consists of `len` contiguous initialized words,
+        // and the caller reserved that many words at hp.
+        unsafe {
+            arinsal_term::raw::copy_shallow_x(
+                std::slice::from_raw_parts(src, len),
+                &mut next,
+                dst.off_heap(),
+            );
+            (Ok(Term::from_raw_bits(hp as u64 | 2)), next)
+        }
     }
 
     /// Copy an ordered-set result and its singleton list into one heap allocation.
@@ -280,16 +381,36 @@ impl StoredTerm {
         keypos: usize,
         offset: usize,
         dst: &mut H,
-    ) -> Result<Term, EtsError> {
+    ) -> Term {
         let size = self.alloc_words() + 2;
-        let mut hp = dst.alloc_halloc(size);
+        let hp = dst.alloc_halloc(size);
         let end = hp.wrapping_add(size);
-        let copy = self.db_copy_object_from_ets(keypos, offset, &mut hp, dst)?;
-        // SAFETY: the copy consumed at most size - 2 words of this allocation.
-        let cell = unsafe { std::slice::from_raw_parts_mut(hp.cast::<MaybeUninit<u64>>(), 2) };
-        let list = arinsal_term::raw::Uninit::from(cell).cons_at(copy, Term::NIL);
-        dst.hrelease(end, hp.wrapping_add(2));
-        Ok(list)
+        let (list, next) = self.copy_cons_at(keypos, offset, hp, dst, Term::NIL);
+        dst.hrelease(end, next);
+        list.unwrap_or(Term::NON_VALUE)
+    }
+
+    /// Copy the row and cons it onto `tail` in the caller's reserved heap block.
+    // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
+    #[inline(always)]
+    fn copy_cons_at<H: HeapWithOffHeap>(
+        &self,
+        keypos: usize,
+        offset: usize,
+        hp: *mut u64,
+        dst: &mut H,
+        tail: Term,
+    ) -> (Result<Term, EtsError>, *mut u64) {
+        let (copy, hp) = self.db_copy_object_from_ets(keypos, offset, hp, dst);
+        let Ok(copy) = copy else {
+            return (copy, hp);
+        };
+        // SAFETY: the allocation reserves two additional words after the copied row.
+        unsafe {
+            hp.write(copy.tagged_word());
+            hp.add(1).write(tail.tagged_word());
+            (Ok(arinsal_term::raw::make_list(hp)), hp.add(2))
+        }
     }
 
     /// Read a field at a validated one-based tuple position.
@@ -501,14 +622,26 @@ pub(in crate::db) struct DbTreeStackGuard<'a> {
 // SAFETY: the table lock excludes mutation, and the busy word grants a unique stack acquisition.
 unsafe impl Sync for TreeRoot {}
 
+/// States of `TreeRoot::is_stack_busy`: empty (no cached path to check in `find_node`),
+/// busy (acquired by a reader), or cached (released with `pos > 0`).
+const STACK_EMPTY: usize = 0;
+const STACK_BUSY: usize = 1;
+const STACK_CACHED: usize = 2;
+
 impl TreeRoot {
+    /// True when the static stack was released with a non-empty cached path.
+    #[inline]
+    pub(in crate::db) fn has_cached_stack(&self) -> bool {
+        self.is_stack_busy.load(Ordering::Relaxed) == STACK_CACHED
+    }
+
     // Port of erts/emulator/beam/erl_db_tree.c (get_static_stack), OTP-29.1.1.
     #[inline]
     pub(in crate::db) fn get_static_stack<'a>(
         &'a self,
         counters: &'a crate::db::flxctr::FlxCtr,
     ) -> Option<DbTreeStackGuard<'a>> {
-        if self.is_stack_busy.swap(1, Ordering::Acquire) != 0 {
+        if self.is_stack_busy.swap(STACK_BUSY, Ordering::Acquire) == STACK_BUSY {
             return None;
         }
         Some(DbTreeStackGuard {
@@ -583,7 +716,12 @@ impl DbTreeStackGuard<'_> {
         if let Some(table) = self.table
             && self.stack.as_ptr() == table.static_stack.get()
         {
-            table.is_stack_busy.store(0, Ordering::Release);
+            let next = if self.is_empty() {
+                STACK_EMPTY
+            } else {
+                STACK_CACHED
+            };
+            table.is_stack_busy.store(next, Ordering::Release);
         } else {
             erts_db_free(
                 ErtsAlcType::DB_STK,
@@ -655,6 +793,8 @@ impl StoredTerm {
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_copy_from_comp), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
     pub(in crate::db) fn copy_from_comp<H: HeapWithOffHeap>(
         &self,
         keypos: usize,
@@ -822,14 +962,20 @@ pub(in crate::db) fn store_term<P: Prefix>(
     };
 
     let mut size = arity + 1;
+    let mut all_immed = true;
     // SAFETY: the live tuple has arity initialized fields past its header, and
     // sizes holds at least arity slots in either the local array or the TMP block.
     unsafe {
         for i in 0..arity {
             let element = Term::from_raw_bits(source.add(i + 1).read());
-            let words = size_object(element);
-            sizes.as_ptr().add(i).write(words);
-            size += words;
+            if element.is_immed() {
+                sizes.as_ptr().add(i).write(0);
+            } else {
+                all_immed = false;
+                let words = size_object(element);
+                sizes.as_ptr().add(i).write(words);
+                size += words;
+            }
         }
     }
 
@@ -839,7 +985,7 @@ pub(in crate::db) fn store_term<P: Prefix>(
         // SAFETY: the exclusive table or base-node lock protects the old payload
         // and its owned off-heap chain until this call finishes.
         unsafe { cleanup_off_heap(head) };
-        let old_size = old.data.meta as usize;
+        let old_size = old.data.term_size_words();
         old.resize(counters, old_size, size);
         old
     } else {
@@ -851,22 +997,28 @@ pub(in crate::db) fn store_term<P: Prefix>(
         // SAFETY: the resized payload has size words, the source is independent of it,
         // and the sizing pass initialized every field size used by the copy.
         unsafe {
-            let mut off_heap = BlockHeap::over_uninit(std::slice::from_raw_parts_mut(
-                top.cast::<MaybeUninit<u64>>(),
-                size,
-            ));
-            top.write(source.read());
-            top = top.add(1);
-            let mut hpp = top.add(arity);
-            for i in 0..arity {
-                let element = Term::from_raw_bits(source.add(i + 1).read());
-                let words = sizes.as_ptr().add(i).read();
-                let copied = copy_ets_element_into(element, words, &mut hpp, &mut off_heap);
-                top.write(copied.tagged_word());
+            if all_immed {
+                std::ptr::copy_nonoverlapping(source, top, size);
+                block.data.first_oh = 0;
+                block.data.meta = (size as u64) | FLAT_IMMED_BIT;
+            } else {
+                let mut off_heap = BlockHeap::over_uninit(std::slice::from_raw_parts_mut(
+                    top.cast::<MaybeUninit<u64>>(),
+                    size,
+                ));
+                top.write(source.read());
                 top = top.add(1);
+                let mut hpp = top.add(arity);
+                for i in 0..arity {
+                    let element = Term::from_raw_bits(source.add(i + 1).read());
+                    let words = sizes.as_ptr().add(i).read();
+                    let copied = copy_ets_element_into(element, words, &mut hpp, &mut off_heap);
+                    top.write(copied.tagged_word());
+                    top = top.add(1);
+                }
+                debug_assert_eq!(hpp, block.tpl_ptr().add(size));
+                block.data.first_oh = off_heap.into_off_heap();
             }
-            debug_assert_eq!(hpp, block.tpl_ptr().add(size));
-            block.data.first_oh = off_heap.into_off_heap();
         }
     }
 

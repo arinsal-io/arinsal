@@ -741,9 +741,12 @@ pub(crate) extern "C" fn ets_lookup_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let cret = (tb.common().meth.db_get)(&tb, key, ProcessHeapHandle(p.heap_mut()));
+    let ret = (tb.common().meth.db_get)(&tb, key, ProcessHeapHandle(p.heap_mut()));
     db_unlock(tb);
-    db_switch_cret(c_p, cret, BIF_IX)
+    if ret.is_non_value() {
+        return crate::natives::bif::bif_badarg(c_p);
+    }
+    ret
 }
 
 /// `ets:member/2`.

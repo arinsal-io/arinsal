@@ -5,10 +5,15 @@
 //! pass onto the message heap. `ERL_DRV_BINARY` above `ERL_ONHEAP_BINARY_LIMIT` references
 //! the driver's own Binary.
 
-use crate::drv::{ERL_ONHEAP_BINARY_LIMIT, VecPart, layout, termspec};
+use crate::drv::{
+    ERL_ONHEAP_BINARY_LIMIT, Port, SFLG_CLOSING, SFLGS_INVALID_DRIVER_LOOKUP, VecPart, layout,
+    termspec,
+};
 use crate::natives::external_dec::ErtsBinary2TermState;
 use arinsal_alloc::raw::OwnedBinaryRef;
 use arinsal_term::{HeapAlloc, HeapFactory, Term, TermBuilder, heap_bits_size};
+use std::ffi::c_int;
+use std::sync::atomic::{Ordering, fence};
 
 #[allow(unsafe_code)]
 mod raw;
@@ -50,13 +55,6 @@ const ERTS_B2T_STATES_DEF_STATES_SZ: usize = 5;
 /// `ERTS_B2T_STATES_DEF_STATES_INC` (io.c).
 const ERTS_B2T_STATES_DEF_STATES_INC: usize = 100;
 
-/// A checked `ErlDrvTermData` stream and the state prepared for its EXT2TERM operands.
-pub(super) struct CheckedSpec<'a, 'b> {
-    words: &'a [usize],
-    b2t: &'b mut B2tStates<'a>,
-    pub(super) need: usize,
-}
-
 fn small_need(value: i64) -> usize {
     if Term::small(value).is_some() {
         0
@@ -73,12 +71,106 @@ pub(super) fn binary_need(size: usize) -> usize {
     }
 }
 
-/// The check pass of driver_deliver_term. `None` is `ERTS_DDT_FAIL`.
-// Port of erts/emulator/beam/io.c (driver_deliver_term, check pass), OTP-29.1.1.
-pub(super) fn check<'a, 'b>(
-    spec: &'a [usize],
-    b2t: &'b mut B2tStates<'a>,
-) -> Option<CheckedSpec<'a, 'b>> {
+/// `deliver_term_check_port`: the port named by `port_id` when it may deliver a term, with
+/// its connected process when `connected` is asked for. `Err` is the result
+/// `erl_drv_output_term` / `erl_drv_send_term` return at once: `-1` for no port or an invalid
+/// one, `0` for a closing port. The port comes back only on a managed thread (the
+/// `*trace_prt` erts sets with the port locked); an unmanaged thread delivers without a port.
+// Port of erts/emulator/beam/io.c:6208 (deliver_term_check_port), OTP-29.1.1.
+#[inline]
+pub(crate) fn deliver_term_check_port(
+    port_id: Term,
+    connected: bool,
+) -> Result<(Option<Port>, Option<crate::Pid>), c_int> {
+    let dhndl = crate::erts_thr_progress_unmanaged_delay();
+    let prt = crate::port::port_tab_lookup_in_interval(port_id).ok_or(-1)?;
+    let state = prt.f_state().load(Ordering::Relaxed);
+    if state & (SFLGS_INVALID_DRIVER_LOOKUP | SFLG_CLOSING) != 0 {
+        return Err(if state & SFLGS_INVALID_DRIVER_LOOKUP != 0 {
+            -1
+        } else {
+            0
+        });
+    }
+    let managed = dhndl.is_managed();
+    let to = connected.then(|| {
+        // `ETHR_MEMBAR(ETHR_LoadLoad)` on an unmanaged thread orders the state read before
+        // ERTS_PORT_GET_CONNECTED.
+        if !managed {
+            fence(Ordering::Acquire);
+        }
+        prt.connected()
+    });
+    Ok((managed.then_some(prt), to))
+}
+
+/// `driver_deliver_term(prt, to, data, len)`: `-1` for an invalid specification, `0` when the
+/// message was not delivered (no receiver), `1` when it was queued. `prt` is the port send
+/// tracing looks at (none from an unmanaged thread); `to` is the receiver's term word, which
+/// no process has unless it is an internal pid.
+// Port of erts/emulator/beam/io.c:5658 (driver_deliver_term), OTP-29.1.1.
+pub(crate) fn driver_deliver_term(prt: Option<Port>, to: usize, data: &[usize]) -> c_int {
+    let esdp = crate::erl_process::sched_data_key::erts_get_scheduler_data_ref();
+    let mut b2t = B2tStates::new();
+    // The term is checked before the port and the process.
+    let Some(need) = check(data, &mut b2t) else {
+        return -1;
+    };
+    // `scheduler = erts_get_scheduler_id() != 0`, from the `esdp` read above.
+    let scheduler = esdp.is_some_and(|esdp| !esdp.sched_type.is_dirty());
+    let mut refc = None;
+    let trace_send =
+        prt.is_some_and(|prt| crate::trace::is_port_handle_traced_fl(&prt, crate::trace::SEND));
+    let to = termspec::pid(to);
+    let Some(rp) = to.and_then(|to| super::erts_port_receiver(scheduler, to, &mut refc)) else {
+        if let Some(prt) = prt
+            && let Some(to) = to
+            && trace_send
+            && crate::trace::is_port_tracer_ref_enabled_send(&prt)
+        {
+            // A temporary heap for the message that send tracing reports.
+            let atype = arinsal_alloc::typed::ErtsAlcType::DRIVER;
+            let mut block = arinsal_alloc::typed::AllocBlock::new(atype, need);
+            let mut factory = HeapFactory::tmp_init(block.as_mut_ptr(), need, atype);
+            let Some(term) = raw::build(data, &mut b2t, &mut factory, esdp) else {
+                factory.erts_factory_undo();
+                return -1;
+            };
+            super::trace_port_send(prt, to, term, false);
+            // `erts_factory_trim_and_close` (a FACTORY_TMP close is its undo), then
+            // `erts_free(ERTS_ALC_T_DRIVER, factory.hp_start)` as `block` drops.
+            factory.erts_factory_close();
+        }
+        return 0;
+    };
+    let receiver: &crate::ProcRef = &rp;
+    // Send tracing forces a heap fragment (no receiver) so that the main lock of the process
+    // is not held while tracing.
+    let mut rp_locks = 0;
+    let Some((mp, mess, hp)) = crate::erl_message::Message::erts_factory_message_create(
+        (!trace_send).then_some(receiver),
+        &mut rp_locks,
+        need,
+        |factory| raw::build(data, &mut b2t, factory, esdp),
+    ) else {
+        return -1;
+    };
+    if let Some(prt) = prt
+        && let Some(to) = to
+        && trace_send
+    {
+        super::trace_port_send(prt, to, mess, true);
+    }
+    let from = prt.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), |prt| prt.id());
+    crate::erts_queue_message(receiver, rp_locks, mp, mess, from, None);
+    drop(hp);
+    1
+}
+
+/// The check pass of driver_deliver_term: the heap words the term needs. `None` is
+/// `ERTS_DDT_FAIL`.
+// Port of erts/emulator/beam/io.c:5683-5885 (driver_deliver_term, check pass), OTP-29.1.1.
+fn check<'a>(spec: &'a [usize], b2t: &mut B2tStates<'a>) -> Option<usize> {
     let mut need = 0usize;
     let mut depth = 0usize;
     let mut at = 0;
@@ -207,11 +299,7 @@ pub(super) fn check<'a, 'b>(
         at += used;
         depth += 1;
     }
-    (depth == 1).then_some(CheckedSpec {
-        words: spec,
-        b2t,
-        need,
-    })
+    (depth == 1).then_some(need)
 }
 
 /// A driver binary part as a binary term (deliver_vec_message, driver_deliver_term
@@ -232,12 +320,4 @@ pub(super) fn part_term(heap: &mut (impl HeapAlloc + ?Sized), part: &VecPart<'_>
         );
     }
     TermBuilder::new(heap).new_binary_from_data(bytes)
-}
-
-impl CheckedSpec<'_, '_> {
-    /// Interpret the checked specification on the receiver's factory cursor.
-    // Port of erts/emulator/beam/io.c:5914-6153 (driver_deliver_term), OTP-29.1.1.
-    pub(super) fn build(&mut self, heap: &mut HeapFactory) -> Option<Term> {
-        raw::build(self, heap)
-    }
 }

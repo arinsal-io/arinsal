@@ -602,8 +602,10 @@ impl StoredTerm {
         offset: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        let mut hp = dst.alloc_halloc(self.alloc_words());
-        self.db_copy_object_from_ets(keypos, offset, &mut hp, dst)
+        let hp = dst.alloc_halloc(self.alloc_words());
+        self.db_copy_object_from_ets(keypos, offset, hp, dst)
+            .0
+            .map_err(|_| EtsError::BadArg)
     }
 
     pub(in crate::db) fn refc_binaries<H: HeapAlloc>(&self, dst: &mut H) -> Vec<Term> {
@@ -1676,7 +1678,10 @@ fn db_key_and_objects(
     let Some(key) = key else {
         return Ok(Term::atom(atoms::EOT));
     };
-    let objects = (tb.common().meth.db_get)(tb, key, ProcessHeapHandle(&mut *ret.0))?;
+    let objects = (tb.common().meth.db_get)(tb, key, ProcessHeapHandle(&mut *ret.0));
+    if objects.is_non_value() {
+        return Err(EtsError::BadArg);
+    }
     Ok(TermBuilder::new(ret).tuple2(key, objects))
 }
 
@@ -1744,8 +1749,7 @@ pub(crate) struct DbTableMethod {
     /// result is `false`. A bag's key chain walk adds one to `*consumed_reds_p` per object it
     /// passes (`SWord *consumed_reds_p`).
     pub(crate) db_put: fn(&mut TableGuard<'_>, Term, bool, &mut isize) -> Result<bool, EtsError>,
-    pub(crate) db_get:
-        fn(&TableReadGuard<'_>, Term, ProcessHeapHandle<'_>) -> Result<Term, EtsError>,
+    pub(crate) db_get: fn(&TableReadGuard<'_>, Term, ProcessHeapHandle<'_>) -> Term,
     /// The one-based element `ndex` of the object at the key, a list of them for a bag.
     pub(crate) db_get_element:
         fn(&TableReadGuard<'_>, Term, usize, &mut ProcessHeapHandle<'_>) -> Result<Term, EtsError>,

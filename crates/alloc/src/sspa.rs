@@ -19,7 +19,6 @@ struct SspaDataHeader {
     chunk_size: i32,
     threads: i32,
     tsd_key: libc::pthread_key_t,
-    id_generator: AtomicUsize,
 }
 
 /// `erts_sspa_blk_t` (erl_sched_spec_pre_alloc.h).
@@ -77,6 +76,8 @@ pub struct SspaPool {
     block_size: usize,
     block_count: usize,
     threads: usize,
+    /// `data->id_generator`: the last thread id handed out by `init_thread_id`.
+    id_generator: AtomicUsize,
 }
 
 // SAFETY: only the owner mutates a chunk's head and local list; the tail is atomic.
@@ -117,7 +118,6 @@ impl SspaPool {
                     chunk_size: chunk_size as i32,
                     threads: threads as i32,
                     tsd_key: 0,
-                    id_generator: AtomicUsize::new(0),
                 },
             );
         }
@@ -128,6 +128,7 @@ impl SspaPool {
             block_size,
             block_count,
             threads,
+            id_generator: AtomicUsize::new(0),
         };
         for ix in 0..threads {
             // SAFETY: each chunk is within the allocated arena and cache-line aligned.
@@ -431,6 +432,15 @@ impl SspaPool {
             return None;
         }
         Some((address - self.start) / self.chunk_size)
+    }
+
+    /// Hand out the next thread id (1..=threads) of a thread-preferred pool, `None` when more
+    /// threads registered than the pool was created for.
+    // Port of erts/emulator/beam/erl_alloc.h (ERTS_THR_PREF_PRE_ALLOC_IMPL:
+    // erts_##NAME##_alloc_init_thread, the id_generator increment and bound check), OTP-29.1.1.
+    pub fn init_thread_id(&self) -> Option<usize> {
+        let id = self.id_generator.fetch_add(1, Ordering::Relaxed) + 1;
+        (id <= self.threads).then_some(id)
     }
 
     /// Size of each preallocated block.

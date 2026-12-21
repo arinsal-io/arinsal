@@ -873,14 +873,18 @@ impl Port {
     }
 
     // Port of erts/emulator/beam/erl_port.h (erts_port_driver_callback_epilogue), OTP-29.1.1.
+    #[inline(always)]
     fn driver_callback_epilogue(&self) -> i32 {
-        let reds = if self.closing() && self.queue_len() == 0 {
+        let mut reds = 0;
+        let state = self.f_state().load(Ordering::Relaxed);
+        if state & SFLG_CLOSING != 0 && self.queue_len() == 0 {
+            reds += CONTEXT_REDS / 50;
             crate::port::io::erts_terminate_port(self);
-            CONTEXT_REDS / 50
-        } else {
-            0
-        };
-        reds + self.erts_port_handle_xports()
+        }
+        if self.has_xports() {
+            reds += self.erts_port_handle_xports();
+        }
+        reds
     }
 
     /// `driver_failure_atom(prt, "driver_unloaded")` under the port lock when the port is

@@ -215,6 +215,7 @@ pub(crate) fn output(
                 SFLGS_INVALID_LOOKUP,
                 invalid_flags,
                 asynchronous,
+                false,
                 "command",
             ) {
                 Ok(imm) => {
@@ -287,6 +288,7 @@ pub(crate) fn output(
             SFLGS_INVALID_LOOKUP,
             invalid_flags,
             asynchronous,
+            false,
             "command",
         ) {
             Ok(imm) => {

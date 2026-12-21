@@ -363,19 +363,6 @@ impl Port {
         self.caller().word() as usize
     }
 
-    /// Port of io.c:6265/6301 (driver_output_term, driver_send_term): `-1`
-    /// for an invalid specification, `0` when the receiver is gone, `1` when delivered.
-    /// `to` is a pid word, `None` for the connected process.
-    pub(crate) fn send_spec(&self, to: Option<usize>, spec: &[usize]) -> c_int {
-        crate::port::io::deliver_term(self, to, spec, self.trace_deliver())
-    }
-
-    /// Port of io.c:6208 (deliver_term_check_port): managed threads call with the port
-    /// already locked and carry the port into send tracing.
-    fn trace_deliver(&self) -> bool {
-        arinsal_thr_progress::is_managed_thread()
-    }
-
     /// `driver_monitor_process`: write the monitor on success.
     // Port of erts/emulator/beam/io.c (driver_monitor_process), OTP-29.1.1.
     pub(crate) fn monitor_process(&self, process: usize, monitor: &mut ErlDrvMonitor) -> c_int {

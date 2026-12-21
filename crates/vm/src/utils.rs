@@ -51,13 +51,8 @@ pub(crate) fn erts_error_logger_warnings() -> Term {
     }
 }
 
-/// Exact equality of two terms. Non-zero means equal.
-// Port of erts/emulator/beam/utils.c:1125 (eq), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn eq(a: Term, b: Term) -> i32 {
-    i32::from(arinsal_term::exact_eq(a, b))
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::EqFn = eq;
+// `eq` (utils.c:1125), the exact equality BeamAsm calls, is `arinsal_term::raw::eq`.
+const _: arinsal_beamasm::common::beam_jit_common_hpp::EqFn = arinsal_term::raw::eq;
 
 /// Port of utils.c `erts_send_warning_to_logger_str`.
 pub(crate) fn send_warning_to_logger_str(gleader: Term, text: &str) {
@@ -279,6 +274,6 @@ mod runtime_symbol_tests {
 
     #[test]
     fn eq_symbol_has_erts_signature() {
-        let _: extern "C" fn(Term, Term) -> i32 = super::eq;
+        let _: extern "C" fn(Term, Term) -> i32 = arinsal_term::raw::eq;
     }
 }

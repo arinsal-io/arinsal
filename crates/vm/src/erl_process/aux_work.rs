@@ -1127,6 +1127,11 @@ pub(super) extern "C" fn aux_thread(vix: *mut c_void) -> *mut c_void {
     } else {
         tid + 1 - erts_no_schedulers()
     };
+    // Port of erl_process.c:3202 (aux_thread: `if (ix == 0)
+    // erts_port_task_pre_alloc_init_thread()`).
+    if tid == 0 {
+        crate::drv::port_task::erts_port_task_pre_alloc_init_thread();
+    }
     erts_msacc_init_thread("aux", id, true);
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
     let aux_work_data = aux_work_raw::aux_work_data_for_tid(tid, erts_no_schedulers());

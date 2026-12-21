@@ -828,13 +828,14 @@ impl TableRef {
     }
 
     // Port of erl_bif_persistent.c (lookup).
+    #[inline(always)]
     pub(super) fn lookup(self, key: Term) -> (usize, Option<Bucket>) {
         // SAFETY: mask is immutable and the table is live.
         let mask = unsafe { (*self.as_ptr()).mask };
         let mut index = lookup_hash(key) as usize & mask;
         loop {
             let bucket = self.bucket(index);
-            if bucket.is_none_or(|tuple| exact_eq(tuple.pair().0, key)) {
+            if bucket.is_none_or(|tuple| exact_eq(key, tuple.pair().0)) {
                 return (index, bucket);
             }
             index = (index + 1) & mask;

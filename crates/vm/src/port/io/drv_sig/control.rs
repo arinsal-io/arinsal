@@ -5,25 +5,30 @@ use super::*;
 use crate::drv::ERL_ONHEAP_BINARY_LIMIT;
 use std::mem::MaybeUninit;
 
+#[allow(unsafe_code)]
+mod raw;
+pub(crate) use raw::ControlData;
+
 /// Port of erts/emulator/beam/io.c:4268 (erts_port_control) for a loaded driver:
-/// the reply term, or a reference the caller waits on.
-pub(crate) fn control(
-    p: &mut crate::CP<'_>,
-    caller: Pid,
-    drv: Port,
-    op: u32,
-    mut bytes: smallvec::SmallVec<[u8; 256]>,
-) -> Term {
+/// the reply term, or a reference the caller waits on. `data` is a byte-aligned bitstring the
+/// driver gets in place, or other iodata it gets flattened.
+pub(crate) fn control(p: &mut crate::CP<'_>, caller: Pid, drv: Port, op: u32, data: Term) -> Term {
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLG_EXIT != 0 {
         return Term::atom(arinsal_term::atoms::BADARG);
     }
-    if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
-        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "control") {
+    let try_call = sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0;
+    let Some(ctrl) = ControlData::get(&data, try_call) else {
+        return Term::atom(arinsal_term::atoms::BADARG);
+    };
+    if try_call {
+        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, "control") {
             Ok(imm) => {
                 let mut resp_buf = [MaybeUninit::uninit(); ERL_ONHEAP_BINARY_LIMIT];
-                let reply = call_driver_control(drv, caller, op, &mut bytes, &mut resp_buf);
+                let reply = call_driver_control(drv, caller, op, &ctrl, &mut resp_buf);
                 imm.finalize(Some(p));
+                // `erts_free(allocation_type, basep)`.
+                drop(ctrl);
                 let Some(reply) = reply else {
                     return Term::atom(arinsal_term::atoms::BADARG);
                 };
@@ -46,7 +51,7 @@ pub(crate) fn control(
         Some(reference),
         ProcSigPayload::Control {
             command: op,
-            bytes: Cell::new(bytes.into_vec()),
+            data: Cell::new(Some(ctrl.into_scheduled())),
         },
         port_sig_control,
     );
@@ -60,25 +65,29 @@ pub(super) fn port_sig_control(
     op: SigOp,
     data: &ProcSigData,
 ) -> i32 {
-    let ProcSigPayload::Control { command, bytes } = &data.payload else {
+    let ProcSigPayload::Control {
+        command,
+        data: ctrl,
+    } = &data.payload
+    else {
         unreachable!("control signal payload")
     };
-    let mut bytes = bytes.take();
+    // `cleanup_scheduled_control(binp, bufp)` as `ctrl` drops on return.
+    let ctrl = ctrl.take().expect("control signal data");
     if op == SigOp::Exec {
         let port = port.expect("executing control signal has a port");
         let mut resp_buf = [MaybeUninit::uninit(); ERL_ONHEAP_BINARY_LIMIT];
         if data.caller == INVALID_CALLER {
             let _ = port.control(
                 *command,
-                &mut bytes,
+                &ctrl,
                 crate::erl_process::UNDEFINED_PID.into(),
                 &mut resp_buf,
             );
             return REDS_CONTROL;
         }
         let caller = Pid::from_data(data.caller);
-        if let Some(result) = call_driver_control(port, caller, *command, &mut bytes, &mut resp_buf)
-        {
+        if let Some(result) = call_driver_control(port, caller, *command, &ctrl, &mut resp_buf) {
             // `rp = erts_proc_lookup_raw(sigdp->caller)`.
             crate::erl_process::proc_tab_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
@@ -99,7 +108,7 @@ pub(super) fn call_driver_control<'a>(
     drv: Port,
     caller: Pid,
     op: u32,
-    bytes: &mut [u8],
+    ctrl: &ControlData<'_>,
     resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
 ) -> Option<ControlReply<'a>> {
     let id = drv.id();
@@ -107,14 +116,14 @@ pub(super) fn call_driver_control<'a>(
         trace_port_receive(
             drv,
             caller.into(),
-            PortReceive::Indexed(atoms::CONTROL, op, bytes),
+            PortReceive::Indexed(atoms::CONTROL, op, ctrl.bytes()),
         );
     }
     let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
         .load(Ordering::Relaxed)
         != 0)
         .then(std::time::Instant::now);
-    let reply = drv.control(op, bytes, caller.into(), resp_buf);
+    let reply = drv.control(op, ctrl, caller.into(), resp_buf);
     if let Some(started) = started {
         crate::natives::erts_debug::after_port_task(
             id,
@@ -183,7 +192,7 @@ pub(in crate::port) fn call(
     };
     let caller = p.process().self_pid().expect("a port caller has a pid");
     if flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
-        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "call") {
+        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, "call") {
             Ok(imm) => {
                 let result = call_driver_call(handle, drv, caller, op, &bytes);
                 imm.finalize(Some(p));
@@ -287,7 +296,7 @@ pub(super) fn decode_port_call_result(
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
 pub(in crate::port) fn info(p: &mut crate::CP<'_>, handle: Port, item: Option<Term>) -> Term {
     let drv = handle;
-    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "info") {
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, "info") {
         Ok(imm) => {
             let registered_name = handle.registered_atom();
             let mut words = 0;
@@ -375,10 +384,10 @@ pub(super) fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &P
 impl Port {
     /// Queue a control command from another port without a reply.
     // Port of erts/emulator/beam/io.c (erl_drv_port_control), OTP-29.1.1.
-    pub fn port_control_async(&self, command: u32, bytes: Vec<u8>) -> bool {
+    pub fn port_control_async(&self, command: u32, bytes: &[u8]) -> bool {
         let payload = ProcSigPayload::Control {
             command,
-            bytes: Cell::new(bytes),
+            data: Cell::new(Some(ControlData::from_driver(bytes))),
         };
         self.schedule_signal(
             ProcSigData::new(INVALID_CALLER, SIG_REPLY, None, payload),

@@ -690,7 +690,16 @@ impl Port {
         }));
     }
 
+    /// `prt->xports != NULL`, read under the port lock.
+    #[inline(always)]
+    pub(crate) fn has_xports(&self) -> bool {
+        debug_assert!(self.lock().is_locked());
+        // SAFETY: the caller holds the port lock, which guards `xports`.
+        unsafe { (*self.f_xports().0.get()).is_some() }
+    }
+
     // Port of erts/emulator/beam/io.c:867 (erts_port_handle_xports), OTP-29.1.1.
+    #[inline(never)]
     pub(crate) fn erts_port_handle_xports(&self) -> i32 {
         let mut reds = 0;
         loop {
@@ -709,7 +718,9 @@ impl Port {
             // The child's lock, taken by `publish_created_port` on this thread, is still
             // held, so nothing has terminated or released the port.
             let port = &port;
-            reds += port.erts_port_handle_xports();
+            if port.has_xports() {
+                reds += port.erts_port_handle_xports();
+            }
             if port.closing() && port.queue_len() == 0 {
                 crate::port::io::terminate_port(*port);
                 reds += crate::drv::CONTEXT_REDS / 50;

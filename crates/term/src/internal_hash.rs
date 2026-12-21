@@ -244,49 +244,45 @@ fn make_internal_hash(mut term: Term, salt: u64) -> u64 {
                 HEAP_BITS | SUB_BITS => {
                     let view = BinRef::from_header(term, header.bits());
                     mix_alpha!(12);
-                    mix_beta!(view.bit_len() as u64);
-                    if view.bit_len() > 0 {
+                    let bit_len = view.bit_len();
+                    mix_beta!(bit_len as u64);
+                    if bit_len > 0 {
                         let (bytes, bitoffs) = view.byte_window();
-                        let mut mix = |bytes: &[u8]| {
-                            let whole = view.bit_len() / 8;
-                            let mut offset = 0;
-                            while offset + 16 <= whole {
-                                mix_alpha!(u64::from_le_bytes(
-                                    bytes[offset..offset + 8].try_into().unwrap(),
-                                ));
-                                mix_beta!(u64::from_le_bytes(
-                                    bytes[offset + 8..offset + 16].try_into().unwrap(),
-                                ));
-                                offset += 16;
-                            }
-                            let remaining = whole - offset;
-                            if remaining > 8 {
-                                let mut data = [0; 8];
-                                data[..remaining - 8]
-                                    .copy_from_slice(&bytes[offset + 8..offset + remaining]);
-                                hash_beta ^= u64::from_le_bytes(data)
-                                    .wrapping_mul(C2)
-                                    .rotate_left(33)
-                                    .wrapping_mul(C1);
-                            }
-                            if remaining > 0 {
-                                let mut data = [0; 8];
-                                data[..remaining.min(8)]
-                                    .copy_from_slice(&bytes[offset..offset + remaining.min(8)]);
-                                hash_alpha ^= u64::from_le_bytes(data)
-                                    .wrapping_mul(C1)
-                                    .rotate_left(31)
-                                    .wrapping_mul(C2);
-                            }
-                            let tail = view.bit_len() % 8;
-                            if tail > 0 {
-                                mix_alpha!((bytes[whole] >> (8 - tail)) as u64);
-                            }
-                        };
-                        if bitoffs == 0 {
-                            mix(bytes);
+                        let aligned;
+                        let bytes = if bitoffs == 0 {
+                            bytes
                         } else {
-                            raw::with_unaligned_binary_bytes(bytes, bitoffs, view.bit_len(), mix);
+                            aligned = raw::AlignedBinaryBytes::copy_from(bytes, bitoffs, bit_len);
+                            aligned.as_slice()
+                        };
+
+                        let (pairs, rest) = bytes[..bit_len / 8].as_chunks::<16>();
+                        for pair in pairs {
+                            let (low, high) = pair.split_at(8);
+                            mix_alpha!(u64::from_le_bytes(low.try_into().unwrap()));
+                            mix_beta!(u64::from_le_bytes(high.try_into().unwrap()));
+                        }
+                        let low_size = rest.len().min(8);
+                        let (low, high) = rest.split_at(low_size);
+                        if !high.is_empty() {
+                            let mut data = [0; 8];
+                            data[..high.len()].copy_from_slice(high);
+                            hash_beta ^= u64::from_le_bytes(data)
+                                .wrapping_mul(C2)
+                                .rotate_left(33)
+                                .wrapping_mul(C1);
+                        }
+                        if !low.is_empty() {
+                            let mut data = [0; 8];
+                            data[..low.len()].copy_from_slice(low);
+                            hash_alpha ^= u64::from_le_bytes(data)
+                                .wrapping_mul(C1)
+                                .rotate_left(31)
+                                .wrapping_mul(C2);
+                        }
+                        let tail = bit_len % 8;
+                        if tail > 0 {
+                            mix_alpha!((bytes[bit_len / 8] >> (8 - tail)) as u64);
                         }
                     }
                 }

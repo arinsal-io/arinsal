@@ -5,8 +5,10 @@
 use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::BinaryBlock;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bits::{SegFlags, SegSize, SegType, Segment, SegmentValue};
+use arinsal_term::raw::BinRef;
 use arinsal_term::{HeapAlloc, Term, TermBuilder};
+
+mod fmt;
 
 const ERTS_ON_HEAP_BITS_LIMIT: usize = 64 * 8;
 /// Heap bitstring subtag after masking out the shared sub-bitstring bit.
@@ -96,72 +98,47 @@ fn with_destination<R>(
     }))
 }
 
-fn write_segment(
-    state: &mut [u64; 2],
-    segment: &Segment<'_>,
-) -> Result<usize, arinsal_bits::BitsError> {
-    let size = arinsal_bits::create_bin_size(std::slice::from_ref(segment))?.bits;
-    if size == 0 {
-        return Ok(0);
-    }
-    let offset = usize::try_from(state[1]).map_err(|_| arinsal_bits::BitsError::SystemLimit {
-        segment: segment.index,
-    })?;
-    let end = offset
-        .checked_add(size)
-        .ok_or(arinsal_bits::BitsError::SystemLimit {
-            segment: segment.index,
-        })?;
-    let written = with_destination(state, end, |bytes| {
-        arinsal_bits::write_segment_at(segment, bytes, offset)
-    })
-    .ok_or(arinsal_bits::BitsError::SystemLimit {
-        segment: segment.index,
-    })??;
-    state[1] = end as u64;
-    Ok(written)
-}
-
-fn integer_segment(value: Term, bits: u64, little: bool) -> Segment<'static> {
-    Segment {
-        ty: SegType::Integer,
-        index: 1,
-        unit: 1,
-        flags: SegFlags {
-            little,
-            ..SegFlags::default()
-        },
-        value: SegmentValue::Term(value),
-        size: SegSize::Units(bits),
-    }
-}
-
-fn binary_segment(value: Term, size: SegSize) -> Segment<'static> {
-    Segment {
-        ty: SegType::Binary,
-        index: 1,
-        unit: 1,
-        flags: SegFlags::default(),
-        value: SegmentValue::Term(value),
-        size,
-    }
-}
-
 fn charge_binary_reductions(p: &mut crate::CP<'_>, bits: usize) {
     let reductions = (bits / (8 * 1024)).min(i32::MAX as usize) as i32;
     crate::natives::bif::bump_reds(p, reductions);
+}
+
+/// The body of `erts_bs_put_integer_be` / `erts_bs_put_integer_le`: format `arg` at
+/// `EBS->erts_bin_offset` and advance it; 0 when `arg` is not an integer.
+// Port of erts/emulator/beam/erl_bits.c:926-1156 (erts_bs_put_integer_be,
+// erts_bs_put_integer_le), OTP-29.1.1.
+#[inline(always)]
+fn put_integer(ebs: *mut u64, arg: Term, num_bits: u64, little: bool) -> i32 {
+    if num_bits == 0 {
+        return i32::from(arg.as_small().is_some() || arg.bignum_digit_count().is_some());
+    }
+    let num_bits = num_bits as usize;
+    with_state(ebs, |state| {
+        let bin_offset = state[1] as usize;
+        let end = bin_offset.checked_add(num_bits)?;
+        let put = with_destination(state, end, |dst| {
+            fmt::put_integer(
+                &mut dst[bin_offset / 8..],
+                bin_offset & 7,
+                arg,
+                num_bits,
+                little,
+            )
+        })?;
+        if put {
+            state[1] = end as u64;
+        }
+        Some(i32::from(put))
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 /// `erts_bs_put_integer_be`: write the integer and advance `ErlBitsState` on success.
 // Port of erts/emulator/beam/erl_bits.c:926-1030 (erts_bs_put_integer_be), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_put_integer_be(ebs: *mut u64, value: Term, num_bits: u64) -> i32 {
-    with_state(ebs, |state| {
-        write_segment(state, &integer_segment(value, num_bits, false))
-            .is_ok()
-            .into()
-    })
-    .unwrap_or(0)
+    put_integer(ebs, value, num_bits, false)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerBeFn =
     erts_bs_put_integer_be;
@@ -170,12 +147,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerBeFn =
 // Port of erts/emulator/beam/erl_bits.c:1031-1156 (erts_bs_put_integer_le), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_put_integer_le(ebs: *mut u64, value: Term, num_bits: u64) -> i32 {
-    with_state(ebs, |state| {
-        write_segment(state, &integer_segment(value, num_bits, true))
-            .is_ok()
-            .into()
-    })
-    .unwrap_or(0)
+    put_integer(ebs, value, num_bits, true)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerLeFn =
     erts_bs_put_integer_le;
@@ -184,20 +156,83 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerLeFn =
 // Port of erts/emulator/beam/erl_bits.c:1222-1280 (erts_bs_put_utf16), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_put_utf16(ebs: *mut u64, value: Term, flags: u64) -> i32 {
-    let segment = Segment {
-        ty: SegType::Utf16,
-        index: 1,
-        unit: 1,
-        flags: SegFlags {
-            little: flags & 2 != 0,
-            ..SegFlags::default()
-        },
-        value: SegmentValue::Term(value),
-        size: SegSize::Units(0),
+    let Some(val) = value.as_small() else {
+        return 0;
     };
-    with_state(ebs, |state| write_segment(state, &segment).is_ok().into()).unwrap_or(0)
+    let val = val as u64;
+    if val > 0x10FFFF || (0xD800..=0xDFFF).contains(&val) {
+        return 0;
+    }
+    let little = flags & 2 != 0;
+    let encode = |dst: &mut [u8]| {
+        if val < 0x10000 {
+            let w = (val as u16).to_be_bytes();
+            dst[..2].copy_from_slice(&if little { [w[1], w[0]] } else { w });
+        } else {
+            let val = val - 0x10000;
+            let w1 = (0xD800 | (val >> 10)) as u16;
+            let w2 = (0xDC00 | (val & 0x3FF)) as u16;
+            let (w1, w2) = if little {
+                (w1.to_le_bytes(), w2.to_le_bytes())
+            } else {
+                (w1.to_be_bytes(), w2.to_be_bytes())
+            };
+            dst[..4].copy_from_slice(&[w1[0], w1[1], w2[0], w2[1]]);
+        }
+    };
+    let num_bits = if val < 0x10000 { 16 } else { 32 };
+    with_state(ebs, |state| {
+        let bin_offset = state[1] as usize;
+        let end = bin_offset.checked_add(num_bits)?;
+        with_destination(state, end, |dst| {
+            if bin_offset & 7 == 0 {
+                // We can write directly into the destination binary.
+                encode(&mut dst[bin_offset / 8..]);
+            } else {
+                // Unaligned destination binary: a temporary buffer, then copy the bits.
+                let mut tmp_buf = [0u8; 4];
+                encode(&mut tmp_buf);
+                arinsal_term::erl_bits::copy_binary_to_buffer(
+                    dst, bin_offset, &tmp_buf, 0, num_bits,
+                )
+                .ok()?;
+            }
+            Some(())
+        })??;
+        state[1] = end as u64;
+        Some(1)
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutUtf16Fn = erts_bs_put_utf16;
+
+/// `copy_binary_to_buffer` of `num_bits` from `source` at `EBS->erts_bin_offset`, then advance
+/// the offset: the shared body of the binary put helpers.
+// Port of erts/emulator/beam/erl_bits.c:1285-1332 (erts_bs_put_binary, erts_bs_put_binary_all)
+// and jit/beam_jit_common.cpp:1043-1057 (beam_jit_bs_put_binary_all), OTP-29.1.1.
+#[inline(always)]
+fn put_bits(ebs: *mut u64, source: BinRef<'_>, num_bits: usize) -> Option<()> {
+    with_state(ebs, |state| {
+        let offset = state[1] as usize;
+        // SAFETY: `erts_current_bin` (state[0]) is the bitstring BeamAsm's
+        // `beam_jit_bs_init_bits` allocated for the whole construction: the size pass sized it
+        // for every segment, so `offset + num_bits` lies within it, and the prefix up to
+        // `offset` is initialized. `source` is a live bitstring of at least `num_bits` bits
+        // from `start_bit` (the callers' size checks), disjoint from the fresh destination.
+        // `copy_binary_to_buffer` touches neither buffer for an empty source.
+        unsafe {
+            arinsal_term::raw::copy_binary_to_buffer_raw(
+                state[0] as *mut u8,
+                offset,
+                source.window().as_ptr(),
+                source.start_bit(),
+                num_bits,
+            )
+        };
+        state[1] = (offset + num_bits) as u64;
+    })
+}
 
 /// `erts_bs_put_binary`: copy the requested range, set `fvalue` on type/size failure, and charge
 /// the reductions for bits copied.
@@ -210,20 +245,21 @@ pub extern "C" fn erts_bs_put_binary(
     num_bits: u64,
 ) -> i32 {
     let p = &mut crate::CP::bif_p(c_p);
-    let segment = binary_segment(value, SegSize::Units(num_bits));
-    let Some(result) = with_state(ebs, |state| write_segment(state, &segment)) else {
+    let Ok(source) = BinRef::try_from(value) else {
+        p.heap_mut().abi.exc.fvalue = value;
         return 0;
     };
-    match result {
-        Ok(bits) => {
-            charge_binary_reductions(p, bits);
-            1
-        }
-        Err(_) => {
-            p.heap_mut().abi.exc.fvalue = value;
-            0
-        }
+    let num_bits = num_bits as usize;
+    if num_bits > source.bit_len() {
+        p.heap_mut().abi.exc.fvalue = value;
+        return 0;
     }
+    if put_bits(ebs, source, num_bits).is_none() {
+        p.heap_mut().abi.exc.fvalue = value;
+        return 0;
+    }
+    charge_binary_reductions(p, num_bits);
+    1
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutBinaryFn = erts_bs_put_binary;
 
@@ -237,52 +273,49 @@ pub extern "C" fn erts_bs_put_binary_all(
     unit: u64,
 ) -> i32 {
     let p = &mut crate::CP::bif_p(c_p);
-    let segment = binary_segment(value, SegSize::All);
-    let Ok(size) = arinsal_bits::create_bin_size(std::slice::from_ref(&segment)) else {
+    // The preceding size calculation guarantees a bitstring (erts ASSERTs it).
+    let Ok(source) = BinRef::try_from(value) else {
         p.heap_mut().abi.exc.fvalue = value;
         return 0;
     };
-    if unit != 1 && !(size.bits as u64).is_multiple_of(unit) {
+    let size = source.bit_len();
+    if unit != 1 && !(size as u64).is_multiple_of(unit) {
         p.heap_mut().abi.exc.fvalue = value;
         return 0;
     }
-    let Some(result) = with_state(ebs, |state| write_segment(state, &segment)) else {
+    if put_bits(ebs, source, size).is_none() {
+        p.heap_mut().abi.exc.fvalue = value;
         return 0;
-    };
-    match result {
-        Ok(bits) => {
-            charge_binary_reductions(p, bits);
-            1
-        }
-        Err(_) => {
-            p.heap_mut().abi.exc.fvalue = value;
-            0
-        }
     }
+    charge_binary_reductions(p, size);
+    1
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutBinaryAllFn =
     erts_bs_put_binary_all;
-
-/// The common full-bitstring copy used by the C and BeamAsm helpers.
-// Port of erts/emulator/beam/erl_bits.c:1311-1332 and jit/beam_jit_common.cpp:1043-1057,
-// OTP-29.1.1.
-fn put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: Term) {
-    let p = &mut crate::CP::bif_p(c_p);
-    let segment = binary_segment(value, SegSize::All);
-    if let Some(Ok(bits)) = with_state(ebs, |state| write_segment(state, &segment)) {
-        charge_binary_reductions(p, bits);
-    }
-}
 
 /// BeamAsm's already-validated full-bitstring copy.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1043-1057 (beam_jit_bs_put_binary_all),
 // OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_bs_put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: Term) {
-    put_binary_all(ebs, c_p, value);
+    let p = &mut crate::CP::bif_p(c_p);
+    let Ok(source) = BinRef::try_from(value) else {
+        return;
+    };
+    let size = source.bit_len();
+    if put_bits(ebs, source, size).is_some() {
+        charge_binary_reductions(p, size);
+    }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsPutBinaryAllFn =
     beam_jit_bs_put_binary_all;
+
+/// The low bytes of a little-endian float image in an eight-byte buffer.
+fn widen<const N: usize>(bytes: [u8; N]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..N].copy_from_slice(&bytes);
+    out
+}
 
 /// `erts_bs_put_float`: write a float and preserve its specific fvalue failure.
 // Port of erts/emulator/beam/erl_bits.c:1341-1637 (erts_bs_put_float), OTP-29.1.1.
@@ -295,35 +328,59 @@ pub extern "C" fn erts_bs_put_float(
     flags: i32,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let segment = Segment {
-        ty: SegType::Float,
-        index: 1,
-        unit: 1,
-        flags: SegFlags {
-            little: flags & 2 != 0,
-            native: flags & 16 != 0,
-            ..SegFlags::default()
-        },
-        value: SegmentValue::Term(value),
-        size: SegSize::Units(num_bits),
-    };
-    let Some(result) = with_state(ebs, |state| write_segment(state, &segment)) else {
-        return value;
-    };
-    match result {
-        Ok(_) => Term::NON_VALUE,
-        Err(arinsal_bits::BitsError::Detailed { field, .. }) => {
-            p.heap_mut().abi.exc.fvalue = crate::atom_cache::put(field);
-            if field == "invalid" {
-                Term::small(i64::try_from(num_bits).unwrap_or(0)).unwrap_or(Term::NON_VALUE)
-            } else {
-                value
-            }
+    // `big_to_double(arg, &f64) < 0` is `no_float`; anything but a number is `type`.
+    let double = |arg: Term| -> Result<f64, &'static str> {
+        if let Some(f) = arg.float_value() {
+            Ok(f)
+        } else if let Some(i) = arg.as_small() {
+            Ok(i as f64)
+        } else if arg.bignum_digit_count().is_some() {
+            arinsal_arith::big::to_double(arg).ok_or("no_float")
+        } else {
+            Err("type")
         }
-        Err(_) => {
+    };
+    // The value's bytes in machine (little-endian) order.
+    let converted = match num_bits {
+        64 => double(value).map(f64::to_le_bytes),
+        // `(float) signed_val(arg)` for a small, else `(float)` of the double.
+        32 => match value.as_small() {
+            Some(i) => Ok(i as f32),
+            None => double(value).map(|f| f as f32),
+        }
+        .map(|f| widen(f.to_le_bytes())),
+        16 => double(value).map(|f| widen(arinsal_bits::f64_to_f16(f).to_le_bytes())),
+        _ => {
             p.heap_mut().abi.exc.fvalue = crate::atom_cache::put("invalid");
-            Term::small(i64::try_from(num_bits).unwrap_or(0)).unwrap_or(Term::NON_VALUE)
+            return Term::small(num_bits as i64).unwrap_or(Term::NON_VALUE);
         }
+    };
+    let mut bytes = match converted {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            p.heap_mut().abi.exc.fvalue = crate::atom_cache::put(reason);
+            return value;
+        }
+    };
+    let num_bits = num_bits as usize;
+    let bytes = &mut bytes[..num_bits / 8];
+    // `BIT_IS_MACHINE_ENDIAN(flags)`; otherwise the bytes are reversed into `tmp_buf`.
+    if flags & 2 == 0 {
+        bytes.reverse();
+    }
+    let put = with_state(ebs, |state| {
+        let bin_offset = state[1] as usize;
+        let end = bin_offset.checked_add(num_bits)?;
+        with_destination(state, end, |dst| {
+            arinsal_term::erl_bits::copy_binary_to_buffer(dst, bin_offset, bytes, 0, num_bits).ok()
+        })??;
+        state[1] = end as u64;
+        Some(())
+    })
+    .flatten();
+    match put {
+        Some(()) => Term::NON_VALUE,
+        None => value,
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutFloatFn = erts_bs_put_float;
@@ -332,43 +389,23 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutFloatFn = erts_b
 // Port of erts/emulator/beam/erl_bits.c:1641-1656 (erts_bs_put_string), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_put_string(ebs: *mut u64, source: *const u8, num_bytes: u64) {
-    let Some(result) = with_state(ebs, |state| {
-        let Ok(num_bytes) = usize::try_from(num_bytes) else {
-            return None;
+    let num_bits = num_bytes as usize * 8;
+    let _ = with_state(ebs, |state| {
+        let offset = state[1] as usize;
+        // SAFETY: the module string table owns `num_bytes` bytes at `source` for this generated
+        // call, and `erts_current_bin` (state[0]) was sized by the construction's size pass to
+        // hold them at `offset`, with the prefix up to `offset` initialized.
+        unsafe {
+            arinsal_term::raw::copy_binary_to_buffer_raw(
+                state[0] as *mut u8,
+                offset,
+                source,
+                0,
+                num_bits,
+            )
         };
-        let Ok(offset) = usize::try_from(state[1]) else {
-            return None;
-        };
-        let bits = num_bytes.checked_mul(8)?;
-        if bits == 0 {
-            return Some(0);
-        }
-        if source.is_null() {
-            return None;
-        }
-        // SAFETY: the module string table owns `num_bytes` bytes for this generated call.
-        let bytes = unsafe { std::slice::from_raw_parts(source, num_bytes) };
-        let end = offset.checked_add(bits)?;
-        let written = with_destination(state, end, |destination| {
-            let segment = Segment {
-                ty: SegType::String,
-                index: 1,
-                unit: 1,
-                flags: SegFlags::default(),
-                value: SegmentValue::String(bytes),
-                size: SegSize::Units(num_bytes as u64),
-            };
-            arinsal_bits::write_segment_at(&segment, destination, offset)
-        })?;
-        let Ok(written) = written else {
-            return None;
-        };
-        state[1] = (offset + written) as u64;
-        Some(written)
-    }) else {
-        return;
-    };
-    let _ = result;
+        state[1] = (offset + num_bits) as u64;
+    });
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutStringFn = erts_bs_put_string;
 

@@ -2752,13 +2752,24 @@ impl<'a, const N: usize> Spec<'a, N> {
 /// `erl_drv_output_term(desc->dport, spec, i)`: the term to the port owner.
 // Port of erts/emulator/beam/io.c:6248 (erl_drv_output_term), OTP-29.1.1.
 pub(crate) fn erl_drv_output_term<const N: usize>(port: Port, spec: &Spec<'_, N>) -> i32 {
-    port.send_spec(None, spec.as_slice())
+    match crate::port::io::deliver_term_check_port(port.id(), true) {
+        Ok((prt, connected)) => {
+            let to = connected.map_or(0, |pid| pid.word() as usize);
+            crate::port::io::driver_deliver_term(prt, to, spec.as_slice())
+        }
+        Err(res) => res,
+    }
 }
 
 /// `erl_drv_send_term(desc->dport, to, spec, i)`.
 // Port of erts/emulator/beam/io.c:6283 (erl_drv_send_term), OTP-29.1.1.
 pub(crate) fn erl_drv_send_term<const N: usize>(port: Port, to: Pid, spec: &Spec<'_, N>) -> i32 {
-    port.send_spec(Some(to.word() as usize), spec.as_slice())
+    match crate::port::io::deliver_term_check_port(port.id(), false) {
+        Ok((prt, _)) => {
+            crate::port::io::driver_deliver_term(prt, to.word() as usize, spec.as_slice())
+        }
+        Err(res) => res,
+    }
 }
 
 /// `CallerRef.tag_buf`: the external format of the caller tag `prim_inet` puts before the
@@ -3390,7 +3401,13 @@ fn tcp_recv(handle: Port, inner: &mut TcpDescriptor, request_len: usize) -> i32 
             let buf = bin
                 .bytes_mut_unique()
                 .expect("tcp_recv owns its input buffer");
-            rustix::io::read(fd, &mut buf[offset..offset + nread]).map(|(bytes, _)| bytes.len())
+            // `sock_recv(desc->inet.s, desc->i_ptr, nread, 0)`: recv(2), as erts.
+            rustix::net::recv(
+                fd,
+                &mut buf[offset..offset + nread],
+                rustix::net::RecvFlags::empty(),
+            )
+            .map(|((bytes, _), _)| bytes.len())
         };
         let n = match read {
             Ok(0) => return tcp_recv_closed(handle, inner),

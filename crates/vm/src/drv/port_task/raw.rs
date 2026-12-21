@@ -3,19 +3,20 @@
 // set_handle, set_tmp_handle, reset_handle, handle2task, reset_port_task_handle,
 // schedule_port_task_handle_list_free), OTP-29.1.1.
 //
-// The raw-memory side of port tasks: a task is one `erts_alloc(ERTS_ALC_T_PORT_TASK)` block
-// linked through `u.alive.next` into exactly one task queue; a handle is an atomic pointer to
+// The raw-memory side of port tasks: a task is one block of the thread-preferred `port_task`
+// pool (or `erts_alloc(ERTS_ALC_T_PORT_TASK)` when the pool has none) linked through `u.alive.next` into exactly one task queue; a handle is an atomic pointer to
 // the task. The queue that pops a task frees it with a thread-progress later op, so a thread
 // that read the pointer from a handle under a thread-progress delay may still dereference it.
 
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
+use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::erl_io_queue::{
     IolistToBuf, SysIOVec, erts_iolist_size, erts_iolist_to_buf_raw, erts_ioq_iodata_to_vec,
     erts_ioq_iodata_vec_len,
 };
 use arinsal_term::Term;
-use arinsal_thr_progress::ErtsThrPrgrLaterOp;
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, InitOnceStatic};
 use std::alloc::Layout;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
@@ -29,7 +30,7 @@ use crate::drv::{ERL_SMALL_IO_BIN_LIMIT, ErlDrvBinary, ErlIOVec, Port, SMALL_WRI
 use crate::port::drv_sig::ProcSigData;
 
 pub(super) mod intrusive;
-pub(crate) use intrusive::init_busy_caller_table_alloc;
+pub(super) use intrusive::init_busy_caller_table_alloc;
 
 /// `ErtsPortTaskType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,17 +691,61 @@ impl ErtsPortTask {
     }
 }
 
+/// `sspa_data_port_task_pre__`: the thread-preferred pool of `ErtsPortTask` blocks.
+// Port of erts/emulator/beam/erl_port_task.c (ERTS_THR_PREF_QUICK_ALLOC_IMPL(port_task,
+// ErtsPortTask, 1000, ERTS_ALC_T_PORT_TASK)), OTP-29.1.1.
+static PORT_TASK_PRE: InitOnceStatic<SspaPool> = InitOnceStatic::new();
+
+thread_local! {
+    /// `erts_tsd_get(sspa_data_port_task_pre__->tsd_key)`: this thread's 1-based pool id, 0 when
+    /// the thread did not run `erts_port_task_pre_alloc_init_thread`.
+    static PORT_TASK_PRE_ID: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `init_port_task_alloc(nthreads)`: one pool chunk per scheduler, poll thread and the first
+/// aux thread.
+// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_init: init_port_task_alloc) and
+// erl_alloc.h (ERTS_THR_PREF_PRE_ALLOC_IMPL: init_##NAME##_alloc), OTP-29.1.1.
+pub(super) fn init_port_task_alloc(nthreads: usize) {
+    const _: () = assert!(align_of::<ErtsPortTask>() <= 8);
+    let bytes = size_of::<ErtsPortTask>();
+    let pool = SspaPool::new(bytes, 1000, nthreads)
+        .unwrap_or_else(|| erts_alloc_enomem(ErtsAlcType::PRE_ALLOC_DATA, bytes * 1000));
+    PORT_TASK_PRE.init(pool);
+}
+
+/// Give the calling thread its own chunk of the port task pool.
+// Port of erts/emulator/beam/erl_alloc.h (ERTS_THR_PREF_PRE_ALLOC_IMPL:
+// erts_##NAME##_alloc_init_thread) for port_task, OTP-29.1.1.
+pub(crate) fn erts_port_task_pre_alloc_init_thread() {
+    let Some(id) = PORT_TASK_PRE.get().init_thread_id() else {
+        arinsal_term::erts_exit(
+            arinsal_term::ExitMode::Abort,
+            "erl_port_task.c:erts_port_task_pre_alloc_init_thread(): Too many threads for 'port_task_pre'\n",
+        )
+    };
+    PORT_TASK_PRE_ID.set(id);
+}
+
 /// `port_task_alloc()` with the fields `erts_port_task_schedule` / `p2p_sig_data_init` set.
 // Port of erts/emulator/beam/erl_port_task.c (port_task_alloc, erts_port_task_schedule,
-// p2p_sig_data_init), OTP-29.1.1.
+// p2p_sig_data_init) and erl_alloc.h (ERTS_THR_PREF_QUICK_ALLOC_IMPL: NAME##_alloc,
+// NAME##_pre_alloc), OTP-29.1.1.
 pub(super) fn port_task_alloc(
     ty: ErtsPortTaskType,
     flags: u32,
     td: ErtsPortTaskTypeData,
 ) -> TaskPtr {
     let bytes = size_of::<ErtsPortTask>();
-    let block = erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
+    let id = PORT_TASK_PRE_ID.get();
+    let pre = (id != 0)
+        .then(|| PORT_TASK_PRE.get().alloc(id - 1))
+        .flatten();
+    let block = pre
+        .unwrap_or_else(|| {
+            erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
+                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
+        })
         .cast::<ErtsPortTask>();
     // SAFETY: `block` holds an aligned, unpublished `ErtsPortTask`.
     unsafe {
@@ -732,10 +777,18 @@ pub(super) fn port_task_alloc_p2p_sig_data(
 }
 
 /// `port_task_free(ptp)`: the task was never published or every queue and handle released it.
+/// A pool block goes back to its owning thread's chunk (a remote free from another thread),
+/// any other block (`erts_port_task_alloc_p2p_sig_data_extra`, pool exhausted) to `erts_free`.
+// Port of erts/emulator/beam/erl_alloc.h (ERTS_THR_PREF_QUICK_ALLOC_IMPL: NAME##_free,
+// NAME##_pre_free: erts_sspa_free(data, id - 1, p)), OTP-29.1.1.
 pub(super) fn port_task_free(task: TaskPtr) {
     // SAFETY: the caller owns the last reference to the block allocated by port_task_alloc.
     unsafe { ptr::drop_in_place(task.0.as_ptr()) };
-    erts_free(ErtsAlcType::PORT_TASK, task.0.cast());
+    let block = task.0.cast::<u8>();
+    let cix = PORT_TASK_PRE_ID.get() as isize - 1;
+    if !PORT_TASK_PRE.get().free(cix, block) {
+        erts_free(ErtsAlcType::PORT_TASK, block);
+    }
 }
 
 /// `schedule_port_task_free(ptp)`: free the task after thread progress, so handle readers that

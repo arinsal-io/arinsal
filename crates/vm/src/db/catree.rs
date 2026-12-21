@@ -933,12 +933,12 @@ impl DbTableCATree {
         common: &DbTableCommon,
         key: Term,
         dst: &mut H,
-    ) -> Result<Term, EtsError> {
+    ) -> Term {
         let node = self.find_rlock_valid_base_node(key);
         let result = Node::get(base_root(node), key, common.keypos as usize)
-            .map(|object| object.copy_cons(common.keypos as usize, TREE_DBTERM_OFFSET, dst))
-            .transpose()
-            .map(|list| list.unwrap_or(Term::NIL));
+            .map_or(Term::NIL, |object| {
+                object.copy_cons(common.keypos as usize, TREE_DBTERM_OFFSET, dst)
+            });
         self.runlock_base_node(common, node);
         result
     }
@@ -1009,12 +1009,15 @@ impl DbTableCATree {
             common.keypos as usize,
             &mut |_| true,
         );
-        let copied = this.as_ref().map_or(Ok(Term::NIL), |this| {
+        let copied = this.as_ref().map_or(Term::NIL, |this| {
             this.copy_cons(common.keypos as usize, TREE_DBTERM_OFFSET, ret)
         });
         Self::account_delete(common, this);
         self.wunlock_adapt_base_node(common, node, fbn.parent, fbn.current_level);
-        copied
+        if copied.is_non_value() {
+            return Err(EtsError::BadArg);
+        }
+        Ok(copied)
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_erase_catree / db_erase_object_catree), OTP-29.1.1.
@@ -1459,7 +1462,10 @@ fn db_copy_key_and_object_tree<H: arinsal_term::HeapWithOffHeap>(
     ret: &mut H,
 ) -> Result<Term, EtsError> {
     let key = arinsal_term::copy_term(object.key(keypos), ret);
-    let list = object.copy_cons(keypos, TREE_DBTERM_OFFSET, ret)?;
+    let list = object.copy_cons(keypos, TREE_DBTERM_OFFSET, ret);
+    if list.is_non_value() {
+        return Err(EtsError::BadArg);
+    }
     Ok(TermBuilder::new(ret).tuple2(key, list))
 }
 
@@ -1585,7 +1591,7 @@ pub(super) fn db_get_catree(
     tb: &TableReadGuard<'_>,
     key: Term,
     mut ret: ProcessHeapHandle<'_>,
-) -> Result<Term, EtsError> {
+) -> Term {
     tb.catree().lookup_list(tb.common(), key, &mut ret)
 }
 

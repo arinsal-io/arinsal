@@ -588,7 +588,9 @@ pub fn flat_size(term: Term) -> usize {
 pub fn cmp(a: Term, b: Term) -> isize {
     // Port of erts/emulator/beam/erl_utils.h (erts_cmp), OTP-29.1.1: atoms and small integers
     // are compared inline; everything else goes to the out-of-line erts_cmp_compound.
-    if let (Some(x), Some(y)) = (a.as_atom(), b.as_atom()) {
+    if let Some(x) = a.as_atom()
+        && let Some(y) = b.as_atom()
+    {
         return if a == b {
             0
         } else {
@@ -604,7 +606,9 @@ pub fn cmp(a: Term, b: Term) -> isize {
 #[inline]
 pub fn cmp_exact(a: Term, b: Term) -> isize {
     // Keep the same immediate path as cmp before constructing the compound work stack.
-    if let (Some(left), Some(right)) = (a.as_atom(), b.as_atom()) {
+    if let Some(left) = a.as_atom()
+        && let Some(right) = b.as_atom()
+    {
         return global_atoms().cmp_atoms(left, right);
     }
     cmp_nonatoms::<true>(a, b, true)
@@ -617,7 +621,10 @@ fn cmp_nonatoms<const MAY_BE_FLOAT: bool>(a: Term, b: Term, exact: bool) -> isiz
     if (a.bits() & b.bits() & 15) == 15 {
         return isize::try_from((a.bits() as i64 >> 4) - (b.bits() as i64 >> 4)).unwrap();
     }
-    if MAY_BE_FLOAT && let (Some(left), Some(right)) = (a.float_value(), b.float_value()) {
+    if MAY_BE_FLOAT
+        && let Some(left) = a.float_value()
+        && let Some(right) = b.float_value()
+    {
         return float_cmp(left, right, exact);
     }
     cmp_compound(a, b, exact, false)
@@ -1538,14 +1545,14 @@ fn exact_external_pid_port_eq(a: Term, b: Term) -> bool {
 #[inline]
 pub fn exact_eq(a: Term, b: Term) -> bool {
     // Port of erts/emulator/beam/erl_utils.h:113 (EQ), OTP-29.1.1.
-    a == b || (!both_immed(a, b) && eq(a, b))
+    a == b || (!both_immed(a, b) && crate::raw::eq(a, b) != 0)
 }
 
 /// Run `eq` after a caller's raw-word check, as `lists_member_2` does.
 // Port of `erl_bif_lists.c:1132`, OTP-29.1.1.
 #[inline(always)]
 pub fn exact_eq_after_word_mismatch(a: Term, b: Term) -> bool {
-    eq(a, b)
+    crate::raw::eq(a, b) != 0
 }
 
 // Port of `is_both_immed` in erts/emulator/beam/erl_term.h:184, OTP-29.1.1.
@@ -1607,9 +1614,10 @@ fn eq_term_array<'d>(
     EqScan::Next(x, y)
 }
 
-/// Port of erts/emulator/beam/utils.c:1125-1530 (eq), OTP-29.1.1.
-#[inline(never)]
-fn eq(a: Term, b: Term) -> bool {
+/// The body of `eq`, exported to BeamAsm as `crate::raw::eq`.
+// Port of erts/emulator/beam/utils.c:1125-1530 (eq), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
     if a == b {
         return true;
     }

@@ -21,7 +21,7 @@ use std::ptr::NonNull;
 mod raw;
 use raw::Path;
 pub(in crate::db) use raw::{
-    DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, getkey, store_term, store_term_comp,
+    DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, get_term_list, getkey, store_term, store_term_comp,
 };
 pub(in crate::db) mod raw_select;
 
@@ -181,9 +181,13 @@ impl DbUpdateTerm {
         } else {
             let len = row.arity() + 1;
             let original = raw::old_tpl_fields(self.old_tpl.words(&self.old_tpl_dflt, len));
-            build_block::<P>(Some(counters), self.new_size, |heap| {
+            let mut all_immed = true;
+            let mut replacement = build_block::<P>(Some(counters), self.new_size, |heap| {
                 let fields = (1..len).zip(original.clone()).map(|(position, previous)| {
                     let value = row.update_field(position);
+                    if !value.is_immed() {
+                        all_immed = false;
+                    }
                     let words = if value.tagged_word() == previous.tagged_word() {
                         super::db_element_size(row, value, original.clone().skip(position))
                     } else {
@@ -192,7 +196,11 @@ impl DbUpdateTerm {
                     (value, words)
                 });
                 copy_ets_tuple(heap, len - 1, fields)
-            })
+            });
+            if all_immed {
+                replacement.data.meta |= FLAT_IMMED_BIT;
+            }
+            replacement
         };
         let old = row.replace_row(replacement);
         drop(self.temporary.take());
@@ -204,6 +212,12 @@ impl DbUpdateTerm {
 const PSEUDO_DELETED_BIT: u64 = 1 << 63;
 
 const COMPRESSED_BIT: u64 = 1 << 63;
+
+/// Beyond-erts flag (`docs/runtime/ets-flat-copy.md`): every field of this uncompressed
+/// tuple is an immediate, so copy-out is a single contiguous word copy.
+const FLAT_IMMED_BIT: u64 = 1 << 62;
+
+const META_FLAGS: u64 = COMPRESSED_BIT | FLAT_IMMED_BIT;
 
 /// The two header words of `DbTerm`, followed by the inline tuple and its fields.
 // Port of erts/emulator/beam/erl_db_util.h (DbTerm), OTP-29.1.1.
@@ -221,7 +235,7 @@ impl StoredTerm {
 
     #[inline]
     pub(in crate::db) fn term_size_words(&self) -> usize {
-        (self.meta & !COMPRESSED_BIT) as usize
+        (self.meta & !META_FLAGS) as usize
     }
 
     #[inline]
@@ -246,6 +260,11 @@ impl StoredTerm {
     #[inline]
     pub(in crate::db) fn is_compressed(&self) -> bool {
         self.meta & COMPRESSED_BIT != 0
+    }
+
+    #[inline]
+    pub(in crate::db) fn is_flat_immed(&self) -> bool {
+        self.meta & FLAT_IMMED_BIT != 0
     }
 }
 
@@ -482,7 +501,7 @@ impl<P: Prefix> DbTerm<P> {
 // Port of erts/emulator/beam/erl_db_util.c (db_store_term allocation), OTP-29.1.1.
 #[inline]
 pub(in crate::db) fn new_block<P: Prefix>(counters: Option<&FlxCtr>, nwords: usize) -> DbTerm<P> {
-    debug_assert!((nwords as u64) < COMPRESSED_BIT);
+    debug_assert_eq!((nwords as u64) & META_FLAGS, 0);
     let head_words = DbTerm::<P>::HEAD_WORDS;
     let size = (head_words + nwords) * size_of::<u64>();
     let user = match counters {

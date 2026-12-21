@@ -46,19 +46,21 @@ pub(crate) fn task_done(port: &crate::drv::Port, op: &str, elapsed_ns: u64) {
     crate::natives::erts_debug::after_port_task(port.id(), op, elapsed_ns);
 }
 
-/// `deliver(rp)` on the receiver of a port message, as io.c's senders look it up:
-/// `scheduler ? erts_proc_lookup(to) : erts_pid2proc_opt(NULL, 0, to, 0, ERTS_P2P_FLG_INC_REFC)`,
-/// and `if (!scheduler) erts_proc_dec_refc(rp)` after the message is queued.
+/// The receiver of a port message as io.c's senders look it up: `rp = scheduler ?
+/// erts_proc_lookup(to) : erts_pid2proc_opt(NULL, 0, to, 0, ERTS_P2P_FLG_INC_REFC)`. The
+/// reference a non-scheduler takes stays in `refc`; dropping it after the message is queued is
+/// `if (!scheduler) erts_proc_dec_refc(rp)`.
 // Port of erts/emulator/beam/io.c:3304,3388,3522,5527,5878 (receiver lookup in deliver_result,
 // deliver_read_message, deliver_vec_message, driver_report_exit and driver_deliver_term),
 // OTP-29.1.1.
-pub(crate) fn with_port_receiver<R>(
+#[inline]
+pub(crate) fn erts_port_receiver(
+    scheduler: bool,
     to: Pid,
-    deliver: impl FnOnce(&crate::ProcRef) -> R,
-) -> Option<R> {
-    // `int scheduler = erts_get_scheduler_id() != 0`.
-    if arinsal_erts_process::erts_get_scheduler_id() != 0 {
-        crate::erl_process::proc_tab_lookup(to, deliver)
+    refc: &mut Option<crate::ProcRef>,
+) -> Option<crate::ProcPtr> {
+    if scheduler {
+        crate::erl_process::proc_tab_lookup(to, crate::ProcRef::ptr)
     } else {
         let rp = crate::erl_process::erts_pid2proc_opt(
             None,
@@ -68,7 +70,7 @@ pub(crate) fn with_port_receiver<R>(
             crate::erl_process::ERTS_P2P_FLG_INC_REFC,
         )?
         .adopt_pid2proc_refc();
-        Some(deliver(&rp))
+        Some(refc.insert(rp).ptr())
     }
 }
 
@@ -98,7 +100,13 @@ pub(crate) fn deliver_read_message(
         };
     }
 
-    with_port_receiver(to, |receiver| {
+    let mut refc = None;
+    let scheduler = arinsal_erts_process::erts_get_scheduler_id() != 0;
+    let Some(rp) = erts_port_receiver(scheduler, to, &mut refc) else {
+        return;
+    };
+    let receiver: &crate::ProcRef = &rp;
+    {
         let build = |heap: &mut HeapFactory| {
             let mut builder = TermBuilder::new(heap);
             let mut list = match buf {
@@ -134,7 +142,7 @@ pub(crate) fn deliver_read_message(
         }
         crate::erts_queue_message(receiver, rp_locks, mp, msg, port_term, None);
         drop(hp);
-    });
+    }
 }
 
 /// Deliver every line `buf` completes in `prt->linebuf`, each straight from the buffer.
@@ -219,7 +227,13 @@ pub(crate) fn deliver_vec(
     let port_term = port.id();
     let owner = port.owner_pid();
     let trace_send = crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
-    with_port_receiver(owner, |receiver| {
+    let mut refc = None;
+    let scheduler = arinsal_erts_process::erts_get_scheduler_id() != 0;
+    let Some(rp) = erts_port_receiver(scheduler, owner, &mut refc) else {
+        return;
+    };
+    let receiver: &crate::ProcRef = &rp;
+    {
         let mut need = 3 + 3 + 2 * header.len();
         if binary {
             for part in parts {
@@ -265,69 +279,10 @@ pub(crate) fn deliver_vec(
         }
         crate::erts_queue_message(receiver, rp_locks, mp, msg, port_term, None);
         drop(hp);
-    });
+    }
 }
 
-// Port of erts/emulator/beam/io.c:5658 (driver_deliver_term), OTP-29.1.1.
-pub(crate) fn deliver_term(
-    port: &crate::drv::Port,
-    to: Option<usize>,
-    spec: &[usize],
-    have_port: bool,
-) -> std::ffi::c_int {
-    // The term is checked before the port and the process.
-    let mut b2t = drv_term::B2tStates::new();
-    let Some(mut checked) = drv_term::check(spec, &mut b2t) else {
-        return -1;
-    };
-    let target = match to {
-        None => port.owner_pid(),
-        Some(word) => match crate::drv::termspec::pid(word) {
-            Some(pid) => pid,
-            None => return 0,
-        },
-    };
-    let trace_send = have_port && crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
-    let from = if have_port {
-        port.id()
-    } else {
-        Term::atom(arinsal_term::atoms::UNDEFINED)
-    };
-    if let Some(result) = with_port_receiver(target, |receiver| {
-        let mut rp_locks = 0;
-        let Some((mp, msg, hp)) = Message::erts_factory_message_create(
-            (!trace_send).then_some(receiver),
-            &mut rp_locks,
-            checked.need,
-            |heap| checked.build(heap),
-        ) else {
-            return -1;
-        };
-        if trace_send {
-            trace_port_send(*port, target, msg, true);
-        }
-        crate::erts_queue_message(receiver, rp_locks, mp, msg, from, None);
-        drop(hp);
-        1
-    }) {
-        return result;
-    }
-    if trace_send && crate::trace::is_port_tracer_ref_enabled_send(port) {
-        let atype = arinsal_alloc::typed::ErtsAlcType::DRIVER;
-        let mut block = arinsal_alloc::typed::AllocBlock::new(atype, checked.need);
-        let mut factory =
-            arinsal_term::HeapFactory::tmp_init(block.as_mut_ptr(), checked.need, atype);
-        let Some(term) = checked.build(&mut factory) else {
-            factory.erts_factory_undo();
-            return -1;
-        };
-        trace_port_send(*port, target, term, false);
-        // `erts_factory_trim_and_close` (a FACTORY_TMP close is its undo), then
-        // `erts_free(ERTS_ALC_T_DRIVER, factory.hp_start)` as `block` drops.
-        factory.erts_factory_close();
-    }
-    0
-}
+pub(crate) use drv_term::{deliver_term_check_port, driver_deliver_term};
 
 pub(crate) fn trace_timeout(port: &crate::drv::Port) {
     // Port of erts/emulator/beam/erl_port_task.c:1770, OTP-29.1.1.

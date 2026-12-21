@@ -3,7 +3,7 @@
 
 use crate::ProcessHeap;
 use crate::db::db_alloc::erts_db_alc_mem_update;
-use crate::db::dbterm::{TmpDbTerm, db_free_term};
+use crate::db::dbterm::{TmpDbTerm, db_free_term, get_term_list};
 use crate::db::flxctr::FlxCtr;
 use crate::db::match_spec::MatchProgram;
 use crate::db::raw::hash_table::{
@@ -2486,41 +2486,22 @@ pub(super) fn db_put_hash(
     }
 }
 
-// Port of erts/emulator/beam/erl_db_hash.c (db_get_hash), OTP-29.1.1: the bucket chain is
-// walked in order and every match is consed in front of the result.
+// Port of erts/emulator/beam/erl_db_hash.c (db_get_hash), OTP-29.1.1.
 pub(super) fn db_get_hash(
     tb: &TableReadGuard<'_>,
     key: Term,
     mut ret: ProcessHeapHandle<'_>,
-) -> Result<Term, EtsError> {
+) -> Term {
     let keypos = tb.keypos();
     let storage = tb.hash();
     let hash = ets_hash(key);
-    if tb.common().r#type & crate::db::DB_SET != 0 {
-        return storage.with_objects_hash(hash, |mut objects| {
-            match objects
-                .find(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
-            {
-                Some(object) => object.copy_cons(keypos, HASH_DBTERM_OFFSET, &mut ret),
-                None => Ok(Term::NIL),
-            }
-        });
-    }
-    storage.with_objects_hash(hash, |objects| {
-        let sizing = objects;
-        let size = sizing
-            .filter(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
-            .map(|object| object.alloc_words() + 2)
-            .sum();
-        let mut heap = arinsal_term::HeapReservation::new(&mut ret, size);
-        let mut list = Term::NIL;
-        for object in objects {
-            if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {
-                let copied = object.copy_out(keypos, HASH_DBTERM_OFFSET, &mut heap)?;
-                list = TermBuilder::new(&mut heap).cons(copied, list);
-            }
-        }
-        Ok(list)
+    storage.with_objects_hash(hash, |mut objects| {
+        let Some(first) = objects
+            .find(|object| object.prefix.hvalue() == hash && exact_eq(key, object.key(keypos)))
+        else {
+            return Term::NIL;
+        };
+        get_term_list(first, tb.common().r#type, keypos, key, hash, &mut ret)
     })
 }
 

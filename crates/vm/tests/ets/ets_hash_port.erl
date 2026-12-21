@@ -5,12 +5,25 @@
 bag() ->
     T = ets:new(bag, [bag]),
     true = ets:insert(T, [{1, 10}, {1, 10}, {1, 20}]),
-    ets:lookup(T, 1).
+    {ets:lookup(T, 1), mixed_lookup(bag)}.
 
 duplicate_bag() ->
     T = ets:new(duplicate_bag, [duplicate_bag]),
     true = ets:insert(T, [{1, 10}, {1, 10}, {1, 20}]),
-    ets:lookup(T, 1).
+    {ets:lookup(T, 1), mixed_lookup(duplicate_bag)}.
+
+mixed_lookup(Type) ->
+    T = ets:new(mixed_lookup, [Type, {keypos, 2}]),
+    Bin = binary:copy(<<1, 2, 3>>, 80),
+    Boxed = {second, key, {nested, [Bin]}},
+    true = ets:insert(T, [{first, key, 1}, Boxed, {other, neighbor, 3}, {last, key, 4}]),
+    Before = ets:lookup(T, key),
+    true = ets:safe_fixtable(T, true),
+    true = ets:delete_object(T, Boxed),
+    true = ets:insert(T, {new, key, #{bin => Bin}}),
+    Fixed = ets:lookup(T, key),
+    true = ets:safe_fixtable(T, false),
+    {Before, Fixed, ets:lookup(T, key), ets:lookup(T, missing)}.
 
 compressed_lookup(Type) ->
     T = ets:new(compressed_lookup, [Type, compressed, {keypos, 2}]),

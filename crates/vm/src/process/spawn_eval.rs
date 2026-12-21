@@ -422,7 +422,7 @@ pub(crate) fn erts_init_scheduling(
         config.dirty_io_schedulers as u32,
     );
     let scheduler = Scheduler::init_scheduling(config, online, dirty_cpu_online);
-    crate::drv::port_task::raw::init_busy_caller_table_alloc(workers);
+    crate::drv::port_task::erts_port_task_init(workers);
     scheduler
 }
 

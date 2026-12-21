@@ -124,6 +124,7 @@ pub(super) fn erts_thr_set_main_status(on: bool, no: usize) {
 pub(super) extern "C" fn sched_thread_func(vesdp: *mut c_void) -> *mut c_void {
     // Alternate signal stack etc.; must be done before anything else.
     crate::sys_signals::erts_sys_scheduler_init();
+    crate::drv::port_task::erts_port_task_pre_alloc_init_thread();
     super::worker_loop(esdp_of(vesdp));
     std::ptr::null_mut()
 }

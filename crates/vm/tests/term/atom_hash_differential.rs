@@ -47,6 +47,40 @@ fn compound_internal_hash_matches_erts_on_stack_markers_and_growth() {
     similar_asserts::assert_eq!(actual.as_slice(), expected.as_slice());
 }
 
+#[test]
+fn bitstring_internal_hash_matches_erts_across_alignment_and_chunk_boundaries() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let text = erl_stdout(
+        "erts_debug:set_internal_state(available_internal_state, true),
+         Data = list_to_binary([(I * 73 + 31) band 255 || I <- lists:seq(0, 255)]),
+         Sizes = lists:seq(0, 257) ++ [511, 512, 513, 519, 520, 521, 1025],
+         Hashes = [begin
+             <<_:Offset, Key:Size/bitstring, _/bitstring>> = Data,
+             erts_debug:get_internal_state({internal_hash, {Key, -17}})
+         end || Offset <- [0, 3], Size <- Sizes],
+         io:format(\"~w~n\", [Hashes]),
+         halt().",
+    )
+    .expect("OTP must evaluate the bitstring internal hash fixtures");
+    let expected = parse_u64_list(&text).expect("OTP returned a list of internal hashes");
+
+    let mut heap = VecHeap::new();
+    let mut terms = TermBuilder::new(&mut heap);
+    let data: Vec<_> = (0_u8..=255)
+        .map(|index| index.wrapping_mul(73).wrapping_add(31))
+        .collect();
+    let binary = terms.binary(&data);
+    let mut actual = Vec::new();
+    for offset in [0, 3] {
+        for size in (0..=257).chain([511, 512, 513, 519, 520, 521, 1025]) {
+            let key = terms.sub_binary(binary, offset, size).unwrap();
+            actual.push(internal_hash(terms.tuple(&[key, Term::make_small(-17)])));
+        }
+    }
+
+    similar_asserts::assert_eq!(actual, expected);
+}
+
 fn parse_u64_list(text: &str) -> Option<Vec<u64>> {
     let start = text.rfind('[')?;
     let rest = &text[start + 1..];

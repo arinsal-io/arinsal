@@ -88,7 +88,7 @@ pub(crate) fn erl_sys_late_init() {
 /// gone; the caller then closes the child's ends of the pipes.
 pub(crate) fn request_start(proto: [u8; FORKER_FRAME_LEN]) -> bool {
     crate::port::port_tab_lookup_with_unmanaged_refc(*FORKER_PORT.get(), |handle| {
-        handle.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
+        handle.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, &proto)
     })
     .unwrap_or(false)
 }
@@ -115,7 +115,7 @@ fn forker_sigchld(port_id: Option<arinsal_term::Term>, error: i32) {
     crate::port::port_tab_lookup_with_unmanaged_refc(port_id, |handle| {
         handle.port_control_async(
             super::SPAWN_DRV_CONTROL_MAGIC_NUMBER,
-            crate::child_setup::sigchld_frame(port_id, error).to_vec(),
+            &crate::child_setup::sigchld_frame(port_id, error),
         );
     });
 }

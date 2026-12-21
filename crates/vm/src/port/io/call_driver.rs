@@ -8,6 +8,7 @@ use crate::drv::{
     ControlReply, DRIVER_CALL_KEEP_BUFFER, DrvData, ERL_ONHEAP_BINARY_LIMIT, ErlIOVec,
     SFLG_SEND_CLOSED, SFLGS_INVALID_DRIVER_LOOKUP, StartFn, binary, task,
 };
+use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_push_state};
 use std::ffi::{c_char, c_uint, c_void};
 use std::mem::MaybeUninit;
 
@@ -62,6 +63,7 @@ impl Port {
     /// Port of erts/emulator/beam/io.c:1468 (call_driver_output), OTP-29.1.1.
     pub fn output(&self, data: &mut [u8], caller: Term) {
         let size = data.len();
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         self.set_caller(caller);
         self.call_output(data);
         self.clear_caller();
@@ -72,7 +74,9 @@ impl Port {
     /// process.
     // Port of erts/emulator/beam/io.c (erts_raw_port_command), OTP-29.1.1.
     pub(crate) fn erts_raw_port_command(&self, data: &mut [u8]) {
+        let msacc = erts_msacc_push_state();
         self.clear_caller();
+        msacc.set_state_cached(MsaccState::Port);
         self.call_output(data);
     }
 
@@ -88,6 +92,7 @@ impl Port {
     /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv), OTP-29.1.1.
     pub fn outputv(&self, ev: &mut ErlIOVec, caller: Term) {
         let size = ev.size;
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         self.set_caller(caller);
         self.call_outputv(ev);
         self.clear_caller();
@@ -106,14 +111,18 @@ impl Port {
     pub(crate) fn control<'a>(
         &self,
         command: u32,
-        data: &mut [u8],
+        data: &crate::port::io::drv_sig::ControlData<'_>,
         caller: Term,
         resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
     ) -> Option<ControlReply<'a>> {
+        let msacc = erts_msacc_push_state();
         let control = self.f_driver().control?;
+        msacc.set_state_cached(MsaccState::Port);
         self.set_caller(caller);
-        let reply = raw::call_driver_control(*self, control, command, data, resp_buf);
+        let reply =
+            raw::call_driver_control(*self, control, command, data.basep(), data.size(), resp_buf);
         self.clear_caller();
+        drop(msacc);
         reply
     }
 
@@ -127,6 +136,7 @@ impl Port {
         let pre: *mut c_char = resp_buf.as_mut_ptr().cast();
         let mut rbuf = pre;
         let mut ret_flags: c_uint = 0;
+        let msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         self.set_caller(caller);
         let cres = raw::call_driver_call(
             call,
@@ -138,6 +148,7 @@ impl Port {
             &mut ret_flags,
         );
         self.clear_caller();
+        drop(msacc);
         let reply = if cres <= 0 || rbuf.is_null() {
             None
         } else if rbuf == pre {
@@ -158,18 +169,28 @@ impl Port {
         }
         debug_assert!(self.live());
         if let Some(stop) = self.f_driver().stop {
-            task::call1(stop, self.data());
+            {
+                let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
+                task::call1(stop, self.data());
+            }
+            if self.has_xports() {
+                self.erts_port_handle_xports();
+            }
         }
-        self.erts_port_handle_xports();
     }
 
     /// Port of io.c:3653 (flush_port).
     /// The driver can terminate the port recursively during the flush callback.
     pub fn flush_port(&self) {
         if let Some(flush) = self.f_driver().flush {
-            crate::drv::task::call1(flush, self.data());
+            {
+                let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
+                crate::drv::task::call1(flush, self.data());
+            }
+            if self.has_xports() {
+                self.erts_port_handle_xports();
+            }
         }
-        self.erts_port_handle_xports();
         if self.live() && self.queue_len() == 0 {
             crate::port::io::terminate_port(*self);
         }

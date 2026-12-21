@@ -41,12 +41,6 @@ pub(crate) fn erts_port() -> &'static ErtsPTab {
     ERTS_PORT.get()
 }
 
-/// Retain a live port for a driver operation by identifier.
-// Port of erts/emulator/beam/io.c (deliver_term_check_port), OTP-29.1.1.
-pub(crate) fn port_by_id(id: Term) -> Option<crate::drv::PortRef> {
-    crate::port::port_tab_lookup_raw(id, |port| port.is_valid().then(|| port.arc())).flatten()
-}
-
 // The port side of `erl_port.h` and `io.c`: lookups on `erts_port`.
 
 /// Borrow the table's port for the current thread progress interval.
@@ -230,29 +224,6 @@ pub(crate) fn filename_bytes(t: Term, allow_empty: bool, allow_atom: bool) -> Op
     }
     crate::natives::erl_unicode::native_filename_bytes(t)
 }
-/// The control payload in an inline buffer (`erts_port_control` converts into a temp buffer
-/// first, so the common small payload allocates nothing).
-// Port of erts/emulator/beam/io.c:4268 (erts_port_control), OTP-29.1.1.
-fn control_input(t: Term) -> Option<smallvec::SmallVec<[u8; 256]>> {
-    use arinsal_drv::erl_io_queue::{IolistToBuf, erts_iolist_size, erts_iolist_to_buf};
-    let mut stack = [0u8; 256];
-    match erts_iolist_to_buf(t, &mut stack) {
-        IolistToBuf::Ok(len) => Some(smallvec::SmallVec::from_slice(&stack[..len])),
-        IolistToBuf::TypeError => None,
-        IolistToBuf::Overflow => {
-            let size = erts_iolist_size(t)?;
-            let mut out = vec![0u8; size];
-            match erts_iolist_to_buf(t, &mut out) {
-                IolistToBuf::Ok(len) => {
-                    out.truncate(len);
-                    Some(smallvec::SmallVec::from_vec(out))
-                }
-                IolistToBuf::Overflow | IolistToBuf::TypeError => None,
-            }
-        }
-    }
-}
-
 pub(crate) fn tuple(t: Term) -> Option<Vec<Term>> {
     arinsal_term::erl_term::tuple_terms(t)
 }
@@ -517,12 +488,7 @@ fn driver_control(
     let Some(opcode) = op.as_small().and_then(|n| u32::try_from(n).ok()) else {
         return Term::atom(arinsal_term::atoms::BADARG);
     };
-    // Port of erts/emulator/beam/io.c:4268 (erts_port_control): the iolist is flattened into one
-    // buffer sized by erts_iolist_size.
-    let Some(bytes) = control_input(data) else {
-        return Term::atom(arinsal_term::atoms::BADARG);
-    };
-    drv_sig::control(p, caller, *drv_port, opcode, bytes)
+    drv_sig::control(p, caller, *drv_port, opcode, data)
 }
 
 /// `ERTS_PORT_OP_BUSY` without `nosuspend`, after `erts_suspend(BIF_P, ERTS_PROC_LOCK_MAIN,

@@ -420,8 +420,10 @@ impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
     }
 }
 
-// Port of erts/emulator/beam/erl_bits.h:560-577 (erts_cmp_bits), OTP-29.1.1.
-#[inline]
+// Port of erts/emulator/beam/erl_bits.h:560-577 (erts_cmp_bits), OTP-29.1.1. ERTS_GLB_INLINE:
+// the aligned memcmp case is inlined into `eq` and `erts_cmp_compound`; only the unaligned walk
+// is the out-of-line `erts_cmp_bits__`.
+#[inline(always)]
 pub(crate) fn erts_cmp_bits(a: super::BinRef<'_>, b: super::BinRef<'_>, size: usize) -> isize {
     debug_assert!(size <= a.bit_len() && size <= b.bit_len());
     if size == 0 {
@@ -442,6 +444,7 @@ pub(crate) fn erts_cmp_bits(a: super::BinRef<'_>, b: super::BinRef<'_>, size: us
 }
 
 // Port of erts/emulator/beam/erl_bits.c (erts_cmp_bits__), OTP-29.1.1.
+#[inline(never)]
 fn erts_cmp_bits_unaligned(
     a: &[u8],
     mut a_offset: usize,
@@ -483,12 +486,35 @@ fn erts_cmp_bits_unaligned(
     0
 }
 
-struct AlignedBinaryBytes(NonNull<u8>);
+pub(crate) struct AlignedBinaryBytes {
+    data: NonNull<u8>,
+    len: usize,
+}
+
+impl AlignedBinaryBytes {
+    // Port of erts/emulator/beam/erl_term_hashing.c (make_internal_hash), OTP-29.1.1.
+    #[cold]
+    pub(crate) fn copy_from(source: &[u8], offset: usize, bits: usize) -> Self {
+        let len = bits.div_ceil(8);
+        let end = offset.checked_add(bits).expect("bit range overflow");
+        assert!(end.div_ceil(8) <= source.len());
+        let data = erts_alloc_fnf(ErtsAlcType::TMP, len)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, len));
+        // SAFETY: the source covers the requested bits and the new block holds all destination bytes.
+        unsafe { copy_binary_to_buffer_raw(data.as_ptr(), 0, source.as_ptr(), offset, bits) };
+        Self { data, len }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: the copy initialized all destination bytes and the block outlives the borrow.
+        unsafe { slice::from_raw_parts(self.data.as_ptr(), self.len) }
+    }
+}
 
 impl Drop for AlignedBinaryBytes {
     // Port of erts/emulator/beam/erl_bits.h:644 (erts_free_aligned_binary_bytes), OTP-29.1.1.
     fn drop(&mut self) {
-        erts_free(ErtsAlcType::TMP, self.0);
+        erts_free(ErtsAlcType::TMP, self.data);
     }
 }
 
@@ -530,15 +556,7 @@ pub(crate) fn with_unaligned_binary_bytes<R>(
     bits: usize,
     body: impl FnOnce(&[u8]) -> R,
 ) -> R {
-    let size = bits.div_ceil(8);
-    let block = AlignedBinaryBytes(
-        erts_alloc_fnf(ErtsAlcType::TMP, size)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, size)),
-    );
-    // SAFETY: the allocator returned a private, disjoint block of NBYTES(bits).
-    unsafe { copy_binary_to_buffer_raw(block.0.as_ptr(), 0, source.as_ptr(), offset, bits) };
-    // SAFETY: the copy initialized all destination bytes and the block outlives the borrow.
-    body(unsafe { slice::from_raw_parts(block.0.as_ptr(), size) })
+    body(AlignedBinaryBytes::copy_from(source, offset, bits).as_slice())
 }
 
 /// Forward bit copy into initialized storage, preserving destination bits outside the range.

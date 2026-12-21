@@ -18,6 +18,7 @@ use crate::port::drv_sig::ProcSigData;
 #[allow(unsafe_code)]
 pub(crate) mod raw;
 pub use raw::ErtsPortTaskHandle;
+pub(crate) use raw::erts_port_task_pre_alloc_init_thread;
 use raw::intrusive::{BusyCallerTablePtr, TaskQueue};
 use raw::{
     ErtsPortTaskType, ErtsPortTaskTypeData, HandleListPtr, TaskPtr, port_task_alloc,
@@ -123,6 +124,14 @@ pub(crate) fn erts_port_task_dec_outstanding_io_tasks() {
     OUTSTANDING_IO_TASKS.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// Set up the port task and busy caller table pools before any scheduler, poll or aux thread
+/// starts.
+// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_init), OTP-29.1.1.
+pub(crate) fn erts_port_task_init(no_schedulers: usize) {
+    raw::init_port_task_alloc(no_schedulers + crate::drv::check_io::erts_no_poll_threads() + 1);
+    raw::init_busy_caller_table_alloc(no_schedulers);
+}
+
 /// `erts_port_task_tmp_handle_detach`: the caller still delays thread progress since it
 /// scheduled the task with `pthp` as a temporary handle.
 // Port of erts/emulator/beam/erl_port_task.c:1299 (erts_port_task_tmp_handle_detach),
@@ -209,6 +218,7 @@ impl ImmCall<'_> {
     /// driver callback epilogue, EXEC_IMM cleared under the port sched lock when
     /// `runnable_ports` is profiled, then port trace out and profile inactive.
     // Port of erts/emulator/beam/io.c:1022-1055 (finalize_imm_drv_call), OTP-29.1.1.
+    #[inline(always)]
     fn finalize_port(&mut self) -> i32 {
         self.finalized = true;
         let prt = self.port;
@@ -803,21 +813,28 @@ impl Port {
     /// With `c_p`, the caller traces its `out` (and goes `inactive` under exclusive
     /// `runnable_procs` profiling), the call starts on its reductions left and its MAIN is
     /// released until [`ImmCall::finalize`]; without, on `CONTEXT_REDS / 10`.
+    /// `pre_chk_sched_flags` checks the task flags before the lock is tried; the output
+    /// paths have already checked them.
+    // static ERTS_INLINE in io.c: inlined into each port operation.
+    #[inline]
     pub fn try_imm_call(
         &self,
         c_p: Option<&mut crate::CP<'_>>,
         invalid_state: u32,
         invalid_flags: u32,
         asynchronous: bool,
+        pre_chk_sched_flags: bool,
         where_: &'static str,
     ) -> Result<ImmCall<'_>, ImmFail> {
         let mut invalid = PTS_FLGS_FORCE_SCHEDULE_OP | invalid_flags;
         if asynchronous {
             invalid |= PTS_FLG_PARALLELISM;
         }
-        let flags = self.sched_flags_acq();
-        if flags & invalid != 0 {
-            return Err(ImmFail::InvalidSchedFlags(flags));
+        if pre_chk_sched_flags {
+            let flags = self.f_sched_flags().load(Ordering::Relaxed);
+            if flags & invalid != 0 {
+                return Err(ImmFail::InvalidSchedFlags(flags));
+            }
         }
         let Some(guard) = self.lock().try_lock() else {
             return Err(ImmFail::BusyLock);
@@ -1209,6 +1226,8 @@ impl Port {
 /// port's tasks until it runs out of tasks or reductions. The scheduler re-enqueues the
 /// port when it is still active and accounts the returned reductions.
 fn execute(port: Port, scheduler_id: usize) -> PortExecution {
+    // ERTS_MSACC_PUSH_STATE_M(): the scheduler's state comes back after the task loop.
+    let msacc = arinsal_erts_process::msacc::erts_msacc_push_state();
     // erl_port_task.c:1706-1717: `ERTS_PORT_SCHED_ID(pp, esdp->no)` before preparing tasks.
     if crate::drv::sched_stat::enabled() {
         let no = scheduler_id + 1;
@@ -1226,6 +1245,7 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
     });
     let mut vreds = CALLBACK_VREDS;
     let mut io_tasks_executed = 0;
+    msacc.set_state_cached(arinsal_erts_process::MsaccState::Port);
     let mut exited = port.sched_flags_acq() & PTS_FLG_EXIT != 0;
     if exited {
         port.begin_port_cleanup();
@@ -1318,6 +1338,8 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
             break;
         }
     }
+    // ERTS_MSACC_POP_STATE_M().
+    drop(msacc);
     // erl_port_task.c:1866-1871: the executed scheduler events leave the outstanding count.
     if io_tasks_executed != 0 && crate::drv::check_io::erts_sched_poll_enabled() {
         OUTSTANDING_IO_TASKS.fetch_sub(io_tasks_executed, Ordering::AcqRel);

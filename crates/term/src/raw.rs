@@ -23,12 +23,13 @@ pub(crate) mod bignum_div;
 pub(crate) mod erl_bits;
 mod erl_map;
 mod off_heap;
+pub(crate) use erl_bits::{
+    AlignedBinaryBytes, copy_bits_fwd, erts_cmp_bits, erts_get_aligned_binary_bytes,
+    with_unaligned_binary_bytes,
+};
 pub use erl_bits::{
     UninitBitstring, copy_binary_to_buffer, copy_binary_to_buffer_raw, erts_bs_start_match_3,
     writable_bytes_mut,
-};
-pub(crate) use erl_bits::{
-    copy_bits_fwd, erts_cmp_bits, erts_get_aligned_binary_bytes, with_unaligned_binary_bytes,
 };
 pub use erl_map::boxed_object_words;
 pub use erl_map::{HashMapNode, HxNodeArray, hashmap_from_array, hashmap_subtree_size};
@@ -3457,6 +3458,14 @@ pub(crate) fn external_ref_from_header(term: Term) -> (usize, [u32; 5], usize) {
 
 /// `DEF_WSTACK_SIZE` (global.h): the `DECLARE_WSTACK` default array length.
 pub const DEF_WSTACK_SIZE: usize = 16;
+
+/// `int eq(Eterm a, Eterm b)`: non-zero when the terms are exactly equal. BeamAsm calls this
+/// symbol directly after its inline `is_same` / both-immediate tests, as erts' JIT calls utils.c.
+// Port of erts/emulator/beam/utils.c:1125-1530 (eq), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn eq(a: Term, b: Term) -> i32 {
+    i32::from(crate::ops::eq_walk(a, b))
+}
 
 /// Recovers the two unfinished arrays from `eq`'s WSTACK continuation.
 // Port of erts/emulator/beam/utils.c:1511-1519 (eq, pop_next), OTP-29.1.1.
