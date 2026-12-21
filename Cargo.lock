@@ -377,6 +377,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_erts_process",
  "arinsal_term",
+ "arinsal_zlib_sys",
  "cc",
 ]
 

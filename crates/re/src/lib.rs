@@ -529,15 +529,14 @@ fn build_compile_export(
     Ok(builder.tuple2(Term::atom(atoms::OK), exported))
 }
 
+// Port of erts/emulator/beam/erl_bif_re.c (calc_checksum), OTP-29.1.1: zlib's `crc32`.
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for b in bytes {
-        crc ^= u32::from(*b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    !crc
+    bytes.chunks(u32::MAX as usize).fold(0, |crc, chunk| {
+        // SAFETY: `chunk` is a live slice of at most `uInt::MAX` bytes; zlib only reads it.
+        let crc =
+            unsafe { arinsal_zlib_sys::crc32(crc.into(), chunk.as_ptr(), chunk.len() as u32) };
+        crc as u32
+    })
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:842-848 (re_version_0), OTP-29.1.1.
