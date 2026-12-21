@@ -16,5 +16,7 @@ Reference documentation for Arinsal, for users and contributors.
   - [In-place map updates](runtime/maps-in-place-update.md)
   - [The empty map literal](runtime/empty-map-literal.md)
   - [Tier-2 JIT](runtime/tier2-jit.md)
+  - [Flat copy-out for ETS rows](runtime/ets-flat-copy.md)
+  - [Inet port protocol](runtime/inet-port-protocol.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

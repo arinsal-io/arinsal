@@ -55,15 +55,14 @@ all-immediate ETS rows decrease.
 
 ## Measured effect
 
-Measured on x86-64 (AMD Ryzen 7 9700X, `+S 1:1` pinned for `libbench`, `+S 8 +sbt db` for
-`parity.erl` A/B; combined with the ordered-set key-class hoisting and `db_get` direct `Term`
-return changes):
+x86-64 (AMD Ryzen 7 9700X), library benchmark (`docs/benchmarks/results.md`, one scheduler, 1000-row tables,
+random keys), instructions per call. The flat copy ships together with two other ETS changes from the same
+release: the ordered_set key class is decided once per lookup, and hash lookups build their result from the
+matched row range in one allocation.
 
-| Benchmark | ERTS 29.1.1 | Main | Patch | Patch / Main |
-|---|---:|---:|---:|---:|
-| `libbench ets_lookup_set_1000` (p50 ns / instr) | 20.76 ns / 439.4 | 18.26 ns / 384.8 | 17.23 ns / 314.2 | 0.944x ns / 0.817x instr |
-| `libbench ets_lookup_oset_1000` (p50 ns / instr) | 40.97 ns / 545.6 | 41.45 ns / 537.2 | 40.03 ns / 377.6 | 0.966x ns / 0.703x instr |
-| `parity ets_lookup_set` (median ns / instr) | 19.9 ns / 508.5 | 16.7 ns / 428.2 | 14.3 ns / 337.0 | 0.853x ns / 0.787x instr |
-| `parity ets_lookup_oset` (median ns / instr) | 24.9 ns / 618.9 | 23.2 ns / 582.9 | 15.7 ns / 403.3 | 0.677x ns / 0.692x instr |
-| `parity ets_lookup_named` (median ns / instr) | 19.5 ns / 511.4 | 16.6 ns / 436.9 | 14.0 ns / 345.6 | 0.843x ns / 0.791x instr |
-| `parity ets_insert_set` (median ns / instr) | 23.4 ns / 655.5 | 19.5 ns / 554.3 | 16.8 ns / 414.2 | 0.858x ns / 0.747x instr |
+| Call | OTP 29.1.1 | Arinsal before | Arinsal now |
+|---|---:|---:|---:|
+| `ets:lookup/2`, set | 436 | 385 | 321 |
+| `ets:lookup/2`, ordered_set | 549 | 534 | 371 |
+| `ets:insert/2`, set | 555 | 513 | 424 |
+| `ets:insert/2`, ordered_set | 737 | 785 | 683 |

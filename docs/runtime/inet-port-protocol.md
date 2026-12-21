@@ -36,14 +36,18 @@ Arinsal preserves that call sequence. `drv/port_task/raw.rs:OutputvBuf` can stor
 
 ## Measured gains
 
-The production A/B run measured 9,368.8 user instructions per passive `gen_tcp_send_recv` pair, down from 20,022.6 for the service's main binary and 18,804.9 for OTP. The median time dropped from 5,483.90 ns to 4,487.70 ns, with a patch range of 4,310.40–4,813.30 ns.
+A loopback `gen_tcp:send/2` + `gen_tcp:recv/2` pair of 64 bytes costs 9,369 user instructions, down from 20,023 before these changes and 18,805 on OTP 29.1.1. Its median time dropped from 5,484 ns to 4,488 ns.
 
-Three rotated runs of 160,000 loopback pairs used 64-byte payloads and one normal scheduler. Each cell gives median user and kernel instructions per pair after subtracting the empty loop. The comparison build used main at `51cd4d170`.
+Three rotated runs of 160,000 loopback pairs used 64-byte payloads and one normal scheduler. Each cell gives median user and kernel instructions per pair after subtracting the empty loop.
 
-| Receive mode | OTP 29.1.1 user / kernel | Main user / kernel | Arinsal with these changes user / kernel |
+| Receive mode | OTP 29.1.1 user / kernel | Before user / kernel | Arinsal with these changes user / kernel |
 |---|---:|---:|---:|
 | Passive | 18,605.30 / 42,819.40 | 19,208.60 / 42,763.46 | 9,447.69 / 42,611.87 |
 | Active once | 18,327.93 / 68,420.56 | 18,938.91 / 68,739.07 | 13,415.58 / 68,279.87 |
 | Active true | 18,817.36 / 47,027.63 | 19,147.06 / 47,182.24 | 12,506.15 / 47,148.85 |
 
-The prototype's isolated passive-pair comparisons attributed approximately 5,827 user instructions to private queue delivery, 2,334 to inline caller references, 197 to pooled monitors and paired release, and 1,520 to call buffers. These measurements came from separate runs of each mechanism. Their effects overlap.
+Measured one at a time on the passive pair, the mechanisms save about 5,800 user instructions (private queue
+delivery), 2,300 (inline caller references), 1,500 (call buffers) and 200 (pooled monitors). Their effects overlap.
+
+On Supavisor (PostgreSQL pooler, 64 clients, transaction mode) total instructions per transaction fell from
+249.7k to 241.0k (OTP 29.1.1: 248.3k).
