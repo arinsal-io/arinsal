@@ -153,6 +153,7 @@ pub(crate) struct SmallWriteVec {
     ev: MaybeUninit<ErlIOVec>,
     iov: [MaybeUninit<SysIOVec>; SMALL_WRITE_VEC],
     binv: [MaybeUninit<*mut ErlDrvBinary>; SMALL_WRITE_VEC],
+    bytes: [MaybeUninit<u8>; 128],
 }
 
 impl SmallWriteVec {
@@ -162,6 +163,7 @@ impl SmallWriteVec {
             ev: MaybeUninit::uninit(),
             iov: [const { MaybeUninit::uninit() }; SMALL_WRITE_VEC],
             binv: [const { MaybeUninit::uninit() }; SMALL_WRITE_VEC],
+            bytes: [const { MaybeUninit::uninit() }; 128],
         }
     }
 }
@@ -173,19 +175,52 @@ impl SmallWriteVec {
 pub(crate) struct OutputvBuf<'a> {
     evp: NonNull<ErlIOVec>,
     default: NonNull<ErlIOVec>,
-    iov_offset: usize,
-    binv_offset: usize,
-    layout: Layout,
+    extra: Option<(Layout, usize, usize)>,
     cbin: *mut ErlDrvBinary,
+    stack_copy: bool,
     small: PhantomData<&'a mut SmallWriteVec>,
 }
 
 impl<'a> OutputvBuf<'a> {
     /// Scan `data` once (`erts_ioq_iodata_vec_len`), decide packing, allocate one `cbin` if
     /// needed, and fill the vector (`erts_ioq_iodata_to_vec`) into `small` or a `TMP` block.
-    pub(crate) fn build(data: Term, small: &'a mut SmallWriteVec) -> Option<Self> {
+    pub(crate) fn build(data: Term, small: &'a mut SmallWriteVec, tcp: bool) -> Option<Self> {
         let len = erts_ioq_iodata_vec_len(data, ERL_SMALL_IO_BIN_LIMIT)?;
-        let (layout, iov_offset, binv_offset) = iovec_extra_layout(len.vsize + 1);
+        if tcp
+            && len.vsize == 1
+            && len.csize == len.total_size
+            && (1..=small.bytes.len()).contains(&len.csize)
+        {
+            let bytes = small.bytes.as_mut_ptr().cast::<u8>();
+            // SAFETY: the length pass measured an entirely copied, nonempty iolist.
+            let IolistToBuf::Ok(size) = (unsafe { erts_iolist_to_buf_raw(data, bytes, len.csize) })
+            else {
+                unreachable!("the iovec length pass validated the iodata");
+            };
+            debug_assert_eq!(size, len.csize);
+            small.iov[0].write(SysIOVec::EMPTY);
+            small.iov[1].write(SysIOVec {
+                iov_base: bytes.cast(),
+                iov_len: size,
+            });
+            small.binv[0].write(ptr::null_mut());
+            small.binv[1].write(ptr::null_mut());
+            let evp = NonNull::from(small.ev.write(ErlIOVec {
+                vsize: 2,
+                size,
+                iov: small.iov.as_mut_ptr().cast(),
+                binv: small.binv.as_mut_ptr().cast(),
+            }));
+            return Some(Self {
+                evp,
+                default: evp,
+                extra: None,
+                cbin: ptr::null_mut(),
+                stack_copy: true,
+                small: PhantomData,
+            });
+        }
+        let extra = (len.vsize >= SMALL_WRITE_VEC).then(|| iovec_extra_layout(len.vsize + 1));
         let default = NonNull::from(&mut small.ev).cast();
         let (evp, ivp, bvp) = if len.vsize < SMALL_WRITE_VEC {
             (
@@ -194,6 +229,7 @@ impl<'a> OutputvBuf<'a> {
                 small.binv.as_mut_ptr().cast::<*mut ErlDrvBinary>(),
             )
         } else {
+            let (layout, iov_offset, binv_offset) = extra.expect("large vector layout");
             let block = erts_alloc_fnf(ErtsAlcType::TMP, layout.size())
                 .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, layout.size()));
             let base = block.as_ptr();
@@ -212,10 +248,9 @@ impl<'a> OutputvBuf<'a> {
         let vector = Self {
             evp,
             default,
-            iov_offset,
-            binv_offset,
-            layout,
+            extra,
             cbin,
+            stack_copy: false,
             small: PhantomData,
         };
         // SAFETY: the selected storage has one reserved head, followed by at least len.vsize
@@ -251,6 +286,24 @@ impl<'a> OutputvBuf<'a> {
         unsafe { self.evp.as_mut() }
     }
 
+    /// Preserve the reference-counted segment for port tracing and scheduled output.
+    pub(crate) fn own_stack_copy(&mut self) {
+        if self.stack_copy {
+            let ev = self.ev_mut();
+            let cbin = alloc_cbin(ev.size);
+            let bytes = binary::bytes_ptr(cbin);
+            // SAFETY: the stack variant initialized slot 1 with ev.size bytes and the new
+            // driver binary owns a disjoint allocation of that length.
+            unsafe {
+                ptr::copy_nonoverlapping((*ev.iov.add(1)).iov_base.cast::<u8>(), bytes, ev.size);
+                (*ev.iov.add(1)).iov_base = bytes.cast();
+                ev.binv.add(1).write(cbin);
+            }
+            self.cbin = cbin;
+            self.stack_copy = false;
+        }
+    }
+
     /// Retain all binaries in `binv[1..]` and move the vector into a newly allocated
     /// `ErtsPortTask` with inline extra tail (`erts_port_task_alloc_p2p_sig_data_extra`).
     // Port of erts/emulator/beam/io.c:1928-1993, OTP-29.1.1.
@@ -260,6 +313,7 @@ impl<'a> OutputvBuf<'a> {
         callback: SigCallback,
         flags: u32,
     ) -> TaskPtr {
+        self.own_stack_copy();
         // SAFETY: evp and its vsize initialized entries stay live in self until copied.
         unsafe {
             let ev = self.evp.as_ref();
@@ -270,13 +324,15 @@ impl<'a> OutputvBuf<'a> {
                     binary::inc_refc(bin);
                 }
             }
-            let (block, extra) = port_task_alloc_p2p_sig_data_extra(self.layout);
+            let (layout, iov_offset, binv_offset) =
+                self.extra.unwrap_or_else(|| iovec_extra_layout(vsize));
+            let (block, extra) = port_task_alloc_p2p_sig_data_extra(layout);
             let new_evp = extra.cast::<ErlIOVec>();
             let extra = extra.as_ptr();
-            let ivp = extra.add(self.iov_offset).cast::<SysIOVec>();
-            let bvp = extra.add(self.binv_offset).cast::<*mut ErlDrvBinary>();
+            let ivp = extra.add(iov_offset).cast::<SysIOVec>();
+            let bvp = extra.add(binv_offset).cast::<*mut ErlDrvBinary>();
             if self.evp != self.default {
-                ptr::copy_nonoverlapping(self.evp.as_ptr().cast::<u8>(), extra, self.layout.size());
+                ptr::copy_nonoverlapping(self.evp.as_ptr().cast::<u8>(), extra, layout.size());
             } else {
                 ptr::copy_nonoverlapping(self.evp.as_ptr(), new_evp.as_ptr(), 1);
                 ptr::copy_nonoverlapping(ev.iov, ivp, vsize);

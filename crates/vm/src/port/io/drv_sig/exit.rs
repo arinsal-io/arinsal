@@ -491,9 +491,7 @@ pub(crate) fn demonitor(
 ) {
     match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, true, "demonitor") {
         Ok(imm) => {
-            let _ = handle
-                .lt_monitors()
-                .with(handle, |monitors| monitors.remove_target_of(&origin));
+            port_demonitor(handle, origin);
             imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_DEMONITOR);
             return;
@@ -514,6 +512,16 @@ pub(crate) fn demonitor(
     );
 }
 
+// Port of erts/emulator/beam/io.c:2825 (port_demonitor), OTP-29.1.1.
+fn port_demonitor(port: Port, origin: crate::proc_create::ProcessMonitor) {
+    let target = port
+        .lt_monitors()
+        .with(port, |monitors| monitors.remove_target_of(&origin));
+    if let Some(target) = target {
+        crate::proc_create::ProcessMonitor::release_both(origin, target);
+    }
+}
+
 // Port of erts/emulator/beam/io.c (port_sig_demonitor), OTP-29.1.1.
 pub(super) fn port_sig_demonitor(
     port: Option<Port>,
@@ -526,10 +534,7 @@ pub(super) fn port_sig_demonitor(
     };
     let origin = origin.take().expect("unconsumed demonitor operation");
     if op == SigOp::Exec {
-        let port = port.expect("executing demonitor signal has a port");
-        let _ = port
-            .lt_monitors()
-            .with(port, |monitors| monitors.remove_target_of(&origin));
+        port_demonitor(port.expect("executing demonitor signal has a port"), origin);
     }
     REDS_DEMONITOR
 }

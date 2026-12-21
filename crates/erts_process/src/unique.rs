@@ -24,6 +24,13 @@ const VALUE_BITS: u32 = 48;
 const VALUE_MASK: u64 = (1 << VALUE_BITS) - 1;
 const MIN_SMALL: i128 = -(1_i128 << 59);
 
+/// Whether these numbers need neither PID words nor a saved magic binary.
+// Port of erts/emulator/beam/erl_bif_unique.h:152 (erts_is_ordinary_ref_numbers), OTP-29.1.1.
+#[inline]
+pub fn erts_is_ordinary_ref_numbers(numbers: &[u32; 3]) -> bool {
+    numbers[1] & (REF1_MAGIC_MARKER_BIT | REF1_PID_MARKER_BIT) == 0
+}
+
 /// The `thr_id`, `unique` and `ref` fields of a scheduler's `SchedRefUnique`.
 ///
 /// They are fields of the scheduler's data (`ErtsSchedulerData`), which code without an

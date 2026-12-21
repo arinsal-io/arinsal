@@ -10,6 +10,7 @@ use crate::drv::{ErlDrvMonitor, mem, termspec};
 use arinsal_erts_process::MsaccState;
 use arinsal_erts_process::msacc::{erts_msacc_push_state, erts_msacc_set_state};
 use arinsal_term::raw::{ERTS_REF_THING_SIZE, erts_make_ref_in_buffer};
+pub(crate) use drv_term::{driver_deliver_inet_message, driver_deliver_inet_term};
 use std::mem::MaybeUninit;
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_execute), OTP-29.1.1.

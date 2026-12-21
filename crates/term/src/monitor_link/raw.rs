@@ -12,14 +12,26 @@ use super::{
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::Term;
 use arinsal_term::message::{HeapFragmentTerm, InlineHeapAlloc, InlineHeapOwners, sigtag};
-use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, InitOnceStatic};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+
+static PORT_MONITOR_POOL: InitOnceStatic<arinsal_alloc::sspa::SspaPool> = InitOnceStatic::new();
+
+/// Initialize the scheduler-preferred port monitor pool before schedulers start.
+pub fn init_port_monitor_pool(schedulers: usize) {
+    let bytes = arinsal_alloc::typed::MONITOR_SIZE;
+    PORT_MONITOR_POOL.init(
+        arinsal_alloc::sspa::SspaPool::new(bytes, 64, schedulers).unwrap_or_else(|| {
+            arinsal_alloc::typed::erts_alloc_enomem(ErtsAlcType::PRE_ALLOC_DATA, bytes)
+        }),
+    );
+}
 
 macro_rules! init_field {
     ($base:expr, $field:ident, $value:expr) => {{
@@ -794,9 +806,18 @@ pub(super) fn create_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
             if name == Term::NIL =>
         {
             let (mdp, hp, tag_flag) = if tag == Term::NON_VALUE {
-                let mdhp = alloc(ErtsAlcType::MONITOR, size_of::<MonitorDataHeap<I, O, S>>())
-                    .cast::<MonitorDataHeap<I, O, S>>()
-                    .as_ptr();
+                let bytes = size_of::<MonitorDataHeap<I, O, S>>();
+                let block = if kind == node_type::MONITOR_PORT
+                    && let Some(index) =
+                        arinsal_erts_process::erts_get_scheduler_id().checked_sub(1)
+                    && let Some(block) = PORT_MONITOR_POOL.get().alloc(index)
+                {
+                    debug_assert_eq!(bytes, arinsal_alloc::typed::MONITOR_SIZE);
+                    block
+                } else {
+                    alloc(ErtsAlcType::MONITOR, bytes)
+                };
+                let mdhp = block.cast::<MonitorDataHeap<I, O, S>>().as_ptr();
                 // SAFETY: MONITOR includes the inline reference heap.
                 (mdhp.cast(), unsafe { &raw mut (*mdhp).ref_heap }, 0u32)
             } else {
@@ -1113,6 +1134,15 @@ unsafe fn destroy_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
     data: NonNull<MonitorData<I, O, S>>,
 ) {
     let flags = super::node_flags(data.cast());
+    if flags & (node_flag::TYPE_MASK | node_flag::EXTENDED | node_flag::TAG)
+        == node_type::MONITOR_PORT
+        && PORT_MONITOR_POOL.get().free(
+            arinsal_erts_process::erts_get_scheduler_id() as isize - 1,
+            data.cast(),
+        )
+    {
+        return;
+    }
     let allocation_type = match flags & node_flag::TYPE_MASK {
         node_type::MONITOR_ALIAS => ErtsAlcType::ALIAS,
         node_type::MONITOR_SUSPEND => ErtsAlcType::MONITOR_SUSPEND,

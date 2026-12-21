@@ -9,6 +9,7 @@ use arinsal_drv::erl_io_queue::{IolistToBuf, erts_iolist_size, erts_iolist_to_bu
 use arinsal_term::Term;
 use arinsal_term::raw::{bitstring_br_val, erts_pin_bitstring};
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 /// The bytes the driver's `control` callback gets (`char *basep`, `ErlDrvSizeT size`) and what
@@ -34,7 +35,11 @@ impl<'t> ControlData<'t> {
     /// any other iodata flattened into a `TMP` block (an immediate call is tried, first with
     /// 8 KB) or into its final `DRV_CTRL_DATA` block. `None` is `ERTS_PORT_OP_BADARG`.
     // Port of erts/emulator/beam/io.c:4294-4358 (erts_port_control), OTP-29.1.1.
-    pub(crate) fn get(data: &'t Term, try_call: bool) -> Option<Self> {
+    pub(crate) fn get(
+        data: &'t Term,
+        try_call: bool,
+        small: &'t mut [MaybeUninit<u8>; 64],
+    ) -> Option<Self> {
         let data = *data;
         if data.is_bitstring() {
             let pinned = erts_pin_bitstring(data);
@@ -62,6 +67,22 @@ impl<'t> ControlData<'t> {
             let (basep, r) = alloc_iolist_to_buf(ErtsAlcType::DRV_CTRL_DATA, data, size);
             debug_assert!(matches!(r, IolistToBuf::Ok(n) if n == size));
             return Some(Self::block(ErtsAlcType::DRV_CTRL_DATA, basep, size));
+        }
+        let basep = small.as_mut_ptr().cast();
+        // SAFETY: small supplies 64 writable bytes for the bounded iolist traversal.
+        match unsafe { erts_iolist_to_buf_raw(data, basep, small.len()) } {
+            IolistToBuf::Ok(size) => {
+                return Some(Self {
+                    basep,
+                    size,
+                    allocation_type: None,
+                    binp: None,
+                    binp_refc: None,
+                    _term: PhantomData,
+                });
+            }
+            IolistToBuf::TypeError => return None,
+            IolistToBuf::Overflow => {}
         }
         // "Try with an 8KB buffer first (will often be enough I guess)."
         let (basep, r) = alloc_iolist_to_buf(ErtsAlcType::TMP, data, TRY_CALL_BUF_SIZE);

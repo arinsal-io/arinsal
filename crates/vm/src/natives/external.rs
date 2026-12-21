@@ -16,6 +16,7 @@ use crate::natives::bif::{
 use crate::natives::erl_iolist::gc_enable;
 use crate::natives::external_dec::{B2tContext, B2tState};
 use arinsal_beamasm::ProcessHeader;
+use arinsal_erts_process::unique::erts_is_ordinary_ref_numbers;
 use arinsal_external::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
 use arinsal_external::{
     EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbContextStorage, TtbStep,
@@ -145,6 +146,17 @@ pub(crate) extern "C" fn term_to_binary_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
+    if p.heap().abi.fcalls > 0
+        && let Ok(option) = arinsal_term::raw::Cons::try_from(opts)
+        && option.head() == Term::atom(atoms::LOCAL)
+        && option.tail() == Term::NIL
+        && let Some(numbers) = term.local_ref_numbers()
+        && erts_is_ordinary_ref_numbers(&numbers)
+    {
+        let value = TermBuilder::new(p.heap_mut()).binary(&encode_local_ref(numbers));
+        bump_reds(p, 1);
+        return value;
+    }
     let mut uninit = std::mem::MaybeUninit::uninit();
     let storage = match TtbContextStorage::initialize(&mut uninit, Some(opts), false) {
         Ok(storage) => storage,
@@ -173,6 +185,41 @@ pub(crate) extern "C" fn term_to_binary_2(
             bif_trap_export(p, term_to_binary_trap_export(), &[state])
         }
     }
+}
+
+/// Length of VERSION_MAGIC, LOCAL_EXT and a three-word NEWER_REFERENCE_EXT.
+pub(crate) const LOCAL_REF_ETF_LEN: usize = 26;
+const LOCAL_REF_ETF_PREFIX: [u8; 8] = [90, 0, 3, 106, 0, 0, 0, 0];
+
+// Fixed-format specialization of external.c:enc_term_int for an ordinary local reference.
+fn encode_local_ref(numbers: [u32; 3]) -> [u8; LOCAL_REF_ETF_LEN] {
+    let mut bytes = [0; LOCAL_REF_ETF_LEN];
+    bytes[..2].copy_from_slice(&[131, 121]);
+    bytes[6..14].copy_from_slice(&LOCAL_REF_ETF_PREFIX);
+    for (out, number) in bytes[14..].as_chunks_mut::<4>().0.iter_mut().zip(numbers) {
+        *out = number.to_be_bytes();
+    }
+    let hash = arinsal_external::local_term_hash(&bytes[6..]);
+    bytes[2..6].copy_from_slice(&hash.to_be_bytes());
+    bytes
+}
+
+/// Read the ordinary reference form of a caller tag using external.c's LOCAL_EXT validation.
+pub(crate) fn decode_local_ref(bytes: &[u8]) -> Option<[u32; 3]> {
+    let bytes: &[u8; LOCAL_REF_ETF_LEN] = bytes.try_into().ok()?;
+    if bytes[..2] != [131, 121] || bytes[6..14] != LOCAL_REF_ETF_PREFIX {
+        return None;
+    }
+    let numbers = [
+        u32::from_be_bytes(bytes[14..18].try_into().unwrap()),
+        u32::from_be_bytes(bytes[18..22].try_into().unwrap()),
+        u32::from_be_bytes(bytes[22..26].try_into().unwrap()),
+    ];
+    // The regular decoder handles creator PIDs and saved magic binaries.
+    if numbers[0] >= 1 << 18 || !erts_is_ordinary_ref_numbers(&numbers) {
+        return None;
+    }
+    (bytes[2..6] == arinsal_external::local_term_hash(&bytes[6..]).to_be_bytes()).then_some(numbers)
 }
 
 /// `erlang:term_to_iovec/1`.

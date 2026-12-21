@@ -130,6 +130,7 @@ pub(crate) fn erts_port_task_dec_outstanding_io_tasks() {
 pub(crate) fn erts_port_task_init(no_schedulers: usize) {
     raw::init_port_task_alloc(no_schedulers + crate::drv::check_io::erts_no_poll_threads() + 1);
     raw::init_busy_caller_table_alloc(no_schedulers);
+    arinsal_term::monitor_link::init_port_monitor_pool(no_schedulers);
 }
 
 /// `erts_port_task_tmp_handle_detach`: the caller still delays thread progress since it

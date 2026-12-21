@@ -179,6 +179,56 @@ pub(super) fn erts_try_alloc_message_on_heap<'p>(
     super::in_message_fragment(sz, psp.intersects(psflg::OFF_HEAP_MSGQ))
 }
 
+// Fuse erl_message.c:erts_queue_message with the empty-middle-queue case of
+// erl_proc_sig_queue.c:erts_proc_sig_fetch__ for an immediate inet caller.
+pub(crate) fn deliver_immediate_inet(
+    receiver: &ProcRef,
+    from: Term,
+    words: usize,
+    build: impl FnOnce(&mut HeapFactory) -> Option<Term>,
+) -> Option<i32> {
+    let main = receiver.try_lock_main()?;
+    let _msgq = receiver.try_lock_msgq()?;
+    let state = receiver.proc_state().read_nob();
+    if state.intersects(psflg::EXITING | psflg::OFF_HEAP_MSGQ | psflg::SIG_IN_Q | psflg::SIG_Q)
+        || receiver.has_buffers()
+        || !receiver.sig_qs_cont_is_empty(&main)
+        || crate::trace::is_c_p_traced_fl(receiver, crate::trace::RECEIVE)
+    {
+        return None;
+    }
+
+    let c_p = receiver.ptr().task_ptr();
+    // SAFETY: MAIN covers the heap. This scheduler is executing the receiver's
+    // driver callback with MAIN temporarily released by the immediate call.
+    let heap = unsafe { &(*c_p).heap };
+    // Queue-length events belong to the normal fetch, after driver schedule-out tracing.
+    if heap.abi.sig_qs.flags & crate::receive::FS_MON_MSGQ_LEN_HIGH != 0
+        || !erts_try_alloc_message_on_heap_fields(heap, state, words)
+    {
+        return None;
+    }
+    let mut locks = crate::ERTS_PROC_LOCK_MAIN;
+    let Some((mut msg, term, hp)) =
+        super::Message::erts_factory_message_create(Some(receiver), &mut locks, words, build)
+    else {
+        return Some(-1);
+    };
+    let fields = msg.message_words_mut();
+    fields.term = term;
+    fields.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+    msg.set_from(from);
+    drop(hp);
+    // SAFETY: MAIN covers the private queue and MSGQ prevents a sender from
+    // inserting an earlier signal while the node is linked.
+    unsafe {
+        let queue = &mut (*c_p).heap.abi.sig_qs;
+        queue.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK;
+        crate::erl_proc_sig_queue::queues::MessageQueueList::new(queue).push_back(msg);
+    }
+    Some(1)
+}
+
 impl super::Message {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (is_alive_response), OTP-29.1.1.
     pub(crate) fn is_alive_reply(node: &mut MessageNode, alive: bool) -> Pid {

@@ -7,6 +7,7 @@ mod gen_tcp_echo_compat;
 mod gen_tcp_misc_compat;
 mod gen_tcp_socket_compat;
 mod gen_udp_compat;
+mod inet_cheap_protocol;
 mod inet_driver_vm_isolation;
 mod inet_full;
 mod inet_output;

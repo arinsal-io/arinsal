@@ -111,17 +111,71 @@ pub(crate) fn deliver_term_check_port(
 // Port of erts/emulator/beam/io.c:5658 (driver_deliver_term), OTP-29.1.1.
 pub(crate) fn driver_deliver_term(prt: Option<Port>, to: usize, data: &[usize]) -> c_int {
     let esdp = crate::erl_process::sched_data_key::erts_get_scheduler_data_ref();
+    deliver_term(prt, termspec::pid(to), data, esdp, None)
+}
+
+/// Deliver an inet driver term using the caller's private mailbox when eligible.
+pub(crate) fn driver_deliver_inet_term(
+    prt: Option<Port>,
+    to: Option<crate::Pid>,
+    data: &[usize],
+) -> c_int {
+    let esdp = crate::erl_process::sched_data_key::erts_get_scheduler_data_ref();
+    let immediate = immediate_inet_receiver(esdp, prt, to);
+    deliver_term(prt, to, data, esdp, immediate)
+}
+
+fn deliver_term(
+    prt: Option<Port>,
+    to: Option<crate::Pid>,
+    data: &[usize],
+    esdp: Option<&crate::ErtsSchedulerData>,
+    immediate: Option<crate::ProcPtr>,
+) -> c_int {
     let mut b2t = B2tStates::new();
     // The term is checked before the port and the process.
     let Some(need) = check(data, &mut b2t) else {
         return -1;
     };
+    driver_deliver_message(prt, to, need, esdp, immediate, |heap| {
+        raw::build(data, &mut b2t, heap, esdp)
+    })
+}
+
+/// Deliver a reply whose caller tag is already a validated local reference.
+pub(crate) fn driver_deliver_inet_message(
+    prt: Option<Port>,
+    to: crate::Pid,
+    need: usize,
+    build: impl FnMut(&mut HeapFactory) -> Option<Term>,
+) -> c_int {
+    let esdp = crate::erl_process::sched_data_key::erts_get_scheduler_data_ref();
+    let immediate = immediate_inet_receiver(esdp, prt, Some(to));
+    driver_deliver_message(prt, Some(to), need, esdp, immediate, build)
+}
+
+fn driver_deliver_message(
+    prt: Option<Port>,
+    to: Option<crate::Pid>,
+    need: usize,
+    esdp: Option<&crate::ErtsSchedulerData>,
+    immediate: Option<crate::ProcPtr>,
+    mut build: impl FnMut(&mut HeapFactory) -> Option<Term>,
+) -> c_int {
+    let trace_send =
+        prt.is_some_and(|prt| crate::trace::is_port_handle_traced_fl(&prt, crate::trace::SEND));
+    let from = prt.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), |prt| prt.id());
+    if !trace_send
+        && let Some(receiver) = immediate
+        && let Some(result) =
+            crate::erl_message::deliver_immediate_inet(&receiver, from, need, &mut build)
+    {
+        return result;
+    }
+
     // `scheduler = erts_get_scheduler_id() != 0`, from the `esdp` read above.
     let scheduler = esdp.is_some_and(|esdp| !esdp.sched_type.is_dirty());
     let mut refc = None;
-    let trace_send =
-        prt.is_some_and(|prt| crate::trace::is_port_handle_traced_fl(&prt, crate::trace::SEND));
-    let to = termspec::pid(to);
     let Some(rp) = to.and_then(|to| super::erts_port_receiver(scheduler, to, &mut refc)) else {
         if let Some(prt) = prt
             && let Some(to) = to
@@ -132,7 +186,7 @@ pub(crate) fn driver_deliver_term(prt: Option<Port>, to: usize, data: &[usize]) 
             let atype = arinsal_alloc::typed::ErtsAlcType::DRIVER;
             let mut block = arinsal_alloc::typed::AllocBlock::new(atype, need);
             let mut factory = HeapFactory::tmp_init(block.as_mut_ptr(), need, atype);
-            let Some(term) = raw::build(data, &mut b2t, &mut factory, esdp) else {
+            let Some(term) = build(&mut factory) else {
                 factory.erts_factory_undo();
                 return -1;
             };
@@ -151,7 +205,7 @@ pub(crate) fn driver_deliver_term(prt: Option<Port>, to: usize, data: &[usize]) 
         (!trace_send).then_some(receiver),
         &mut rp_locks,
         need,
-        |factory| raw::build(data, &mut b2t, factory, esdp),
+        build,
     ) else {
         return -1;
     };
@@ -161,10 +215,22 @@ pub(crate) fn driver_deliver_term(prt: Option<Port>, to: usize, data: &[usize]) 
     {
         super::trace_port_send(prt, to, mess, true);
     }
-    let from = prt.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), |prt| prt.id());
     crate::erts_queue_message(receiver, rp_locks, mp, mess, from, None);
     drop(hp);
     1
+}
+
+fn immediate_inet_receiver(
+    esdp: Option<&crate::ErtsSchedulerData>,
+    port: Option<Port>,
+    to: Option<crate::Pid>,
+) -> Option<crate::ProcPtr> {
+    let (esdp, port, to) = (esdp?, port?, to?);
+    if esdp.current_port.get() != port.as_ptr().cast_const() {
+        return None;
+    }
+    let receiver = esdp.current_process()?;
+    (receiver.self_pid() == Some(to)).then_some(receiver)
 }
 
 /// The check pass of driver_deliver_term: the heap words the term needs. `None` is

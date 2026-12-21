@@ -2560,9 +2560,7 @@ pub(crate) fn init_caller<'a>(
     desc.caller = caller.into();
     let n = usize::from(u16::from_be_bytes(buf.get(..2)?.try_into().unwrap()));
     let tag = buf[2..].get(..n)?;
-    desc.caller_ref = CallerRef::alloc(n);
-    crate::drv::mem::slice_mut::<MaybeUninit<u8>>(desc.caller_ref.tag_buf.cast(), n)
-        .write_copy_of_slice(tag);
+    desc.caller_ref = CallerRef::from_bytes(tag);
     Some(&buf[2 + n..])
 }
 
@@ -2586,8 +2584,18 @@ fn init_caller_iov(desc: &mut InetDescriptor, caller: Option<Pid>, ev: &mut ErlI
     if ev.size < n {
         return false;
     }
-    desc.caller_ref = CallerRef::alloc(n);
-    raw::iov_memmove(ev.iov, desc.caller_ref.tag_buf, n);
+    if n == crate::natives::external::LOCAL_REF_ETF_LEN {
+        let mut bytes = [0; crate::natives::external::LOCAL_REF_ETF_LEN];
+        raw::iov_memmove(ev.iov, bytes.as_mut_ptr(), n);
+        desc.caller_ref = CallerRef::from_bytes(&bytes);
+    } else {
+        let tag_buf = CallerRef::alloc(n);
+        raw::iov_memmove(ev.iov, tag_buf, n);
+        desc.caller_ref = CallerRef::External {
+            tag_len: n as u16,
+            tag_buf,
+        };
+    }
     ev.size -= n;
     true
 }
@@ -2737,16 +2745,6 @@ impl<'a, const N: usize> Spec<'a, N> {
             buf.len(),
         ])
     }
-
-    /// The `ERL_DRV_TUPLE` size word of the last entry (`spec[i - 1]`).
-    fn last_word(&self) -> usize {
-        self.as_slice()[self.i - 1]
-    }
-
-    /// Drop the last `n` words (`i - n`).
-    fn unload(&mut self, n: usize) {
-        self.i -= n;
-    }
 }
 
 /// `erl_drv_output_term(desc->dport, spec, i)`: the term to the port owner.
@@ -2754,8 +2752,7 @@ impl<'a, const N: usize> Spec<'a, N> {
 pub(crate) fn erl_drv_output_term<const N: usize>(port: Port, spec: &Spec<'_, N>) -> i32 {
     match crate::port::io::deliver_term_check_port(port.id(), true) {
         Ok((prt, connected)) => {
-            let to = connected.map_or(0, |pid| pid.word() as usize);
-            crate::port::io::driver_deliver_term(prt, to, spec.as_slice())
+            crate::port::io::driver_deliver_inet_term(prt, connected, spec.as_slice())
         }
         Err(res) => res,
     }
@@ -2765,38 +2762,53 @@ pub(crate) fn erl_drv_output_term<const N: usize>(port: Port, spec: &Spec<'_, N>
 // Port of erts/emulator/beam/io.c:6283 (erl_drv_send_term), OTP-29.1.1.
 pub(crate) fn erl_drv_send_term<const N: usize>(port: Port, to: Pid, spec: &Spec<'_, N>) -> i32 {
     match crate::port::io::deliver_term_check_port(port.id(), false) {
-        Ok((prt, _)) => {
-            crate::port::io::driver_deliver_term(prt, to.word() as usize, spec.as_slice())
-        }
+        Ok((prt, _)) => crate::port::io::driver_deliver_inet_term(prt, Some(to), spec.as_slice()),
         Err(res) => res,
     }
 }
 
-/// `CallerRef.tag_buf`: the external format of the caller tag `prim_inet` puts before the
-/// command data (`init_caller`).
-#[repr(C)]
+/// Caller tag from the command header. Ordinary local references can live in the
+/// descriptor after validation, including across a busy write or timer callback.
 #[derive(Default)]
-struct CallerRef {
-    tag_len: usize,
-    tag_buf: *mut u8,
+enum CallerRef {
+    #[default]
+    None,
+    External {
+        tag_len: u16,
+        tag_buf: *mut u8,
+    },
+    Local([u32; 3]),
 }
 
 impl CallerRef {
     // Port of erts/emulator/drivers/common/inet_drv.c (init_caller), OTP-29.1.1.
-    fn alloc(tag_len: usize) -> Self {
+    fn alloc(tag_len: usize) -> *mut u8 {
         let tag_buf = crate::drv::binary::alloc(tag_len).cast::<u8>();
         if tag_buf.is_null() {
             erts_alloc_enomem(ErtsAlcType::DRV, tag_len);
         }
-        Self { tag_len, tag_buf }
+        tag_buf
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if let Some(numbers) = crate::natives::external::decode_local_ref(bytes) {
+            return Self::Local(numbers);
+        }
+        let tag_buf = Self::alloc(bytes.len());
+        crate::drv::mem::slice_mut::<MaybeUninit<u8>>(tag_buf.cast(), bytes.len())
+            .write_copy_of_slice(bytes);
+        Self::External {
+            tag_len: bytes.len() as u16,
+            tag_buf,
+        }
     }
 }
 
 impl Drop for CallerRef {
     // Port of erts/emulator/drivers/common/inet_drv.c (end_caller_ref), OTP-29.1.1.
     fn drop(&mut self) {
-        if !self.tag_buf.is_null() {
-            crate::drv::binary::free(self.tag_buf.cast());
+        if let Self::External { tag_buf, .. } = self {
+            crate::drv::binary::free(tag_buf.cast());
         }
     }
 }
@@ -3017,37 +3029,64 @@ fn demonitor_op(port: Port, op: &InetAsyncOp) {
 /// Append the caller tag, then send to `desc->caller`, which is then forgotten
 /// (`desc->caller = am_undefined; end_caller_ref`). No caller: nothing is sent.
 // Port of erts/emulator/drivers/common/inet_drv.c:2618 (inet_reply_finish), OTP-29.1.1.
-fn inet_reply_finish<const N: usize>(
-    port: Port,
-    desc: &mut InetDescriptor,
-    spec: &mut Spec<'_, N>,
-) -> i32 {
-    let result = if let Some(caller) = Pid::from_term(desc.caller) {
-        if !desc.caller_ref.tag_buf.is_null() {
-            let tuple_size = spec.last_word();
-            spec.unload(2);
-            let tag = crate::drv::mem::slice(desc.caller_ref.tag_buf, desc.caller_ref.tag_len);
-            spec.ext(tag).tuple(tuple_size + 1);
-        }
-        erl_drv_send_term(port, caller, spec)
-    } else {
-        0
-    };
+fn inet_reply_finish(port: Port, desc: &mut InetDescriptor, atom: Term, error: bool) -> i32 {
+    let result = Pid::from_term(desc.caller).map_or(0, |caller| {
+        send_inet_reply(port, desc.dport, caller, &desc.caller_ref, atom, error)
+    });
     desc.caller = AM_UNDEFINED;
     desc.caller_ref = CallerRef::default();
     result
 }
 
+fn send_inet_reply(
+    port: Port,
+    dport: Term,
+    caller: Pid,
+    tag: &CallerRef,
+    atom: Term,
+    error: bool,
+) -> i32 {
+    if let CallerRef::Local(numbers) = *tag {
+        let prt = match crate::port::io::deliver_term_check_port(port.id(), false) {
+            Ok((prt, _)) => prt,
+            Err(result) => return result,
+        };
+        let words = 5 + arinsal_term::raw::ERTS_REF_THING_SIZE + 3 * usize::from(error);
+        let build = |factory: &mut arinsal_term::HeapFactory| {
+            let mut builder = arinsal_term::TermBuilder::new(factory);
+            let reference = builder.local_ref(numbers);
+            let status = if error {
+                builder.tuple2(Term::atom(arinsal_term::atoms::ERROR), atom)
+            } else {
+                atom
+            };
+            Some(builder.tuple4(am().inet_reply, dport, status, reference))
+        };
+        return crate::port::io::driver_deliver_inet_message(prt, caller, words, build);
+    }
+    let mut spec =
+        Spec::<{ 3 * LOAD_ATOM_CNT + LOAD_PORT_CNT + 2 * LOAD_TUPLE_CNT + LOAD_EXT_CNT }>::new();
+    spec.atom(am().inet_reply).port(dport);
+    if error {
+        spec.atom(Term::atom(arinsal_term::atoms::ERROR))
+            .atom(atom)
+            .tuple(2);
+    } else {
+        spec.atom(atom);
+    }
+    if let CallerRef::External { tag_buf, tag_len } = *tag {
+        let bytes = crate::drv::mem::slice(tag_buf, usize::from(tag_len));
+        spec.ext(bytes).tuple(4);
+    } else {
+        spec.tuple(3);
+    }
+    erl_drv_send_term(port, caller, &spec)
+}
+
 /// `{inet_reply, S, Atom, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2668 (inet_reply_am), OTP-29.1.1.
 fn inet_reply_am(port: Port, desc: &mut InetDescriptor, atom: Term) -> i32 {
-    let mut spec =
-        Spec::<{ 2 * LOAD_ATOM_CNT + LOAD_PORT_CNT + LOAD_TUPLE_CNT + LOAD_EXT_CNT }>::new();
-    spec.atom(am().inet_reply)
-        .port(desc.dport)
-        .atom(atom)
-        .tuple(3);
-    inet_reply_finish(port, desc, &mut spec)
+    inet_reply_finish(port, desc, atom, false)
 }
 
 /// `{inet_reply, S, ok, CallerTag}` to `desc->caller`.
@@ -3059,15 +3098,7 @@ pub(crate) fn inet_reply_ok(port: Port, desc: &mut InetDescriptor) -> i32 {
 /// `{inet_reply, S, {error, Reason}, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2719 (inet_reply_error_am), OTP-29.1.1.
 pub(crate) fn inet_reply_error_am(port: Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
-    let mut spec =
-        Spec::<{ 3 * LOAD_ATOM_CNT + LOAD_PORT_CNT + 2 * LOAD_TUPLE_CNT + LOAD_EXT_CNT }>::new();
-    spec.atom(am().inet_reply)
-        .port(desc.dport)
-        .atom(Term::atom(arinsal_term::atoms::ERROR))
-        .atom(crate::atom_cache::put(reason))
-        .tuple(2)
-        .tuple(3);
-    inet_reply_finish(port, desc, &mut spec)
+    inet_reply_finish(port, desc, crate::atom_cache::put(reason), true)
 }
 
 /// `{inet_reply, S, {error, Errno}, CallerTag}` to `desc->caller`.
@@ -4728,8 +4759,6 @@ mod layout_tests {
         assert_eq!(offset_of!(InetAsyncOp, tmo), 24);
         assert_eq!(offset_of!(InetAsyncOp, monitor), 32);
         assert_eq!(size_of::<InetAsyncOp>(), 64);
-        assert_eq!(offset_of!(CallerRef, tag_len), 0);
-        assert_eq!(offset_of!(CallerRef, tag_buf), 8);
         assert_eq!(size_of::<CallerRef>(), 16);
     }
 

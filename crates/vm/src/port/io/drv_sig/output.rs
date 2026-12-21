@@ -204,10 +204,12 @@ pub(crate) fn output(
 
     // Port of erts/emulator/beam/io.c:1776 (erts_port_output): a driver with outputv receives
     // the ErlIOVec, any other driver the flattened buffer.
-    if drv.driver().has_outputv() {
+    let driver = drv.driver();
+    if driver.has_outputv() {
         if try_call {
             let mut small = SmallWriteVec::new();
-            let Some(mut buf) = OutputvBuf::build(data, &mut small) else {
+            let tcp = std::ptr::eq(driver.entry(), &crate::inet_drv::TCP_INET_DRIVER_ENTRY);
+            let Some(mut buf) = OutputvBuf::build(data, &mut small, tcp) else {
                 return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
             };
             match drv.try_imm_call(
@@ -219,6 +221,10 @@ pub(crate) fn output(
                 "command",
             ) {
                 Ok(imm) => {
+                    if tcp && crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE)
+                    {
+                        buf.own_stack_copy();
+                    }
                     call_driver_outputv(handle, drv, flags.bang, Some(caller), from, buf.ev_mut());
                     imm.finalize(Some(p));
                     drop(buf);

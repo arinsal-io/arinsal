@@ -409,6 +409,9 @@ pub(crate) fn erts_alloc_message_heap<'p>(
     erts_alloc_message_heap_state(pp, &mut state, plp, sz)
 }
 
+/// Append an on-heap driver message to the running receiver's private queue.
+pub(crate) use raw::deliver_immediate_inet;
+
 impl Message {
     /// The monitor and demonitor signals are the monitor halves' own nodes, in the data both
     /// halves share (erl_proc_sig_queue.c, erts_proc_sig_send_monitor and

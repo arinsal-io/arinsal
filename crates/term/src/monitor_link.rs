@@ -1227,6 +1227,9 @@ const _: () = {
 /// Types used by owners of an ERTS monitor half.
 pub trait MonitorDataPart {}
 
+/// Initialize the experimental scheduler-preferred pool for plain port monitors.
+pub use raw::init_port_monitor_pool;
+
 impl<T: Copy> MonitorDataPart for T {}
 /// The shared-data type of process monitors (`ErtsMonitorData` as processes, ports and
 /// connections hold it); `erts_monitor_create` takes its fields as arguments.

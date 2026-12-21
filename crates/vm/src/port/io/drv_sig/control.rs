@@ -18,7 +18,8 @@ pub(crate) fn control(p: &mut crate::CP<'_>, caller: Pid, drv: Port, op: u32, da
         return Term::atom(arinsal_term::atoms::BADARG);
     }
     let try_call = sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0;
-    let Some(ctrl) = ControlData::get(&data, try_call) else {
+    let mut small = [MaybeUninit::uninit(); 64];
+    let Some(ctrl) = ControlData::get(&data, try_call, &mut small) else {
         return Term::atom(arinsal_term::atoms::BADARG);
     };
     if try_call {
