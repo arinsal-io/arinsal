@@ -229,7 +229,7 @@ impl CP<'_> {
         let major = heap.collection_is_major();
         // erl_gc.h:26 (ERTS_POTENTIALLY_LONG_GC_HSIZE).
         const DEFAULT_LIMIT: usize = 128 * 1024;
-        const ERTS_LONG_GC_MAX_NMSIGS: usize = 1000;
+        const ERTS_LONG_GC_MAX_NMSIGS: isize = 1000;
         #[cfg(debug_assertions)]
         let limit = std::env::var("ARINSAL_TEST_LONG_GC_HSIZE")
             .ok()
@@ -245,10 +245,12 @@ impl CP<'_> {
             if heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ == 0 {
                 return false;
             }
-            let sig_cont = crate::SigContRef::<crate::Event>::new(&heap.abi.sig_qs);
-            if let Some(len) = sig_cont.private_queue_len(limit - size, ERTS_LONG_GC_MAX_NMSIGS)
-                && size + len < limit
-            {
+            let max_len = limit - size;
+            let len = heap
+                .abi
+                .sig_qs
+                .erts_proc_sig_privqs_len(max_len as isize, ERTS_LONG_GC_MAX_NMSIGS);
+            if len >= 0 && (len as usize) < max_len {
                 return false;
             }
         }

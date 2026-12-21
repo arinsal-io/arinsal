@@ -259,13 +259,13 @@ pub fn beamasm_get_lambda(ba: &BeamModuleAssembler, index: u32) -> usize {
 }
 
 /// Beyond erts: the number of threading sites of the module, before codegen, for the size of
-/// its site table (`BeamCodeHeader.linear_sites`).
+/// its site table.
 pub fn beamasm_linear_site_count(ba: &BeamModuleAssembler) -> usize {
     ba.linear_site_count()
 }
 
 /// Beyond erts: the return address and fun Y slot of every threading site of the module, after
-/// codegen, for its site table (`BeamCodeHeader.linear_sites`).
+/// codegen, for its site table.
 pub fn beamasm_linear_sites(ba: &BeamModuleAssembler) -> Vec<(usize, u16)> {
     ba.linear_sites()
 }

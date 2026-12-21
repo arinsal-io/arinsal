@@ -187,8 +187,6 @@ global_labels! {
     LinearUpdateMapAssoc = "linear_update_map_assoc",
     LinearUpdateMapExactGuard = "linear_update_map_exact_guard",
     LinearUpdateMapExactBody = "linear_update_map_exact_body",
-    LinearCallMapsUpdate = "linear_call_maps_update",
-    LinearCallMapsPut = "linear_call_maps_put",
     UpdateMapSingleExactBodyLinearShared = "update_map_single_exact_body_linear_shared",
     UpdateMapSingleAssocLinearShared = "update_map_single_assoc_linear_shared",
     UpdateMapAssocLinearShared = "update_map_assoc_linear_shared",

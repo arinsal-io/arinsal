@@ -191,7 +191,7 @@ impl BeamModuleAssembler {
     /// Beyond erts (docs/runtime/maps-in-place-update.md): `i_call_fun2_linear Tag Arity Func
     /// Slot`, a threading site. The code is exactly `i_call_fun2`; its return address and the
     /// Y slot of its fun go to the module's site list, which the loader writes into the
-    /// module's site table (`BeamCodeHeader.linear_sites`), as it writes the line table.
+    /// module's site table, as it writes the line table.
     pub fn emit_i_call_fun2_linear(
         &mut self,
         tag: ArgVal,

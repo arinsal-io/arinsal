@@ -23,6 +23,7 @@ use crate::{
 const E: Gpr = Gpr::x(20);
 const HTOP: Gpr = Gpr::x(23);
 const ATOM_TAG: u16 = 0x0b;
+const UNIQ_MAP: u32 = std::mem::offset_of!(crate::ProcessHeader, uniq_map) as u32;
 
 /// The `hashmap_make_hash` the loader passes to `i_get_map_element_hash` for an
 /// immediate key; other literal keys are hashed by the runtime lookup.
@@ -211,7 +212,6 @@ impl BeamGlobalAssembler {
     /// fragment with no taken branch more than the stock update; any other goes on in
     /// `linear`, the update's linear fragment.
     pub(super) fn emit_linear_test(&mut self, test: GlobalLabels, linear: GlobalLabels) {
-        const UNIQ_MAP: u32 = std::mem::offset_of!(crate::ProcessHeader, uniq_map) as u32;
         let linear = self.label(linear);
         self.bind(test);
         self.code.emit(|e| {
@@ -222,11 +222,17 @@ impl BeamGlobalAssembler {
     }
 
     /// Beyond erts: `call_maps_put_linear_shared` and `call_maps_update_linear_shared`,
-    /// `call_light_bif_shared` of `bif`, the BIF's linear entry, for a linear fun's call that
-    /// its token test did not refuse. The entry decides as a linear map update does; a traced
-    /// export or save_calls still calls the export.
-    pub(super) fn emit_call_maps_linear_shared(&mut self, bif: usize) {
+    /// A refused activation calls `call_light_bif_shared` with the stock BIF in x7.
+    /// Otherwise the dispatch uses `bif`, the linear entry.
+    fn emit_call_maps_linear_shared(&mut self, bif: usize) {
         let shared = self.label(GlobalLabels::CallLightBifShared);
+        // Keep the token dispatch with the map BIFs so the stock fragment keeps its
+        // position in the global assembler's emission order.
+        self.code.emit(|e| {
+            e.ldr_uoff(TMP1, Gpr::x(21), UNIQ_MAP)?;
+            e.cmp_reg(ARG1, TMP1, Shift::Lsl, 0)
+        });
+        self.code.b_cond(Cond::Eq, shared);
         self.code.ldr_literal(Gpr::x(7), bif as u64);
         self.code.b(shared);
     }

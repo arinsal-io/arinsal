@@ -725,16 +725,14 @@ impl BeamModuleAssembler {
 
     /// Beyond erts: `call_maps_put_linear`, [`Self::emit_call_maps_put_owned`] in a linear fun
     /// that returns the map, with the number of Y slots of its frame and its lambda: the
-    /// `call_light_bif` of the stock BIF through the token test `linear_call_maps_put`
-    /// ([`Self::linear_update_entry`]), which goes on in `call_maps_put_linear_shared` for an
-    /// activation the token word does not refuse.
+    /// `call_light_bif` through the token dispatch in `call_maps_put_linear_shared`.
     pub fn emit_call_maps_put_linear(
         &mut self,
         frame: ArgWord,
         lambda: ArgLambda,
         export: ArgExport,
     ) {
-        self.call_maps_linear(frame, lambda, export, GlobalLabels::LinearCallMapsPut);
+        self.call_maps_linear(frame, lambda, export, GlobalLabels::CallMapsPutLinearShared);
     }
 
     /// Beyond erts: `call_maps_update_owned`, [`Self::emit_call_maps_put_owned`] for
@@ -752,7 +750,12 @@ impl BeamModuleAssembler {
         lambda: ArgLambda,
         export: ArgExport,
     ) {
-        self.call_maps_linear(frame, lambda, export, GlobalLabels::LinearCallMapsUpdate);
+        self.call_maps_linear(
+            frame,
+            lambda,
+            export,
+            GlobalLabels::CallMapsUpdateLinearShared,
+        );
     }
 
     fn call_maps_linear(
@@ -979,10 +982,8 @@ impl BeamModuleAssembler {
 
 impl BeamGlobalAssembler {
     /// Beyond erts (docs/runtime/maps-in-place-update.md): `call_maps_put_linear_shared`, a
-    /// linear fun's `maps:put/3` that its token test (`linear_call_maps_put`) did not refuse:
-    /// `call_light_bif_shared` with `maps_put_3_linear` as the BIF, which decides between the
-    /// in-place store and the stock BIF. A traced export or save_calls calls the export, so
-    /// the stock BIF, and the token is not touched.
+    /// linear fun's `maps:put/3`. A refused activation uses the stock BIF already in RET.
+    /// Otherwise `maps_put_3_linear` decides between the in-place store and a copy.
     pub(crate) fn emit_call_maps_put_linear_shared(&mut self) {
         let bif = addr(super::rt::maps_put_3_linear as *const ());
         self.call_maps_linear_shared(bif);
@@ -996,8 +997,13 @@ impl BeamGlobalAssembler {
     }
 
     fn call_maps_linear_shared(&mut self, bif: usize) {
-        self.asm.mov_imm(RET, bif as u64);
         let shared = self.label(GlobalLabels::CallLightBifShared);
+        // Keep the token dispatch with the map BIFs so the stock fragment keeps its
+        // position in the global assembler's emission order.
+        let uniq_map = core::mem::offset_of!(crate::ProcessHeader, uniq_map) as i32;
+        self.asm.emit(|e| e.cmp_rm(ARG1, process_ref(uniq_map, 8)));
+        self.asm.jcc(CondCode::E, shared);
+        self.asm.mov_imm(RET, bif as u64);
         self.asm.jmp(shared);
     }
 }

@@ -9,6 +9,8 @@
 {lists_member_100, 220000}.
 {lists_map_100, 22000}.
 {lists_foldl_100, 45000}.
+{lists_foldl_stats_1000, 1000}.
+{lists_foldl_count_1000, 210}.
 {lists_seq_1000, 5500}.
 {lists_append_100, 94000}.
 {lists_subtract_100, 23000}.
@@ -38,6 +40,7 @@
 {maps_keys_1000, 1800}.
 {maps_fold_8, 210000}.
 {maps_fold_1000, 1500}.
+{maps_fold_stats_1000, 490}.
 {maps_merge_100, 20000}.
 {binary_split_1k, 70000}.
 {binary_split_global_1k, 7700}.
@@ -109,6 +112,7 @@
 {io_lib_format_sbf, 11000}.
 {ex_enum_map_100, 15000}.
 {ex_enum_reduce_100, 58000}.
+{ex_enum_reduce_stats_1000, 1000}.
 {ex_enum_sort_100, 4400}.
 {ex_enum_join_100, 5600}.
 {ex_map_get_8, 1300000}.

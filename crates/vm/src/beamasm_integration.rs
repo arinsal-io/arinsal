@@ -173,6 +173,9 @@ pub(crate) fn compile(
     beam_load_finish_emit(state, input)
 }
 
+/// The module's map site table pointer after its flattened code and data.
+pub(crate) const LINEAR_SITES_TRAILER_BYTES: usize = size_of::<u64>();
+
 /// Moves the code into its final region and finishes the prepared code header.
 // Port of erts/emulator/beam/jit/asm_load.c:947-1138 (beam_load_finish_emit), OTP-29.1.1.
 fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeError> {
@@ -228,7 +231,9 @@ fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), Load
     let statics = 0..beam.static_literals.count() as i64;
     let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
     let rodata = |label| jit::beamasm_get_rodata(ba, label);
-    let result = raw::with_writable_region(stp, code_size, |rw| {
+    // Both code generators allocate code_size + 16 in BeamAssemblerCommon::codegen.
+    // Use its first extra word for the map site pointer and keep the standard code header.
+    let result = raw::with_writable_region(stp, code_size + LINEAR_SITES_TRAILER_BYTES, |rw| {
         for index in statics.chain(dynamics) {
             let literal = arinsal_beam::beamfile_get_literal(beam, index);
             jit::beamasm_patch_literal(ba, rw, index, literal.tagged_word());
@@ -268,10 +273,7 @@ fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), Load
         } else {
             0
         };
-        header_rw.put(
-            code_hdr + offset_of!(BeamCodeHeader, linear_sites),
-            linear as u64,
-        );
+        header_rw.put(module_base + code_size, linear as u64);
         if !attributes.is_empty() {
             header_rw.put(
                 code_hdr + offset_of!(BeamCodeHeader, attr_ptr),
@@ -333,7 +335,7 @@ fn beam_load_finish_emit(stp: &mut LoaderState, input: &[u8]) -> Result<(), Load
 }
 
 /// Beyond erts (docs/runtime/maps-in-place-update.md): fills the threading-site table at
-/// `table` (`BeamCodeHeader.linear_sites`): the number of sites, then their `(return address,
+/// `table`: the number of sites, then their `(return address,
 /// Y slot)` pairs sorted by return address, which [`crate::beam_ranges::erts_linear_site`]
 /// searches as `erts_lookup_function_info` searches the function table.
 fn finish_linear_sites(

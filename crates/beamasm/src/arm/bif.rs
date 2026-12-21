@@ -254,11 +254,9 @@ impl BeamModuleAssembler {
 
     /// Beyond erts: `call_maps_put_linear`, [`Self::emit_call_maps_put_owned`] in a linear fun
     /// that returns the map, with the number of Y slots of its frame and its lambda: the
-    /// `call_light_bif` of the stock BIF through the token test `linear_call_maps_put`
-    /// ([`Self::linear_update_entry`]), which goes on in `call_maps_put_linear_shared` for an
-    /// activation the token word does not refuse.
+    /// `call_light_bif` through the token dispatch in `call_maps_put_linear_shared`.
     pub fn emit_call_maps_put_linear(&mut self, frame: ArgWord, lambda: ArgLambda, exp: ArgExport) {
-        self.call_maps_linear(frame, lambda, exp, GlobalLabels::LinearCallMapsPut)
+        self.call_maps_linear(frame, lambda, exp, GlobalLabels::CallMapsPutLinearShared)
     }
 
     /// Beyond erts: `call_maps_update_linear`, [`Self::emit_call_maps_put_linear`] for
@@ -269,7 +267,7 @@ impl BeamModuleAssembler {
         lambda: ArgLambda,
         exp: ArgExport,
     ) {
-        self.call_maps_linear(frame, lambda, exp, GlobalLabels::LinearCallMapsUpdate)
+        self.call_maps_linear(frame, lambda, exp, GlobalLabels::CallMapsUpdateLinearShared)
     }
 
     fn call_maps_linear(

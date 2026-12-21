@@ -121,16 +121,6 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
             }
         }
     }
-
-    /// Count private queue signals up to the ordinary GC size check's limits.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2031 (erts_proc_sig_privqs_len), OTP-29.1.1.
-    pub fn private_queue_len(&self, max_sigs: usize, max_nmsigs: usize) -> Option<usize> {
-        usize::try_from(
-            self.qs
-                .erts_proc_sig_privqs_len(max_sigs as isize, max_nmsigs as isize),
-        )
-        .ok()
-    }
 }
 
 impl<'a, T: SignalHost> SigCont<'a, T> {

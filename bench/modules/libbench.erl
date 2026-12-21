@@ -38,6 +38,8 @@ cases() ->
      {lists_member_100, lists, "lists:member/2", "100", walk},
      {lists_map_100, lists, "lists:map/2", "100", fixed},
      {lists_foldl_100, lists, "lists:foldl/3", "100", fixed},
+     {lists_foldl_stats_1000, lists, "lists:foldl/3", "1000, map accumulator (4 stats)", fixed},
+     {lists_foldl_count_1000, lists, "lists:foldl/3", "1000, map of 8 counters", fixed},
      {lists_seq_1000, lists, "lists:seq/2", "1000", fixed},
      {lists_append_100, lists, "lists:append/2", "100 + 100", fixed},
      {lists_subtract_100, lists, "lists:subtract/2", "100 - 10", fixed},
@@ -68,6 +70,7 @@ cases() ->
      {maps_keys_1000, maps, "maps:keys/1", "1000 keys", fixed},
      {maps_fold_8, maps, "maps:fold/3", "8 keys", fixed},
      {maps_fold_1000, maps, "maps:fold/3", "1000 keys", fixed},
+     {maps_fold_stats_1000, maps, "maps:fold/3", "1000 keys, map accumulator (4 stats)", fixed},
      {maps_merge_100, maps, "maps:merge/2", "100 + 100 keys", fixed},
      %% binary
      {binary_split_1k, binary, "binary:split/2", "1 KB", fixed},
@@ -147,6 +150,7 @@ cases() ->
      %% Elixir
      {ex_enum_map_100, elixir, "Enum.map/2", "100", fixed},
      {ex_enum_reduce_100, elixir, "Enum.reduce/3", "100", fixed},
+     {ex_enum_reduce_stats_1000, elixir, "Enum.reduce/3", "1000, map accumulator (4 stats)", fixed},
      {ex_enum_sort_100, elixir, "Enum.sort/1", "100 random ints", walk},
      {ex_enum_join_100, elixir, "Enum.join/2", "100 strings", fixed},
      {ex_map_get_8, elixir, "Map.get/2", "8 keys", walk},
@@ -175,6 +179,8 @@ cases() ->
 ?WALK(lists_member_100, lists:member(X, B)).
 ?FIXED(lists_map_100, lists:map(B, A)).
 ?FIXED(lists_foldl_100, lists:foldl(B, 0, A)).
+?FIXED(lists_foldl_stats_1000, lists:foldl(stats_fun(), B, A)).
+?FIXED(lists_foldl_count_1000, lists:foldl(count_fun(), B, A)).
 ?FIXED(lists_seq_1000, lists:seq(A, B)).
 ?FIXED(lists_append_100, lists:append(A, B)).
 ?FIXED(lists_subtract_100, lists:subtract(A, B)).
@@ -205,6 +211,7 @@ cases() ->
 ?FIXED(maps_keys_1000, maps:keys(A)).
 ?FIXED(maps_fold_8, maps:fold(B, 0, A)).
 ?FIXED(maps_fold_1000, maps:fold(B, 0, A)).
+?FIXED(maps_fold_stats_1000, maps:fold(fun(_, V, Acc) -> stats_step(V, Acc) end, B, A)).
 ?FIXED(maps_merge_100, maps:merge(A, B)).
 
 ?FIXED(binary_split_1k, binary:split(A, B)).
@@ -284,6 +291,7 @@ cases() ->
 
 ?FIXED(ex_enum_map_100, 'Elixir.Enum':map(A, B)).
 ?FIXED(ex_enum_reduce_100, 'Elixir.Enum':reduce(A, 0, B)).
+?FIXED(ex_enum_reduce_stats_1000, 'Elixir.Enum':reduce(A, B, stats_fun())).
 ?WALK(ex_enum_sort_100, 'Elixir.Enum':sort(X)).
 ?FIXED(ex_enum_join_100, 'Elixir.Enum':join(A, B)).
 ?WALK(ex_map_get_8, 'Elixir.Map':get(B, X)).
@@ -299,6 +307,19 @@ cases() ->
 ?FIXED(ex_json_encode_1k, 'Elixir.JSON':'encode!'(A)).
 ?WALK(ex_json_decode_small, 'Elixir.JSON':'decode!'(X)).
 ?WALK(ex_json_decode_1k, 'Elixir.JSON':'decode!'(X)).
+
+%% Accumulator cases: the common shape of a fold that keeps running totals
+%% or per-key counters in a map and updates existing keys on every step.
+stats_fun() -> fun stats_step/2.
+
+stats_step(X, #{n := N, sum := S, min := Mi, max := Ma} = Acc) ->
+    Acc#{n := N + 1, sum := S + X, min := min(Mi, X), max := max(Ma, X)}.
+
+stats0() -> #{n => 0, sum => 0, min => infinity, max => 0}.
+
+count_fun() -> fun(K, Acc) -> #{K := N} = Acc, Acc#{K := N + 1} end.
+
+counter_keys() -> [get, put, post, delete, head, options, patch, trace].
 
 %% Inputs. Every case seeds rand the same way, so both runtimes build
 %% identical data. Fixed cases return {fixed, A, B}; walk cases return
@@ -322,6 +343,11 @@ input(lists_member_100) ->
     {walk, picks(L), L};
 input(lists_map_100) -> {fixed, ints(100), fun(X) -> X + 1 end};
 input(lists_foldl_100) -> {fixed, ints(100), fun(X, Acc) -> X + Acc end};
+input(lists_foldl_stats_1000) -> {fixed, ints(1000), stats0()};
+input(lists_foldl_count_1000) ->
+    Keys = list_to_tuple(counter_keys()),
+    {fixed, [element(rand:uniform(8), Keys) || _ <- lists:seq(1, 1000)],
+     maps:from_list([{K, 0} || K <- counter_keys()])};
 input(lists_seq_1000) -> {fixed, 1, 1000};
 input(lists_append_100) -> {fixed, ints(100), ints(100)};
 input(lists_subtract_100) ->
@@ -355,6 +381,7 @@ input(maps_keys_8) -> {fixed, maps:from_list(kvs(8)), none};
 input(maps_keys_1000) -> {fixed, maps:from_list(kvs(1000)), none};
 input(maps_fold_8) -> {fixed, maps:from_list(kvs(8)), fun(_, V, Acc) -> V + Acc end};
 input(maps_fold_1000) -> {fixed, maps:from_list(kvs(1000)), fun(_, V, Acc) -> V + Acc end};
+input(maps_fold_stats_1000) -> {fixed, maps:from_list(kvs(1000)), stats0()};
 input(maps_merge_100) -> {fixed, maps:from_list(kvs(100)), maps:from_list(kvs(100))};
 
 input(binary_split_1k) -> {fixed, text_1k(), <<", ">>};
@@ -464,6 +491,7 @@ input(io_lib_format_sbf) -> {fixed, "hello", 12345};
 
 input(ex_enum_map_100) -> {fixed, ints(100), fun(X) -> X + 1 end};
 input(ex_enum_reduce_100) -> {fixed, ints(100), fun(X, Acc) -> X + Acc end};
+input(ex_enum_reduce_stats_1000) -> {fixed, ints(1000), stats0()};
 input(ex_enum_sort_100) -> {walk, walk(fun() -> ints(100) end, 100), none};
 input(ex_enum_join_100) ->
     {fixed, [integer_to_binary(I) || I <- ints(100)], <<",">>};

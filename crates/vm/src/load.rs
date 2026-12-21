@@ -254,6 +254,7 @@ fn beam_load_finalize_code(
     let prepared = stp.stp();
     let ba = arinsal_beamjit::beamasm_ba(prepared).expect("stp->ba of beam_load_finish_emit");
     let (code_hdr, code_size) = arinsal_beamjit::beamasm_get_header(ba);
+    let code_size = code_size + crate::beamasm_integration::LINEAR_SITES_TRAILER_BYTES;
     ERTS_TOTAL_CODE_SIZE.fetch_add(code_size, Ordering::Relaxed);
     let inst_p = crate::module::ModuleInstance::new(
         prepared.executable_region as usize,

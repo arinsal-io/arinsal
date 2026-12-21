@@ -45,19 +45,13 @@ pub struct BeamCodeHeader {
     pub md5_ptr: usize,
     /// `are_nifs`.
     pub are_nifs: usize,
-    /// Beyond erts (docs/runtime/maps-in-place-update.md): the module's threading-site table,
-    /// or 0 when it has no site: its number of sites, then one `(return address, Y slot of the
-    /// fun)` pair of words per site, sorted by return address. It lies in the module's image,
-    /// as the line table does, and is reached the same way: from a return address through
-    /// `find_range`.
-    pub linear_sites: usize,
     /// `functions[1]`: the first entry of the function table.
     pub functions: [usize; 1],
 }
 
 impl BeamCodeHeader {
     /// The words before `functions`, in field order (every field is one word).
-    pub fn head_words(&self) -> [u64; 20] {
+    pub fn head_words(&self) -> [u64; 19] {
         [
             self.num_functions,
             self.attr_ptr as u64,
@@ -78,12 +72,11 @@ impl BeamCodeHeader {
             self.debugger_flags,
             self.md5_ptr as u64,
             self.are_nifs as u64,
-            self.linear_sites as u64,
         ]
     }
 }
 
-const _: () = assert!(core::mem::offset_of!(BeamCodeHeader, functions) == 20 * 8);
+const _: () = assert!(core::mem::offset_of!(BeamCodeHeader, functions) == 19 * 8);
 
 /// `ERTS_COV_*`: the coverage mode of a module (`BeamCodeHeader.coverage_mode`) and of the
 /// emulator (`erts_coverage_mode`).

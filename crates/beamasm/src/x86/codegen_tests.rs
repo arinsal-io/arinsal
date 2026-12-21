@@ -646,11 +646,9 @@ init() -> erlang:load_nif(\"nonexistent\", 0).
     let functions = lines.iter().filter(|l| **l == "# i_func_info_IaaI").count();
     let (ga, _global) = global_assembler();
     let m = BeamModuleAssembler::new_module(&ga, 3, functions);
-    // Beyond erts: the header has one word more, `linear_sites` (the module's site table).
-    let linear_sites = core::mem::size_of_val(&BeamCodeHeader::default().linear_sites);
-    assert_eq!(m.asm.a.offset(), header_zeros + linear_sites);
+    assert_eq!(m.asm.a.offset(), header_zeros);
     assert_eq!(
-        header_zeros + linear_sites,
+        header_zeros,
         core::mem::size_of::<BeamCodeHeader>() + 8 * functions
     );
 

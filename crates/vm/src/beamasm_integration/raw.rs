@@ -18,9 +18,9 @@ pub(super) fn with_writable_region<R>(
     code_size: usize,
     patch: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
-    // SAFETY: codegen initialized code_size bytes at this live RW alias. Before publication,
-    // the preparer or code-load permission holder has exclusive access to the region and
-    // has enabled writes on platforms with per-thread JIT permissions.
+    // SAFETY: the live RW mapping covers code_size bytes, including any module metadata in
+    // the padding reserved by codegen. Before publication, the preparer or code-load permission
+    // holder has exclusive access and has enabled writes on platforms with per-thread JIT permissions.
     patch(unsafe { std::slice::from_raw_parts_mut(stp.writable_region, code_size) })
 }
 

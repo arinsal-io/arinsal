@@ -57,12 +57,6 @@ pub enum GlobalLabels {
     BsInitBitsShared,
     /// `call_bif_shared`.
     CallBifShared,
-    /// Beyond erts: `linear_call_maps_update`, the token test of a linear fun's
-    /// `maps:update/3`, which falls into `linear_call_maps_put`.
-    LinearCallMapsUpdate,
-    /// Beyond erts: `linear_call_maps_put`, the token test of a linear fun's `maps:put/3`,
-    /// which falls into `call_light_bif_shared`.
-    LinearCallMapsPut,
     /// `call_light_bif_shared`.
     CallLightBifShared,
     /// `call_nif_early`.
@@ -259,8 +253,8 @@ pub enum GlobalLabels {
     /// Beyond erts: `update_map_exact_body_linear_shared`, see
     /// [`Self::UpdateMapSingleAssocLinearShared`].
     UpdateMapExactBodyLinearShared,
-    /// Beyond erts: `call_maps_put_linear_shared`, a linear fun's `maps:put/3` that its token
-    /// test did not refuse.
+    /// Beyond erts: `call_maps_put_linear_shared`, the token dispatch of a linear fun's
+    /// `maps:put/3`.
     CallMapsPutLinearShared,
     /// Beyond erts: `call_maps_update_linear_shared`, see [`Self::CallMapsPutLinearShared`].
     CallMapsUpdateLinearShared,
@@ -275,10 +269,10 @@ pub enum GlobalLabels {
 }
 
 /// Number of global fragments (`emitPtrs.size()`).
-pub const GLOBAL_FRAGMENT_COUNT: usize = 112;
+pub const GLOBAL_FRAGMENT_COUNT: usize = 110;
 
 /// Every label, in enum order.
-pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
+pub const GLOBAL_LABELS: [GlobalLabels; 114] = [
     GlobalLabels::ApplyFunShared,
     GlobalLabels::ArithCompareShared,
     GlobalLabels::ArithEqShared,
@@ -292,8 +286,6 @@ pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
     GlobalLabels::BsGetUtf8ShortShared,
     GlobalLabels::BsInitBitsShared,
     GlobalLabels::CallBifShared,
-    GlobalLabels::LinearCallMapsUpdate,
-    GlobalLabels::LinearCallMapsPut,
     GlobalLabels::CallLightBifShared,
     GlobalLabels::CallNifEarly,
     GlobalLabels::CallNifShared,
@@ -399,7 +391,7 @@ pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
 
 /// erts `BeamGlobalAssembler::labelNames`, indexed by [`GlobalLabels`].
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (decl_label_names), OTP-29.1.1.
-pub const LABEL_NAMES: [&str; 116] = [
+pub const LABEL_NAMES: [&str; 114] = [
     "apply_fun_shared",
     "arith_compare_shared",
     "arith_eq_shared",
@@ -413,8 +405,6 @@ pub const LABEL_NAMES: [&str; 116] = [
     "bs_get_utf8_short_shared",
     "bs_init_bits_shared",
     "call_bif_shared",
-    "linear_call_maps_update",
-    "linear_call_maps_put",
     "call_light_bif_shared",
     "call_nif_early",
     "call_nif_shared",

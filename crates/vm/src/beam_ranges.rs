@@ -116,6 +116,7 @@ pub(crate) fn erts_remove_from_ranges(code_hdr: usize) {
         .active()
         .find_range(code_hdr)
         .expect("range of purged code")
+        .0
         .retire();
 }
 
@@ -227,7 +228,7 @@ pub(crate) fn erts_lookup_function_info(
     full_info: bool,
 ) -> &mut FunctionInfo {
     let fi = erts_set_current_function(fi, std::ptr::null());
-    let Some(rp) = hdr::RANGES.active().find_range(pc) else {
+    let Some((rp, _)) = hdr::RANGES.active().find_range(pc) else {
         return fi;
     };
     let code_hdr = rp.start;
@@ -285,7 +286,7 @@ pub(crate) fn erts_set_current_function(
 /// active code index, as `erts_lookup_function_info` finds them, for the optimizing tier's
 /// samples. The caller keeps the code alive (old-code lock of the active index).
 pub(crate) fn erts_lookup_code_index(pc: usize) -> Option<(usize, usize)> {
-    let rp = hdr::RANGES.active().find_range(pc)?;
+    let (rp, _) = hdr::RANGES.active().find_range(pc)?;
     let code_hdr = rp.start;
     let (_, index) = hdr::lookup_function(code_hdr, pc)?;
     Some((code_hdr, index))
@@ -302,13 +303,12 @@ pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<&'static ErtsCodeM
 }
 
 /// Beyond erts (docs/runtime/maps-in-place-update.md): the Y slot of the fun of the threading
-/// site whose return address is `ra`, from the site table of the module `ra` lies in
-/// (`BeamCodeHeader.linear_sites`), reached as [`erts_lookup_function_info`] reaches the
-/// function table: `None` when `ra` is in no loaded module or is no site of it.
+/// site whose return address is `ra`, from the site table of the module `ra` lies in.
+/// The range end locates its site table pointer after the module's code and data.
 #[inline]
 pub(crate) fn erts_linear_site(ra: usize) -> Option<u16> {
-    let rp = hdr::RANGES.active().find_range(ra)?;
-    hdr::code_header_linear_site(rp.start, ra)
+    let (_, end) = hdr::RANGES.active().find_range(ra)?;
+    hdr::code_range_linear_site(end, ra)
 }
 
 /// `erts_find_next_code_for_line(code_hdr, line, &start_from)`: the first code address at or
@@ -365,10 +365,17 @@ mod tests {
         assert!(hdr::RANGES.active().find_range(start).is_none());
         ended.commit();
         let ranges = hdr::RANGES.active();
-        similar_asserts::assert_eq!(ranges.find_range(start).map(Range::start), Some(start));
         similar_asserts::assert_eq!(
-            ranges.find_range(start + 47).map(Range::start),
-            Some(start + 32)
+            ranges
+                .find_range(start)
+                .map(|(range, end)| (range.start(), end)),
+            Some((start, start + 16))
+        );
+        similar_asserts::assert_eq!(
+            ranges
+                .find_range(start + 47)
+                .map(|(range, end)| (range.start(), end)),
+            Some((start + 32, start + 48))
         );
         assert!(ranges.find_range(start + 16).is_none());
 
@@ -414,7 +421,10 @@ mod tests {
             // Starting a code load prepares staging; end-staging copies live active ranges.
             let staging = erts_start_staging_code_ix(1);
             similar_asserts::assert_eq!(
-                hdr::RANGES.active().find_range(start).map(Range::start),
+                hdr::RANGES
+                    .active()
+                    .find_range(start)
+                    .map(|(range, _)| range.start()),
                 Some(start)
             );
             // Purge removes it before executable memory can be returned to the allocator.

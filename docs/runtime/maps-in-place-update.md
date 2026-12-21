@@ -131,11 +131,11 @@ loaded instance of one module version gets the same marks.
 A linear fun must know whether it returns to a threading site that iterates this very fun. The
 site call is the unchanged fun call of OTP, so the return address itself is the key:
 
-- Each module's code header points to its site table, which lies in the module's image as its
-  line table does: the number of sites, then one `(return address, Y slot of the fun)` pair per
-  site, sorted by return address. The loader fills it when it finishes the module's code.
+- The last word of the registered module range points to the site table in the module's
+  image. The table stores the number of sites, then one `(return address, Y slot of the fun)`
+  pair per site, sorted by return address. The loader fills it when it finishes the module's code.
 - A return address is looked up as OTP looks up the function or the line of a code address:
-  the code range of the active code index that holds it gives the module's code header, and a
+  the end of the range in the active code index locates the table pointer, and a
   binary search of the module's table gives the slot. A purged module leaves the ranges with
   its code, so code later loaded at the same addresses never matches a stale entry, and old
   code keeps its sites while a process can still return into it.
@@ -147,14 +147,14 @@ remembered, so a fun that is not called by its own site pays one test per update
   address is 4-byte aligned, so its primary tag is 00, the tag of a header, which no term in a
   register or stack slot has: it never equals a token, a source map or any other term an
   update compares the token word with, whatever that term is.
-- An update of a linear fun loads its own return address and calls, instead of its stock
-  fragment, a token test placed right before that fragment: one compare of the return address
-  with the token word. The return address is read from the frame, whose size the loader knows
+- An update of a linear fun calls a token test that compares its return address with the token
+  word. The return address is read from the frame, whose size the loader knows
   at every instruction: on x86-64 at `rsp + 8 * frame` (at `rbp + 8` with frame pointers), on
-  arm64 at `E + 8 * frame`, where every function entry stores the link register. Equal: the
-  test falls into the stock fragment, exactly the update without this optimisation.
-- Otherwise the test branches to the update's linear fragment: the stock fragment calling the
-  runtime's linear entry of the update. The caller operands are the word offset of the return
+  arm64 at `E + 8 * frame`, where every function entry stores the link register. An equal
+  address takes the stock fragment. Update instructions fall through to it, and
+  `maps:put/3` and `maps:update/3` branch to the stock light-BIF fragment from their own dispatch.
+- An unequal address calls the runtime's linear entry through the shared fragment. The caller
+  operands are the word offset of the return
   address from the saved stack pointer and the fun's `ErlFunEntry`. An argument register points
   to them for one pair and for `maps:put/3` and `maps:update/3`. For several pairs they follow
   the update vector. The offset includes the fragment's own frame on x86-64. A source that is
@@ -320,12 +320,10 @@ Loading a module (instructions per `erlang:prepare_loading/2`):
 At run time:
 - a threading site costs nothing: it is OTP's fun call;
 - a clear is one store;
-- an update of a linear fun adds the load of its return address and the token test, a compare
-  and a branch that is not taken for a refused caller, in a prefix of the stock fragment that
-  falls into it, so a refused fun's update costs its stock update plus three instructions and
-  no taken branch (one more for an update of one pair and for `maps:put/3`, which load the
-  caller operand address, and two more for `maps:update/3`, whose test falls through the test of
-  `maps:put/3`). Any other update calls the linear fragment, the stock fragment with the
+- an update of a linear fun adds the load of its return address and the token test. On x86-64
+  that costs three instructions for an update of several pairs, or four for a one-pair update
+  and for `maps:put/3` and `maps:update/3`, which also load the caller operand address. The
+  refused BIF call takes the branch into the stock fragment. An accepted call reaches the stock fragment with the
   runtime's linear entry; a copy that may become the token adds the caller check (the indexed
   read of the fun's return address and the table probe), once per fold (the entry call of
   `lists:foldl/3` is an entry site, so the second element is already written in place) and once
@@ -335,7 +333,8 @@ At run time:
 - an update of the token by several `=>` pairs that adds a key costs its stock update plus about
   30 instructions on x86-64 (the compare-only start of the merge and the hand-over to OTP's
   merge); one that finds every key costs only the compares and the stores;
-- the site table of a module takes 8 bytes plus 16 per site, in the module's image.
+- the module range ends with an 8-byte pointer. When there are sites, the table takes a
+  further 8 bytes plus 16 per site in the module's image.
 
 ## Measured effect
 

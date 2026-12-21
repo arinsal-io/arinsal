@@ -475,10 +475,6 @@ impl BeamGlobalAssembler {
                 G::LinearUpdateMapSingleExactBody,
                 G::UpdateMapSingleExactBodyLinearShared,
             )],
-            G::CallLightBifShared => &[
-                (G::LinearCallMapsUpdate, G::CallMapsUpdateLinearShared),
-                (G::LinearCallMapsPut, G::CallMapsPutLinearShared),
-            ],
             _ => return,
         };
         let uniq_map = core::mem::offset_of!(crate::ProcessHeader, uniq_map) as i32;

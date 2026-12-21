@@ -184,8 +184,10 @@ pub(super) fn move_boxed(
     orig.write(moved);
     destination.write(header.bits());
     source.write(moved);
-    for offset in 1..words {
-        destination.add(offset).write(source.add(offset).read());
+    // SAFETY: the initialized payload is in from-space, disjoint from the
+    // reserved destination payload in to-space. Both ranges cover words - 1 words.
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.add(1).0, destination.add(1).0, words - 1);
     }
     top.at = destination.add(words);
     source.add(words)

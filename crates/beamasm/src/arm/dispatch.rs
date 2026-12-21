@@ -50,16 +50,6 @@ impl BeamGlobalAssembler {
         };
         self.bind(GlobalLabels::ExportTrampoline);
         emit_export_fragment(&mut self.code, nif.call_bif_shared, raise_exception);
-        // Beyond erts: the token tests of a linear fun's `maps:update/3` and `maps:put/3`,
-        // which fall into `call_light_bif_shared`.
-        self.emit_linear_test(
-            GlobalLabels::LinearCallMapsUpdate,
-            GlobalLabels::CallMapsUpdateLinearShared,
-        );
-        self.emit_linear_test(
-            GlobalLabels::LinearCallMapsPut,
-            GlobalLabels::CallMapsPutLinearShared,
-        );
         self.bind(GlobalLabels::CallLightBifShared);
         let paths = new_call_light_bif_labels(&mut self.code);
         emit_call_light_bif_head(&mut self.code, paths);

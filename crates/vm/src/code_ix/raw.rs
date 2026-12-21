@@ -462,9 +462,10 @@ impl CodeRangeSlot {
     }
 
     /// Find a PC in the sorted module array using its last successful midpoint.
+    /// Return the matched end observed by the search, which a purge can subsequently change.
     // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn find_range(&self, pc: usize) -> Option<&Range> {
+    pub(crate) fn find_range(&self, pc: usize) -> Option<(&Range, usize)> {
         // SAFETY: the published array stays alive until this reader reaches a progress point.
         // Its midpoint is initialized before publication and only updated with hits in the array.
         unsafe {
@@ -476,11 +477,13 @@ impl CodeRangeSlot {
                 let range = &*mid;
                 if pc < range.start() {
                     high = mid;
-                } else if pc >= range.end() {
-                    low = mid.add(1);
                 } else {
-                    self.mid.store(mid.cast_mut(), Ordering::Relaxed);
-                    return Some(range);
+                    let end = range.end();
+                    if pc < end {
+                        self.mid.store(mid.cast_mut(), Ordering::Relaxed);
+                        return Some((range, end));
+                    }
+                    low = mid.add(1);
                 }
                 mid = low.add(high.offset_from_unsigned(low) / 2);
             }
@@ -844,17 +847,17 @@ pub(crate) fn lookup_function(
 }
 
 /// Beyond erts (docs/runtime/maps-in-place-update.md): the Y slot of site `ra` in the
-/// threading-site table of the module image `hdr` (`hdr->linear_sites`: the number of sites,
-/// then `(return address, slot)` pairs sorted by return address), by the binary search
+/// threading-site table of the module image (the number of sites, then `(return address, slot)`
+/// pairs sorted by return address), by the binary search
 /// [`lookup_function`] makes over `functions[]`: an address below the pair's goes left, its
 /// own address is the hit.
 #[inline]
-pub(crate) fn code_header_linear_site(hdr: usize, ra: usize) -> Option<u16> {
-    // SAFETY: `hdr` is a live module image from `find_range`; its `linear_sites` is 0 or the
-    // table `beam_load_finish_emit` filled in the image, which lives as long as the image:
-    // its count word, then that many pairs of words. `low..high` always spans whole pairs.
+pub(crate) fn code_range_linear_site(end: usize, ra: usize) -> Option<u16> {
+    // SAFETY: `end` is the matched end of the live module image from `find_range`.
+    // The final word may be unaligned and holds 0 or the aligned table from beam_load_finish_emit.
+    // Its count precedes that many pairs of words. `low..high` always spans whole pairs.
     unsafe {
-        let table = (*(hdr as *const BeamCodeHeader)).linear_sites as *const usize;
+        let table = (end as *const usize).sub(1).read_unaligned() as *const usize;
         if table.is_null() {
             return None;
         }
