@@ -466,15 +466,24 @@ fn internal_sched_out_proc(c_p: &mut CP<'_>, actual_reds: u32) {
 // Port of erts/emulator/beam/erl_process.c:9678-9694 (erts_schedule, both scheduler types),
 // OTP-29.1.1. Polling gets the context-switch cost, as does esdp->reductions.
 #[inline(always)]
-fn sched_out_reductions(esdp: &ErtsSchedulerData, calls: u32) -> (u32, u32, Option<u32>) {
+fn sched_out_reductions(esdp: &ErtsSchedulerData, calls: u32) -> (u32, u32) {
     let actual = calls - esdp.take_virtual_reds();
     let reds = actual.max(CONTEXT_REDS_SYS / 10);
-    let fcalls = erts_sched_poll_enabled().then(|| {
-        FUNCTION_CALLS
-            .fetch_add(reds, Ordering::AcqRel)
-            .wrapping_add(reds)
-    });
-    (reds, actual, fcalls)
+    esdp.duties.add_function_calls(reds);
+    (reds, actual)
+}
+
+/// `fcalls = function_calls += reds` for the slices since the last round of duties; 0 with no
+/// scheduler polling, which nobody then compares.
+#[inline(always)]
+fn charge_function_calls(esdp: &ErtsSchedulerData) -> u32 {
+    let reds = esdp.duties.take_function_calls();
+    if !erts_sched_poll_enabled() {
+        return 0;
+    }
+    FUNCTION_CALLS
+        .fetch_add(reds, Ordering::AcqRel)
+        .wrapping_add(reds)
 }
 
 /// The schedule-out half of `erts_schedule` of either scheduler type (`sched_out_proc:` up to the unlock) of
@@ -492,17 +501,13 @@ fn sched_out_proc(
     previous: (ProcPtr, HeldMainLock),
     calls: u32,
     proxy: Option<ProcPtr>,
-    fcalls: &mut u32,
     rq: &mut run_queue::RqHold<'_>,
 ) {
     let is_normal_sched = !esdp.sched_type.is_dirty();
     let (proc_ptr, held) = previous;
     let p = &*proc_ptr;
     let mut cell = p.resume_main(held);
-    let (reds, actual, poll_calls) = sched_out_reductions(esdp, calls);
-    if let Some(poll_calls) = poll_calls {
-        *fcalls = poll_calls;
-    }
+    let (reds, actual) = sched_out_reductions(esdp, calls);
     let p_flags = {
         let mut c_p = CP::new(p, &mut cell);
         internal_sched_out_proc(&mut c_p, actual);
@@ -793,13 +798,19 @@ fn erts_schedule(
         // happens after it.
         match p.take() {
             Some(previous) => {
-                sched_out_proc(esdp, previous, calls, proxy.take(), &mut fcalls, &mut rq);
+                sched_out_proc(esdp, previous, calls, proxy.take(), &mut rq);
             }
             // erts_schedule(NULL, ...) and scheduler_wait both continue with rq locked.
             None => rq.lock(),
         }
         calls = 0;
-        if is_normal_sched {
+        // Beyond erts (docs/runtime/scheduler-duties.md), which sees to them at every pass.
+        let duties = esdp.duties.are_due(esdp);
+        let mut unfinished = false;
+        if duties {
+            fcalls = charge_function_calls(esdp);
+        }
+        if duties && is_normal_sched {
             // Port of erts/emulator/beam/erl_process.c:9803 (check_time_reds) and
             // erl_time_sup.c (erts_get_monotonic_time resets check_time_reds), OTP-29.1.1: a
             // busy scheduler reads the clock once per ERTS_CHECK_TIME_REDS reductions.
@@ -815,6 +826,8 @@ fn erts_schedule(
             let path = balance::migration_path_managed(id);
             if path.flags & balance::IMMIGRATE_QMASK != 0 {
                 immigrate(&mut rq, path);
+                // One process of a priority at each pass, as long as the path stands.
+                unfinished = true;
             }
         }
         // erl_process.c:9833 (`continue_check_activities_to_run:`): the label the sys-schedule,
@@ -845,26 +858,33 @@ fn erts_schedule(
                         own_rq.set_executing(false);
                         suspend_scheduler(esdp, &mut rq);
                         flags = own_rq.set_executing(true);
+                        esdp.duties.set_due();
                     }
                     if flags & balance::FLG_CHK_CPU_BIND != 0 {
                         erts_sched_chk_cpu_bind_flag(esdp, &mut rq);
                     }
                 }
-                // Port of erts/emulator/beam/erl_process.c:9857-9866 (erts_schedule), OTP-29.1.1.
-                // Leader work can block for thread progress. It and auxiliary work share one
-                // unlocked interval, with the auxiliary flags read before either runs.
-                let leader_update = thr_progress::erts_thr_progress_update(managed_thread);
-                let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
-                let aux_work_due = esdp.aux_work_is_due(aux_work);
-                if leader_update || aux_work_due {
-                    rq.unlock();
-                    if leader_update {
-                        thr_progress::erts_thr_progress_leader_update(managed_thread);
+                if duties {
+                    // Port of erts/emulator/beam/erl_process.c:9857-9866 (erts_schedule),
+                    // OTP-29.1.1. Leader work can block for thread progress. It and auxiliary
+                    // work share one unlocked interval, with the auxiliary flags read before
+                    // either runs.
+                    let leader_update = thr_progress::erts_thr_progress_update(managed_thread);
+                    let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
+                    let aux_work_due = esdp.aux_work_is_due(aux_work);
+                    if leader_update || aux_work_due {
+                        rq.unlock();
+                        if leader_update {
+                            thr_progress::erts_thr_progress_leader_update(managed_thread);
+                        }
+                        if aux_work_due {
+                            unfinished |= esdp.handle_due_aux_work(aux_work);
+                        }
+                        rq.lock();
                     }
-                    if aux_work_due {
-                        esdp.handle_due_aux_work(aux_work);
+                    if !unfinished {
+                        esdp.duties.done(esdp);
                     }
-                    rq.lock();
                 }
             }
             // Port of erts/emulator/beam/erl_process.c:9871-9879 (`if (!is_normal_sched &
@@ -939,6 +959,7 @@ fn erts_schedule(
                         scheduler_wait(esdp, &mut fcalls, &mut rq);
                         own_rq.set_executing(true);
                         own_rq.non_empty_runq();
+                        esdp.duties.set_due();
                         continue 'check_activities_to_run;
                     }
                     // Port of erts/emulator/beam/erl_process.c:9946-9949 (`is_normal_sched && fcalls >
@@ -980,7 +1001,14 @@ fn erts_schedule(
                     // must not steal the process this scheduler is about to run.
                     // Port of erts/emulator/beam/erl_process.c:9976 (`runq_get_wakeup_other_params(rq)
                     // ->check(rq, flags)`), OTP-29.1.1.
-                    runq_check_wakeup_other(own_rq);
+                    if duties {
+                        let passes = match is_normal_sched {
+                            true => esdp.duties.take_switches(own_rq.context_switches()).max(1),
+                            // Its queue is shared, and every pass has its duties.
+                            false => 1,
+                        };
+                        runq_check_wakeup_other(own_rq, passes as i32);
+                    }
                     // Port of erts/emulator/beam/erl_process.c:9977-9986 (find a new port to run:
                     // `if (flags & PORT_BIT) { erts_port_task_execute(rq, ...); if (flags &
                     // ERTS_RUNQ_FLG_HALTING) goto check_activities_to_run; }`), OTP-29.1.1. Port

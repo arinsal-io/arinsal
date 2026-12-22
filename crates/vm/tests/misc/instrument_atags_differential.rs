@@ -21,7 +21,8 @@ const MODULE: &str = r#"
     code_atags_origins/0,
     yielding_and_abort/0,
     carriers_shape_and_pool/0,
-    carriers_yielding_and_abort/0
+    carriers_yielding_and_abort/0,
+    freed_blocks/0
 ]).
 
 default_origins() ->
@@ -256,6 +257,64 @@ carriers_shape_and_pool() ->
     io:format("~p~n", [Res]),
     halt().
 
+%% Blocks of binary_alloc on scheduler 1: by its statistics, as bytes of erlang:memory/1 and by a
+%% scan of its carriers.
+binary_blocks() ->
+    [Mbcs] = [M || {instance, 1, I} <- erlang:system_info({allocator, binary_alloc}),
+                   {mbcs, M} <- I],
+    {blocks, Blocks} = lists:keyfind(blocks, 1, Mbcs),
+    No = lists:sum([element(2, lists:keyfind(count, 1, Info)) || {_, Info} <- Blocks]),
+    Bytes = erlang:memory(binary),
+    {ok, {_, 0, Origins}} = instrument:allocations(#{
+        allocator_types => [binary_alloc], scheduler_ids => [1]
+    }),
+    Scanned = lists:sum([
+        lists:sum(tuple_to_list(H)) || T <- maps:values(Origins), H <- maps:values(T)
+    ]),
+    {No, Bytes, Scanned}.
+
+binaries(N, Size) -> [binary:copy(<<I>>, Size) || I <- lists:seq(1, N)].
+
+every_second([A, _ | T]) -> [A | every_second(T)];
+every_second([]) -> [].
+
+freed_blocks() ->
+    %% A second round of a size takes the blocks the first one freed.
+    _ = freed_blocks(100),
+    ok = settled(binary_blocks(), 0),
+    Steps = [freed_blocks(Size) || Size <- [100, 100, 1000, 1000, 4000]],
+    io:format("~p~n", [Steps]),
+    halt().
+
+%% The processes of the boot free and allocate binaries of their own for a while.
+settled(_, 5) -> ok;
+settled(Blocks, Same) ->
+    timer:sleep(20),
+    [garbage_collect(P) || P <- processes()],
+    case binary_blocks() of
+        Blocks -> settled(Blocks, Same + 1);
+        Other -> settled(Other, 0)
+    end.
+
+freed_blocks(Size) ->
+    garbage_collect(),
+    {No0, Bytes0, Scanned0} = binary_blocks(),
+    Delta = fun({No, Bytes, Scanned}) ->
+        %% The exact bytes depend on the holes the blocks were cut from.
+        {No - No0, (Bytes - Bytes0) >= (No - No0) * Size, Scanned - Scanned0}
+    end,
+    All = binaries(60, Size),
+    D1 = Delta(binary_blocks()),
+    Half = every_second(All),
+    garbage_collect(),
+    D2 = Delta(binary_blocks()),
+    More = binaries(15, Size),
+    D3 = Delta(binary_blocks()),
+    true = byte_size(iolist_to_binary([Half, More])) =:= 45 * Size,
+    garbage_collect(),
+    D4 = Delta(binary_blocks()),
+    {D1, D2, D3, D4}.
+
 carriers_yielding_and_abort() ->
     %% Generate > 500 SBC carriers (> debug BLOCKSCAN_REDUCTIONS=400) so both blockscan_sweep_sbcs
     %% and gather_cinfo_finish yield across aux-work ticks, and interleave concurrent aborts plus
@@ -405,4 +464,10 @@ fn instrument_carriers_yielding_and_abort_match_erl() {
         ],
         "instrument_atags_probe:carriers_yielding_and_abort().",
     );
+}
+
+/// Freed blocks a scheduler keeps for reuse are free in every report (docs/runtime/block-cache.md).
+#[test]
+fn freed_blocks_are_free_in_statistics_and_scans_match_erl() {
+    run_differential(&["+S", "1:1"], "instrument_atags_probe:freed_blocks().");
 }

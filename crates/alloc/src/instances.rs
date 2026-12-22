@@ -418,6 +418,9 @@ impl ThreadSpecificAllocators {
             if ix != 0 || allocation_type != "ets_alloc" {
                 allocator.initialize_main_carrier();
             }
+            if !thread_safe {
+                allocator.enable_block_cache();
+            }
         }
     }
 
@@ -915,6 +918,11 @@ impl ThreadSpecificAllocators {
             return;
         }
         erts_alcu_check_delayed_dealloc(self.allctr(instance), status);
+    }
+
+    /// [`crate::alloc_util::AllctrState::validate`] of `instance`, on its owner.
+    pub fn validate(&self, instance: usize) {
+        self.lock_instance(instance).validate();
     }
 
     /// Stops a standalone instance after the owner has drained delayed deallocations.

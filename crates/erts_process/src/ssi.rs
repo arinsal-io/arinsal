@@ -435,19 +435,19 @@ pub fn ssi_flags_read_bset(ssi: &ErtsSchedulerSleepInfo, mask: u32, set: u32) ->
 }
 
 /// `ssi_flags_set_wake`: reset every flag but SUSPENDED and MSB_EXEC, returning the old ones.
+///
+/// Beyond erts (docs/runtime/process-locks.md), which first guesses a sleeping scheduler: the
+/// flags are read, so waking one that polls or runs takes one locked instruction, not two.
 fn ssi_flags_set_wake(ssi: &ErtsSchedulerSleepInfo) -> u32 {
-    let mut nflgs = 0;
-    let mut xflgs = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING;
+    let mut xflgs = ssi.flags.load(Ordering::Relaxed);
     loop {
+        let nflgs = xflgs & (ERTS_SSI_FLG_SUSPENDED | ERTS_SSI_FLG_MSB_EXEC);
         match ssi
             .flags
             .compare_exchange(xflgs, nflgs, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(oflgs) => return oflgs,
-            Err(oflgs) => {
-                nflgs = oflgs & (ERTS_SSI_FLG_SUSPENDED | ERTS_SSI_FLG_MSB_EXEC);
-                xflgs = oflgs;
-            }
+            Err(oflgs) => xflgs = oflgs,
         }
     }
 }

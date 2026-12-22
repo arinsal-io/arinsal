@@ -36,5 +36,6 @@ Reference documentation for Arinsal, for users and contributors.
   - [Thread progress on demand](runtime/thread-progress.md)
   - [Giving memory back in batches](runtime/batched-aux-work.md)
   - [Copying a message in one pass](runtime/one-pass-message-copy.md)
+  - [Freed blocks kept for the next allocation](runtime/block-cache.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

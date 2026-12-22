@@ -251,6 +251,7 @@ pub(crate) use sched_init::{
     erts_sched_suggested_stack_sizes, erts_scheduler, erts_scheduler_if_started, thr_name,
 };
 mod sched_accounting;
+mod sched_duties;
 pub(crate) use sched_accounting::{
     DirtySchedulerWallTime, erts_get_exact_reductions_with_diff, erts_get_total_context_switches,
     erts_get_total_reductions_with_diff,

@@ -166,12 +166,24 @@ impl Default for ErtsProcLock {
 
 /// `erts_proc_raw_trylock__(p, locks)`: 0 when every lock in `locks` was taken, else the
 /// flags read, at least one of which is in `locks`; takes none then.
+///
+/// Beyond erts (docs/runtime/process-locks.md), which always guesses an unlocked word first: a
+/// thread that asks for minor locks alone mostly runs the process and holds MAIN, so the guess
+/// would always miss and cost a second locked instruction. It reads the word first instead.
+/// Whoever wants MAIN mostly comes from another process that is not running, where the guess
+/// holds and takes the cache line exclusively at once.
 // Port of erts/emulator/beam/erl_process_lock.h:595-620 (erts_proc_raw_trylock__),
 // OTP-29.1.1.
 #[inline(always)]
 pub fn erts_proc_raw_trylock(p: &NativeAbi, locks: ErtsProcLocks) -> ErtsProcLocks {
     let lck = &p.lock;
     let mut expct_lflgs = 0;
+    if locks & ERTS_PROC_LOCK_MAIN == 0 {
+        expct_lflgs = lck.flags_read();
+        if expct_lflgs & locks != 0 {
+            return expct_lflgs;
+        }
+    }
     loop {
         let lflgs = lck.flags_cmpxchg_acqb(expct_lflgs | locks, expct_lflgs);
         if lflgs == expct_lflgs {

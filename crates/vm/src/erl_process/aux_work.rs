@@ -418,8 +418,8 @@ impl ErtsSchedulerData {
     }
 
     /// `handle_aux_work(&esdp->aux_work_data, aux_work, 0)` of `erts_schedule`. What is left to
-    /// do at once stays due at the next pass, as in erts.
-    pub(super) fn handle_due_aux_work(&self, aux_work: u32) {
+    /// do at once stays due at the next pass, as in erts; returns whether there is any.
+    pub(super) fn handle_due_aux_work(&self, aux_work: u32) -> bool {
         let more = handle_aux_work(
             Some(self),
             &self.aux_work_data,
@@ -427,13 +427,15 @@ impl ErtsSchedulerData {
             aux_work,
             false,
         );
-        if more & !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP == 0 {
+        let unfinished = more & !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP != 0;
+        if !unfinished {
             self.aux_work_data.batch_next.set(
                 self.reductions
                     .load(Ordering::Relaxed)
                     .wrapping_add(arinsal_erts_process::ERTS_AUX_WORK_BATCH_REDUCTIONS),
             );
         }
+        unfinished
     }
 }
 

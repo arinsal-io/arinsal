@@ -98,6 +98,8 @@ pub struct ErtsSchedulerData {
     pub last_os_monotonic_time: Cell<i64>,
     /// `esdp->check_time_reds`, reset by a monotonic clock read.
     pub check_time_reds: Cell<u32>,
+    /// Beyond erts: when the periodic part of `erts_schedule` is due.
+    pub(crate) duties: super::sched_duties::SchedDuties,
     /// `esdp->thr_id`, `esdp->unique` and `esdp->ref`.
     pub ref_unique: unique::SchedRefUnique,
     /// `esdp->nif_select_fds`: descriptors whose NIF read signals this scheduler has converted
@@ -470,6 +472,7 @@ pub(super) fn build_normal_scheduler_data(
         last_monotonic_time: Cell::new(0),
         last_os_monotonic_time: Cell::new(i64::MIN),
         check_time_reds: Cell::new(0),
+        duties: Default::default(),
         ssi,
         aux_work_data,
         timer_wheel: Cell::new(None),
@@ -533,6 +536,7 @@ pub(super) fn build_dirty_scheduler_data(
         last_monotonic_time: Cell::new(0),
         last_os_monotonic_time: Cell::new(i64::MIN),
         check_time_reds: Cell::new(0),
+        duties: Default::default(),
         ssi,
         aux_work_data: ErtsAuxWorkData::new(thr_id as usize, ssi, 0),
         timer_wheel: Cell::new(None),

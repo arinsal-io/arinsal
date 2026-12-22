@@ -20,6 +20,8 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
+mod block_cache;
+
 /// Normal schedulers of the test runtime (`+S 3`): scheduler `n` owns instance `n`.
 const SCHEDULERS: usize = 3;
 
@@ -1221,6 +1223,7 @@ fn instance_locks_are_taken_only_by_the_owner_paths() {
             "free_thr_pref",
             "drain_deallocations",
             "flush_deallocations",
+            "validate",
             "stop",
             "fix_shrink",
             "alcu_info",

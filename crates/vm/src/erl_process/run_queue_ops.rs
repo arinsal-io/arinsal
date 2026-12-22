@@ -994,20 +994,25 @@ pub(super) extern "C" fn runq_supervisor(_unused: *mut c_void) -> *mut c_void {
 }
 
 // Port of erts/emulator/beam/erl_process.c:5600-5607 (runq_get_wakeup_other_params), OTP-29.1.1.
+// `passes`: the passes of `erts_schedule` this check stands for (docs/runtime/scheduler-duties.md).
 #[inline]
-pub(super) fn runq_check_wakeup_other(rq: &'static run_queue::ErtsRunQueue) {
+pub(super) fn runq_check_wakeup_other(rq: &'static run_queue::ErtsRunQueue, passes: i32) {
     let params = &SCHED_WAKEUP_OTHER_PARAMS[rq.scheduler().sched_type as usize];
     // `wo_params->check(rq, flags)`: the function `set_wakeup_other_data` chose for the type.
     if params.type_.load(Ordering::Relaxed) == ErtsSchedWakeupOtherType::Legacy as u8 {
-        wakeup_other_check_legacy(rq, params);
+        wakeup_other_check_legacy(rq, params, passes);
     } else {
-        wakeup_other_check(rq, params);
+        wakeup_other_check(rq, params, passes);
     }
 }
 
 // Port of erts/emulator/beam/erl_process.c:5610 (wakeup_other_check), OTP-29.1.1.
 #[inline(never)]
-fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &ErtsWakeupOtherParams) {
+fn wakeup_other_check(
+    rq: &'static run_queue::ErtsRunQueue,
+    params: &ErtsWakeupOtherParams,
+    passes: i32,
+) {
     let wo_reds = rq.wakeup_other_reds.load(Ordering::Relaxed);
     if wo_reds != 0 {
         let left_len = rq.total_len() - 1;
@@ -1021,7 +1026,7 @@ fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &ErtsWakeupO
         } else {
             let wakeup_other = previous
                 .wrapping_add(left_len.wrapping_mul(wo_reds))
-                .wrapping_add(WAKEUP_OTHER_FIXED_INC);
+                .wrapping_add(passes.wrapping_mul(WAKEUP_OTHER_FIXED_INC));
             rq.wakeup_other.store(wakeup_other, Ordering::Relaxed);
             if wakeup_other > params.limit.load(Ordering::Relaxed) {
                 if rq.ix >= erts_no_schedulers() {
@@ -1041,7 +1046,11 @@ fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &ErtsWakeupO
 }
 
 // Port of erts/emulator/beam/erl_process.c:5680 (wakeup_other_check_legacy), OTP-29.1.1.
-fn wakeup_other_check_legacy(rq: &'static run_queue::ErtsRunQueue, params: &ErtsWakeupOtherParams) {
+fn wakeup_other_check_legacy(
+    rq: &'static run_queue::ErtsRunQueue,
+    params: &ErtsWakeupOtherParams,
+    passes: i32,
+) {
     let wo_reds = rq.wakeup_other_reds.load(Ordering::Relaxed);
     if wo_reds != 0 {
         let len = rq.total_len();
@@ -1053,7 +1062,7 @@ fn wakeup_other_check_legacy(rq: &'static run_queue::ErtsRunQueue, params: &Erts
         } else if previous < params.limit.load(Ordering::Relaxed) {
             let wakeup_other = previous
                 .wrapping_add(len.wrapping_mul(wo_reds))
-                .wrapping_add(WAKEUP_OTHER_FIXED_INC);
+                .wrapping_add(passes.wrapping_mul(WAKEUP_OTHER_FIXED_INC));
             rq.wakeup_other.store(wakeup_other, Ordering::Relaxed);
         } else {
             if balance::no_empty_run_queues() != 0 {
