@@ -153,6 +153,17 @@ const CASES: &[&str] = &[
     "wait_for_second_message",
 ];
 
+/// The messages in a case that wake a waiting receiver. OTP queues such a message outside the
+/// receiver, which spends 4 reductions on fetching it (`erts_proc_sig_receive_helper`); here
+/// its sender puts it where the fetch would (docs/runtime/direct-signals.md).
+fn wakeups(function: &str) -> i64 {
+    match function {
+        "ping_pong_100" | "call_marker_100" => 100,
+        "wait_for_second_message" => 1,
+        _ => 0,
+    }
+}
+
 fn reductions(term: &OwnedTerm) -> i64 {
     match term {
         OwnedTerm::Int(reds) => *reds,
@@ -177,6 +188,7 @@ fn receive_and_signal_reductions_match_otp() {
             .eval_scheduled_reductions(MODULE, function, &[], 1, 4_000)
             .unwrap();
         let (expected, actual) = (reductions(&expected), reductions(&actual.term));
+        let expected = expected - 4 * wakeups(function);
         if expected != actual {
             mismatches.push(format!("{function}: OTP {expected}, Arinsal {actual}"));
         }

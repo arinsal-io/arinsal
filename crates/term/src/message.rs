@@ -75,7 +75,10 @@ pub struct ErtsSignalPrivQueues {
     pub recv_mrk_blk: *mut ErtsRecvMarkerBlock,
     /// `sig_qs.flags`.
     pub flags: u32,
-    _pad_flags: u32,
+    /// Beyond erts, in the padding of `sig_qs`: the messages at the end of the inner queue
+    /// that a sender put there and no receive or fetch has reached. In erts they would still be
+    /// in the outer queue (arinsal_vm `erl_proc_sig_queue/direct.rs`).
+    pub unfetched: u32,
 }
 
 impl Default for ErtsSignalPrivQueues {
@@ -92,7 +95,7 @@ impl Default for ErtsSignalPrivQueues {
             mlenoffs: 0,
             recv_mrk_blk: std::ptr::null_mut(),
             flags: 0,
-            _pad_flags: 0,
+            unfetched: 0,
         }
     }
 }

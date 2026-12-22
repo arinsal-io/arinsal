@@ -44,6 +44,14 @@ impl ProcRef {
                     || words.token.classify() == arinsal_term::TermKind::Tuple
             );
         }
+        // Beyond erts (docs/runtime/direct-signals.md).
+        if msgq.is_none()
+            && messages.is_single()
+            && crate::erl_proc_sig_queue::try_push_private(self, receiver_locks, &mut messages)
+        {
+            self.erts_proc_notify_new_message(receiver_locks);
+            return;
+        }
         let locks = receiver_locks
             | if msgq.is_some() {
                 ERTS_PROC_LOCK_MSGQ
@@ -133,7 +141,7 @@ pub fn erts_queue_proc_message<'p>(
     mp.message_words_mut().term = msg;
     mp.set_from(from);
     let mut messages = ErtsSignalRun::new(mp, 1);
-    prepend_pending_sig_maybe(sender, receiver, &mut messages);
+    prepend_pending_sig_maybe(sender, receiver, receiver_locks, &mut messages);
     receiver.queue_messages(from, messages, msgq, receiver_locks, None);
 }
 
@@ -150,16 +158,18 @@ pub(crate) fn erts_queue_proc_messages<'p>(
     if std::ptr::eq(sender, &**receiver) {
         sender.set_maybe_self_sigs();
     }
-    prepend_pending_sig_maybe(sender, receiver, &mut messages);
+    prepend_pending_sig_maybe(sender, receiver, receiver_locks, &mut messages);
     receiver.queue_messages(sender.pid().into(), messages, msgq, receiver_locks, None);
 }
 
-/// Put the sender's pending signal to `receiver`, if any, in front of `messages`.
+/// Apply the sender's pending signal to `receiver`, if any, or put it in front of `messages`
+/// (docs/runtime/direct-signals.md).
 // Port of erts/emulator/beam/erl_message.c:463 (prepend_pending_sig_maybe), OTP-29.1.1.
 #[inline]
 fn prepend_pending_sig_maybe(
     sender: &Process,
     receiver: &ProcRef,
+    receiver_locks: ErtsProcLocks,
     messages: &mut ErtsSignalRun<Event>,
 ) {
     // `esdp = sender->scheduler_data`.
@@ -167,6 +177,8 @@ fn prepend_pending_sig_maybe(
         esdp.pending_signal.take_for(receiver.id().word())
     })
     .flatten()
+        && let Some(held) =
+            crate::erl_proc_sig_queue::try_apply_held_monitor(receiver, receiver_locks, held)
     {
         messages.prepend_non_message(held);
     }

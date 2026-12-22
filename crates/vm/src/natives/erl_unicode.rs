@@ -1157,14 +1157,18 @@ fn do_bif_utf8_to_list(
     with_aligned_bytes(orig_bin, |bytes| {
         let size = bytes.len();
         let mut left = allowed_iterations(p.process()) as i32;
-        let starts = if state == ERTS_UTF8_ANALYZE_MORE && num_bytes_to_process == 0 {
+        // A character has at most four bytes: a longer binary cannot pass the test below, and
+        // counting it would be work without a yield.
+        let first_call = state == ERTS_UTF8_ANALYZE_MORE && num_bytes_to_process == 0;
+        let most_chars = usize::try_from(left).unwrap_or(0) / 2;
+        let starts = if first_call && size <= 4 * most_chars {
             raw::count_starts(bytes)
         } else {
             0
         };
         // erts analyzes and builds without a trap when the iterations last for both. Then one
         // walk does both; otherwise they are the two phases below.
-        let in_one_walk = starts != 0 && 2 * starts <= left as usize;
+        let in_one_walk = starts != 0 && starts <= most_chars;
         let mut built = tail;
         if in_one_walk {
             let heap = p.heap_mut();

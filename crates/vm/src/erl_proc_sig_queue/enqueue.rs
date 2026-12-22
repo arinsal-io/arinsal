@@ -196,10 +196,14 @@ fn queue_signal_first_last_done(
     sender: Option<&Process>,
     from: arinsal_term::Term,
     signal: &mut Option<OwnedSignal<Event>>,
-    pending: Option<OwnedSignal<Event>>,
+    mut pending: Option<OwnedSignal<Event>>,
     force_flush: bool,
     op: u32,
 ) -> bool {
+    // Beyond erts (docs/runtime/direct-signals.md).
+    if super::direct::try_apply_monitor_signal(&process, signal, &mut pending, op) {
+        return true;
+    }
     // erl_proc_sig_queue.c:1190-1205 (proc_queue_signal): mark a self signal, then enqueue
     // first..last as one run, including any process monitor held for this receiver.
     if sender.is_some_and(|sender| std::ptr::eq(sender, &**process)) {

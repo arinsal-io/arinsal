@@ -12,6 +12,7 @@ use crate::{ErtsProcLocks, ErtsSchedulerData, Pid, ProcRef};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Atom, Term, TermBuilder, VecHeap, atoms, copy_term, global_atoms};
 use smallvec::SmallVec;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -875,12 +876,22 @@ pub(crate) fn start_tracee(
     if how_on
         && flags & RECEIVE != 0
         && let Some((_, tracee, locks)) = process
-        && tracee
+    {
+        // Beyond erts (docs/runtime/direct-signals.md).
+        // The caller keeps both locks.
+        let mut main = ManuallyDrop::new(crate::MainLock::from_held(tracee.native_abi()));
+        let mut msgq = ManuallyDrop::new(crate::MsgqLock::from_held(tracee.native_abi()));
+        crate::erl_proc_sig_queue::give_back_unfetched(
+            &mut crate::CP::new(tracee, &mut main),
+            &mut msgq,
+        );
+        if tracee
             .proc_state()
             .read_nob()
             .intersects(crate::psflg::MSG_SIG_IN_Q)
-    {
-        crate::erts_proc_notify_new_message(tracee, locks);
+        {
+            crate::erts_proc_notify_new_message(tracee, locks);
+        }
     }
     true
 }

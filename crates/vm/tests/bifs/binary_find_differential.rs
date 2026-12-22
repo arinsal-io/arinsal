@@ -1,9 +1,45 @@
 use arinsal_difftest::{CallResult, RefErl};
 use similar_asserts::assert_eq;
 
+/// `count(Needle, Reds, F)`: the cost `Reds` of the call `F`, to be equal to OTP's, or tagged for
+/// `assert_at_most_otp` when it searches for a needle of 2 to 32 bytes.
+///
+/// `process_info(_, reductions)` counts only the first and the last slice of a call that yields
+/// more than once, so it does not grow with the work. The yields come first: another process of the
+/// only scheduler gets one turn for each. (A `running` trace would count them too, but it allocates
+/// on the heap where a search that yielded holds its result open.)
+const COUNT: &str = r#"
+count(Needle, Reds, F) when byte_size(Needle) >= 2, byte_size(Needle) =< 32 ->
+    {reds, yields(Reds, F) * 1000000 + Reds};
+count(_, Reds, _) -> Reds.
+%% The counter shows a whole slice as soon as a call yields.
+yields(Reds, _) when Reds < 3900 -> 0;
+yields(_, F) ->
+    Peer = spawn(fun() -> turns(0) end),
+    Before = turns_of(Peer),
+    F(),
+    Yields = turns_of(Peer) - Before,
+    exit(Peer, kill),
+    Yields.
+turns(N) ->
+    receive {turns, To} -> To ! {turns, N} after 0 -> ok end,
+    erlang:yield(),
+    turns(N + 1).
+turns_of(Peer) ->
+    Peer ! {turns, self()},
+    receive {turns, N} -> N end.
+"#;
+
+/// OTP and this runtime on one scheduler each, for [`COUNT`].
+fn on_one_scheduler() -> (RefErl, std::sync::MutexGuard<'static, crate::common::Vm>) {
+    crate::common::Vm::request_eval_plus_s(1);
+    let reference = RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29 reference");
+    (reference, crate::common::node())
+}
+
 #[test]
 fn binary_match_matches_split_match_otp_results_and_reductions() {
-    let reference = RefErl::start().expect("OTP 29 reference");
+    let (reference, mut vm) = on_one_scheduler();
     let source = r#"
 -module(binary_find_differential).
 -export([run/0]).
@@ -30,24 +66,25 @@ run() ->
              fun(S, P, O) -> binary:split(S, P, O) end, fun(S, P, _) -> binary:match(S, P) end,
              fun(S, P, _) -> binary:matches(S, P) end, fun(S, P, _) -> binary:split(S, P) end],
     Compile = [f(fun() -> element(1, binary:compile_pattern(P)) end) || P <- Pats],
-    Results = [{erlang:phash2(f(fun() -> C(S, P, O) end)), f(fun() -> reds(fun() -> C(S, P, O) end) end)}
+    Results = [{erlang:phash2(f(fun() -> C(S, P, O) end)),
+                f(fun() -> F = fun() -> C(S, P, O) end, count(P, reds(F), F) end)}
                || S <- Subjects, P <- Pats, O <- Opts, C <- Calls, valid(S, P, O)],
-    {Compile, length(Results), erlang:phash2(Results)}.
+    {Compile, length(Results), Results}.
 %% Keep the number of combinations of the large subjects bounded.
 valid(S, _P, O) when is_binary(S), byte_size(S) > 100000 -> O =:= [] orelse O =:= [global];
 valid(_, _, _) -> true.
 "#;
+    let source = format!("{source}{COUNT}");
     let beam = reference
-        .compile_named("binary_find_differential", source, &[])
+        .compile_named("binary_find_differential", &source, &[])
         .unwrap();
     reference.load("binary_find_differential", &beam).unwrap();
     let expected = reference.call("binary_find_differential", "run", &[]);
-    let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("binary_find_differential", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    crate::common::iodata_reductions::assert_at_most_otp(expected, actual.term);
 }
 
 #[test]
@@ -193,10 +230,10 @@ run() ->
 }
 
 /// A 2 MB subject with 500000 matches traps many times in the search phase and in the result
-/// phase (`BFResult`) of `matches/2,3` and `split/3 [global]`; results and reductions equal OTP.
+/// phase (`BFResult`) of `matches/2,3` and `split/3 [global]`.
 #[test]
 fn binary_global_result_phase_matches_otp_results_and_reductions() {
-    let reference = RefErl::start().expect("OTP 29 reference");
+    let (reference, mut vm) = on_one_scheduler();
     let source = r#"
 -module(binary_global_result_differential).
 -export([run/0]).
@@ -220,16 +257,21 @@ run() ->
              fun(S) -> binary:split(S, AC, [global, trim]) end,
              fun(S) -> binary:split(S, BM, [global, trim_all]) end,
              fun(S) -> binary:split(S, <<"c,">>, [global, trim, {scope, {5, 2000000}}]) end],
-    [reds(fun() -> C(S) end) || S <- [Subject, Tail], C <- Calls].
+    Needles = [<<",">>, multi, <<"c,">>, <<",">>, multi, <<",">>, <<"c,">>],
+    [begin
+         F = fun() -> C(S) end,
+         {Reds, Hash, Length} = reds(F),
+         {count(Needle, Reds, F), Hash, Length}
+     end || S <- [Subject, Tail], {Needle, C} <- lists:zip(Needles, Calls)].
 "#;
+    let source = format!("{source}{COUNT}");
     let module = "binary_global_result_differential";
-    let beam = reference.compile_named(module, source, &[]).unwrap();
+    let beam = reference.compile_named(module, &source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
-    let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    crate::common::iodata_reductions::assert_at_most_otp(expected, actual.term);
 }
 
 /// Option-list and pattern edge cases of erl_bif_binary.c: improper option tails (accepted by
@@ -239,7 +281,7 @@ run() ->
 /// large subject (search-phase traps of `match/2,3` and `split/2,3`).
 #[test]
 fn binary_find_option_and_pattern_edges_match_otp() {
-    let reference = RefErl::start().expect("OTP 29 reference");
+    let (reference, mut vm) = on_one_scheduler();
     let source = r#"
 -module(binary_find_edges_differential).
 -export([run/0]).
@@ -251,6 +293,7 @@ reds(F) ->
     R = f(F),
     {reductions, A} = process_info(self(), reductions),
     {A - B, R}.
+counted(Needle, F) -> {Reds, R} = reds(F), {count(Needle, Reds, fun() -> f(F) end), R}.
 unaligned(B) -> <<_:3, U/binary>> = <<0:3, B/binary>>, U.
 run() ->
     process_flag(min_heap_size, 4000000),
@@ -270,35 +313,40 @@ run() ->
     Calls = [fun(Sub, P, O) -> binary:match(Sub, P, O) end,
              fun(Sub, P, O) -> binary:matches(Sub, P, O) end,
              fun(Sub, P, O) -> binary:split(Sub, P, O) end],
-    Edges = [reds(fun() -> C(Sub, P, O) end) || Sub <- [S, U], P <- Pats, O <- Opts, C <- Calls],
+    Needle = fun(P) when P =:= BM -> <<"se">>; (P) -> P end,
+    Edges = [counted(Needle(P), fun() -> C(Sub, P, O) end)
+             || Sub <- [S, U], P <- Pats, O <- Opts, C <- Calls],
     Splits = [binary:split(Sub, P, O)
               || Sub <- [<<",a,,b,">>, <<",">>, <<",,">>, <<"a,">>, <<",a">>, <<>>],
                  P <- [<<",">>, [<<",">>, <<"a">>]],
                  O <- [[], [trim], [trim_all], [global], [global, trim], [global, trim_all]]],
     Big = binary:copy(<<"abcdefghij">>, 300000),
     BigEnd = <<Big/binary, "needle", Big/binary, "needle">>,
-    Far = [reds(fun() -> C() end)
-           || C <- [fun() -> binary:match(BigEnd, <<"needle">>) end,
-                    fun() -> binary:match(BigEnd, [<<"needle">>, <<"nee">>, <<"zz">>]) end,
-                    fun() -> binary:split(BigEnd, <<"needle">>) end,
-                    fun() -> binary:split(BigEnd, [<<"needle">>, <<"q">>], [trim]) end,
-                    fun() -> binary:matches(BigEnd, [<<"needle">>, <<"eed">>]) end,
-                    fun() -> binary:split(BigEnd, <<"needle">>, [global, trim_all]) end,
-                    fun() -> binary:match(unaligned(BigEnd), <<"needle">>,
-                                          [{scope, {byte_size(BigEnd), -3000000}}]) end,
-                    fun() -> binary:match(Big, <<"x">>) end,
-                    fun() -> binary:match(Big, <<"jab">>) end]],
+    Far = [counted(P, fun() -> C(P) end)
+           || {P, C} <- [
+                {<<"needle">>, fun(P) -> binary:match(BigEnd, P) end},
+                {[<<"needle">>, <<"nee">>, <<"zz">>], fun(P) -> binary:match(BigEnd, P) end},
+                {<<"needle">>, fun(P) -> binary:split(BigEnd, P) end},
+                {[<<"needle">>, <<"q">>], fun(P) -> binary:split(BigEnd, P, [trim]) end},
+                {[<<"needle">>, <<"eed">>], fun(P) -> binary:matches(BigEnd, P) end},
+                {<<"needle">>, fun(P) -> binary:split(BigEnd, P, [global, trim_all]) end},
+                {<<"needle">>, fun(P) -> binary:match(unaligned(BigEnd), P,
+                                                      [{scope, {byte_size(BigEnd), -3000000}}]) end},
+                {<<"x">>, fun(P) -> binary:match(Big, P) end},
+                {<<"jab">>, fun(P) -> binary:match(Big, P) end},
+                {<<Big:40/binary, "needle">>, fun(P) -> binary:match(BigEnd, P) end},
+                {<<"eedle", Big:35/binary>>, fun(P) -> binary:matches(BigEnd, P) end}]],
     Compile = [f(fun() -> element(1, binary:compile_pattern(P)) end)
                || P <- [[<<"a">>], [<<"a">>, <<"a">>], unaligned(<<"ab">>), [<<>>, <<"a">>],
                         [<<"a">> | x], <<1:7>>, 42]],
-    {erlang:phash2(Edges), Splits, Far, Compile}.
+    {Edges, Splits, Far, Compile}.
 "#;
+    let source = format!("{source}{COUNT}");
     let module = "binary_find_edges_differential";
-    let beam = reference.compile_named(module, source, &[]).unwrap();
+    let beam = reference.compile_named(module, &source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
-    let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    crate::common::iodata_reductions::assert_at_most_otp(expected, actual.term);
 }

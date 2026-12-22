@@ -105,6 +105,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         q.last = InqField::head(&mut q.first);
         q.save = q.last;
         q.mq_len = 0;
+        q.unfetched = 0;
         while let Some(current) = node {
             // A marker node is the block's and is only unlinked.
             node = Sig::take_next(current);
@@ -210,7 +211,9 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     pub fn set_save_next(&mut self) {
         self.debug_check_anchor();
         let node = Sig::load_next(self.q().save).expect("set_save_next at a message");
-        self.q_mut().save = Sig::next_field(node);
+        let q = self.q_mut();
+        q.save = Sig::next_field(node);
+        q.unfetched = 0;
     }
 
     /// `erts_msgq_set_save_end`: the save pointer at the end of the queue.
@@ -345,6 +348,55 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         q.last = Sig::next_field(node);
     }
 
+    /// Append a message its sender puts here instead of in the outer queue, if the next
+    /// receive starts at it or at another such message: a receive that finds no message at
+    /// the save pointer fetches the outer queue, so the message is where that fetch puts it.
+    #[inline(always)]
+    pub fn push_unfetched(
+        &mut self,
+        messages: &mut arinsal_term::erl_proc_sig_queue::ErtsSignalRun<T>,
+    ) -> bool {
+        let q = self.q_mut();
+        if q.unfetched == 0 && q.save != q.last {
+            return false;
+        }
+        q.unfetched += 1;
+        self.push_back(messages.pop_front().expect("a message to queue"));
+        true
+    }
+
+    /// Move the messages of [`Self::push_unfetched`] no receive has reached to the front of the
+    /// outer queue. There is at least one.
+    pub fn give_back_unfetched(&mut self, inq: &mut ErtsSignalInQueue) {
+        let q = self.q_mut();
+        let count = std::mem::take(&mut q.unfetched) as usize;
+        let mut fetched = q.mq_len - count as isize;
+        let mut field = InqField::head(&mut q.first);
+        loop {
+            let node = Sig::load_next(field).expect("the unfetched messages end the queue");
+            if RecvMarker::of(node).is_none() {
+                if fetched == 0 {
+                    break;
+                }
+                fetched -= 1;
+            }
+            field = Sig::next_field(node);
+        }
+        let mut given = ErtsSignalInQueue::new_unbound();
+        given.init();
+        given.link_node_run(
+            Sig::load_next(field).expect("the first unfetched message"),
+            q.last,
+            count,
+        );
+        Sig::store_next(field, None);
+        q.last = field;
+        q.mq_len -= count as isize;
+        // The outer queue starts with them: `inq` goes after them and back into its place.
+        given.append(inq);
+        inq.append(&mut given);
+    }
+
     /// Link a receive marker at the end of the queue (`recv_marker_insert`: "Insert in
     /// message queue").
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4290 (recv_marker_insert), OTP-29.1.1.
@@ -388,6 +440,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         use crate::erl_process::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
 
         debug_assert!(!incoming.is_empty());
+        self.q_mut().unfetched = 0;
         if !incoming.has_non_messages()
             && self.middle_queue().is_empty()
             && trace_flags.load(Ordering::Acquire) & (F_SENSITIVE | F_TRACE_RECEIVE)
@@ -593,6 +646,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     #[inline]
     pub fn unlink_at_save(&mut self) -> Option<OwnedSignal<T>> {
         self.debug_check_anchor();
+        self.q_mut().unfetched = 0;
         self.unlink_field(NextField(self.q().save))
     }
 }
@@ -728,6 +782,43 @@ mod tests {
         // A queue cleared with a marker in it leaves the marker to its block.
         list.push_back_marker(second_marker.signal());
         list.push_back(node(3));
+        list.clear();
+    }
+
+    #[test]
+    fn unfetched_messages_go_back_ahead_of_the_outer_queue() {
+        arinsal_alloc::typed::configure(1, 0);
+        let run = |value| arinsal_term::erl_proc_sig_queue::ErtsSignalRun::new(node(value), 1);
+        let mut marker: Box<RecvMarker> = Box::default();
+        let mut qs = Box::<ErtsSignalPrivQueues>::default();
+        let mut inq = Box::new(ErtsSignalInQueue::new_unbound());
+        inq.init();
+        let mut list = MessageQueueList::<V>::new(&mut qs);
+        list.init_in_place();
+        list.push_back(node(1));
+        // The next receive looks at 1 first: a fetch comes later than that.
+        assert!(!list.push_unfetched(&mut run(2)));
+        list.set_save_next();
+        let end = list.last_field();
+        list.insert_marker_at(end, &mut marker);
+        list.set_save_end();
+        assert!(list.push_unfetched(&mut run(2)));
+        assert!(list.push_unfetched(&mut run(3)));
+        inq.push_back_node(node(4));
+        list.give_back_unfetched(&mut inq);
+        assert_eq!(values(&list), [1]);
+        assert_eq!(list.len(), 1);
+        assert!(list.peek().is_none());
+        assert_eq!(inq.mlenoffs(), 3);
+        list.append(&mut inq);
+        assert_eq!(values(&list), [1, 2, 3, 4]);
+        assert_eq!(list.peek().map(Val::of), Some(Val(2)));
+        // Reached by a receive: they stay.
+        assert!(list.unlink_at_save().is_some());
+        list.set_save_end();
+        assert!(list.push_unfetched(&mut run(5)));
+        list.set_save_next();
+        assert_eq!(list.q().unfetched, 0);
         list.clear();
     }
 

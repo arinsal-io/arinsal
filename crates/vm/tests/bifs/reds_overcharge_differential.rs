@@ -272,6 +272,13 @@ const MATCHING_CASES: &[Case] = &[
         "binary:match(In, <<250, 251, 252>>)",
     ),
     case(
+        "binary_match_longer_than_a_block",
+        STD,
+        1,
+        "bytes(N)",
+        "binary:match(In, binary:copy(<<250, 251, 252>>, 11))",
+    ),
+    case(
         "binary_match_list",
         STD,
         1,

@@ -114,17 +114,27 @@ fn both(function: &str) -> (OwnedTerm, OwnedTerm) {
     (expected, actual.term)
 }
 
+/// Tens of reductions per exit. The `go` that wakes a process costs it 4 reductions less than
+/// in OTP (docs/runtime/direct-signals.md), which may round down by one.
+fn assert_tens_per_exit(function: &str) {
+    let (OwnedTerm::Int(expected), OwnedTerm::Int(actual)) = both(function) else {
+        panic!("{function} returns an integer");
+    };
+    assert!(expected >= 10);
+    assert!(
+        (expected - 1..=expected).contains(&actual),
+        "{function}: OTP {expected}, Arinsal {actual}"
+    );
+}
+
 #[test]
 fn exit_reductions_match_otp() {
-    let (expected, actual) = both("per_exit");
-    similar_asserts::assert_eq!(expected, actual);
-    assert!(matches!(expected, OwnedTerm::Int(reds) if reds >= 10));
+    assert_tens_per_exit("per_exit");
 }
 
 #[test]
 fn exit_budget_is_not_charged_to_the_scheduler() {
-    let (expected, actual) = both("per_exit_with_timers");
-    similar_asserts::assert_eq!(expected, actual);
+    assert_tens_per_exit("per_exit_with_timers");
 }
 
 #[test]

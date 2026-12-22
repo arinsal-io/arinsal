@@ -64,9 +64,16 @@ fn release_port(port: *mut ()) {
     drop(unsafe { crate::drv::PortRef::from_raw(port.cast::<crate::drv::PortStruct>()) });
 }
 
-// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1, with
+// the run queue of the scheduler whose process activates the port as the starting queue
+// (beyond erts: port affinity, see `port_wake_run_queue`).
 pub(crate) fn erts_port_task_schedule(port: &crate::drv::Port) {
     let mut queue = crate::run_queue::erts_port_runq(port);
+    if let Some(start) = crate::erl_process::port_wake_run_queue(queue.run_queue()) {
+        port.run_queue().set(start);
+        drop(queue);
+        queue = crate::run_queue::erts_port_runq(port);
+    }
     if let Some(target) = crate::balance::erts_check_emigration_need(
         queue.run_queue(),
         crate::balance::PORT_PRIO_LEVEL,

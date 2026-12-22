@@ -1780,16 +1780,17 @@ pub extern "C" fn beam_jit_wait_locked(
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitLockedFn = beam_jit_wait_locked;
 
 /// Run the schedule-in message queue monitor check on the PSD slot and the private queue.
+/// Returns whether a session has a queue length limit.
 // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn schedule_in_long_msgq(c_p: &mut crate::process::CP<'_>) {
+pub(crate) fn schedule_in_long_msgq(c_p: &mut crate::process::CP<'_>) -> bool {
     let process = c_p.as_ptr();
     // SAFETY: the two disjoint fields are MAIN-owned.
     unsafe {
         crate::natives::erts_debug::schedule_in_long_msgq(
             &mut *crate::Process::psd_at(process),
             &mut (*process).heap.abi.sig_qs.flags,
-        );
+        )
     }
 }
 

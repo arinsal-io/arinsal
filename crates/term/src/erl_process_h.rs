@@ -591,8 +591,10 @@ pub struct NativeAbi {
     pub arity: u8,
     /// `p->max_arg_reg`: length of `arg_reg` (6 while it is `def_arg_reg`).
     pub max_arg_reg: u8,
-    /// Padding to align `arg_reg`.
-    pub _pad_135: u8,
+    /// Beyond erts, in a padding byte of `struct process`: the length of the process's last run,
+    /// written by its scheduler at schedule-out and read by the scheduler that wakes it
+    /// (arinsal_vm `erl_process/wake_affinity.rs`).
+    pub last_run: std::sync::atomic::AtomicU8,
     /// `p->arg_reg`: saved X registers, `def_arg_reg` until the file grows past six.
     pub arg_reg: *mut u64,
     /// `p->def_arg_reg[6]`; generated code keeps `REDS_IN` in `[5]` at offset 184.
@@ -821,7 +823,7 @@ impl Default for NativeAbi {
             schedule_count: std::sync::atomic::AtomicU8::new(0),
             arity: 0,
             max_arg_reg: 6,
-            _pad_135: 0,
+            last_run: std::sync::atomic::AtomicU8::new(0),
             arg_reg: std::ptr::null_mut(),
             def_arg_reg: [Term::NIL; 6],
             heap: std::ptr::null_mut(),

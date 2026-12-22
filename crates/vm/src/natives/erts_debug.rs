@@ -256,13 +256,14 @@ pub(crate) fn erts_chk_sys_mon_long_msgq_off(p: &mut crate::CP<'_>) {
 
 /// The long_message_queue part of the schedule-in: without any limit drop every low session
 /// and `FS_MON_MSGQ_LEN_HIGH`; with one, forget the low sessions whose limit is gone and
-/// check the upper limits again at the next growth of the queue.
+/// check the upper limits again at the next growth of the queue. Returns whether there is one.
 // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn schedule_in_long_msgq(psd: &mut AtomicPtr<ErtsPSD>, flags: &mut u32) {
+pub(crate) fn schedule_in_long_msgq(psd: &mut AtomicPtr<ErtsPSD>, flags: &mut u32) -> bool {
     if crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on.load(Ordering::Relaxed) == 0 {
         msgq_low::clear(psd);
         *flags &= !(FS_MON_MSGQ_LEN_LOW | FS_MON_MSGQ_LEN_HIGH);
+        false
     } else {
         if *flags & FS_MON_MSGQ_LEN_LOW != 0 {
             msgq_low::consolidate(psd, flags, |weak_id| {
@@ -279,6 +280,7 @@ pub(crate) fn schedule_in_long_msgq(psd: &mut AtomicPtr<ErtsPSD>, flags: &mut u3
             });
         }
         *flags |= FS_MON_MSGQ_LEN_HIGH;
+        true
     }
 }
 

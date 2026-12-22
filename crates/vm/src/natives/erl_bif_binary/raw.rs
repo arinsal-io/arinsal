@@ -2,6 +2,7 @@
 //! create_acdata, ac_add_one_pattern, ac_compute_failure_functions, and the
 //! `ERTS_MAGIC_BIN_DATA` reads of `ctx->pat_bin` and `ctx_bin`), OTP-29.1.1.
 
+use super::short_needle::{self, Search};
 use super::{
     ACFindAllState, ACFindFirstState, ALPHABET_SIZE, BF_FLAG_SPLIT_TRIM, BF_FLAG_SPLIT_TRIM_ALL,
     BFReturn, BMFindAllState, BMFindFirstState, BUILD_SUB_BITSTRING_HEAP_NEED,
@@ -546,13 +547,29 @@ pub(super) struct BoyerMoore {
 arinsal_term::magic_payload!(BoyerMoore => cleanup_my_data_bm);
 
 impl BoyerMoore {
+    #[inline(always)]
+    fn needle(&self) -> &[u8] {
+        // SAFETY: `create` copied `len` bytes behind the header, where they stay unchanged as
+        // long as the pattern lives.
+        unsafe { std::slice::from_raw_parts(self.needle as *const u8, self.len) }
+    }
+
+    /// Whether the needle is one for `short_needle`.
+    #[inline(always)]
+    pub(super) fn is_short(&self) -> bool {
+        (2..=short_needle::LONGEST).contains(&self.len)
+    }
+
     /// `create_bmdata`: `BM_SIZE_SINGLE()` or `BM_SIZE_MULTI(len)` bytes, the needle copied,
-    /// then `compute_badshifts` and `compute_goodshifts` for a needle longer than one byte.
+    /// then `compute_badshifts` and `compute_goodshifts` for a needle Boyer-Moore searches for.
     // Port of erts/emulator/beam/erl_bif_binary.c (create_bmdata), OTP-29.1.1.
     pub(super) fn create(x: &[u8]) -> ZeroCountMagicBin {
         let len = x.len();
         let needle_bytes = len.next_multiple_of(8);
         let shifts = if len > 1 { len + ALPHABET_SIZE } else { 0 };
+        // `short_needle` does not use the tables; the block has erts' size all the same, which
+        // `process_info(Pid, binary)` shows.
+        let has_tables = len > short_needle::LONGEST;
         let (bin, head, data) = allocate(
             Self {
                 needle: 0,
@@ -567,7 +584,7 @@ impl BoyerMoore {
         let (needle, tables) = unsafe {
             data.copy_from_nonoverlapping(x.as_ptr(), len);
             (*head).needle = data as usize;
-            if len > 1 {
+            if has_tables {
                 let good = data.add(needle_bytes).cast::<MaybeUninit<isize>>();
                 let bad = good.add(len);
                 (*head).good_shift = good as usize;
@@ -593,6 +610,106 @@ impl BoyerMoore {
 
 /// `MC_LOOP_FACTOR`: the bytes `memchr` scans per reduction.
 const MC_LOOP_FACTOR: usize = 8;
+
+/// Search for a needle for `short_needle` from `from` on: `memchr` for its last byte, as
+/// `bm_find_first_match` and `bm_find_all_non_overlapping` start, then blocks from the first
+/// place it finds. A last byte that is rare or missing is found, or not, faster by `memchr`.
+#[inline(always)]
+fn short_search(
+    scope: &[u8],
+    from: usize,
+    needle: &[u8],
+    reds: &mut usize,
+    on_match: impl FnMut(usize) -> bool,
+) -> Search {
+    let needle_last = needle.len() - 1;
+    let Some(positions) = scope
+        .get(from + needle_last..)
+        .filter(|left| !left.is_empty())
+    else {
+        return Search::Done;
+    };
+    // Leaves at least one reduction, as erts does.
+    let limit = 1 + (*reds - 1) * MC_LOOP_FACTOR;
+    let mem_read = positions.len().min(limit);
+    // SAFETY: `mem_read` bytes of the live slice `positions`.
+    let found = unsafe {
+        libc::memchr(
+            positions.as_ptr().cast(),
+            needle[needle_last].into(),
+            mem_read,
+        )
+    };
+    let skipped = if found.is_null() {
+        mem_read
+    } else {
+        found.addr() - positions.as_ptr().addr()
+    };
+    *reds -= skipped / MC_LOOP_FACTOR;
+    if !found.is_null() {
+        short_needle::search(scope, from + skipped, needle, reds, on_match)
+    } else if skipped == positions.len() {
+        Search::Done
+    } else {
+        Search::Restart(from + skipped)
+    }
+}
+
+/// The first match of a needle for `short_needle`.
+pub(super) fn short_find_first_match(ctx: &mut BinaryFindContext, haystack: &[u8]) -> BFReturn {
+    let needle = bm_data(ctx.pat_bin).needle();
+    let mut reds = ctx.reds;
+    let state = ctx.ff_mut().d.bm_mut();
+    let scope = &haystack[..state.len as usize];
+    let mut found = 0;
+    let end = short_search(scope, state.pos as usize, needle, &mut reds, |at| {
+        found = at;
+        false
+    });
+    if let Search::Restart(at) = end {
+        state.pos = at as isize;
+        return BFReturn::Restart;
+    }
+    ctx.reds = reds;
+    if end == Search::Done {
+        return BFReturn::NotFound;
+    }
+    let ff = ctx.ff_mut();
+    ff.pos.write(found);
+    ff.len.write(needle.len());
+    BFReturn::Ok
+}
+
+/// Every match of a needle for `short_needle`.
+pub(super) fn short_find_all_non_overlapping(
+    ctx: &mut BinaryFindContext,
+    haystack: &[u8],
+) -> BFReturn {
+    let needle = bm_data(ctx.pat_bin).needle();
+    let mut reds = ctx.reds;
+    let state = ctx.fa_mut().d.bm_mut();
+    let scope = &haystack[..state.len as usize];
+    let (mut m, mut allocated, mut out) = (state.m, state.allocated, state.out);
+    let end = short_search(scope, state.pos as usize, needle, &mut reds, |at| {
+        if m >= allocated {
+            (out, allocated) = out.grow(allocated);
+        }
+        out.write(m, at, needle.len());
+        m += 1;
+        true
+    });
+    (state.m, state.allocated, state.out) = (m, allocated, out);
+    if let Search::Restart(at) = end {
+        state.pos = at as isize;
+        return BFReturn::Restart;
+    }
+    ctx.reds = reds;
+    if m == 0 {
+        BFReturn::NotFound
+    } else {
+        BFReturn::Ok
+    }
+}
 
 /// Search for the first Boyer–Moore match inside the validated scope.
 // Port of erts/emulator/beam/erl_bif_binary.c (bm_find_first_match), OTP-29.1.1.

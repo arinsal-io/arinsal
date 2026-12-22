@@ -202,6 +202,8 @@ use run_queue_ops::{
     schedule_bound_processes, set_wakeup_other_data, suspend_run_queue, try_change_runq_proc,
     try_steal_task,
 };
+mod wake_affinity;
+pub(crate) use wake_affinity::{port_follow_caller, port_wake_run_queue};
 mod run_state;
 pub use run_state::{DirtyKind, ErtsTracerRefOwners, ErtsTracerRefs, Priority};
 use run_state::{Enqueue, StateChange, in_dirty_state};
@@ -487,6 +489,8 @@ mod in_signal_tests {
         drop(spawned);
         let input = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let state = input.proc_state();
+        // A sender that cannot take MAIN leaves the message in the outer queue.
+        let main = input.lock_main();
         crate::erts_queue_message(
             &input,
             0,
@@ -495,6 +499,7 @@ mod in_signal_tests {
             Term::atom(arinsal_term::atoms::SYSTEM),
             None,
         );
+        drop(main);
         assert_eq!(state.read_mb() & psflg::SIG_IN_Q, psflg::MSG_SIG_IN_Q);
         input.push(
             state,

@@ -1,12 +1,13 @@
-//! The reduction contract of the iodata BIFs (`docs/runtime/byte-list-building.md`): a call
-//! costs at most the reductions it costs in OTP and yields at most as often.
+//! The reduction contract of the iodata BIFs (`docs/runtime/byte-list-building.md`) and of the
+//! search for a needle of 2 to 32 bytes (`docs/runtime/binary-search.md`): a call costs at most
+//! the reductions it costs in OTP and yields at most as often.
 
 use arinsal_difftest::CallResult;
 use arinsal_etf::OwnedTerm;
 
-/// Whether a reduction case of this name calls one of those BIFs.
+/// Whether a reduction case of this name makes such a call.
 pub(crate) fn at_most_otp(case: &str) -> bool {
-    const PREFIXES: [&str; 7] = [
+    const PREFIXES: [&str; 8] = [
         "iolist_size",
         "list_to_bitstring",
         "l2b",
@@ -14,6 +15,7 @@ pub(crate) fn at_most_otp(case: &str) -> bool {
         "i2b",
         "bin_l2b",
         "i2iov",
+        "binary_match_multi",
     ];
     PREFIXES.iter().any(|prefix| case.starts_with(prefix))
 }

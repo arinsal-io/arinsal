@@ -381,7 +381,8 @@ fn schedule_in(
 ) -> (HeldMainLock, bool) {
     crate::msacc::erts_msacc_set_state(MsaccState::Emulator);
     let (mut cell, status) = process.lock_main_status();
-    crate::proc_create::raw::schedule_in_long_msgq(&mut CP::new(process, &mut cell));
+    let length_limit =
+        crate::proc_create::raw::schedule_in_long_msgq(&mut CP::new(process, &mut cell));
     let state = process.proc_state().read_nob();
     if !esdp.sched_type.is_dirty() {
         record_sched_stat(process, state, esdp.no);
@@ -400,6 +401,10 @@ fn schedule_in(
             !state.intersects(psflg::DIRTY_WORK) || state.intersects(psflg::RUNNING_SYS)
         };
         drop(status);
+        if length_limit && c_p.heap().abi.sig_qs.unfetched != 0 {
+            // Beyond erts (docs/runtime/direct-signals.md).
+            crate::erl_proc_sig_queue::give_back_unfetched(&mut c_p, &mut process.lock_msgq());
+        }
         // Port of erts/emulator/beam/erl_process.c:10287-10293 (erts_schedule:
         // `if (ERTS_IS_P_TRACED(p)) trace_schedule_in(p, state)`), OTP-29.1.1.
         if c_p.process().erts_trace_flags() & !crate::trace::F_SENSITIVE != 0 {
@@ -495,6 +500,7 @@ fn sched_out_proc(
         internal_sched_out_proc(&mut c_p, actual);
         proc_ref::raw::p_flags(p.ptr())
     };
+    super::wake_affinity::record_run(p, is_normal_sched, actual);
     p.schedule_out_locks();
     let profiled = crate::natives::misc::profile_runnable_procs();
     // erl_process.c:9739 (`esdp->reductions += reds`).

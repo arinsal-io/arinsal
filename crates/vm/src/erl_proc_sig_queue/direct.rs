@@ -1,0 +1,215 @@
+//! Process monitor signals applied, and alias messages accepted, by their sender. Beyond erts
+//! (docs/runtime/direct-signals.md): erts queues every monitor, demonitor and alias message on
+//! the receiver, which is scheduled to handle it. A receiver that executes nowhere and has no
+//! signal before this one is in the state its own handler would find it in, so the sender may
+//! run the handler's step itself under the receiver's main lock. The lock and state test is
+//! `erts_try_lock_sig_free_proc` of erts/emulator/beam/erl_process.c, OTP-29.1.1, without the
+//! message queue lock: messages do not order a monitor or an alias.
+
+use super::queues::MessageQueueList as MessageQueue;
+use crate::monitor_link::{node_flag, node_type};
+use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
+use crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on;
+use crate::receive::FS_NON_FETCH_CNT_MASK;
+use crate::sig_queue::OwnedSignal;
+use crate::{
+    CP, ERTS_PROC_LOCK_MAIN, ErtsProcLocks, Event, MainLock, MsgqLock, ProcRef, Process, psflg,
+};
+use arinsal_term::erl_proc_sig_queue::ErtsSignalRun;
+use arinsal_term::message::sigtag;
+use arinsal_term::{PsFlg, Term};
+use std::mem::ManuallyDrop;
+use std::sync::atomic::Ordering;
+
+/// Receiver states in which a signal goes through the queue: executing (its own code or a
+/// dirty handler may be inside the fields a signal changes), exiting, or with a non-message
+/// signal ahead of the new one.
+const QUEUE_STATE: PsFlg = psflg::RUNNING
+    .union(psflg::RUNNING_SYS)
+    .union(psflg::DIRTY_RUNNING)
+    .union(psflg::DIRTY_RUNNING_SYS)
+    .union(psflg::EXITING)
+    .union(psflg::FREE)
+    .union(psflg::NMSG_SIG_IN_Q)
+    .union(psflg::SIG_Q);
+
+/// Receiver states in which a message goes through the outer queue: behind another message
+/// there, and to a process that keeps its messages off heap or that is not about to run.
+const MESSAGE_QUEUE_STATE: PsFlg = QUEUE_STATE
+    .union(psflg::MSG_SIG_IN_Q)
+    .union(psflg::OFF_HEAP_MSGQ)
+    .union(psflg::SUSPENDED);
+
+/// Whether the sender may act for `rp`, whose main lock it holds. A signal the sender queued
+/// earlier shows in the state: it was set by this thread, or before the process moved here. A
+/// parallel sender buffer may hold one whose bit a fetch just cleared, and a traced or
+/// profiled receiver reports its scheduling, so both take the queue.
+#[inline(always)]
+fn is_sig_free(rp: &Process) -> bool {
+    !rp.proc_state().read_nob().intersects(QUEUE_STATE)
+        && !rp.has_buffers()
+        && rp.erts_trace_flags() & !crate::trace::F_SENSITIVE == 0
+        && !crate::natives::misc::profile_runnable_procs()
+}
+
+/// `erts_proc_trylock(rp, ERTS_PROC_LOCK_MAIN)` of a receiver the sender may act for.
+#[inline(always)]
+pub(super) fn try_lock_sig_free(rp: &ProcRef) -> Option<MainLock<'_>> {
+    // The first test keeps the lock word of an executing receiver out of this cache.
+    if rp.proc_state().read_nob().intersects(QUEUE_STATE) {
+        return None;
+    }
+    let main = rp.try_lock_main()?;
+    is_sig_free(rp).then_some(main)
+}
+
+/// Apply the process monitor held for the receiver of a message about to be queued, or give it
+/// back to go ahead of that message in the queue. `rp_locks` has the main lock when the message
+/// was built on the receiver's heap.
+#[inline]
+pub(crate) fn try_apply_held_monitor(
+    rp: &ProcRef,
+    rp_locks: ErtsProcLocks,
+    held: OwnedSignal<Event>,
+) -> Option<OwnedSignal<Event>> {
+    if rp_locks & ERTS_PROC_LOCK_MAIN == 0 {
+        let Some(mut main) = try_lock_sig_free(rp) else {
+            return Some(held);
+        };
+        CP::new(rp, &mut main).insert_target_monitor(held);
+        return None;
+    }
+    if !is_sig_free(rp) {
+        return Some(held);
+    }
+    // The sender releases the lock after it queued the message.
+    let mut main = ManuallyDrop::new(MainLock::from_held(rp.native_abi()));
+    CP::new(rp, &mut main).insert_target_monitor(held);
+    None
+}
+
+/// Append one message to the private queue of an on-heap receiver, where the fetch of its next
+/// receive would put it, when no signal is queued ahead of it. The caller notifies the receiver
+/// as for a message in the outer queue. `false` leaves the message to that queue: every message
+/// of an off-heap receiver goes there, as do messages of a run and those to a process in the
+/// middle of its queue.
+#[inline(always)]
+pub(crate) fn try_push_private(
+    rp: &ProcRef,
+    rp_locks: ErtsProcLocks,
+    messages: &mut ErtsSignalRun<Event>,
+) -> bool {
+    if rp.proc_state().read_nob().intersects(MESSAGE_QUEUE_STATE)
+        || erts_system_monitor_long_msgq_on.load(Ordering::Relaxed) != 0
+    {
+        return false;
+    }
+    if rp_locks & ERTS_PROC_LOCK_MAIN == 0 {
+        let Some(mut main) = rp.try_lock_main() else {
+            return false;
+        };
+        return CP::new(rp, &mut main).push_private(messages);
+    }
+    // The sender releases the lock after the wake-up.
+    let mut main = ManuallyDrop::new(MainLock::from_held(rp.native_abi()));
+    CP::new(rp, &mut main).push_private(messages)
+}
+
+/// Put the messages senders appended to the private queue of `rp`, as far as no receive has
+/// reached them, back into the outer queue, whose lock the caller holds: receive tracing
+/// starts, or there is a queue length limit, and both act on a message when it is fetched.
+pub(crate) fn give_back_unfetched(rp: &mut CP<'_>, msgq: &mut MsgqLock<'_>) {
+    if rp.heap().abi.sig_qs.unfetched == 0 {
+        return;
+    }
+    let process = rp.process();
+    MessageQueue::<Event>::new(&mut rp.heap_mut().abi.sig_qs)
+        .give_back_unfetched(process.sig_inq(msgq));
+    process.proc_state().read_bor_nob(psflg::MSG_SIG_IN_Q);
+}
+
+/// Apply a process monitor or demonitor signal, after the monitor held for the same receiver,
+/// instead of queueing it. `false` leaves both with the caller, which queues them.
+#[inline(always)]
+pub(super) fn try_apply_monitor_signal(
+    rp: &ProcRef,
+    signal: &mut Option<OwnedSignal<Event>>,
+    held: &mut Option<OwnedSignal<Event>>,
+    op: u32,
+) -> bool {
+    if !matches!(op, sigtag::OP_MONITOR | sigtag::OP_DEMONITOR)
+        || sigtag::ty(signal.as_ref().expect("signal to apply").tag()) != node_type::MONITOR_PROC
+    {
+        return false;
+    }
+    let Some(mut main) = try_lock_sig_free(rp) else {
+        return false;
+    };
+    let mut rp = CP::new(rp, &mut main);
+    if let Some(held) = held.take() {
+        rp.insert_target_monitor(held);
+    }
+    let signal = signal.take().expect("signal to apply");
+    if op == sigtag::OP_MONITOR {
+        rp.insert_target_monitor(signal);
+    } else {
+        rp.remove_target_monitor(signal);
+    }
+    true
+}
+
+impl CP<'_> {
+    /// The message step of `erts_proc_sig_fetch__` for one message and an empty middle queue.
+    #[inline(always)]
+    fn push_private(&mut self, messages: &mut ErtsSignalRun<Event>) -> bool {
+        if self
+            .process()
+            .proc_state()
+            .read_nob()
+            .intersects(MESSAGE_QUEUE_STATE)
+            || !is_sig_free(self.process())
+        {
+            return false;
+        }
+        let qs = &mut self.heap_mut().abi.sig_qs;
+        if qs.cont.is_some() || !MessageQueue::new(qs).push_unfetched(messages) {
+            return false;
+        }
+        qs.flags &= !FS_NON_FETCH_CNT_MASK;
+        true
+    }
+
+    /// The `ERTS_SIG_Q_OP_MONITOR` step of a local process monitor.
+    #[inline]
+    fn insert_target_monitor(&mut self, signal: OwnedSignal<Event>) {
+        let target: ProcessMonitor = ProcessMonitorData::take_signal_half(signal);
+        self.lt_monitors_mut().insert(target);
+    }
+
+    /// The `ERTS_SIG_Q_OP_DEMONITOR` step of a local process monitor.
+    #[inline]
+    fn remove_target_monitor(&mut self, signal: OwnedSignal<Event>) {
+        let origin: ProcessMonitor = ProcessMonitorData::take_signal_half(signal);
+        match self.lt_monitors_mut().remove_target_of(&origin) {
+            Some(target) => ProcessMonitor::release_both(origin, target),
+            None => drop(origin),
+        }
+    }
+
+    /// What handling a message sent to `alias` would find now: `Some(true)` for an active
+    /// alias, `Some(false)` for an inactive one, whose messages are dropped. `None` when the
+    /// message itself changes the alias (`reply_demonitor`), which its receiver has to do.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_alias_message), OTP-29.1.1.
+    #[inline]
+    pub(super) fn alias_active(&mut self, alias: Term) -> Option<bool> {
+        let Some(monitor) = self.monitors_mut().get(alias) else {
+            return Some(false);
+        };
+        let flags = monitor.flags();
+        let state = flags & node_flag::STATE_ALIAS_MASK;
+        if state == 0 || flags & node_flag::SPAWN_PENDING != 0 {
+            return Some(false);
+        }
+        (state != node_flag::STATE_ALIAS_ONCE).then_some(true)
+    }
+}

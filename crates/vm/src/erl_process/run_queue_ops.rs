@@ -308,27 +308,30 @@ impl ProcRef {
 }
 
 impl Process {
-    /// Run queue a process with a normal-queue entry joins: its own run queue
-    /// (`p->run_queue`), unless it is unbound and the migration paths tell that run queue to
-    /// emigrate; the paths also carry the evacuation of offline run queues and of the run
-    /// queues a multi-scheduling block suspends (change_no_used_runqs).
+    /// Run queue a process with a normal-queue entry joins. A bound process joins its own
+    /// (`p->run_queue`). An unbound one starts from [`wake_affinity::wake_run_queue`]: its own or
+    /// the one of the scheduler that makes it runnable; then the migration paths of that run queue
+    /// may send it on (emigration, and the evacuation of offline run queues and of the run queues
+    /// a multi-scheduling block suspends, change_no_used_runqs).
     // Port of erts/emulator/beam/erl_process.c:6631-6684 (select_enqueue_run_queue, the
     // ERTS_ENQUEUE_NORMAL_QUEUE case: erts_get_runq_proc, erts_check_emigration_need,
-    // erts_try_change_runq_proc), OTP-29.1.1.
+    // erts_try_change_runq_proc), OTP-29.1.1. erts always starts from `p->run_queue`; the
+    // starting queue is beyond erts (docs/runtime/wake-affinity.md).
     #[inline]
     pub(super) fn select_enqueue_run_queue(
         &self,
         enq_prio: usize,
     ) -> &'static run_queue::ErtsRunQueue {
-        let (runq, bound) = self.get_runq_proc();
-        let runq = run_queue::raw::runq_from_ptr(runq);
+        let (home, bound) = self.get_runq_proc();
+        let home = run_queue::raw::runq_from_ptr(home);
         if bound {
-            return runq;
+            return home;
         }
+        let runq = super::wake_affinity::wake_run_queue(self, home);
         match balance::erts_check_emigration_need(runq, enq_prio) {
             Some(target) if self.try_change_runq_proc(target) => target,
-            Some(_) => run_queue::raw::runq_from_ptr(self.get_runq_proc().0),
-            None => runq,
+            None if std::ptr::eq(runq, home) || self.try_change_runq_proc(runq) => runq,
+            _ => run_queue::raw::runq_from_ptr(self.get_runq_proc().0),
         }
     }
 }

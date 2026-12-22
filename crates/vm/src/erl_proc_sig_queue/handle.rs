@@ -589,6 +589,18 @@ impl crate::CP<'_> {
                 & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
                 == 0
         );
+        // Beyond erts (docs/runtime/direct-signals.md): when the fetch leaves no signal to
+        // handle, everything sent before is in the message queue and there is nothing for a
+        // flush signal to wait behind.
+        if !self.process().has_buffers() {
+            crate::proc_create::raw::fetch_signals(self);
+            if self.heap().abi.sig_qs.cont.is_none() {
+                self.set_gc_enabled(false);
+                self.heap_mut().abi.sig_qs.flags |=
+                    crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS;
+                return;
+            }
+        }
         // `proc_queue_signal(NULL, id, ..)`: the flush is queued as sent by `id` (a pid or a
         // port), which selects the outer-queue buffer slot.
         if matches!(

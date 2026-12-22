@@ -2273,11 +2273,56 @@ pub fn erts_internal_map_next_3<H: HeapAlloc + ?Sized>(
     if hdr.map_kind() == 0 {
         // SAFETY: the header selects a live flatmap.
         unsafe { map_next_flat(heap, path, mp, list_mode, mode) }
-    } else if list_mode {
-        // SAFETY: the header selects a live HAMT head.
-        unsafe { map_next_hamt::<true, H>(heap, fcalls, path, map, mp, mode) }
     } else {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: the processor has the instruction and the header selects a live HAMT head.
+            return unsafe { map_next_hamt_popcnt(heap, fcalls, path, map, mp, list_mode, mode) };
+        }
         // SAFETY: the header selects a live HAMT head.
-        unsafe { map_next_hamt::<false, H>(heap, fcalls, path, map, mp, mode) }
+        unsafe { map_next_hamt_mode(heap, fcalls, path, map, mp, list_mode, mode) }
+    }
+}
+
+/// [`map_next_hamt_mode`] with the size of a node counted by one instruction. How long a node's
+/// run of pairs is hangs on that count, so each wrong guess of it waits for the count.
+///
+/// # Safety
+/// As for [`map_next_hamt`], and the processor has `popcnt`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn map_next_hamt_popcnt<H: HeapAlloc + ?Sized>(
+    heap: &mut H,
+    fcalls: &mut i32,
+    path: Term,
+    map: Term,
+    mp: *const u64,
+    list_mode: bool,
+    acc: Term,
+) -> Option<Term> {
+    // SAFETY: the caller's contract.
+    unsafe { map_next_hamt_mode(heap, fcalls, path, map, mp, list_mode, acc) }
+}
+
+/// [`map_next_hamt`] in the mode asked for.
+///
+/// # Safety
+/// `mp` is the head of the live HAMT `map`.
+#[inline(always)]
+unsafe fn map_next_hamt_mode<H: HeapAlloc + ?Sized>(
+    heap: &mut H,
+    fcalls: &mut i32,
+    path: Term,
+    map: Term,
+    mp: *const u64,
+    list_mode: bool,
+    acc: Term,
+) -> Option<Term> {
+    if list_mode {
+        // SAFETY: the caller's contract.
+        unsafe { map_next_hamt::<true, H>(heap, fcalls, path, map, mp, acc) }
+    } else {
+        // SAFETY: the caller's contract.
+        unsafe { map_next_hamt::<false, H>(heap, fcalls, path, map, mp, acc) }
     }
 }

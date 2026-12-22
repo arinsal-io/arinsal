@@ -69,7 +69,9 @@ impl crate::CP<'_> {
         // save is still the next field naming node. MAIN keeps these links exclusive.
         let next = ErtsMessageRef::load_next(ErtsMessageRef::next_field(node));
         ErtsMessageRef::store_next(save, next);
-        self.heap_mut().abi.sig_qs.mq_len -= 1;
+        let qs = &mut self.heap_mut().abi.sig_qs;
+        qs.mq_len -= 1;
+        qs.unfetched = 0;
         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
         if let Some(next) = next {
             Marker::set_prev_next_at(next, save);

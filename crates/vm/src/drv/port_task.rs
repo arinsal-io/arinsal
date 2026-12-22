@@ -872,6 +872,8 @@ impl Port {
                 erts_proc_sched_data_addr(c_p.process().scheduler_data().addr(), |esdp| {
                     debug_assert!(esdp.current_port.get().is_null());
                     esdp.current_port.set(self.as_ptr().cast_const());
+                    // Beyond erts: the port's run queue follows the caller.
+                    crate::erl_process::port_follow_caller(self, esdp);
                 });
                 reds_left_in
             }

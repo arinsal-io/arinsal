@@ -2498,10 +2498,10 @@ mod tests {
 
         wheel.bump_timers(10);
         let mut node: OwnedSignal<crate::Event> = {
-            let mut msgq = process.lock_msgq();
-            process
-                .sig_inq(&mut msgq)
-                .pop_front_signal()
+            let mut main = process.lock_main();
+            crate::CP::new(&process, &mut main)
+                .msgq()
+                .unlink_at_save()
                 .expect("timer message")
         };
         similar_asserts::assert_eq!(node.from(), Term::atom(atoms::CLOCK_SERVICE));

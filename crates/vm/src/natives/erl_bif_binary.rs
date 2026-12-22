@@ -19,11 +19,13 @@ use arinsal_term::{
 };
 
 mod raw;
+mod short_needle;
 pub(crate) use raw::erts_binary_part;
 use raw::{
     AhoCorasick, BinaryFindAllData, BinaryFindData, BinaryFindFirstData, BoyerMoore,
     FindallDataPtr, NodePtr, ac_find_all_non_overlapping, ac_find_first_match,
     bm_find_all_non_overlapping, bm_find_first_match, do_split_single_result,
+    short_find_all_non_overlapping, short_find_first_match,
 };
 use std::mem::MaybeUninit;
 
@@ -436,6 +438,20 @@ static BF_SEARCH_BM_SINGLE: BinaryFindSearch = BinaryFindSearch {
     done: None,
 };
 
+/// Every match of a needle for `short_needle`, with the state of `bf_search_bm_global`.
+static BF_SEARCH_SHORT_GLOBAL: BinaryFindSearch = BinaryFindSearch {
+    init: bm_init_find_all,
+    find: short_find_all_non_overlapping,
+    done: Some(bm_clean_find_all),
+};
+
+/// The first match of a needle for `short_needle`, with the state of `bf_search_bm_single`.
+static BF_SEARCH_SHORT_SINGLE: BinaryFindSearch = BinaryFindSearch {
+    init: bm_init_find_first_match,
+    find: short_find_first_match,
+    done: None,
+};
+
 /// `bf_context_init`.
 // Port of erts/emulator/beam/erl_bif_binary.c (bf_context_init), OTP-29.1.1.
 fn bf_context_init(
@@ -449,12 +465,17 @@ fn bf_context_init(
 ) -> &mut BinaryFindContext {
     let bm = pat_type == Term::atom(atoms::BM);
     debug_assert!(bm || pat_type == Term::atom(atoms::AC));
+    let short = bm && bm_data(pat_bin).is_short();
     let (search, loop_factor, found) = if flags & BF_FLAG_GLOBAL != 0 {
-        if bm {
+        if short {
+            (&BF_SEARCH_SHORT_GLOBAL, BM_LOOP_FACTOR, global)
+        } else if bm {
             (&BF_SEARCH_BM_GLOBAL, BM_LOOP_FACTOR, global)
         } else {
             (&BF_SEARCH_AC_GLOBAL, AC_LOOP_FACTOR, global)
         }
+    } else if short {
+        (&BF_SEARCH_SHORT_SINGLE, BM_LOOP_FACTOR, single)
     } else if bm {
         (&BF_SEARCH_BM_SINGLE, BM_LOOP_FACTOR, single)
     } else {

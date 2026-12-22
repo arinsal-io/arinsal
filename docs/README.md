@@ -23,5 +23,7 @@ Reference documentation for Arinsal, for users and contributors.
   - [Finding an atom by its name](runtime/atom-lookup.md)
   - [Large integers to decimal text](runtime/integer-to-text.md)
   - [UTF-8 binaries to lists](runtime/utf8-to-list.md)
+  - [Searching a binary for a short pattern](runtime/binary-search.md)
+  - [Waking a process next to its waker](runtime/wake-affinity.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)
