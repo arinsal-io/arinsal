@@ -64,35 +64,62 @@ pub fn erts_late_init_external(time_offset_nanos: i64, monotonic_raw_nanos: u32)
 }
 
 /// `local_node_hash`: 0 until `erts_late_init_external` ran, as the C static.
+#[inline]
 fn local_node_hash() -> u32 {
     LOCAL_NODE_HASH.load(AtomicOrdering::Relaxed)
 }
 
-/// Incremental Jenkins block hash used by `LOCAL_EXT`.
+/// The state of the hash of a `LOCAL_EXT` block. Beyond erts (docs/runtime/local-external-hash.md):
+/// the hash tells whether this runtime made the bytes, so no other runtime computes it, and one
+/// multiplication takes the 12 bytes that `erts_block_hash` mixes in 36 dependent operations.
+#[derive(Clone, Copy)]
+struct LocalHash(u64);
+
+impl LocalHash {
+    /// Bytes of one step, as in `erts_block_hash`, whose callers count work in it.
+    const BLOCK: usize = 12;
+    const BLOCK_KEY: u64 = 0xa076_1d64_78bd_642f;
+    const FINAL_KEY: u64 = 0xe703_7ed1_a0b4_28db;
+
+    fn new(initial: u32) -> Self {
+        Self(Self::FINAL_KEY ^ u64::from(initial))
+    }
+
+    /// Both halves of the product of the state with the first word and the key with the second,
+    /// which leaves the high half of the key nonzero.
+    #[inline(always)]
+    fn mix(self, block: &[u8; Self::BLOCK], key: u64) -> Self {
+        let (words, last) = block.split_at(8);
+        let words = u64::from_le_bytes(words.try_into().expect("eight bytes"));
+        let last = u32::from_le_bytes(last.try_into().expect("four bytes"));
+        let product = u128::from(self.0 ^ words) * u128::from(key ^ u64::from(last));
+        Self(product as u64 ^ (product >> 64) as u64)
+    }
+
+    #[inline(always)]
+    fn block(&mut self, block: &[u8; Self::BLOCK]) {
+        *self = self.mix(block, Self::BLOCK_KEY);
+    }
+
+    /// The hash of a block of `length` bytes whose last ones, fewer than 12, are `rest`.
+    #[inline(always)]
+    fn finish(self, rest: &[u8], length: usize) -> u32 {
+        let mut block = [0u8; Self::BLOCK];
+        block[..rest.len()].copy_from_slice(rest);
+        let key = Self::FINAL_KEY ^ ((length as u64) << 32);
+        let Self(hash) = self.mix(&block, key);
+        (hash ^ (hash >> 32)) as u32
+    }
+}
+
+/// Incremental block hash used by `LOCAL_EXT`.
 // Port of erts_block_hash_init/erts_block_hash in
 // erts/emulator/beam/erl_term_hashing.c:450-577, OTP-29.1.1.
 pub struct BlockHashWalk {
-    a: u32,
-    b: u32,
-    c: u32,
+    state: LocalHash,
     length: usize,
     cursor: usize,
     hash: Option<u32>,
-}
-
-/// The last bytes of a block, fewer than 12, as the little-endian words added to the three
-/// state words. The lowest byte of the third holds the length and gets none.
-// Port of erts/emulator/beam/erl_term_hashing.c (block_hash_final_bytes), OTP-29.1.1.
-#[inline(always)]
-fn block_hash_tail(bytes: &[u8]) -> [u32; 3] {
-    let mut words = [0u8; 12];
-    let (head, last) = words.split_at_mut(8);
-    let split = bytes.len().min(8);
-    head[..split].copy_from_slice(&bytes[..split]);
-    last[1..=bytes.len() - split].copy_from_slice(&bytes[split..]);
-    let word =
-        |ix: usize| u32::from_le_bytes([words[ix], words[ix + 1], words[ix + 2], words[ix + 3]]);
-    [word(0), word(4), word(8)]
 }
 
 impl BlockHashWalk {
@@ -109,9 +136,7 @@ impl BlockHashWalk {
 
     fn new(length: usize, initial: u32) -> Self {
         Self {
-            a: 0x9e37_79b9,
-            b: 0x9e37_79b9,
-            c: initial,
+            state: LocalHash::new(initial),
             length,
             cursor: 0,
             hash: None,
@@ -139,16 +164,7 @@ impl BlockHashWalk {
         let (chunks, remaining_chunks) = bytes[self.cursor..end].as_chunks::<12>();
         debug_assert!(remaining_chunks.is_empty());
         for chunk in chunks {
-            self.a = self
-                .a
-                .wrapping_add(u32::from_le_bytes(chunk[0..4].try_into().unwrap()));
-            self.b = self
-                .b
-                .wrapping_add(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
-            self.c = self
-                .c
-                .wrapping_add(u32::from_le_bytes(chunk[8..12].try_into().unwrap()));
-            (self.a, self.b, self.c) = block_hash_mix(self.a, self.b, self.c);
+            self.state.block(chunk);
         }
         self.cursor = end;
         if yields {
@@ -156,14 +172,8 @@ impl BlockHashWalk {
         }
 
         let remaining_bytes = &bytes[self.cursor..];
-        self.c = self.c.wrapping_add(self.length as u32);
-        let [a, b, c] = block_hash_tail(remaining_bytes);
-        self.a = self.a.wrapping_add(a);
-        self.b = self.b.wrapping_add(b);
-        self.c = self.c.wrapping_add(c);
         self.cursor = self.length;
-        self.c = block_hash_mix(self.a, self.b, self.c).2;
-        self.hash = Some(self.c);
+        self.hash = Some(self.state.finish(remaining_bytes, self.length));
         (true, full + remaining_bytes.len())
     }
 }
@@ -173,9 +183,7 @@ impl BlockHashWalk {
 // Port of erts/emulator/beam/erl_term_hashing.c (erts_iov_block_hash_init,
 // erts_iov_block_hash), OTP-29.1.1.
 struct IovBlockHashWalk {
-    a: u32,
-    b: u32,
-    c: u32,
+    state: LocalHash,
     /// `state->iov`: the first element hashed.
     first: usize,
     tot_len: usize,
@@ -187,9 +195,7 @@ impl IovBlockHashWalk {
     /// `erts_iov_block_hash_init(&state, &iov[first], vlen - first, local_node_hash)`.
     fn local(first: usize) -> Self {
         Self {
-            a: 0x9e37_79b9,
-            b: 0x9e37_79b9,
-            c: local_node_hash(),
+            state: LocalHash::new(local_node_hash()),
             first,
             tot_len: 0,
             vix: 0,
@@ -201,27 +207,8 @@ impl IovBlockHashWalk {
         let (chunks, rest) = bytes.as_chunks::<12>();
         debug_assert!(rest.is_empty());
         for chunk in chunks {
-            self.a = self
-                .a
-                .wrapping_add(u32::from_le_bytes(chunk[0..4].try_into().unwrap()));
-            self.b = self
-                .b
-                .wrapping_add(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
-            self.c = self
-                .c
-                .wrapping_add(u32::from_le_bytes(chunk[8..12].try_into().unwrap()));
-            (self.a, self.b, self.c) = block_hash_mix(self.a, self.b, self.c);
+            self.state.block(chunk);
         }
-    }
-
-    /// `block_hash_final_bytes`.
-    fn final_bytes(&mut self, bytes: &[u8]) -> u32 {
-        self.c = self.c.wrapping_add(self.tot_len as u32);
-        let [a, b, c] = block_hash_tail(bytes);
-        self.a = self.a.wrapping_add(a);
-        self.b = self.b.wrapping_add(b);
-        self.c = self.c.wrapping_add(c);
-        block_hash_mix(self.a, self.b, self.c).2
     }
 
     /// `erts_iov_block_hash` with `*sizep = size` over `iov[first..vlen]` of the encoder's
@@ -294,33 +281,23 @@ impl IovBlockHashWalk {
             return (None, cix);
         }
         self.tot_len += cix;
-        let hash = self.final_bytes(&buf[..final_len]);
+        let hash = self.state.finish(&buf[..final_len], self.tot_len);
         (Some(hash), cix)
     }
 }
 
-fn block_hash(bytes: &[u8], initial: u32) -> u32 {
-    let mut walk = BlockHashWalk::new(bytes.len(), initial);
-    let (done, _) = walk.step(bytes, usize::MAX);
-    debug_assert!(done);
-    walk.hash.expect("unlimited block hash completes")
-}
-
 #[inline]
-fn block_hash_mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
-    a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 13);
-    b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 8);
-    c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 13);
-    a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 12);
-    b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 16);
-    c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 5);
-    a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 3);
-    b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 10);
-    c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 15);
-    (a, b, c)
+fn block_hash(bytes: &[u8], initial: u32) -> u32 {
+    let mut state = LocalHash::new(initial);
+    let (chunks, rest) = bytes.as_chunks::<{ LocalHash::BLOCK }>();
+    for chunk in chunks {
+        state.block(chunk);
+    }
+    state.finish(rest, bytes.len())
 }
 
 // Port of erts/emulator/beam/external.c:4046-4105, OTP-29.1.1.
+#[inline]
 pub fn local_term_hash(bytes: &[u8]) -> u32 {
     block_hash(bytes, local_node_hash())
 }
@@ -2412,20 +2389,44 @@ fn enc_term_int(
 
 #[cfg(test)]
 mod block_hash_tests {
-    use super::block_hash_tail;
+    use super::{BlockHashWalk, block_hash};
 
-    /// The words are what `block_hash_final_bytes` adds byte by byte.
+    fn bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|ix| (ix * 37 + 11) as u8).collect()
+    }
+
     #[test]
-    fn tail_words_equal_the_bytewise_sum() {
-        let bytes: Vec<u8> = (0..11u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
-        for len in 0..=bytes.len() {
-            let mut want = [0u32; 3];
-            for (ix, byte) in bytes[..len].iter().enumerate() {
-                // From the ninth on a byte goes one place higher, past the length.
-                let at = if ix < 8 { ix } else { ix + 1 };
-                want[at / 4] += u32::from(*byte) << (8 * (at % 4));
+    fn walk_with_any_budget_gives_the_hash_of_the_block() {
+        for len in 0..90 {
+            let block = bytes(len);
+            for budget in 1..40 {
+                let mut walk = BlockHashWalk::new(len, 7);
+                while !walk.step(&block, budget).0 {}
+                assert_eq!(
+                    walk.hash(),
+                    Some(block_hash(&block, 7)),
+                    "{len} by {budget}"
+                );
             }
-            similar_asserts::assert_eq!(block_hash_tail(&bytes[..len]), want, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn every_bit_the_length_and_the_seed_change_the_hash() {
+        for len in 0..40 {
+            let block = bytes(len);
+            let mut seen = std::collections::HashSet::from([block_hash(&block, 7)]);
+            for bit in 0..len * 8 {
+                let mut other = block.clone();
+                other[bit / 8] ^= 1 << (bit % 8);
+                assert!(seen.insert(block_hash(&other, 7)), "{len} bytes, bit {bit}");
+            }
+            let mut longer = block.clone();
+            longer.push(0);
+            assert!(seen.insert(block_hash(&longer, 7)));
+            for seed in [0, 6, 8, 0x8000_0007] {
+                assert_ne!(block_hash(&block, seed), block_hash(&block, 7));
+            }
         }
     }
 }

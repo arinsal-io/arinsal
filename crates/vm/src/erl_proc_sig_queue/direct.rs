@@ -53,6 +53,16 @@ fn is_sig_free(rp: &Process) -> bool {
         && !crate::natives::misc::profile_runnable_procs()
 }
 
+/// Whether the running process `me` may have a signal other than a message left to handle. Read
+/// under the main lock of `rp`, the answer covers everything `rp` sent.
+#[inline(always)]
+fn has_signals(me: &Process) -> bool {
+    me.proc_state()
+        .read_nob()
+        .intersects(psflg::NMSG_SIG_IN_Q | psflg::SIG_Q)
+        || me.has_buffers()
+}
+
 /// `erts_proc_trylock(rp, ERTS_PROC_LOCK_MAIN)` of a receiver the sender may act for.
 #[inline(always)]
 pub(super) fn try_lock_sig_free(rp: &ProcRef) -> Option<MainLock<'_>> {
@@ -190,12 +200,7 @@ pub(crate) fn try_unlink(c_p: &mut CP<'_>, pid: Pid) -> bool {
     };
     // Under the lock of `rp`, which keeps it from sending more.
     let me = c_p.process();
-    if me
-        .proc_state()
-        .read_nob()
-        .intersects(psflg::NMSG_SIG_IN_Q | psflg::SIG_Q)
-        || me.has_buffers()
-    {
+    if has_signals(me) {
         return false;
     }
     let mut rp = CP::new(&rp, &mut main);
@@ -245,19 +250,28 @@ impl CP<'_> {
     /// The `ERTS_SIG_Q_OP_DEMONITOR` step of a local process monitor.
     #[inline]
     fn remove_target_monitor(&mut self, signal: OwnedSignal<Event>) {
-        let origin: ProcessMonitor = ProcessMonitorData::take_signal_half(signal);
+        self.remove_origin(ProcessMonitorData::take_signal_half(signal));
+    }
+
+    /// Release both halves of the monitor of this process that `origin` belongs to.
+    #[inline]
+    fn remove_origin(&mut self, origin: ProcessMonitor) {
         match self.lt_monitors_mut().remove_target_of(&origin) {
             Some(target) => ProcessMonitor::release_both(origin, target),
             None => drop(origin),
         }
     }
 
-    /// What handling a message sent to `alias` would find now: `Some(true)` for an active
-    /// alias, `Some(false)` for an inactive one, whose messages are dropped. `None` when the
-    /// message itself changes the alias (`reply_demonitor`), which its receiver has to do.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_alias_message), OTP-29.1.1.
+    /// What handling a message that `sender` sends to `alias` would find and do now:
+    /// `Some(true)` for an active alias, whose message is an ordinary one, `Some(false)` for an
+    /// inactive one, whose messages are dropped. A message that ends its alias (`reply`,
+    /// `reply_demonitor`) takes the alias out first, and with it the monitor of `sender` that
+    /// the alias belongs to. `None` leaves the message to the receiver: a priority item, whose
+    /// owner accounts for it, and a monitor of anyone but `sender`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_altact_msg: the alias step),
+    // OTP-29.1.1.
     #[inline]
-    pub(super) fn alias_active(&mut self, alias: Term) -> Option<bool> {
+    pub(super) fn take_alias_message(&mut self, sender: &mut CP<'_>, alias: Term) -> Option<bool> {
         let Some(monitor) = self.monitors_mut().get(alias) else {
             return Some(false);
         };
@@ -266,6 +280,32 @@ impl CP<'_> {
         if state == 0 || flags & node_flag::SPAWN_PENDING != 0 {
             return Some(false);
         }
-        (state != node_flag::STATE_ALIAS_ONCE).then_some(true)
+        if state != node_flag::STATE_ALIAS_ONCE {
+            return Some(true);
+        }
+        if flags & (node_flag::PRIO_ALIAS | node_flag::PRIO_ML) != 0 {
+            return None;
+        }
+        let of_sender = match flags & node_flag::TYPE_MASK {
+            node_type::MONITOR_ALIAS => false,
+            // The demonitor is a signal to `sender`, ordered behind those the receiver sent
+            // before, the monitor itself among them.
+            node_type::MONITOR_PROC
+                if monitor.other() == sender.process().id() && !has_signals(sender.process()) =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        let Ok(Some(mut origin)) = self.monitors_mut().remove_if(alias, |_| true) else {
+            unreachable!("the alias was just found");
+        };
+        origin
+            .view_mut()
+            .update_flags(0, node_flag::STATE_ALIAS_MASK);
+        if of_sender {
+            sender.remove_origin(origin);
+        }
+        Some(true)
     }
 }

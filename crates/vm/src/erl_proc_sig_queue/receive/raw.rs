@@ -20,10 +20,14 @@ impl Process {
             let probe = crate::CP::bif_p(c_p.cast()).proc_ptr();
             loop {
                 if (*c_p).heap.abi.sig_qs.cont.is_none() {
-                    consumed_reds += 4;
-                    left_reds -= 4;
                     let input = &*probe;
                     let mut queue = input.lock_msgq();
+                    // Beyond erts (docs/runtime/direct-signals.md), which charges for every look:
+                    // only a queue that holds something is fetched.
+                    if input.has_buffers() || !input.sig_inq(&mut queue).is_empty() {
+                        consumed_reds += 4;
+                        left_reds -= 4;
+                    }
                     crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
                         c_p,
                         input,

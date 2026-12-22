@@ -2289,6 +2289,12 @@ pub(crate) fn trace_sched(tracee: crate::ProcPtr, flags: u64, what: Atom) {
     });
 }
 
+/// Whether `c_p` is traced for being scheduled (`ERTS_IS_P_TRACED_FL(c_p, F_TRACE_SCHED_PROCS)`).
+#[inline(always)]
+pub(crate) fn is_virtual_sched_traced(c_p: &crate::CP<'_>) -> bool {
+    is_traced_word(c_p.process().erts_trace_flags(), RUNNING_PROCS)
+}
+
 /// Virtual scheduling around a driver call made by the process itself: only `running_procs`
 /// sees it, `running` does not.
 // Port of erts/emulator/beam/io.c (try_imm_drv_call, finalize_imm_drv_call) and
@@ -2296,7 +2302,7 @@ pub(crate) fn trace_sched(tracee: crate::ProcPtr, flags: u64, what: Atom) {
 // trace_sched(p, ERTS_PROC_LOCK_MAIN, what, F_TRACE_SCHED_PROCS)`, OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn trace_virtual_sched(c_p: &crate::CP<'_>, what: Atom) {
-    if is_traced_word(c_p.process().erts_trace_flags(), RUNNING_PROCS) {
+    if is_virtual_sched_traced(c_p) {
         trace_sched(c_p.proc_ptr(), RUNNING_PROCS, what);
     }
 }

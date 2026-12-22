@@ -6,7 +6,7 @@ pub use raw::{
     ERTS_SMALL_IO_QUEUE, ErtsIOQBinary, ErtsIOQueue, ErtsIOVec, IodataVecLen, IolistToBuf,
     MAX_SYSIOVEC_IOVLEN, SysIOVec, erts_iolist_size, erts_iolist_to_buf, erts_iolist_to_buf_raw,
     erts_ioq_iodata_to_vec, erts_ioq_iodata_vec_len, erts_ioq_iolist_to_vec,
-    erts_ioq_iolist_vec_len,
+    erts_ioq_iolist_vec_len, erts_ioq_small_iodata_to_vec,
 };
 
 #[cfg(test)]

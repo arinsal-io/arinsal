@@ -37,7 +37,9 @@ impl crate::CP<'_> {
                 _main = super::direct::try_lock_sig_free(receiver.proc_ref());
                 if let Some(main) = &mut _main {
                     rp_locks |= crate::ERTS_PROC_LOCK_MAIN;
-                    match crate::CP::new(receiver.proc_ref(), main).alias_active(alias) {
+                    match crate::CP::new(receiver.proc_ref(), main)
+                        .take_alias_message(process, alias)
+                    {
                         Some(true) => {
                             process.erts_send_message(receiver, rp_locks, value);
                             return;

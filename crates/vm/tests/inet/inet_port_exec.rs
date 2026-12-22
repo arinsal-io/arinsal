@@ -48,4 +48,12 @@ cases! {
     passive_port_keeps_data_of_a_cancelled_input_event => "input_deselected",
     partial_vectored_send_queues_the_rest => "partial_send",
     vectored_send_errors_match_erts => "send_errors",
+    received_data_has_the_form_the_socket_asks_for => "received_data",
+    short_and_long_commands_match_erts => "send_shapes",
+    commands_behind_a_queue_keep_their_data => "send_shapes_queued",
+    commands_of_a_traced_port_match_erts => "send_shapes_traced",
+    commands_to_a_busy_port_keep_their_data => "send_shapes_busy",
+    list_signals_of_a_traced_caller_match_erts => "caller_traced_lists",
+    list_signals_of_a_profiled_caller_match_erts => "caller_profiled_lists",
+    local_terms_are_read_back_or_refused => "local_terms",
 }

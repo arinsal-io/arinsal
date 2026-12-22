@@ -1072,13 +1072,13 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
                     SLACK_PER_SLICE * expected.ins.max
                 };
                 let at_most = crate::common::iodata_reductions::at_most_otp(case.name);
-                let lowest = if at_most {
-                    0
-                } else {
-                    expected.reds.min - tolerance
-                };
+                // `receive ... after 0` of a flush that finds an empty queue: 4 reductions in
+                // OTP, none here (docs/runtime/direct-signals.md).
+                let empty_looks = i64::from(case.name.starts_with("demonitor_flush"));
+                let otp = expected.reds.min - 4 * empty_looks;
+                let lowest = if at_most { 0 } else { otp - tolerance };
                 (expected.ins.min == actual.ins.min || at_most && actual.ins.min < expected.ins.min)
-                    && (lowest..=expected.reds.min + tolerance).contains(&actual.reds.min)
+                    && (lowest..=otp + tolerance).contains(&actual.reds.min)
             };
             if !passed {
                 failures.push(format!(

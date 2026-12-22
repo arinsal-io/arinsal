@@ -71,7 +71,8 @@ pub(super) fn sock_shutdown(s: RawFd, how: i32) -> i32 {
 }
 
 /// `sock_sendv`: writev(2) of `vsize` entries, which are read before it returns. The system
-/// call is made here, not through the C library's cancellation-point wrapper
+/// call is made here, not through the C library's cancellation-point wrapper. Data in one piece
+/// goes to send(2), which has the same result and does not pass through the file layer
 /// (docs/runtime/immediate-port-calls.md).
 // Port of erts/emulator/drivers/common/inet_drv.c:649-650, OTP-29.1.1.
 #[inline]
@@ -80,11 +81,31 @@ pub(super) fn sock_sendv(
     iov: *const libc::iovec,
     vsize: i32,
 ) -> Result<usize, i32> {
-    // SAFETY: the iovec entries borrow the send header, payload or queue segments for the
-    // duration of the writev, and `IoSlice` has the layout of `iovec`. The port lock keeps
-    // the queue live.
-    let iov = unsafe { std::slice::from_raw_parts(iov.cast::<IoSlice<'_>>(), vsize as usize) };
-    rustix::io::writev(fd, iov).map_err(rustix::io::Errno::raw_os_error)
+    // SAFETY: the driver's vector has `vsize` initialized entries, which borrow the send header,
+    // payload or queue segments for the duration of the call. The port lock keeps the queue
+    // live. A nonempty entry has a base, and `IoSlice` has the layout of `iovec`.
+    unsafe {
+        let mut iov = std::slice::from_raw_parts(iov, vsize as usize);
+        // The slots of an absent packet header and of the caller tag are empty here.
+        while let [first, rest @ ..] = iov
+            && first.iov_len == 0
+            && !rest.is_empty()
+        {
+            iov = rest;
+        }
+        match iov {
+            [data] if data.iov_len != 0 => rustix::net::send(
+                fd,
+                std::slice::from_raw_parts(data.iov_base.cast::<u8>(), data.iov_len),
+                rustix::net::SendFlags::empty(),
+            ),
+            _ => rustix::io::writev(
+                fd,
+                std::slice::from_raw_parts(iov.as_ptr().cast::<IoSlice<'_>>(), iov.len()),
+            ),
+        }
+    }
+    .map_err(rustix::io::Errno::raw_os_error)
 }
 
 /// Move the checked prefix out of `ev->iov`, advancing the contributing entries in place.

@@ -22,7 +22,7 @@ If any of this fails, the signal goes through the queue as in OTP. That is the c
 | Signal | What happens at once |
 |---|---|
 | message | It is appended to the message queue the receiver reads, and the receiver is woken as usual. This needs an on-heap message queue, a receiver that is not suspended, no message in the outer queue, and no `long_message_queue` limit. |
-| message to an alias | An active alias takes it as an ordinary message. An inactive alias drops it. An alias that the message itself ends (`reply`, `reply_demonitor`) is left to the receiver. |
+| message to an alias | An active alias takes it as an ordinary message. An inactive alias drops it. An alias that the message itself ends (`reply`, `reply_demonitor`) is taken out first. If it belongs to a monitor of the sender, both halves of that monitor go with it. An alias with the `priority` option, or one that belongs to a monitor of another process, a port or a remote process, is left to the receiver. So is a monitor of a sender that itself has signals to handle, because the end of the monitor is a signal behind those. |
 | monitor, demonitor | The receiver's half of the monitor is added or removed. The receiver is not woken. |
 | link | The receiver's half of the link is added. A sender traced with `set_on_link` uses the queue. |
 | unlink | Both halves are removed, and the acknowledgement that OTP sends back is not needed. If the caller itself has signals to handle, or the link has the `priority` option, the queue is used. |
@@ -40,7 +40,7 @@ A process that has to see its own earlier signals first, for example in `process
 
 ## Observable differences
 
-- Reductions. A receiver is not charged for fetching a queue that is empty, or for handling a signal it did not have to handle. The count is lower than in OTP, 4 for each wakeup by a message and 1 for each flush signal that was not needed, and never higher.
+- Reductions. A receiver is not charged for a look at an empty queue, or for handling a signal it did not have to handle. OTP charges 4 reductions for every look: one when a `receive` finds nothing and waits, and one when a message wakes it. The count is lower than in OTP by 4 for each of these looks that fetches nothing, by the cost of each signal its sender applied, and by 1 for each flush signal that was not needed. It is never higher.
 - `Memory` of a process in a crash dump. OTP adds the size of a queue entry for every signal that waits to be handled. A monitor or link that was applied at once no longer waits, so the value is lower by that entry, 88 bytes each.
 - A process may stay asleep where OTP wakes it for a monitor or a link. This shows only in scheduler statistics.
 
@@ -63,5 +63,12 @@ Four schedulers, three runs each, with other work on the machine (load 14 to 35 
 | 64 pairs that ping each other | CPU per message, µs | 0.297, 0.296 | 0.269 | 0.546 |
 | one small server, many clients | CPU per message, µs | 0.432, 0.436 | 0.396 | 0.607 |
 | TCP proxy | CPU per transaction, µs | 17.9, 17.1 | 16.0 | 20.5 |
+
+A later change let the sender end an alias with its reply. One scheduler, per operation:
+
+| Benchmark | Instructions before | After | OTP 29.1.1 | Cycles before | After | OTP 29.1.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| call with `alias([reply])` | 7,089 | 5,681 | 8,607 | 2,600 | 1,841 | 3,147 |
+| call with a monitor, `{alias, reply_demonitor}` | 7,067 | 5,541 | 9,185 | 2,552 | 1,771 | 3,304 |
 
 An operation that does not send to another process, such as a message to `self()`, costs the same as before.

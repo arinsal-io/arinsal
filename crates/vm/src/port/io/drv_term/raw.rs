@@ -93,6 +93,56 @@ impl Drop for B2tStates<'_> {
     }
 }
 
+/// `ERL_DRV_BINARY`: `size` bytes at `offset` of a live driver binary, which the caller checked.
+// Port of erts/emulator/beam/io.c:5970-6004 (driver_deliver_term).
+#[inline]
+pub(super) fn driver_binary(
+    heap: &mut HeapFactory,
+    bin: *mut crate::drv::ErlDrvBinary,
+    offset: usize,
+    size: usize,
+    esdp: Option<&crate::ErtsSchedulerData>,
+) -> Term {
+    io_bytes_in(esdp, size);
+    let bytes = crate::drv::binary::bytes_ptr(bin);
+    if size <= ERL_ONHEAP_BINARY_LIMIT {
+        let hp = heap.alloc_halloc_with_extra(binary_need(size), HEAP_EXTRA);
+        // SAFETY: the range is inside this live driver binary; the factory supplied a disjoint
+        // heap-bitstring block.
+        unsafe { write_heap_bitstring(hp, bytes.wrapping_add(offset), 0, size * 8) }
+    } else {
+        let hp = heap.alloc_halloc_with_extra(ERL_REFC_BITS_SIZE, HEAP_EXTRA);
+        let owner = OwnedBinaryRef::retain(crate::drv::binary::view(bin));
+        wrap_refc_bitstring(heap, hp, owner, bytes, offset * 8, size * 8)
+    }
+}
+
+/// `ERL_DRV_BUF2BINARY`: a copy of the `size` live bytes at `buf`, which the caller checked.
+// Port of erts/emulator/beam/io.c:6006-6035 (driver_deliver_term).
+#[inline]
+pub(super) fn buffer_binary(
+    heap: &mut HeapFactory,
+    buf: *const u8,
+    size: usize,
+    esdp: Option<&crate::ErtsSchedulerData>,
+) -> Term {
+    io_bytes_in(esdp, size);
+    if size <= ERL_ONHEAP_BINARY_LIMIT {
+        let hp = heap.alloc_halloc_with_extra(binary_need(size), HEAP_EXTRA);
+        // SAFETY: nonempty data has a live pointer supplied by the driver; the factory block
+        // accommodates the separate heap bitstring.
+        return unsafe { write_heap_bitstring(hp, buf, 0, size * 8) };
+    }
+    let binary = RefcBinary::new_uninit(size);
+    let payload = binary.as_ptr();
+    let hp = heap.alloc_halloc_with_extra(ERL_REFC_BITS_SIZE, HEAP_EXTRA);
+    let term = wrap_refc_bitstring(heap, hp, binary.into_reference(), payload, 0, size * 8);
+    // SAFETY: this new Binary has size writable bytes, the supplied driver buffer has size
+    // readable bytes, and term has yet to be published.
+    unsafe { ptr::copy_nonoverlapping(buf, payload.cast_mut(), size) };
+    term
+}
+
 // Port of erts/emulator/beam/io.c:5914-6153 (driver_deliver_term).
 // The words are the ones `check` accepted.
 pub(super) fn build<'a>(
@@ -155,45 +205,12 @@ pub(super) fn build<'a>(
             }
             BINARY => {
                 let (bin, size, offset) = (arg(0) as *mut crate::drv::ErlDrvBinary, arg(1), arg(2));
-                io_bytes_in(esdp, size);
-                let bytes = crate::drv::binary::bytes_ptr(bin);
-                let term = if size <= ERL_ONHEAP_BINARY_LIMIT {
-                    let hp = heap.alloc_halloc_with_extra(binary_need(size), HEAP_EXTRA);
-                    // SAFETY: check validated the entire range in this live driver binary;
-                    // the factory supplied a disjoint heap-bitstring block.
-                    unsafe { write_heap_bitstring(hp, bytes.wrapping_add(offset), 0, size * 8) }
-                } else {
-                    let hp = heap.alloc_halloc_with_extra(ERL_REFC_BITS_SIZE, HEAP_EXTRA);
-                    let owner = OwnedBinaryRef::retain(crate::drv::binary::view(bin));
-                    wrap_refc_bitstring(heap, hp, owner, bytes, offset * 8, size * 8)
-                };
+                let term = driver_binary(heap, bin, offset, size, esdp);
                 (term, 3)
             }
             BUF2BINARY => {
                 let (buf, size) = (arg(0) as *const u8, arg(1));
-                io_bytes_in(esdp, size);
-                let term = if size <= ERL_ONHEAP_BINARY_LIMIT {
-                    let hp = heap.alloc_halloc_with_extra(binary_need(size), HEAP_EXTRA);
-                    // SAFETY: nonempty data has a live pointer supplied by the driver;
-                    // the factory block accommodates the separate heap bitstring.
-                    unsafe { write_heap_bitstring(hp, buf, 0, size * 8) }
-                } else {
-                    let binary = RefcBinary::new_uninit(size);
-                    let payload = binary.as_ptr();
-                    let hp = heap.alloc_halloc_with_extra(ERL_REFC_BITS_SIZE, HEAP_EXTRA);
-                    let term = wrap_refc_bitstring(
-                        heap,
-                        hp,
-                        binary.into_reference(),
-                        payload,
-                        0,
-                        size * 8,
-                    );
-                    // SAFETY: this new Binary has size writable bytes, the supplied driver
-                    // buffer has size readable bytes, and term has yet to be published.
-                    unsafe { ptr::copy_nonoverlapping(buf, payload.cast_mut(), size) };
-                    term
-                };
+                let term = buffer_binary(heap, buf, size, esdp);
                 (term, 2)
             }
             STRING | STRING_CONS => {

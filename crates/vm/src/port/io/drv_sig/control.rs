@@ -27,15 +27,7 @@ pub(crate) fn control(p: &mut crate::CP<'_>, caller: Pid, drv: Port, op: u32, da
         return Term::atom(arinsal_term::atoms::BADARG);
     };
     if try_call {
-        match drv.try_imm_call(
-            Some(p),
-            SFLGS_INVALID_LOOKUP,
-            0,
-            false,
-            true,
-            false,
-            "control",
-        ) {
+        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, "control") {
             Ok(imm) => {
                 let mut resp_buf = [MaybeUninit::uninit(); ERL_ONHEAP_BINARY_LIMIT];
                 let reply =
@@ -231,7 +223,7 @@ pub(in crate::port) fn call(
     };
     let caller = p.process().self_pid().expect("a port caller has a pid");
     if flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
-        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, false, "call") {
+        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, "call") {
             Ok(imm) => {
                 let result = call_driver_call(handle, drv, caller, op, &bytes);
                 imm.finalize(Some(p));
@@ -335,7 +327,7 @@ pub(super) fn decode_port_call_result(
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
 pub(in crate::port) fn info(p: &mut crate::CP<'_>, handle: Port, item: Option<Term>) -> Term {
     let drv = handle;
-    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, false, "info") {
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, true, "info") {
         Ok(imm) => {
             let registered_name = handle.registered_atom();
             let mut words = 0;

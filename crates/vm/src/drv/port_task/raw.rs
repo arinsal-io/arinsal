@@ -13,7 +13,7 @@ use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::erl_io_queue::{
     IolistToBuf, SysIOVec, erts_iolist_size, erts_iolist_to_buf_raw, erts_ioq_iodata_to_vec,
-    erts_ioq_iodata_vec_len,
+    erts_ioq_iodata_vec_len, erts_ioq_small_iodata_to_vec,
 };
 use arinsal_term::Term;
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, InitOnceStatic};
@@ -179,49 +179,52 @@ pub(crate) struct OutputvBuf<'a> {
     default: NonNull<ErlIOVec>,
     extra: Option<(Layout, usize, usize)>,
     cbin: *mut ErlDrvBinary,
-    stack_copy: bool,
+    /// Bytes in `small.bytes`, which the entries without a binary name.
+    stack_copy: usize,
     small: PhantomData<&'a mut SmallWriteVec>,
 }
 
 impl<'a> OutputvBuf<'a> {
     /// Scan `data` once (`erts_ioq_iodata_vec_len`), decide packing, allocate one `cbin` if
     /// needed, and fill the vector (`erts_ioq_iodata_to_vec`) into `small` or a `TMP` block.
+    /// `tcp`: the driver reads the bytes that go to `cbin` before it returns, so those of a
+    /// short command stay in `small`, and one pass is enough.
     pub(crate) fn build(data: Term, small: &'a mut SmallWriteVec, tcp: bool) -> Option<Self> {
-        let len = erts_ioq_iodata_vec_len(data, ERL_SMALL_IO_BIN_LIMIT)?;
-        if tcp
-            && len.vsize == 1
-            && len.csize == len.total_size
-            && (1..=small.bytes.len()).contains(&len.csize)
-        {
-            let bytes = small.bytes.as_mut_ptr().cast::<u8>();
-            // SAFETY: the length pass measured an entirely copied, nonempty iolist.
-            let IolistToBuf::Ok(size) = (unsafe { erts_iolist_to_buf_raw(data, bytes, len.csize) })
-            else {
-                unreachable!("the iovec length pass validated the iodata");
+        if tcp {
+            let iov = small.iov.as_mut_ptr().cast::<SysIOVec>();
+            let binv = small.binv.as_mut_ptr().cast::<*mut ErlDrvBinary>();
+            // SAFETY: both arrays have a reserved head and SMALL_WRITE_VEC - 1 entries after it.
+            let built = unsafe {
+                iov.write(SysIOVec::EMPTY);
+                binv.write(ptr::null_mut());
+                erts_ioq_small_iodata_to_vec(
+                    data,
+                    iov.add(1),
+                    binv.add(1).cast(),
+                    SMALL_WRITE_VEC - 1,
+                    small.bytes.as_mut_ptr().cast(),
+                    small.bytes.len(),
+                    true,
+                )
             };
-            debug_assert_eq!(size, len.csize);
-            small.iov[0].write(SysIOVec::EMPTY);
-            small.iov[1].write(SysIOVec {
-                iov_base: bytes.cast(),
-                iov_len: size,
-            });
-            small.binv[0].write(ptr::null_mut());
-            small.binv[1].write(ptr::null_mut());
-            let evp = NonNull::from(small.ev.write(ErlIOVec {
-                vsize: 2,
-                size,
-                iov: small.iov.as_mut_ptr().cast(),
-                binv: small.binv.as_mut_ptr().cast(),
-            }));
-            return Some(Self {
-                evp,
-                default: evp,
-                extra: None,
-                cbin: ptr::null_mut(),
-                stack_copy: true,
-                small: PhantomData,
-            });
+            if let Some(vec) = built {
+                let evp = NonNull::from(small.ev.write(ErlIOVec {
+                    vsize: vec.vlen as i32 + 1,
+                    size: vec.total_size,
+                    iov,
+                    binv,
+                }));
+                return Some(Self {
+                    evp,
+                    default: evp,
+                    extra: None,
+                    cbin: ptr::null_mut(),
+                    stack_copy: vec.copied,
+                    small: PhantomData,
+                });
+            }
         }
+        let len = erts_ioq_iodata_vec_len(data, ERL_SMALL_IO_BIN_LIMIT)?;
         let extra = (len.vsize >= SMALL_WRITE_VEC).then(|| iovec_extra_layout(len.vsize + 1));
         let default = NonNull::from(&mut small.ev).cast();
         let (evp, ivp, bvp) = if len.vsize < SMALL_WRITE_VEC {
@@ -252,7 +255,7 @@ impl<'a> OutputvBuf<'a> {
             default,
             extra,
             cbin,
-            stack_copy: false,
+            stack_copy: 0,
             small: PhantomData,
         };
         // SAFETY: the selected storage has one reserved head, followed by at least len.vsize
@@ -288,22 +291,30 @@ impl<'a> OutputvBuf<'a> {
         unsafe { self.evp.as_mut() }
     }
 
-    /// Preserve the reference-counted segment for port tracing and scheduled output.
+    /// Give the bytes in `small` the driver binary erts copies them to, for port tracing and
+    /// scheduled output.
     pub(crate) fn own_stack_copy(&mut self) {
-        if self.stack_copy {
-            let ev = self.ev_mut();
-            let cbin = alloc_cbin(ev.size);
-            let bytes = binary::bytes_ptr(cbin);
-            // SAFETY: the stack variant initialized slot 1 with ev.size bytes and the new
-            // driver binary owns a disjoint allocation of that length.
-            unsafe {
-                ptr::copy_nonoverlapping((*ev.iov.add(1)).iov_base.cast::<u8>(), bytes, ev.size);
-                (*ev.iov.add(1)).iov_base = bytes.cast();
-                ev.binv.add(1).write(cbin);
-            }
-            self.cbin = cbin;
-            self.stack_copy = false;
+        let copied = std::mem::take(&mut self.stack_copy);
+        if copied == 0 {
+            return;
         }
+        let cbin = alloc_cbin(copied);
+        let mut bytes = binary::bytes_ptr(cbin);
+        let ev = self.ev_mut();
+        // SAFETY: build initialized vsize entries. Those without a binary name the copied bytes,
+        // one after the other and `copied` in all, and the new driver binary has room for them.
+        unsafe {
+            for i in 1..ev.vsize as usize {
+                if (*ev.binv.add(i)).is_null() {
+                    let iov = &mut *ev.iov.add(i);
+                    ptr::copy_nonoverlapping(iov.iov_base.cast::<u8>(), bytes, iov.iov_len);
+                    iov.iov_base = bytes.cast();
+                    bytes = bytes.add(iov.iov_len);
+                    ev.binv.add(i).write(cbin);
+                }
+            }
+        }
+        self.cbin = cbin;
     }
 
     /// Retain all binaries in `binv[1..]` and move the vector into a newly allocated

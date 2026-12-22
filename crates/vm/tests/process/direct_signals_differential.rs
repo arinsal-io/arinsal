@@ -174,6 +174,110 @@ waiting_alias() ->
     P ! go,
     receive Result -> Result end.
 
+%% A reply that ends its alias, sent to a process that waits for it: by the process the alias
+%% monitors (known by pid or name, idle or with signals of its own), by another one, and with
+%% priority. What both sides know about the monitor afterwards, and what a second reply does.
+reply_ends_alias() ->
+    Me = self(),
+    true = register(direct_signals_server, waiting(fun() -> reply_server() end)),
+    Server = whereis(direct_signals_server),
+    Other = waiting(fun() -> reply_server() end),
+    {ok, Port} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+    Makes = [{plain, fun() -> alias([reply]) end},
+             {monitor, fun() -> monitor(process, Server, [{alias, reply_demonitor}]) end},
+             {name, fun() -> monitor(process, direct_signals_server,
+                                     [{alias, reply_demonitor}]) end},
+             {tag, fun() -> monitor(process, Server, [{alias, reply_demonitor}, {tag, x}]) end},
+             {port, fun() -> monitor(port, Port, [{alias, reply_demonitor}]) end},
+             {two, fun() -> monitor(process, Server),
+                            monitor(process, Server, [{alias, reply_demonitor}]) end},
+             {prio, fun() -> monitor(process, Server, [{alias, reply_demonitor}, priority]) end},
+             {prio_plain, fun() -> alias([reply, priority]) end},
+             {unalias, fun() -> monitor(process, Server, [{alias, explicit_unalias}]) end},
+             {demonitor, fun() -> monitor(process, Server, [{alias, demonitor}]) end}],
+    Rs = [begin
+         {C, M} = spawn_monitor(fun() ->
+             A = Make(),
+             To ! {reply, A, Msgs, Extra, self()},
+             Got = receive R when R =/= done -> R after 5000 -> none end,
+             receive done -> ok end,
+             {monitors, Mons} = process_info(self(), monitors),
+             {monitored_by, By} = process_info(Server, monitored_by),
+             {monitored_by, PortBy} = erlang:port_info(Port, monitored_by),
+             Info = demonitor(A, [info]),
+             Me ! {result, self(), {Got, length(Mons), length([B || B <- By, B =:= self()]),
+                                    length(PortBy), Info, unalias(A), queued()}}
+         end),
+         Result = receive {result, C, X} -> X after 10000 -> no_result end,
+         {process, normal} = down(M),
+         {Name, To =:= Server, Extra, Result}
+     end || {Name, Make} <- Makes, To <- [Server, Other], Extra <- [none, signal],
+            Msgs <- [[a], [{b, lists:seq(1, 200)}, c]]],
+    Left = [process_info(P, [monitored_by, links, message_queue_len]) || P <- [Server, Other]],
+    gen_tcp:close(Port),
+    [exit(P, kill) || P <- [Server, Other]],
+    {Rs, Left}.
+
+queued() -> receive M -> [M | queued()] after 0 -> [] end.
+
+reply_server() ->
+    process_flag(trap_exit, true),
+    receive
+        {reply, A, Msgs, Extra, From} ->
+            %% A signal of its own to handle takes the reply through the queue.
+            Extra =:= signal andalso begin
+                Me = self(),
+                Sent = atomics:new(1, []),
+                spawn(fun() -> exit(Me, note), atomics:put(Sent, 1, 1) end),
+                (fun Wait() -> atomics:get(Sent, 1) =:= 1 orelse Wait() end)()
+            end,
+            [A ! M || M <- Msgs],
+            From ! done,
+            reply_server();
+        {'EXIT', _, note} ->
+            reply_server()
+    end.
+
+%% The monitored process exits right after its reply: the reply arrives and no DOWN does.
+reply_then_exit() ->
+    lists:usort([begin
+        P = waiting(fun() -> receive {A, M} -> A ! M, exit(gone) end end),
+        A = monitor(process, P, [{alias, reply_demonitor}]),
+        P ! {A, hello},
+        Got = receive X -> X after 5000 -> none end,
+        {process, _} = down(monitor(process, P)),
+        {Got, rest()}
+    end || _ <- lists:seq(1, 20)]).
+
+%% A traced client, or server, sees the same events.
+reply_traced() ->
+    [begin
+         S = waiting(fun() -> reply_server() end),
+         C = waiting(fun() ->
+             receive go -> ok end,
+             A = case Kind of
+                     plain -> alias([reply]);
+                     monitor -> monitor(process, S, [{alias, reply_demonitor}])
+                 end,
+             S ! {reply, A, [one, two], none, self()},
+             receive one -> ok end
+         end),
+         T = case Who of client -> C; server -> S end,
+         1 = erlang:trace(T, true, [send, 'receive', procs]),
+         C ! go,
+         {process, normal} = down(monitor(process, C)),
+         D = erlang:trace_delivered(T),
+         receive {trace_delivered, T, D} -> ok end,
+         exit(S, kill),
+         {Kind, Who, [case E of
+                          {trace, _, Ev, {reply, _, M, _, _}, _} -> {Ev, M};
+                          {trace, _, Ev, {reply, _, M, _, _}} -> {Ev, M};
+                          {trace, _, Ev, M, _} when is_atom(M) -> {Ev, M};
+                          {trace, _, Ev, M} -> {Ev, M};
+                          _ -> other
+                      end || E <- rest()]}
+     end || Kind <- [plain, monitor], Who <- [client, server]].
+
 alias_server() ->
     receive
         {send, Alias, Msgs, From} ->
@@ -661,6 +765,9 @@ cases! {
     queued_off_heap: 1;
     aliases: 1;
     waiting_alias: 1;
+    reply_ends_alias: 2;
+    reply_then_exit: 1;
+    reply_traced: 1;
     timeouts: 1;
     trace_unfetched: 1;
     trace_after_fetch: 1;

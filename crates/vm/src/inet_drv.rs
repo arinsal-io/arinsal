@@ -3789,17 +3789,7 @@ pub(crate) fn inet_port_binary_data(
 /// `{tcp, S, Data}` with a copied packet body.
 // Port of erts/emulator/drivers/common/inet_drv.c:3987 (tcp_message), OTP-29.1.1.
 fn tcp_message(handle: Port, desc: &InetDescriptor, buf: &[u8]) -> i32 {
-    let mut spec = Spec::<20>::new();
-    spec.atom(am().tcp).port(desc.dport);
-    load_packet_data(
-        &mut spec,
-        buf,
-        None,
-        desc.mode == INET_MODE_BINARY,
-        desc.hsz as usize,
-    );
-    spec.tuple(3);
-    erl_drv_output_term(handle, &spec)
+    tcp_data_message(handle, desc, buf, None)
 }
 
 /// `{tcp, S, Data}` with a body referencing the receive binary.
@@ -3811,15 +3801,29 @@ fn tcp_binary_message(
     offs: usize,
     buf: &[u8],
 ) -> i32 {
+    tcp_data_message(handle, desc, buf, Some((bin, offs)))
+}
+
+fn tcp_data_message(
+    handle: Port,
+    desc: &InetDescriptor,
+    buf: &[u8],
+    bin: Option<(&DrvBinary, usize)>,
+) -> i32 {
+    if desc.mode == INET_MODE_BINARY && desc.hsz == 0 {
+        return match crate::port::io::deliver_term_check_port(handle.id(), true) {
+            Ok((prt, owner)) => {
+                crate::port::io::driver_deliver_inet_data(prt, owner, buf, bin, 4, |b, data| {
+                    b.tuple3(am().tcp, desc.dport, data)
+                })
+            }
+            Err(result) => result,
+        };
+    }
     let mut spec = Spec::<20>::new();
     spec.atom(am().tcp).port(desc.dport);
-    load_packet_data(
-        &mut spec,
-        buf,
-        Some((bin, offs)),
-        desc.mode == INET_MODE_BINARY,
-        desc.hsz as usize,
-    );
+    let binary = desc.mode == INET_MODE_BINARY;
+    load_packet_data(&mut spec, buf, bin, binary, desc.hsz as usize);
     spec.tuple(3);
     erl_drv_output_term(handle, &spec)
 }
@@ -3827,20 +3831,7 @@ fn tcp_binary_message(
 /// `{inet_async, S, Ref, {ok, Data}}` with a copied packet body.
 // Port of erts/emulator/drivers/common/inet_drv.c:3162 (inet_async_data), OTP-29.1.1.
 fn inet_async_data(handle: Port, desc: &InetDescriptor, caller: Pid, aref: i32, buf: &[u8]) -> i32 {
-    let mut spec = Spec::<20>::new();
-    spec.atom(am().inet_async)
-        .port(desc.dport)
-        .int(i64::from(aref))
-        .atom(Term::atom(arinsal_term::atoms::OK));
-    load_packet_data(
-        &mut spec,
-        buf,
-        None,
-        desc.mode == INET_MODE_BINARY,
-        desc.hsz as usize,
-    );
-    spec.tuple(2).tuple(4);
-    erl_drv_send_term(handle, caller, &spec)
+    inet_async_result(handle, desc, (caller, aref), buf, None)
 }
 
 /// `{inet_async, S, Ref, {ok, Data}}` with a body referencing the receive binary.
@@ -3848,23 +3839,42 @@ fn inet_async_data(handle: Port, desc: &InetDescriptor, caller: Pid, aref: i32, 
 fn inet_async_binary_data(
     handle: Port,
     desc: &InetDescriptor,
-    (caller, aref): (Pid, i32),
+    op: (Pid, i32),
     bin: &DrvBinary,
     offs: usize,
     buf: &[u8],
 ) -> i32 {
+    inet_async_result(handle, desc, op, buf, Some((bin, offs)))
+}
+
+fn inet_async_result(
+    handle: Port,
+    desc: &InetDescriptor,
+    (caller, aref): (Pid, i32),
+    buf: &[u8],
+    bin: Option<(&DrvBinary, usize)>,
+) -> i32 {
+    let ok = Term::atom(arinsal_term::atoms::OK);
+    if desc.mode == INET_MODE_BINARY && desc.hsz == 0 {
+        return match crate::port::io::deliver_term_check_port(handle.id(), false) {
+            Ok((prt, _)) => {
+                let (to, words) = (Some(caller), 5 + 3);
+                let aref = Term::make_small(i64::from(aref));
+                crate::port::io::driver_deliver_inet_data(prt, to, buf, bin, words, |b, data| {
+                    let result = b.tuple2(ok, data);
+                    b.tuple4(am().inet_async, desc.dport, aref, result)
+                })
+            }
+            Err(result) => result,
+        };
+    }
     let mut spec = Spec::<PACKET_ERL_DRV_TERM_DATA_LEN>::new();
     spec.atom(am().inet_async)
         .port(desc.dport)
         .int(i64::from(aref))
-        .atom(Term::atom(arinsal_term::atoms::OK));
-    load_packet_data(
-        &mut spec,
-        buf,
-        Some((bin, offs)),
-        desc.mode == INET_MODE_BINARY,
-        desc.hsz as usize,
-    );
+        .atom(ok);
+    let binary = desc.mode == INET_MODE_BINARY;
+    load_packet_data(&mut spec, buf, bin, binary, desc.hsz as usize);
     spec.tuple(2).tuple(4);
     erl_drv_send_term(handle, caller, &spec)
 }

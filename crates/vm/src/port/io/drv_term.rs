@@ -154,6 +154,32 @@ pub(crate) fn driver_deliver_inet_message(
     driver_deliver_message(prt, Some(to), need, esdp, immediate, build)
 }
 
+/// Deliver received data: the term that `wrap` builds, in `words` heap words, around `buf` as a
+/// binary. It references `bin`, where `buf` starts at the given offset, or is a copy without
+/// one. Beyond erts (docs/runtime/immediate-port-calls.md): the driver knows the shape of the
+/// message, so there is no list of instructions to check and to interpret.
+#[inline]
+pub(crate) fn driver_deliver_inet_data(
+    prt: Option<Port>,
+    to: Option<crate::Pid>,
+    buf: &[u8],
+    bin: Option<(&crate::inet_drv::raw::DrvBinary, usize)>,
+    words: usize,
+    wrap: impl Fn(&mut arinsal_term::TermBuilder<'_, HeapFactory>, Term) -> Term,
+) -> c_int {
+    let esdp = crate::erl_process::sched_data_key::erts_get_scheduler_data_ref();
+    let immediate = immediate_inet_receiver(esdp, prt, to);
+    let size = buf.len();
+    let need = words + binary_need(size);
+    driver_deliver_message(prt, to, need, esdp, immediate, |heap| {
+        let data = match bin {
+            Some((bin, offset)) => raw::driver_binary(heap, bin.as_ptr(), offset, size, esdp),
+            None => raw::buffer_binary(heap, buf.as_ptr(), size, esdp),
+        };
+        Some(wrap(&mut arinsal_term::TermBuilder::new(heap), data))
+    })
+}
+
 fn driver_deliver_message(
     prt: Option<Port>,
     to: Option<crate::Pid>,

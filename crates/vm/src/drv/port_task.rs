@@ -204,10 +204,9 @@ pub struct ImmCall<'a> {
     where_: &'static str,
     /// `sp->reds_left_in`.
     reds_left_in: i32,
-    /// `sp->c_p != NULL`: `esdp->current_port` is this port.
+    /// `sp->c_p != NULL`: `esdp->current_port` is this port, and the caller's MAIN is released
+    /// until the call ends.
     with_c_p: bool,
-    /// The caller's MAIN is released until the call ends.
-    main_released: bool,
     finalized: bool,
     /// Scheduling flags read when the call started.
     pub sched_flags: u32,
@@ -261,7 +260,6 @@ impl ImmCall<'_> {
         debug_assert_eq!(self.with_c_p, c_p.is_some());
         let reds = self.finalize_port();
         let reds_left_in = self.reds_left_in;
-        let main_released = self.main_released;
         let port = self.port.as_ptr().cast_const();
         // erts_port_release(prt).
         drop(self);
@@ -270,9 +268,7 @@ impl ImmCall<'_> {
                 debug_assert_eq!(esdp.current_port.get(), port);
                 esdp.current_port.set(std::ptr::null());
             });
-            if main_released {
-                c_p.process().erts_proc_lock_main();
-            }
+            c_p.process().erts_proc_lock_main();
             let bump_reds = reds - (CONTEXT_REDS - reds_left_in);
             if bump_reds != 0 {
                 debug_assert!(bump_reds > 0);
@@ -850,9 +846,6 @@ impl Port {
     /// With `c_p`, the caller traces its `out` (and goes `inactive` under exclusive
     /// `runnable_procs` profiling), the call starts on its reductions left and its MAIN is
     /// released until [`ImmCall::finalize`]; without, on `CONTEXT_REDS / 10`.
-    /// `port_lists_only`: the operation changes the port's monitor or link list and runs no
-    /// driver callback. The caller keeps MAIN then, unless the port is traced or profiled:
-    /// that sends messages, and the receiver may be the caller.
     /// `pre_chk_sched_flags` checks the task flags before the lock is tried; the output
     /// paths have already checked them.
     // static ERTS_INLINE in io.c: inlined into each port operation, so that the `ImmCall` stays
@@ -866,7 +859,6 @@ impl Port {
         invalid_flags: u32,
         asynchronous: bool,
         pre_chk_sched_flags: bool,
-        port_lists_only: bool,
         where_: &'static str,
     ) -> Result<ImmCall<'_>, ImmFail> {
         let mut invalid = PTS_FLGS_FORCE_SCHEDULE_OP | invalid_flags;
@@ -894,19 +886,13 @@ impl Port {
         }
         self.f_exec_imm().store(true, Ordering::Relaxed);
         let with_c_p = c_p.is_some();
-        let main_released = with_c_p
-            && !(port_lists_only
-                && !prof_runnable_ports
-                && self.trace_flags().load(Ordering::Relaxed) == 0);
         let reds_left_in = match c_p {
             None => CONTEXT_REDS / 10,
             Some(c_p) => {
                 trace_imm_drv_call_proc(c_p, arinsal_term::atoms::OUT, false);
                 // `ERTS_BIF_REDS_LEFT(c_p)`.
                 let reds_left_in = crate::natives::erl_bif_lists::bif_reds_left(c_p) as i32;
-                if main_released {
-                    c_p.process().erts_proc_unlock_main();
-                }
+                c_p.process().erts_proc_unlock_main();
                 // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
                 erts_proc_sched_data_addr(c_p.process().scheduler_data().addr(), |esdp| {
                     debug_assert!(esdp.current_port.get().is_null());
@@ -934,10 +920,35 @@ impl Port {
             where_,
             reds_left_in,
             with_c_p,
-            main_released,
             finalized: false,
             sched_flags: act,
         })
+    }
+
+    /// Lock the port so that `c_p`, which keeps its MAIN, can change the port's monitor or link
+    /// list. Beyond erts (docs/runtime/immediate-port-calls.md): no driver callback runs, so
+    /// there is nothing to mark, charge or clean up as [`Port::try_imm_call`] does around one.
+    /// `None` when that call has more to do or to refuse: a port with tasks or going away, and
+    /// a trace or profile that reports the port as running or the caller as not running.
+    #[inline(always)]
+    pub(crate) fn try_lock_lists(
+        &self,
+        c_p: &crate::CP<'_>,
+    ) -> Option<crate::drv::ports::raw::PortLockGuard<'_>> {
+        const INVALID: u32 = PTS_FLGS_FORCE_SCHEDULE_OP | PTS_FLG_PARALLELISM;
+        if self.sched_flags() & INVALID != 0
+            || crate::natives::misc::profile_ports_enabled()
+            || crate::natives::misc::profile_runnable_procs()
+            || crate::trace::is_virtual_sched_traced(c_p)
+        {
+            return None;
+        }
+        let guard = self.lock().try_lock()?;
+        // Under the lock, as in `try_imm_call`.
+        (self.valid_state(crate::drv::SFLGS_INVALID_LOOKUP)
+            && self.sched_flags_acq() & INVALID == 0
+            && self.trace_flags().load(Ordering::Relaxed) == 0)
+            .then_some(guard)
     }
 
     /// `erts_port_task_sched_enter_exiting_state(&prt->sched)`: operations on the port are

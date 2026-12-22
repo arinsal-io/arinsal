@@ -153,13 +153,17 @@ const CASES: &[&str] = &[
     "wait_for_second_message",
 ];
 
-/// The messages in a case that wake a waiting receiver. OTP queues such a message outside the
-/// receiver, which spends 4 reductions on fetching it (`erts_proc_sig_receive_helper`); here
-/// its sender puts it where the fetch would (docs/runtime/direct-signals.md).
-fn wakeups(function: &str) -> i64 {
+/// The looks of a receiver at its outer queue that find nothing. OTP charges 4 reductions for
+/// every look (`erts_proc_sig_receive_helper`), here only one that fetches something is charged
+/// (docs/runtime/direct-signals.md). A receive that waits looks once before it does, and once
+/// more when a message wakes it, which its sender put where the fetch would have. A `DOWN` or
+/// `EXIT` signal is fetched, and handled before the receiver runs again.
+fn empty_looks(function: &str) -> i64 {
     match function {
-        "ping_pong_100" | "call_marker_100" => 100,
-        "wait_for_second_message" => 1,
+        "ping_pong_100" | "call_marker_100" => 200,
+        "spawn_monitor_down_x50" | "link_exit_signal_x50" => 50,
+        "wait_for_second_message" => 2,
+        "after0_empty" | "spawn_monitor_down" | "link_exit_signal" | "exit_signal_to_self" => 1,
         _ => 0,
     }
 }
@@ -188,7 +192,7 @@ fn receive_and_signal_reductions_match_otp() {
             .eval_scheduled_reductions(MODULE, function, &[], 1, 4_000)
             .unwrap();
         let (expected, actual) = (reductions(&expected), reductions(&actual.term));
-        let expected = expected - 4 * wakeups(function);
+        let expected = expected - 4 * empty_looks(function);
         if expected != actual {
             mismatches.push(format!("{function}: OTP {expected}, Arinsal {actual}"));
         }

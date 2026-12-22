@@ -12,16 +12,33 @@ When `runnable_ports` is profiled the byte is written under the lock that orders
 
 ## Signals that only change the port's lists
 
-`monitor(port, P)`, `demonitor/1,2` and `link/1` on a free port only add an entry to a list of the port or remove one. No driver code runs and no process is involved, so the caller keeps its main lock. OTP releases it and takes it again.
+`monitor(port, P)`, `demonitor/1,2` and `link/1` on a free port only add an entry to a list of the port or remove one. No driver code runs and no process is involved. So the caller takes the port's lock, changes the list, gives the lock back, and is charged the same reductions as in OTP. The steps that prepare a driver call and clean up after it are left out, and the caller keeps its main lock.
 
-If the port is traced, or `runnable_ports` is profiled, the operation sends messages, possibly to the caller itself. The lock is then given up as in OTP. Commands, controls, `unlink/1`, exits and `port_info` always give it up.
+The full sequence of an immediate call runs instead when somebody can see it or the port has more to do:
+
+- the port is traced, or the caller is traced with `running`;
+- `runnable_ports` or `runnable_procs` is profiled;
+- the port has queued tasks, is executing, or is closing.
+
+Commands, controls, `unlink/1`, exits and `port_info` always use it.
 
 ## Sending
 
-A send ends in the `writev` system call. Two things around it are different from OTP:
+The data of `gen_tcp:send/2` becomes a vector of pieces for the system call. OTP walks the data twice: once to check it and to count the pieces and the bytes that have to be copied, and once to fill the vector. Bytes of lists and of small binaries are copied into a binary that is allocated for the call.
 
-- The system call is made in place. The C library's `writev` is a cancellation point for POSIX threads and goes through several nested functions, and the runtime never cancels a thread. (On macOS the C library is used.)
+A TCP command with at most 15 pieces and at most 128 copied bytes is built in one walk. Its copied bytes stay in a buffer of the caller, because the driver has written them when the call returns. If the kernel does not take everything, or the port is busy or traced, the bytes move to a binary as in OTP. The walk gives up on data that is longer or is not valid, and then the two walks of OTP run and decide about errors.
+
+The system call itself differs in three ways:
+
+- Data in one piece is sent with `send(2)`. It has the same result as `writev(2)` with one entry and skips the kernel's file layer and the copy of the vector, about 280 cycles. Data in several pieces uses `writev(2)`.
+- The call is made in place. The C library's `writev` is a cancellation point for POSIX threads and goes through several nested functions, and the runtime never cancels a thread. (On macOS the C library is used.)
 - The functions between the BIF and the driver are inlined into each other. After a system call the processor has forgotten the return addresses it predicted, so every function above the call costs a mispredicted return, about 65 cycles on Zen 5.
+
+## Received data
+
+A driver describes a message to a process as a list of instructions, for example "this atom, this port, this binary, a tuple of three". OTP reads the list twice, once to check it and to compute the size, and once to build the term.
+
+Two messages make up nearly all the traffic of a TCP socket: `{tcp, Socket, Data}` for an active socket and the result of `gen_tcp:recv/2`. When the socket delivers whole binaries, they are built directly: the size is known from the length of the data. A socket in `list` mode or with a `{header, N}` option uses the instructions, as do errors, HTTP packets and every other message.
 
 ## Controls
 
@@ -51,6 +68,10 @@ Ryzen 7 9700X (Zen 5), interleaved runs, one scheduler unless noted. "Before" an
 | inlined calls | `monitor/2` and `demonitor/1` on a port, user cycles | 522 | 334 | 278 |
 | sending | request and reply over loopback, `{active, true}`, user cycles | 8,508 | 5,437 | 5,099 |
 | sending | TCP proxy, 4 schedulers, CPU per transaction | 13.43 µs | 10.43 µs | 10.28 µs |
+| lists under the port's lock alone | `monitor/2` and `demonitor/1` on a port, user instructions | 1,522 | 1,122 | 887 |
+| one walk, `send(2)` | `gen_tcp:send/2` and `gen_tcp:recv/2` over loopback, user instructions | 18,622 | 8,027 | 7,693 |
+| received data | `gen_tcp:send/2` and `gen_tcp:recv/2` over loopback, user instructions | 18,622 | 7,244 | 6,748 |
+| received data | the same with `{active, true}`, user instructions | 18,770 | 8,992 | 8,658 |
 
 Tests: `crates/vm/tests/inet/inet_port_control.rs` against OTP 29.1.1, for every form of control data and
-reply, controls that are queued, and port options and errors, and `crates/vm/tests/inet/inet_port_exec.rs`, for ports that are traced by the caller, traced by another process, profiled, closed, and used by several processes at once, and for sends that are partial or fail.
+reply, controls that are queued, and port options and errors, and `crates/vm/tests/inet/inet_port_exec.rs`, for ports that are traced by the caller, traced by another process, profiled, closed, and used by several processes at once, for sends that are partial or fail, and for every shape of data on a free, busy, queueing and traced port, and for every form of received data.

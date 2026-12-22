@@ -23,7 +23,15 @@ result(input_and_tasks) -> input_and_tasks();
 result(input_then_close) -> input_then_close();
 result(input_deselected) -> input_deselected();
 result(partial_send) -> partial_send();
-result(send_errors) -> send_errors().
+result(send_errors) -> send_errors();
+result(received_data) -> received_data();
+result(send_shapes) -> send_shapes();
+result(send_shapes_queued) -> send_shapes_queued();
+result(send_shapes_traced) -> send_shapes_traced();
+result(send_shapes_busy) -> send_shapes_busy();
+result(caller_traced_lists) -> caller_traced_lists();
+result(caller_profiled_lists) -> caller_profiled_lists();
+result(local_terms) -> local_terms().
 
 pair(Extra) ->
     Opts = [{inet_backend, inet}, binary, {active, false}, {ip, {127,0,0,1}} | Extra],
@@ -128,6 +136,9 @@ norm(Self, _, Self) -> self;
 norm(R, _, _) when is_reference(R) -> ref;
 norm(P, _, _) when is_pid(P) -> pid;
 norm(P, _, _) when is_port(P) -> other_port;
+%% The caller of a command: a length and a local term, whose hash differs in every run.
+norm(<<Len:16, 131, 121, Rest/binary>>, _, _) when byte_size(Rest) >= Len - 2 ->
+    {caller, binary:part(Rest, Len - 2, byte_size(Rest) - Len + 2)};
 norm(X, _, _) -> X.
 
 %% Several processes change the lists of one port that others keep busy with commands.
@@ -261,3 +272,231 @@ send_errors() ->
     R4 = gen_tcp:send(S2, []),
     close({C2, S2}),
     {R1, R2, R3, R4, gen_tcp:send(C2, <<"z">>)}.
+
+%% Data as a binary, a list, and a binary behind a list of its first bytes; on the heap and off
+%% it; as a message and as the result of a receive; for a traced port, a traced owner, an owner
+%% with its messages off the heap, and one that is gone.
+received_data() ->
+    Sizes = [1, 63, 64, 65, 300, 5000],
+    Data = fun(N) -> binary:part(binary:copy(<<"0123456789">>, 1 + N div 10), 0, N) end,
+    Forms = [begin
+        {C, S} = Pair = pair([Mode, {packet, 4}, {header, Header}]),
+        Active = [begin
+            ok = inet:setopts(S, [{active, A}]),
+            ok = gen_tcp:send(C, Data(N)),
+            R = receive {tcp, S, D} -> D after 5000 -> no_data end,
+            ok = inet:setopts(S, [{active, false}]),
+            {is_binary(R), R}
+        end || N <- Sizes, A <- [once, true]],
+        Passive = [begin
+            Early = N rem 2 =:= 0,
+            Early andalso (ok = gen_tcp:send(C, Data(N))),
+            Early orelse spawn(fun() -> receive after 20 -> gen_tcp:send(C, Data(N)) end end),
+            gen_tcp:recv(S, 0, 5000)
+        end || N <- Sizes],
+        {ok, Stat} = inet:getstat(S, [recv_oct, recv_cnt]),
+        close(Pair),
+        {Mode, Header, Active, Passive, Stat}
+    end || {Mode, Header} <- [{binary, 0}, {binary, 1}, {binary, 64}, {binary, 400}, {list, 0},
+                              {list, 2}]],
+    {Forms, received_traced(Data), received_off_heap(Data), received_no_owner(Data)}.
+
+received_traced(Data) ->
+    [begin
+        {C, S} = Pair = pair([{packet, 4}]),
+        T = collector(),
+        1 = erlang:trace(case Who of port -> S; owner -> self() end, true,
+                         [send, 'receive', {tracer, T}]),
+        Got = [begin
+            ok = inet:setopts(S, [{active, once}]),
+            ok = gen_tcp:send(C, Data(N)),
+            receive {tcp, S, D} -> D =:= Data(N) after 5000 -> no_data end
+        end || N <- [3, 300]],
+        1 = erlang:trace(case Who of port -> S; owner -> self() end, false, [all]),
+        Events = [case E of
+            {trace, _, 'receive', {tcp, S, D}} -> {'receive', D};
+            {trace, _, send, {tcp, S, D}, _} -> {send, D};
+            _ -> other
+        end || E <- collected(T)],
+        close(Pair),
+        {Who, Got, Events}
+    end || Who <- [port, owner]].
+
+received_off_heap(Data) ->
+    process_flag(message_queue_data, off_heap),
+    {C, S} = Pair = pair([{packet, 4}]),
+    ok = inet:setopts(S, [{active, true}]),
+    [ok = gen_tcp:send(C, Data(N)) || N <- [3, 300, 70]],
+    Got = [receive {tcp, S, D} -> D after 5000 -> no_data end || _ <- [1, 2, 3]],
+    close(Pair),
+    process_flag(message_queue_data, on_heap),
+    Got.
+
+received_no_owner(Data) ->
+    {C, S} = pair([{packet, 4}]),
+    {P, M} = spawn_monitor(fun() -> receive go -> ok end end),
+    ok = gen_tcp:controlling_process(S, P),
+    ok = gen_tcp:send(C, Data(300)),
+    exit(P, kill),
+    receive {'DOWN', M, process, P, Reason} -> ok end,
+    R = gen_tcp:recv(C, 0, 5000),
+    gen_tcp:close(C),
+    {Reason, R}.
+
+%% Commands of one entry, of several, and of more entries or copied bytes than a short command
+%% has, from every kind of binary; and terms that are not iodata.
+shapes() ->
+    Big = binary:copy(<<"0123456789abcdef">>, 20),
+    <<_:3, Unaligned:200/binary, _/bits>> = Big,
+    <<_:5/binary, Sub:100/binary, _/binary>> = Big,
+    <<_:4, Bits:77/bits, _/bits>> = Big,
+    Small = <<"small">>,
+    [Small, Big, Sub, Unaligned, [], <<>>, [<<>>, [], [[]]], "list", [1, 2 | Small], [1 | Big],
+     [Big | Big], [Big, Small, Big], [Small, Big, "x", Small, Sub, $y | Unaligned],
+     [[[[$a], Small], [Big | Small]], [] | Small],
+     lists:duplicate(127, $a), lists:duplicate(128, $b), lists:duplicate(129, $c),
+     [lists:duplicate(100, $d), Big, lists:duplicate(28, $e)],
+     [lists:duplicate(100, $d), Big, lists:duplicate(29, $e)],
+     lists:duplicate(15, Big), lists:duplicate(16, Big), lists:duplicate(40, [Big, $z]),
+     lists:duplicate(7, [Big, $z]), lists:duplicate(8, [$z, Big]),
+     [binary:copy(<<"h">>, 64), binary:copy(<<"i">>, 65)],
+     [binary:copy(<<"h">>, 64), binary:copy(<<"i">>, 64)],
+     Bits, [Small, Bits], [Big, 256], [Big | 1], [Big, -1], [a], [Big, self()], [1.0], {Big},
+     [Small, #{}], [Big | a]].
+
+send_shapes() ->
+    [begin
+        {C, S} = Pair = pair([{packet, Packet}]),
+        Rs = [begin
+            Sent = gen_tcp:send(C, Data),
+            Direct = catch erlang:port_command(C, [Data, {}]),
+            Got = case catch iolist_size(Data) of
+                Size when is_integer(Size), Sent =:= ok, Size + Packet > 0 ->
+                    {ok, Bin} = gen_tcp:recv(S, case Packet of 0 -> Size; _ -> 0 end, 5000),
+                    {Size, Bin =:= iolist_to_binary(Data)};
+                Other -> {none, is_integer(Other)}
+            end,
+            {Sent, element(1, element(2, Direct)), Got}
+        end || Data <- shapes()],
+        {ok, Stat} = inet:getstat(C, [send_oct, send_cnt, send_max]),
+        close(Pair),
+        {Packet, Rs, Stat}
+     end || Packet <- [0, 1, 2, 4], Packet =/= 1] ++ packet_1().
+
+%% One length byte: longer commands are refused.
+packet_1() ->
+    {C, S} = Pair = pair([{packet, 1}]),
+    Rs = [case gen_tcp:send(C, D) of
+              ok -> {ok, B} = gen_tcp:recv(S, 0, 5000), {ok, B =:= iolist_to_binary(D)};
+              E -> E
+          end || D <- [<<"a">>, [<<"a">>, "bc"], lists:duplicate(255, $x),
+                       binary:copy(<<"y">>, 255), []]],
+    Long = gen_tcp:send(C, binary:copy(<<"y">>, 256)),
+    close(Pair),
+    [{1, Rs, Long}].
+
+good_shapes() -> [D || D <- shapes(), is_integer(catch iolist_size(D))].
+
+%% The same commands behind a queue the kernel does not take yet: the driver keeps them. The
+%% sender's own binaries and lists are gone by the time they are written.
+send_shapes_queued() ->
+    {C, S} = Pair = pair([{sndbuf, 8192}, {recbuf, 8192}, {high_watermark, 100000000}]),
+    Head = binary:copy(<<"head">>, 1000000),
+    ok = gen_tcp:send(C, Head),
+    {queue_size, Q} = erlang:port_info(C, queue_size),
+    {P, M} = spawn_monitor(fun() ->
+        [ok = gen_tcp:send(C, D) || _ <- [1, 2, 3], D <- good_shapes()]
+    end),
+    receive {'DOWN', M, process, P, normal} -> ok end,
+    garbage_collect(),
+    All = iolist_to_binary([Head, [good_shapes() || _ <- [1, 2, 3]]]),
+    {ok, Got} = gen_tcp:recv(S, byte_size(All), 20000),
+    close(Pair),
+    {Q > 0, Got =:= All}.
+
+%% A traced port shows each command.
+send_shapes_traced() ->
+    {C, S} = Pair = pair([]),
+    T = collector(),
+    1 = erlang:trace(C, true, [send, 'receive', running_ports, {tracer, T}]),
+    [ok = gen_tcp:send(C, D) || D <- good_shapes()],
+    All = iolist_to_binary(good_shapes()),
+    {ok, Got} = gen_tcp:recv(S, byte_size(All), 5000),
+    Events = [norm(E, C, self()) || E <- collected(T)],
+    close(Pair),
+    {Got =:= All, Events}.
+
+%% Commands to a port that others keep busy are scheduled with their data.
+send_shapes_busy() ->
+    {C, S} = Pair = pair([{packet, 4}]),
+    Noise = [spawn_link(fun Loop() ->
+        inet:getopts(C, [active, buffer]),
+        receive stop -> ok after 0 -> Loop() end
+    end) || _ <- lists:seq(1, 6)],
+    Rs = [begin
+        ok = gen_tcp:send(C, D),
+        {ok, B} = gen_tcp:recv(S, 0, 5000),
+        B =:= iolist_to_binary(D)
+    end || _ <- lists:seq(1, 50), D <- good_shapes()],
+    [P ! stop || P <- Noise],
+    close(Pair),
+    lists:usort(Rs).
+
+%% The caller is traced as running: each port operation shows it going out and in.
+caller_traced_lists() ->
+    [begin
+        T = collector(),
+        {P, M} = spawn_monitor(fun() ->
+            {C, _} = Pair = pair([]),
+            1 = erlang:trace(self(), true, Flags ++ [{tracer, T}]),
+            {_, _} = {lists_ops(C), erlang:trace(self(), false, [all])},
+            close(Pair)
+        end),
+        receive {'DOWN', M, process, P, Reason} -> ok end,
+        {Flags, Reason, [case E of
+                             {trace, _, Ev, _} when Ev =:= in; Ev =:= out -> Ev;
+                             {trace, _, Ev, _} -> Ev;
+                             {trace, _, Ev, _, _} -> Ev
+                         end || E <- collected(T)]}
+     end || Flags <- [[running], [procs], [exiting]]].
+
+%% Profiled processes: only `exclusive` shows the caller inactive in every port operation.
+caller_profiled_lists() ->
+    [begin
+        {C, _} = Pair = pair([]),
+        Prof = collector(),
+        Me = self(),
+        erlang:system_profile(Prof, Opts),
+        [demonitor(monitor(port, C)) || _ <- lists:seq(1, 500)],
+        N = length([P || {profile, P, inactive, _, _} <- collected(Prof), P =:= Me]),
+        R = lists_ops(C),
+        erlang:system_profile(undefined, []),
+        close(Pair),
+        {Opts, N >= 1000, N < 500, R}
+     end || Opts <- [[runnable_procs], [runnable_procs, exclusive],
+                     [runnable_ports, runnable_procs, exclusive]]].
+
+%% `term_to_binary(T, [local])` is read back, and refused after any change. OTP does not read
+%% every result of `term_to_iovec(T, [local])` back; the same ones are refused.
+local_terms() ->
+    Big = binary:copy(<<"0123456789abcdef">>, 20),
+    Terms = [make_ref(), self(), 1, [], {}, "text", Big, [Big, Big], lists:seq(1, 3000),
+             #{a => Big, b => [Big | tail]}, fun local_terms/0, binary:copy(Big, 5000),
+             lists:duplicate(300, Big), <<1:3>>],
+    %% With a time slice of its own: OTP takes a changed term when the check of its hash yields.
+    Refused = fun(B) -> erlang:yield(), try binary_to_term(B), false catch error:badarg -> true end end,
+    Flip = fun(B, Bit) ->
+        <<A:Bit/bits, X:1, Z/bits>> = B,
+        <<A/bits, (1 - X):1, Z/bits>>
+    end,
+    [begin
+        B = term_to_binary(T, [local]),
+        V = iolist_to_binary(term_to_iovec(T, [local])),
+        N = bit_size(B),
+        %% The first two bytes name the format; the change of them is another format.
+        Bits = lists:usort([16 + (I * 7919) rem (N - 16) || I <- lists:seq(1, 200)]),
+        {Refused(B) orelse binary_to_term(B) =:= T, Refused(V),
+         B =:= term_to_binary(T, [local]),
+         lists:usort([Refused(Flip(B, Bit)) || Bit <- Bits]),
+         Refused(binary:part(B, 0, byte_size(B) - 1))}
+     end || T <- Terms].
