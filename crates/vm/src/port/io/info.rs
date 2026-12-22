@@ -94,6 +94,10 @@ pub(in crate::port) fn dump_port_state(to: &mut impl std::io::Write, state: u32)
 pub(in crate::port) fn dump_port_task_flags(to: &mut impl std::io::Write, p: Port) {
     use crate::drv::port_task::*;
     let mut flags = p.sched_flags();
+    // An event in the port's input slot is a task in erts.
+    if flags & PTS_FLG_HAVE_INPUT != 0 {
+        flags = (flags & !PTS_FLG_HAVE_INPUT) | PTS_FLG_HAVE_TASKS;
+    }
     if flags == 0 {
         return;
     }

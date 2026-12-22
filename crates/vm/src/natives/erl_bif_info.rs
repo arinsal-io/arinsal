@@ -404,7 +404,10 @@ pub(crate) extern "C" fn is_process_alive_1(
             return Term::atom(atoms::TRUE);
         }
         // `rp = erts_proc_lookup_raw(BIF_ARG_1)`; `state = erts_atomic32_read_acqb(&rp->state)`.
-        let state = crate::erts_proc_lookup_raw(pid, |rp| rp.proc_ref().proc_state().read_acqb());
+        let state = crate::erts_proc_lookup_raw(pid, |rp| {
+            rp.proc_ref().private_messages_fetched();
+            rp.proc_ref().proc_state().read_acqb()
+        });
         let result = match state {
             None => atoms::FALSE,
             // An exiting process or one with signals in its queue traps to

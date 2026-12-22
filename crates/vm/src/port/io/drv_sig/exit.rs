@@ -52,7 +52,15 @@ pub(crate) fn exit(
     reason: Term,
     want_ref: bool,
 ) -> PortOp {
-    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, true, "close") {
+    match drv.try_imm_call(
+        Some(p),
+        SFLGS_INVALID_LOOKUP,
+        0,
+        !want_ref,
+        true,
+        false,
+        "close",
+    ) {
         Ok(imm) => {
             let done = deliver_exit(handle, bang, from, reason, false);
             imm.finalize(Some(p));
@@ -150,7 +158,15 @@ pub(crate) fn connect(
     want_ref: bool,
 ) -> PortOp {
     let caller = p.process().self_pid().expect("a port caller has a pid");
-    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, true, "connect") {
+    match drv.try_imm_call(
+        Some(p),
+        SFLGS_INVALID_LOOKUP,
+        0,
+        !want_ref,
+        true,
+        false,
+        "connect",
+    ) {
         Ok(imm) => {
             let done = set_port_connected(handle, bang, from, to);
             imm.finalize(Some(p));
@@ -212,7 +228,15 @@ pub(in crate::port) fn bad_port_signal(
 ) -> PortOp {
     let caller = p.process().self_pid().expect("port operation has a caller");
     let flags = (if bang { SIG_BANG } else { 0 }) | (if bad_output { SIG_BAD_OUTPUT } else { 0 });
-    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, true, "command") {
+    match drv.try_imm_call(
+        Some(p),
+        SFLGS_INVALID_LOOKUP,
+        0,
+        !want_ref,
+        true,
+        false,
+        "command",
+    ) {
         Ok(imm) => {
             badsig_received(handle, flags);
             imm.finalize(Some(p));
@@ -260,7 +284,7 @@ pub(super) fn port_badsig(port: Option<Port>, state: u32, op: SigOp, data: &Proc
 /// Returns `false` when the port is gone (`ERTS_PORT_OP_BADARG`).
 pub(crate) fn link(p: &mut crate::CP<'_>, port: Port, pid: Pid) -> bool {
     let link = crate::proc_create::port_peer_link(pid);
-    match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, true, "link") {
+    match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, true, true, "link") {
         Ok(imm) => {
             port_link_signal(port, pid, link);
             imm.finalize(Some(p));
@@ -324,7 +348,7 @@ pub(in crate::port) fn unlink(
     operation: UnlinkOp,
 ) -> Option<Term> {
     let synchronous = crate::port::ERTS_PORT_SYNCHRONOUS_OPS.load(Ordering::Relaxed);
-    match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, !synchronous, true, "unlink") {
+    match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, !synchronous, true, false, "unlink") {
         Ok(imm) => {
             port_unlink(handle, operation);
             imm.finalize(Some(p));
@@ -383,7 +407,7 @@ pub(in crate::port) fn unlink_ack(
     drv: Port,
     operation: UnlinkOp,
 ) {
-    match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, true, true, "unlink") {
+    match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, true, true, false, "unlink") {
         Ok(imm) => {
             port_unlink_ack(handle, operation);
             imm.finalize(Some(p));
@@ -431,7 +455,15 @@ pub(crate) fn monitor(
     port: Port,
     target: crate::proc_create::ProcessMonitor,
 ) -> Result<(), crate::proc_create::ProcessMonitor> {
-    match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, true, "monitor") {
+    match port.try_imm_call(
+        Some(p),
+        SFLGS_INVALID_LOOKUP,
+        0,
+        true,
+        true,
+        true,
+        "monitor",
+    ) {
         Ok(imm) => {
             port.lt_monitors()
                 .with(port, |monitors| monitors.insert(target));
@@ -489,7 +521,15 @@ pub(crate) fn demonitor(
     drv: Port,
     origin: crate::proc_create::ProcessMonitor,
 ) {
-    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, true, "demonitor") {
+    match drv.try_imm_call(
+        Some(p),
+        SFLGS_INVALID_LOOKUP,
+        0,
+        true,
+        true,
+        true,
+        "demonitor",
+    ) {
         Ok(imm) => {
             port_demonitor(handle, origin);
             imm.finalize(Some(p));

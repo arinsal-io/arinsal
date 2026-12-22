@@ -10,7 +10,6 @@ use crate::typed::{
     BinaryBlock, ErtsAllocatorFunctions, binary_alc_type, erts_realloc_enomem, erts_realloc_fnf,
 };
 use arinsal_thr_progress::InitOnceStatic;
-use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -61,11 +60,10 @@ pub(crate) use arinsal_erts_process::erl_alloc::ERTS_ALC_A_MAX;
 /// `ERTS_ALC_A_COUNT`: the allocator numbers `ERTS_ALC_A_MIN..=ERTS_ALC_A_MAX`.
 pub(crate) const ERTS_ALC_A_COUNT: usize = ERTS_ALC_A_MAX + 1 - ERTS_ALC_A_MIN;
 
-static ERTS_THR_ALLOC_DATA_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
-
-// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
-pub(crate) fn init_thr_alloc_data_key() {
-    ERTS_THR_ALLOC_DATA_KEY.init(erts_tsd_key_create("erts_alc_data_key"));
+thread_local! {
+    /// `erts_thr_alloc_data_key`: a word of the thread's static TLS, read with one load
+    /// (docs/runtime/thread-local-words.md).
+    static ERTS_THR_ALLOC_DATA: Cell<Option<&'static ErtsThrAllocData>> = const { Cell::new(None) };
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler,
@@ -88,18 +86,13 @@ pub(crate) fn set_thr_alloc_data(data: &'static ErtsThrAllocData, ix: usize, han
             data.set_deallctr(aix, allctr);
         }
     }
-    erts_tsd_set(
-        *ERTS_THR_ALLOC_DATA_KEY.get(),
-        std::ptr::from_ref(data).cast_mut().cast(),
-    );
+    ERTS_THR_ALLOC_DATA.set(Some(data));
 }
 
 // Port of erts/emulator/beam/erl_alloc.h (erts_get_thr_alloc_data), OTP-29.1.1.
-#[inline]
+#[inline(always)]
 pub(crate) fn erts_get_thr_alloc_data() -> Option<&'static ErtsThrAllocData> {
-    let data = erts_tsd_get(*ERTS_THR_ALLOC_DATA_KEY.get()).cast::<ErtsThrAllocData>();
-    // SAFETY: only this thread's registration publishes its permanent allocator record.
-    unsafe { data.as_ref() }
+    ERTS_THR_ALLOC_DATA.get()
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_allctrs_info, erts_allctr_thr_spec), OTP-29.1.1.

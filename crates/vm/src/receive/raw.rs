@@ -71,7 +71,7 @@ impl crate::CP<'_> {
         ErtsMessageRef::store_next(save, next);
         let qs = &mut self.heap_mut().abi.sig_qs;
         qs.mq_len -= 1;
-        qs.unfetched = 0;
+        *qs.unfetched.get_mut() = 0;
         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
         if let Some(next) = next {
             Marker::set_prev_next_at(next, save);

@@ -4,10 +4,11 @@
 
 use arinsal_drv::erl_drv_thread::{ErlDrvTSDKey, erl_drv_tsd_get, erl_drv_tsd_set};
 use std::ffi::{c_char, c_void};
+use std::io::IoSlice;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::os::fd::RawFd;
+use std::os::fd::{BorrowedFd, RawFd};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -69,12 +70,21 @@ pub(super) fn sock_shutdown(s: RawFd, how: i32) -> i32 {
     unsafe { libc::shutdown(s, how) }
 }
 
-/// `sock_sendv` reads each iovec before returning.
+/// `sock_sendv`: writev(2) of `vsize` entries, which are read before it returns. The system
+/// call is made here, not through the C library's cancellation-point wrapper
+/// (docs/runtime/immediate-port-calls.md).
 // Port of erts/emulator/drivers/common/inet_drv.c:649-650, OTP-29.1.1.
-pub(super) fn sock_sendv(fd: RawFd, iov: *const libc::iovec, vsize: i32) -> isize {
+#[inline]
+pub(super) fn sock_sendv(
+    fd: BorrowedFd<'_>,
+    iov: *const libc::iovec,
+    vsize: i32,
+) -> Result<usize, i32> {
     // SAFETY: the iovec entries borrow the send header, payload or queue segments for the
-    // duration of the writev. The port lock keeps the socket and queue live.
-    unsafe { libc::writev(fd, iov, vsize) }
+    // duration of the writev, and `IoSlice` has the layout of `iovec`. The port lock keeps
+    // the queue live.
+    let iov = unsafe { std::slice::from_raw_parts(iov.cast::<IoSlice<'_>>(), vsize as usize) };
+    rustix::io::writev(fd, iov).map_err(rustix::io::Errno::raw_os_error)
 }
 
 /// Move the checked prefix out of `ev->iov`, advancing the contributing entries in place.

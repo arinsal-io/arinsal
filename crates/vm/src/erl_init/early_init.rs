@@ -34,7 +34,6 @@ pub(crate) fn early_init(
     super::ERTS_COMPAT_REL.store(THIS_REL, Ordering::Relaxed);
     crate::sys_signals::erts_sys_pre_init();
     arinsal_thr_progress::erts_thr_progress_pre_init();
-    crate::erl_process::sched_data_key::erts_pre_init_process();
 
     let (no_schedulers, no_schedulers_online) = pre.cpus.no_schedulers();
     let no_schedulers = no_schedulers as i32;

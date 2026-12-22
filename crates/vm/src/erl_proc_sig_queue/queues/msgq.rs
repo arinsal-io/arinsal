@@ -105,7 +105,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         q.last = InqField::head(&mut q.first);
         q.save = q.last;
         q.mq_len = 0;
-        q.unfetched = 0;
+        *q.unfetched.get_mut() = 0;
         while let Some(current) = node {
             // A marker node is the block's and is only unlinked.
             node = Sig::take_next(current);
@@ -213,7 +213,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         let node = Sig::load_next(self.q().save).expect("set_save_next at a message");
         let q = self.q_mut();
         q.save = Sig::next_field(node);
-        q.unfetched = 0;
+        *q.unfetched.get_mut() = 0;
     }
 
     /// `erts_msgq_set_save_end`: the save pointer at the end of the queue.
@@ -357,10 +357,11 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         messages: &mut arinsal_term::erl_proc_sig_queue::ErtsSignalRun<T>,
     ) -> bool {
         let q = self.q_mut();
-        if q.unfetched == 0 && q.save != q.last {
+        let unfetched = *q.unfetched.get_mut();
+        if unfetched == 0 && q.save != q.last {
             return false;
         }
-        q.unfetched += 1;
+        *q.unfetched.get_mut() = unfetched + 1;
         self.push_back(messages.pop_front().expect("a message to queue"));
         true
     }
@@ -369,7 +370,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     /// outer queue. There is at least one.
     pub fn give_back_unfetched(&mut self, inq: &mut ErtsSignalInQueue) {
         let q = self.q_mut();
-        let count = std::mem::take(&mut q.unfetched) as usize;
+        let count = std::mem::take(q.unfetched.get_mut()) as usize;
         let mut fetched = q.mq_len - count as isize;
         let mut field = InqField::head(&mut q.first);
         loop {
@@ -440,7 +441,6 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         use crate::erl_process::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
 
         debug_assert!(!incoming.is_empty());
-        self.q_mut().unfetched = 0;
         if !incoming.has_non_messages()
             && self.middle_queue().is_empty()
             && trace_flags.load(Ordering::Acquire) & (F_SENSITIVE | F_TRACE_RECEIVE)
@@ -646,7 +646,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     #[inline]
     pub fn unlink_at_save(&mut self) -> Option<OwnedSignal<T>> {
         self.debug_check_anchor();
-        self.q_mut().unfetched = 0;
+        *self.q_mut().unfetched.get_mut() = 0;
         self.unlink_field(NextField(self.q().save))
     }
 }
@@ -818,7 +818,7 @@ mod tests {
         list.set_save_end();
         assert!(list.push_unfetched(&mut run(5)));
         list.set_save_next();
-        assert_eq!(list.q().unfetched, 0);
+        assert_eq!(list.q().unfetched.load(Ordering::Relaxed), 0);
         list.clear();
     }
 

@@ -21,7 +21,6 @@ use super::{
     UnmanagedWakeupData, WAKEUP_DATA_SIZE, WakeupData, managed_no, perhaps_thr_prgr_data,
     return_tmp_thr_prgr_data, set_thr_prgr_data,
 };
-use crate::ethread::{ErtsTsdKey, erts_tsd_key_create};
 
 /// `ErtsAlcType_t`: the packed allocation type of [`crate::erl_alloc_types`].
 #[allow(non_camel_case_types)]
@@ -172,17 +171,6 @@ impl TpdPtr {
             .get()
             .then(|| unsafe { self.0.cast().as_ref() })
     }
-
-    /// The tpd an `erts_tsd_get` of the key returned.
-    #[inline(always)]
-    pub(super) fn from_raw(value: *mut c_void) -> Option<Self> {
-        NonNull::new(value.cast()).map(Self)
-    }
-
-    /// The value `erts_tsd_set` stores for `tpd`.
-    pub(super) fn as_raw(tpd: Option<Self>) -> *mut c_void {
-        tpd.map_or(ptr::null_mut(), |tpd| tpd.0.as_ptr().cast())
-    }
 }
 
 /// `erts_alloc(type, size)` of a tpd part `T` whose first `size` bytes hold it, written in.
@@ -303,19 +291,11 @@ pub(super) static INTRNL: Internal = Internal {
     base: UnsafeCell::new(ptr::null_mut()),
 };
 
-static ERTS_THR_PRGR_DATA_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
-
 // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_pre_init), OTP-29.1.1.
 pub(super) fn erts_thr_progress_pre_init() {
     // SAFETY: erl_start calls pre-init before any thread can read intrnl.
     unsafe { INTRNL.base.get().write(ptr::null_mut()) };
-    ERTS_THR_PRGR_DATA_KEY.init(erts_tsd_key_create("erts_thr_prgr_data_key"));
     super::CURRENT.store(0, Ordering::Relaxed);
-}
-
-#[inline(always)]
-pub(super) fn erts_thr_prgr_data_key__() -> ErtsTsdKey {
-    *ERTS_THR_PRGR_DATA_KEY.get()
 }
 
 /// `erts_alloc_permanent_cache_aligned(type, size)`: a never-freed `erts_alloc` block whose

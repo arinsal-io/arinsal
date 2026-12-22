@@ -1099,10 +1099,17 @@ fn thr_progress_unblock(tpdp: raw::TpdPtr) {
     ethread::erts_tse_return(event);
 }
 
+thread_local! {
+    /// `erts_thr_prgr_data_key__`: a word of the thread's static TLS, read with one load
+    /// (docs/runtime/thread-local-words.md).
+    static THR_PRGR_DATA: Cell<Option<raw::TpdPtr>> = const { Cell::new(None) };
+}
+
 /// `perhaps_thr_prgr_data(NULL)`: the tpd in `erts_thr_prgr_data_key__`, if any.
 // Port of erl_thr_progress.c:290 (perhaps_thr_prgr_data), OTP-29.1.1.
+#[inline(always)]
 fn perhaps_thr_prgr_data() -> Option<raw::TpdPtr> {
-    raw::TpdPtr::from_raw(ethread::erts_tsd_get(raw::erts_thr_prgr_data_key__()))
+    THR_PRGR_DATA.get()
 }
 
 /// `tmp_thr_prgr_data(NULL)`: the calling thread's tpd, or a temporary one set in the key.
@@ -1118,7 +1125,7 @@ fn tmp_thr_prgr_data() -> raw::TpdPtr {
 
 /// `erts_tsd_set(erts_thr_prgr_data_key__, tpd)`.
 fn set_thr_prgr_data(tpd: Option<raw::TpdPtr>) {
-    ethread::erts_tsd_set(raw::erts_thr_prgr_data_key__(), raw::TpdPtr::as_raw(tpd));
+    THR_PRGR_DATA.set(tpd);
 }
 
 /// Clear a temporary tpd from `erts_thr_prgr_data_key__` and free it.

@@ -1838,6 +1838,10 @@ pub(crate) extern "C" fn unlink_1(
 /// The arms of `unlink_1`.
 // Port of erts/emulator/beam/bif.c (unlink_1), OTP-29.1.1.
 fn unlink_local_pid(p: &mut crate::CP<'_>, pid: Pid) -> Term {
+    // Beyond erts (docs/runtime/direct-signals.md).
+    if crate::erl_proc_sig_queue::try_unlink(p, pid) {
+        return Term::atom(atoms::TRUE);
+    }
     let probe = p.proc_ptr();
     let sender = probe.process();
     // `erts_link_tree_lookup`; keep its node until the send determines whether to

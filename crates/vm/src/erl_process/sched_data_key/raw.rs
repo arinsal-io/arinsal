@@ -7,21 +7,18 @@
 use crate::ErtsSchedulerData;
 use arinsal_term::ErtsSchedulerDataHead;
 use arinsal_thr_progress::InitOnceStatic;
-use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 use std::cell::Cell;
 
-static SCHED_DATA_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
-
-/// Create the key before scheduler threads can publish their scheduler data.
-// Port of erts/emulator/beam/erl_process.c (erts_pre_init_process), OTP-29.1.1.
-pub(crate) fn erts_pre_init_process() {
-    SCHED_DATA_KEY.init(erts_tsd_key_create("erts_sched_data_key"));
+thread_local! {
+    /// `erts_sched_data_key`: null on a thread that is no scheduler. A word of the thread's
+    /// static TLS, read with one load (docs/runtime/thread-local-words.md).
+    static SCHED_DATA: Cell<*const ErtsSchedulerData> = const { Cell::new(std::ptr::null()) };
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_get_scheduler_data), OTP-29.1.1.
-#[inline]
+#[inline(always)]
 fn data() -> *const ErtsSchedulerData {
-    erts_tsd_get(*SCHED_DATA_KEY.get()).cast()
+    SCHED_DATA.get()
 }
 
 // SAFETY: `ErtsSchedulerData` entries live permanently in `erts_aligned_*scheduler_data`
@@ -126,10 +123,7 @@ pub(crate) fn erts_dirty_io_scheduler_ix(ix: usize) -> &'static ErtsSchedulerDat
 // Port of erts/emulator/beam/erl_process.c (sched_thread_func, sched_dirty_cpu_thread_func,
 // sched_dirty_io_thread_func), OTP-29.1.1.
 pub(crate) fn set_sched_data(esdp: &'static ErtsSchedulerData) {
-    erts_tsd_set(
-        *SCHED_DATA_KEY.get(),
-        std::ptr::from_ref(esdp).cast_mut().cast(),
-    );
+    SCHED_DATA.set(std::ptr::from_ref(esdp));
 }
 
 /// The bound scheduler data, which lives permanently.

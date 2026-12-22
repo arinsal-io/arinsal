@@ -224,6 +224,7 @@ pub(crate) fn deliver_immediate_inet(
     unsafe {
         let queue = &mut (*c_p).heap.abi.sig_qs;
         queue.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK;
+        *queue.unfetched.get_mut() = 0;
         crate::erl_proc_sig_queue::queues::MessageQueueList::new(queue).push_back(msg);
     }
     Some(1)

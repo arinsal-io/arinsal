@@ -7,7 +7,7 @@
 //! the port lock held (the scheduler executes port entries between processes).
 
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::drv::ports::{PortExecution, PortRunQueue};
 
@@ -15,6 +15,7 @@ use crate::drv::{CALLBACK_VREDS, CONTEXT_REDS, Port, REDS_EXECUTE};
 use crate::erl_process::sched_data_key::erts_proc_sched_data_addr;
 use crate::port::drv_sig::ProcSigData;
 
+mod input;
 #[allow(unsafe_code)]
 pub(crate) mod raw;
 pub use raw::ErtsPortTaskHandle;
@@ -63,14 +64,19 @@ pub const PTS_FLG_PARALLELISM: u32 = 1 << 9;
 pub const PTS_FLG_FORCE_SCHED: u32 = 1 << 10;
 /// The port is exiting.
 pub const PTS_FLG_EXITING: u32 = 1 << 11;
-/// A process runs a driver callback immediately.
+/// A process runs a driver callback immediately. Kept in [`PortSched::exec_imm`], not in the
+/// flag word: [`Port::sched_flags`] adds it to the flags it reads.
 pub const PTS_FLG_EXEC_IMM: u32 = 1 << 12;
+/// The port's input slot was filled ([`raw::InputSlot`]); set together with `IN_RUNQ`. Beyond
+/// erts, where the event is a task and `HAVE_TASKS` is set.
+pub const PTS_FLG_HAVE_INPUT: u32 = 1 << 13;
 /// `ERTS_PTS_FLGS_BUSY`.
 pub const PTS_FLGS_BUSY: u32 = PTS_FLG_BUSY_PORT | PTS_FLG_BUSY_PORT_Q;
 /// `ERTS_PTS_FLGS_FORCE_SCHEDULE_OP`: an operation cannot run immediately.
 pub const PTS_FLGS_FORCE_SCHEDULE_OP: u32 = PTS_FLG_EXIT
     | PTS_FLG_HAVE_BUSY_TASKS
     | PTS_FLG_HAVE_TASKS
+    | PTS_FLG_HAVE_INPUT
     | PTS_FLG_EXEC
     | PTS_FLG_EXEC_IMM
     | PTS_FLG_FORCE_SCHED
@@ -146,6 +152,9 @@ pub fn erts_port_task_tmp_handle_detach(pthp: &ErtsPortTaskHandle) {
 /// signal only.
 pub fn erts_port_task_abort(pp: Option<Port>, pthp: &ErtsPortTaskHandle) -> bool {
     let _dhndl = erts_thr_progress_unmanaged_delay();
+    if let Some(port) = pthp.input_port() {
+        return port.abort_input(pthp);
+    }
     let Some(ptp) = pthp.handle2task() else {
         return false;
     };
@@ -195,8 +204,10 @@ pub struct ImmCall<'a> {
     where_: &'static str,
     /// `sp->reds_left_in`.
     reds_left_in: i32,
-    /// `sp->c_p != NULL`: the caller's MAIN is released and `esdp->current_port` is this port.
+    /// `sp->c_p != NULL`: `esdp->current_port` is this port.
     with_c_p: bool,
+    /// The caller's MAIN is released until the call ends.
+    main_released: bool,
     finalized: bool,
     /// Scheduling flags read when the call started.
     pub sched_flags: u32,
@@ -227,12 +238,10 @@ impl ImmCall<'_> {
         let reds = reds + prt.driver_callback_epilogue();
         let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
         let sched = prof_runnable_ports.then(|| prt.sched_queues());
-        let act = prt
-            .f_sched_flags()
-            .fetch_and(!PTS_FLG_EXEC_IMM, Ordering::AcqRel);
-        debug_assert!(act & PTS_FLG_EXEC_IMM != 0);
+        debug_assert!(prt.f_exec_imm().load(Ordering::Relaxed));
+        prt.f_exec_imm().store(false, Ordering::Relaxed);
         crate::port::io::trace_sched_port(&prt, false, Some(self.where_));
-        if prof_runnable_ports && act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
+        if prof_runnable_ports && prt.sched_flags_acq() & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
             crate::port::io::profile_runnable_port(&prt, false);
         }
         drop(sched);
@@ -248,6 +257,7 @@ impl ImmCall<'_> {
         debug_assert_eq!(self.with_c_p, c_p.is_some());
         let reds = self.finalize_port();
         let reds_left_in = self.reds_left_in;
+        let main_released = self.main_released;
         let port = self.port.as_ptr().cast_const();
         // erts_port_release(prt).
         drop(self);
@@ -256,7 +266,9 @@ impl ImmCall<'_> {
                 debug_assert_eq!(esdp.current_port.get(), port);
                 esdp.current_port.set(std::ptr::null());
             });
-            c_p.process().erts_proc_lock_main();
+            if main_released {
+                c_p.process().erts_proc_lock_main();
+            }
             let bump_reds = reds - (CONTEXT_REDS - reds_left_in);
             if bump_reds != 0 {
                 debug_assert!(bump_reds > 0);
@@ -268,8 +280,8 @@ impl ImmCall<'_> {
 }
 
 /// The `trace_sched` and exclusive `profile_runnable_proc` of the process that makes an
-/// immediate driver call: `out`/`inactive` before it releases MAIN, `in`/`active` after it
-/// relocks MAIN. No status lock is needed: only this thread can send such messages for `c_p`
+/// immediate driver call: `out`/`inactive` before the call, where erts releases MAIN,
+/// `in`/`active` after it, with MAIN locked in both. No status lock is needed: only this thread can send such messages for `c_p`
 /// until it is scheduled out.
 // Port of erts/emulator/beam/io.c:976-990 (try_imm_drv_call) and :1064-1077
 // (finalize_imm_drv_call), OTP-29.1.1.
@@ -314,6 +326,12 @@ pub(crate) struct PortSched {
     /// `Port.sched.next`, owned by its run queue while IN_RUNQ is set.
     pub(crate) next: crate::drv::ports::raw::PortLink,
     pub(crate) flags: AtomicU32,
+    /// `ERTS_PTS_FLG_EXEC_IMM`: written under the port lock, and under `sched.mtx` as well
+    /// while `runnable_ports` is profiled. The port lock alone excludes other executors, so
+    /// this needs no atomic read-modify-write.
+    pub(crate) exec_imm: AtomicBool,
+    /// The input event of a port without other tasks (`PTS_FLG_HAVE_INPUT`).
+    pub(crate) input: raw::InputSlot,
     /// `sched.mtx` and what it guards.
     pub(crate) mtx: raw::PortSchedMtx,
     /// `taskq.local`, under the port lock.
@@ -365,9 +383,19 @@ impl Port {
 }
 
 impl Port {
-    /// `pp->sched.flags`.
+    /// `pp->sched.flags`, with `ERTS_PTS_FLG_EXEC_IMM` added.
     pub fn sched_flags(&self) -> u32 {
-        self.sched_flags_acq()
+        self.sched_flags_acq() | self.exec_imm_flag()
+    }
+
+    /// `ERTS_PTS_FLG_EXEC_IMM` while a process runs a driver callback immediately.
+    #[inline(always)]
+    fn exec_imm_flag(&self) -> u32 {
+        if self.f_exec_imm().load(Ordering::Relaxed) {
+            PTS_FLG_EXEC_IMM
+        } else {
+            0
+        }
     }
 
     fn bpq_enabled(&self) -> bool {
@@ -663,29 +691,32 @@ impl Port {
     /// Queue an I/O task for a fired poll registration (`ERTS_PORT_TASK_INPUT` or
     /// `ERTS_PORT_TASK_OUTPUT`, erl_check_io.c iready/oready) with its handle
     /// `ErtsIoTask.task`. Only a scheduler pollset event counts as an outstanding I/O task
-    /// (erl_port_task.c:1497-1507).
+    /// (erl_port_task.c:1497-1507). An input event of a port without tasks goes into the port's
+    /// slot.
     pub(crate) fn schedule_io(
         &self,
-        fd: i32,
+        task: &crate::drv::select::ErtsIoTask,
         dir: usize,
         is_scheduler_event: bool,
-        pthp: &ErtsPortTaskHandle,
     ) -> bool {
+        if is_scheduler_event {
+            erts_port_task_inc_outstanding_io_tasks();
+        }
+        if dir == 0 && self.schedule_input(task, is_scheduler_event) {
+            return true;
+        }
         let ty = if dir == 0 {
             ErtsPortTaskType::Input
         } else {
             ErtsPortTaskType::Output
         };
-        if is_scheduler_event {
-            erts_port_task_inc_outstanding_io_tasks();
-        }
         self.schedule_task(
             ty,
             ErtsPortTaskTypeData::Io {
-                fd,
+                fd: task.fd,
                 is_scheduler_event,
             },
-            pthp,
+            &task.task,
         )
     }
 
@@ -723,7 +754,7 @@ impl Port {
                 }
             }
         }
-        if prof_runnable_ports && act & PTS_FLG_EXEC_IMM == 0 {
+        if prof_runnable_ports && self.exec_imm_flag() == 0 {
             crate::port::io::profile_runnable_port(self, true);
         }
         drop(sched);
@@ -814,10 +845,14 @@ impl Port {
     /// With `c_p`, the caller traces its `out` (and goes `inactive` under exclusive
     /// `runnable_procs` profiling), the call starts on its reductions left and its MAIN is
     /// released until [`ImmCall::finalize`]; without, on `CONTEXT_REDS / 10`.
+    /// `port_lists_only`: the operation changes the port's monitor or link list and runs no
+    /// driver callback. The caller keeps MAIN then, unless the port is traced or profiled:
+    /// that sends messages, and the receiver may be the caller.
     /// `pre_chk_sched_flags` checks the task flags before the lock is tried; the output
     /// paths have already checked them.
     // static ERTS_INLINE in io.c: inlined into each port operation.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn try_imm_call(
         &self,
         c_p: Option<&mut crate::CP<'_>>,
@@ -825,6 +860,7 @@ impl Port {
         invalid_flags: u32,
         asynchronous: bool,
         pre_chk_sched_flags: bool,
+        port_lists_only: bool,
         where_: &'static str,
     ) -> Result<ImmCall<'_>, ImmFail> {
         let mut invalid = PTS_FLGS_FORCE_SCHEDULE_OP | invalid_flags;
@@ -832,7 +868,7 @@ impl Port {
             invalid |= PTS_FLG_PARALLELISM;
         }
         if pre_chk_sched_flags {
-            let flags = self.f_sched_flags().load(Ordering::Relaxed);
+            let flags = self.f_sched_flags().load(Ordering::Relaxed) | self.exec_imm_flag();
             if flags & invalid != 0 {
                 return Err(ImmFail::InvalidSchedFlags(flags));
             }
@@ -845,29 +881,26 @@ impl Port {
         }
         let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
         let sched = prof_runnable_ports.then(|| self.sched_queues());
-        let mut act = self.sched_flags_acq();
-        loop {
-            if act & invalid != 0 {
-                return Err(ImmFail::InvalidSchedFlags(act));
-            }
-            match self.f_sched_flags().compare_exchange(
-                act,
-                act | PTS_FLG_EXEC_IMM,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => act = current,
-            }
+        // Tasks and executors that show up after this read wait for the port lock.
+        let act = self.sched_flags_acq();
+        if act & invalid != 0 {
+            return Err(ImmFail::InvalidSchedFlags(act));
         }
+        self.f_exec_imm().store(true, Ordering::Relaxed);
         let with_c_p = c_p.is_some();
+        let main_released = with_c_p
+            && !(port_lists_only
+                && !prof_runnable_ports
+                && self.trace_flags().load(Ordering::Relaxed) == 0);
         let reds_left_in = match c_p {
             None => CONTEXT_REDS / 10,
             Some(c_p) => {
                 trace_imm_drv_call_proc(c_p, arinsal_term::atoms::OUT, false);
                 // `ERTS_BIF_REDS_LEFT(c_p)`.
                 let reds_left_in = crate::natives::erl_bif_lists::bif_reds_left(c_p) as i32;
-                c_p.process().erts_proc_unlock_main();
+                if main_released {
+                    c_p.process().erts_proc_unlock_main();
+                }
                 // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
                 erts_proc_sched_data_addr(c_p.process().scheduler_data().addr(), |esdp| {
                     debug_assert!(esdp.current_port.get().is_null());
@@ -893,6 +926,7 @@ impl Port {
             where_,
             reds_left_in,
             with_c_p,
+            main_released,
             finalized: false,
             sched_flags: act,
         })
@@ -927,6 +961,7 @@ impl Port {
 
     /// Port of erts/emulator/beam/erl_port_task.c:1937 (begin_port_cleanup), OTP-29.1.1.
     pub fn begin_port_cleanup(&self) {
+        self.cleanup_input();
         let mut tasks = TaskQueue::default();
         {
             // Local busy queue, local queue, in queue: signal order.
@@ -955,7 +990,9 @@ impl Port {
             }
             schedule_port_task_free(ptp);
         }
-        self.sched_and_not(PTS_FLG_HAVE_BUSY_TASKS | PTS_FLG_HAVE_TASKS | PTS_FLGS_BUSY);
+        self.sched_and_not(
+            PTS_FLG_HAVE_BUSY_TASKS | PTS_FLG_HAVE_TASKS | PTS_FLG_HAVE_INPUT | PTS_FLGS_BUSY,
+        );
         let (free_nshp, suspended) = {
             let mut inq = self.sched_queues();
             // Cleanup nosuspend handles.
@@ -1061,16 +1098,16 @@ fn no_sig_dep_move_from_busyq(port: Port, local: &mut PortTaskLocal) {
 }
 
 // Port of erts/emulator/beam/erl_port_task.c:1035 (prepare_exec): the port leaves the run
-// queue and is executing.
-fn prepare_exec(port: Port) {
+// queue and is executing. The flags before.
+fn prepare_exec(port: Port) -> u32 {
     let mut act = port.sched_flags_acq();
     loop {
-        let new = (act & !PTS_FLG_IN_RUNQ) | PTS_FLG_EXEC;
+        let new = (act & !(PTS_FLG_IN_RUNQ | PTS_FLG_HAVE_INPUT)) | PTS_FLG_EXEC;
         match port
             .f_sched_flags()
             .compare_exchange(act, new, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => break,
+            Ok(_) => return act,
             Err(current) => act = current,
         }
     }
@@ -1107,7 +1144,7 @@ fn finalize_exec(port: Port) -> bool {
         }
     }
     crate::port::io::trace_sched_port(&port, false, None);
-    if prof_runnable_ports && act & (PTS_FLG_EXEC_IMM | PTS_FLG_HAVE_TASKS) == 0 {
+    if prof_runnable_ports && act & PTS_FLG_HAVE_TASKS == 0 && port.exec_imm_flag() == 0 {
         crate::port::io::profile_runnable_port(&port, false);
     }
     drop(sched);
@@ -1167,8 +1204,13 @@ fn check_task_for_exec(
 }
 
 // Port of erts/emulator/beam/erl_port_task.c:1225 (fetch_in_queue), OTP-29.1.1: the in
-// queue becomes the local queue under `sched.mtx`.
+// queue becomes the local queue under `sched.mtx`. A task queued but not flagged yet needs no
+// look at the queue: its scheduler sets HAVE_TASKS and finds EXEC, or puts the port in a run
+// queue (`activate`), and `finalize_exec` sees the flag.
 fn fetch_in_queue(port: Port, local: &mut PortTaskLocal) -> Option<TaskPtr> {
+    if port.sched_flags_acq() & PTS_FLG_HAVE_TASKS == 0 {
+        return None;
+    }
     let (task, free_nshp) = {
         let mut inq = port.sched_queues();
         let task = inq.incoming.pop_front();
@@ -1225,6 +1267,15 @@ impl Port {
     }
 }
 
+/// What the executor runs next.
+#[derive(Clone, Copy)]
+enum Work {
+    /// The event of the port's input slot.
+    Input(raw::InputEvent),
+    /// A claimed task of the queues.
+    Task(TaskPtr),
+}
+
 /// Port of erts/emulator/beam/erl_port_task.c:1677 (erts_port_task_execute): run the
 /// port's tasks until it runs out of tasks or reductions. The scheduler re-enqueues the
 /// port when it is still active and accounts the returned reductions.
@@ -1237,7 +1288,8 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
         let old = port.erts_port_sched_id(no);
         crate::drv::sched_stat::record_port_execution(old != 0 && old != no);
     }
-    prepare_exec(port);
+    // The slot was filled when the port had no task, so its event comes first.
+    let mut have_input = prepare_exec(port) & PTS_FLG_HAVE_INPUT != 0;
     let guard = port.guard();
     let mut processing_busy_q = begin_processing_busy(port);
     crate::port::io::trace_sched_port(&port, true, None);
@@ -1254,77 +1306,99 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
         port.begin_port_cleanup();
     }
     while !exited {
-        let Some(task) = select_task_for_exec(port, &mut processing_busy_q) else {
-            break;
+        let input = if std::mem::take(&mut have_input) {
+            port.f_input().take()
+        } else {
+            None
         };
-        if !task.claim(STATE_EXECUTING) {
-            debug_assert_eq!(task.state(), STATE_ABORTED);
-            schedule_port_task_free(task);
-            continue;
-        }
+        let work = match input {
+            Some(event) => Work::Input(event),
+            None => {
+                let Some(task) = select_task_for_exec(port, &mut processing_busy_q) else {
+                    break;
+                };
+                if !task.claim(STATE_EXECUTING) {
+                    debug_assert_eq!(task.state(), STATE_ABORTED);
+                    schedule_port_task_free(task);
+                    continue;
+                }
+                Work::Task(task)
+            }
+        };
         // Port of erl_port_task.c:1750: read timestamp only when long_schedule monitor is active.
         let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
             .load(Ordering::Relaxed)
             != 0)
             .then(std::time::Instant::now);
-        let (reds, op) = match task.ty() {
-            ErtsPortTaskType::Timeout => {
-                reset_handle(task);
-                // ERTS_PTMR_IS_TIMED_OUT: a timeout canceled or set anew runs nothing.
-                let reds = if port.f_common().timer.load(Ordering::Relaxed)
-                    != crate::erl_process::PTMR_TIMEDOUT
-                {
-                    0
-                } else {
-                    port.f_common()
-                        .timer
-                        .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
-                    if port.live() {
-                        crate::port::io::trace_timeout(&port);
-                        crate::drv::task::call1(port.f_driver().timeout, port.data());
-                    }
-                    crate::drv::REDS_TIMEOUT
-                };
-                (reds, "timeout")
-            }
-            ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {
-                let fd = task.io_fd();
-                let dir = ty as usize;
-                port.run_io(dir, fd);
-                reset_executed_io_task_handle(port, task);
-                if task.is_scheduler_event() {
+        let (reds, op) = match work {
+            Work::Input(event) => {
+                port.execute_input(&event);
+                if event.is_scheduler_event {
                     io_tasks_executed += 1;
                 }
-                (
-                    crate::drv::REDS_INPUT,
-                    if dir == 0 { "input" } else { "output" },
-                )
+                (crate::drv::REDS_INPUT, "input")
             }
-            ErtsPortTaskType::DistCmd => {
-                reset_handle(task);
-                // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
-                let initial_reds =
-                    port.locked_reds(port.lock().is_locked(), |reds| CONTEXT_REDS - *reds);
-                let reds = crate::port::io::dist_command(&port, initial_reds);
-                (reds, "dist_cmd")
-            }
-            ErtsPortTaskType::ProcSig => {
-                reset_handle(task);
-                let state = port.port_state();
-                let bpq = port.bpq_enabled();
-                let size = if bpq { task.size() } else { 0 };
-                let reds = task.invoke_signal(Some(port), state, SigOp::Exec);
-                if bpq {
-                    port.dequeued_proc2port_data(size);
+            Work::Task(task) => match task.ty() {
+                ErtsPortTaskType::Timeout => {
+                    reset_handle(task);
+                    // ERTS_PTMR_IS_TIMED_OUT: a timeout canceled or set anew runs nothing.
+                    let reds = if port.f_common().timer.load(Ordering::Relaxed)
+                        != crate::erl_process::PTMR_TIMEDOUT
+                    {
+                        0
+                    } else {
+                        port.f_common()
+                            .timer
+                            .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
+                        if port.live() {
+                            crate::port::io::trace_timeout(&port);
+                            crate::drv::task::call1(port.f_driver().timeout, port.data());
+                        }
+                        crate::drv::REDS_TIMEOUT
+                    };
+                    (reds, "timeout")
                 }
-                (reds, "proc_sig")
-            }
+                ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {
+                    let fd = task.io_fd();
+                    let dir = ty as usize;
+                    port.run_io(dir, fd);
+                    reset_executed_io_task_handle(port, task);
+                    if task.is_scheduler_event() {
+                        io_tasks_executed += 1;
+                    }
+                    (
+                        crate::drv::REDS_INPUT,
+                        if dir == 0 { "input" } else { "output" },
+                    )
+                }
+                ErtsPortTaskType::DistCmd => {
+                    reset_handle(task);
+                    // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
+                    let initial_reds =
+                        port.locked_reds(port.lock().is_locked(), |reds| CONTEXT_REDS - *reds);
+                    let reds = crate::port::io::dist_command(&port, initial_reds);
+                    (reds, "dist_cmd")
+                }
+                ErtsPortTaskType::ProcSig => {
+                    reset_handle(task);
+                    let state = port.port_state();
+                    let bpq = port.bpq_enabled();
+                    let size = if bpq { task.size() } else { 0 };
+                    let reds = task.invoke_signal(Some(port), state, SigOp::Exec);
+                    if bpq {
+                        port.dequeued_proc2port_data(size);
+                    }
+                    (reds, "proc_sig")
+                }
+            },
         };
         let reds = reds + port.driver_callback_epilogue();
         if let Some(started) = started {
             crate::port::io::task_done(&port, op, started.elapsed().as_nanos() as u64);
         }
-        schedule_port_task_free(task);
+        if let Work::Task(task) = work {
+            schedule_port_task_free(task);
+        }
         if port.sched_flags_acq() & PTS_FLG_EXIT != 0 {
             // erl_port_task.c:1845-1850: the freed port's task reductions are not added.
             port.begin_port_cleanup();

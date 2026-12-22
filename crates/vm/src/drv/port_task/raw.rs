@@ -29,7 +29,9 @@ use super::{PortTaskInQueue, STATE_SCHEDULED, SigCallback, SigOp};
 use crate::drv::{ERL_SMALL_IO_BIN_LIMIT, ErlDrvBinary, ErlIOVec, Port, SMALL_WRITE_VEC, binary};
 use crate::port::drv_sig::ProcSigData;
 
+mod input_slot;
 pub(super) mod intrusive;
+pub(crate) use input_slot::{InputEvent, InputSlot};
 pub(super) use intrusive::init_busy_caller_table_alloc;
 
 /// `ErtsPortTaskType`.
@@ -890,7 +892,11 @@ impl ErtsPortTaskHandle {
 
     /// `handle2task`: the caller delays thread progress while it uses the task.
     pub(super) fn handle2task(&self) -> Option<TaskPtr> {
-        NonNull::new(self.0.load(Ordering::Acquire)).map(TaskPtr)
+        let task = self.0.load(Ordering::Acquire);
+        if input_slot::is_in_port(task) {
+            return None;
+        }
+        NonNull::new(task).map(TaskPtr)
     }
 
     /// `reset_port_task_handle`.
@@ -947,20 +953,27 @@ pub(super) fn reset_executed_io_task_handle(port: Port, task: TaskPtr) {
     // (`check_fd_cleanup` waits for `!is_iotask_active`); only the owner of the task's state
     // resets it.
     if let Some(itp) = unsafe { itp.as_ref() } {
-        let pthp = &itp.task;
-        debug_assert!(pthp.handle2task() == Some(task));
-        if task.is_scheduler_event() {
-            if port.check_fd_cleanup_flag() {
-                crate::drv::select::io_task_executed(task.ty() as usize, itp);
-                port.clear_check_fd_cleanup();
-            } else {
-                // Scheduler pollset keeps the fd active; skip fd_mtx + check_io unless
-                // driver_select deselected during the ready_input callback.
-                pthp.reset();
-            }
-        } else {
-            crate::drv::select::io_task_executed(task.ty() as usize, itp);
-        }
+        debug_assert!(itp.task.handle2task() == Some(task));
+        io_task_done(port, task.ty() as usize, itp, task.is_scheduler_event());
+    }
+}
+
+/// The rest of `reset_executed_io_task_handle` once the `ErtsIoTask` is known.
+pub(super) fn io_task_done(
+    port: Port,
+    dir: usize,
+    itp: &crate::drv::select::ErtsIoTask,
+    is_scheduler_event: bool,
+) {
+    if !is_scheduler_event {
+        crate::drv::select::io_task_executed(dir, itp);
+    } else if port.check_fd_cleanup_flag() {
+        crate::drv::select::io_task_executed(dir, itp);
+        port.clear_check_fd_cleanup();
+    } else {
+        // Scheduler pollset keeps the fd active; skip fd_mtx + check_io unless
+        // driver_select deselected during the ready_input callback.
+        itp.task.reset();
     }
 }
 

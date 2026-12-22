@@ -685,18 +685,11 @@ fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 
         );
         return 0;
     } else {
-        let fd = inner.inet.s.as_raw_fd();
-        let n = sock_sendv(fd, ev.iov.cast(), vsize);
-        if n < 0 {
-            let err = last_errno();
-            if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
-                return tcp_send_error(handle, inner, err);
-            }
-            0
-        } else if n as usize == ev.size {
-            return 0;
-        } else {
-            n as usize
+        match sock_sendv(inner.inet.s.as_fd(), ev.iov.cast(), vsize) {
+            Ok(n) if n == ev.size => return 0,
+            Ok(n) => n,
+            Err(libc::EAGAIN | libc::EINTR) => 0,
+            Err(err) => return tcp_send_error(handle, inner, err),
         }
     };
     handle.driver_enqv(ev, n);
@@ -743,17 +736,11 @@ fn tcp_send(handle: Port, inner: &mut TcpDescriptor, ptr: &[u8]) -> i32 {
                 iov_len: len,
             },
         ];
-        let n = sock_sendv(fd, iov.as_ptr(), iov.len() as i32);
-        if n < 0 {
-            let err = last_errno();
-            if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
-                return tcp_send_error(handle, inner, err);
-            }
-            0
-        } else if n as usize == len + h_len {
-            return 0;
-        } else {
-            n as usize
+        match sock_sendv(inner.inet.s.as_fd(), iov.as_ptr(), iov.len() as i32) {
+            Ok(n) if n == len + h_len => return 0,
+            Ok(n) => n,
+            Err(libc::EAGAIN | libc::EINTR) => 0,
+            Err(err) => return tcp_send_error(handle, inner, err),
         }
     };
     if n < h_len {
@@ -3288,32 +3275,37 @@ fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             return 0;
         }
         let vsize = vsize.min(max_vsize() as i32);
-        let mut n = sock_sendv(fd, iov.cast(), vsize);
-        if n == 0 {
+        let mut n = sock_sendv(inner.inet.s.as_fd(), iov.cast(), vsize);
+        if n == Ok(0) {
             // inet_drv.c:14331-14346: some kernels return 0 for sizes over the 32-bit
             // signed maximum; send the first non-empty entry with `sock_send`.
             let iov = crate::drv::mem::slice(iov.cast::<libc::iovec>(), vsize as usize);
-            n = iov.iter().find(|iov| iov.iov_len != 0).map_or(0, |first| {
-                let one = libc::iovec {
-                    iov_base: first.iov_base,
-                    iov_len: first.iov_len.min(0x7FFF_FFFF),
-                };
-                sock_sendv(fd, &one, 1)
-            });
+            n = iov
+                .iter()
+                .find(|iov| iov.iov_len != 0)
+                .map_or(Ok(0), |first| {
+                    let one = libc::iovec {
+                        iov_base: first.iov_base,
+                        iov_len: first.iov_len.min(0x7FFF_FFFF),
+                    };
+                    sock_sendv(inner.inet.s.as_fd(), &one, 1)
+                });
         }
-        if n < 0 {
-            let err = last_errno();
-            if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+        let n = match n {
+            Ok(n) => n,
+            Err(err) if err != libc::EAGAIN && err != libc::EINTR => {
                 return tcp_send_error(handle, inner, err);
             }
             // With delay_send the output may run from the timer without a select, so
             // select to get into the right state.
-            if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
-                sock_select(handle, &mut inner.inet, FD_WRITE, true);
+            Err(_) => {
+                if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
+                    sock_select(handle, &mut inner.inet, FD_WRITE, true);
+                }
+                return 0;
             }
-            return 0;
-        }
-        let queued = handle.driver_deq(n as usize);
+        };
+        let queued = handle.driver_deq(n);
         release_unbusy(handle, inner, queued);
     }
 }

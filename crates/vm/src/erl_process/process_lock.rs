@@ -178,6 +178,7 @@ pub(crate) fn erts_try_lock_sig_free_proc(
             held.unlock(tmp_locks);
             return (!current.intersects(psflg::FREE)).then_some(ERTS_PROC_LOCK_BUSY);
         }
+        p.private_messages_fetched();
         held.unlock(tmp_locks & !locks);
         std::mem::forget(held);
         Some(p.ptr())

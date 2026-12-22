@@ -12,8 +12,8 @@ mod raw;
 pub use raw::{ProcSchedData, SchedDataAddr};
 pub(crate) use raw::{
     erts_dirty_cpu_scheduler_ix, erts_dirty_cpu_schedulers, erts_dirty_io_scheduler_ix,
-    erts_dirty_io_schedulers, erts_init_scheduler_data, erts_normal_schedulers,
-    erts_pre_init_process, erts_scheduler_ix, set_sched_data,
+    erts_dirty_io_schedulers, erts_init_scheduler_data, erts_normal_schedulers, erts_scheduler_ix,
+    set_sched_data,
 };
 
 use crate::ErtsSchedulerData;

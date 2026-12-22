@@ -1,19 +1,20 @@
-//! Process monitor signals applied, and alias messages accepted, by their sender. Beyond erts
-//! (docs/runtime/direct-signals.md): erts queues every monitor, demonitor and alias message on
-//! the receiver, which is scheduled to handle it. A receiver that executes nowhere and has no
-//! signal before this one is in the state its own handler would find it in, so the sender may
-//! run the handler's step itself under the receiver's main lock. The lock and state test is
+//! Signals and messages their sender acts on itself. Beyond erts
+//! (docs/runtime/direct-signals.md): erts queues every signal on the receiver, which fetches
+//! and handles it when it runs. A receiver that executes nowhere and has no signal before this
+//! one is in the state its own handler would find it in, so the sender may take the handler's
+//! step under the receiver's main lock. The lock and state test is
 //! `erts_try_lock_sig_free_proc` of erts/emulator/beam/erl_process.c, OTP-29.1.1, without the
-//! message queue lock: messages do not order a monitor or an alias.
+//! message queue lock: messages do not order a monitor, a link or an alias.
 
 use super::queues::MessageQueueList as MessageQueue;
-use crate::monitor_link::{node_flag, node_type};
+use crate::erl_process::erl_trace;
+use crate::monitor_link::{Link, LinkMut, node_flag, node_type};
 use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
 use crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on;
 use crate::receive::FS_NON_FETCH_CNT_MASK;
 use crate::sig_queue::OwnedSignal;
 use crate::{
-    CP, ERTS_PROC_LOCK_MAIN, ErtsProcLocks, Event, MainLock, MsgqLock, ProcRef, Process, psflg,
+    CP, ERTS_PROC_LOCK_MAIN, ErtsProcLocks, Event, MainLock, MsgqLock, Pid, ProcRef, Process, psflg,
 };
 use arinsal_term::erl_proc_sig_queue::ErtsSignalRun;
 use arinsal_term::message::sigtag;
@@ -119,7 +120,7 @@ pub(crate) fn try_push_private(
 /// reached them, back into the outer queue, whose lock the caller holds: receive tracing
 /// starts, or there is a queue length limit, and both act on a message when it is fetched.
 pub(crate) fn give_back_unfetched(rp: &mut CP<'_>, msgq: &mut MsgqLock<'_>) {
-    if rp.heap().abi.sig_qs.unfetched == 0 {
+    if rp.heap().abi.sig_qs.unfetched.load(Ordering::Relaxed) == 0 {
         return;
     }
     let process = rp.process();
@@ -128,18 +129,30 @@ pub(crate) fn give_back_unfetched(rp: &mut CP<'_>, msgq: &mut MsgqLock<'_>) {
     process.proc_state().read_bor_nob(psflg::MSG_SIG_IN_Q);
 }
 
-/// Apply a process monitor or demonitor signal, after the monitor held for the same receiver,
-/// instead of queueing it. `false` leaves both with the caller, which queues them.
+/// Apply a monitor, demonitor or link signal between processes, after the monitor held for the
+/// same receiver, instead of queueing it. `false` leaves both with the caller, which queues them.
 #[inline(always)]
-pub(super) fn try_apply_monitor_signal(
+pub(super) fn try_apply_signal(
     rp: &ProcRef,
+    sender: Option<&Process>,
     signal: &mut Option<OwnedSignal<Event>>,
     held: &mut Option<OwnedSignal<Event>>,
     op: u32,
 ) -> bool {
-    if !matches!(op, sigtag::OP_MONITOR | sigtag::OP_DEMONITOR)
-        || sigtag::ty(signal.as_ref().expect("signal to apply").tag()) != node_type::MONITOR_PROC
-    {
+    let ty = sigtag::ty(signal.as_ref().expect("signal to apply").tag());
+    let between_processes = match op {
+        sigtag::OP_MONITOR | sigtag::OP_DEMONITOR => ty == node_type::MONITOR_PROC,
+        // A link from a process traced with `set_on_link` carries its trace flags.
+        sigtag::OP_LINK => {
+            ty == node_type::LINK_PROC
+                && sender.is_some_and(|sender| {
+                    sender.erts_trace_flags() & (erl_trace::F_TRACE_SOL | erl_trace::F_TRACE_SOL1)
+                        == 0
+                })
+        }
+        _ => false,
+    };
+    if !between_processes {
         return false;
     }
     let Some(mut main) = try_lock_sig_free(rp) else {
@@ -150,12 +163,55 @@ pub(super) fn try_apply_monitor_signal(
         rp.insert_target_monitor(held);
     }
     let signal = signal.take().expect("signal to apply");
-    if op == sigtag::OP_MONITOR {
-        rp.insert_target_monitor(signal);
-    } else {
-        rp.remove_target_monitor(signal);
+    match op {
+        sigtag::OP_MONITOR => rp.insert_target_monitor(signal),
+        sigtag::OP_DEMONITOR => rp.remove_target_monitor(signal),
+        _ => {
+            // Already linked: `lookup_insert` hands the new half back and it is released.
+            drop(
+                rp.links_mut()
+                    .lookup_insert(Link::from_signal_header(signal.into_raw().cast())),
+            );
+        }
     }
     true
+}
+
+/// Take both halves of the link between the running process `c_p` and `pid` out at once,
+/// instead of an unlink signal to `pid` and its acknowledgement. The acknowledgement is ordered
+/// behind the signals `pid` sent before: with one of those queued on `c_p` the signals are
+/// used, as for a priority link, whose removal the owner accounts for.
+pub(crate) fn try_unlink(c_p: &mut CP<'_>, pid: Pid) -> bool {
+    let Some(rp) = crate::erl_process::proc_tab_lookup_raw(pid, |proc| proc.ptr()) else {
+        return false;
+    };
+    let Some(mut main) = try_lock_sig_free(&rp) else {
+        return false;
+    };
+    // Under the lock of `rp`, which keeps it from sending more.
+    let me = c_p.process();
+    if me
+        .proc_state()
+        .read_nob()
+        .intersects(psflg::NMSG_SIG_IN_Q | psflg::SIG_Q)
+        || me.has_buffers()
+    {
+        return false;
+    }
+    let mut rp = CP::new(&rp, &mut main);
+    let removable = |link: LinkMut<'_>| link.view().unlinking() == 0 && !link.view().is_priority();
+    let Some(peer) = rp.links_mut().delete_if(me.id(), removable) else {
+        return false;
+    };
+    let mine = c_p.links_mut().delete_if(pid.into(), removable);
+    match mine {
+        Some(_) => true,
+        None => {
+            // No link to remove here, or a priority link.
+            rp.links_mut().insert(peer);
+            false
+        }
+    }
 }
 
 impl CP<'_> {

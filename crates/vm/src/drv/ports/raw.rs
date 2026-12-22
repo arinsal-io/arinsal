@@ -630,6 +630,8 @@ port_fields! {
     f_driver => driver: crate::drv::io::DriverPtr;
     f_sched_next => sched.next: PortLink;
     f_sched_flags => sched.flags: std::sync::atomic::AtomicU32;
+    f_exec_imm => sched.exec_imm: std::sync::atomic::AtomicBool;
+    f_input => sched.input: crate::drv::port_task::raw::InputSlot;
     f_sched_mtx => sched.mtx: crate::drv::port_task::raw::PortSchedMtx;
     f_sched_bpq => sched.bpq: std::sync::atomic::AtomicPtr<crate::drv::port_task::ErtsPortTaskBusyPortQ>;
     f_timeout_task => timeout_task: crate::drv::port_task::ErtsPortTaskHandle;

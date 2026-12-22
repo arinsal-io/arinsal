@@ -5,7 +5,7 @@
 // OTP-29.1.1.
 
 use std::alloc::{Layout, handle_alloc_error};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
@@ -264,6 +264,13 @@ unsafe extern "C" fn ts_event_destructor(vtsep: *mut c_void) {
     }
 }
 
+thread_local! {
+    /// The value of `ethr_ts_event_key__` for its readers: a word of the thread's static TLS,
+    /// read with one load (docs/runtime/thread-local-words.md). The key holds the same value,
+    /// for its destructor.
+    static ETHR_TS_EVENT: Cell<Option<&'static EthrTsEvent>> = const { Cell::new(None) };
+}
+
 /// `ethr_set_tse__`.
 // Port of erts/lib_src/pthread/ethread.c (ethr_set_tse__), OTP-29.1.1.
 pub(super) fn ethr_set_tse__(tsep: Option<&'static EthrTsEvent>) {
@@ -271,14 +278,14 @@ pub(super) fn ethr_set_tse__(tsep: Option<&'static EthrTsEvent>) {
     // SAFETY: the key exists; the value is null or a pool event.
     let res = unsafe { libc::pthread_setspecific(ethr_ts_event_key(), value) };
     assert_eq!(res, 0);
+    ETHR_TS_EVENT.set(tsep);
 }
 
 /// `ethr_get_tse__`.
 // Port of erts/lib_src/pthread/ethread.c (ethr_get_tse__), OTP-29.1.1.
-#[inline]
+#[inline(always)]
 pub(super) fn ethr_get_tse__() -> Option<&'static EthrTsEvent> {
-    // SAFETY: the key exists and holds null or a pool event set by `ethr_set_tse__`.
-    tse_from_ptr(unsafe { libc::pthread_getspecific(ethr_ts_event_key()) }.cast())
+    ETHR_TS_EVENT.get()
 }
 
 /// `ethr_tsd_key_create`.

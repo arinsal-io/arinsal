@@ -531,14 +531,16 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
 // OTP-29.1.1: an input event is a scheduler event when the descriptor is in the scheduler
 // pollset (`ERTS_EV_FLAG_IN_SCHEDULER`); an output event never is.
 fn schedule_ready(id: Term, fd: i32, dir: usize, state: &FdSel, in_scheduler: bool) -> bool {
-    let Some(task) = state.task(dir) else {
+    let Some(drv) = state.drv.as_ref() else {
         return false;
     };
-    if task.is_scheduled() {
+    let io_task = &drv.iotasks[dir];
+    debug_assert_eq!(io_task.fd, fd);
+    if io_task.task.is_scheduled() {
         return true;
     }
     crate::port::port_tab_lookup_port(id, SFLGS_DEAD, |port| {
-        port.schedule_io(fd, dir, dir == 0 && in_scheduler, task)
+        port.schedule_io(io_task, dir, dir == 0 && in_scheduler)
     })
     .unwrap_or(false)
 }

@@ -10,6 +10,7 @@
 use std::alloc::Layout;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU32;
 
 pub(crate) mod heap_factory;
 #[allow(unsafe_code)]
@@ -77,8 +78,9 @@ pub struct ErtsSignalPrivQueues {
     pub flags: u32,
     /// Beyond erts, in the padding of `sig_qs`: the messages at the end of the inner queue
     /// that a sender put there and no receive or fetch has reached. In erts they would still be
-    /// in the outer queue (arinsal_vm `erl_proc_sig_queue/direct.rs`).
-    pub unfetched: u32,
+    /// in the outer queue (arinsal_vm `erl_proc_sig_queue/direct.rs`). Written with MAIN held,
+    /// except that anyone may set 0: a smaller count still names the last messages.
+    pub unfetched: AtomicU32,
 }
 
 impl Default for ErtsSignalPrivQueues {
@@ -95,7 +97,7 @@ impl Default for ErtsSignalPrivQueues {
             mlenoffs: 0,
             recv_mrk_blk: std::ptr::null_mut(),
             flags: 0,
-            unfetched: 0,
+            unfetched: AtomicU32::new(0),
         }
     }
 }

@@ -1804,7 +1804,6 @@ pub fn configure(schedulers: usize, dirty_instances: usize) {
 /// `argv` holds the emulator arguments as erlexec passes them (`-M<switch>` with the value
 /// attached or in the next argument).
 pub fn erts_alloc_init(schedulers: usize, dirty_cpu_schedulers: usize, argv: &mut Vec<String>) {
-    crate::raw::init_thr_alloc_data_key();
     let mut init = crate::handle_args::ErtsAlcHndlArgsInit::new();
     crate::handle_args::handle_args(argv, &mut init, dirty_cpu_schedulers);
     let config = InstanceConfig {

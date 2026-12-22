@@ -643,6 +643,8 @@ impl crate::CP<'_> {
         if start_flush && !self.proc_ptr().maybe_self_sigs() {
             if state.intersects(crate::psflg::MSG_SIG_IN_Q) {
                 crate::proc_create::raw::fetch_signals(self);
+            } else {
+                self.process().private_messages_fetched();
             }
             return FlushSignals::Done;
         }

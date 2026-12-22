@@ -401,7 +401,15 @@ fn schedule_in(
             !state.intersects(psflg::DIRTY_WORK) || state.intersects(psflg::RUNNING_SYS)
         };
         drop(status);
-        if length_limit && c_p.heap().abi.sig_qs.unfetched != 0 {
+        if length_limit
+            && c_p
+                .heap()
+                .abi
+                .sig_qs
+                .unfetched
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+        {
             // Beyond erts (docs/runtime/direct-signals.md).
             crate::erl_proc_sig_queue::give_back_unfetched(&mut c_p, &mut process.lock_msgq());
         }

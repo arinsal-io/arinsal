@@ -355,8 +355,11 @@ pub(crate) unsafe fn erts_proc_sig_fetch(
     trace_flags: &std::sync::atomic::AtomicU32,
     queue: &mut crate::ErtsSignalInQueue,
 ) {
-    // SAFETY: the caller holds MAIN, which covers `c_p->sig_qs.flags`.
-    unsafe { (*c_p).heap.abi.sig_qs.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK };
+    // SAFETY: the caller holds MAIN, which covers `c_p->sig_qs`.
+    let qs = unsafe { &mut (*c_p).heap.abi.sig_qs };
+    qs.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK;
+    // Messages their senders put in the private queue are fetched now, too.
+    *qs.unfetched.get_mut() = 0;
     let buffers = input.has_buffers();
     if buffers || !queue.is_empty() {
         // SAFETY: the caller holds this process's MAIN and MSGQ throughout the fetch.

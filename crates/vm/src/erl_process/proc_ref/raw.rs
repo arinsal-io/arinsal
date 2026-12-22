@@ -368,6 +368,18 @@ impl Process {
         unsafe { &(*self.native_abi_ptr()).sig_inq_buffers }
     }
 
+    /// Where erts makes the process fetch its outer queue, because the state shows a message
+    /// there: the messages their senders put in the private queue count as fetched, too
+    /// (`erl_proc_sig_queue/direct.rs`).
+    #[inline(always)]
+    pub(crate) fn private_messages_fetched(&self) {
+        // SAFETY: as `proc_lock`; the count is atomic, and 0 is valid at any time.
+        let unfetched = unsafe { &(*self.native_abi_ptr()).sig_qs.unfetched };
+        if unfetched.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            unfetched.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// `p->sig_inq_contention_counter`.
     #[inline(always)]
     pub(crate) fn sig_inq_contention_counter(&self) -> &AtomicUsize {

@@ -201,7 +201,7 @@ fn queue_signal_first_last_done(
     op: u32,
 ) -> bool {
     // Beyond erts (docs/runtime/direct-signals.md).
-    if super::direct::try_apply_monitor_signal(&process, signal, &mut pending, op) {
+    if super::direct::try_apply_signal(&process, sender, signal, &mut pending, op) {
         return true;
     }
     // erl_proc_sig_queue.c:1190-1205 (proc_queue_signal): mark a self signal, then enqueue
@@ -571,10 +571,18 @@ impl Process {
 
     /// Whether `ERTS_PROC_HAS_INCOMING_SIGNALS` sees signals in either queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:396-400, OTP-29.1.1.
+    ///
+    /// The callers fetch and handle them. With none queued, messages already in the private
+    /// queue count as fetched.
     pub fn has_incoming_signals(&self) -> bool {
-        self.proc_state()
+        let incoming = self
+            .proc_state()
             .read_acqb()
-            .intersects(psflg::SIG_Q | psflg::SIG_IN_Q)
+            .intersects(psflg::SIG_Q | psflg::SIG_IN_Q);
+        if !incoming {
+            self.private_messages_fetched();
+        }
+        incoming
     }
 }
 

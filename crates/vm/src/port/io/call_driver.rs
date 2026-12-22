@@ -90,6 +90,9 @@ impl Port {
     /// (port_sig_outputv / try_imm_drv_call); the callback runs unconditionally.
     ///
     /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv), OTP-29.1.1.
+    // Inlined into the port signal, as every caller up to the BIF: the system call of a send
+    // empties the return predictor, so each frame above it costs a mispredicted return.
+    #[inline(always)]
     pub fn outputv(&self, ev: &mut ErlIOVec, caller: Term) {
         let size = ev.size;
         let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);

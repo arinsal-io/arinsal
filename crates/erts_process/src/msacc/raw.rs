@@ -4,12 +4,9 @@
 
 use super::{MsAccAction, MsAccSnapshot};
 use crate::{MSACC_STATE_COUNT, MsaccState};
-use arinsal_thr_progress::InitOnceStatic;
 use arinsal_thr_progress::ethread::rwmutex::ErtsRwMtxStatic;
-use arinsal_thr_progress::ethread::{
-    ErtsMtx, ErtsTsdKey, EthrMutexGuard, erts_tsd_get, erts_tsd_key_create, erts_tsd_set,
-};
-use std::cell::UnsafeCell;
+use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::raw::c_char;
@@ -65,13 +62,17 @@ static MSACC_LISTS: MsAccListsCell = MsAccListsCell(UnsafeCell::new(MsAccLists {
     unmanaged_count: 0,
 }));
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static ERTS_MSACC_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
 
-/// Initialize the MSACC list rwmutex and TSD before any thread registers a record.
+thread_local! {
+    /// `erts_msacc_key`: a word of the thread's static TLS, read with one load
+    /// (docs/runtime/thread-local-words.md).
+    static ERTS_MSACC: Cell<*mut ErtsMsAcc> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Initialize the MSACC list rwmutex before any thread registers a record.
 // Port of erts/emulator/beam/erl_msacc.c (erts_msacc_early_init), OTP-29.1.1.
 pub fn erts_msacc_early_init() {
     MSACC_MUTEX.init(Default::default());
-    ERTS_MSACC_KEY.init(erts_tsd_key_create("erts_msacc_key"));
 }
 
 fn current_tid() -> libc::pthread_t {
@@ -85,11 +86,11 @@ fn tids_equal(left: libc::pthread_t, right: libc::pthread_t) -> bool {
 }
 
 fn set_tsd(msacc: *mut ErtsMsAcc) {
-    erts_tsd_set(*ERTS_MSACC_KEY.get(), msacc.cast());
+    ERTS_MSACC.set(msacc);
 }
 
 fn tsd() -> *mut ErtsMsAcc {
-    erts_tsd_get(*ERTS_MSACC_KEY.get()).cast()
+    ERTS_MSACC.get()
 }
 
 pub(super) fn tsd_is_set() -> bool {

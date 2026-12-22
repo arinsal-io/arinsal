@@ -28,6 +28,7 @@ pub(super) fn call_driver_output(
 
 /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv): the bang form checks the
 /// connected process first.
+#[inline(always)]
 pub(super) fn call_driver_outputv(
     handle: Port,
     drv: Port,
@@ -161,6 +162,7 @@ pub(super) fn finish_scheduled_output(
 /// Port of erts/emulator/beam/io.c:1715 (erts_port_output). `want_ref` is a synchronous
 /// `port_command` (`refp`); bang sends are asynchronous.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)] // see `Port::outputv`
 pub(crate) fn output(
     p: &mut crate::CP<'_>,
     caller: Pid,
@@ -217,6 +219,7 @@ pub(crate) fn output(
                 SFLGS_INVALID_LOOKUP,
                 invalid_flags,
                 asynchronous,
+                false,
                 false,
                 "command",
             ) {
@@ -294,6 +297,7 @@ pub(crate) fn output(
             SFLGS_INVALID_LOOKUP,
             invalid_flags,
             asynchronous,
+            false,
             false,
             "command",
         ) {

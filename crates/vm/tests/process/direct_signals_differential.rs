@@ -1,4 +1,4 @@
-//! Monitor, demonitor and message signals to a process that is not running, which the sender
+//! Monitor, demonitor, link, unlink and message signals to a process that is not running, which the sender
 //! acts on itself (docs/runtime/direct-signals.md), against OTP 29.1.1, together with the
 //! receivers that take the signal queue: running, suspended, traced, exiting, off heap, with a
 //! signal queued before, and with a queue length limit.
@@ -219,6 +219,120 @@ trace_unfetched() ->
           {fun() -> receive one -> receive last -> ok end end end, [one, two]}]]
         ++ [Me =:= self()].
 
+%% The process fetches its queue without a receive before the trace starts: no event for what
+%% was there, whichever way it looks at the queue.
+trace_after_fetch() ->
+    Me = self(),
+    [begin
+         P = waiting(fun() ->
+             receive after 100 -> ok end,
+             Look(),
+             Me ! looked,
+             receive after 100 -> ok end,
+             receive last -> ok end
+         end),
+         P ! one, P ! two,
+         receive looked -> ok end,
+         until_waiting(P),
+         1 = erlang:trace(P, true, ['receive']),
+         P ! last,
+         {process, normal} = down(monitor(process, P)),
+         D = erlang:trace_delivered(P),
+         receive {trace_delivered, P, D} -> ok end,
+         {Name, [M || {trace, _, 'receive', M} <- rest()]}
+     end || {Name, Look} <-
+         [{none, fun() -> ok end},
+          {length, fun() -> process_info(self(), message_queue_len) end},
+          {messages, fun() -> process_info(self(), messages) end},
+          {marker, fun() -> make_ref_and_wait() end},
+          {other, fun() -> process_info(Me, message_queue_len) end},
+          {alive, fun() -> is_process_alive(Me) end},
+          {self, fun() -> self() ! three end},
+          {gc, fun() -> erlang:garbage_collect() end}]].
+
+make_ref_and_wait() ->
+    Ref = make_ref(),
+    receive Ref -> ok after 0 -> ok end.
+
+%% ... and starts the trace itself.
+trace_self_after_fetch() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    [begin
+         P = waiting(fun() ->
+             receive after 100 -> ok end,
+             Look(),
+             erlang:trace(self(), true, ['receive', {tracer, Me}]),
+             receive last -> ok end
+         end),
+         P ! one, P ! two,
+         timer:sleep(150),
+         P ! last,
+         {process, normal} = down(monitor(process, P)),
+         D = erlang:trace_delivered(P),
+         receive {trace_delivered, P, D} -> ok end,
+         {Name, [M || {trace, _, 'receive', M} <- rest()]}
+     end || {Name, Look} <-
+         [{none, fun() -> ok end},
+          {length, fun() -> process_info(self(), message_queue_len) end},
+          {status, fun() -> process_info(self(), status) end},
+          {marker, fun() -> make_ref_and_wait() end},
+          {other, fun() -> process_info(Me, status) end},
+          {alive, fun() -> is_process_alive(Me) end},
+          {send, fun() -> Me ! hi end},
+          {link, fun() -> link(Me), unlink(Me) end},
+          {monitor, fun() -> demonitor(monitor(process, Me)) end},
+          {gc, fun() -> erlang:garbage_collect() end}]].
+
+%% ... or another process asks about it.
+trace_after_inspection() ->
+    [begin
+         P = waiting(fun() -> receive after 100 -> ok end, receive last -> ok end end),
+         P ! one, P ! two,
+         Look(P),
+         1 = erlang:trace(P, true, ['receive']),
+         P ! last,
+         {process, normal} = down(monitor(process, P)),
+         D = erlang:trace_delivered(P),
+         receive {trace_delivered, P, D} -> ok end,
+         {Name, [M || {trace, _, 'receive', M} <- rest()]}
+     end || {Name, Look} <-
+         [{none, fun(_) -> ok end},
+          {status, fun(P) -> process_info(P, status) end},
+          {length, fun(P) -> process_info(P, message_queue_len) end},
+          {alive, fun(P) -> is_process_alive(P) end},
+          {monitor, fun(P) -> demonitor(monitor(process, P)) end},
+          {links, fun(P) -> link(P), unlink(P) end}]].
+
+%% The driver answers a port command of the process itself behind messages it has not looked at.
+trace_unfetched_reply() ->
+    Me = self(),
+    {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}, binary, {active, false}]),
+    {ok, Port} = inet:port(L),
+    P = spawn(fun() ->
+        {ok, S} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}]),
+        Me ! up,
+        receive after 200 -> ok end,
+        Tag = term_to_binary(make_ref(), [local]),
+        true = erlang:port_command(S, [<<(byte_size(Tag)):16, Tag/binary>>, <<"x">>]),
+        Me ! sent,
+        receive after 200 -> ok end,
+        receive last -> ok end
+    end),
+    receive up -> ok end,
+    until_waiting(P),
+    P ! one, P ! two,
+    receive sent -> ok end,
+    until_waiting(P),
+    1 = erlang:trace(P, true, ['receive']),
+    P ! last,
+    {process, normal} = down(monitor(process, P)),
+    D = erlang:trace_delivered(P),
+    receive {trace_delivered, P, D} -> ok end,
+    gen_tcp:close(L),
+    [case M of {inet_reply, _, _} -> inet_reply; {inet_reply, _, _, _} -> inet_reply; _ -> M end
+     || {trace, _, 'receive', M} <- rest()].
+
 %% ... and after the receiver looked at the message: no event for that one.
 trace_fetched() ->
     P = waiting(fun() -> receive last -> ok end end),
@@ -307,6 +421,209 @@ stress_server(Last) ->
             {monitored_by, By} = process_info(self(), monitored_by),
             From ! {self(), By}
     end.
+links_of(P) -> {links, L} = process_info(P, links), L.
+
+%% Both halves of a link to a waiting process, made twice, removed and made again; the exit of
+%% either side reaches the other, and does not after the removal.
+links() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    P = waiting(fun() -> process_flag(trap_exit, true), echo(Me) end),
+    See = fun() -> {lists:member(P, links_of(Me)), lists:member(Me, links_of(P))} end,
+    true = link(P), A = See(),
+    true = link(P), B = See(),
+    true = unlink(P), C = See(),
+    true = unlink(P), D = See(),
+    true = link(P), E = See(),
+    P ! {exit, bye},
+    Exit = receive {'EXIT', P, R} -> R after 5000 -> none end,
+    Q = waiting(fun() -> echo(Me) end),
+    true = link(Q),
+    true = unlink(Q),
+    M = monitor(process, Q),
+    Q ! {exit, quiet},
+    Down = down(M),
+    {A, B, C, D, E, Exit, lists:member(P, links_of(Me)), Down, rest()}.
+
+%% The client of a waiting process exits right after it linked: normally, and with a reason
+%% the process does not trap.
+link_then_exit() ->
+    Me = self(),
+    [begin
+         P = waiting(fun() -> process_flag(trap_exit, Trap), echo(Me) end),
+         {C, M} = spawn_monitor(fun() -> link(P), P ! hello, exit(Reason) end),
+         {process, Reason} = down(M),
+         MP = monitor(process, P),
+         First = receive {P, hello} -> hello after 200 -> none end,
+         Then = receive
+                    {P, {'EXIT', C, R}} -> {trapped, R};
+                    {'DOWN', MP, _, _, _} -> died
+                after 200 -> alive
+                end,
+         exit(P, kill),
+         {Trap, Reason, First, Then, rest() =/= []}
+     end || Trap <- [true, false], Reason <- [normal, crash]].
+
+%% Links to processes that take the signal queue.
+link_queued() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    Suspended = waiting(fun() -> echo(Me) end),
+    true = erlang:suspend_process(Suspended),
+    Suspended ! one,
+    true = link(Suspended),
+    S1 = lists:member(Me, links_of(Suspended)),
+    true = unlink(Suspended),
+    S2 = lists:member(Me, links_of(Suspended)),
+    true = link(Suspended),
+    true = erlang:resume_process(Suspended),
+    [one] = echoed(Suspended, 1),
+    Suspended ! {exit, resumed},
+    S3 = receive {'EXIT', Suspended, R1} -> R1 after 5000 -> none end,
+    Dying = waiting(fun() -> echo(Me) end),
+    exit(Dying, kill),
+    true = link(Dying),
+    D1 = receive {'EXIT', Dying, _} -> exited after 5000 -> none end,
+    true = unlink(Dying),
+    Running = spawn(fun() -> spin(200000), echo(Me) end),
+    [begin true = link(Running), true = unlink(Running) end || _ <- lists:seq(1, 50)],
+    true = link(Running),
+    R3 = lists:member(Me, links_of(Running)),
+    true = unlink(Running),
+    R4 = lists:member(Me, links_of(Running)),
+    {S1, S2, S3, D1, R3, R4, rest()}.
+
+%% An exit signal sent before the unlink is queued on the caller and still arrives.
+unlink_behind_exit() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    P = waiting(fun() -> receive go -> exit(Me, sent), Me ! after_exit, echo(Me) end end),
+    true = link(P),
+    P ! go,
+    until_waiting(P),
+    true = unlink(P),
+    Links = {lists:member(P, links_of(Me)), lists:member(Me, links_of(P))},
+    P ! {exit, later},
+    {[case M of {'EXIT', P, R} -> R; _ -> M end || M <- rest()], Links}.
+
+%% A link made with the priority option is removed as well.
+priority_link() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    P = waiting(fun() -> echo(Me) end),
+    true = link(P, [priority]),
+    A = {lists:member(P, links_of(Me)), lists:member(Me, links_of(P))},
+    true = unlink(P),
+    B = {lists:member(P, links_of(Me)), lists:member(Me, links_of(P))},
+    true = link(P),
+    true = link(P, [priority]),
+    P ! {exit, bye},
+    {A, B, receive {'EXIT', P, R} -> R after 5000 -> none end, rest()}.
+
+%% Linked processes inherit the trace flags of a process traced with set_on_link; the events of
+%% both sides of a link.
+link_trace() ->
+    Me = self(),
+    [begin
+         Peer = waiting(fun() -> echo(Me) end),
+         P = waiting(fun() -> receive go -> link(Peer), unlink(Peer), Me ! linked end end),
+         1 = erlang:trace(case Who of peer -> Peer; _ -> P end, true, [procs | Flags]),
+         P ! go,
+         receive linked -> ok end,
+         {process, _} = down(monitor(process, P)),
+         {flags, F} = erlang:trace_info(Peer, flags),
+         [begin
+              D = erlang:trace_delivered(T),
+              receive {trace_delivered, T, D} -> ok end
+          end || T <- [P, Peer]],
+         exit(Peer, kill),
+         Name = fun(X) when X =:= P -> client; (X) when X =:= Peer -> peer; (X) -> X end,
+         {Who, Flags, lists:sort(F),
+          [{Name(T), Event, Name(Arg)} || {trace, T, Event, Arg} <- rest()]}
+     end || {Who, Flags} <- [{client, []}, {client, [set_on_link]},
+                             {client, [set_on_first_link]}, {peer, []}]].
+
+%% A sensitive process takes part like any other.
+sensitive() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    P = waiting(fun() -> process_flag(sensitive, true), echo(Me) end),
+    Ref = monitor(process, P),
+    true = link(P),
+    P ! a, P ! b,
+    true = demonitor(Ref),
+    [a, b] = echoed(P, 2),
+    until_waiting(P),
+    Hidden = process_info(P, messages),
+    P ! {exit, bye},
+    {Hidden, receive {'EXIT', P, R} -> R after 5000 -> none end, rest()}.
+
+%% What a process sees of its own queue, with nothing queued, messages, and signals queued.
+flush() ->
+    Me = self(),
+    process_flag(trap_exit, true),
+    None = process_info(Me, message_queue_len),
+    Me ! a, Me ! b,
+    Two = process_info(Me, [message_queue_len, messages]),
+    exit(Me, self_exit),
+    Three = process_info(Me, [message_queue_len, messages]),
+    P = waiting(fun() -> receive go -> Me ! c, exit(Me, other), Me ! d, ok end end),
+    P ! go,
+    {process, _} = down(monitor(process, P)),
+    Six = [case I of
+               {messages, L} -> [case M of {'EXIT', P, R} -> {'EXIT', p, R};
+                                           {'EXIT', Me, R} -> {'EXIT', me, R};
+                                           _ -> M end || M <- L];
+               _ -> I
+           end || I <- process_info(Me, [message_queue_len, messages])],
+    Alive = is_process_alive(P),
+    Dead = spawn(fun() -> ok end),
+    {process, _} = down(monitor(process, Dead)),
+    {None, Two, length(element(2, lists:last(Three))), Six, Alive, is_process_alive(Dead),
+     length(rest())}.
+
+%% Port commands and controls whose answers and exits pass through the caller's queue.
+flush_port() ->
+    process_flag(trap_exit, true),
+    Port = open_port({spawn, "cat"}, [binary, stream]),
+    true = port_command(Port, <<"one">>),
+    Got = receive {Port, {data, D}} -> D after 5000 -> none end,
+    self() ! x,
+    {connected, C} = erlang:port_info(Port, connected),
+    Bad = (catch port_control(Port, 1, <<"x">>)),
+    true = port_close(Port),
+    Closed = (catch port_command(Port, <<"two">>)),
+    {Got, C =:= self(), element(1, Bad), element(1, Closed),
+     [case M of {'EXIT', Port, R} -> R; _ -> M end || M <- rest()]}.
+
+%% Processes on all schedulers link and unlink each other, and exit while linked.
+link_stress() ->
+    process_flag(trap_exit, true),
+    Hubs = [spawn(fun() -> process_flag(trap_exit, true), hub(0) end) || _ <- lists:seq(1, 4)],
+    Clients = [spawn_monitor(fun() -> link_client(C, Hubs, 2000) end) || C <- lists:seq(1, 16)],
+    Results = [receive {'DOWN', R, process, P, Reason} -> Reason end || {P, R} <- Clients],
+    Left = [begin H ! {count, self()}, receive {H, N, L} -> {N, L} end end || H <- Hubs],
+    {lists:usort(Results), lists:sum([N || {N, _} <- Left]), [L || {_, L} <- Left], rest()}.
+
+hub(N) ->
+    receive
+        {'EXIT', _, last} -> hub(N + 1);
+        {ping, From} -> From ! pong, hub(N);
+        {count, From} -> From ! {self(), N, links_of(self())}
+    end.
+
+link_client(C, Hubs, 0) ->
+    link(lists:nth(1 + C rem 4, Hubs)),
+    exit(last);
+link_client(C, Hubs, N) ->
+    H = lists:nth(1 + (N + C) rem 4, Hubs),
+    link(H),
+    case N rem 3 of
+        0 -> H ! {ping, self()}, receive pong -> ok end;
+        _ -> ok
+    end,
+    unlink(H),
+    link_client(C, Hubs, N - 1).
 "#;
 
 fn compare(function: &str, schedulers: usize) {
@@ -346,8 +663,22 @@ cases! {
     waiting_alias: 1;
     timeouts: 1;
     trace_unfetched: 1;
+    trace_after_fetch: 1;
+    trace_self_after_fetch: 1;
+    trace_after_inspection: 1;
+    trace_unfetched_reply: 1;
     trace_fetched: 1;
     long_queue: 1;
     last_calls: 1;
     stress: 4;
+    links: 1;
+    link_then_exit: 1;
+    link_queued: 2;
+    unlink_behind_exit: 1;
+    priority_link: 1;
+    link_trace: 1;
+    sensitive: 1;
+    flush: 1;
+    flush_port: 1;
+    link_stress: 4;
 }
