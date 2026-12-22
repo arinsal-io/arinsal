@@ -80,6 +80,21 @@ pub struct BlockHashWalk {
     hash: Option<u32>,
 }
 
+/// The last bytes of a block, fewer than 12, as the little-endian words added to the three
+/// state words. The lowest byte of the third holds the length and gets none.
+// Port of erts/emulator/beam/erl_term_hashing.c (block_hash_final_bytes), OTP-29.1.1.
+#[inline(always)]
+fn block_hash_tail(bytes: &[u8]) -> [u32; 3] {
+    let mut words = [0u8; 12];
+    let (head, last) = words.split_at_mut(8);
+    let split = bytes.len().min(8);
+    head[..split].copy_from_slice(&bytes[..split]);
+    last[1..=bytes.len() - split].copy_from_slice(&bytes[split..]);
+    let word =
+        |ix: usize| u32::from_le_bytes([words[ix], words[ix + 1], words[ix + 2], words[ix + 3]]);
+    [word(0), word(4), word(8)]
+}
+
 impl BlockHashWalk {
     /// `erts_block_hash_init` over `length` bytes with the hash of this node as the seed, as
     /// `LOCAL_EXT` uses it.
@@ -142,13 +157,10 @@ impl BlockHashWalk {
 
         let remaining_bytes = &bytes[self.cursor..];
         self.c = self.c.wrapping_add(self.length as u32);
-        for (index, byte) in remaining_bytes.iter().enumerate() {
-            match index {
-                0..=3 => self.a = self.a.wrapping_add((*byte as u32) << (8 * index)),
-                4..=7 => self.b = self.b.wrapping_add((*byte as u32) << (8 * (index - 4))),
-                _ => self.c = self.c.wrapping_add((*byte as u32) << (8 * (index - 7))),
-            }
-        }
+        let [a, b, c] = block_hash_tail(remaining_bytes);
+        self.a = self.a.wrapping_add(a);
+        self.b = self.b.wrapping_add(b);
+        self.c = self.c.wrapping_add(c);
         self.cursor = self.length;
         self.c = block_hash_mix(self.a, self.b, self.c).2;
         self.hash = Some(self.c);
@@ -205,13 +217,10 @@ impl IovBlockHashWalk {
     /// `block_hash_final_bytes`.
     fn final_bytes(&mut self, bytes: &[u8]) -> u32 {
         self.c = self.c.wrapping_add(self.tot_len as u32);
-        for (index, byte) in bytes.iter().enumerate() {
-            match index {
-                0..=3 => self.a = self.a.wrapping_add((*byte as u32) << (8 * index)),
-                4..=7 => self.b = self.b.wrapping_add((*byte as u32) << (8 * (index - 4))),
-                _ => self.c = self.c.wrapping_add((*byte as u32) << (8 * (index - 7))),
-            }
-        }
+        let [a, b, c] = block_hash_tail(bytes);
+        self.a = self.a.wrapping_add(a);
+        self.b = self.b.wrapping_add(b);
+        self.c = self.c.wrapping_add(c);
         block_hash_mix(self.a, self.b, self.c).2
     }
 
@@ -2399,6 +2408,26 @@ fn enc_term_int(
         reds: r,
         ep,
     })
+}
+
+#[cfg(test)]
+mod block_hash_tests {
+    use super::block_hash_tail;
+
+    /// The words are what `block_hash_final_bytes` adds byte by byte.
+    #[test]
+    fn tail_words_equal_the_bytewise_sum() {
+        let bytes: Vec<u8> = (0..11u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+        for len in 0..=bytes.len() {
+            let mut want = [0u32; 3];
+            for (ix, byte) in bytes[..len].iter().enumerate() {
+                // From the ninth on a byte goes one place higher, past the length.
+                let at = if ix < 8 { ix } else { ix + 1 };
+                want[at / 4] += u32::from(*byte) << (8 * (at % 4));
+            }
+            similar_asserts::assert_eq!(block_hash_tail(&bytes[..len]), want, "{len} bytes");
+        }
+    }
 }
 
 #[cfg(test)]

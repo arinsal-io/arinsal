@@ -1576,13 +1576,17 @@ pub(crate) fn aux_work_later_current_reset(later: &UnsafeCell<super::AuxWorkLate
     unsafe { (*later.get()).current_thr_prgr = super::VAL_WAITING }
 }
 
-/// Read and cache `current_thr_prgr` in the scheduler-owned `ErtsAuxWorkData`.
-pub(crate) fn aux_work_later_current(later: &UnsafeCell<super::AuxWorkLater>, current: u64) -> u64 {
+/// Read and cache `current_thr_prgr` in the scheduler-owned `ErtsAuxWorkData`; `current`
+/// (`erts_thr_progress_current`) is read only when the cache is invalid.
+pub(crate) fn aux_work_later_current(
+    later: &UnsafeCell<super::AuxWorkLater>,
+    current: impl FnOnce() -> u64,
+) -> u64 {
     // SAFETY: only the scheduler that owns this inline AuxWorkData accesses its cached value.
     unsafe {
         let later = &mut *later.get();
         if later.current_thr_prgr == super::VAL_WAITING {
-            later.current_thr_prgr = current;
+            later.current_thr_prgr = current();
         }
         later.current_thr_prgr
     }

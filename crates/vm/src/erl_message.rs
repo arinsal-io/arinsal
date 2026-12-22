@@ -394,7 +394,8 @@ pub(crate) fn erts_alloc_message_heap_state<'p>(
         let hp = MessageHp::in_message(&mp);
         return (mp, hp);
     }
-    raw::erts_try_alloc_message_on_heap(pp, psp, plp, sz)
+    let on_heap = raw::try_lock_receiver_heap(pp, psp, plp);
+    raw::alloc_message_on(on_heap, psp, plp, sz)
 }
 
 /// `erts_alloc_message_heap(pp, plp, sz, &hp, &ohp)`.

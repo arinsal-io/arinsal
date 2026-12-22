@@ -64,20 +64,43 @@ impl crate::CP<'_> {
             );
             return;
         }
+        let literals = arinsal_term::copy_literal_areas();
+        // Beyond erts (docs/runtime/one-pass-message-copy.md): with the receiver's heap at hand
+        // the message is copied there without sizing it, when it fits and is of plain terms.
+        let mut on_heap = super::raw::try_lock_receiver_heap(
+            receiver.proc_ref(),
+            &mut state,
+            &mut receiver_locks,
+        );
+        if value.is_pointer()
+            && !has_token
+            && let Some(heap) = &mut on_heap
+            && heap.takes_messages(state)
+            && let Some((message, words)) = heap.copy_in_one_pass(value, &literals)
+        {
+            let mut mp = crate::erts_alloc_message(0);
+            mp.message_words_mut().set_token(Term::NIL);
+            crate::erts_queue_proc_message(
+                self.process(),
+                receiver.proc_ref(),
+                receiver_locks,
+                mp,
+                message,
+                None,
+            );
+            self.bump_send_reds(words);
+            drop(on_heap);
+            return;
+        }
         // Size once; the on-heap attempt and the fragment both take it (erts_send_message:
         // size_object_litopt, then erts_alloc_message_heap_state, then copy_struct_litopt).
-        let literals = arinsal_term::copy_literal_areas();
         let words = if value.is_pointer() {
             arinsal_term::size_object_litopt(value, &literals)
         } else {
             0
         };
-        let (mut mp, mut hp) = super::erts_alloc_message_heap_state(
-            receiver.proc_ref(),
-            &mut state,
-            &mut receiver_locks,
-            words + token_words,
-        );
+        let (mut mp, mut hp) =
+            super::raw::alloc_message_on(on_heap, &state, &mut receiver_locks, words + token_words);
         let (message, [token]) =
             hp.copy_message(&mut mp, value, words, [(token, token_words)], &literals);
         mp.message_words_mut().set_token(token);

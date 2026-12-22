@@ -919,8 +919,8 @@ pub(crate) mod dist_ext;
 pub mod node_table;
 pub use copy::{
     BlockHeap, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
-    copy_struct_litopt_at, for_each_off_heap_binary, for_each_off_heap_binary_comp,
-    header_is_thing,
+    copy_struct_litopt_at, copy_struct_one_pass, for_each_off_heap_binary,
+    for_each_off_heap_binary_comp, header_is_thing,
 };
 pub mod byte_stage;
 pub mod cons_run;

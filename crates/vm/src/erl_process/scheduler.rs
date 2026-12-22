@@ -855,19 +855,14 @@ fn erts_schedule(
                 // unlocked interval, with the auxiliary flags read before either runs.
                 let leader_update = thr_progress::erts_thr_progress_update(managed_thread);
                 let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
-                if leader_update || aux_work != 0 {
+                let aux_work_due = esdp.aux_work_is_due(aux_work);
+                if leader_update || aux_work_due {
                     rq.unlock();
                     if leader_update {
                         thr_progress::erts_thr_progress_leader_update(managed_thread);
                     }
-                    if aux_work != 0 {
-                        handle_aux_work(
-                            Some(esdp),
-                            &esdp.aux_work_data,
-                            &esdp.alcu_blockscan,
-                            aux_work,
-                            false,
-                        );
+                    if aux_work_due {
+                        esdp.handle_due_aux_work(aux_work);
                     }
                     rq.lock();
                 }

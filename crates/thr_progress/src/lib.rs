@@ -308,6 +308,25 @@ struct UnmanagedRefc(AtomicUsize);
 /// `ErtsThrPrgr.current` has the atomic's natural alignment in OTP-29.1.1.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
+/// The furthest progress value any thread has asked for (`erts_thr_progress_later`, a wakeup
+/// request). Beyond erts: erts' leader advances `current` on every managed continuation; here
+/// an active leader steps only while `current` has not reached this value, a block is pending,
+/// or it took over. Values are only compared with [`has_reached_this`], so the wrapped
+/// sequence works as for `current`.
+static DEMAND: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the leader to advance progress until it reaches `value`.
+#[inline]
+fn demand(value: u64) {
+    let mut seen = DEMAND.load(Ordering::Relaxed);
+    while has_passed(value, seen) {
+        match DEMAND.compare_exchange_weak(seen, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => seen = now,
+        }
+    }
+}
+
 /// Initialize the shared progress word and the main thread's progress-data slot.
 // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_pre_init), OTP-29.1.1.
 pub fn erts_thr_progress_pre_init() {
@@ -367,7 +386,9 @@ pub fn later_value() -> u64 {
         }
         None => read_mb(&CURRENT),
     };
-    current_to_later(value)
+    let later = current_to_later(value);
+    demand(later);
+    later
 }
 
 /// Whether process-wide thread progress has reached `value`.
@@ -853,10 +874,23 @@ fn leader_update(tpd: &ErtsThrPrgrData) -> bool {
 }
 
 // Port of erl_thr_progress.c:821 (update), OTP-29.1.1.
+#[inline(always)]
 fn update(tpd: &ErtsThrPrgrData) -> bool {
     if tpd.leader.get() {
-        return true;
+        // erts returns 1. An active leader with nothing asked of it skips leader_update (see
+        // DEMAND); an inactive one must still resign there.
+        let current = tpd.leader_current.get();
+        let demand = DEMAND.load(Ordering::Relaxed);
+        return !tpd.active.get()
+            || current == VAL_WAITING
+            || current != demand && !has_passed(current, demand)
+            || intrnl().misc().lflgs.load(Ordering::Relaxed) & LFLG_BLOCK != 0;
     }
+    update_non_leader(tpd)
+}
+
+// The non-leader half of erl_thr_progress.c:821 (update), OTP-29.1.1.
+fn update_non_leader(tpd: &ErtsThrPrgrData) -> bool {
     let val = CURRENT.load(Ordering::Acquire);
     if tpd.confirmed.get() == val {
         let val = next_val(val);
@@ -956,6 +990,7 @@ fn request_wakeup_managed(tpd: &ErtsThrPrgrData, mut value: u64) {
         }
     }
     tpd.wakeup_request[wix].set(value);
+    demand(value);
     let data = intrnl().managed_wakeup(wix);
     let ix = data.len.fetch_add(1, Ordering::Relaxed) as usize;
     assert!(
@@ -975,6 +1010,7 @@ fn request_wakeup_unmanaged(tpd: &UnmanagedThrPrgrData, value: u64) {
     if tpd.wakeup_request[wix].get() == value {
         return;
     }
+    demand(value);
     let data = intrnl().unmanaged_wakeup(wix);
     let low_ix = tpd.id.get() >> 5;
     let low_bit = tpd.id.get() & 0x1f;
@@ -1575,7 +1611,7 @@ pub fn haw_thr_prgr_current_reset(awdp: &UnsafeCell<AuxWorkLater>) {
 
 /// Port of erts/emulator/beam/erl_process.c:1708 (`haw_thr_prgr_current`).
 pub fn haw_thr_prgr_current(awdp: &UnsafeCell<AuxWorkLater>) -> u64 {
-    raw::aux_work_later_current(awdp, current_value())
+    raw::aux_work_later_current(awdp, current_value)
 }
 
 /// Port of erts/emulator/beam/erl_process.c:1720 (`haw_thr_prgr_current_check_progress`).
@@ -1608,7 +1644,9 @@ pub fn enqueue_later_op(
 pub fn erts_thr_progress_later(tpd: &ErtsThrPrgrData) -> u64 {
     let confirmed = tpd.confirmed.get();
     fence(Ordering::SeqCst);
-    current_to_later(confirmed)
+    let later = current_to_later(confirmed);
+    demand(later);
+    later
 }
 
 // The unit tests run inside a whole runtime: erl_alloc.c and the emulator symbols it calls.

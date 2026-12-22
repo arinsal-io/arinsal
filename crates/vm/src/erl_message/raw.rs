@@ -66,6 +66,43 @@ impl OnHeap<'_> {
         copied
     }
 
+    /// The `try_on_heap` test but for the room.
+    #[inline(always)]
+    pub(super) fn takes_messages(&mut self, state: arinsal_term::PsFlg) -> bool {
+        erts_try_alloc_message_on_heap_fields(self.heap(), state, 0)
+    }
+
+    /// Copy the message to the free words of the heap in one pass and reserve what it took;
+    /// `None` when it has to be sized first. Returns the copy and its words.
+    // Beyond erts (docs/runtime/one-pass-message-copy.md).
+    #[inline(always)]
+    pub(super) fn copy_in_one_pass(
+        &mut self,
+        value: Term,
+        literals: &LiteralAreas,
+    ) -> Option<(Term, usize)> {
+        let heap = self.heap();
+        // One word stays free, as `HEAP_LIMIT - HEAP_TOP > sz` of a reservation leaves it.
+        let free = heap.halloc_words_left()?.checked_sub(1)?;
+        // SAFETY: the words above the heap top are free, and MAIN is held.
+        let (copy, words) = unsafe {
+            arinsal_term::raw::copy_struct_one_pass(value, heap.abi.htop, free, literals)?
+        };
+        self.reserve(words);
+        Some((copy, words))
+    }
+
+    /// The reservation of `sz` words: `hp = HEAP_TOP(pp); HEAP_TOP(pp) = hp + sz`.
+    // Port of erts/emulator/beam/erl_message.c:643-650 (erts_try_alloc_message_on_heap),
+    // OTP-29.1.1.
+    #[inline(always)]
+    fn reserve(&mut self, sz: usize) {
+        let heap = self.heap();
+        let hp = arinsal_term::raw::heap_only_alloc(&mut heap.abi.htop, sz);
+        crate::trace_bp::adjust_memory_break(&mut heap.abi.psd, -(sz as i64));
+        self.hp = hp;
+    }
+
     /// `HRelease(rp, alloc_end_hp, end_hp)`: give back the words of this `words`-word
     /// reservation past its first `used`, before anything is written at the cursor.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
@@ -135,40 +172,49 @@ impl OnHeap<'_> {
     }
 }
 
-/// `erts_try_alloc_message_on_heap(pp, psp, plp, sz, &hp, &ohp, &on_heap)`: with MAIN held
-/// (`*plp & ERTS_PROC_LOCK_MAIN`) or taken by trylock (`*plp |= ERTS_PROC_LOCK_MAIN`), reserve
-/// `sz` words on the receiver's young heap; otherwise, or when the heap is volatile, has GC
-/// disabled or lacks room, `in_message_fragment`. A MAIN this call took and could not use is
-/// released again (`*plp &= ~ERTS_PROC_LOCK_MAIN`).
+/// The first half of `erts_try_alloc_message_on_heap`: the receiver's heap with MAIN held
+/// (`*plp & ERTS_PROC_LOCK_MAIN`) or taken by trylock (`*plp |= ERTS_PROC_LOCK_MAIN`).
+/// `None` when it is volatile or its owner uses it.
 // Port of erts/emulator/beam/erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
 #[inline]
-pub(super) fn erts_try_alloc_message_on_heap<'p>(
+pub(super) fn try_lock_receiver_heap<'p>(
     pp: &'p ProcRef,
     psp: &mut arinsal_term::PsFlg,
     plp: &mut crate::ErtsProcLocks,
+) -> Option<OnHeap<'p>> {
+    if psp.intersects(psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) {
+        return None;
+    }
+    let main = if *plp & crate::ERTS_PROC_LOCK_MAIN != 0 {
+        None
+    } else {
+        let main = pp.try_lock_main()?;
+        *psp = pp.proc_state().read_nob();
+        *plp |= crate::ERTS_PROC_LOCK_MAIN;
+        Some(main)
+    };
+    Some(OnHeap {
+        c_p: pp.ptr().task_ptr(),
+        hp: std::ptr::null_mut(),
+        _main: main,
+    })
+}
+
+/// The second half of `erts_try_alloc_message_on_heap`: reserve `sz` words on the young heap
+/// `try_lock_receiver_heap` found; otherwise, or when the heap is volatile, has GC disabled or
+/// lacks room, `in_message_fragment`. A MAIN taken there that is of no use is released again
+/// (`*plp &= ~ERTS_PROC_LOCK_MAIN`).
+// Port of erts/emulator/beam/erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+#[inline]
+pub(super) fn alloc_message_on<'p>(
+    on_heap: Option<OnHeap<'p>>,
+    psp: &arinsal_term::PsFlg,
+    plp: &mut crate::ErtsProcLocks,
     sz: usize,
 ) -> (MessageNode, MessageHp<'p>) {
-    debug_assert!(!psp.intersects(psflg::OFF_HEAP_MSGQ));
-    if !psp.intersects(psflg::VOLATILE_HEAP) {
-        let main = if *plp & crate::ERTS_PROC_LOCK_MAIN != 0 {
-            None
-        } else if let Some(main) = pp.try_lock_main() {
-            *psp = pp.proc_state().read_nob();
-            *plp |= crate::ERTS_PROC_LOCK_MAIN;
-            Some(main)
-        } else {
-            return super::in_message_fragment(sz, false);
-        };
-        let mut on_heap = OnHeap {
-            c_p: pp.ptr().task_ptr(),
-            hp: std::ptr::null_mut(),
-            _main: main,
-        };
-        let heap = on_heap.heap();
-        if erts_try_alloc_message_on_heap_fields(heap, *psp, sz) {
-            let hp = arinsal_term::raw::heap_only_alloc(&mut heap.abi.htop, sz);
-            crate::trace_bp::adjust_memory_break(&mut heap.abi.psd, -(sz as i64));
-            on_heap.hp = hp;
+    if let Some(mut on_heap) = on_heap {
+        if erts_try_alloc_message_on_heap_fields(on_heap.heap(), *psp, sz) {
+            on_heap.reserve(sz);
             return (crate::erts_alloc_message(0), MessageHp::OnHeap(on_heap));
         }
         if on_heap._main.is_some() {

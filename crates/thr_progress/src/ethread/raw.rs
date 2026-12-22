@@ -1,4 +1,4 @@
-//! Raw pthread and pool-memory operations of the ethread thread-specific events.
+//! The ethread mutex, and raw pthread and pool-memory operations of the thread-specific events.
 // Port of erts/lib_src/pthread/ethr_mutex.c and erts/include/internal/pthread/ethr_mutex.h
 // (pthread ethr_mutex), erts/lib_src/common/ethr_aux.c (ts_event_pool) and
 // erts/lib_src/pthread/ethread.c (ethr_ts_event_key__, ethr_set_tse__, ethr_get_tse__),
@@ -15,17 +15,24 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use super::{AlignedTsEvent, EthrTsEvent};
 
-// Port of ethr_mutex.c, pthread ethr_mutex_init, and ethr_mutex.h, pthread
-// ethr_mutex_lock/trylock/unlock. ethread.h disables the custom mutex on pthread builds.
-/// The pthread implementation of `ethr_mutex`.
+#[cfg(not(target_os = "macos"))]
+#[path = "futex_mutex.rs"]
+mod os_mutex;
+#[cfg(target_os = "macos")]
+#[path = "pthread_mutex.rs"]
+mod os_mutex;
+
+pub use os_mutex::CondWord;
+use os_mutex::MutexWord;
+
+/// `ethr_mutex`.
+// Port of erts/include/internal/pthread/ethr_mutex.h (ethr_mutex_lock, ethr_mutex_trylock,
+// ethr_mutex_unlock), OTP-29.1.1.
 #[repr(transparent)]
 pub struct EthrMutex {
-    pt_mtx: UnsafeCell<libc::pthread_mutex_t>,
+    word: MutexWord,
     pinned: PhantomPinned,
 }
-
-// SAFETY: pthread serializes access, and acquisition requires a stable address.
-unsafe impl Sync for EthrMutex {}
 
 impl Default for EthrMutex {
     fn default() -> Self {
@@ -34,10 +41,10 @@ impl Default for EthrMutex {
 }
 
 impl EthrMutex {
-    /// Initialize an unlocked pthread mutex with default attributes.
+    /// `ethr_mutex_init`: an unlocked mutex.
     pub const fn new() -> Self {
         Self {
-            pt_mtx: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+            word: MutexWord::new(),
             pinned: PhantomPinned,
         }
     }
@@ -45,20 +52,16 @@ impl EthrMutex {
     /// Acquire the mutex.
     #[inline]
     pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
-        // SAFETY: the initialized pthread object is pinned until the guard is dropped.
-        assert_eq!(unsafe { libc::pthread_mutex_lock(self.pt_mtx.get()) }, 0);
+        self.word.lock();
         EthrMutexGuard(self.get_ref(), PhantomData)
     }
 
     /// Try to acquire the mutex, returning `None` when it is busy.
     #[inline(always)]
     pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
-        // SAFETY: as for lock; failure leaves the mutex unowned by the caller.
-        match unsafe { libc::pthread_mutex_trylock(self.pt_mtx.get()) } {
-            0 => Some(EthrMutexGuard(self.get_ref(), PhantomData)),
-            libc::EBUSY => None,
-            error => panic!("ethr_mutex_trylock: {error}"),
-        }
+        self.word
+            .try_lock()
+            .then(|| EthrMutexGuard(self.get_ref(), PhantomData))
     }
 
     /// Release the mutex held by this thread whose guard was forgotten.
@@ -67,38 +70,42 @@ impl EthrMutex {
     /// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
     #[inline]
     pub unsafe fn unlock(self: Pin<&Self>) {
-        // SAFETY: the caller owns the lock; its guard was forgotten, so this is the release.
-        assert_eq!(unsafe { libc::pthread_mutex_unlock(self.pt_mtx.get()) }, 0);
+        self.word.unlock();
+    }
+
+    /// `ethr_cond_wait` for a thread that acquired the mutex without a guard.
+    ///
+    /// # Safety
+    /// The calling thread owns the mutex.
+    pub unsafe fn cond_wait(self: Pin<&Self>, cond: Pin<&CondWord>) {
+        cond.wait(&self.word);
     }
 }
 
 impl Drop for EthrMutex {
     fn drop(&mut self) {
-        // SAFETY: no guard can borrow this mutex while it is being destroyed.
-        assert_eq!(unsafe { libc::pthread_mutex_destroy(self.pt_mtx.get()) }, 0);
+        assert_eq!(self.word.destroy(), 0);
     }
 }
 
-/// `ethr_mutex_destroy`; returns the pthread result (`EBUSY` for a locked mutex).
+/// `ethr_mutex_destroy`; returns `EBUSY` for a locked mutex.
 ///
 /// # Safety
 /// `mutex` points to an initialized mutex which is not used or dropped after a zero result.
 // Port of ethr_mutex.c (pthread ethr_mutex_destroy), OTP-29.1.1.
 pub unsafe fn ethr_mutex_destroy(mutex: *mut EthrMutex) -> i32 {
-    // SAFETY: forwarded from the caller; `pt_mtx` is the transparent field.
-    unsafe { libc::pthread_mutex_destroy(mutex.cast::<libc::pthread_mutex_t>()) }
+    // SAFETY: forwarded from the caller.
+    unsafe { (*mutex).word.destroy() }
 }
 
-/// Ownership of a pthread mutex. It must be released by the acquiring thread.
+/// Ownership of a mutex. It must be released by the acquiring thread.
 #[must_use]
 pub struct EthrMutexGuard<'a>(&'a EthrMutex, PhantomData<*mut ()>);
 
 impl Drop for EthrMutexGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: only successful lock operations create this non-Send token.
-        let result = unsafe { libc::pthread_mutex_unlock(self.0.pt_mtx.get()) };
-        assert_eq!(result, 0);
+        self.0.word.unlock();
     }
 }
 
@@ -107,12 +114,10 @@ impl EthrMutexGuard<'_> {
     pub fn mutex(&self) -> &EthrMutex {
         self.0
     }
-}
 
-impl EthrMutex {
-    /// The `pthread_mutex_t` that `pthread_cond_wait` releases and retakes.
-    pub fn pthread_mutex(&self) -> *mut libc::pthread_mutex_t {
-        self.pt_mtx.get()
+    /// `ethr_cond_wait`: gives the mutex up while the thread waits and holds it again after.
+    pub fn cond_wait(&mut self, cond: Pin<&CondWord>) {
+        cond.wait(&self.0.word);
     }
 }
 

@@ -27,8 +27,8 @@ mod raw;
 pub mod rwmutex;
 
 pub use raw::{
-    ErtsMtx, EthrMutex, EthrMutexGuard, erts_mtx_lock, erts_mtx_unlock, ethr_mutex_destroy,
-    ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
+    CondWord, ErtsMtx, EthrMutex, EthrMutexGuard, erts_mtx_lock, erts_mtx_unlock,
+    ethr_mutex_destroy, ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 
 /// `ETHR_CACHE_LINE_SIZE` (ethread.h).

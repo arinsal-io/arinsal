@@ -28,6 +28,12 @@ Reference documentation for Arinsal, for users and contributors.
   - [Signals their sender acts on itself](runtime/direct-signals.md)
   - [The input event of an idle port](runtime/port-input-slot.md)
   - [Immediate port calls](runtime/immediate-port-calls.md)
+  - [Calls to a module and function known at run time](runtime/dynamic-apply.md)
   - [Thread-specific pointers](runtime/thread-local-words.md)
+  - [Mutexes](runtime/mutexes.md)
+  - [Timers of `receive ... after`](runtime/receive-timers.md)
+  - [Thread progress on demand](runtime/thread-progress.md)
+  - [Giving memory back in batches](runtime/batched-aux-work.md)
+  - [Copying a message in one pass](runtime/one-pass-message-copy.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

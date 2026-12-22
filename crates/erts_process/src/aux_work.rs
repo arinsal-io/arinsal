@@ -15,6 +15,9 @@ pub const ERTS_SSI_AUX_WORK_DD: u32 = 1 << 1;
 pub const ERTS_DELAYED_WAKEUP_INFINITY: u64 = u64::MAX;
 /// `ERTS_DELAYED_WAKEUP_REDUCTIONS`: reductions a delayed wakeup may wait.
 pub const ERTS_DELAYED_WAKEUP_REDUCTIONS: u64 = (CONTEXT_REDS_SYS / 2) as u64;
+/// Beyond erts (docs/runtime/batched-aux-work.md): reductions a scheduler with processes to run
+/// may leave batched work alone, one time slice.
+pub const ERTS_AUX_WORK_BATCH_REDUCTIONS: u64 = CONTEXT_REDS_SYS as u64;
 
 /// Per-thread auxiliary state, stored on the scheduler or owned by the auxiliary thread.
 pub struct ErtsAuxWorkData {
@@ -30,6 +33,9 @@ pub struct ErtsAuxWorkData {
     pub ssi: &'static ErtsSchedulerSleepInfo,
     /// `awdp->delayed_wakeup`.
     pub delayed_wakeup: DelayedAuxWorkWakeup,
+    /// Beyond erts: reduction count from which a scheduler with processes to run handles
+    /// batched work again.
+    pub batch_next: Cell<u64>,
     later: UnsafeCell<thr_progress::AuxWorkLater>,
     /// Thread progress required to handle delayed deallocation.
     pub dd_thr_prgr: Cell<Option<u64>>,
@@ -113,6 +119,7 @@ impl ErtsAuxWorkData {
                 sched2jix: vec![Cell::new(-1); wakeup_threads].into_boxed_slice(),
                 jix: Cell::new(-1),
             },
+            batch_next: Cell::new(0),
             later: UnsafeCell::new(thr_progress::AuxWorkLater::new()),
             dd_thr_prgr: Cell::new(None),
             cncld_tmrs_thr_prgr: Cell::new(None),

@@ -337,12 +337,12 @@ impl Process {
 }
 
 /// Transfer one entry per flagged priority using the scheduler's published path.
-/// The destination is locked on entry and return.
+/// The destination is locked on entry and return. Beyond erts, which releases it before the
+/// first check: it is released only to take the lock of a queue that has something to give.
 // Port of erts/emulator/beam/erl_process.c:4115 (immigrate), OTP-29.1.1.
 // Out of line, as immigrate is in erts: erts_schedule's loop keeps only its own state live.
 #[inline(never)]
 pub(super) fn immigrate(rq: &mut run_queue::RqHold<'_>, path: &balance::MigrationPath) {
-    rq.unlock();
     let mut priorities = (path.flags & balance::IMMIGRATE_QMASK) >> balance::IMMIGRATE_SHFT;
     while priorities != 0 {
         let prio = priorities.trailing_zeros() as usize;
@@ -350,9 +350,12 @@ pub(super) fn immigrate(rq: &mut run_queue::RqHold<'_>, path: &balance::Migratio
         let Some(from) = balance::check_immigration_need(rq.run_queue(), path, prio) else {
             continue;
         };
+        rq.unlock();
         let mut source = from.lock();
         if prio == balance::PORT_PRIO_LEVEL {
             let Some(port) = source.pop_port() else {
+                drop(source);
+                rq.lock();
                 continue;
             };
             let pp = port_ref(&port);
@@ -364,18 +367,15 @@ pub(super) fn immigrate(rq: &mut run_queue::RqHold<'_>, path: &balance::Migratio
         } else {
             // Low and normal share a list; move the first eligible entry of this priority.
             let Some(process) = source.immigrate(prio, rq.run_queue()) else {
+                drop(source);
+                rq.lock();
                 continue;
             };
             drop(source);
             rq.lock();
             rq.locked().enqueue_process(prio, process);
         }
-        if priorities == 0 {
-            return;
-        }
-        rq.unlock();
     }
-    rq.lock();
 }
 
 /// Queue a one-shot operation on the current run queue, redirected during evacuation.

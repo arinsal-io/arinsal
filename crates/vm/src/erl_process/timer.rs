@@ -36,6 +36,9 @@ use raw::{cq_enqueue, handle_canceled_queue};
 pub(crate) const PTMR_NONE: u64 = 0;
 /// `ERTS_PTMR_TIMEDOUT`: the timer fired; its owner has not taken the timeout yet.
 pub(crate) const PTMR_TIMEDOUT: u64 = 1;
+/// Beyond erts: tag of a receive timer left linked in its wheel after its receive ended
+/// (`erts_park_proc_timer`).
+pub(crate) const PTMR_PARKED: u64 = 2;
 
 /// `void (*callback)(void *)` of `erts_start_timer_callback`: called with its `void *arg` on
 /// the scheduler thread whose wheel the timer expires on.
@@ -339,6 +342,10 @@ impl crate::CP<'_> {
             self.process()
                 .lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN)
         );
+        if self.process().receive_timer().load(Ordering::Relaxed) & PTMR_PARKED != 0 {
+            self.erts_cancel_proc_timer();
+            return;
+        }
         let Some(pptmr) = self.process().create_paused_proc_timer() else {
             return;
         };
@@ -387,6 +394,23 @@ impl crate::CP<'_> {
         if tmo == 0 {
             self.heap_mut().abi.flags |= F_TIMO;
         } else {
+            let word = self.process().receive_timer().load(Ordering::Relaxed);
+            if word & PTMR_PARKED != 0 {
+                let tmr = TimerPtr::from_word(word & !PTMR_PARKED);
+                // Beyond erts: the wheel timer of this scheduler that the last receive left
+                // parked is re-armed in place when the new deadline is not before its wheel
+                // position; it fires early and is re-inserted (`tw_proc_timeout`).
+                if tmo < TIMER_WHEEL_MSEC && tmr.sid() == esdp.no && timeout_pos >= tmr.tw_pos() {
+                    tmr.set_tw_deadline(timeout_pos);
+                    self.process()
+                        .receive_timer()
+                        .store(tmr.to_word(), Ordering::Release);
+                    self.heap_mut().abi.flags |= F_INSLPQUEUE;
+                    self.heap_mut().abi.flags &= !F_TIMO;
+                    return;
+                }
+                self.unpark_proc_timer(esdp, word);
+            }
             self.heap_mut().abi.flags |= F_INSLPQUEUE;
             self.heap_mut().abi.flags &= !F_TIMO;
             let create_timer: ErtsCreateTimerFunc = if tmo < TIMER_WHEEL_MSEC {
@@ -402,17 +426,61 @@ impl crate::CP<'_> {
                 ErtsTmrType::Proc(c_p.ptr()),
                 Term::from(c_p.pid()),
             );
+            if !tmr.hlt() {
+                tmr.set_tw_deadline(timeout_pos);
+            }
             self.process()
                 .receive_timer()
                 .store(tmr.to_word(), Ordering::Release);
         }
     }
 
+    /// Takes a parked receive timer out of `common.timer` and cancels it as
+    /// `continue_cancel_ptimer` does; nothing when its wheel freed it meanwhile.
+    fn unpark_proc_timer(&mut self, esdp: &crate::ErtsSchedulerData, word: u64) {
+        if self
+            .process()
+            .receive_timer()
+            .compare_exchange(word, PTMR_NONE, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            continue_cancel_ptimer(esdp, word & !PTMR_PARKED);
+        }
+    }
+
+    /// `CANCEL_TIMER` on leaving a receive. Beyond erts: a wheel timer of this scheduler stays
+    /// linked, parked in `common.timer` for the next receive of this process to re-arm; its
+    /// wheel frees it when it fires parked. Any other timer is canceled by
+    /// `erts_cancel_proc_timer`.
+    pub(crate) fn erts_park_proc_timer(&mut self) {
+        use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
+        let word = self.process().receive_timer().load(Ordering::Relaxed);
+        if word != PTMR_NONE && word != PTMR_TIMEDOUT && word & PTMR_PARKED == 0 {
+            let tmr = TimerPtr::from_word(word);
+            let parked = !tmr.hlt()
+                && !tmr.is_paused()
+                && crate::erts_get_scheduler_data(|esdp| esdp.no == tmr.sid()).unwrap_or(false);
+            // The wheel's timeout runs on this thread, so the word cannot change meanwhile.
+            if parked {
+                self.process()
+                    .receive_timer()
+                    .store(word | PTMR_PARKED, Ordering::Release);
+                self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
+                return;
+            }
+        }
+        self.erts_cancel_proc_timer();
+    }
+
     /// Sets the receive timer from the term of an `after` clause; `false` for a bad time.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term), OTP-29.1.1.
     pub(crate) fn erts_set_proc_timer_term(&mut self, etmo: Term) -> bool {
-        // ERTS_HLT_ASSERT(erts_atomic_read_nob(&c_p->common.timer) == ERTS_PTMR_NONE).
-        debug_assert_eq!(self.process().receive_timer().load(Ordering::Relaxed), 0);
+        // ERTS_HLT_ASSERT(erts_atomic_read_nob(&c_p->common.timer) == ERTS_PTMR_NONE), or a
+        // parked timer.
+        debug_assert!({
+            let word = self.process().receive_timer().load(Ordering::Relaxed);
+            word == PTMR_NONE || word & PTMR_PARKED != 0
+        });
         crate::erts_proc_sched_data(self, |c_p, esdp| {
             let Some(parsed) = parse_timeout_pos(esdp, etmo, false) else {
                 return false;
@@ -1449,6 +1517,41 @@ fn tw_bif_timer_timeout(arg: *mut ()) {
 // Port of erts/emulator/beam/erl_hl_timer.c (tw_proc_timeout), OTP-29.1.1.
 fn tw_proc_timeout(arg: *mut ()) {
     let index = TimerPtr::from_arg(arg);
+    // Beyond erts: a parked timer is freed here (both references); one re-armed in place
+    // goes back into the wheel at its deadline.
+    let word = index
+        .with_receiver_proc(|process| process.receive_timer().load(Ordering::Acquire))
+        .unwrap_or(PTMR_NONE);
+    if word == index.to_word() | PTMR_PARKED {
+        let taken = index
+            .with_receiver_proc(|process| {
+                process
+                    .receive_timer()
+                    .compare_exchange(word, PTMR_NONE, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if taken {
+            TimerService::release_entry(index);
+        }
+        TimerService::release_entry(index);
+        return;
+    }
+    let deadline = index.tw_deadline();
+    if word == index.to_word() && deadline > index.tw_pos() {
+        crate::erts_get_scheduler_data(|esdp| {
+            esdp.timer_wheel()
+                .expect("normal scheduler wheel")
+                .set_timer(
+                    index.tw(),
+                    tw_proc_timeout,
+                    index.as_arg(),
+                    deadline.min(i64::MAX as u64) as i64,
+                );
+        })
+        .expect("wheel timer timeout runs on the owning scheduler");
+        return;
+    }
     if proc_timeout_common(index) {
         TimerService::release_entry(index);
     }
@@ -2012,7 +2115,7 @@ impl crate::CP<'_> {
     // Port of erts/emulator/beam/erl_hl_timer.c:2832 (erts_cancel_proc_timer), OTP-29.1.1.
     pub(crate) fn erts_cancel_proc_timer(&mut self) {
         use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
-        let tval = self.process().receive_timer().swap(0, Ordering::AcqRel);
+        let tval = self.process().receive_timer().swap(0, Ordering::AcqRel) & !PTMR_PARKED;
         self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
         if tval == 0 || tval == PTMR_TIMEDOUT {
             return;

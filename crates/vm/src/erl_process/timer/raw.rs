@@ -11,7 +11,7 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::mem::{ManuallyDrop, align_of, offset_of, size_of};
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::drv::{Port, PortRef};
 use arinsal_alloc::sspa::SspaPool;
@@ -880,6 +880,9 @@ impl TimerPtr {
     pub(crate) fn read_timeout(self) -> u64 {
         if self.hlt() {
             self.hl_timeout()
+        } else if self.is_proc_timer() && !self.is_bif_timer() {
+            // A receive timer re-armed in place: its deadline, not the earlier wheel position.
+            self.tw_deadline()
         } else {
             // SAFETY: the timer allocation stays live through the calling thread's progress
             // interval; the deadline and deferred-cleanup value share the first atomic word.
@@ -919,9 +922,8 @@ impl TimerPtr {
     }
 
     fn tw_ptr(self) -> *mut TWheelTimer {
-        debug_assert!(!self.hlt());
-        // SAFETY: only the address of the wheel/cleanup union is taken.
-        unsafe { (&raw mut (*self.0.as_ptr().cast::<TwTimer>()).u).cast() }
+        // Only the address of the wheel/cleanup union is taken.
+        self.tw_timer().u.get().cast()
     }
 
     pub(super) fn tw<'a>(self) -> Pin<&'a TWheelTimer> {
@@ -1287,6 +1289,10 @@ union TwTimerData {
 struct TwTimer {
     head: TimerHead,
     u: UnsafeCell<TwTimerData>,
+    /// Receive timer only: the deadline the owner last armed, at or after the wheel position
+    /// (a parked timer re-armed in place fires early and is re-inserted; see
+    /// `set_proc_timer_common`). Not in erts.
+    deadline: AtomicU64,
 }
 
 impl TwTimer {
@@ -1296,7 +1302,35 @@ impl TwTimer {
             u: UnsafeCell::new(TwTimerData {
                 tw: ManuallyDrop::new(TWheelTimer::new()),
             }),
+            deadline: AtomicU64::new(0),
         }
+    }
+}
+
+impl TimerPtr {
+    fn tw_timer<'a>(self) -> &'a TwTimer {
+        debug_assert!(!self.hlt());
+        // SAFETY: a wheel timer (a BIF one through `BifEntry.tmr`) begins with the
+        // `ErtsTWTimer` layout and stays allocated through thread progress; its fields are
+        // interior mutable.
+        unsafe { &*self.0.as_ptr().cast::<TwTimer>() }
+    }
+
+    /// The deadline of a wheel receive timer.
+    pub(super) fn tw_deadline(self) -> u64 {
+        debug_assert!(!self.is_bif_timer());
+        self.tw_timer().deadline.load(Ordering::Relaxed)
+    }
+
+    /// Arms a wheel receive timer for `deadline` (its owner, or its wheel's scheduler).
+    pub(super) fn set_tw_deadline(self, deadline: u64) {
+        debug_assert!(!self.is_bif_timer());
+        self.tw_timer().deadline.store(deadline, Ordering::Relaxed);
+    }
+
+    /// The wheel position a wheel timer is linked at.
+    pub(super) fn tw_pos(self) -> u64 {
+        self.tw().read_timeout() as u64
     }
 }
 

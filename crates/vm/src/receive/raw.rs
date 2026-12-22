@@ -79,7 +79,7 @@ impl crate::CP<'_> {
             self.heap_mut().abi.sig_qs.last = self.heap().abi.sig_qs.save;
         }
         self.msgq_set_save_first();
-        self.cancel_receive_timer();
+        self.park_receive_timer();
         // SAFETY: the queue owned node and it is now fully unlinked.
         let node = unsafe { OwnedSignal::from_raw(typed) };
         self.erts_save_message_in_proc(node);

@@ -846,6 +846,22 @@ impl crate::CP<'_> {
         self.msgq_set_save_first();
     }
 
+    /// `CANCEL_TIMER(c_p)` when a receive takes a message: leaves the receive (F_INSLPQUEUE /
+    /// F_TIMO cleared). Beyond erts: the receive timer is parked for the next receive
+    /// (`erts_park_proc_timer`) instead of canceled.
+    // Port of erts/emulator/beam/erl_process.h:1841-1849 (CANCEL_TIMER), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn park_receive_timer(&mut self) {
+        let flags = self.heap_mut().abi.flags;
+        if flags.intersects(F_INSLPQUEUE | F_TIMO) {
+            if flags.intersects(F_INSLPQUEUE) {
+                self.erts_park_proc_timer();
+            } else {
+                self.heap_mut().abi.flags &= !F_TIMO;
+            }
+        }
+    }
+
     /// `CANCEL_TIMER(c_p)`: leaves the receive (F_INSLPQUEUE / F_TIMO cleared) and cancels a
     /// receive timer the scheduler set for it.
     // Port of erts/emulator/beam/erl_process.h:1841-1849 (CANCEL_TIMER) and

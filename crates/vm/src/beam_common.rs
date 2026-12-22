@@ -31,6 +31,25 @@ pub(crate) fn erts_sched_x_reg_array<'a>(esdp: &crate::ErtsSchedulerData) -> &'a
     &mut crate::proc_create::raw::registers_at(reg.cast()).x_reg_array[..]
 }
 
+/// Whether a tail apply (`i` is set) enters a BIF that `apply_bif_error_adjustment` covers.
+// Port of erts/emulator/beam/beam_common.c:1384-1390 (apply_bif_error_adjustment), OTP-29.1.1.
+#[inline(always)]
+fn is_bif_error_tail_apply(export: &ExportEntry, i: u64) -> bool {
+    use crate::bif_table::bif_index;
+    const BIF_ERROR_1: i32 = bif_index("erlang", "error", 1) as i32;
+    const BIF_ERROR_2: i32 = bif_index("erlang", "error", 2) as i32;
+    const BIF_ERROR_3: i32 = bif_index("erlang", "error", 3) as i32;
+    const BIF_EXIT_1: i32 = bif_index("erlang", "exit", 1) as i32;
+    const BIF_THROW_1: i32 = bif_index("erlang", "throw", 1) as i32;
+
+    // `I` is only set when the apply is a tail call.
+    i != 0
+        && matches!(
+            export.bif_number(),
+            BIF_ERROR_1 | BIF_ERROR_2 | BIF_ERROR_3 | BIF_EXIT_1 | BIF_THROW_1
+        )
+}
+
 /// A tail apply of `error`, `exit` or `throw` pushes the calling function's continuation
 /// pointer, so that the stacktrace of the BIF's exception starts in the caller.
 // Port of erts/emulator/beam/beam_common.c:1344-1431 (apply_bif_error_adjustment), OTP-29.1.1.
@@ -43,21 +62,8 @@ fn apply_bif_error_adjustment(
     i: u64,
     stack_offset: u64,
 ) {
-    use crate::bif_table::bif_index;
     use crate::raw::beam_common_ffi::write_word;
-    const BIF_ERROR_1: i32 = bif_index("erlang", "error", 1) as i32;
-    const BIF_ERROR_2: i32 = bif_index("erlang", "error", 2) as i32;
-    const BIF_ERROR_3: i32 = bif_index("erlang", "error", 3) as i32;
-    const BIF_EXIT_1: i32 = bif_index("erlang", "exit", 1) as i32;
-    const BIF_THROW_1: i32 = bif_index("erlang", "throw", 1) as i32;
-
-    // `I` is only set when the apply is a tail call.
-    if i == 0
-        || !matches!(
-            export.bif_number(),
-            BIF_ERROR_1 | BIF_ERROR_2 | BIF_ERROR_3 | BIF_EXIT_1 | BIF_THROW_1
-        )
-    {
+    if !is_bif_error_tail_apply(export, i) {
         return;
     }
     let apply_only = stack_offset == 0;
@@ -156,7 +162,7 @@ pub extern "C" fn apply(
     if tmp != Term::NIL {
         return apply_error(p, reg, module, function, args, exc::EXC_BADARG);
     }
-    let export = crate::export::export_entry_or_stub(&ErtsCodeMfa {
+    let export = crate::export::applied_export(&ErtsCodeMfa {
         module,
         function,
         arity,
@@ -168,9 +174,37 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ApplyFn = apply;
 
 /// `Module:Function(Args...)` of a fixed arity: the arguments are in `reg[0..arity]`, followed
 /// by the module and the function. Returns as [`apply`].
+///
+/// An export this thread applied lately is returned at once (docs/runtime/dynamic-apply.md):
+/// its MFA proves that both terms are atoms. `erlang:apply/3` is never among them, since
+/// `apply` and `find_fixed_apply` unwrap it before they look up an export.
 // Port of erts/emulator/beam/beam_common.c:1528-1566 (fixed_apply), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn fixed_apply(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    arity: u64,
+    i: u64,
+    stack_offset: u64,
+) -> Option<&'static ExportEntry> {
+    let registers = &crate::proc_create::raw::registers_at(reg).x_reg_array;
+    let arity_ix = arity as usize;
+    let export = crate::export::remembered_export(&ErtsCodeMfa {
+        module: registers[arity_ix],
+        function: registers[arity_ix + 1],
+        arity: arity_ix,
+    });
+    match export {
+        Some(export) if !is_bif_error_tail_apply(export, i) => Some(export),
+        _ => find_fixed_apply(c_p, reg, arity, i, stack_offset),
+    }
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::FixedApplyFn = fixed_apply;
+
+/// The checks, the export table lookup and the BIF adjustment of `fixed_apply`.
+// Port of erts/emulator/beam/beam_common.c:1528-1566 (fixed_apply), OTP-29.1.1.
+#[inline(never)]
+extern "C" fn find_fixed_apply(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     arity: u64,
@@ -191,7 +225,7 @@ pub extern "C" fn fixed_apply(
     if module == Term::atom(atoms::ERLANG) && function == Term::atom(atoms::APPLY) && arity == 3 {
         return apply(c_p, reg, i, stack_offset);
     }
-    let export = crate::export::export_entry_or_stub(&ErtsCodeMfa {
+    let export = crate::export::applied_export(&ErtsCodeMfa {
         module,
         function,
         arity,
@@ -199,7 +233,6 @@ pub extern "C" fn fixed_apply(
     apply_bif_error_adjustment(p, export, registers, arity, i, stack_offset);
     Some(export)
 }
-const _: arinsal_beamasm::common::beam_jit_common_hpp::FixedApplyFn = fixed_apply;
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
 /// `F_HIBERNATE_SCHED`.

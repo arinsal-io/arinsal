@@ -23,8 +23,8 @@ pub mod raw;
 
 pub use aux_work::{
     DebugWaitCompleted, DelayedAuxWorkWakeup, DelayedAuxWorkWakeupJob,
-    ERTS_DELAYED_WAKEUP_INFINITY, ERTS_DELAYED_WAKEUP_REDUCTIONS, ERTS_SSI_AUX_WORK_DD,
-    ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP, ErtsAuxWorkData,
+    ERTS_AUX_WORK_BATCH_REDUCTIONS, ERTS_DELAYED_WAKEUP_INFINITY, ERTS_DELAYED_WAKEUP_REDUCTIONS,
+    ERTS_SSI_AUX_WORK_DD, ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP, ErtsAuxWorkData,
     erts_alloc_ensure_handle_delayed_dealloc_call, erts_alloc_notify_delayed_dealloc,
 };
 

@@ -5,6 +5,7 @@ mod common;
 mod code_bifs;
 mod code_fix;
 mod code_permission;
+mod dynamic_apply_differential;
 mod hot_load_differential;
 mod loader_ops;
 mod onload_literal;

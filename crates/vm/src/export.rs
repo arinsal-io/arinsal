@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/export.c and erl_code_staged.h, OTP-29.1.1. The export table of
 //! a code index links the per-index entries of shared `Export` blobs.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::typed::ErtsAlcType;
@@ -148,6 +149,52 @@ const _: arinsal_term::raw::ErtsExportGetOrMakeStubFn = erts_export_get_or_make_
 #[inline]
 pub(crate) fn export_entry_or_stub(mfa: &ErtsCodeMfa) -> &'static ExportEntry {
     raw::table().upsert(mfa)
+}
+
+/// The exports a thread remembers for its dynamic calls.
+const APPLIED_EXPORTS: usize = 1024;
+
+thread_local! {
+    /// The exports this thread applied last, by the hash of their MFA
+    /// (docs/runtime/dynamic-apply.md).
+    static APPLIED: [Cell<Option<&'static ExportEntry>>; APPLIED_EXPORTS] =
+        const { [const { Cell::new(None) }; APPLIED_EXPORTS] };
+}
+
+/// The bucket of `mfa` in `APPLIED`, as hash.h (hash_get_slot) maps a hash value.
+#[inline(always)]
+fn applied_slot(mfa: &ErtsCodeMfa) -> usize {
+    let hash = (mfa
+        .module
+        .tagged_word()
+        .wrapping_mul(mfa.function.tagged_word()))
+        ^ mfa.arity as u64;
+    (hash.wrapping_mul(11_400_714_819_323_198_485) >> (u64::BITS - APPLIED_EXPORTS.ilog2()))
+        as usize
+}
+
+/// The export of `mfa` when this thread applied it lately. The terms of `mfa` need not be
+/// atoms: an export matches only its own two atoms.
+///
+/// Beyond erts: a thread keeps the exports it applied. An export is never freed and keeps its
+/// MFA, and every code index calls through the same one, so a remembered export needs no
+/// invalidation when code is loaded, purged or traced.
+#[inline(always)]
+pub(crate) fn remembered_export(mfa: &ErtsCodeMfa) -> Option<&'static ExportEntry> {
+    APPLIED
+        .with(|applied| applied[applied_slot(mfa)].get())
+        .filter(|export| Export::matches(mfa, export))
+}
+
+/// `erts_export_get_or_make_stub` of `apply` and `fixed_apply`, remembered by this thread.
+// Port of erts/emulator/beam/beam_common.c:1514-1520,1561 (apply, fixed_apply), OTP-29.1.1.
+#[inline]
+pub(crate) fn applied_export(mfa: &ErtsCodeMfa) -> &'static ExportEntry {
+    remembered_export(mfa).unwrap_or_else(|| {
+        let export = export_entry_or_stub(mfa);
+        APPLIED.with(|applied| applied[applied_slot(mfa)].set(Some(export)));
+        export
+    })
 }
 
 /// The shared `beam_export_trampoline` every export enters while its trampoline is active.

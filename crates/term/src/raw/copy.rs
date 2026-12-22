@@ -675,6 +675,124 @@ fn copy_struct_x<H: HeapAlloc + ?Sized>(
     layout.root
 }
 
+/// Pending children of a one-pass copy; a term that needs more is sized first.
+const ONE_PASS_STACK: usize = 64;
+
+/// The most words a one-pass copy takes: what a copy that is given up can have cost.
+const ONE_PASS_WORDS: usize = 256;
+
+/// Copy a message to the free words `base..base + free` in one pass, without sizing it first.
+/// `None` when it does not fit, takes more than `ONE_PASS_WORDS` or holds something other than
+/// tuples, lists, flat maps and leaves without a reference count. The free words may then be written, but nothing else has changed.
+/// Returns the copy and its words, those `size_object_litopt` counts.
+///
+/// Beyond erts, which always sizes a message (docs/runtime/one-pass-message-copy.md).
+///
+/// # Safety
+/// `base` must address `free` writable words that nothing reads or writes meanwhile, and `root`
+/// must be a live pointer term outside them.
+pub unsafe fn copy_struct_one_pass(
+    root: Term,
+    base: *mut u64,
+    free: usize,
+    literals: &LiteralAreas,
+) -> Option<(Term, usize)> {
+    let (literal_start, literal_end) = crate::literal::literal_area();
+    let literal_size = literal_end - literal_start;
+    let kept = |objp: *const u64| {
+        is_kept_literal(objp as usize, literal_start, literal_size, Some(literals))
+    };
+    let mut stack = [const { MaybeUninit::<*mut u64>::uninit() }; ONE_PASS_STACK];
+    let mut pending = 0usize;
+    let end = base.wrapping_add(free.min(ONE_PASS_WORDS)) as usize;
+    let mut htop = base;
+    let mut res = root.0;
+    // The word that holds a pointer to copy, replaced by the pointer to the copy.
+    let mut argp: *mut u64 = &mut res;
+    loop {
+        let obj = load(argp);
+        if obj & 3 == 1 {
+            let mut objp = (obj - 1) as *const u64;
+            while !kept(objp) {
+                if end - (htop as usize) < 2 * 8 {
+                    return None;
+                }
+                let cell = htop;
+                htop = htop.wrapping_add(2);
+                store(argp, Term::from_ptr(cell, 1).0);
+                let head = load(objp);
+                let tail = load(objp.wrapping_add(1));
+                store(cell, head);
+                argp = cell.wrapping_add(1);
+                store(argp, tail);
+                if head & 3 != 3 {
+                    stack.get_mut(pending)?.write(cell);
+                    pending += 1;
+                }
+                if tail & 3 != 1 {
+                    if tail & 3 != 3 {
+                        stack.get_mut(pending)?.write(argp);
+                        pending += 1;
+                    }
+                    break;
+                }
+                objp = (tail - 1) as *const u64;
+            }
+        } else {
+            let objp = (obj - 2) as *const u64;
+            if !kept(objp) {
+                let hdr = load(objp);
+                // The words to copy, and the first of them that may be a pointer.
+                let (words, first) = match hdr & 63 {
+                    ARITY => ((hdr >> 6) as usize + 1, 1),
+                    MAP if (hdr >> 6) & 3 == 0 => {
+                        let size = usize::try_from(load(objp.wrapping_add(1)));
+                        (size.expect("flatmap size is Uint") + 3, 2)
+                    }
+                    SUB_BITS | FUN | RECORD | MAP | EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
+                        return None;
+                    }
+                    REF if crate::is_magic_ref_thing_with_hdr(hdr, load(objp.wrapping_add(1))) => {
+                        return None;
+                    }
+                    _ => {
+                        let words = (hdr >> 6) as usize + 1;
+                        (words, words)
+                    }
+                };
+                if words == 1 {
+                    // The empty tuple is one global literal.
+                    store(argp, crate::global_empty_tuple().0);
+                } else {
+                    if (end - (htop as usize)) / 8 < words {
+                        return None;
+                    }
+                    let copy = htop;
+                    htop = htop.wrapping_add(words);
+                    store(argp, Term::from_ptr(copy, 2).0);
+                    for ix in 0..first {
+                        store(copy.wrapping_add(ix), load(objp.wrapping_add(ix)));
+                    }
+                    for ix in first..words {
+                        let word = load(objp.wrapping_add(ix));
+                        store(copy.wrapping_add(ix), word);
+                        if word & 3 != 3 {
+                            stack.get_mut(pending)?.write(copy.wrapping_add(ix));
+                            pending += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if pending == 0 {
+            return Some((Term(res), (htop as usize - base as usize) / 8));
+        }
+        pending -= 1;
+        // SAFETY: the slots below `pending` were written when it passed them.
+        argp = unsafe { stack[pending].assume_init() };
+    }
+}
+
 struct CopyLayout {
     root: Term,
     front_words: usize,

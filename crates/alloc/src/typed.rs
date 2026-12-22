@@ -70,14 +70,16 @@ pub const RECV_MARK_BLK_SIZE: usize = 520;
 pub const MSG_REF_SIZE: usize = 40;
 
 /// `erts_timer_type_size(ERTS_ALC_T_LL_PTIMER)`, `sizeof(ErtsTWTimer)`; checked in
-/// `crates/vm/src/erl_process/timer/raw.rs`.
-pub const LL_PTIMER_SIZE: usize = 72;
+/// `crates/vm/src/erl_process/timer/raw.rs`. Beyond erts: 8 bytes more than erts (72) for the
+/// receive timer's re-armed deadline.
+pub const LL_PTIMER_SIZE: usize = 80;
 
 /// `erts_timer_type_size(ERTS_ALC_T_HL_PTIMER)`, `sizeof(ErtsHLTimer)`.
 pub const HL_PTIMER_SIZE: usize = 64;
 
-/// `erts_timer_type_size(ERTS_ALC_T_BIF_TIMER)`, `sizeof(ErtsBifTimer)`.
-pub const BIF_TIMER_SIZE: usize = 152;
+/// `erts_timer_type_size(ERTS_ALC_T_BIF_TIMER)`, `sizeof(ErtsBifTimer)`: 152 in erts, plus the
+/// wheel timer's receive deadline above.
+pub const BIF_TIMER_SIZE: usize = 160;
 
 /// Fixed allocation size of an `ErtsMagicBinary` with an `ErtsMagicIndirectionWord`.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.

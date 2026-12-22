@@ -395,6 +395,48 @@ fn handle_reap_ports(esdp: &ErtsSchedulerData, aux_work: u32) -> u32 {
     aux_work & !flag
 }
 
+/// Work that only takes memory back: nothing in the node waits for the pass of `erts_schedule`
+/// that handles it. Later operations are not among it, processes wait for some of them.
+const BATCHED_AUX_WORK: u32 = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS_THR_PRGR;
+
+impl ErtsSchedulerData {
+    /// Whether this pass of `erts_schedule` handles `aux_work`. Beyond erts
+    /// (docs/runtime/batched-aux-work.md): erts does at every pass, that is at every switch;
+    /// here work that can be batched waits up to a time slice for more of its kind. A scheduler
+    /// that runs out of processes handles it at once (`scheduler_wait`).
+    #[inline(always)]
+    pub(super) fn aux_work_is_due(&self, aux_work: u32) -> bool {
+        aux_work != 0
+            && (aux_work & !BATCHED_AUX_WORK != 0
+                || self.reductions.load(Ordering::Relaxed) >= self.aux_work_data.batch_next.get())
+    }
+
+    /// `handle_aux_work(&esdp->aux_work_data, aux_work, 0)` of `erts_schedule`. What is left to
+    /// do at once stays due at the next pass, as in erts.
+    pub(super) fn handle_due_aux_work(&self, aux_work: u32) {
+        let more = handle_aux_work(
+            Some(self),
+            &self.aux_work_data,
+            &self.alcu_blockscan,
+            aux_work,
+            false,
+        );
+        if more & !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP == 0 {
+            self.aux_work_data.batch_next.set(
+                self.reductions
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(arinsal_erts_process::ERTS_AUX_WORK_BATCH_REDUCTIONS),
+            );
+        }
+    }
+}
+
 /// Dispatch queued work in the OTP SSI flag order. Returns the work that can continue at
 /// once; work waiting for thread progress keeps its SSI flag but is not returned, so the
 /// caller sleeps until the progress wakeup its handler requested.

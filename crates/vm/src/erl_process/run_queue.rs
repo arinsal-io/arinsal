@@ -196,11 +196,18 @@ impl ErtsRunQueue {
 
     /// Deliver the queue's wakeup after publishing new work and unlocking its mutex.
     // Port of erts/emulator/beam/erl_process.c:3914 (smp_notify_inc_runq), OTP-29.1.1.
+    // Beyond erts: a scheduler that runs a process or a port task does not poke itself. The poke
+    // would store the flags already there, two locked operations: that scheduler takes this
+    // queue's lock in erts_schedule before it can wait, and finds the entry there. Without either
+    // it may be inside scheduler_wait, where the poke is what ends the wait.
     #[inline]
     pub(crate) fn erts_notify_inc_runq(&'static self) {
         if crate::balance::runq_ix_is_dirty(self.ix) {
             self.wake_dirty_scheduler();
-        } else {
+        } else if !super::sched_data_key::erts_get_scheduler_data_ref().is_some_and(|esdp| {
+            std::ptr::eq(esdp.runq(), self)
+                && !(esdp.current_process.get().is_null() && esdp.current_port.get().is_null())
+        }) {
             self.wake_scheduler();
         }
     }
