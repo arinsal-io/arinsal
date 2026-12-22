@@ -7,11 +7,15 @@ use std::mem::MaybeUninit;
 
 #[allow(unsafe_code)]
 mod raw;
-pub(crate) use raw::ControlData;
+use raw::ControlData;
+pub(crate) use raw::ScheduledControl;
 
 /// Port of erts/emulator/beam/io.c:4268 (erts_port_control) for a loaded driver:
 /// the reply term, or a reference the caller waits on. `data` is a byte-aligned bitstring the
 /// driver gets in place, or other iodata it gets flattened.
+// Inlined into its one caller, the BIF, with `call_driver_control` and the reply, as in erts:
+// the control data and the reply stay in registers instead of being passed in memory.
+#[inline(always)]
 pub(crate) fn control(p: &mut crate::CP<'_>, caller: Pid, drv: Port, op: u32, data: Term) -> Term {
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLG_EXIT != 0 {
@@ -34,24 +38,39 @@ pub(crate) fn control(p: &mut crate::CP<'_>, caller: Pid, drv: Port, op: u32, da
         ) {
             Ok(imm) => {
                 let mut resp_buf = [MaybeUninit::uninit(); ERL_ONHEAP_BINARY_LIMIT];
-                let reply = call_driver_control(drv, caller, op, &ctrl, &mut resp_buf);
+                let reply =
+                    call_driver_control(drv, caller, op, ctrl.basep(), ctrl.size(), &mut resp_buf);
                 imm.finalize(Some(p));
-                // `erts_free(allocation_type, basep)`.
-                drop(ctrl);
+                ctrl.free();
                 let Some(reply) = reply else {
                     return Term::atom(arinsal_term::atoms::BADARG);
                 };
-                let words = port_control_result_size(&reply);
-                let result = HeapFactory::with_process_heap(p.heap_mut(), words, |heap| {
-                    write_port_control_result(heap, reply)
-                });
+                // `HAlloc(c_p, port_control_result_size(...))`.
+                let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+                let result = write_port_control_result(&mut heap, reply);
                 crate::natives::bif::bump_reds(p, REDS_CONTROL);
                 return result;
             }
-            Err(ImmFail::InvalidPort) => return Term::atom(arinsal_term::atoms::BADARG),
+            Err(ImmFail::InvalidPort) => {
+                ctrl.free();
+                return Term::atom(arinsal_term::atoms::BADARG);
+            }
             Err(_) => {}
         }
     }
+    schedule_control(p, caller, drv, op, ctrl.schedule())
+}
+
+/// "Schedule control() call instead...": the reference the caller waits on.
+// Port of erts/emulator/beam/io.c:4422-4457 (erts_port_control), OTP-29.1.1.
+#[inline(never)]
+fn schedule_control(
+    p: &mut crate::CP<'_>,
+    caller: Pid,
+    drv: Port,
+    op: u32,
+    ctrl: ScheduledControl,
+) -> Term {
     let reference = prepare_port_reply(p);
     schedule(
         drv,
@@ -60,7 +79,7 @@ pub(crate) fn control(p: &mut crate::CP<'_>, caller: Pid, drv: Port, op: u32, da
         Some(reference),
         ProcSigPayload::Control {
             command: op,
-            data: Cell::new(Some(ctrl.into_scheduled())),
+            data: Cell::new(Some(ctrl)),
         },
         port_sig_control,
     );
@@ -89,14 +108,22 @@ pub(super) fn port_sig_control(
         if data.caller == INVALID_CALLER {
             let _ = port.control(
                 *command,
-                &ctrl,
+                ctrl.bufp(),
+                ctrl.size(),
                 crate::erl_process::UNDEFINED_PID.into(),
                 &mut resp_buf,
             );
             return REDS_CONTROL;
         }
         let caller = Pid::from_data(data.caller);
-        if let Some(result) = call_driver_control(port, caller, *command, &ctrl, &mut resp_buf) {
+        if let Some(result) = call_driver_control(
+            port,
+            caller,
+            *command,
+            ctrl.bufp(),
+            ctrl.size(),
+            &mut resp_buf,
+        ) {
             // `rp = erts_proc_lookup_raw(sigdp->caller)`.
             crate::erl_process::proc_tab_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
@@ -111,46 +138,45 @@ pub(super) fn port_sig_control(
     REDS_CONTROL
 }
 
-/// Port of erts/emulator/beam/io.c:4018 (call_driver_control) with its receive trace,
-/// the `{Port, {control, Reply}}` send trace and long_schedule accounting.
+/// `call_driver_control` with its receive trace and the `{Port, {control, Reply}}` send trace.
+// Port of erts/emulator/beam/io.c:4018 (call_driver_control), OTP-29.1.1.
+#[inline(always)]
 pub(super) fn call_driver_control<'a>(
     drv: Port,
     caller: Pid,
     op: u32,
-    ctrl: &ControlData<'_>,
+    bufp: *mut std::ffi::c_char,
+    size: usize,
     resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
 ) -> Option<ControlReply<'a>> {
-    let id = drv.id();
     if crate::trace::is_port_handle_traced_fl(&drv, crate::trace::RECEIVE) {
         trace_port_receive(
             drv,
             caller.into(),
-            PortReceive::Indexed(atoms::CONTROL, op, ctrl.bytes()),
+            PortReceive::Indexed(
+                atoms::CONTROL,
+                op,
+                crate::drv::mem::slice(bufp.cast::<u8>(), size),
+            ),
         );
     }
-    let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
-        .load(Ordering::Relaxed)
-        != 0)
-        .then(std::time::Instant::now);
-    let reply = drv.control(op, ctrl, caller.into(), resp_buf);
-    if let Some(started) = started {
-        crate::natives::erts_debug::after_port_task(
-            id,
-            "proc_sig",
-            started.elapsed().as_nanos() as u64,
-        );
-    }
-    let reply = reply?;
-    let handle = drv;
-    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
-        let mut trace_heap = VecHeap::new();
-        let binary = TermBuilder::new(&mut trace_heap).binary(reply.bytes());
-        let mut builder = TermBuilder::new(&mut trace_heap);
-        let control = builder.tuple2(Term::atom(arinsal_term::atoms::CONTROL), binary);
-        let message = builder.tuple2(id, control);
-        trace_port_send(handle, caller, message, true);
+    let reply = drv.control(op, bufp, size, caller.into(), resp_buf)?;
+    if crate::trace::is_port_handle_traced_fl(&drv, crate::trace::SEND) {
+        trace_port_send_binary(drv, caller, reply.bytes());
     }
     Some(reply)
+}
+
+/// `trace_port_send_binary(prt, caller, am_control, *resp_bufp, cres)`.
+// Port of erts/emulator/beam/erl_trace.c (trace_port_send_binary), OTP-29.1.1.
+#[cold]
+fn trace_port_send_binary(drv: Port, caller: Pid, bytes: &[u8]) {
+    let mut trace_heap = VecHeap::new();
+    let binary = TermBuilder::new(&mut trace_heap).binary(bytes);
+    let mut builder = TermBuilder::new(&mut trace_heap);
+    let control = builder.tuple2(Term::atom(arinsal_term::atoms::CONTROL), binary);
+    let message = builder.tuple2(drv.id(), control);
+    trace_port_send(drv, caller, message, true);
 }
 
 // Port of erts/emulator/beam/io.c:4093 (port_control_result_size), OTP-29.1.1.
@@ -167,7 +193,11 @@ pub(super) fn port_control_result_size(reply: &ControlReply<'_>) -> usize {
 }
 
 // Port of erts/emulator/beam/io.c:4120 (write_port_control_result), OTP-29.1.1.
-pub(super) fn write_port_control_result(heap: &mut HeapFactory, reply: ControlReply<'_>) -> Term {
+#[inline(always)]
+pub(super) fn write_port_control_result<H: arinsal_term::HeapAlloc>(
+    heap: &mut H,
+    reply: ControlReply<'_>,
+) -> Term {
     let mut builder = TermBuilder::new(heap);
     if reply.is_null() {
         Term::NIL
@@ -396,7 +426,7 @@ impl Port {
     pub fn port_control_async(&self, command: u32, bytes: &[u8]) -> bool {
         let payload = ProcSigPayload::Control {
             command,
-            data: Cell::new(Some(ControlData::from_driver(bytes))),
+            data: Cell::new(Some(ScheduledControl::from_driver(bytes))),
         };
         self.schedule_signal(
             ProcSigData::new(INVALID_CALLER, SIG_REPLY, None, payload),

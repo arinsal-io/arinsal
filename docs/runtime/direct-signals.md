@@ -40,7 +40,8 @@ A process that has to see its own earlier signals first, for example in `process
 
 ## Observable differences
 
-- Reductions. A receiver is not charged for fetching a queue that is empty, or for handling a signal it did not have to handle. The count is lower than in OTP, 4 for each wakeup by a message, and never higher.
+- Reductions. A receiver is not charged for fetching a queue that is empty, or for handling a signal it did not have to handle. The count is lower than in OTP, 4 for each wakeup by a message and 1 for each flush signal that was not needed, and never higher.
+- `Memory` of a process in a crash dump. OTP adds the size of a queue entry for every signal that waits to be handled. A monitor or link that was applied at once no longer waits, so the value is lower by that entry, 88 bytes each.
 - A process may stay asleep where OTP wakes it for a monitor or a link. This shows only in scheduler statistics.
 
 ## Measured effect

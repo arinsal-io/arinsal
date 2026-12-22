@@ -214,6 +214,7 @@ pub struct ImmCall<'a> {
 }
 
 impl Drop for ImmCall<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         if !self.finalized {
             debug_assert!(
@@ -244,7 +245,9 @@ impl ImmCall<'_> {
         if prof_runnable_ports && prt.sched_flags_acq() & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
             crate::port::io::profile_runnable_port(&prt, false);
         }
-        drop(sched);
+        if let Some(sched) = sched {
+            drop(sched);
+        }
         reds
     }
 
@@ -253,6 +256,7 @@ impl ImmCall<'_> {
     /// used beyond `CONTEXT_REDS - reds_left_in`, traces its `in` and, under exclusive
     /// `runnable_procs` profiling, goes `active` again.
     // Port of erts/emulator/beam/io.c:1022-1080 (finalize_imm_drv_call), OTP-29.1.1.
+    #[inline(always)]
     pub fn finalize(mut self, c_p: Option<&mut crate::CP<'_>>) {
         debug_assert_eq!(self.with_c_p, c_p.is_some());
         let reds = self.finalize_port();
@@ -285,6 +289,7 @@ impl ImmCall<'_> {
 /// until it is scheduled out.
 // Port of erts/emulator/beam/io.c:976-990 (try_imm_drv_call) and :1064-1077
 // (finalize_imm_drv_call), OTP-29.1.1.
+#[inline(always)]
 fn trace_imm_drv_call_proc(c_p: &crate::CP<'_>, what: arinsal_term::Atom, active: bool) {
     crate::trace::trace_virtual_sched(c_p, what);
     if crate::natives::misc::profile_runnable_procs() && crate::natives::misc::profile_exclusive() {
@@ -850,8 +855,9 @@ impl Port {
     /// that sends messages, and the receiver may be the caller.
     /// `pre_chk_sched_flags` checks the task flags before the lock is tried; the output
     /// paths have already checked them.
-    // static ERTS_INLINE in io.c: inlined into each port operation.
-    #[inline]
+    // static ERTS_INLINE in io.c: inlined into each port operation, so that the `ImmCall` stays
+    // in registers.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn try_imm_call(
         &self,
@@ -919,7 +925,9 @@ impl Port {
             crate::port::io::profile_runnable_port(self, true);
         }
         crate::port::io::trace_sched_port(self, true, Some(where_));
-        drop(sched);
+        if let Some(sched) = sched {
+            drop(sched);
+        }
         Ok(ImmCall {
             port: *self,
             _guard: guard,

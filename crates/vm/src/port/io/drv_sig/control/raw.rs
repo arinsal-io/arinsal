@@ -12,19 +12,29 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
-/// The bytes the driver's `control` callback gets (`char *basep`, `ErlDrvSizeT size`) and what
-/// keeps them: an own `TMP` or `DRV_CTRL_DATA` block, a count on the off-heap `Binary`
-/// (`binp` of a scheduled call), or, for `'t`, the caller's pinned bitstring term.
+/// The bytes the driver's `control` callback gets (`char *basep`, `ErlDrvSizeT size`) during
+/// erts_port_control: the caller's pinned bitstring term, its buffer of 64 bytes, or a block of
+/// their own, which the caller ends with [`ControlData::free`] or [`ControlData::schedule`]
+/// as erts does. No destructor: these are the locals of erts_port_control, and a value with
+/// drop glue would live in memory.
+#[must_use = "erts_free(allocation_type, basep)"]
 pub(crate) struct ControlData<'t> {
     basep: *mut u8,
     size: usize,
-    /// `allocation_type`: the block `basep` was allocated in, freed with the data.
+    /// `allocation_type`: the block `basep` was allocated in.
     allocation_type: Option<ErtsAlcType>,
     /// `br->val` of a pinned off-heap binary (`binp`), without a count of its own.
     binp: Option<NonNull<u64>>,
-    /// The count a scheduled call holds on `binp` (`erts_refc_inc(&binp->intern.refc, 1)`).
-    binp_refc: Option<OwnedBinaryRef>,
     _term: PhantomData<&'t Term>,
+}
+
+/// `sigdp->u.control.{bufp, size, binp}` of a scheduled call: a count on the off-heap `Binary`
+/// that holds the bytes, or a `DRV_CTRL_DATA` block.
+pub(crate) struct ScheduledControl {
+    bufp: *mut u8,
+    size: usize,
+    /// The count on `binp` (`erts_refc_inc(&binp->intern.refc, 1)`); `None` for a block.
+    binp: Option<OwnedBinaryRef>,
 }
 
 /// erts_port_control's first-pass buffer for iodata (`8 * 1024`).
@@ -32,9 +42,10 @@ const TRY_CALL_BUF_SIZE: usize = 8 * 1024;
 
 impl<'t> ControlData<'t> {
     /// The control data of `data`: a byte-aligned bitstring in place (`ERTS_PIN_BITSTRING`),
-    /// any other iodata flattened into a `TMP` block (an immediate call is tried, first with
-    /// 8 KB) or into its final `DRV_CTRL_DATA` block. `None` is `ERTS_PORT_OP_BADARG`.
+    /// any other iodata flattened into `small` or a block of its own. `None` is
+    /// `ERTS_PORT_OP_BADARG`.
     // Port of erts/emulator/beam/io.c:4294-4358 (erts_port_control), OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn get(
         data: &'t Term,
         try_call: bool,
@@ -56,33 +67,41 @@ impl<'t> ControlData<'t> {
                     } else {
                         None
                     },
-                    binp_refc: None,
                     _term: PhantomData,
                 });
             }
         }
         // handle_iodata
+        if try_call {
+            let basep = small.as_mut_ptr().cast();
+            // SAFETY: small supplies 64 writable bytes for the bounded iolist traversal.
+            match unsafe { erts_iolist_to_buf_raw(data, basep, small.len()) } {
+                IolistToBuf::Ok(size) => {
+                    return Some(Self {
+                        basep,
+                        size,
+                        allocation_type: None,
+                        binp: None,
+                        _term: PhantomData,
+                    });
+                }
+                IolistToBuf::TypeError => return None,
+                IolistToBuf::Overflow => {}
+            }
+        }
+        Self::alloc_iodata(data, try_call)
+    }
+
+    /// Iodata in a `TMP` block (an immediate call is tried, first with 8 KB) or in its final
+    /// `DRV_CTRL_DATA` block.
+    // Port of erts/emulator/beam/io.c:4313-4358 (erts_port_control, handle_iodata), OTP-29.1.1.
+    #[inline(never)]
+    fn alloc_iodata(data: Term, try_call: bool) -> Option<Self> {
         if !try_call {
             let size = erts_iolist_size(data)?;
             let (basep, r) = alloc_iolist_to_buf(ErtsAlcType::DRV_CTRL_DATA, data, size);
             debug_assert!(matches!(r, IolistToBuf::Ok(n) if n == size));
             return Some(Self::block(ErtsAlcType::DRV_CTRL_DATA, basep, size));
-        }
-        let basep = small.as_mut_ptr().cast();
-        // SAFETY: small supplies 64 writable bytes for the bounded iolist traversal.
-        match unsafe { erts_iolist_to_buf_raw(data, basep, small.len()) } {
-            IolistToBuf::Ok(size) => {
-                return Some(Self {
-                    basep,
-                    size,
-                    allocation_type: None,
-                    binp: None,
-                    binp_refc: None,
-                    _term: PhantomData,
-                });
-            }
-            IolistToBuf::TypeError => return None,
-            IolistToBuf::Overflow => {}
         }
         // "Try with an 8KB buffer first (will often be enough I guess)."
         let (basep, r) = alloc_iolist_to_buf(ErtsAlcType::TMP, data, TRY_CALL_BUF_SIZE);
@@ -108,7 +127,6 @@ impl<'t> ControlData<'t> {
             size,
             allocation_type: Some(allocation_type),
             binp: None,
-            binp_refc: None,
             _term: PhantomData,
         }
     }
@@ -123,54 +141,66 @@ impl<'t> ControlData<'t> {
         self.size
     }
 
-    /// The bytes, for the receive trace.
-    pub(crate) fn bytes(&self) -> &[u8] {
-        if self.size == 0 {
-            return &[];
+    /// `if (allocation_type != ERTS_ALC_T_INVALID) erts_free(allocation_type, basep)`.
+    #[inline(always)]
+    pub(crate) fn free(self) {
+        if let Some(allocation_type) = self.allocation_type
+            && let Some(basep) = NonNull::new(self.basep)
+        {
+            erts_free(allocation_type, basep);
         }
-        // SAFETY: basep holds size initialized bytes that live as long as self.
-        unsafe { std::slice::from_raw_parts(self.basep, self.size) }
     }
 
     /// Data a scheduled control keeps until it runs: the off-heap binary with a count of its
     /// own, anything else in a `DRV_CTRL_DATA` block.
     // Port of erts/emulator/beam/io.c:4422-4437 (erts_port_control), OTP-29.1.1.
-    pub(crate) fn into_scheduled(mut self) -> ControlData<'static> {
-        if let Some(binp) = self.binp {
+    pub(crate) fn schedule(self) -> ScheduledControl {
+        let (mut bufp, size) = (self.basep, self.size);
+        let binp = self.binp.map(|binp| {
             debug_assert!(self.allocation_type.is_none());
             // SAFETY: the pinned term keeps this Binary alive while the count is taken.
-            let view = unsafe { BinaryView::from_header(binp.as_ptr()) };
-            self.binp_refc = Some(OwnedBinaryRef::retain(view));
-        } else if self.allocation_type != Some(ErtsAlcType::DRV_CTRL_DATA) {
-            let old_basep = self.basep;
-            let basep = alloc_copy(old_basep, self.size);
-            if let Some(allocation_type) = self.allocation_type
-                && let Some(old) = NonNull::new(old_basep)
-            {
-                erts_free(allocation_type, old);
-            }
-            self.basep = basep;
-            self.allocation_type = Some(ErtsAlcType::DRV_CTRL_DATA);
+            OwnedBinaryRef::retain(unsafe { BinaryView::from_header(binp.as_ptr()) })
+        });
+        if binp.is_none() && self.allocation_type != Some(ErtsAlcType::DRV_CTRL_DATA) {
+            bufp = alloc_copy(self.basep, size);
+            self.free();
         }
-        // The block and the count move to the scheduled value; `self` then frees nothing.
-        ControlData {
-            basep: self.basep,
-            size: self.size,
-            allocation_type: self.allocation_type.take(),
-            binp: self.binp,
-            binp_refc: self.binp_refc.take(),
-            _term: PhantomData,
-        }
+        ScheduledControl { bufp, size, binp }
     }
 }
 
-impl ControlData<'static> {
+impl ScheduledControl {
     /// `erl_drv_port_control(port_num, cmd, buff, size)`: `buff` is a `DRV_CTRL_DATA` block the
     /// scheduled control frees.
     // Port of erts/emulator/beam/io.c:4252 (erl_drv_port_control), OTP-29.1.1.
     pub(crate) fn from_driver(bytes: &[u8]) -> Self {
-        let basep = alloc_copy(bytes.as_ptr(), bytes.len());
-        Self::block(ErtsAlcType::DRV_CTRL_DATA, basep, bytes.len())
+        Self {
+            bufp: alloc_copy(bytes.as_ptr(), bytes.len()),
+            size: bytes.len(),
+            binp: None,
+        }
+    }
+
+    /// `sigdp->u.control.bufp`.
+    pub(crate) fn bufp(&self) -> *mut std::ffi::c_char {
+        self.bufp.cast()
+    }
+
+    /// `sigdp->u.control.size`.
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for ScheduledControl {
+    /// `cleanup_scheduled_control(binp, bufp)`; the count on `binp` is released with it.
+    // Port of erts/emulator/beam/io.c:4080 (cleanup_scheduled_control), OTP-29.1.1.
+    fn drop(&mut self) {
+        if self.binp.is_none()
+            && let Some(bufp) = NonNull::new(self.bufp)
+        {
+            erts_free(ErtsAlcType::DRV_CTRL_DATA, bufp);
+        }
     }
 }
 
@@ -191,16 +221,4 @@ fn alloc_copy(src: *const u8, size: usize) -> *mut u8 {
     // SAFETY: src holds size readable bytes (the caller's data); the new block is disjoint.
     unsafe { std::ptr::copy_nonoverlapping(src, basep, size) };
     basep
-}
-
-impl Drop for ControlData<'_> {
-    /// `erts_free(allocation_type, basep)` / `cleanup_scheduled_control(binp, bufp)`; the
-    /// count on `binp` is released with `binp_refc`.
-    fn drop(&mut self) {
-        if let Some(allocation_type) = self.allocation_type
-            && let Some(basep) = NonNull::new(self.basep)
-        {
-            erts_free(allocation_type, basep);
-        }
-    }
 }

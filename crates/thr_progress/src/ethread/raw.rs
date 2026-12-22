@@ -51,7 +51,7 @@ impl EthrMutex {
     }
 
     /// Try to acquire the mutex, returning `None` when it is busy.
-    #[inline]
+    #[inline(always)]
     pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
         // SAFETY: as for lock; failure leaves the mutex unowned by the caller.
         match unsafe { libc::pthread_mutex_trylock(self.pt_mtx.get()) } {
@@ -147,7 +147,7 @@ impl ErtsMtx {
     }
 
     /// `erts_mtx_trylock`: `None` is `EBUSY`.
-    #[inline]
+    #[inline(always)]
     pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
         self.ethr().try_lock()
     }

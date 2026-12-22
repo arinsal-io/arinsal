@@ -165,6 +165,7 @@ pub(crate) fn call_driver_outputv(outputv: OutputvFn, drv_data: DrvData, ev: &mu
 
 /// Invoke the control callback with the port locked.
 // Port of erts/emulator/beam/io.c (call_driver_control), OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn call_driver_control<'a>(
     port: Port,
     control: ControlFn,
@@ -252,14 +253,22 @@ impl ControlReply<'_> {
 }
 
 impl Drop for ControlReply<'_> {
+    // Inlined, so that a reply in `resp_buf` stays in registers.
+    #[inline(always)]
     fn drop(&mut self) {
         if self.is_allocated() {
-            if self.is_binary() {
-                binary::free_binary(self.resp_bufp.cast());
-            } else {
-                binary::free(self.resp_bufp.cast());
-            }
+            free_control_reply(self.resp_bufp, self.is_binary());
         }
+    }
+}
+
+/// `driver_free_binary(dbin)` or `driver_free(resp_bufp)` of write_port_control_result.
+#[inline(never)]
+fn free_control_reply(resp_bufp: *mut c_char, is_binary: bool) {
+    if is_binary {
+        binary::free_binary(resp_bufp.cast());
+    } else {
+        binary::free(resp_bufp.cast());
     }
 }
 

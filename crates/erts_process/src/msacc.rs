@@ -51,6 +51,7 @@ pub fn erts_msacc_set_state(state: MsaccState) {
 /// Save the current state until the returned guard is dropped; the caller sets the new
 /// state with `erts_msacc_set_state`.
 // Port of erts/emulator/beam/erl_msacc.h (ERTS_MSACC_PUSH_STATE / POP_STATE), OTP-29.1.1.
+#[inline(always)]
 pub fn erts_msacc_push_state() -> MsAccStateGuard {
     MsAccStateGuard(raw::push_state())
 }
@@ -74,6 +75,7 @@ impl MsAccStateGuard {
 }
 
 impl Drop for MsAccStateGuard {
+    #[inline(always)]
     fn drop(&mut self) {
         raw::restore_state(self.0.take());
     }

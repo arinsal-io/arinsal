@@ -456,7 +456,7 @@ pub(crate) extern "C" fn erts_internal_port_control_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
     let prt = crate::port::resolved_port_term(p.process(), port);
-    let retval = crate::port::port_control(p, port, op, data);
+    let retval = crate::port::port_control(p, prt, op, data);
     after_port_return(p, port, prt, retval, PortExiting::Exited)
 }
 

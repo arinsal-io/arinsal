@@ -200,6 +200,7 @@ pub(crate) struct PortLockGuard<'a> {
 }
 
 impl Drop for PortLockGuard<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         self.lock.lc_unlock();
@@ -226,6 +227,7 @@ impl PortMtx {
         }
     }
 
+    #[inline(always)]
     fn mtx(self: Pin<&Self>) -> Pin<&ErtsMtx> {
         // SAFETY: structural pinning; `mtx` is never moved out of a pinned PortMtx.
         unsafe { self.map_unchecked(|lock| &lock.mtx) }
@@ -238,11 +240,13 @@ impl PortMtx {
     }
 
     /// `erts_port_trylock`.
+    #[inline(always)]
     pub(crate) fn try_lock(self: Pin<&Self>) -> Option<PortLockGuard<'_>> {
         let guard = self.mtx().try_lock()?;
         Some(self.locked(guard))
     }
 
+    #[inline(always)]
     fn locked<'a>(self: Pin<&'a Self>, guard: EthrMutexGuard<'a>) -> PortLockGuard<'a> {
         #[cfg(debug_assertions)]
         crate::erl_lock_check::erts_lc_lock(self.lc.get());

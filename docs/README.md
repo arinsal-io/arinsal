@@ -26,5 +26,8 @@ Reference documentation for Arinsal, for users and contributors.
   - [Searching a binary for a short pattern](runtime/binary-search.md)
   - [Waking a process next to its waker](runtime/wake-affinity.md)
   - [Signals their sender acts on itself](runtime/direct-signals.md)
+  - [The input event of an idle port](runtime/port-input-slot.md)
+  - [Immediate port calls](runtime/immediate-port-calls.md)
+  - [Thread-specific pointers](runtime/thread-local-words.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

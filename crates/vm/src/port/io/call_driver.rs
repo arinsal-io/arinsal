@@ -111,10 +111,12 @@ impl Port {
 
     /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).
     /// The caller holds the port lock and owns the scratch result buffer. `None` is `badarg`.
+    #[inline(always)]
     pub(crate) fn control<'a>(
         &self,
         command: u32,
-        data: &crate::port::io::drv_sig::ControlData<'_>,
+        bufp: *mut c_char,
+        size: usize,
         caller: Term,
         resp_buf: &'a mut [MaybeUninit<u8>; ERL_ONHEAP_BINARY_LIMIT],
     ) -> Option<ControlReply<'a>> {
@@ -122,8 +124,7 @@ impl Port {
         let control = self.f_driver().control?;
         msacc.set_state_cached(MsaccState::Port);
         self.set_caller(caller);
-        let reply =
-            raw::call_driver_control(*self, control, command, data.basep(), data.size(), resp_buf);
+        let reply = raw::call_driver_control(*self, control, command, bufp, size, resp_buf);
         self.clear_caller();
         drop(msacc);
         reply

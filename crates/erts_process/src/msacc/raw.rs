@@ -216,10 +216,17 @@ pub(super) fn set_current_state(state: MsaccState) {
     }
 }
 
+#[inline(always)]
 pub(super) fn push_state() -> Option<CachedMsAccState> {
+    // `if (erts_msacc_enabled)` in the caller, as the ERTS_MSACC_* macros.
     if !enabled() {
         return None;
     }
+    push_state_enabled()
+}
+
+#[inline(never)]
+fn push_state_enabled() -> Option<CachedMsAccState> {
     let msacc = tsd();
     if msacc.is_null() {
         return None;
@@ -248,12 +255,14 @@ pub(super) struct CachedMsAccState {
     previous: MsaccState,
 }
 
+#[inline(always)]
 pub(super) fn set_cached_state(cached: Option<&CachedMsAccState>, state: MsaccState) {
     if let Some(cached) = cached {
         switch_state(cached.msacc, state);
     }
 }
 
+#[inline(always)]
 pub(super) fn restore_state(cached: Option<CachedMsAccState>) {
     if let Some(cached) = cached {
         switch_state(cached.msacc, cached.previous);

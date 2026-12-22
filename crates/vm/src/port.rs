@@ -451,9 +451,15 @@ pub(crate) fn port_set_data(p: &mut crate::CP<'_>, port: Term, data: Term) -> Te
 
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3), OTP-29.1.1.
 // Non-inet ports still return the atom `badarg`. `tcp_inet` returns a byte list.
-pub(crate) fn port_control(p: &mut crate::CP<'_>, port: Term, op: Term, data: Term) -> Term {
+#[inline(always)]
+pub(crate) fn port_control(
+    p: &mut crate::CP<'_>,
+    port: Option<Term>,
+    op: Term,
+    data: Term,
+) -> Term {
     let caller = p.process().self_pid().expect("a port caller has a pid");
-    let Some(id) = port_id(p.process(), port) else {
+    let Some(id) = port else {
         return Term::atom(arinsal_term::atoms::BADARG);
     };
     crate::port::port_tab_lookup_raw(id, |handle| driver_control(p, caller, &handle, op, data))
@@ -478,6 +484,7 @@ pub(crate) const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
 
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3) and
 // io.c:4268 (erts_port_control) for a loaded driver.
+#[inline(always)]
 fn driver_control(
     p: &mut crate::CP<'_>,
     caller: Pid,
@@ -506,11 +513,15 @@ fn port_command_yield(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     )
 }
 
+/// `erts_internal:port_command/3`: one function with the frame of the BIF, as in erts, since the
+/// system call of a send makes each frame above it cost a mispredicted return.
+// Port of erts/emulator/beam/erl_bif_port.c:168 (erts_internal_port_command_3), OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: &[Term]) -> Term {
-    // Port of erts/emulator/beam/erl_bif_port.c:168 (erts_internal_port_command_3), OTP-29.1.1.
+    use crate::natives::erl_bif_port::{PortExiting, after_port_return};
     let mut nosuspend = false;
     let mut force = false;
-    if args.len() == 3 {
+    if args[2] != Term::NIL {
         // `BIF_RET(am_badopt)` before lookup: no HANDLE_SIGNALS tail.
         let Some(options) = list(args[2]) else {
             return Term::atom(arinsal_term::atoms::BADOPT);
@@ -526,41 +537,18 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
         }
     }
     let prt = resolved_port_term(p.process(), port);
-    let Some(id) = port_id(p.process(), port) else {
-        return crate::natives::erl_bif_port::after_port_return(
-            p,
-            port,
-            prt,
-            Term::atom(arinsal_term::atoms::BADARG),
-            crate::natives::erl_bif_port::PortExiting::Error,
-        );
-    };
-    crate::port::port_tab_with_lookup(id, |handle| {
-        let Some(handle) = handle else {
-            return crate::natives::erl_bif_port::after_port_return(
-                p,
-                port,
-                prt,
-                Term::atom(arinsal_term::atoms::BADARG),
-                crate::natives::erl_bif_port::PortExiting::Error,
-            );
-        };
-        if force {
-            // tcp_inet sets ERL_DRV_FLAG_SOFT_BUSY (inet_drv.c driver flags).
-            // spawn/fd drivers do not, so `force` is `notsup` there.
-            let soft_busy = handle.driver().flags() & ERL_DRV_FLAG_SOFT_BUSY != 0;
-            if !soft_busy {
-                return crate::natives::erl_bif_port::after_port_return(
-                    p,
-                    port,
-                    prt,
-                    Term::atom(arinsal_term::atoms::NOTSUP),
-                    crate::natives::erl_bif_port::PortExiting::Error,
-                );
-            }
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    let handle = prt
+        .filter(|id| id.is_port())
+        .and_then(port_tab_lookup_in_interval);
+    let retval = match handle {
+        None => Term::atom(arinsal_term::atoms::BADARG),
+        // tcp_inet sets ERL_DRV_FLAG_SOFT_BUSY (inet_drv.c driver flags).
+        // spawn/fd drivers do not, so `force` is `notsup` there.
+        Some(handle) if force && handle.driver().flags() & ERL_DRV_FLAG_SOFT_BUSY == 0 => {
+            Term::atom(arinsal_term::atoms::NOTSUP)
         }
-        let retval = {
-            // Port of erts/emulator/beam/erl_bif_port.c:168 (erts_internal_port_command_3).
+        Some(handle) => {
             let flags = drv_sig::OutputFlags {
                 bang: false,
                 nosuspend,
@@ -590,15 +578,9 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
                     }
                 }
             }
-        };
-        crate::natives::erl_bif_port::after_port_return(
-            p,
-            port,
-            prt,
-            retval,
-            crate::natives::erl_bif_port::PortExiting::Error,
-        )
-    })
+        }
+    };
+    after_port_return(p, port, prt, retval, PortExiting::Error)
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:233 (erts_internal_port_close_1), OTP-29.1.1.

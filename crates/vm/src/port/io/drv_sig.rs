@@ -23,7 +23,7 @@ use std::cell::Cell;
 mod control;
 mod exit;
 mod output;
-pub(crate) use control::{ControlData, control};
+pub(crate) use control::control;
 pub(in crate::port) use control::{call, info};
 pub(in crate::port) use exit::{bad_port_signal, unlink, unlink_ack};
 pub(crate) use exit::{connect, demonitor, exit, exit_for_process_termination, link, monitor};
@@ -111,7 +111,7 @@ pub(crate) enum ProcSigPayload {
     },
     Control {
         command: u32,
-        data: Cell<Option<control::ControlData<'static>>>,
+        data: Cell<Option<control::ScheduledControl>>,
     },
     Call {
         command: u32,

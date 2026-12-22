@@ -12,6 +12,7 @@ mod inet_driver_vm_isolation;
 mod inet_full;
 mod inet_output;
 mod inet_poll;
+mod inet_port_exec;
 mod inet_port_tasks;
 mod inet_recv_binary;
 mod inet_refc_send;

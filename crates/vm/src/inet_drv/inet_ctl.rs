@@ -17,6 +17,9 @@ const REQ_GETPADDRS: i64 = 30;
 
 /// The requests common to every inet driver; `tcp_inet_ctl` and `packet_inet_ctl` fall
 /// through to it.
+///
+/// Requests with address or interface buffers stay out of line: their 8 KB would be part of
+/// this frame, and every `setopts` and `getstat` would touch its pages.
 // Port of erts/emulator/drivers/common/inet_drv.c:10981 (inet_ctl), OTP-29.1.1.
 pub(crate) fn inet_ctl(
     port: Port,
@@ -139,6 +142,7 @@ pub(crate) fn inet_ctl(
 
 /// `INET_REQ_PEER`: the fake peer address when set, else `sock_peer`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11272 (inet_ctl INET_REQ_PEER), OTP-29.1.1.
+#[inline(never)]
 fn inet_peer(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if desc.state & INET_F_ACTIVE == 0 {
         return ctl_error(libc::ENOTCONN, rbuf, rsize);
@@ -158,6 +162,7 @@ fn inet_peer(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isi
 
 /// `INET_REQ_NAME`: the fake local address when set, else `sock_name`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11360 (inet_ctl INET_REQ_NAME), OTP-29.1.1.
+#[inline(never)]
 fn inet_name(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     let mut name = InetAddress::zeroed();
     let (ptr, sz) = if !desc.name_ptr.is_null() {
@@ -191,6 +196,7 @@ fn inet_address_reply(
 /// (`Ok(None)`), else `inet_set_faddress` gives it with its length.
 // Port of erts/emulator/drivers/common/inet_drv.c:11301 (INET_REQ_SETPEER) and :11386
 // (INET_REQ_SETNAME), OTP-29.1.1.
+#[inline(never)]
 fn inet_set_fake_address(
     family: i32,
     buf: &[u8],
@@ -209,6 +215,7 @@ fn inet_set_fake_address(
 
 /// `INET_REQ_BIND`: bind, then the bound port (looked up with `sock_name` for port 0).
 // Port of erts/emulator/drivers/common/inet_drv.c:11409 (inet_ctl INET_REQ_BIND), OTP-29.1.1.
+#[inline(never)]
 fn inet_bind(desc: &mut InetDescriptor, buf: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if buf.len() < 2 {
         return ctl_error(libc::EINVAL, rbuf, rsize);
@@ -259,6 +266,7 @@ fn inet_address_port(addr: &InetAddress) -> i32 {
 /// `INET_IGNORE_*` which events were wanted meanwhile.
 // Port of erts/emulator/drivers/common/inet_drv.c:11456 (inet_ctl INET_REQ_IGNOREFD),
 // OTP-29.1.1.
+#[inline(never)]
 fn inet_ignorefd(
     port: Port,
     desc: &mut InetDescriptor,
@@ -327,6 +335,7 @@ fn ifreq_head(buf: &[u8]) -> Option<(raw::IfReq, &[u8])> {
 /// `INET_REQ_IFGET`: the requested options of one interface, each read with an ioctl on
 /// the port's socket; one that fails is left out.
 // Port of erts/emulator/drivers/common/inet_drv.c:5821 (inet_ctl_ifget), OTP-29.1.1.
+#[inline(never)]
 fn inet_ctl_ifget(
     desc: &InetDescriptor,
     buf: &[u8],
@@ -530,6 +539,7 @@ fn getifaddrs_buf_ensure(buf: &mut *mut c_char, size: &mut usize, need: usize) {
 /// IPv4/IPv6 addresses or its link address, then `\0`.
 // Port of erts/emulator/drivers/common/inet_drv.c:6611 (inet_ctl_getifaddrs,
 // HAVE_GETIFADDRS), OTP-29.1.1.
+#[inline(never)]
 fn inet_ctl_getifaddrs(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     let ifa = match call_getifaddrs(desc) {
         Ok(ifa) => ifa,
@@ -691,6 +701,7 @@ fn buf_to_sockaddr<'a>(ptr: &'a [u8], addr: &mut [u8]) -> Option<&'a [u8]> {
 /// `INET_REQ_IFSET`: set the given options of one interface with ioctls on the port's
 /// socket; their results are ignored, a malformed option is einval.
 // Port of erts/emulator/drivers/common/inet_drv.c:6017 (inet_ctl_ifset), OTP-29.1.1.
+#[inline(never)]
 fn inet_ctl_ifset(
     desc: &InetDescriptor,
     buf: &[u8],
@@ -818,6 +829,7 @@ fn inet_subscribe(
 /// `INET_REQ_GETHOSTNAME`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11219 (inet_ctl INET_REQ_GETHOSTNAME),
 // OTP-29.1.1.
+#[inline(never)]
 fn inet_gethostname(buf: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if !buf.is_empty() {
         return ctl_error(libc::EINVAL, rbuf, rsize);
@@ -2158,6 +2170,7 @@ fn reply_inet_addrs(
 /// `sock_peer`, one address.
 // Port of erts/emulator/drivers/common/inet_drv.c:11324 (INET_REQ_GETLADDRS) and :11236
 // (INET_REQ_GETPADDRS), OTP-29.1.1.
+#[inline(never)]
 fn inet_getaddrs(
     desc: &InetDescriptor,
     buf: &[u8],

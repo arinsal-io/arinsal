@@ -1131,96 +1131,76 @@ pub fn erts_iolist_size(mut obj: Term) -> Option<usize> {
     }
 }
 
-/// Port of erts/emulator/beam/erl_iolist.c (`erts_iolist_to_buf`), OTP-29.1.1.
+/// Copy the byte-sized bitstring `obj` to `buf`, which has `rem` bytes. Out of line, so that
+/// only the byte loop is in the frame of [`erts_iolist_to_buf_raw`].
+///
+/// # Safety
+/// As for [`erts_iolist_to_buf_raw`]; `obj` is a bitstring.
+// Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy_bitstring), OTP-29.1.1.
+#[inline(never)]
+unsafe fn iolist_copy_bitstring(obj: Term, buf: *mut u8, rem: usize) -> IolistToBuf {
+    let pinned = erts_pin_bitstring(obj);
+    if pinned.size & 7 != 0 {
+        return IolistToBuf::TypeError;
+    }
+    let nbytes = pinned.size >> 3;
+    if nbytes > rem {
+        return IolistToBuf::Overflow;
+    }
+    // SAFETY: `buf` has `rem >= nbytes` writable bytes, disjoint from the payload.
+    unsafe { copy_pinned_bytes(buf, pinned) };
+    IolistToBuf::Ok(nbytes)
+}
+
+/// Port of erts/emulator/beam/erl_iolist.c (`erts_iolist_to_buf`, `generic_iolist_copy`),
+/// OTP-29.1.1.
 ///
 /// # Safety
 /// `buf` must point to `limit` writable bytes (which may be uninitialized) disjoint from any
 /// binary payload referenced by `obj`, and `obj` must live on an unmoved heap for the call.
-pub unsafe fn erts_iolist_to_buf_raw(mut obj: Term, mut buf: *mut u8, limit: usize) -> IolistToBuf {
-    let mut rem = limit;
-    if obj.classify() == TermKind::Bitstring {
-        let pinned = erts_pin_bitstring(obj);
-        if pinned.size & 7 != 0 {
-            return IolistToBuf::TypeError;
-        }
-        let nbytes = pinned.size >> 3;
-        if nbytes > rem {
-            return IolistToBuf::Overflow;
-        }
-        // SAFETY: `buf` has at least `nbytes` writable bytes.
-        unsafe { copy_pinned_bytes(buf, pinned) };
-        return IolistToBuf::Ok(nbytes);
-    }
-
+pub unsafe fn erts_iolist_to_buf_raw(mut obj: Term, buf: *mut u8, limit: usize) -> IolistToBuf {
+    let mut len = 0;
     let mut estack = EStack::<16>::new();
-    let copy_bin = |term: Term, buf: &mut *mut u8, rem: &mut usize| -> Option<IolistToBuf> {
-        let pinned = erts_pin_bitstring(term);
-        if pinned.size & 7 != 0 {
-            return Some(IolistToBuf::TypeError);
-        }
-        let nbytes = pinned.size >> 3;
-        if nbytes > *rem {
-            return Some(IolistToBuf::Overflow);
-        }
-        if nbytes > 0 {
-            // SAFETY: `*buf` has at least `nbytes` writable bytes.
-            unsafe { copy_pinned_bytes(*buf, pinned) };
-            *buf = buf.wrapping_add(nbytes);
-            *rem -= nbytes;
-        }
-        None
+    let copy_bitstring = |obj, len| {
+        // SAFETY: `len <= limit`, and the caller vouches for the buffer and the term.
+        unsafe { iolist_copy_bitstring(obj, buf.add(len), limit - len) }
     };
-
     loop {
-        if let Ok(mut cons) = Cons::try_from(obj) {
-            loop {
-                let (head, tail) = cons.pair();
-                if let Some(byte) = head.as_small() {
-                    if !(0..=255).contains(&byte) {
-                        return IolistToBuf::TypeError;
-                    }
-                    if rem == 0 {
-                        return IolistToBuf::Overflow;
-                    }
-                    // SAFETY: `rem > 0` guarantees `*buf` is inside the caller's buffer.
-                    unsafe { *buf = byte as u8 };
-                    buf = buf.wrapping_add(1);
-                    rem -= 1;
-                } else if head.classify() == TermKind::Bitstring {
-                    if let Some(err) = copy_bin(head, &mut buf, &mut rem) {
-                        return err;
-                    }
-                } else if let Ok(head_cons) = Cons::try_from(head) {
-                    estack.push(tail);
-                    cons = head_cons;
-                    continue;
-                } else if head != Term::NIL {
-                    return IolistToBuf::TypeError;
+        // L_start
+        while let Ok(cons) = Cons::try_from(obj) {
+            let (head, tail) = cons.pair();
+            obj = tail;
+            if arinsal_term::raw::is_byte(head) {
+                if len == limit {
+                    return IolistToBuf::Overflow;
                 }
-
-                if let Ok(tail_cons) = Cons::try_from(tail) {
-                    cons = tail_cons;
-                    continue;
-                } else if tail.classify() == TermKind::Bitstring {
-                    if let Some(err) = copy_bin(tail, &mut buf, &mut rem) {
-                        return err;
-                    }
-                } else if tail != Term::NIL {
-                    return IolistToBuf::TypeError;
+                // SAFETY: `len < limit` keeps the byte inside the caller's buffer.
+                unsafe { *buf.add(len) = (head.tagged_word() >> 4) as u8 };
+                len += 1;
+            } else if head.is_list() {
+                estack.push(tail);
+                obj = head;
+            } else if head.is_bitstring() {
+                match copy_bitstring(head, len) {
+                    IolistToBuf::Ok(nbytes) => len += nbytes,
+                    error => return error,
                 }
-                break;
+            } else if head != Term::NIL {
+                return IolistToBuf::TypeError;
             }
-        } else if obj.classify() == TermKind::Bitstring {
-            if let Some(err) = copy_bin(obj, &mut buf, &mut rem) {
-                return err;
-            }
-        } else if obj != Term::NIL {
-            return IolistToBuf::TypeError;
         }
-
+        if obj != Term::NIL {
+            if !obj.is_bitstring() {
+                return IolistToBuf::TypeError;
+            }
+            match copy_bitstring(obj, len) {
+                IolistToBuf::Ok(nbytes) => len += nbytes,
+                error => return error,
+            }
+        }
         match estack.pop() {
             Some(next) => obj = next,
-            None => return IolistToBuf::Ok(limit - rem),
+            None => return IolistToBuf::Ok(len),
         }
     }
 }

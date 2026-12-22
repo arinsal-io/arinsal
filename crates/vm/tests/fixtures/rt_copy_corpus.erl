@@ -368,7 +368,11 @@ special(self_send, Mode) ->
     T = graph(hamt),
     B = graph(refc_bin),
     Before = sample(before, self()),
-    Reds = send_reds(self(), {self_payload, T, B}),
+    %% Without the look at the queue that process_info takes after a message to itself, which
+    %% is cheaper in Arinsal (docs/runtime/direct-signals.md).
+    Look = send_reds(self(), look),
+    receive look -> ok end,
+    Reds = send_reds(self(), {self_payload, T, B}) - Look,
     Queued = sample(queued, self()),
     R = receive {self_payload, X, Y} -> {X =:= graph(hamt), erts_debug:same(X, T),
                                          Y =:= graph(refc_bin), erts_debug:same(Y, B)} end,

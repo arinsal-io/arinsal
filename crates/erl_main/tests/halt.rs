@@ -56,9 +56,11 @@ memory_in_transit() ->
     P = spawn(fun() -> receive go -> ok end end),
     true = erlang:suspend_process(P),
     ok = file:write_file(os:getenv("ERL_CRASH_DUMP") ++ ".pid", pid_to_list(P)),
-    %% With one scheduler, P cannot handle the monitor signal and the messages before the
-    %% dump: they stay in its outer queue.
+    %% With one scheduler, P cannot handle the signals and the messages before the dump: they
+    %% stay in its outer queue. Behind the exit signal the monitor has to queue, too
+    %% (docs/runtime/direct-signals.md).
     erlang:yield(),
+    true = exit(P, normal),
     _ = erlang:monitor(process, P),
     [P ! Msg || _ <- lists:seq(1, 200)],
     erlang:halt("transit").
@@ -458,7 +460,7 @@ fn dumped_proc(dump: &std::path::Path) -> Vec<String> {
 }
 
 /// break.c print_process_info prints `erts_process_memory(p, !0)`: a crash dump counts the
-/// monitor signal and the messages still in transit to a process (erts_proc_sig_fetch, then
+/// exit and monitor signals and the messages still in transit to a process (erts_proc_sig_fetch, then
 /// erts_proc_sig_signal_size over ERTS_FOREACH_SIG_PRIVQS), to the byte as OTP 29, plus the
 /// process structure's words for in-place map updates (docs/runtime/maps-in-place-update.md).
 #[test]
