@@ -23,8 +23,6 @@ pub use arinsal_term::erl_process_lock::{
 };
 pub(crate) const ERTS_PROC_LOCKS_ALL_MINOR: ErtsProcLocks =
     ERTS_PROC_LOCKS_ALL & !ERTS_PROC_LOCK_MAIN;
-pub(crate) const ERTS_PROC_LOCKS_SCHEDULE_OUT: ErtsProcLocks =
-    ERTS_PROC_LOCK_STATUS | ERTS_PROC_LOCK_TRACE;
 
 /// `ERTS_P2P_FLG_TRY_LOCK`: return `ERTS_PROC_LOCK_BUSY` on lock contention.
 pub const ERTS_P2P_FLG_TRY_LOCK: u32 = 1 << 1;

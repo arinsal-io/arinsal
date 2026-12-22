@@ -332,8 +332,10 @@ fn ethr_free_ts_event__(tsep: &'static EthrTsEvent) {
 pub fn ethr_lookup_ts_event__(busy_dup: bool) -> &'static EthrTsEvent {
     match raw::ethr_get_tse__() {
         Some(tsep) if !(busy_dup && tsep.iflgs.load(Relaxed) & ETHR_TS_EV_BUSY != 0) => tsep,
-        Some(tsep) => ethr_make_ts_event__(Some(tsep), false),
-        None => ethr_make_ts_event__(None, false),
+        tsep => {
+            std::hint::cold_path();
+            ethr_make_ts_event__(tsep, false)
+        }
     }
 }
 
@@ -364,6 +366,7 @@ pub fn ethr_unpeek_ts_event(tsep: &'static EthrTsEvent) {
     let iflgs = tsep.iflgs_clear(ETHR_TS_EV_PEEK);
     debug_assert_ne!(iflgs & ETHR_TS_EV_PEEK, 0);
     if iflgs & (ETHR_TS_EV_TMP | ETHR_TS_EV_BUSY) == ETHR_TS_EV_TMP {
+        std::hint::cold_path();
         ethr_free_ts_event__(tsep);
     }
 }

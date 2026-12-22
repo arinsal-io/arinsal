@@ -587,6 +587,7 @@ impl ThreadSpecificAllocators {
             && matches!(result, Err(AllocError::NoSpace | AllocError::Overflow))
             && drain_delayed(&mut allctr)
         {
+            std::hint::cold_path();
             result = do_erts_alcu_alloc(&mut allctr, allocation_type, fix_ix, size);
         }
         let ptr = result?;
@@ -1202,6 +1203,7 @@ fn do_erts_alcu_alloc(
     size: usize,
 ) -> Result<*mut u64, AllocError> {
     if size > SBC_BLK_SZ_MASK {
+        std::hint::cold_path();
         return Err(AllocError::Overflow);
     }
     allctr.inc_alloc_calls();

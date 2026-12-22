@@ -289,6 +289,7 @@ impl ImmCall<'_> {
 fn trace_imm_drv_call_proc(c_p: &crate::CP<'_>, what: arinsal_term::Atom, active: bool) {
     crate::trace::trace_virtual_sched(c_p, what);
     if crate::natives::misc::profile_runnable_procs() && crate::natives::misc::profile_exclusive() {
+        std::hint::cold_path();
         c_p.process().profile_runnable_proc(active);
     }
 }
@@ -868,13 +869,16 @@ impl Port {
         if pre_chk_sched_flags {
             let flags = self.f_sched_flags().load(Ordering::Relaxed) | self.exec_imm_flag();
             if flags & invalid != 0 {
+                std::hint::cold_path();
                 return Err(ImmFail::InvalidSchedFlags(flags));
             }
         }
         let Some(guard) = self.lock().try_lock() else {
+            std::hint::cold_path();
             return Err(ImmFail::BusyLock);
         };
         if !self.valid_state(invalid_state) {
+            std::hint::cold_path();
             return Err(ImmFail::InvalidPort);
         }
         let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
@@ -882,6 +886,7 @@ impl Port {
         // Tasks and executors that show up after this read wait for the port lock.
         let act = self.sched_flags_acq();
         if act & invalid != 0 {
+            std::hint::cold_path();
             return Err(ImmFail::InvalidSchedFlags(act));
         }
         self.f_exec_imm().store(true, Ordering::Relaxed);
@@ -908,6 +913,7 @@ impl Port {
             *reds = CONTEXT_REDS - reds_left_in;
         });
         if prof_runnable_ports && act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
+            std::hint::cold_path();
             crate::port::io::profile_runnable_port(self, true);
         }
         crate::port::io::trace_sched_port(self, true, Some(where_));
@@ -1253,6 +1259,7 @@ fn fetch_in_queue(port: Port, local: &mut PortTaskLocal) -> Option<TaskPtr> {
 fn select_task_for_exec(port: Port, processing_busy_q: &mut bool) -> Option<TaskPtr> {
     let mut flags = port.sched_flags_acq();
     if flags & PTS_FLG_CHK_UNSET_BUSY_PORT_Q != 0 {
+        std::hint::cold_path();
         flags = port.check_unset_busy_port_q(flags);
     }
     port.locked_taskq_local(port.lock().is_locked(), |local| {

@@ -86,6 +86,7 @@ pub(crate) fn deliver_term_check_port(
     let prt = crate::port::port_tab_lookup_in_interval(port_id).ok_or(-1)?;
     let state = prt.f_state().load(Ordering::Relaxed);
     if state & (SFLGS_INVALID_DRIVER_LOOKUP | SFLG_CLOSING) != 0 {
+        std::hint::cold_path();
         return Err(if state & SFLGS_INVALID_DRIVER_LOOKUP != 0 {
             -1
         } else {
@@ -208,6 +209,7 @@ fn driver_deliver_message(
             && trace_send
             && crate::trace::is_port_tracer_ref_enabled_send(&prt)
         {
+            std::hint::cold_path();
             // A temporary heap for the message that send tracing reports.
             let atype = arinsal_alloc::typed::ErtsAlcType::DRIVER;
             let mut block = arinsal_alloc::typed::AllocBlock::new(atype, need);
@@ -239,6 +241,7 @@ fn driver_deliver_message(
         && let Some(to) = to
         && trace_send
     {
+        std::hint::cold_path();
         super::trace_port_send(prt, to, mess, true);
     }
     crate::erts_queue_message(receiver, rp_locks, mp, mess, from, None);
@@ -253,6 +256,7 @@ fn immediate_inet_receiver(
 ) -> Option<crate::ProcPtr> {
     let (esdp, port, to) = (esdp?, port?, to?);
     if esdp.current_port.get() != port.as_ptr().cast_const() {
+        std::hint::cold_path();
         return None;
     }
     let receiver = esdp.current_process()?;

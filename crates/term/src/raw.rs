@@ -3417,6 +3417,7 @@ pub unsafe fn compare_monitor_ref_keys(left: Term, right: Term) -> std::cmp::Ord
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
         (true, true) => {
+            std::hint::cold_path();
             let left_node = external_thing_node(left_term);
             let right_node = external_thing_node(right_term);
             if !std::ptr::eq(left_node, right_node) {

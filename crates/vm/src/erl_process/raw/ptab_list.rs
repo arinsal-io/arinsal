@@ -25,12 +25,25 @@ pub(crate) fn proc_tab_with_slot_range_inner(
     let tab = ptab.r.o.tab();
     let limit = limit.min(ptab.r.o.max());
     let max = max.unwrap_or(usize::MAX);
-    let mut pix = first.min(limit);
+    let first = first.min(limit);
+    let mut slots = &tab[first as usize..limit as usize];
     let mut visited = 0;
-    for slot in &tab[pix as usize..limit as usize] {
-        if visited >= max {
-            break;
+    while visited < max {
+        // Most slots are empty: a cache line of them is passed with one branch. An empty slot
+        // has nothing to acquire.
+        if let Some((line, rest)) = slots.split_first_chunk::<8>() {
+            let any = line
+                .iter()
+                .fold(0, |any, slot| any | slot.load(Ordering::Relaxed).addr());
+            if any == 0 {
+                slots = rest;
+                continue;
+            }
         }
+        let Some((slot, rest)) = slots.split_first() else {
+            break;
+        };
+        slots = rest;
         let raw = slot.load(Ordering::Acquire);
         // `el != invalid_element` of ptab_list_bif_engine / erts_ptab_processes_next.
         if !raw.is_null() && raw != invalid {
@@ -40,8 +53,8 @@ pub(crate) fn proc_tab_with_slot_range_inner(
             unsafe { crate::ProcRef::with_borrowed(raw.cast(), &mut *f) };
             visited += 1;
         }
-        pix += 1;
     }
+    let pix = limit - slots.len() as u32;
     drop(delay);
     pix
 }

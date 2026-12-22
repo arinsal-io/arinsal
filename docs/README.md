@@ -35,7 +35,10 @@ Reference documentation for Arinsal, for users and contributors.
   - [Timers of `receive ... after`](runtime/receive-timers.md)
   - [Thread progress on demand](runtime/thread-progress.md)
   - [Giving memory back in batches](runtime/batched-aux-work.md)
+  - [Periodic duties of a scheduler](runtime/scheduler-duties.md)
+  - [Receiving and switching with fewer process locks](runtime/process-locks.md)
   - [Copying a message in one pass](runtime/one-pass-message-copy.md)
   - [Freed blocks kept for the next allocation](runtime/block-cache.md)
+  - [Rare branches out of the way](runtime/cold-paths.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

@@ -43,6 +43,7 @@ mod process_hop_differential;
 mod process_info_halloc_differential;
 mod process_info_self_light;
 mod process_link_info_differential;
+mod process_locks_differential;
 mod process_max_heap_differential;
 mod process_receive_timeout_differential;
 mod process_send_request_differential;

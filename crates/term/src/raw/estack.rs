@@ -829,6 +829,7 @@ impl<T, const N: usize> Drop for WStack<T, N> {
     fn drop(&mut self) {
         self.truncate(0);
         if let Some(start) = self.grown {
+            std::hint::cold_path();
             erts_free(self.alloc_type, start.cast());
         }
     }

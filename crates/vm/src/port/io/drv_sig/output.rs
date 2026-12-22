@@ -181,6 +181,7 @@ pub(crate) fn output(
     }
     let sched_flags = drv.sched_flags();
     if sched_flags & (busy_flgs | PTS_FLG_EXIT) != 0 {
+        std::hint::cold_path();
         return if sched_flags & PTS_FLG_EXIT != 0 {
             PortOp::Dropped
         } else {
@@ -212,6 +213,7 @@ pub(crate) fn output(
             let mut small = SmallWriteVec::new();
             let tcp = std::ptr::eq(driver.entry(), &crate::inet_drv::TCP_INET_DRIVER_ENTRY);
             let Some(mut buf) = OutputvBuf::build(data, &mut small, tcp) else {
+                std::hint::cold_path();
                 return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
             };
             match drv.try_imm_call(

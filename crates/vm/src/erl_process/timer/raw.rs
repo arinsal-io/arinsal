@@ -1328,9 +1328,11 @@ impl TimerPtr {
         self.tw_timer().deadline.store(deadline, Ordering::Relaxed);
     }
 
-    /// The wheel position a wheel timer is linked at.
+    /// The wheel position a wheel timer is linked at, also of another scheduler's timer.
     pub(super) fn tw_pos(self) -> u64 {
-        self.tw().read_timeout() as u64
+        // SAFETY: the timer allocation stays live through the calling thread's progress
+        // interval; the position is an atomic word.
+        unsafe { TWheelTimer::read_timeout_at(self.tw_ptr()) as u64 }
     }
 }
 

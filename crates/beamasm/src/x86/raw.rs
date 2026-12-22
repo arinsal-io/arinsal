@@ -782,8 +782,6 @@ unsafe extern "C" {
     );
     /// `void beam_jit_wait_locked(Process *c_p, ErtsCodePtr cp)` (beam_jit_common.hpp).
     pub safe fn beam_jit_wait_locked(c_p: *mut crate::ProcessHeader, cp: arinsal_term::ErtsCodePtr);
-    /// `void beam_jit_take_receive_lock(Process *c_p)` (beam_jit_common.hpp).
-    pub safe fn beam_jit_take_receive_lock(c_p: *mut crate::ProcessHeader);
     /// `enum beam_jit_tmo_ret beam_jit_wait_timeout(Process *c_p, Eterm timeout_value,
     /// ErtsCodePtr next)` (beam_jit_common.hpp): `RET_next` 0, `RET_wait` 1, `RET_badarg` 2.
     pub safe fn beam_jit_wait_timeout(
@@ -793,8 +791,6 @@ unsafe extern "C" {
     ) -> i32;
     /// `void beam_jit_timeout(Process *c_p)` (beam_jit_common.hpp).
     pub safe fn beam_jit_timeout(c_p: *mut crate::ProcessHeader);
-    /// `void beam_jit_timeout_locked(Process *c_p)` (beam_jit_common.hpp).
-    pub safe fn beam_jit_timeout_locked(c_p: *mut crate::ProcessHeader);
     /// `void copy_out_registers(Process *c_p, Eterm *reg)` (beam_common.h): saves the
     /// `c_p->arity` live X registers into the process before it is scheduled out.
     pub safe fn copy_out_registers(c_p: *mut crate::ProcessHeader, reg: *mut u64);
@@ -834,10 +830,8 @@ const _: crate::common::beam_jit_common_hpp::ErtsMsgqSetSaveNextFn = erts_msgq_s
 const _: crate::common::beam_jit_common_hpp::BeamJitRemoveMessageFn = beam_jit_remove_message;
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitUnlockedFn = beam_jit_wait_unlocked;
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitLockedFn = beam_jit_wait_locked;
-const _: crate::common::beam_jit_common_hpp::BeamJitTakeReceiveLockFn = beam_jit_take_receive_lock;
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitTimeoutFn = beam_jit_wait_timeout;
 const _: crate::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
-const _: crate::common::beam_jit_common_hpp::BeamJitTimeoutLockedFn = beam_jit_timeout_locked;
 const _: crate::common::beam_jit_common_hpp::CopyOutRegistersFn = copy_out_registers;
 const _: crate::common::beam_jit_common_hpp::CopyInRegistersFn = copy_in_registers;
 const _: crate::common::beam_jit_common_hpp::ErtsPsdGetFn = erts_psd_get;

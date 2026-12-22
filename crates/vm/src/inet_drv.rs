@@ -551,6 +551,7 @@ fn tcp_inet_command(handle: Port, inner: &mut TcpDescriptor, caller: Option<Pid>
         return;
     };
     if !is_connected(&inner.inet) {
+        std::hint::cold_path();
         inet_reply_error(handle, &mut inner.inet, libc::ENOTCONN);
     } else if tcp_send(handle, inner, buf) == 0 {
         inet_reply_ok(handle, &mut inner.inet);
@@ -567,6 +568,7 @@ fn tcp_inet_commandv(
     ev: &mut ErlIOVec,
 ) {
     if !init_caller_iov(&mut inner.inet, caller, ev) {
+        std::hint::cold_path();
         handle.driver_failure_posix(libc::EINVAL);
         return;
     }
@@ -583,6 +585,7 @@ fn tcp_inet_commandv(
             inet_reply_error(handle, &mut inner.inet, libc::ENOTCONN);
         }
     } else if inner.tcp_add_flags & TCP_ADDF_PENDING_SHUTDOWN != 0 {
+        std::hint::cold_path();
         tcp_shutdown_error(handle, inner, libc::EPIPE);
     } else if tcp_sendv(handle, inner, ev) == 0 {
         inet_reply_ok(handle, &mut inner.inet);
@@ -3621,6 +3624,7 @@ fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
         } else {
             // inet_async_data: deq_async.
             let Some(op) = deq_async(&mut inner.inet) else {
+                std::hint::cold_path();
                 return -1;
             };
             DataWho::Async(op.caller, op.id)
@@ -3631,6 +3635,7 @@ fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
         let binary = len >= orig_size - (orig_size >> 2);
         let code = tcp_reply_data(handle, inner, who, len, binary);
         if code < 0 {
+            std::hint::cold_path();
             return code;
         }
         if binary {
@@ -3640,6 +3645,7 @@ fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
                 tcp_clear_input(inner);
             } else {
                 // Move the trail to the beginning of a new buffer.
+                std::hint::cold_path();
                 let Some(mut bin) = alloc_buffer(inner.i_bufsz as usize) else {
                     return -1;
                 };

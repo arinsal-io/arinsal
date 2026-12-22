@@ -14,10 +14,10 @@ use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::addr;
 pub use super::rt::{
-    beam_jit_decode_dist, beam_jit_remove_message, beam_jit_take_receive_lock, beam_jit_timeout,
-    beam_jit_timeout_locked, beam_jit_wait_locked, beam_jit_wait_timeout, beam_jit_wait_unlocked,
-    erts_msgq_recv_marker_bind, erts_msgq_recv_marker_clear, erts_msgq_recv_marker_insert,
-    erts_msgq_recv_marker_set_save, erts_msgq_set_save_next, erts_proc_sig_receive_helper,
+    beam_jit_decode_dist, beam_jit_remove_message, beam_jit_timeout, beam_jit_wait_locked,
+    beam_jit_wait_timeout, beam_jit_wait_unlocked, erts_msgq_recv_marker_bind,
+    erts_msgq_recv_marker_clear, erts_msgq_recv_marker_insert, erts_msgq_recv_marker_set_save,
+    erts_msgq_set_save_next, erts_proc_sig_receive_helper,
 };
 use crate::common::args::{ArgLabel, ArgRegister, ArgSource};
 
@@ -153,19 +153,19 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:303-313 (emit_wait_timeout_unlocked),
-    // OTP-29.1.1.
+    // OTP-29.1.1. Beyond erts (docs/runtime/process-locks.md): no lock is taken.
     pub fn emit_wait_timeout_unlocked(&mut self, src: ArgSource, dest: ArgLabel) {
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
-        self.asm
-            .runtime_call(addr(beam_jit_take_receive_lock as *const ()));
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.emit_wait_timeout_locked(src, dest)
+        self.emit_wait_timeout(src, dest, addr(beam_jit_wait_unlocked as *const ()))
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:315-345 (emit_wait_timeout_locked),
     // OTP-29.1.1.
     pub fn emit_wait_timeout_locked(&mut self, src: ArgSource, dest: ArgLabel) {
+        self.emit_wait_timeout(src, dest, addr(beam_jit_wait_locked as *const ()))
+    }
+
+    /// Both timed waits: `wait` is the runtime function that starts the wait.
+    fn emit_wait_timeout(&mut self, src: ArgSource, dest: ArgLabel, wait_fn: usize) {
         let wait = self.asm.new_label();
         let next = self.asm.new_label();
         self.mov_arg_to_reg(ARG2, src.into());
@@ -182,7 +182,7 @@ impl BeamModuleAssembler {
         let current = self.current_label().expect("wait_timeout outside a label");
         self.emit_raise_exception_label(current, None);
         self.asm.bind(wait);
-        self.emit_wait_locked(dest);
+        self.emit_wait(dest, wait_fn);
         self.asm.align_erlang_cp();
         self.asm.bind(next);
     }
@@ -190,11 +190,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:347-355 (emit_timeout_locked),
     // OTP-29.1.1.
     pub fn emit_timeout_locked(&mut self) {
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
-        self.asm
-            .runtime_call(addr(beam_jit_timeout_locked as *const ()));
-        self.asm.emit_leave_runtime(Update::NONE)
+        self.emit_timeout()
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:357-365 (emit_timeout), OTP-29.1.1.
@@ -506,13 +502,35 @@ mod tests {
                 m.emit_wait_timeout_locked(src.r#as(), dest)
             }))
         });
-        check("wait_timeout_unlocked_sf", 3, &|b| {
-            let src = b.iter().find_map(|l| source(l))?;
-            let dest = ArgLabel::new(1);
-            Some(Box::new(move |m| {
-                m.emit_wait_timeout_unlocked(src.r#as(), dest)
-            }))
-        });
+    }
+
+    /// The instruction erts begins with taking the receive lock is the locked one here, but for
+    /// the runtime function that starts the wait.
+    #[test]
+    fn a_timed_wait_without_a_receive_differs_in_one_call() {
+        let code = |emit: &dyn Fn(&mut BeamModuleAssembler)| {
+            let addresses = (0..GLOBAL_LABELS.len())
+                .map(|i| Some(0x7000_0000 + 64 * i))
+                .collect();
+            let mut m = BeamModuleAssembler::with_fragment_addresses(4096, addresses);
+            m.emit_label(ArgVal::label(4095));
+            emit(&mut m);
+            let calls: Vec<String> = m
+                .asm
+                .a
+                .relocations()
+                .iter()
+                .map(|relocation| format!("{relocation:?}"))
+                .collect();
+            (m.asm.a.bytes(Section::Code).to_vec(), calls)
+        };
+        let (dest, src) = (ArgLabel::new(1), ArgVal::immed(0x50f));
+        let unlocked = code(&|m| m.emit_wait_timeout_unlocked(src.r#as(), dest));
+        let locked = code(&|m| m.emit_wait_timeout_locked(src.r#as(), dest));
+        assert_eq!(unlocked.0, locked.0);
+        assert_eq!(unlocked.1.len(), locked.1.len());
+        let differing = std::iter::zip(&unlocked.1, &locked.1).filter(|(u, l)| u != l);
+        assert_eq!(differing.count(), 1);
     }
 
     #[test]

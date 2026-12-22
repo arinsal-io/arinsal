@@ -14,6 +14,7 @@ pub fn erts_psd_get<T>(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> Option<&T
     if psd.is_null() {
         return None;
     }
+    std::hint::cold_path();
     // SAFETY: the published PSD allocation lives until Process drop; the slot is only changed
     // under its owning process lock, and the shared borrow prevents a local writer.
     let data = unsafe { (*psd).data[ix].load(Ordering::Acquire) };
@@ -29,6 +30,7 @@ pub fn erts_psd_get_mut<T>(process_psd: &mut AtomicPtr<ErtsPSD>, ix: usize) -> O
     if psd.is_null() {
         return None;
     }
+    std::hint::cold_path();
     // SAFETY: the published PSD allocation lives until Process drop.
     let data = unsafe { (*psd).data[ix].load(Ordering::Acquire) };
     // SAFETY: the slot's owner provides a live T and the process borrow excludes other access.

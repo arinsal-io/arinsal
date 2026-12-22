@@ -1589,12 +1589,14 @@ impl CheckEventOutcome {
             send_select_msg(message);
         }
         if let Some(drv) = self.stop_drv {
+            std::hint::cold_path();
             call_driver_stop_select(&drv, fd);
             if let Some(handle) = drv.handle() {
                 crate::ddll::erts_ddll_dereference_driver(handle);
             }
         }
         if let Some(resource) = self.stop_nif {
+            std::hint::cold_path();
             resource.stop(fd, false);
             resource.release();
         }
@@ -1622,6 +1624,7 @@ pub(crate) fn dispatch_check_event(
                     && let Some(owner) = state.sel.owner(1)
                     && !schedule_ready(owner, fd, 1, &state.sel, in_scheduler)
                 {
+                    std::hint::cold_path();
                     report_stale_id(owner, WRITE);
                     let _ = deselect(state, fd, WRITE);
                 }
@@ -1630,6 +1633,7 @@ pub(crate) fn dispatch_check_event(
                     && let Some(owner) = state.sel.owner(0)
                     && !schedule_ready(owner, fd, 0, &state.sel, in_scheduler)
                 {
+                    std::hint::cold_path();
                     report_stale_id(owner, READ);
                     let _ = deselect(state, fd, READ);
                 }

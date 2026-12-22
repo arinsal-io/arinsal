@@ -117,19 +117,17 @@ impl BeamModuleAssembler {
         self.code.mark_unreachable();
     }
 
-    /// Waits with the queue unlocked, then returns to the scheduler.
+    /// Waits, then returns to the scheduler.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:271-282, OTP-29.1.1.
     pub fn emit_wait_unlocked(&mut self, dest: ArgLabel) {
         self.emit_wait(addr(rt::beam_jit_wait_unlocked as *const ()), dest);
         self.code.mark_unreachable();
     }
 
-    /// Waits with the queue lock held, then returns to the scheduler.
+    /// Waits after a receive that found nothing, then returns to the scheduler.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:284-298, OTP-29.1.1.
     pub fn emit_wait_locked(&mut self, dest: ArgLabel) {
         self.emit_wait(addr(rt::beam_jit_wait_locked as *const ()), dest);
-        // Must check stubs here because this branch is followed by a label when part of
-        // `wait_timeout_locked`.
         self.mark_unreachable_check_pending_stubs()
     }
 
@@ -143,20 +141,24 @@ impl BeamModuleAssembler {
         self.fragment_branch(self.ga(GlobalLabels::DoSchedule));
     }
 
-    /// Takes the receive lock, then uses the locked timeout wait path.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:300-310, OTP-29.1.1.
+    /// Waits for a message or timeout with no receive before it.
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:300-310, OTP-29.1.1. Beyond erts
+    // (docs/runtime/process-locks.md): no lock is taken.
     pub fn emit_wait_timeout_unlocked(&mut self, src: ArgSource, dest: ArgLabel) {
-        self.emit_receive_runtime_call(
-            addr(rt::beam_jit_take_receive_lock as *const ()),
-            0,
-            Update::NONE,
-        );
-        self.emit_wait_timeout_locked(src, dest);
+        let wait = addr(rt::beam_jit_wait_unlocked as *const ());
+        self.emit_wait_timeout(src, dest, wait);
     }
 
-    /// Waits for a message or timeout while holding the receive lock.
+    /// Waits for a message or timeout after a receive that found nothing.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:312-334, OTP-29.1.1.
     pub fn emit_wait_timeout_locked(&mut self, timeout: ArgSource, dest: ArgLabel) {
+        let wait = addr(rt::beam_jit_wait_locked as *const ());
+        self.emit_wait_timeout(timeout, dest, wait);
+    }
+
+    /// Both timed waits: `wait_helper` is the runtime function that starts the wait.
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:312-334, OTP-29.1.1.
+    fn emit_wait_timeout(&mut self, timeout: ArgSource, dest: ArgLabel, wait_helper: usize) {
         let wait = self.code.new_label();
         let next = self.code.new_label();
         self.mov_arg_to_reg(ARG2, timeout.into());
@@ -175,18 +177,16 @@ impl BeamModuleAssembler {
         self.code.adr(ARG2, instruction);
         self.fragment_branch(self.ga(GlobalLabels::RaiseExceptionNullExp));
         self.code.bind(wait);
-        self.emit_wait_locked(dest);
+        self.emit_wait(wait_helper, dest);
+        // Must check stubs here because this branch is followed by a label.
+        self.mark_unreachable_check_pending_stubs();
         self.code.bind(next);
     }
 
-    /// Clears a timeout while the receive lock is held.
+    /// Clears a receive timeout after a receive that found nothing.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:336-344, OTP-29.1.1.
     pub fn emit_timeout_locked(&mut self) {
-        self.emit_receive_runtime_call(
-            addr(rt::beam_jit_timeout_locked as *const ()),
-            0,
-            Update::NONE,
-        )
+        self.emit_timeout()
     }
 
     /// Clears a receive timeout.

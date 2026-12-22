@@ -78,6 +78,7 @@ pub(crate) fn port_tab_lookup_port<R>(
 // Port of erts/emulator/beam/erl_port.h (erts_port_lookup), OTP-29.1.1.
 pub(crate) fn port_tab_erts_port_lookup(id: Term, invalid_state: u32) -> Option<Port> {
     if !id.is_port() {
+        std::hint::cold_path();
         return None;
     }
     port_tab_lookup_in_interval(id).filter(|port| port.valid_state(invalid_state))

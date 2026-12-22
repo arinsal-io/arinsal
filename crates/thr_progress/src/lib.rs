@@ -1432,6 +1432,7 @@ impl UnmanagedDelay {
     // OTP-29.1.1.
     fn end(&mut self) {
         if let Some(DelayHandle::Unmanaged(umrefc_ix)) = self.handle.take() {
+            std::hint::cold_path();
             erts_thr_progress_unmanaged_continue__(umrefc_ix);
         }
     }

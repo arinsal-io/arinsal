@@ -183,6 +183,7 @@ pub(super) fn try_lock_receiver_heap<'p>(
     plp: &mut crate::ErtsProcLocks,
 ) -> Option<OnHeap<'p>> {
     if psp.intersects(psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) {
+        std::hint::cold_path();
         return None;
     }
     let main = if *plp & crate::ERTS_PROC_LOCK_MAIN != 0 {
@@ -234,7 +235,6 @@ pub(crate) fn deliver_immediate_inet(
     build: impl FnOnce(&mut HeapFactory) -> Option<Term>,
 ) -> Option<i32> {
     let main = receiver.try_lock_main()?;
-    let _msgq = receiver.try_lock_msgq()?;
     let state = receiver.proc_state().read_nob();
     if state.intersects(psflg::EXITING | psflg::OFF_HEAP_MSGQ | psflg::SIG_IN_Q | psflg::SIG_Q)
         || receiver.has_buffers()
@@ -265,8 +265,8 @@ pub(crate) fn deliver_immediate_inet(
     fields.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
     msg.set_from(from);
     drop(hp);
-    // SAFETY: MAIN covers the private queue and MSGQ prevents a sender from
-    // inserting an earlier signal while the node is linked.
+    // SAFETY: MAIN covers the private queue. A signal sent before this one has its in-queue bit
+    // in the state read above, so none is overtaken without MSGQ.
     unsafe {
         let queue = &mut (*c_p).heap.abi.sig_qs;
         queue.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK;

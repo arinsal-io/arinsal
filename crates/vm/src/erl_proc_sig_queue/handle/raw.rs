@@ -345,6 +345,15 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
     }
 }
 
+/// What a fetch does to the private queues `qs` whether or not a signal is queued.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h:1998 (erts_proc_sig_fetch), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_proc_sig_fetch_begin(qs: &mut arinsal_term::ErtsSignalPrivQueues) {
+    qs.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK;
+    // Messages their senders put in the private queue are fetched now, too.
+    *qs.unfetched.get_mut() = 0;
+}
+
 /// Move the outer signal queue into the private queues under MAIN and MSGQ.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:1998 (erts_proc_sig_fetch),
 // OTP-29.1.1.
@@ -356,12 +365,11 @@ pub(crate) unsafe fn erts_proc_sig_fetch(
     queue: &mut crate::ErtsSignalInQueue,
 ) {
     // SAFETY: the caller holds MAIN, which covers `c_p->sig_qs`.
-    let qs = unsafe { &mut (*c_p).heap.abi.sig_qs };
-    qs.flags &= !crate::receive::FS_NON_FETCH_CNT_MASK;
-    // Messages their senders put in the private queue are fetched now, too.
-    *qs.unfetched.get_mut() = 0;
+    erts_proc_sig_fetch_begin(unsafe { &mut (*c_p).heap.abi.sig_qs });
     let buffers = input.has_buffers();
-    if buffers || !queue.is_empty() {
+    // An in-queue bit without a signal (removed buffers may leave one) is cleared by the fetch,
+    // since a wait takes it for a queued signal (`clear_active_unless_queued`).
+    if buffers || !queue.is_empty() || input.proc_state().read_nob().intersects(psflg::SIG_IN_Q) {
         // SAFETY: the caller holds this process's MAIN and MSGQ throughout the fetch.
         unsafe { erts_proc_sig_fetch__(c_p, input, trace_flags, queue, buffers) };
     }

@@ -5,11 +5,11 @@
 //! scheduler and the time of the next I/O poll each time it picks a process. Each of these is
 //! due by the reductions executed or by what other threads ask for, not by the number of
 //! switches, so here they are seen to once per [`ERTS_SCHED_DUTY_REDUCTIONS`]. A pass that
-//! follows a sleep, or one that left work to continue, sees to them at once.
+//! follows a sleep, or one that left work to continue, sees to them at once, and so does each
+//! pass while an operation of this scheduler waits for thread progress.
 
-use super::{CONTEXT_REDS_SYS, ErtsSchedulerData};
+use super::CONTEXT_REDS_SYS;
 use std::cell::Cell;
-use std::sync::atomic::Ordering;
 
 /// System reductions (at least `CONTEXT_REDS_SYS / 10` per switch) between two rounds of
 /// duties: five of the shortest runs, or any longer run.
@@ -24,13 +24,16 @@ pub(crate) struct SchedDuties {
     function_calls: Cell<u32>,
     /// `rq->procs.context_switches` at the last round.
     switches: Cell<u64>,
+    /// The thread progress an operation scheduled here waits for, if one does.
+    awaited: Cell<Option<u64>>,
 }
 
 impl SchedDuties {
-    /// Whether the pass of `erts_schedule` that begins sees to the duties.
+    /// Whether the pass of `erts_schedule` that begins sees to the duties; `reductions` is
+    /// `esdp->reductions`.
     #[inline(always)]
-    pub(super) fn are_due(&self, esdp: &ErtsSchedulerData) -> bool {
-        esdp.reductions.load(Ordering::Relaxed) >= self.next.get()
+    pub(super) fn are_due(&self, reductions: u64) -> bool {
+        reductions >= self.next.get()
     }
 
     /// The next pass sees to them.
@@ -39,11 +42,31 @@ impl SchedDuties {
         self.next.set(0);
     }
 
-    /// They have been seen to, up to now.
+    /// An operation waits for thread progress `later`. Its effect can be observed, unlike that
+    /// of a cleanup, so the progress is reported at every pass until then, as in erts.
+    #[inline]
+    pub(super) fn await_progress(&self, later: u64) {
+        self.awaited.set(Some(later));
+        self.set_due();
+    }
+
+    /// Whether an operation still waits; `reached` tells it of a thread progress value.
     #[inline(always)]
-    pub(super) fn done(&self, esdp: &ErtsSchedulerData) {
-        let now = esdp.reductions.load(Ordering::Relaxed);
-        self.next.set(now + ERTS_SCHED_DUTY_REDUCTIONS);
+    pub(super) fn awaits_progress(&self, reached: impl FnOnce(u64) -> bool) -> bool {
+        match self.awaited.get() {
+            None => false,
+            Some(later) if reached(later) => {
+                self.awaited.set(None);
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// They have been seen to at `reductions`.
+    #[inline(always)]
+    pub(super) fn done(&self, reductions: u64) {
+        self.next.set(reductions + ERTS_SCHED_DUTY_REDUCTIONS);
     }
 
     /// `function_calls += reds`, kept here until the next round.
@@ -63,5 +86,47 @@ impl SchedDuties {
     #[inline(always)]
     pub(super) fn take_switches(&self, context_switches: u64) -> u32 {
         context_switches.wrapping_sub(self.switches.replace(context_switches)) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duties_are_due_by_reductions_and_at_once_when_asked_for() {
+        let duties = SchedDuties::default();
+        assert!(duties.are_due(0));
+        duties.done(100);
+        assert!(!duties.are_due(100));
+        assert!(!duties.are_due(99 + ERTS_SCHED_DUTY_REDUCTIONS));
+        assert!(duties.are_due(100 + ERTS_SCHED_DUTY_REDUCTIONS));
+        duties.set_due();
+        assert!(duties.are_due(100));
+    }
+
+    #[test]
+    fn an_operation_waits_until_its_progress_is_reached() {
+        let duties = SchedDuties::default();
+        duties.done(0);
+        assert!(!duties.awaits_progress(|_| unreachable!("nothing waits")));
+        duties.await_progress(7);
+        assert!(duties.are_due(0));
+        assert!(duties.awaits_progress(|later| 6 >= later));
+        assert!(!duties.awaits_progress(|later| 7 >= later));
+        assert!(!duties.awaits_progress(|_| unreachable!("nothing waits")));
+    }
+
+    #[test]
+    fn a_round_takes_what_the_switches_before_it_left() {
+        let duties = SchedDuties::default();
+        for reds in [400, 400, 4000] {
+            duties.add_function_calls(reds);
+        }
+        assert_eq!(duties.take_function_calls(), 4800);
+        assert_eq!(duties.take_function_calls(), 0);
+        assert_eq!(duties.take_switches(3), 3);
+        assert_eq!(duties.take_switches(3), 0);
+        assert_eq!(duties.take_switches(10), 7);
     }
 }

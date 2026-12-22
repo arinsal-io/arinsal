@@ -298,6 +298,7 @@ pub(crate) extern "C" fn monitor_3(
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
     let Some((add_oflags, tag)) = erts_monitor_opts(args[2]) else {
+        std::hint::cold_path();
         return badarg_ext(p, Term::atom(atoms::BADOPT));
     };
     monitor(p, args[0], args[1], add_oflags, tag)
@@ -497,6 +498,7 @@ fn monitor_process(
         match crate::erts_proc_sig_send_monitor(Some(p.process()), me.into(), pid, target_half) {
             Ok(()) => {
                 if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
+                    std::hint::cold_path();
                     // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
                     p.prio_item_added(crate::receive::PrioItemType::Monitor);
                 }
@@ -583,6 +585,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(Demonitor, 
         != crate::monitor_link::node_flag::STATE_ALIAS_UNALIAS
         && flags & crate::monitor_link::node_flag::PRIO_ALIAS != 0
     {
+        std::hint::cold_path();
         {
             let (heap, _, psd) = p.rootset_mut();
             Process::prio_item_deleted(
@@ -593,6 +596,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(Demonitor, 
         };
     }
     if flags & crate::monitor_link::node_flag::PRIO_ML != 0 {
+        std::hint::cold_path();
         {
             let (heap, _, psd) = p.rootset_mut();
             Process::prio_item_deleted(
@@ -1086,6 +1090,7 @@ fn send_return(p: &mut crate::CP<'_>, value: Term) -> Term {
     if p.heap().abi.fcalls > 0 {
         return value;
     }
+    std::hint::cold_path();
     erts_bif_prep_yield_return(p, value)
 }
 
@@ -1147,6 +1152,7 @@ fn do_send(
     let sender = p.process().pid();
     if let Some(pid) = Pid::from_term(to) {
         if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
+            std::hint::cold_path();
             trace::trace_send(p.as_ptr(), to, msg);
         }
         if trace::saves_calls(p.process().psd()) {

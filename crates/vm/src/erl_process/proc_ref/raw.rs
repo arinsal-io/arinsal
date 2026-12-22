@@ -1335,37 +1335,19 @@ impl Process {
         self.heap.abi.sig_qs.cont.is_none()
     }
 
-    // Port of erts/emulator/beam/erl_process.c:9726-9735 (erts_schedule), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn schedule_out_locks(&self) {
-        use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        let p = self.native_abi();
-        flags::erts_proc_lock(p, ERTS_PROC_LOCKS_SCHEDULE_OUT);
-        // SAFETY: TRACE protects the queue and this borrow ends before any lock release.
-        if !unsafe { &*(*self.native_abi_ptr()).trace_msg_q.get() }.is_empty() {
-            flags::erts_proc_unlock(p, ERTS_PROC_LOCKS_SCHEDULE_OUT);
-            crate::erl_process::erl_trace::schedule_flush_trace_messages(self, true);
-            flags::erts_proc_lock(p, ERTS_PROC_LOCKS_SCHEDULE_OUT);
-        }
-        #[cfg(debug_assertions)]
-        {
-            lc_record_lock(p, crate::process_lock::ERTS_PROC_LOCK_STATUS);
-            lc_record_lock(p, crate::process_lock::ERTS_PROC_LOCK_TRACE);
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_process.c:9756 (erts_schedule), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn unlock_schedule_out(&self, main: MainLock<'_>) {
-        use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        #[cfg(debug_assertions)]
-        {
-            let p = self.native_abi();
-            lc_record_unlock(p, crate::process_lock::ERTS_PROC_LOCK_TRACE);
-            lc_record_unlock(p, crate::process_lock::ERTS_PROC_LOCK_STATUS);
-        }
-        let locks = main.into_unlocked_by_caller() | ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        flags::erts_proc_unlock(self.native_abi(), locks);
+    /// `p->trace_msg_q != NULL` of the running process, read without TRACE: its own trace
+    /// messages are seen, and another thread that queues one schedules the flush itself
+    /// (`enif_send_trace`).
+    #[inline(always)]
+    pub(crate) fn has_trace_messages(&self) -> bool {
+        // SAFETY: the process lives and `TraceMessageQueues` is the nullable chain pointer, a
+        // word whose writers hold TRACE; it is read as one atomic word and not followed.
+        let first = unsafe {
+            std::sync::atomic::AtomicPtr::<()>::from_ptr(
+                (*self.native_abi_ptr()).trace_msg_q.get().cast(),
+            )
+        };
+        !first.load(Ordering::Relaxed).is_null()
     }
 
     // Port of erts/emulator/beam/erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
@@ -1535,7 +1517,7 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
     }
 
     /// Keep `BIT` held after this guard ends, on this thread: `erts_schedule` returns the
-    /// process with MAIN held, a receive keeps MSGQ across the JIT's loop.
+    /// process with MAIN held.
     #[inline(always)]
     pub(crate) fn keep_locked(self) -> HeldLock<BIT> {
         let p = std::ptr::from_ref(self.p);
@@ -1592,14 +1574,6 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
         BIT
     }
 
-    /// `erts_proc_unlock(p, BIT)` of a bit [`Self::keep_locked`] kept held on this thread
-    /// across a boundary no guard or token spans (the receive's MSGQ across generated code).
-    pub(crate) fn unlock_kept(p: &NativeAbi) {
-        #[cfg(debug_assertions)]
-        lc_record_unlock(p, BIT);
-        flags::erts_proc_unlock(p, BIT);
-    }
-
     /// `erts_proc_unlock(c_p, BIT)` inside erts_proc_safelock, of a bit `c_p` holds without a
     /// guard here; [`Self::safelock_relock`] retakes it.
     // Port of erts/emulator/beam/erl_process_lock.c:690-711 (proc_safelock), OTP-29.1.1.
@@ -1614,12 +1588,6 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
         flags::erts_proc_lock(p, BIT);
         #[cfg(debug_assertions)]
         lc_record_lock(p, BIT);
-    }
-
-    /// Whether the guard holds a lock bit of `p`.
-    #[inline(always)]
-    pub(crate) fn is_of(&self, p: &NativeAbi) -> bool {
-        std::ptr::eq(self.p, p)
     }
 
     /// Assert that the guard holds a lock bit of `p`.

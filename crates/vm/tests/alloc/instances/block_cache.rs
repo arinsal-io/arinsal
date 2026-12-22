@@ -128,10 +128,19 @@ fn cached_blocks_keep_no_carrier() {
                 fill.push(a.alloc(4000).unwrap());
             }
             let new = fill.pop().unwrap();
-            let small: Vec<_> = (0..20).map(|_| a.alloc(120).unwrap()).collect();
-            let kept = a.alloc(last).unwrap();
             let carrier = |h| erts_ablk_to_mbc(payload(a, h) - ABLK_HDR_SZ);
-            assert_eq!(carrier(new), carrier(kept));
+            // What is left of an older carrier comes first when its address is lower.
+            let mut alloc_in_new = |size| {
+                loop {
+                    let handle = a.alloc(size).unwrap();
+                    if carrier(handle) == carrier(new) {
+                        return handle;
+                    }
+                    fill.push(handle);
+                }
+            };
+            let small: Vec<_> = (0..20).map(|_| alloc_in_new(120)).collect();
+            let kept = alloc_in_new(last);
             a.free(new);
             for handle in small {
                 a.free(handle);

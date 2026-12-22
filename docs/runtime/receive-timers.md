@@ -9,6 +9,8 @@ Arinsal leaves the timer in the wheel when the message arrives and marks it as p
 - If the new deadline is not before the slot of the wheel the timer is in, only the deadline is written. The timer is moved to its proper slot when the old one comes up.
 - Otherwise the timer is taken out of the wheel and set anew.
 
+Processes move between schedulers, and a timer stays in the wheel of the scheduler the process ran on when it was set. It is parked and used again there, too. Only the process writes the deadline, and only while the timer is parked. When the slot comes up, the scheduler of the wheel first tags the timer, which keeps the process from parking it, and then reads the deadline. A process that wants to leave its `receive` at that moment cancels the timer as in OTP.
+
 A parked timer whose slot comes up is freed. The process is not told. When a process exits, its timer is cancelled whether it is parked or not.
 
 ## What stays the same
@@ -27,5 +29,7 @@ Ryzen 7 9700X (Zen 5), "Before" and "After" differ only in this change. The runs
 | TCP proxy, timer code alone | 1 | instructions per transaction | 1,022 | 57 |
 
 A `receive` without a timeout does not change.
+
+Using a timer again that is in the wheel of another scheduler came later. In the TCP proxy on 4 schedulers it saves about 1,000 of 42,600 instructions per transaction: no timer is allocated, handed back to its scheduler and freed there.
 
 Tests: `crates/vm/tests/process/receive_timer_park_differential.rs` against OTP 29.1.1.

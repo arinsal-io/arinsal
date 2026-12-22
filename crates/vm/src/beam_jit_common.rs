@@ -3,7 +3,6 @@
 //! Port of erts/emulator/beam/jit/beam_jit_common.cpp, OTP-29.1.1: the functions generated
 //! native code calls by address, under their erts names and C signatures.
 
-use crate::proc_create::raw::beam_jit_wait_locked;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{ErtsCodePtr, Term};
 
@@ -275,36 +274,13 @@ fn remove_message_leave_reds(
     if crate::raw::gc_ffi::is_gc_desired_at(p.as_ptr().cast(), htop, e)
         && fcalls > REDS_LEFT_BEFORE_GC
     {
+        std::hint::cold_path();
         p.process()
             .add_sched_virtual_reds((fcalls - REDS_LEFT_BEFORE_GC) as u32);
         return REDS_LEFT_BEFORE_GC;
     }
     fcalls
 }
-
-/// Takes the receive lock (`ERTS_PROC_LOCKS_MSG_RECEIVE`), for a wait not reached from the
-/// receive helper.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1188-1190 (beam_jit_take_receive_lock),
-// OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_take_receive_lock(header: *mut ProcessHeader) {
-    crate::proc_create::raw::receive_probe_from_header(header).take_receive_lock();
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTakeReceiveLockFn =
-    beam_jit_take_receive_lock;
-
-/// `beam_jit_wait_locked` after taking the receive lock.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1203-1206, OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_wait_unlocked(
-    header: *mut ProcessHeader,
-    resume: arinsal_term::ErtsCodePtr,
-) {
-    beam_jit_take_receive_lock(header);
-    beam_jit_wait_locked(header, resume);
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitUnlockedFn =
-    beam_jit_wait_unlocked;
 
 /// Starts a timed wait: zero means the timeout already expired, one that the process waits.
 #[unsafe(no_mangle)]
@@ -321,13 +297,11 @@ pub extern "C" fn beam_jit_wait_timeout(
 
     if !p.heap().abi.flags.intersects(F_INSLPQUEUE | F_TIMO) {
         if value == Term::small(0).expect("small zero") {
-            p.process().release_receive_lock();
             return 0; // RET_next
         } else if value == Term::atom(arinsal_term::atoms::INFINITY) {
             p.heap_mut().abi.flags |= F_TIMO;
         } else {
             if !p.erts_set_proc_timer_term(value) {
-                p.process().release_receive_lock();
                 p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_TIMEOUT_VALUE;
                 p.msgq_set_save_first();
                 return 2; // RET_badarg
@@ -362,16 +336,6 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
-
-/// `beam_jit_timeout` after releasing the receive lock.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1253-1256, OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_timeout_locked(header: *mut ProcessHeader) {
-    crate::proc_create::raw::receive_probe_from_header(header).release_receive_lock();
-    beam_jit_timeout(header);
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTimeoutLockedFn =
-    beam_jit_timeout_locked;
 
 /// Calls the NIF of a `call_nif` sequence: `fp` of library `nif_mod`, for the function whose
 /// code (or `ErtsNifBeamStub` code) `I` is.

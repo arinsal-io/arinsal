@@ -107,12 +107,8 @@ pub type BeamJitRemoveMessageFn =
     extern "C" fn(*mut crate::ProcessHeader, i32, *mut u64, *mut u64, u32) -> i32;
 /// `void beam_jit_return_to_trace(Process *, Eterm, Eterm *)`.
 pub type BeamJitReturnToTraceFn = extern "C" fn(*mut crate::ProcessHeader, Term, *mut u64);
-/// `void beam_jit_take_receive_lock(Process *c_p)`.
-pub type BeamJitTakeReceiveLockFn = extern "C" fn(*mut crate::ProcessHeader);
 /// `void beam_jit_timeout(Process *c_p)`.
 pub type BeamJitTimeoutFn = extern "C" fn(*mut crate::ProcessHeader);
-/// `void beam_jit_timeout_locked(Process *c_p)`.
-pub type BeamJitTimeoutLockedFn = extern "C" fn(*mut crate::ProcessHeader);
 /// `void beam_jit_wait_locked(Process *c_p, ErtsCodePtr cp)`.
 pub type BeamJitWaitLockedFn = extern "C" fn(*mut crate::ProcessHeader, arinsal_term::ErtsCodePtr);
 /// `enum beam_jit_tmo_ret beam_jit_wait_timeout(Process *c_p, Eterm timeout_value, ErtsCodePtr next)`.

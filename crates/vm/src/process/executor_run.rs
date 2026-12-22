@@ -69,6 +69,7 @@ pub(super) fn schedule_in_running_sys(
         && !state.intersects(psflg::EXITING)
         && !raw::process_flags(c_p).intersects(F_DELAY_GC | F_DISABLE_GC)
     {
+        std::hint::cold_path();
         let cost = raw::scheduler_gc_proc(c_p.as_ptr(), *reds);
         // erl_process.c:10421: a heap-limit exit installs beam_exit during collection.
         // The receive timeout branch must see the state from this read.

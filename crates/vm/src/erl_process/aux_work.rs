@@ -977,6 +977,8 @@ pub fn erts_schedule_thr_prgr_later_op(
         .expect("erts_schedule_thr_prgr_later_op on a normal scheduler");
     let later = enqueue_later_op(esdp, later_func, later_data, lop);
     esdp.aux_work_data.haw_thr_prgr_wakeup(later);
+    // Beyond erts (docs/runtime/scheduler-duties.md), which reports progress at every pass.
+    esdp.duties.await_progress(later);
 }
 
 // Port of erts/emulator/beam/erl_process.c:2324 (enqueue_later_op), OTP-29.1.1.

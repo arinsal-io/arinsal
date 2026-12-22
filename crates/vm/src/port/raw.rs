@@ -78,6 +78,7 @@ pub(crate) fn erts_port_task_schedule(port: &crate::drv::Port) {
         queue.run_queue(),
         crate::balance::PORT_PRIO_LEVEL,
     ) {
+        std::hint::cold_path();
         port.run_queue().set(target);
         drop(queue);
         queue = crate::run_queue::erts_port_runq(port);

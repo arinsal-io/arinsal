@@ -111,6 +111,15 @@ fn has_pair_moves(ops: &[(String, Vec<String>)]) -> bool {
     })
 }
 
+/// Whether the function has a `receive` with a timeout and no clauses. erts takes the receive lock
+/// for it in a call of its own, which a wait here does without (docs/runtime/process-locks.md):
+/// such a function is compared by operation, too. `instr_msg::tests` compares the other bytes of
+/// the instruction.
+fn has_unlocked_timeout(ops: &[(String, Vec<String>)]) -> bool {
+    ops.iter()
+        .any(|(name, _)| name.starts_with("wait_timeout_unlocked"))
+}
+
 fn otp_root() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -608,7 +617,11 @@ fn compare_module(module: &'static str) -> ModuleReport {
         .zip(&differences)
         .enumerate()
         .filter_map(|(index, (function, difference))| {
-            if difference.is_some() || is_linear(index) || has_pair_moves(&function.ops) {
+            if difference.is_some()
+                || is_linear(index)
+                || has_pair_moves(&function.ops)
+                || has_unlocked_timeout(&function.ops)
+            {
                 return None;
             }
             let spans = spans_for(index);

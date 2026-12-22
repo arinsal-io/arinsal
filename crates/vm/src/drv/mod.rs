@@ -878,10 +878,12 @@ impl Port {
         let mut reds = 0;
         let state = self.f_state().load(Ordering::Relaxed);
         if state & SFLG_CLOSING != 0 && self.queue_len() == 0 {
+            std::hint::cold_path();
             reds += CONTEXT_REDS / 50;
             crate::port::io::erts_terminate_port(self);
         }
         if self.has_xports() {
+            std::hint::cold_path();
             reds += self.erts_port_handle_xports();
         }
         reds

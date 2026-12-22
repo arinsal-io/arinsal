@@ -217,6 +217,7 @@ pub(crate) fn monitor_port(
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
     // tree and the DOWN goes to this process as a signal.
     if let Some(target_half) = registered.and_then(Result::err).or(target_half) {
+        std::hint::cold_path();
         let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
         send_port_noproc_down(from, target_half);
     }
@@ -228,6 +229,7 @@ pub(crate) fn monitor_port(
 // Port of erts/emulator/beam/bif.c:976-978 (monitor: done), OTP-29.1.1.
 fn port_monitor_done(p: &mut crate::CP<'_>, add_oflags: u32) {
     if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
+        std::hint::cold_path();
         p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
 }

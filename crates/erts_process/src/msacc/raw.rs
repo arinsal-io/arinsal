@@ -210,6 +210,7 @@ pub(super) fn set_current_state(state: MsaccState) {
     if !enabled() {
         return;
     }
+    std::hint::cold_path();
     let msacc = tsd();
     if !msacc.is_null() {
         switch_state(msacc, state);
@@ -222,6 +223,7 @@ pub(super) fn push_state() -> Option<CachedMsAccState> {
     if !enabled() {
         return None;
     }
+    std::hint::cold_path();
     push_state_enabled()
 }
 
@@ -241,6 +243,7 @@ pub(super) fn push_and_set_state(state: MsaccState) -> Option<CachedMsAccState> 
     if !enabled() {
         return None;
     }
+    std::hint::cold_path();
     let msacc = tsd();
     if msacc.is_null() {
         return None;

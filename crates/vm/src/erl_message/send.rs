@@ -121,6 +121,7 @@ impl crate::CP<'_> {
         if words <= ERTS_MSG_COPY_WORDS_PER_REDUCTION {
             return;
         }
+        std::hint::cold_path();
         let reds = (words / ERTS_MSG_COPY_WORDS_PER_REDUCTION).min(CONTEXT_REDS as usize) as i32;
         crate::natives::bif::bump_reds(self, reds);
     }

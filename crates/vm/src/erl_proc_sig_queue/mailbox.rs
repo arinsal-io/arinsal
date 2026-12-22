@@ -12,7 +12,6 @@ use crate::{ErtsProcLocks, Event, ProcRef, Process};
 use arinsal_term::erl_proc_sig_queue::{ErtsSignalInQueue, ErtsSignalRun};
 use arinsal_term::{ErtsPsState, PsFlg};
 
-mod msgq_lock;
 use arinsal_term::erl_proc_sig_queue::{
     BufferArraySlot, SIGNAL_BUFFER_COUNT, SignalBuffer, SignalBuffers,
 };
@@ -493,51 +492,30 @@ impl Process {
         Self::set_enqueued_flags(p_state, p_state.read_nob(), set);
     }
 
-    /// Keep MSGQ held for the BEAM wait instruction after a receive finds no work.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7794 (erts_proc_sig_receive_helper),
-    // OTP-29.1.1.
-    pub fn keep_receive_lock(&self, queue: MsgqLock<'_>) {
-        debug_assert!(queue.is_of(self.native_abi()));
-        msgq_lock::keep_locked(queue);
-    }
-
-    /// `beam_jit_take_receive_lock`: take `ERTS_PROC_LOCKS_MSG_RECEIVE` for a wait not reached
-    /// from the receive helper (`wait_unlocked`, `wait_timeout_unlocked`).
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1188-1190 (beam_jit_take_receive_lock),
-    // OTP-29.1.1.
-    pub(crate) fn take_receive_lock(&self) {
-        msgq_lock::keep_locked(self.lock_msgq());
-    }
-
-    /// Release the msgq lock the receive took (`erts_proc_unlock(c_p,
-    /// ERTS_PROC_LOCKS_MSG_RECEIVE)` in beam_jit_wait_locked, beam_jit_wait_timeout and
-    /// beam_jit_timeout_locked).
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1256, OTP-29.1.1.
-    pub(crate) fn release_receive_lock(&self) {
-        msgq_lock::release_kept(self.native_abi());
-    }
-
-    /// A wait outside a receive (erts_hibernate): under the msgq lock, clear
-    /// `ERTS_PSFLG_ACTIVE` when no signal is queued. Returns whether it was cleared; when not,
-    /// queued signals keep the process active and its next fetch takes them.
+    /// The process waits: clear `ERTS_PSFLG_ACTIVE` when no signal is queued. Returns whether
+    /// it was cleared; when not, queued signals keep the process active and its next fetch
+    /// takes them.
+    ///
+    /// Beyond erts (docs/runtime/process-locks.md), which holds MSGQ from the last fetch to the
+    /// clear: a sender sets its in-queue bit in the state word and then looks there for
+    /// `ERTS_PSFLG_ACTIVE`. As both changes are made to one word, either this one sees the bit
+    /// or the sender sees the process inactive and schedules it.
     // Port of erts/emulator/beam/beam_common.c:1584-1596 (erts_hibernate: `if
     // (!erts_proc_sig_fetch(c_p)) erts_atomic32_read_band_relb(&c_p->state,
-    // ~ERTS_PSFLG_ACTIVE)` under ERTS_PROC_LOCK_MSGQ), OTP-29.1.1.
+    // ~ERTS_PSFLG_ACTIVE)`) and jit/beam_jit_common.cpp:1192-1201 (beam_jit_wait_locked),
+    // OTP-29.1.1.
+    #[inline(always)]
     pub fn clear_active_unless_queued(&self) -> bool {
         let p_state = self.proc_state();
-        let mut msgq = self.lock_msgq();
-        let queue = self.sig_inq(&mut msgq);
-        // A buffered signal keeps its slot's `nonempty_slots` bit until a flush under this
-        // lock takes it.
-        let buffered = self
-            .sig_inq_buffers()
-            .with_locked(|buffers| buffers.nonempty_slots().load(Ordering::SeqCst) != 0)
-            .unwrap_or(false);
-        if !queue.is_empty() || buffered {
-            return false;
+        let mut state = p_state.read_nob();
+        while !state.intersects(psflg::SIG_IN_Q) {
+            let found = p_state.cmpxchg_mb(state & !psflg::ACTIVE, state);
+            if found == state {
+                return true;
+            }
+            state = found;
         }
-        p_state.read_band_relb(!psflg::ACTIVE);
-        true
+        false
     }
 
     /// Whether this process had a buffer array when the fetch began under MSGQ.
@@ -674,22 +652,6 @@ mod tests {
             let mut msgq = input.lock_msgq();
             let queue = input.sig_inq(&mut msgq);
             self.fetch_locked(input, state, queue, recv_traced).0
-        }
-
-        fn take_all_or_keep_locked(
-            &mut self,
-            input: &Process,
-            state: &ErtsPsState,
-            recv_traced: bool,
-        ) -> (SigNotify, bool, bool) {
-            let mut msgq = input.lock_msgq();
-            let queue = input.sig_inq(&mut msgq);
-            let (fetched, spliced) = self.fetch_locked(input, state, queue, recv_traced);
-            let locked = self.cont().is_empty() && self.msgq().peek().is_none();
-            if locked {
-                input.keep_receive_lock(msgq);
-            }
-            (fetched, spliced, locked)
         }
 
         fn fetch_locked(
@@ -928,26 +890,81 @@ mod tests {
     }
 
     #[test]
-    fn receive_fetch_keeps_the_lock_only_when_nothing_is_queued() {
+    fn a_fetch_splices_messages_unless_receive_is_traced() {
         // A process struct exists only once erl_start loaded the emulator.
         let input = crate::boot::test_empty_process();
         let state = ErtsPsState::new(PsFlg::EMPTY);
         let mut qs = TestMsgq::new();
-        let (_, spliced, locked) = qs.take_all_or_keep_locked(&input, &state, false);
-        assert!(locked);
-        assert!(!spliced);
-        input.release_receive_lock();
         input.push(&state, Val(1).ev());
-        let (_, spliced, locked) = qs.take_all_or_keep_locked(&input, &state, false);
-        assert!(!locked);
-        assert!(spliced);
-        assert_eq!(qs.msgq_len(), 1);
+        qs.take_all(&input, &state, false);
+        assert_eq!((qs.cont_len(), qs.msgq_len()), (0, 1));
         // Receive tracing keeps the fetched messages in the middle queue: no splice.
         input.push(&state, Val(2).ev());
-        let (_, spliced, locked) = qs.take_all_or_keep_locked(&input, &state, true);
-        assert!(!locked);
-        assert!(!spliced);
+        qs.take_all(&input, &state, true);
         assert_eq!((qs.cont_len(), qs.msgq_len()), (1, 1));
+    }
+
+    #[test]
+    fn a_wait_leaves_the_process_active_while_a_signal_is_queued() {
+        // A process struct exists only once erl_start loaded the emulator.
+        let input = crate::boot::test_empty_process();
+        let state = input.proc_state();
+        let mut inner = ErtsSignalInQueue::new_unbound();
+        inner.init();
+        for signal in [Val(1), Val(-1)] {
+            state.read_bor_nob(psflg::ACTIVE);
+            input.push(state, signal.ev());
+            assert!(!input.clear_active_unless_queued());
+            assert!(state.read_nob().intersects(psflg::ACTIVE));
+            fetch_all(&input, state, &mut inner);
+            assert!(input.clear_active_unless_queued());
+            assert!(!state.read_nob().intersects(psflg::ACTIVE));
+        }
+        while inner.pop_front_signal::<Event>().is_some() {}
+    }
+
+    #[test]
+    fn no_message_is_missed_by_a_wait_and_its_sender_both() {
+        use std::sync::atomic::AtomicUsize;
+        const MESSAGES: usize = 20_000;
+        // A process struct exists only once erl_start loaded the emulator.
+        let input = crate::boot::test_empty_process();
+        let input: &Process = &input;
+        let wakes = AtomicUsize::new(0);
+        input.proc_state().read_bor_nob(psflg::ACTIVE);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..MESSAGES {
+                    input.push(input.proc_state(), Val(1).ev());
+                    // erts_proc_notify_new_message: an inactive receiver is scheduled.
+                    if !input.proc_state().read_nob().intersects(psflg::ACTIVE) {
+                        wakes.fetch_add(1, Ordering::SeqCst);
+                        input.proc_state().read_bor_mb(psflg::ACTIVE);
+                    }
+                }
+            });
+            let mut inner = ErtsSignalInQueue::new_unbound();
+            inner.init();
+            let (mut got, mut waits) = (0, 0);
+            loop {
+                fetch_all(input, input.proc_state(), &mut inner);
+                while inner.pop_front_signal::<Event>().is_some() {
+                    got += 1;
+                }
+                if got == MESSAGES {
+                    break;
+                }
+                if input.clear_active_unless_queued() {
+                    waits += 1;
+                    // Asleep until a sender makes the process active; a missed one hangs here.
+                    while !input.proc_state().read_nob().intersects(psflg::ACTIVE) {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            eprintln!("{waits} waits");
+        });
+        assert!(wakes.load(Ordering::SeqCst) <= MESSAGES);
     }
 
     #[test]

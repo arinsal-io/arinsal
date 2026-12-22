@@ -250,6 +250,7 @@ pub(crate) fn erts_chk_sys_mon_long_msgq_off(p: &mut crate::CP<'_>) {
             <= crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_off
                 .load(Ordering::Relaxed)
     {
+        std::hint::cold_path();
         monitor_long_msgq_off(p);
     }
 }

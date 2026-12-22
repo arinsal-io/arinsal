@@ -11,9 +11,9 @@ Arinsal lets such work wait until the scheduler has executed 4,000 reductions, o
 | Work | When |
 |---|---|
 | blocks freed by other schedulers, memory waiting for thread progress, cancelled timers, delayed wakeups of other schedulers' housekeeping | after one time slice, or as soon as the scheduler has no process to run |
-| everything else: operations that wait until all schedulers have made progress, requests from other schedulers, code loading barriers, allocator information, port and signal work, system tasks | at the next switch, as in OTP |
+| everything else: operations that wait until all schedulers have made progress, requests from other schedulers, code loading barriers, allocator information, port and signal work, system tasks | at the next look of the scheduler at its [periodic duties](scheduler-duties.md), at most 2,000 reductions later |
 
-- If work of the second kind is there, everything is handled at that switch.
+- If work of the second kind is there, everything is handled at that moment.
 - If a pass leaves work that could continue at once, the next switch goes on with it.
 - A scheduler that runs out of processes handles everything before it goes to sleep, so an idle node holds back nothing.
 

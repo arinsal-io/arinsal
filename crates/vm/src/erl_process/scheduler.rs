@@ -286,11 +286,11 @@ fn schedule_out_unset_psflags(a: PsFlg, dirty_sched: bool, p_flags: arinsal_term
     }
 }
 
-/// `beam_jit_wait_locked`: the running process waits, `ERTS_PSFLG_ACTIVE` cleared in its state
-/// word `state`. The caller holds `ERTS_PROC_LOCKS_MSG_RECEIVE`, which every sender holds while
-/// it enqueues: a signal enqueued after the receive's last fetch finds the process inactive
-/// and schedules it (erts_proc_notify_new_message).
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1196 (beam_jit_wait_locked:
+/// `erts_hibernate`: the running process waits, `ERTS_PSFLG_ACTIVE` cleared in its state word
+/// `state`. The caller holds MSGQ, which every sender holds while it enqueues: a signal
+/// enqueued after the last fetch finds the process inactive and schedules it
+/// (erts_proc_notify_new_message).
+// Port of erts/emulator/beam/beam_common.c:1588-1601 (erts_hibernate:
 // `erts_atomic32_read_band_relb(&c_p->state, ~ERTS_PSFLG_ACTIVE)`), OTP-29.1.1.
 pub fn erts_wait_clear_active(state: &arinsal_term::ErtsPsState) {
     state.read_band_relb(!psflg::ACTIVE);
@@ -364,8 +364,8 @@ fn run_slice(
     (cell.keep_locked(), calls)
 }
 
-/// The schedule-in half of `erts_schedule`: take MAIN and STATUS of the selected
-/// process, set `p->scheduler_data`, emit the schedule-in
+/// The schedule-in half of `erts_schedule`: take MAIN of the selected process (beyond erts,
+/// which takes STATUS too: docs/runtime/process-locks.md), set `p->scheduler_data`, emit the schedule-in
 /// trace events and run the `ERTS_PSFLG_RUNNING_SYS` work (`process::schedule::schedule_in`). Returns
 /// with the main lock held, which `process_main` keeps for the slice, and whether the
 /// process executes; `false` (`goto sched_out_proc`) comes with the reductions the
@@ -380,7 +380,7 @@ fn schedule_in(
     calls: &mut u32,
 ) -> (HeldMainLock, bool) {
     crate::msacc::erts_msacc_set_state(MsaccState::Emulator);
-    let (mut cell, status) = process.lock_main_status();
+    let mut cell = process.lock_main();
     let length_limit =
         crate::proc_create::raw::schedule_in_long_msgq(&mut CP::new(process, &mut cell));
     let state = process.proc_state().read_nob();
@@ -400,7 +400,6 @@ fn schedule_in(
             c_p.process().scheduler_data().set_scheduler(Some(esdp));
             !state.intersects(psflg::DIRTY_WORK) || state.intersects(psflg::RUNNING_SYS)
         };
-        drop(status);
         if length_limit
             && c_p
                 .heap()
@@ -514,8 +513,14 @@ fn sched_out_proc(
         proc_ref::raw::p_flags(p.ptr())
     };
     super::wake_affinity::record_run(p, is_normal_sched, actual);
-    p.schedule_out_locks();
+    // Beyond erts (docs/runtime/process-locks.md), which takes STATUS and TRACE around every
+    // schedule-out: the transition is one cmpxchg of `p->state`, and STATUS only keeps the
+    // runnable-process profile messages in order (erl_process.c:6811).
+    if p.has_trace_messages() {
+        super::erl_trace::schedule_flush_trace_messages(p, true);
+    }
     let profiled = crate::natives::misc::profile_runnable_procs();
+    let status = profiled.then(|| p.lock_status());
     // erl_process.c:9739 (`esdp->reductions += reds`).
     esdp.add_reductions(u64::from(reds));
     // erl_process.c:9744 (schedule_out_process "returns with rq locked", the process enqueued
@@ -542,7 +547,8 @@ fn sched_out_proc(
         let c_p = CP::new(p, &mut cell);
         c_p.process().scheduler_data().set_scheduler(None);
     }
-    p.unlock_schedule_out(cell);
+    drop(status);
+    drop(cell);
     if need_dirty_sig_handling(state) {
         rq.unlock();
         let priority = Priority::from_index(psflg::act_prio(state) as u8);
@@ -715,9 +721,11 @@ fn execute_process(
 fn record_sched_stat(process: &Process, state: arinsal_term::PsFlg, scheduler_id: usize) {
     use erl_process_psd::ERTS_PSD_SCHED_ID;
 
-    if sched_stat::enabled()
-        && let Some(psd) = process.erts_psd(ERTS_PSD_SCHED_ID)
-    {
+    if !sched_stat::enabled() {
+        return;
+    }
+    let _status = process.lock_status();
+    if let Some(psd) = process.erts_psd(ERTS_PSD_SCHED_ID) {
         let previous_scheduler =
             crate::proc_create::raw::erts_psd_set_word(psd, ERTS_PSD_SCHED_ID, scheduler_id);
         sched_stat::record_execution(
@@ -805,7 +813,7 @@ fn erts_schedule(
         }
         calls = 0;
         // Beyond erts (docs/runtime/scheduler-duties.md), which sees to them at every pass.
-        let duties = esdp.duties.are_due(esdp);
+        let duties = esdp.duties.are_due(esdp.reductions.load(Ordering::Relaxed));
         let mut unfinished = false;
         if duties {
             fcalls = charge_function_calls(esdp);
@@ -869,6 +877,9 @@ fn erts_schedule(
                     // OTP-29.1.1. Leader work can block for thread progress. It and auxiliary
                     // work share one unlocked interval, with the auxiliary flags read before
                     // either runs.
+                    // Asked before the auxiliary work, which runs an operation that has its
+                    // progress.
+                    unfinished |= esdp.duties.awaits_progress(thr_progress::has_reached_value);
                     let leader_update = thr_progress::erts_thr_progress_update(managed_thread);
                     let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
                     let aux_work_due = esdp.aux_work_is_due(aux_work);
@@ -883,7 +894,7 @@ fn erts_schedule(
                         rq.lock();
                     }
                     if !unfinished {
-                        esdp.duties.done(esdp);
+                        esdp.duties.done(esdp.reductions.load(Ordering::Relaxed));
                     }
                 }
             }

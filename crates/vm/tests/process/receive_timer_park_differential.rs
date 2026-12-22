@@ -2,8 +2,9 @@
 //! receive (beyond erts, `erts_park_proc_timer`) times out exactly as erl's freshly created
 //! one: shorter and equal timeouts after a park, many re-arms, a message during a re-armed
 //! wait, exit, suspend and resume with a set or parked timer, a gen-style alias call that times
-//! out with its late reply dropped, and parked timers on every scheduler. Elapsed times are
-//! compared as bounds.
+//! out with its late reply dropped, parked timers on every scheduler, and processes that park
+//! and re-arm a timer in the wheel of a scheduler they have left. Elapsed times are compared as
+//! bounds.
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
@@ -21,6 +22,9 @@ const CASES: &[&str] = &[
     "suspend_parked",
     "alias_call_timeout",
     "schedulers",
+    "migrate",
+    "migrate_shorter",
+    "migrate_race",
 ];
 
 const SOURCE: &str = r#"-module(receive_timer_park_differential).
@@ -98,7 +102,60 @@ run(schedulers) ->
                              Me ! {self(), R, ms(T0) >= 300} end,
                     [{scheduler, (I rem erlang:system_info(schedulers)) + 1}])
           || I <- lists:seq(1, 16)],
-    lists:usort([receive {P, R, Ok} -> {R, Ok} after 3000 -> lost end || P <- Ps]).
+    lists:usort([receive {P, R, Ok} -> {R, Ok} after 3000 -> lost end || P <- Ps]);
+%% The timer stays in the wheel of the first scheduler.
+run(migrate) ->
+    on(fun() ->
+        to(1), park(300),
+        to(2), [park(300) || _ <- lists:seq(1, 50)],
+        T0 = now_ms(), R = receive x -> got after 300 -> timeout end, E = ms(T0),
+        to(1), T1 = now_ms(), R1 = receive x -> got after 100 -> timeout end, E1 = ms(T1),
+        {R, E >= 300, E < 1000, R1, E1 >= 100, E1 < 1000}
+    end);
+run(migrate_shorter) ->
+    on(fun() ->
+        to(1), park(5000),
+        to(2), T0 = now_ms(), R = receive x -> got after 50 -> timeout end, E = ms(T0),
+        to(1), park(5000), to(2), park(5000), to(1),
+        P = self(), true = erlang:is_process_alive(P),
+        {R, E >= 50, E < 1000}
+    end);
+%% Messages arrive about when the timer comes up on the other scheduler.
+run(migrate_race) ->
+    Me = self(),
+    Ps = [spawn_monitor(fun() -> exit(race(I, 400, 0)) end) || I <- lists:seq(1, 40)],
+    Rs = [receive {'DOWN', M, process, P, R} -> R after 60000 -> {stuck, process_info(P)} end
+          || {P, M} <- Ps],
+    Stray = receive X -> X after 0 -> none end,
+    {lists:usort(Rs), Stray, Me =:= self()}.
+
+on(Fun) ->
+    {_, M} = spawn_monitor(fun() -> exit(Fun()) end),
+    receive {'DOWN', M, _, _, R} -> R after 20000 -> timeout end.
+to(S) -> process_flag(scheduler, S), S = erlang:system_info(scheduler_id).
+
+race(_, 0, _) -> done;
+race(I, N, Early) ->
+    to(1 + N rem 2),
+    T = 1 + (N + I) rem 3,
+    S = self(),
+    Ref = make_ref(),
+    case N rem 4 of
+        0 -> ok;
+        _ -> erlang:send_after((N + I) rem 4, S, Ref)
+    end,
+    T0 = erlang:monotonic_time(),
+    Got = receive Ref -> true after T -> false end,
+    E = erlang:monotonic_time() - T0,
+    case Got orelse E >= erlang:convert_time_unit(T, millisecond, native) of
+        true -> ok;
+        false -> exit({early, T, E})
+    end,
+    case N rem 4 =/= 0 andalso not Got of
+        true -> receive Ref -> ok after 5000 -> exit(lost) end;
+        false -> ok
+    end,
+    race(I, N - 1, Early).
 "#;
 
 #[test]

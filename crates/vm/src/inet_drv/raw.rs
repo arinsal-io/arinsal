@@ -423,6 +423,7 @@ pub(crate) fn release_buffer(buf: DrvBinary) {
     let bufstk = unsafe { &mut bs.as_mut().buf };
     let size = size as i32;
     if bufstk.mem_size + size > BUFFER_STACK_MAX_MEM_SIZE || bufstk.pos >= BUFFER_STACK_SIZE {
+        std::hint::cold_path();
         return;
     }
     debug_assert!(bufstk.pos != 0 || bufstk.mem_size == 0);

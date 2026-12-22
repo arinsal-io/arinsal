@@ -17,34 +17,24 @@ impl Process {
         // SAFETY: loop_rec enters with MAIN held for c_p. Field borrows for fetch and peek
         // end before signal dispatch, which can temporarily release MAIN.
         unsafe {
-            let probe = crate::CP::bif_p(c_p.cast()).proc_ptr();
             loop {
                 if (*c_p).heap.abi.sig_qs.cont.is_none() {
-                    let input = &*probe;
-                    let mut queue = input.lock_msgq();
                     // Beyond erts (docs/runtime/direct-signals.md), which charges for every look:
                     // only a queue that holds something is fetched.
-                    if input.has_buffers() || !input.sig_inq(&mut queue).is_empty() {
+                    if crate::proc_create::raw::fetch_signals(&mut crate::CP::bif_p(c_p.cast())) {
                         consumed_reds += 4;
                         left_reds -= 4;
                     }
-                    crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
-                        c_p,
-                        input,
-                        probe.trace_flags_word(),
-                        input.sig_inq(&mut queue),
-                    );
                     if let Some(message) =
                         crate::process::MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).peek_node()
                     {
                         return (consumed_reds, ReceiveHelper::Message(message));
                     }
                     if (*c_p).heap.abi.sig_qs.cont.is_none() {
-                        // The wait or timeout instruction inherits ERTS_PROC_LOCK_MSGQ.
-                        input.keep_receive_lock(queue);
+                        // Beyond erts, whose wait or timeout inherits ERTS_PROC_LOCK_MSGQ: the
+                        // wait looks for a signal queued since (`clear_active_unless_queued`).
                         return (consumed_reds, ReceiveHelper::Wait);
                     }
-                    drop(queue);
                     if left_reds <= 0 {
                         break;
                     }

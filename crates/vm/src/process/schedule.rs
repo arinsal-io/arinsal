@@ -97,6 +97,7 @@ pub(crate) fn schedule_in(
     // are skipped). A dirty scheduler touches the signal queue only in
     // ERTS_PSFLG_DIRTY_RUNNING_SYS; its job runs in erts_dirty_process_main.
     if dirty {
+        std::hint::cold_path();
         if state.intersects(psflg::DIRTY_RUNNING_SYS) {
             state = crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
                 c_p, esdp, state,

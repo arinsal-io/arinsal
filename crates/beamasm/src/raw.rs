@@ -695,8 +695,6 @@ unsafe extern "C" {
         e: *mut u64,
         active_code_ix: u32,
     ) -> i32;
-    /// `void beam_jit_take_receive_lock(Process *c_p)` (beam_jit_common.hpp).
-    pub safe fn beam_jit_take_receive_lock(c_p: *mut crate::ProcessHeader);
     /// `enum beam_jit_tmo_ret beam_jit_wait_timeout(Process *c_p, Eterm timeout_value,
     /// ErtsCodePtr next)`: `RET_next` 0, `RET_wait` 1, `RET_badarg` 2.
     pub safe fn beam_jit_wait_timeout(
@@ -706,8 +704,6 @@ unsafe extern "C" {
     ) -> i32;
     /// `void beam_jit_timeout(Process *c_p)` (beam_jit_common.hpp).
     pub safe fn beam_jit_timeout(c_p: *mut crate::ProcessHeader);
-    /// `void beam_jit_timeout_locked(Process *c_p)` (beam_jit_common.hpp).
-    pub safe fn beam_jit_timeout_locked(c_p: *mut crate::ProcessHeader);
     /// `int erts_proc_sig_receive_helper(Process *c_p, int fcalls, int neg_o_reds,
     /// ErtsMessage **msgpp, int *get_outp)` (erl_proc_sig_queue.h): the reductions consumed.
     pub safe fn erts_proc_sig_receive_helper(
@@ -740,10 +736,8 @@ const _: crate::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerSetSaveFn =
     erts_msgq_recv_marker_set_save;
 const _: crate::common::beam_jit_common_hpp::ErtsMsgqSetSaveNextFn = erts_msgq_set_save_next;
 const _: crate::common::beam_jit_common_hpp::BeamJitRemoveMessageFn = beam_jit_remove_message;
-const _: crate::common::beam_jit_common_hpp::BeamJitTakeReceiveLockFn = beam_jit_take_receive_lock;
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitTimeoutFn = beam_jit_wait_timeout;
 const _: crate::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
-const _: crate::common::beam_jit_common_hpp::BeamJitTimeoutLockedFn = beam_jit_timeout_locked;
 const _: crate::common::beam_jit_common_hpp::ErtsProcSigReceiveHelperFn =
     erts_proc_sig_receive_helper;
 const _: crate::common::beam_jit_common_hpp::BeamJitDecodeDistFn = beam_jit_decode_dist;

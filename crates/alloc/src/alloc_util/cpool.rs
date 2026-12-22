@@ -760,6 +760,7 @@ impl AllctrState {
     /// Port of clear_busy_pool_carrier, erl_alloc_util.c, OTP-29.1.1.
     pub(crate) fn clear_busy_pool_carrier(&mut self, busy: Option<CarrierRef>) {
         if let Some(crr) = busy {
+            std::hint::cold_path();
             let max_size = self.aoff_largest_fblk_in_mbc(crr);
             crr.max_size().store(max_size, Ordering::Relaxed);
             let iallctr = crr.allctr().load(Ordering::Relaxed);

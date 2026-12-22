@@ -174,6 +174,7 @@ pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *
     if psd.is_null() {
         return std::ptr::null_mut();
     }
+    std::hint::cold_path();
     // SAFETY: the published PSD allocation lives until Process drop; `data[ix]` is the slot
     // erts returns as `void *`.
     unsafe { (*psd).data[ix].load(Ordering::Acquire) }
@@ -1003,22 +1004,37 @@ pub(crate) fn handle_incoming(
     res
 }
 
-/// Fetch the outer queue into the running process's private queues.
+/// Fetch the outer queue into the running process's private queues; whether there was
+/// something to fetch.
+///
+/// Beyond erts (docs/runtime/process-locks.md), which takes MSGQ for every look: a sender sets
+/// its in-queue bit in the state word before it releases MSGQ, so without a bit the queue holds
+/// no signal that is sent already, and the lock is not taken. Signal buffers are visited under
+/// MSGQ always, since their use decides when they are removed.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332-1386 (erts_proc_sig_fetch__), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn fetch_signals(c_p: &mut crate::CP<'_>) {
-    let process = c_p.process();
-    let input = process;
-    let mut msgq = input.lock_msgq();
+pub(crate) fn fetch_signals(c_p: &mut crate::CP<'_>) -> bool {
+    let input = c_p.process();
+    let queued = input
+        .proc_state()
+        .read_nob()
+        .intersects(crate::psflg::SIG_IN_Q)
+        || input.has_buffers();
     // SAFETY: the caller holds MAIN for c_p, which keeps the private queues live.
     unsafe {
-        crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
-            c_p.as_ptr(),
-            input,
-            process.trace_flags_word(),
-            input.sig_inq(&mut msgq),
-        );
+        use crate::erl_proc_sig_queue::handle::raw;
+        raw::erts_proc_sig_fetch_begin(&mut (*c_p.as_ptr()).heap.abi.sig_qs);
+        if queued {
+            let mut msgq = input.lock_msgq();
+            raw::erts_proc_sig_fetch(
+                c_p.as_ptr(),
+                input,
+                input.trace_flags_word(),
+                input.sig_inq(&mut msgq),
+            );
+        }
     }
+    queued
 }
 
 /// Queue the undecoded distributed spawn argument list followed by `dist_spawn_init` onto the
@@ -1752,13 +1768,44 @@ pub(crate) fn receive_probe_from_header(
     crate::CP::bif_p(c_p).proc_ptr()
 }
 
-/// Park the process at the receive continuation, releasing the receive lock.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1201 (beam_jit_wait_locked)
-// and emu/msg_instrs.tab:110 (wait clears F_DELAY_GC), OTP-29.1.1.
+/// Park the process at the continuation `cp` after a receive found nothing: a signal queued
+/// since then keeps it active, and the receive at `cp` looks again.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1201 (beam_jit_wait_locked),
+// OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_wait_locked(
     c_p: *mut arinsal_beamasm::ProcessHeader,
     cp: arinsal_term::ErtsCodePtr,
+) {
+    wait_at(c_p, cp, crate::Process::clear_active_unless_queued);
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitLockedFn = beam_jit_wait_locked;
+
+/// Park the process at the continuation `cp`, a wait without clauses: no message ends it, so
+/// queued ones do not matter.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1203-1206 (beam_jit_wait_unlocked),
+// OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_wait_unlocked(
+    c_p: *mut arinsal_beamasm::ProcessHeader,
+    cp: arinsal_term::ErtsCodePtr,
+) {
+    wait_at(c_p, cp, |p| {
+        p.proc_state().read_band_mb(!crate::psflg::ACTIVE);
+        true
+    });
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitUnlockedFn =
+    beam_jit_wait_unlocked;
+
+/// The body of both waits; `clear_active` returns whether it cleared `ERTS_PSFLG_ACTIVE`.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1201 (beam_jit_wait_locked)
+// and emu/msg_instrs.tab:110 (wait clears F_DELAY_GC), OTP-29.1.1.
+#[inline(always)]
+fn wait_at(
+    c_p: *mut arinsal_beamasm::ProcessHeader,
+    cp: arinsal_term::ErtsCodePtr,
+    clear_active: impl FnOnce(&crate::Process) -> bool,
 ) {
     // SAFETY: generated wait runs with MAIN held, so these process fields are the caller's.
     unsafe {
@@ -1766,18 +1813,19 @@ pub extern "C" fn beam_jit_wait_locked(
         (*c_p).arity = 0;
     }
     let p = receive_probe_from_header(c_p);
-    // The receive lock is held until the ACTIVE check is done.
-    if p.receive_timer().load(Ordering::Acquire) != crate::erl_process::PTMR_TIMEDOUT {
-        crate::erts_wait_clear_active(p.proc_state());
+    // A timeout that fired already has found the process active: it stays active. SeqCst after
+    // the clear, against `proc_timeout_common`, which marks the timer and then reads the state.
+    if clear_active(&p)
+        && p.receive_timer().load(Ordering::SeqCst) == crate::erl_process::PTMR_TIMEDOUT
+    {
+        p.proc_state().read_bor_nob(crate::psflg::ACTIVE);
     }
-    p.release_receive_lock();
     // SAFETY: as above; no borrow of the process is live here.
     unsafe {
         (*c_p).current = std::ptr::null();
         (*c_p).i = cp;
     }
 }
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitLockedFn = beam_jit_wait_locked;
 
 /// Run the schedule-in message queue monitor check on the PSD slot and the private queue.
 /// Returns whether a session has a queue length limit.

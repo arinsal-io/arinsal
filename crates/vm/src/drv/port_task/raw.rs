@@ -373,6 +373,7 @@ impl Drop for OutputvBuf<'_> {
     fn drop(&mut self) {
         binary::free_binary(self.cbin);
         if self.evp != self.default {
+            std::hint::cold_path();
             erts_free(ErtsAlcType::TMP, self.evp.cast());
         }
     }

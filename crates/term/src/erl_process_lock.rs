@@ -189,6 +189,7 @@ pub fn erts_proc_raw_trylock(p: &NativeAbi, locks: ErtsProcLocks) -> ErtsProcLoc
         if lflgs == expct_lflgs {
             return 0;
         }
+        std::hint::cold_path();
         if lflgs & locks != 0 {
             return lflgs;
         }

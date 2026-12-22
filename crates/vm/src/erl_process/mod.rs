@@ -20,8 +20,8 @@
 //! `schedule_process` sets `ACTIVE`; `change_proc_schedule_state` makes a run-queue entry
 //! only when the new state is `ACTIVE` and neither `SUSPENDED`, running nor `IN_RUNQ`, so
 //! exactly one setter enqueues. A process that finds no message in `receive` clears `ACTIVE`
-//! (`beam_jit_wait_locked`) under `ERTS_PROC_LOCKS_MSG_RECEIVE` after its last fetch; a
-//! sender that enqueues after that fetch sets `ACTIVE` again. At schedule-out `erts_schedule` clears `RUNNING` and enqueues the process again
+//! (`beam_jit_wait_locked`) unless an in-queue bit is set in the same word; a sender whose bit comes
+//! later sets `ACTIVE` again. At schedule-out `erts_schedule` clears `RUNNING` and enqueues the process again
 //! when `ACTIVE`/`ACTIVE_SYS` is still set, so a signal that arrived while it ran is not lost.
 //! The scheduler accounts for reductions.
 //!
@@ -381,15 +381,6 @@ impl Process {
     #[inline(always)]
     pub(crate) fn lock_main(&self) -> MainLock<'_> {
         MainLock::lock(self.native_abi())
-    }
-
-    /// `erts_proc_lock(p, ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS)` at schedule-in.
-    // Port of erts/emulator/beam/erl_process.c:10193 (erts_schedule), OTP-29.1.1.
-    #[inline]
-    fn lock_main_status(&self) -> (MainLock<'_>, StatusLock<'_>) {
-        let lock = self.native_abi();
-        process_lock::flags::erts_proc_lock(lock, ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS);
-        (MainLock::locked(lock), StatusLock::locked(lock))
     }
 
     /// `erts_proc_trylock(p, ERTS_PROC_LOCK_MAIN)`.
