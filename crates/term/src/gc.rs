@@ -239,6 +239,10 @@ pub(crate) fn deallocate_young_generation(
     heap_free(ErtsAlcType::HEAP, original_heap);
 }
 
+/// Of the cells the sweep copies right behind their references, every eighth goes to
+/// [`Copier::move_cells`]: a long list gets there soon, and short lists rarely pay for the call.
+const CELLS_BEHIND: u32 = 8;
+
 struct Copier<'a> {
     from: &'a mut FromSpace,
     major: bool,
@@ -307,7 +311,7 @@ impl Copier<'_> {
         }
     }
 
-    /// Evacuate a cell. Returns its head, or `THE_NON_VALUE` unless it moved to the swept space.
+    /// Evacuate a cell. Returns whether it went to the swept space, right behind `orig`.
     // Port of erts/emulator/beam/erl_gc.c:1701-1711 (do_minor, TAG_PRIMARY_LIST), OTP-29.1.1.
     #[inline(always)]
     fn evacuate_list<const MATURE: bool, const INTO_OLD: bool>(
@@ -316,7 +320,7 @@ impl Copier<'_> {
         orig: HeapAddr,
         n_htop: &mut HeapTop,
         old_htop: &mut HeapTop,
-    ) -> u64 {
+    ) -> bool {
         let address = usize::try_from(gval - 1).unwrap();
         let source = HeapAddr::from_addr(address);
         let car = source.read();
@@ -327,9 +331,9 @@ impl Copier<'_> {
         } else if self.in_young_gen(address) {
             let top = if INTO_OLD { old_htop } else { n_htop };
             move_cons(source, car, top, orig);
-            return car;
+            return top.at.addr() == orig.add(3).addr();
         }
-        crate::THE_NON_VALUE
+        false
     }
 
     // Port of erts/emulator/beam/erl_gc.c:1688-1699 (do_minor, TAG_PRIMARY_BOXED), OTP-29.1.1.
@@ -388,6 +392,7 @@ impl Copier<'_> {
         let mut n_htop = self.n_htop;
         let mut old_htop = self.old_htop;
         let mut n_hp = HeapAddr::from_addr(start);
+        let mut cells_behind = 0u32;
         while n_hp.addr()
             != if INTO_OLD {
                 old_htop.at.addr()
@@ -408,7 +413,7 @@ impl Copier<'_> {
             // matching erts's switch lowering, with IMMED1 (0b11) and LIST (0b01) on bit 0 = 1.
             if gval & 1 != 0 {
                 if gval & 2 == 0 {
-                    let car = self.evacuate_list::<MATURE, INTO_OLD>(
+                    let behind = self.evacuate_list::<MATURE, INTO_OLD>(
                         gval,
                         n_hp,
                         &mut n_htop,
@@ -416,28 +421,19 @@ impl Copier<'_> {
                     );
                     #[cfg(debug_assertions)]
                     self.verify_swept_term(Term(n_hp.read()));
-                    if car & 3 == 3 {
-                        let (top, mature) = if INTO_OLD {
-                            (old_htop, n_htop)
-                        } else {
-                            (n_htop, old_htop)
-                        };
-                        let cdr = n_hp.add(2);
-                        if cdr.addr() + 8 == top.at.addr() {
-                            // The cell went right behind its reference and its head needs no
-                            // scan: go on with its tail, the last word below the top.
-                            n_hp = cdr;
-                            let next = cdr.read();
-                            if next & 3 == 1 {
-                                let (at, top, mature) =
-                                    self.move_cells::<MATURE, INTO_OLD>(next, cdr, top, mature);
-                                (n_htop, old_htop) = if INTO_OLD {
-                                    (mature, top)
-                                } else {
-                                    (top, mature)
-                                };
-                                n_hp = at;
+                    if behind {
+                        // In a longer list whose heads need no scan every cell gets here.
+                        cells_behind += 1;
+                        if cells_behind.is_multiple_of(CELLS_BEHIND) && n_hp.add(1).read() & 3 == 3
+                        {
+                            let top = if INTO_OLD { old_htop } else { n_htop };
+                            let (at, end) = self.move_cells::<MATURE, INTO_OLD>(n_hp.add(2), top);
+                            if INTO_OLD {
+                                old_htop.at = end;
+                            } else {
+                                n_htop.at = end;
                             }
+                            n_hp = at;
                             continue;
                         }
                     }
@@ -468,43 +464,38 @@ impl Copier<'_> {
         self.old_htop = old_htop;
     }
 
-    /// Evacuate the list `gval` whose reference `at` is the last word below `top`. The first
-    /// cell goes right behind it, so while heads need no scan the sweep would copy the
-    /// following cells there one after another; they are moved in one loop instead, whole
-    /// blocks at a time when they are adjacent. Object order, tenuring and forwarding cells are
-    /// those of the cell-by-cell sweep. Returns the next word to scan and the new tops.
+    /// Move cells of the list whose reference `at` is the last word below `top`. The first cell
+    /// goes right behind it, so while heads need no scan the sweep would copy the following
+    /// cells there one after another; they are moved in one loop instead, whole blocks at a time
+    /// when they are adjacent. Object order and forwarding cells are those of the cell-by-cell
+    /// sweep, which goes on at the returned word with the returned top: at the head of the last
+    /// cell when it needs a scan, else at the reference to the first term not moved.
     // Speed deviation from erts/emulator/beam/erl_gc.c (do_minor and sweep), which returns to
     // the scan pointer after every cell. A call by value: the sweep keeps its own few variables
     // in registers.
     #[inline(never)]
     fn move_cells<const MATURE: bool, const INTO_OLD: bool>(
         &self,
-        mut gval: u64,
         mut at: HeapAddr,
         mut top: HeapTop,
-        mut mature_top: HeapTop,
-    ) -> (HeapAddr, HeapTop, HeapTop) {
+    ) -> (HeapAddr, HeapAddr) {
         // Cells left before the next look for a block; a failed one means the run breaks soon.
         let mut singles = 1;
-        let next_scanned = loop {
+        let mut gval = at.read();
+        while gval & 3 == 1 {
             let address = usize::try_from(gval - 1).unwrap();
             let source = HeapAddr::from_addr(address);
             let car = source.read();
-            if car == crate::THE_NON_VALUE {
-                at.write(source.add(1).read());
-                break at.add(1);
-            }
-            if MATURE && self.mature.contains(address) {
-                move_cons(source, car, &mut mature_top, at);
-                break at.add(1);
-            }
-            if !self.in_young_gen(address) {
-                break at.add(1);
+            if car == crate::THE_NON_VALUE
+                || MATURE && self.mature.contains(address)
+                || !self.in_young_gen(address)
+            {
+                break;
             }
             let cell = top.at;
             move_cons(source, car, &mut top, at);
             if car & 3 != 3 {
-                break cell;
+                return (cell, top.at);
             }
             at = cell.add(1);
             let mut next = at.read();
@@ -525,12 +516,9 @@ impl Copier<'_> {
                     }
                 }
             }
-            if next & 3 != 1 {
-                break at;
-            }
             gval = next;
-        };
-        (next_scanned, top, mature_top)
+        }
+        (at, top.at)
     }
 
     #[cfg(debug_assertions)]

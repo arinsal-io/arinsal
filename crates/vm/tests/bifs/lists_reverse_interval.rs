@@ -62,7 +62,7 @@ one(Filler, N, Kind, MinHeap) ->
     end.
 
 interval() ->
-    Lengths = lists:seq(0, 9) ++ [39, 40, 41, 59, 60, 61, 119, 120, 121, 241],
+    Lengths = lists:seq(0, 9) ++ [16, 17, 18, 19, 32, 33, 34, 35, 39, 40, 41, 59, 60, 61, 119, 120, 121, 241],
     [{F, N, K, H, one(F, N, K, H)}
      || H <- [233, 376],
         F <- lists:seq(0, 23),

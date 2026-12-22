@@ -20,5 +20,8 @@ Reference documentation for Arinsal, for users and contributors.
   - [Inet port protocol](runtime/inet-port-protocol.md)
   - [Building binaries from byte lists](runtime/byte-list-building.md)
   - [Slot pair moves in the x86 JIT](runtime/jit-slot-pair-moves.md)
+  - [Finding an atom by its name](runtime/atom-lookup.md)
+  - [Large integers to decimal text](runtime/integer-to-text.md)
+  - [UTF-8 binaries to lists](runtime/utf8-to-list.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

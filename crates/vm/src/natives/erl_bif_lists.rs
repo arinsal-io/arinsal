@@ -7,7 +7,9 @@ use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_trap_export};
 use crate::natives::raw::{cons, link_cell, set_result_cdr};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::raw::cons_run::{CellAreas, count_cells, reverse_cells};
+use arinsal_term::raw::cons_run::{
+    CellAreas, FEW_REVERSED, count_cells, reverse_ahead, reverse_rest, reverse_singly,
+};
 use arinsal_term::raw::{Cons, SubtractUnion, Tuple};
 use arinsal_term::{
     ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch,
@@ -862,9 +864,50 @@ fn lists_reverse_onheap(
     let alloc_end = alloc_start
         .wrapping_add(max_cells * 2)
         .min(heap_limit.wrapping_sub(2));
-    let areas = || CellAreas::new(p.heap());
-    let (alloc_top, list, tail) = reverse_cells(areas, alloc_start, alloc_end, list, tail);
-    let cells = (alloc_top as usize - alloc_start as usize) / 16;
+    // Most lists are short and end here.
+    let (mut alloc_top, mut list, mut tail) = (alloc_start, list, tail);
+    loop {
+        let few_end = alloc_top.wrapping_add(2 * FEW_REVERSED).min(alloc_end);
+        (alloc_top, list, tail) = reverse_singly(alloc_top, few_end, list, tail);
+        if !is_list(list) || alloc_top >= alloc_end {
+            return lists_reverse_onheap_end(c_p, i, p, alloc_top, list, tail);
+        }
+        let room = (alloc_end as usize - alloc_top as usize) / 16;
+        if reverse_ahead(p.heap(), list, room) {
+            return lists_reverse_onheap_long(c_p, i, p, alloc_top, alloc_end, list);
+        }
+    }
+}
+
+/// The rest of a longer list, apart from [`lists_reverse_onheap`] so that a short one pays
+/// nothing for it.
+// Speed deviation from erts (docs/runtime/byte-list-building.md).
+#[inline(never)]
+fn lists_reverse_onheap_long(
+    c_p: *mut ProcessHeader,
+    i: ErtsCodePtr,
+    p: &mut crate::CP<'_>,
+    alloc_top: *mut u64,
+    alloc_end: *mut u64,
+    list: Term,
+) -> Term {
+    let (alloc_top, list, tail) = reverse_rest(p.heap(), alloc_top, alloc_end, list);
+    lists_reverse_onheap_end(c_p, i, p, alloc_top, list, tail)
+}
+
+/// Publish the cells from `HEAP_TOP` to `alloc_top` and charge for them.
+// Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_onheap), OTP-29.1.1.
+#[inline(always)]
+fn lists_reverse_onheap_end(
+    c_p: *mut ProcessHeader,
+    i: ErtsCodePtr,
+    p: &mut crate::CP<'_>,
+    alloc_top: *mut u64,
+    list: Term,
+    tail: Term,
+) -> Term {
+    let max_cells = REVERSE_ONHEAP_PER_RED * bif_reds_left(p);
+    let cells = (alloc_top as usize - p.heap().abi.htop as usize) / 16;
     p.heap_mut().abi.htop = alloc_top;
     bump_reds(p, (cells / REVERSE_ONHEAP_PER_RED) as i32);
     if list == Term::NIL {
@@ -906,14 +949,18 @@ fn lists_reverse_alloc(
 ) -> Term {
     let max_cells = REVERSE_ALLOC_PER_RED * bif_reds_left(p);
     let areas = CellAreas::new(p.heap());
-    let (cells, lookahead) = count_cells(|| areas, list, max_cells);
+    let (cells, lookahead) = count_cells(&areas, list, max_cells);
     bump_reds(p, (cells / REVERSE_ALLOC_PER_RED) as i32);
     if lookahead != Term::NIL && !is_list(lookahead) {
         return bif_badarg(c_p);
     }
     let alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
-    let (_, list, tail) = reverse_cells(|| areas, alloc_top, alloc_end, list, tail);
+    let few_end = alloc_top.wrapping_add(2 * FEW_REVERSED).min(alloc_end);
+    let (alloc_top, mut list, mut tail) = reverse_singly(alloc_top, few_end, list, tail);
+    if alloc_top < alloc_end {
+        (_, list, tail) = reverse_rest(&areas, alloc_top, alloc_end, list);
+    }
     if list == Term::NIL {
         return tail;
     }

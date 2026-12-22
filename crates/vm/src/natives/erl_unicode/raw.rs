@@ -97,6 +97,129 @@ pub(super) fn erts_analyze_utf8(bytes: &[u8], mut left: Option<&mut i32>) -> (i3
     (res, accepted, nchars)
 }
 
+/// How many characters start in `bytes`: the bytes that are not `10xxxxxx`. No valid prefix
+/// has more characters.
+#[inline(always)]
+pub(super) fn count_starts(bytes: &[u8]) -> usize {
+    const EACH: u64 = 0x0101_0101_0101_0101;
+    let (words, rest) = bytes.as_chunks::<8>();
+    let in_words: u64 = words
+        .iter()
+        .map(|word| {
+            let word = u64::from_le_bytes(*word);
+            (((!word >> 7) | (word >> 6)) & EACH).wrapping_mul(EACH) >> 56
+        })
+        .sum();
+    in_words as usize + rest.iter().filter(|&&byte| byte & 0xC0 != 0x80).count()
+}
+
+/// [`erts_analyze_utf8`] and [`erts_make_list_from_utf8_buf`] of what it accepts in one walk from
+/// the start (docs/runtime/utf8-to-list.md): the state, the bytes and the characters accepted,
+/// the list, and the part of `heap` not used. `heap` has two words for each of
+/// [`count_starts`].
+// Port of erts/emulator/beam/erl_unicode.c:1177 (analyze_utf8) and :1293
+// (erts_make_list_from_utf8_buf), OTP-29.1.1.
+#[inline(never)]
+pub(super) fn utf8_to_list(
+    heap: Uninit<'_>,
+    bytes: &[u8],
+) -> (i32, usize, usize, Term, std::ops::Range<*mut u64>) {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let (words, start) = heap.into_words();
+    debug_assert_eq!(words.len(), 2 * count_starts(bytes));
+    let mut hp = start;
+    let mut cons = |point: u32| {
+        let next = hp.wrapping_add(2);
+        // SAFETY: each call accepts one more character of a valid prefix, for which the caller
+        // reserved two words.
+        unsafe {
+            hp.write(Term::make_small(i64::from(point)).tagged_word());
+            hp.add(1).write(make_list(next).tagged_word());
+        }
+        hp = next;
+    };
+    let mut rest = bytes;
+    let continues = |byte: u8| byte & 0xC0 == 0x80;
+    let low = |byte: u8| u32::from(byte & 0x3F);
+    let state = 'done: loop {
+        if let Some((ascii, tail)) = rest.split_first_chunk::<8>()
+            && u64::from_le_bytes(*ascii) & HIGH_BITS == 0
+        {
+            for &byte in ascii {
+                cons(u32::from(byte));
+            }
+            rest = tail;
+            continue;
+        }
+        // One by one past these eight bytes.
+        let stop = rest.len().saturating_sub(8);
+        while rest.len() > stop {
+            let first = rest[0];
+            if first & 0x80 == 0 {
+                cons(u32::from(first));
+                rest = &rest[1..];
+            } else if first & 0xE0 == 0xC0 {
+                let Some((&[_, second], tail)) = rest.split_first_chunk() else {
+                    break 'done ERTS_UTF8_INCOMPLETE;
+                };
+                if !continues(second) || first < 0xC2 {
+                    break 'done ERTS_UTF8_ERROR;
+                }
+                cons((u32::from(first & 0x1F) << 6) | low(second));
+                rest = tail;
+            } else if first & 0xF0 == 0xE0 {
+                let Some((&[_, second, third], tail)) = rest.split_first_chunk() else {
+                    break 'done ERTS_UTF8_INCOMPLETE;
+                };
+                if !continues(second)
+                    || !continues(third)
+                    || (first == 0xE0 && second < 0xA0)
+                    || (first == 0xED && second >= 0xA0)
+                {
+                    break 'done ERTS_UTF8_ERROR;
+                }
+                cons((u32::from(first & 0xF) << 12) | (low(second) << 6) | low(third));
+                rest = tail;
+            } else if first & 0xF8 == 0xF0 {
+                let Some((&[_, second, third, fourth], tail)) = rest.split_first_chunk() else {
+                    break 'done ERTS_UTF8_INCOMPLETE;
+                };
+                if !continues(second)
+                    || !continues(third)
+                    || !continues(fourth)
+                    || (first == 0xF0 && second < 0x90)
+                    || first > 0xF4
+                    || (first == 0xF4 && second >= 0x90)
+                {
+                    break 'done ERTS_UTF8_ERROR;
+                }
+                cons(
+                    (u32::from(first & 0x7) << 18)
+                        | (low(second) << 12)
+                        | (low(third) << 6)
+                        | low(fourth),
+                );
+                rest = tail;
+            } else {
+                break 'done ERTS_UTF8_ERROR;
+            }
+        }
+        if rest.is_empty() {
+            break ERTS_UTF8_OK;
+        }
+    };
+    let list = if hp == start {
+        Term::NIL
+    } else {
+        // SAFETY: the word before `hp` is the tail of the last cell written above.
+        unsafe { hp.sub(1).write(Term::NIL.tagged_word()) };
+        make_list(start)
+    };
+    let chars = (hp.addr() - start.addr()) / 16;
+    let unused = hp..start.wrapping_add(words.len());
+    (state, bytes.len() - rest.len(), chars, list, unused)
+}
+
 /// Prepend the last `num` code points of an analyzed UTF-8 prefix to `tail`.
 // Port of erts/emulator/beam/erl_unicode.c:1293 (erts_make_list_from_utf8_buf), OTP-29.1.1.
 #[inline(never)]

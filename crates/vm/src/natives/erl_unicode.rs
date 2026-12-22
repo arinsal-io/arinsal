@@ -1157,7 +1157,25 @@ fn do_bif_utf8_to_list(
     with_aligned_bytes(orig_bin, |bytes| {
         let size = bytes.len();
         let mut left = allowed_iterations(p.process()) as i32;
-        if state == ERTS_UTF8_ANALYZE_MORE {
+        let starts = if state == ERTS_UTF8_ANALYZE_MORE && num_bytes_to_process == 0 {
+            raw::count_starts(bytes)
+        } else {
+            0
+        };
+        // erts analyzes and builds without a trap when the iterations last for both. Then one
+        // walk does both; otherwise they are the two phases below.
+        let in_one_walk = starts != 0 && 2 * starts <= left as usize;
+        let mut built = tail;
+        if in_one_walk {
+            let heap = p.heap_mut();
+            let (found, accepted, chars, list, unused) =
+                raw::utf8_to_list(heap.halloc(2 * starts), bytes);
+            heap.hrelease(unused.end, unused.start);
+            (state, num_bytes_to_process, built) = (found, accepted, list);
+            // One charge for each phase of erts.
+            cost_to_proc(p, chars as i64);
+            cost_to_proc(p, chars as i64);
+        } else if state == ERTS_UTF8_ANALYZE_MORE {
             let (analyzed, end, numchar) =
                 raw::erts_analyze_utf8(&bytes[num_bytes_to_process..], Some(&mut left));
             state = analyzed;
@@ -1176,8 +1194,8 @@ fn do_bif_utf8_to_list(
             }
         }
         // Everything is analyzed: build.
-        let converted = if num_bytes_to_process == 0 {
-            tail
+        let converted = if in_one_walk || num_bytes_to_process == 0 {
+            built
         } else {
             let (list, num_built, num_eaten) = do_utf8_to_list(
                 p,

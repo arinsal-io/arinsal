@@ -143,9 +143,10 @@ fn integer_to_binary_big(c_p: *mut ProcessHeader, num: Term, base: usize) -> Ter
     } else {
         bump_reds(p, (digits / DIGITS_PER_RED) as i32);
     }
-    let mut bytes = arinsal_arith::big::TmpBuf::uninit(digits);
-    let text = arinsal_arith::big::erts_big_to_binary_bytes(num, base, &mut bytes);
-    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(text)
+    arinsal_arith::big::with_text_buffer(digits, |bytes| {
+        let text = arinsal_arith::big::erts_big_to_binary_bytes(num, base, bytes);
+        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(text)
+    })
 }
 
 /// `erts_schedule_bif(BIF_P, args, BIF_I, &BIF_TRAP_EXPORT(bif)->info.mfa, bif,

@@ -14,7 +14,7 @@ use arinsal_term::raw::Cons;
 use arinsal_term::raw::byte_stage::{
     ByteStage, Output, STAGE_INLINE, SavedStage, StagedBytes, StagedLeaf,
 };
-use arinsal_term::raw::cons_run::{CellAreas, count_byte_run};
+use arinsal_term::raw::cons_run::{BlockAreas, count_byte_run};
 use arinsal_term::raw::estack::{ErtsEStack, ErtsSavedEStack};
 use arinsal_term::{ConsHeapChain, ProcessHeap, ProcessHeapHandle, Term};
 use std::mem::MaybeUninit;
@@ -77,15 +77,9 @@ trait Sink {
     /// Take the byte of a head, or report that the size overflows.
     fn byte(&mut self, head: Term) -> bool;
 
-    /// Take byte heads from `*list`, the tail of the cell `prev`, for at most `ticks` yield
+    /// Take byte heads from `*list` for at most `ticks` yield
     /// counts; returns the counts used.
-    fn run(
-        &mut self,
-        areas: impl Fn() -> CellAreas,
-        prev: Term,
-        list: &mut Term,
-        ticks: usize,
-    ) -> usize;
+    fn run(&mut self, areas: impl BlockAreas, list: &mut Term, ticks: usize) -> usize;
 
     /// Take a bitstring, or say why not: `Type` for a bitstring of the wrong unit.
     fn leaf(&mut self, term: Term) -> Option<IolistAction>;
@@ -127,7 +121,7 @@ fn walk<S: Sink>(
                     && Cons::list_val(after).is_some()
                 {
                     let ticks = (yield_count - 1) as usize;
-                    yield_count -= sink.run(|| CellAreas::new(heap), obj, &mut tail, ticks) as i32;
+                    yield_count -= sink.run(heap, &mut tail, ticks) as i32;
                 }
             } else {
                 match sink.leaf(head) {
@@ -200,13 +194,12 @@ struct SizeSink(usize);
 /// [`count_byte_run`] apart from the walk, whose few values then stay in registers.
 #[inline(never)]
 fn size_run(
-    areas: impl Fn() -> CellAreas,
-    prev: Term,
+    areas: impl BlockAreas,
     mut list: Term,
     cells: usize,
     ticks: usize,
 ) -> (usize, usize, Term) {
-    let (cells, used) = count_byte_run(areas, prev, &mut list, cells, ticks);
+    let (cells, used) = count_byte_run(areas, &mut list, cells, ticks);
     (cells, used, list)
 }
 
@@ -221,14 +214,8 @@ impl Sink for SizeSink {
     }
 
     #[inline(always)]
-    fn run(
-        &mut self,
-        areas: impl Fn() -> CellAreas,
-        prev: Term,
-        list: &mut Term,
-        ticks: usize,
-    ) -> usize {
-        let (cells, used, next) = size_run(areas, prev, *list, (usize::MAX - self.0) / 8, ticks);
+    fn run(&mut self, areas: impl BlockAreas, list: &mut Term, ticks: usize) -> usize {
+        let (cells, used, next) = size_run(areas, *list, (usize::MAX - self.0) / 8, ticks);
         self.0 += 8 * cells;
         *list = next;
         used
@@ -276,6 +263,8 @@ pub(crate) fn generic_iolist_size(state: &mut IolistState, p: &mut crate::CP<'_>
 struct LeafRef {
     at: usize,
     leaf: Term,
+    start: usize,
+    bits: usize,
 }
 
 /// A parked conversion. The process does not collect while its magic binary holds one, so the
@@ -315,12 +304,6 @@ fn should_copy<const VEC: bool>(start: usize, bits: usize) -> bool {
     !VEC || bits <= IOL2V_COPY_THRESHOLD || !start.is_multiple_of(8)
 }
 
-/// Whether `iolist_to_iovec/1` copies a referenced leaf.
-fn copies_leaf(leaf: Term) -> bool {
-    let (_, start, bits) = raw::get_bitstring(leaf).expect("a bitstring leaf");
-    should_copy::<true>(start, bits)
-}
-
 /// Collects a conversion's output; `UNIT` is 1 for `list_to_bitstring/1`, else 8, and `VEC`
 /// holds for `iolist_to_iovec/1`.
 struct GatherSink<'a, const UNIT: usize, const VEC: bool> {
@@ -348,7 +331,12 @@ fn reference<const UNIT: usize, const VEC: bool>(
         };
         *ref_bits = sum;
     }
-    refs.push(LeafRef { at, leaf });
+    refs.push(LeafRef {
+        at,
+        leaf,
+        start,
+        bits,
+    });
     IolistAction::Ok
 }
 
@@ -362,15 +350,9 @@ impl<const UNIT: usize, const VEC: bool> Sink for GatherSink<'_, UNIT, VEC> {
     }
 
     #[inline(always)]
-    fn run(
-        &mut self,
-        areas: impl Fn() -> CellAreas,
-        prev: Term,
-        list: &mut Term,
-        ticks: usize,
-    ) -> usize {
+    fn run(&mut self, areas: impl BlockAreas, list: &mut Term, ticks: usize) -> usize {
         let most = if Self::ERTS_COUNTS { ticks } else { usize::MAX };
-        let (cells, used) = self.stage.push_run(areas, prev, list, most, ticks);
+        let (cells, used) = self.stage.push_run(areas, list, most, ticks);
         if Self::ERTS_COUNTS { cells } else { used }
     }
 
@@ -480,19 +462,22 @@ impl Publication {
                 }
                 *left -= (n / (COPY_BITS_PER_YIELD / 8)) as i32;
             }
-            let Some(LeafRef { leaf, .. }) = next else {
+            let Some(LeafRef {
+                leaf, start, bits, ..
+            }) = next
+            else {
                 break;
             };
             *left -= 1;
             if *left <= 0 {
                 return false;
             }
-            if VEC && !copies_leaf(leaf) {
+            if !should_copy::<VEC>(start, bits) {
                 self.vec_enqueue(p, Some(leaf));
             } else {
                 let most = (*left as usize + 1) * COPY_BITS_PER_YIELD;
                 let output = self.output.as_mut().expect("copied leaves have an output");
-                let (n, rest) = output.append_leaf(leaf, self.leaf_bits, most);
+                let (n, rest) = output.append_leaf(leaf, (start, bits), self.leaf_bits, most);
                 if rest != 0 {
                     self.leaf_bits += n;
                     return false;

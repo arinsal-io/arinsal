@@ -3,7 +3,7 @@
 //! Port of `BIG_V`, `BIG_SIGN`, `BIG_SIZE`, `BIG_DIGIT`, and the digit routines in
 //! `erts/emulator/beam/big.h`, `big.c`, and the integer conversions in `utils.c`, OTP-29.1.1.
 
-use super::{ArithError, ArithResult, NEG_BIG, POS_BIG};
+use super::{ArithError, ArithResult, NEG_BIG, POS_BIG, decimal};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::raw::with_bignum_digits;
 use arinsal_term::{HeapAlloc, MAX_SMALL, ProcessHeap, Term, TermBuilder, exc};
@@ -2521,12 +2521,8 @@ struct DcPowCache {
 // Port of erts/emulator/beam/big.c:2589-2597 (big_integer_estimate, I_lg), OTP-29.1.1.
 pub(crate) fn big_integer_estimate(term: Term, base: usize) -> usize {
     with_bignum_digits(term, |digits, negative| {
-        let mut top = *digits.last().expect("a bignum has digits");
-        let mut top_bits = 0_usize;
-        while top != 0 {
-            top >>= 1;
-            top_bits += 1;
-        }
+        let top = *digits.last().expect("a bignum has digits");
+        let top_bits = (u64::BITS - top.leading_zeros()) as usize;
         let lg = (digits.len() - 1) * 64 + top_bits - 1;
         let mut estimate = (((lg + 1) as f64) / super::LOG2_BASE[base - 2]) as usize + 1;
         if negative {
@@ -2538,23 +2534,20 @@ pub(crate) fn big_integer_estimate(term: Term, base: usize) -> usize {
 }
 
 /// `erts_big_to_binary_bytes(x, base, buf, buf_sz)`: writes the characters of bignum `x` at the
-/// end of `buf` (`write_string` stores each one before the previous) and returns their count.
-/// `buf` holds `big_integer_estimate(x, base)` bytes.
-// Port of erts/emulator/beam/big.c:3311-3337 (write_string, erts_big_to_binary_bytes),
-// OTP-29.1.1.
+/// end of `buf` and returns them. `buf` holds `big_integer_estimate(x, base)` bytes.
+// Port of erts/emulator/beam/big.c:3326-3337 (erts_big_to_binary_bytes), OTP-29.1.1. The digits
+// are written into `buf` directly, where erts copies them through `write_string`.
 pub(crate) fn erts_big_to_binary_bytes(
     term: Term,
     base: usize,
     buf: &mut [MaybeUninit<u8>],
 ) -> &[u8] {
-    let mut big_str = buf.iter_mut().rev();
-    let n = write_big(term, base, |c| {
-        big_str
-            .next()
-            .expect("big integer output capacity")
-            .write(c);
-    })
-    .expect("erts_big_to_binary_bytes of a bignum");
+    assert!(
+        buf.len() >= big_integer_estimate(term, base),
+        "big integer output capacity"
+    );
+    let mut cursor = buf.as_mut_ptr_range().end.cast::<u8>();
+    let n = write_big(term, base, &mut cursor);
     // SAFETY: write_big initializes n bytes backwards from the end of the buffer.
     unsafe { buf[buf.len() - n..].assume_init_ref() }
 }
@@ -2573,84 +2566,48 @@ pub(crate) fn erts_big_to_string(term: Term, base: usize, buf: &mut [u8]) -> &[u
 /// `*hpp`, which must have `2 * big_integer_estimate(x, base)` writable words, and advances it.
 // Port of erts/emulator/beam/big.c:3291-3309 (write_list, erts_big_to_list), OTP-29.1.1.
 pub(crate) fn erts_big_to_list(term: Term, base: usize, hpp: &mut usize) -> Term {
-    let mut hp = *hpp as *mut u64;
-    let mut res = Term::NIL;
-    write_big(term, base, |c| {
-        // SAFETY: `big_integer_estimate` bounds the characters `write_big` emits, and the
-        // caller reserved two words for each of them at `*hpp`.
-        unsafe {
-            hp.write(Term::make_small(i64::from(c)).tagged_word());
-            hp.add(1).write(res.tagged_word());
-            res = Term::from_raw_bits(hp as usize as u64 | 1);
-            hp = hp.add(2);
-        }
+    super::with_text_buffer(big_integer_estimate(term, base), |chars| {
+        let text = erts_big_to_binary_bytes(term, base, chars);
+        buf_to_intlist(hpp, text, Term::NIL)
     })
-    .expect("erts_big_to_list of a bignum");
-    *hpp = hp as usize;
-    res
 }
 
-// Port of erts/emulator/beam/big.c (write_big), OTP-29.1.1.
-fn write_big(term: Term, base: usize, mut write_char: impl FnMut(u8)) -> Option<usize> {
-    if !(2..=36).contains(&base) {
-        return None;
-    }
+/// Room for the words of any bignum with fewer than `2 * WRITE_BIG_DC_THRESHOLD` characters: a
+/// character of base 36 is worth 5.17 bits.
+const SIMPLE_WORDS: usize = (2 * WRITE_BIG_DC_THRESHOLD * 6).div_ceil(64);
+
+/// The characters of bignum `term` in `base`, stored backwards from `*cursor`, and their count.
+/// The caller has room for `big_integer_estimate(term, base)` of them.
+// Port of erts/emulator/beam/big.c:3198 (write_big), OTP-29.1.1. A number short enough for
+// write_big_simple is divided down in a copy on the stack, where erts allocates one.
+fn write_big(term: Term, base: usize, cursor: &mut *mut u8) -> usize {
+    assert!((2..=36).contains(&base));
     with_bignum_digits(term, |digits, negative| {
-        let largest_power = super::LARGEST_POWER_OF_BASE[base - 2];
-        let mut written = 0_usize;
-
-        // The one-digit path is shared with erts_big_to_string and does not allocate scratch.
-        if digits.len() == 1 && digits[0] < largest_power {
-            let mut remainder = digits[0];
-            if remainder == 0 {
-                write_char(b'0');
-                written += 1;
-            } else {
-                while remainder != 0 {
-                    write_char(base_digit((remainder % base as u64) as u8));
-                    remainder /= base as u64;
-                    written += 1;
-                }
-            }
-            if negative {
-                write_char(b'-');
-                written += 1;
-            }
-            return written;
-        }
-
         let width_estimate =
             ((digits.len() as f64 * 64.0) / super::LOG2_BASE[base - 2]) as usize + 2;
-        let mut digits = TmpBuf::from_slice(digits);
-        if width_estimate >= 2 * WRITE_BIG_DC_THRESHOLD {
+        let mut written = if width_estimate >= 2 * WRITE_BIG_DC_THRESHOLD {
+            let mut digits = TmpBuf::from_slice(digits);
             let cache = build_dc_powers(base, width_estimate).expect("cache build failed");
-            let mut buffer = TmpBuf::<MaybeUninit<u8>>::uninit(width_estimate);
-            let mut cursor = buffer.as_mut_ptr_range().end.cast::<u8>();
-            let count = write_big_dc_top(&mut digits, base, &mut cursor, &cache);
-            // SAFETY: write_big_dc_top wrote exactly count bytes backwards from the end.
-            let chars = unsafe { std::slice::from_raw_parts(cursor, count) };
-            chars.iter().rev().copied().for_each(&mut write_char);
-            written += count;
+            write_big_dc_top(&mut digits, base, cursor, &cache)
         } else {
-            let mut buffer = TmpBuf::<MaybeUninit<u8>>::uninit(width_estimate);
-            let mut cursor = buffer.as_mut_ptr_range().end.cast::<u8>();
-            let count = write_big_simple(&mut digits, base, &mut cursor, 0);
-            // SAFETY: write_big_simple wrote exactly count bytes backwards from the end.
-            let chars = unsafe { std::slice::from_raw_parts(cursor, count) };
-            chars.iter().rev().copied().for_each(&mut write_char);
-            written += count;
-        }
-        drop(digits);
+            let mut copy = [MaybeUninit::uninit(); SIMPLE_WORDS];
+            let digits = copy[..digits.len()].write_copy_of_slice(digits);
+            write_big_simple(digits, base, cursor, 0)
+        };
         if negative {
-            write_char(b'-');
+            write_backward(cursor, b'-');
             written += 1;
         }
         written
     })
+    .expect("write_big of a bignum")
 }
 
 // Port of erts/emulator/beam/big.c (write_big_simple), OTP-29.1.1.
 fn write_big_simple(value: &mut [u64], base: usize, cursor: &mut *mut u8, width: usize) -> usize {
+    if base == 10 {
+        return write_big_decimal(value, cursor, width);
+    }
     let digits_per_word = usize::from(super::DIGITS_PER_SIGNED_INT[base - 2]);
     let largest_power = super::LARGEST_POWER_OF_BASE[base - 2];
     let mut written = 0_usize;
@@ -2705,11 +2662,59 @@ fn write_big_simple(value: &mut [u64], base: usize, cursor: &mut *mut u8, width:
     written
 }
 
+/// [`write_big_simple`] in base ten.
+// Port of erts/emulator/beam/big.c:2613 (write_big_simple), OTP-29.1.1, with the arithmetic of
+// `decimal`.
+fn write_big_decimal(value: &mut [u64], cursor: &mut *mut u8, width: usize) -> usize {
+    let mut active_size = value.len();
+    let mut written = 0;
+    loop {
+        let mut chunk = decimal::div_chunk(&mut value[..active_size]);
+        if value[active_size - 1] == 0 {
+            active_size -= 1;
+        }
+        if active_size == 0 {
+            // The leading chunk, without its zeros.
+            while let Some((rest, text)) = decimal::split_eight(chunk) {
+                write_text_backward(cursor, text);
+                written += text.len();
+                chunk = rest;
+            }
+            let (text, len) = decimal::leading_text(chunk);
+            for &byte in text[text.len() - len..].iter().rev() {
+                write_backward(cursor, byte);
+            }
+            written += len;
+            break;
+        }
+        let (top, middle, low) = decimal::chunk_text(chunk);
+        write_text_backward(cursor, low);
+        write_text_backward(cursor, middle);
+        write_text_backward(cursor, top);
+        written += decimal::CHUNK_DIGITS;
+    }
+    while written < width.max(1) {
+        write_backward(cursor, b'0');
+        written += 1;
+    }
+    written
+}
+
+/// [`write_backward`] of a whole piece of text.
+#[inline(always)]
+fn write_text_backward<const N: usize>(cursor: &mut *mut u8, text: [u8; N]) {
+    // SAFETY: as for `write_backward`.
+    unsafe {
+        *cursor = cursor.sub(N);
+        cursor.cast::<[u8; N]>().write_unaligned(text);
+    }
+}
+
 // Port of erts/emulator/beam/big.c (write_big_simple output cursor), OTP-29.1.1.
 #[inline(always)]
 fn write_backward(cursor: &mut *mut u8, byte: u8) {
-    // SAFETY: write_big sizes the scratch buffers for all emitted digits and the sign.
-    // The D&C low slots pad to their assigned width inside the same scratch buffer.
+    // SAFETY: the caller of write_big has room for all emitted digits and the sign.
+    // The D&C low slots pad to their assigned width inside the same buffer.
     unsafe {
         *cursor = cursor.sub(1);
         cursor.write(byte);

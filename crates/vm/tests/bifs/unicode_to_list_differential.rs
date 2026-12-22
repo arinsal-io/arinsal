@@ -74,6 +74,47 @@ reds(A, E) ->
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
+/// Every kind of sequence, whole, cut short and wrong, at every offset around a block of eight
+/// bytes, with every length of ASCII behind it.
+#[test]
+fn sequences_at_every_offset_match_otp() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(unicode_offsets_differential).
+-export([run/0]).
+run() ->
+    Sequences = [<<16#C2, 16#80>>, <<16#DF, 16#BF>>, <<16#E0, 16#A0, 16#80>>,
+                 <<16#ED, 16#9F, 16#BF>>, <<16#EE, 16#80, 16#80>>, <<16#EF, 16#BF, 16#BF>>,
+                 <<16#F0, 16#90, 16#80, 16#80>>, <<16#F4, 16#8F, 16#BF, 16#BF>>,
+                 <<16#C2>>, <<16#E2, 16#82>>, <<16#E2>>, <<16#F0, 16#9F, 16#98>>, <<16#F0>>,
+                 <<16#80>>, <<16#BF>>, <<16#C0, 16#80>>, <<16#C1, 16#BF>>,
+                 <<16#E0, 16#9F, 16#BF>>, <<16#ED, 16#A0, 16#80>>, <<16#E2, 16#28, 16#A1>>,
+                 <<16#E2, 16#82, 16#28>>, <<16#F0, 16#8F, 16#BF, 16#BF>>,
+                 <<16#F4, 16#90, 16#80, 16#80>>, <<16#F5, 16#80, 16#80, 16#80>>,
+                 <<16#F0, 16#28, 16#8C, 16#BC>>, <<16#F0, 16#90, 16#28, 16#BC>>,
+                 <<16#F0, 16#90, 16#8C, 16#28>>, <<16#F8, 16#88, 16#80, 16#80, 16#80>>,
+                 <<16#FE>>, <<16#FF>>],
+    [{Sequence, Before, After, unicode:characters_to_list(Input),
+      unicode:characters_to_list(unaligned(Input)),
+      unicode:characters_to_list([$x, Input | <<"y">>])}
+     || Sequence <- Sequences, Before <- lists:seq(0, 17), After <- [0, 1, 2, 3, 7, 8, 9],
+        Input <- [<<(ascii(Before))/binary, Sequence/binary, (ascii(After))/binary>>]].
+ascii(N) -> binary:part(<<"abcdefghijklmnopq">>, 0, N).
+unaligned(Bin) ->
+    Size = byte_size(Bin),
+    <<_:3, Part:Size/binary, _:5>> = <<5:3, Bin/binary, 19:5>>,
+    Part.
+"#;
+    let module = "unicode_offsets_differential";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
 #[test]
 fn unicode_trap_reductions_match_otp() {
     let reference = RefErl::start().expect("OTP 29 reference");
@@ -94,7 +135,8 @@ measure(Prep, Fun) ->
     receive {done, Delta} -> Delta end.
 
 run() ->
-    Sizes = [1000, 30000, 100000],
+    % characters_to_list analyzes and builds in one walk up to about 20000 characters.
+    Sizes = [1000, 19000, 21000, 30000, 100000],
     [begin
         AsciiList = fun() -> lists:duplicate(N, $a) end,
         AsciiBin = fun() -> binary:copy(<<"a">>, N) end,

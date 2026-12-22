@@ -9,7 +9,7 @@
 //! Speed deviation from erts/emulator/beam/erl_iolist.c (docs/runtime/byte-list-building.md),
 //! which sizes the output in a first walk and fills it in a second.
 
-use super::cons_run::{CellAreas, store_byte_run};
+use super::cons_run::{BlockAreas, store_byte_run};
 use super::{BinRef, boxed_word, copy_binary_to_buffer_raw, iolist_iovec_sub_bits};
 use crate::{BITSTRING_TAG_MASK, HEAP_BITS, ProcessHeapHandle, Term, TermBuilder};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free};
@@ -332,7 +332,7 @@ impl<'a> ByteStage<'a> {
         self.out = self.out.wrapping_add(1);
     }
 
-    /// Append at most `most` byte heads from `*list`, the tail of the cell `prev`, for at most
+    /// Append at most `most` byte heads from `*list` for at most
     /// `ticks` ticks. Returns the cells and ticks used; `*list` is the first cell not consumed
     /// or the final tail.
     ///
@@ -340,8 +340,7 @@ impl<'a> ByteStage<'a> {
     #[inline(always)]
     pub fn push_run(
         &mut self,
-        areas: impl Fn() -> CellAreas,
-        prev: Term,
+        areas: impl BlockAreas,
         list: &mut Term,
         most: usize,
         ticks: usize,
@@ -349,7 +348,7 @@ impl<'a> ByteStage<'a> {
         let room = most.min((self.end as usize + SLACK) - self.out as usize);
         // SAFETY: the current piece ends `SLACK` bytes behind `end` and is exclusively borrowed.
         let out = unsafe { std::slice::from_raw_parts_mut(self.out.cast(), room) };
-        let (cells, used) = store_byte_run(areas, prev, list, out, ticks);
+        let (cells, used) = store_byte_run(areas, list, out, ticks);
         self.out = self.out.wrapping_add(cells);
         (cells, used)
     }
@@ -635,8 +634,14 @@ impl Output {
     ///
     /// Contract: as [`ByteStage::push_leaf`].
     #[inline(always)]
-    pub fn append_leaf(&mut self, leaf: Term, first: usize, most: usize) -> (usize, usize) {
-        let (from, start, bits) = super::erts_get_bitstring(leaf).expect("a bitstring leaf");
+    pub fn append_leaf(
+        &mut self,
+        leaf: Term,
+        (start, bits): (usize, usize),
+        first: usize,
+        most: usize,
+    ) -> (usize, usize) {
+        let from = BinRef::from_header(leaf, boxed_word(leaf, 0)).base as *const u8;
         let rest = bits - first;
         let n = rest.min(most);
         assert!(first <= bits && n <= self.bits - self.filled);

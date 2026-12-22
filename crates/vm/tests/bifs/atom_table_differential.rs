@@ -183,3 +183,39 @@ fn atom_memory_delta_matches_erl() {
     assert!(ok, "arinsal failed: {err}\n{out}");
     assert_eq!(out, erl_out, "stderr {err}");
 }
+
+/// Names of every length, found and not found, while other schedulers create atoms: the table
+/// grows several times and each creator looks up every atom of all the creators.
+const LOOKUP_PROBE: &str = "\
+Find = fun(Name) -> try binary_to_existing_atom(Name) catch error:badarg -> badarg end end,\
+Name = fun(Length, Tag) -> list_to_binary([Tag | lists:duplicate(Length, $n)]) end,\
+Lengths = lists:seq(0, 40) ++ [63, 64, 65, 127, 128, 200, 253, 254],\
+Missing = [Find(Name(N, $m)) || N <- Lengths],\
+Made = [binary_to_atom(Name(N, $f)) =:= Find(Name(N, $f)) || N <- Lengths],\
+Changed = [Find(<<(Name(N, $f))/binary, $x>>) || N <- Lengths, N < 254],\
+Wide = binary_to_atom(binary:copy(<<195,169>>, 255)),\
+Same = Wide =:= Find(binary:copy(<<195,169>>, 255)),\
+Atom = fun(W, N) -> <<\"lookup_\", (integer_to_binary(W))/binary, $_, (integer_to_binary(N))/binary>> end,\
+Before = erlang:system_info(atom_count),\
+Work = fun(W) -> fun() ->\
+    Kept = [{Atom(W, N), binary_to_atom(Atom(W, N))} || N <- lists:seq(1, 20000)],\
+    exit({done, lists:all(fun({B, A}) -> Find(B) =:= A andalso atom_to_binary(A) =:= B end, Kept)}) end end,\
+Pids = [spawn_monitor(Work(W)) || W <- [1, 1, 2, 2, 3, 4]],\
+Done = [receive {'DOWN', Ref, _, _, Why} -> Why end || {_, Ref} <- Pids],\
+After = erlang:system_info(atom_count),\
+All = lists:all(fun(N) -> Find(Atom(N rem 4 + 1, N)) =/= badarg end, lists:seq(1, 20000)),\
+io:format(\"~w~n\", [{Missing, Made, Changed, Same, Done, After - Before, All, Find(Atom(5, 1))}]),\
+halt().\
+";
+
+#[test]
+fn lookups_while_the_table_grows_match_erl() {
+    let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    assert!(arinsal.is_file(), "build target/debug/arinsal first");
+    let args = ["+S", "4:4", "-noshell", "-eval", LOOKUP_PROBE];
+    let (erl_ok, erl_out, erl_err) = run(Path::new("erl"), &args);
+    assert!(erl_ok, "erl failed: {erl_err}");
+    let (ok, out, err) = run(&arinsal, &args);
+    assert!(ok, "arinsal failed: {err}\n{out}");
+    assert_eq!(out, erl_out, "stderr {err}");
+}

@@ -15,6 +15,10 @@ use std::mem::MaybeUninit;
 
 /// Cells of one block.
 const BLOCK: usize = 8;
+/// Cells followed singly before the first look ahead.
+const FEW: usize = 2 * BLOCK;
+/// Cells `lists:reverse` follows singly before the first look ahead.
+pub const FEW_REVERSED: usize = FEW + 1;
 /// Bytes of one block.
 const BLOCK_BYTES: u64 = 16 * BLOCK as u64;
 
@@ -51,20 +55,52 @@ impl CellAreas {
             fragment: heap.newest_fragment(),
         }
     }
+}
 
-    /// The area holding the whole block at `base`.
+/// Finds the area of the running process that holds a whole block.
+pub trait BlockAreas: Copy {
+    /// The area holding the `bytes` bytes at `base`.
+    fn holding(self, base: u64, bytes: u64) -> Option<(u64, u64)>;
+}
+
+/// The first of `areas` that holds the `bytes` bytes at `base`.
+#[inline(always)]
+fn holding<const N: usize>(
+    base: u64,
+    bytes: u64,
+    areas: [&dyn Fn() -> (u64, u64); N],
+) -> Option<(u64, u64)> {
+    areas
+        .into_iter()
+        .map(|area| area())
+        .find(|&(start, end)| start <= base && base.wrapping_add(bytes) <= end)
+}
+
+impl BlockAreas for &CellAreas {
     #[inline(always)]
-    fn holding(&self, base: u64) -> Option<(u64, u64)> {
-        let inside = |(start, end)| start <= base && base.wrapping_add(BLOCK_BYTES) <= end;
-        if inside(self.young) {
-            Some(self.young)
-        } else if inside(self.old) {
-            Some(self.old)
-        } else if inside(self.fragment) {
-            Some(self.fragment)
-        } else {
-            None
-        }
+    fn holding(self, base: u64, bytes: u64) -> Option<(u64, u64)> {
+        holding(
+            base,
+            bytes,
+            [&|| self.young, &|| self.old, &|| self.fragment],
+        )
+    }
+}
+
+/// The areas as they are now.
+impl BlockAreas for &ProcessHeap {
+    #[inline(always)]
+    fn holding(self, base: u64, bytes: u64) -> Option<(u64, u64)> {
+        let abi = &self.abi;
+        holding(
+            base,
+            bytes,
+            [
+                &|| (abi.heap as u64, abi.htop as u64),
+                &|| (abi.old_heap as u64, abi.old_htop as u64),
+                &|| self.newest_fragment(),
+            ],
+        )
     }
 }
 
@@ -171,7 +207,7 @@ impl BlockOps for Portable {
             }
             if KIND == REVERSE {
                 // SAFETY: the caller reserved eight cells at `out`.
-                unsafe { put_reversed(out.wrapping_add(16 * i), head) };
+                unsafe { put_reversed(out as u64 + 16 * i as u64, head) };
             }
             i += 1;
         }
@@ -227,9 +263,9 @@ unsafe fn put_cell(cell: u64, head: u64, tail: u64) {
 /// # Safety
 /// `out` addresses two writable words.
 #[inline(always)]
-unsafe fn put_reversed(out: *mut u8, head: u64) {
+unsafe fn put_reversed(out: u64, head: u64) {
     // SAFETY: the caller's contract.
-    unsafe { put_cell(out as u64, head, out as u64 - 15) };
+    unsafe { put_cell(out, head, out - 15) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -416,44 +452,32 @@ mod avx2 {
     }
 }
 
-/// The area to read blocks in, when the cell `list` follows `prev` at the block stride and the
-/// block ahead lies in one of the areas and passes the probe.
+/// The distance from the cell `list` to the term it links to.
 #[inline(always)]
-fn ahead<const KIND: u8, const ASC: bool>(areas: &CellAreas, list: u64) -> Option<(u64, u64)> {
-    let base = block_base::<ASC>(list);
-    areas.holding(base).filter(|_| probe::<KIND, ASC>(base))
+fn link_distance(list: u64) -> i64 {
+    word(list + 7).wrapping_sub(list).cast_signed()
 }
 
-/// Whether the second block ahead of the cell `list` passes the probe: a run of two blocks
-/// repays the call that reads them.
-#[inline(always)]
-fn far_ahead<const KIND: u8, const ASC: bool>(areas: &CellAreas, list: u64) -> bool {
-    let next = block_next::<ASC>(block_base::<ASC>(list));
-    ahead::<KIND, ASC>(areas, next).is_some()
-}
-
-/// Consume whole blocks from `run.list` inside the area `[low, high)` while probes succeed.
+/// Read blocks from the cell `list` inside the area `(low, high)`, at most `most`, while they
+/// match and the probe finds the next one. Returns the blocks taken.
 ///
 /// # Safety
-/// `run.list` is a cell of the running process whose block at `block_base` lies inside the
-/// initialized heap area; `run.room >= 8` and `run.ticks != 0`. When `KIND` stores, `run.out`
-/// has room for `run.room` output cells.
+/// `list` is a cell of the running process whose block at `block_base` lies inside the
+/// initialized heap area, and `most != 0`. When `KIND` stores, `out` has room for the output of
+/// `most` blocks.
 #[inline(always)]
 unsafe fn blocks<const KIND: u8, const ASC: bool, B: BlockOps>(
-    run: &mut Run,
+    list: u64,
     (low, high): (u64, u64),
-) {
+    mut out: *mut u8,
+    most: usize,
+) -> usize {
     let last = high - low - BLOCK_BYTES;
-    let mut base = block_base::<ASC>(run.list);
-    let whole = (run.room / BLOCK).min(run.ticks);
-    let mut left = whole;
-    let mut out = run.out;
-    loop {
-        // SAFETY: the block is inside the area; its first cell is `run.list` or was linked to
-        // by the previous block's last cell; `left` blocks of output remain.
-        if !unsafe { B::block::<KIND, ASC>(base, out) } {
-            break;
-        }
+    let mut base = block_base::<ASC>(list);
+    let mut left = most;
+    // SAFETY: the block is inside the area; its first cell is `list` or was linked to by the
+    // previous block's last cell; `left` blocks of output remain.
+    while unsafe { B::block::<KIND, ASC>(base, out) } {
         left -= 1;
         out = out.wrapping_add(BLOCK * width(KIND));
         base = block_base::<ASC>(block_next::<ASC>(base));
@@ -461,154 +485,233 @@ unsafe fn blocks<const KIND: u8, const ASC: bool, B: BlockOps>(
             break;
         }
     }
-    let done = whole - left;
-    run.list = if ASC {
-        base + 1
-    } else {
-        base.wrapping_add(BLOCK_BYTES - 15)
-    };
-    run.out = out;
-    run.room -= BLOCK * done;
-    run.ticks -= done;
-}
-
-/// Consume at most `MOST` cells one at a time. Returns the last one and whether the run ended.
-///
-/// # Safety
-/// As [`drive`].
-#[inline(always)]
-unsafe fn singles<const KIND: u8, const MOST: usize>(run: &mut Run, mut prev: u64) -> (u64, bool) {
-    let most = MOST.min(run.room).min(run.ticks);
-    let mut left = most;
-    let mut ended = left == 0;
-    while left != 0 {
-        if run.list & 2 != 0 {
-            ended = true;
-            break;
-        }
-        let head = word(run.list - 1);
-        if byte_heads(KIND) && head & !0xff0 != 0xf {
-            ended = true;
-            break;
-        }
-        if KIND == STORE_BYTES {
-            // SAFETY: `left <= room`, so the output holds this byte.
-            unsafe { run.out.write((head >> 4 & 0xff) as u8) };
-        }
-        if KIND == REVERSE {
-            // SAFETY: `left <= room`, so the output holds this cell.
-            unsafe { put_reversed(run.out, head) };
-        }
-        run.out = run.out.wrapping_add(width(KIND));
-        prev = run.list;
-        run.list = word(run.list + 7);
-        left -= 1;
-    }
-    run.room -= most - left;
-    run.ticks -= most - left;
-    (prev, ended)
-}
-
-/// Blocks where the probe finds them and single cells elsewhere, to the end of the run.
-///
-/// # Safety
-/// As [`drive`].
-#[inline(always)]
-unsafe fn long<const KIND: u8, B: BlockOps>(areas: &CellAreas, mut run: Run, mut prev: u64) -> Run {
-    loop {
-        if run.list & 2 == 0 && run.room >= BLOCK && run.ticks != 0 {
-            match run.list.wrapping_sub(prev).cast_signed() {
-                16 => {
-                    if let Some(area) = ahead::<KIND, true>(areas, run.list) {
-                        // SAFETY: the conditions just tested and the caller's contract.
-                        unsafe { blocks::<KIND, true, B>(&mut run, area) };
-                    }
-                }
-                -16 => {
-                    if let Some(area) = ahead::<KIND, false>(areas, run.list) {
-                        // SAFETY: the conditions just tested and the caller's contract.
-                        unsafe { blocks::<KIND, false, B>(&mut run, area) };
-                    }
-                }
-                _ => {}
-            }
-        }
-        // A failed probe or block means the run breaks within the next eight cells.
-        // SAFETY: the caller's contract.
-        let (last, ended) = unsafe { singles::<KIND, BLOCK>(&mut run, prev) };
-        if ended {
-            return run;
-        }
-        prev = last;
-    }
+    most - left
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-unsafe fn long_avx2<const KIND: u8>(areas: &CellAreas, run: &mut Run, prev: u64) {
-    // SAFETY: the caller's contract is that of `long`.
-    unsafe { *run = long::<KIND, Avx2>(areas, *run, prev) }
+unsafe fn blocks_avx2<const KIND: u8, const ASC: bool>(
+    list: u64,
+    area: (u64, u64),
+    out: *mut u8,
+    most: usize,
+) -> usize {
+    // SAFETY: the caller's contract is that of `blocks`.
+    unsafe { blocks::<KIND, ASC, Avx2>(list, area, out, most) }
 }
 
 #[inline(never)]
-unsafe fn long_portable<const KIND: u8>(areas: &CellAreas, run: &mut Run, prev: u64) {
-    // SAFETY: the caller's contract is that of `long`.
-    unsafe { *run = long::<KIND, Portable>(areas, *run, prev) }
+unsafe fn blocks_portable<const KIND: u8, const ASC: bool>(
+    list: u64,
+    area: (u64, u64),
+    out: *mut u8,
+    most: usize,
+) -> usize {
+    // SAFETY: the caller's contract is that of `blocks`.
+    unsafe { blocks::<KIND, ASC, Portable>(list, area, out, most) }
 }
 
-/// Consume cells from `run.list`, whose predecessor in the list is `prev` (0: none). Runs of a
-/// few cells finish inline; [`long`] continues the others with the implementation of this CPU,
-/// chosen as the JIT chooses its instructions.
+/// The area to read blocks in from the cell `list` on when it holds two of them and the second
+/// passes the probe: a run of two blocks repays the call that reads them.
+#[inline(always)]
+fn two_ahead<const KIND: u8, const ASC: bool>(
+    areas: impl BlockAreas,
+    list: u64,
+) -> Option<(u64, u64)> {
+    let first = block_base::<ASC>(list);
+    let second = block_base::<ASC>(block_next::<ASC>(first));
+    let area = areas.holding(if ASC { first } else { second }, 2 * BLOCK_BYTES)?;
+    probe::<KIND, ASC>(second).then_some(area)
+}
+
+/// Whether there are [`two_ahead`] of the cell `list` in either direction, and room for them.
+#[inline(always)]
+fn blocks_ahead<const KIND: u8>(areas: impl BlockAreas, list: u64, room: usize) -> bool {
+    room >= 2 * BLOCK
+        && match link_distance(list) {
+            16 => two_ahead::<KIND, true>(areas, list).is_some(),
+            -16 => two_ahead::<KIND, false>(areas, list).is_some(),
+            _ => false,
+        }
+}
+
+/// Consume blocks from the cell `run.list` when there are [`two_ahead`], with the implementation
+/// of this CPU, chosen as the JIT chooses its instructions.
 ///
 /// # Safety
-/// `run.list` is a list term of the running process and `prev` 0 or the cell linking to it.
-/// When `KIND` stores, `run.out` has room for `run.room` output cells; for `REVERSE` the cell
-/// below `run.out` is the tail of the first one written.
+/// As [`drive`]; `run.list` is a cell, `run.room >= 2 * BLOCK` and `run.ticks != 0`.
 #[inline(always)]
-unsafe fn drive<const KIND: u8>(areas: impl Fn() -> CellAreas, run: &mut Run, prev: u64) {
-    // Most lists are short: the first cells go without a look ahead.
-    let mut few = *run;
-    // SAFETY: the caller's contract.
-    let (mut prev, ended) = unsafe { singles::<KIND, { 2 * BLOCK }>(&mut few, prev) };
-    if ended || few.list & 2 != 0 {
-        *run = few;
+unsafe fn try_blocks<const KIND: u8, const ASC: bool>(areas: impl BlockAreas, run: &mut Run) {
+    let Some(area) = two_ahead::<KIND, ASC>(areas, run.list) else {
         return;
-    }
-    let blocks = match few.list.wrapping_sub(prev).cast_signed() {
-        16 => far_ahead::<KIND, true>(&areas(), few.list),
-        -16 => far_ahead::<KIND, false>(&areas(), few.list),
-        _ => false,
     };
-    if !blocks {
+    let most = (run.room / BLOCK).min(run.ticks);
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    let done = if avx2 {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: AVX2 is present, the block is inside `area` and the output holds `room` cells.
+        unsafe {
+            blocks_avx2::<KIND, ASC>(run.list, area, run.out, most)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!()
+    } else {
+        // SAFETY: as above.
+        unsafe { blocks_portable::<KIND, ASC>(run.list, area, run.out, most) }
+    };
+    let bytes = done as u64 * BLOCK_BYTES;
+    run.list = if ASC {
+        run.list.wrapping_add(bytes)
+    } else {
+        run.list.wrapping_sub(bytes)
+    };
+    run.out = run.out.wrapping_add(done * BLOCK * width(KIND));
+    run.room -= BLOCK * done;
+    run.ticks -= done;
+}
+
+/// Consume at most `MOST` cells one at a time. Returns whether the run ended.
+///
+/// # Safety
+/// As [`drive`].
+#[inline(always)]
+unsafe fn singles<const KIND: u8, const MOST: usize>(run: &mut Run) -> bool {
+    let most = MOST.min(run.room).min(run.ticks);
+    if KIND == REVERSE {
+        let start = run.out.cast::<u64>();
+        let end = start.wrapping_add(2 * most);
+        let (top, list, _) = reverse_singly(start, end, Term(run.list), Term(start as u64 - 15));
+        let done = (top as usize - start as usize) / 16;
+        run.list = list.0;
+        run.out = top.cast();
+        run.room -= done;
+        run.ticks -= done;
+        return most == 0 || list.0 & 2 != 0;
+    }
+    let mut done = 0;
+    'cells: {
+        // Two cells a turn, for one test of the count.
+        while done + 2 <= most {
+            for _ in 0..2 {
+                // SAFETY: `done < most <= room`.
+                if !unsafe {
+                    single::<KIND>(&mut run.list, run.out.wrapping_add(width(KIND) * done))
+                } {
+                    break 'cells;
+                }
+                done += 1;
+            }
+        }
+        if done < most {
+            // SAFETY: as above.
+            let taken =
+                unsafe { single::<KIND>(&mut run.list, run.out.wrapping_add(width(KIND) * done)) };
+            done += usize::from(taken);
+        }
+    }
+    run.out = run.out.wrapping_add(width(KIND) * done);
+    run.room -= done;
+    run.ticks -= done;
+    done != most || most == 0 || run.list & 2 != 0
+}
+
+/// Consume the term `*list` if it is a cell whose head the run accepts.
+///
+/// # Safety
+/// `*list` is a list term of the running process, and `out` has room for one byte when `KIND`
+/// stores bytes.
+#[inline(always)]
+unsafe fn single<const KIND: u8>(list: &mut u64, out: *mut u8) -> bool {
+    if *list & 2 != 0 {
+        return false;
+    }
+    if KIND == STORE_BYTES {
+        // The byte of a byte head, and more than a byte of every other term.
+        let byte = word(*list - 1).wrapping_sub(0xf).rotate_right(4);
+        if byte > 0xff {
+            return false;
+        }
         // SAFETY: the caller's contract.
-        let (last, ended) = unsafe { singles::<KIND, { 2 * BLOCK }>(&mut few, prev) };
-        if ended || few.list & 2 != 0 {
+        unsafe { out.write(byte.to_le_bytes()[0]) };
+    } else if KIND == COUNT_BYTES && word(*list - 1) & !0xff0 != 0xf {
+        return false;
+    }
+    *list = word(*list + 7);
+    true
+}
+
+/// Continue the run at the cell `run.list` to its end: blocks where the probe finds them and
+/// single cells elsewhere.
+///
+/// # Safety
+/// As [`drive`].
+#[inline(always)]
+unsafe fn rest<const KIND: u8>(areas: impl BlockAreas, mut run: Run) -> Run {
+    loop {
+        if run.room >= 2 * BLOCK && run.ticks != 0 {
+            match link_distance(run.list) {
+                // SAFETY: the conditions just tested and the caller's contract.
+                16 => unsafe { try_blocks::<KIND, true>(areas, &mut run) },
+                // SAFETY: as above.
+                -16 => unsafe { try_blocks::<KIND, false>(areas, &mut run) },
+                _ => {}
+            }
+        }
+        // A failed probe means that the run breaks within the next two blocks.
+        // SAFETY: the caller's contract.
+        if unsafe { singles::<KIND, FEW>(&mut run) } {
+            return run;
+        }
+    }
+}
+
+/// [`rest`] apart from a caller that keeps its variables in registers. The list goes in and out
+/// by value: every load of the run waits for it, and a pass through memory would add to that.
+#[inline(never)]
+unsafe fn rest_apart<const KIND: u8>(areas: impl BlockAreas, list: u64, run: &mut Run) -> u64 {
+    // SAFETY: the caller's contract is that of `rest`.
+    *run = unsafe { rest::<KIND>(areas, Run { list, ..*run }) };
+    run.list
+}
+
+/// Consume cells from `run.list`. Most lists are short: the first cells go without a look
+/// ahead, and only a longer run pays for a call.
+///
+/// # Safety
+/// `run.list` is a list term of the running process. When `KIND` stores, `run.out` has room for
+/// `run.room` output cells; for `REVERSE` the cell below `run.out` is the tail of the first one
+/// written.
+#[inline(always)]
+unsafe fn drive<const KIND: u8>(areas: impl BlockAreas, run: &mut Run) {
+    let mut few = *run;
+    loop {
+        // SAFETY: the caller's contract.
+        if unsafe { singles::<KIND, FEW>(&mut few) } {
             *run = few;
             return;
         }
-        prev = last;
+        if blocks_ahead::<KIND>(areas, few.list, few.room) {
+            break;
+        }
     }
     *run = few;
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is present; the caller's contract is that of `long`.
-        return unsafe { long_avx2::<KIND>(&areas(), run, prev) };
-    }
-    // SAFETY: the caller's contract is that of `long`.
-    unsafe { long_portable::<KIND>(&areas(), run, prev) }
+    // SAFETY: the caller's contract.
+    run.list = unsafe { rest_apart::<KIND>(areas, few.list, run) };
 }
 
-/// Consume the byte-headed cells from `*list`, the tail of the cell `prev`, for at most `ticks`
-/// ticks (one per cell followed singly, one per block of eight) and `cells` cells. Returns the
-/// cells and ticks used; `*list` is the first cell not consumed or the final tail.
+/// Consume the byte-headed cells from `*list` for at most `cells` cells and `ticks` ticks: one
+/// per cell followed singly and one per block of eight. Returns the cells and ticks used;
+/// `*list` is the first cell not consumed or the final tail.
 ///
 /// Contract: `*list` is a list term reached by the running process and `areas`
 /// gives the current areas, read only when a block may follow.
 #[inline(always)]
 pub fn count_byte_run(
-    areas: impl Fn() -> CellAreas,
-    prev: Term,
+    areas: impl BlockAreas,
     list: &mut Term,
     cells: usize,
     ticks: usize,
@@ -619,8 +722,8 @@ pub fn count_byte_run(
         room: cells,
         ticks,
     };
-    // SAFETY: `*list` is a live list term linked from `prev`; counting writes nothing.
-    unsafe { drive::<COUNT_BYTES>(areas, &mut run, prev.0) };
+    // SAFETY: `*list` is a live list term; counting writes nothing.
+    unsafe { drive::<COUNT_BYTES>(areas, &mut run) };
     *list = Term(run.list);
     (cells - run.room, ticks - run.ticks)
 }
@@ -628,8 +731,7 @@ pub fn count_byte_run(
 /// [`count_byte_run`] storing the bytes into `out`, at most `out.len()` cells.
 #[inline(always)]
 pub fn store_byte_run(
-    areas: impl Fn() -> CellAreas,
-    prev: Term,
+    areas: impl BlockAreas,
     list: &mut Term,
     out: &mut [MaybeUninit<u8>],
     ticks: usize,
@@ -640,16 +742,16 @@ pub fn store_byte_run(
         room: out.len(),
         ticks,
     };
-    // SAFETY: `*list` is a live list term linked from `prev`; `out` is exclusively borrowed for
+    // SAFETY: `*list` is a live list term; `out` is exclusively borrowed for
     // `out.len()` bytes.
-    unsafe { drive::<STORE_BYTES>(areas, &mut run, prev.0) };
+    unsafe { drive::<STORE_BYTES>(areas, &mut run) };
     *list = Term(run.list);
     (out.len() - run.room, ticks - run.ticks)
 }
 
 /// The cells of the list `list`, at most `limit`, and the first term not counted.
 #[inline(always)]
-pub fn count_cells(areas: impl Fn() -> CellAreas, list: Term, limit: usize) -> (usize, Term) {
+pub fn count_cells(areas: impl BlockAreas, list: Term, limit: usize) -> (usize, Term) {
     let mut run = Run {
         list: list.0,
         out: std::ptr::null_mut(),
@@ -657,35 +759,80 @@ pub fn count_cells(areas: impl Fn() -> CellAreas, list: Term, limit: usize) -> (
         ticks: usize::MAX,
     };
     // SAFETY: `list` is a live list term; counting writes nothing.
-    unsafe { drive::<COUNT_CELLS>(areas, &mut run, 0) };
+    unsafe { drive::<COUNT_CELLS>(areas, &mut run) };
     (limit - run.room, Term(run.list))
 }
 
-/// Prepend the heads of the cons `list` to `tail` in cells written from `start` up to `end`.
-/// Returns the end of the written cells, the first term not consumed and the new list.
+/// Prepend the heads of `list` to `tail` one cell at a time in cells written from
+/// `start` up to `end`. Returns the end of the written cells, the first term not consumed and
+/// the new list.
 ///
 /// Contract: `[start, end)` is an even number of writable words the running process allocated
-/// and has not published; the areas do not reach into it.
+/// and has not published.
+// Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_onheap, the loop), OTP-29.1.1.
 #[inline(always)]
-pub fn reverse_cells(
-    areas: impl Fn() -> CellAreas,
+pub fn reverse_singly(
     start: *mut u64,
     end: *mut u64,
     list: Term,
     tail: Term,
 ) -> (*mut u64, Term, Term) {
-    // SAFETY: `start` begins a writable cell. The first cell links to `tail`; every later one
-    // links to the cell below it.
-    unsafe { put_cell(start as u64, word(list.0 - 1), tail.0) };
-    let mut run = Run {
-        list: word(list.0 + 7),
-        out: start.wrapping_add(2).cast(),
-        room: (end as usize - start as usize) / 16 - 1,
+    let (mut top, end, mut list) = (start as u64, end as u64, list.0);
+    if list & 2 != 0 || top >= end {
+        return (start, Term(list), tail);
+    }
+    // SAFETY: `top` is below `end`, so the cell is writable.
+    unsafe { put_cell(top, word(list - 1), tail.0) };
+    list = word(list + 7);
+    top += 16;
+    // Two cells a turn, for one test of the end.
+    while list & 2 == 0 && top + 32 <= end {
+        // SAFETY: two cells are writable at `top`.
+        unsafe { put_reversed(top, word(list - 1)) };
+        list = word(list + 7);
+        if list & 2 != 0 {
+            return ((top + 16) as *mut u64, Term(list), Term(top + 1));
+        }
+        // SAFETY: as above.
+        unsafe { put_reversed(top + 16, word(list - 1)) };
+        list = word(list + 7);
+        top += 32;
+    }
+    if list & 2 == 0 && top < end {
+        // SAFETY: the last cell is writable.
+        unsafe { put_reversed(top, word(list - 1)) };
+        list = word(list + 7);
+        top += 16;
+    }
+    (top as *mut u64, Term(list), Term(top - 15))
+}
+
+/// Whether [`reverse_rest`] would read blocks from the cons `list` on, with room for `cells`.
+#[inline(always)]
+pub fn reverse_ahead(areas: impl BlockAreas, list: Term, cells: usize) -> bool {
+    blocks_ahead::<REVERSE>(areas, list.0, cells)
+}
+
+/// Continue [`reverse_singly`], which wrote the cell below `top`, at the cons `list` up to
+/// `end`; the results are the same.
+///
+/// Contract: that of [`reverse_singly`], and the areas do not reach into `[top, end)`.
+#[inline(always)]
+pub fn reverse_rest(
+    areas: impl BlockAreas,
+    top: *mut u64,
+    end: *mut u64,
+    list: Term,
+) -> (*mut u64, Term, Term) {
+    let run = Run {
+        list: list.0,
+        out: top.cast(),
+        room: (end as usize - top as usize) / 16,
         ticks: usize::MAX,
     };
-    // SAFETY: the run continues the live cons `list` and writes `room` cells below `end`,
+    // SAFETY: the run continues at the live cons `list` and writes `room` cells below `end`,
     // disjoint from the source.
-    unsafe { drive::<REVERSE>(areas, &mut run, list.0) };
+    let run = unsafe { rest::<REVERSE>(areas, run) };
     let top = run.out.cast::<u64>();
     (top, Term(run.list), Term(top as u64 - 15))
 }
@@ -720,7 +867,7 @@ pub(crate) fn move_run(areas: &CellAreas, prev: u64, list: u64, top: u64) -> (u6
 #[inline(always)]
 fn try_move<const ASC: bool>(areas: &CellAreas, list: u64, top: u64) -> (u64, u64) {
     let base = block_base::<ASC>(list);
-    let Some(area) = areas.holding(base) else {
+    let Some(area) = areas.holding(base, BLOCK_BYTES) else {
         return (list, top);
     };
     let last = if ASC { base + BLOCK_BYTES - 16 } else { base };

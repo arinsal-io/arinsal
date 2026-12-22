@@ -11,14 +11,15 @@ A list walk follows one pointer per cell, so it is bound by the latency of a loa
 cycles per cell however little work a cell needs. But most lists were built by a loop or moved by
 the collector and lie in consecutive cells, 16 bytes up or down from one to the next.
 
-`term/raw/cons_run.rs` uses that. After sixteen single cells it looks at the address where the
-sixteenth cell from here would be. If that cell links on as predicted, it reads eight cells at the
-predicted addresses at once and compares all eight links (and, where bytes are wanted, the eight
-heads) with the prediction. Only if everything matches is the block taken, so a block consists of
-the cells the pointers name, whatever the memory next to a list holds. Blocks continue while the
-last cell of the next one passes the look ahead; otherwise eight cells are followed singly and the
-walk looks again. A list that is not adjacent costs its single steps and one look per eight
-cells.
+`term/raw/cons_run.rs` uses that. A walk follows sixteen cells singly (`lists:reverse`
+seventeen), then looks at the two addresses where the last cells of the next two blocks of eight
+would be. If both link on as predicted, it reads eight cells at the predicted addresses at once and
+compares all eight links (and, where bytes are wanted, the eight heads) with the prediction. Only
+if everything matches is the block taken, so a block consists of the cells the pointers name,
+whatever the memory next to a list holds. Otherwise the walk follows sixteen more cells singly and
+looks again. The look ahead is inline and the blocks are a call, so a list of fewer than 32 cells
+never pays for the call, and a list that is not adjacent costs its single steps and one look per
+sixteen cells.
 
 Predicted addresses are read only inside the used part of the process's young heap, old heap and
 newest heap fragment. Other cells (literals, older fragments) are followed singly.
@@ -34,7 +35,8 @@ Here one walk in the same order, with the same checks, also collects the output:
 - bytes, and leaves of up to 256 bytes, are copied into a *stage*: 4 KiB on the stack, then
   chunks of 16 to 256 KiB. A full chunk is never moved or resized;
 - a longer leaf, and in `list_to_bitstring/1` one that is no whole number of bytes, is recorded
-  as a reference with its position between the staged bytes.
+  as a reference with its position between the staged bytes and its own start and length, so
+  that filling the result does not decode the leaf again.
 
 Then the exact size is known. The result is allocated once, as in OTP (on the heap up to 64
 bytes, reference counted above), and filled from the stage and the references; a chunk is freed
@@ -50,6 +52,7 @@ so left-nested iodata does not allocate for it.
 When a cell has been moved right behind the reference to it and its head needs no scan, the sweep
 would find the reference to the next cell there and move that one behind it, and so on. The
 collector now does this in one loop, whole blocks at a time where the source cells are adjacent.
+It enters the loop at every eighth such cell, so short lists stay in the sweep.
 The order of objects in the new heap, the choice between new and old heap and the forwarding
 words are those of the cell-by-cell sweep.
 
@@ -79,23 +82,23 @@ order of `badarg` and `system_limit`. Reductions are lower and yields fewer.
 ## Measured effect
 
 x86-64 (Ryzen, AVX2), one scheduler, user cycles and instructions per output byte (per cell for
-`lists:reverse/1`), medians of rotated runs with the same result digest.
+`lists:reverse/1`), medians of rotated runs with the same result digest. "Before" is the same
+runtime with OTP's two walks and cell-by-cell loops.
 
 | Workload | erts cycles | before | now | erts instr. | before | now |
 |---|---:|---:|---:|---:|---:|---:|
-| `list_to_binary/1`, flat 1 KiB | 10.30 | 4.88 | 1.63 | 39.8 | 16.5 | 8.9 |
-| `list_to_binary/1`, flat 8,000 B | 10.56 | 8.36 | 1.07 | 37.4 | 29.0 | 6.5 |
-| `iolist_to_binary/1`, nested 1 KiB | 12.29 | 6.32 | 5.31 | 73.6 | 40.7 | 33.4 |
-| `iolist_to_binary/1`, 1 KB of 1-40 byte leaves | 4.35 | 3.69 | 1.87 | 26.1 | 26.1 | 11.3 |
-| `iolist_size/1`, nested 1 KiB | 5.20 | 5.37 | 4.42 | 34.2 | 29.7 | 29.3 |
-| `Enum.join/2`, 100 strings (692 B) | 15.36 | 12.03 | 11.11 | 63.4 | 48.0 | 39.4 |
-| `lists:reverse/1`, 10,000 cells | 10.10 | 8.69 | 2.83 | 27.6 | 25.4 | 12.0 |
-| `lists:reverse/1`, 100 cells | 10.30 | 9.19 | 7.49 | 26.7 | 25.2 | 21.8 |
-| collect a live list of 1,000 bytes | 42.25 | 20.87 | 10.35 | 84.9 | 74.9 | 45.0 |
+| `list_to_binary/1`, flat 1 KiB | 9.62 | 4.51 | 1.29 | 38.5 | 15.6 | 7.9 |
+| `list_to_binary/1`, flat 8,000 B | 9.26 | 8.23 | 1.10 | 37.4 | 29.0 | 6.6 |
+| `iolist_to_binary/1`, nested 1 KiB | 11.68 | 6.59 | 5.27 | 73.6 | 40.7 | 32.7 |
+| `iolist_to_binary/1`, 1 KB of 1-40 byte leaves | 4.27 | 3.98 | 1.79 | 26.2 | 26.2 | 11.4 |
+| `Enum.join/2`, 100 strings (692 B) | 15.42 | 9.81 | 7.79 | 63.5 | 48.4 | 39.4 |
+| `lists:reverse/1`, 10,000 cells | 9.90 | 8.65 | 2.34 | 27.6 | 25.4 | 12.4 |
+| `lists:reverse/1`, 100 cells | 7.85 | 7.13 | 4.85 | 26.9 | 25.4 | 21.9 |
+| build and collect a live list of 1,000 bytes | 41.35 | 20.55 | 10.05 | 84.9 | 74.9 | 45.2 |
 
-Lists of up to 16 cells take the single steps only and stay within a few cycles per call of the
-earlier code. A `lists:reverse/1` of 17 to 31 cells pays for one look ahead that finds nothing,
-10 to 15 cycles per call. Lists whose cells are not adjacent gain nothing from blocks.
+Lists of up to 40 cells cost what they did before, within a few percent either way. Leaves of 300
+to 400 bytes, which are referenced and not staged, cost 1 to 6% more per byte than before; from
+1,000 bytes on the difference is gone. Lists whose cells are not adjacent gain nothing from blocks.
 
 Tests: `crates/term/src/raw/cons_run/tests.rs` checks every block implementation against a
 cell-by-cell walk, with a break at each position. `crates/vm/tests/bifs/iolist_byte_stage.rs`,

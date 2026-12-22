@@ -1,8 +1,9 @@
 //! Atom table. Port of `erts/emulator/beam/atom.c`, `index.c`, and `hash.c`, OTP-29.1.1.
 //!
 //! One `IndexTable`: a chained hash (`atom_tab`) plus a segmented index of 1024
-//! slots. The name is a global-literal binary (`atom_alloc`). Lookups take the
-//! frequent-read side of `ERTS_ATOM_TABLE_LOCK`; insertion takes the write side.
+//! slots. The name is a global-literal binary (`atom_alloc`). Insertion takes the write side of
+//! `atom_table_lock`. Lookups by name go through [`lookup`], which erts does not have: a managed
+//! thread reads it without the lock, other threads take the frequent-read side.
 
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -15,6 +16,7 @@ use crate::index_table::{
 use crate::raw::rwmtx_data::{RwMtxReadGuard, RwMtxWriteGuard};
 use arinsal_alloc::typed::ErtsAlcType;
 
+mod lookup;
 #[allow(unsafe_code)]
 mod raw;
 
@@ -123,6 +125,12 @@ impl AtomRec {
         self.latin1_chars
     }
 
+    /// `Atom.u.bin`: the global-literal binary of the name.
+    #[inline(always)]
+    pub fn bin(&self) -> Term {
+        self.bin
+    }
+
     #[inline(always)]
     fn hvalue(&self) -> u64 {
         self.slot.hvalue()
@@ -184,12 +192,21 @@ pub struct AtomTable {
     /// `erts_atom_table`. Its hash is reached under `atom_table_lock`, which atom.c keeps
     /// beside it ([`atom_read_lock`], [`atom_write_lock`]).
     index: IndexTable<AtomFns>,
+    /// The same atoms by name, for [`AtomTable::lookup`].
+    lookup: lookup::AtomLookup,
 }
 
 /// `atom_read_lock()`: `erts_rwmtx_rlock(&atom_table_lock)`.
 // Port of erts/emulator/beam/atom.c (atom_read_lock), OTP-29.1.1.
 fn atom_read_lock() -> RwMtxReadGuard<'static, ()> {
     crate::raw::atom_table::atom_table_lock().read()
+}
+
+/// What keeps the vectors of [`lookup`] allocated during a lookup: a managed thread reports no
+/// progress meanwhile, so it needs nothing; any other thread takes `atom_read_lock`.
+#[inline(always)]
+fn atom_lookup_lock() -> Option<RwMtxReadGuard<'static, ()>> {
+    (!arinsal_thr_progress::is_managed_thread()).then(atom_read_lock)
 }
 
 /// `atom_write_lock()`: `erts_rwmtx_rwlock(&atom_table_lock)`.
@@ -219,18 +236,26 @@ impl AtomTable {
     // Port of atom.c:430 (init_atom_table).
     pub fn new(limit: usize) -> Self {
         let limit = i32::try_from(limit).unwrap_or(i32::MAX);
-        let mut table = Self {
-            index: IndexTable::new(ErtsAlcType::ATOM_TABLE, ATOM_TAB, ATOM_SIZE, limit, AtomFns),
-        };
+        let mut index =
+            IndexTable::new(ErtsAlcType::ATOM_TABLE, ATOM_TAB, ATOM_SIZE, limit, AtomFns);
         for name in atoms::PREDEFINED {
             // `init_atom_table` puts these before the table is shared, without the lock.
             debug_assert!(name.is_ascii() && name.len() <= MAX_ATOM_CHARACTERS);
-            table.index.put_entry(&AtomTemplate {
+            index.put_entry(&AtomTemplate {
                 name: name.as_bytes(),
                 latin1_chars: i16::try_from(name.len()).unwrap(),
             });
         }
-        table
+        Self {
+            lookup: Self::lookup_of(&index),
+            index,
+        }
+    }
+
+    /// The name lookup of every atom in `index`.
+    fn lookup_of(index: &IndexTable<AtomFns>) -> lookup::AtomLookup {
+        let atoms = 0..index.num_entries() as usize;
+        lookup::AtomLookup::new(atoms.map(|ix| index.erts_index_lookup(ix)))
     }
 
     /// Interns the UTF-8 names of an atom chunk in order. The names the table already has are
@@ -246,14 +271,11 @@ impl AtomTable {
         let mut atoms = Vec::with_capacity(names.len());
         let mut missing = false;
         {
-            let _lock = atom_read_lock();
+            let _lock = atom_lookup_lock();
             for name in names.clone() {
-                let found = self.index_get(&AtomTemplate {
-                    name: name.as_bytes(),
-                    latin1_chars: 0,
-                });
-                missing |= found < 0;
-                atoms.push(Atom(if found < 0 { MISSING } else { found as u32 }));
+                let found = self.find(name.as_bytes());
+                missing |= found.is_none();
+                atoms.push(found.unwrap_or(Atom(MISSING)));
             }
         }
         if missing {
@@ -538,27 +560,21 @@ impl AtomTable {
     /// Port of erts/emulator/beam/index.c:119 (`index_erase_latest_from`), OTP-29.1.1.
     /// The atom free callback is empty, so the records stay allocated; they leave
     /// the hash and `entries` moves back. The atom table itself never calls this.
-    pub fn erase_latest_from(&self, from_ix: usize) {
-        let lock = atom_write_lock();
-        self.erase_latest_from_locked(&lock, from_ix);
+    pub fn erase_latest_from(&mut self, from_ix: usize) {
+        self.index.erase_latest_from(from_ix);
+        self.lookup = Self::lookup_of(&self.index);
     }
 
-    /// `index_get(&erts_atom_table, tmpl)` under `atom_read_lock`: the index or -1.
-    // Port of erts/emulator/beam/index.c (index_get), OTP-29.1.1.
-    #[inline]
-    fn index_get(&self, tmpl: &AtomTemplate<'_>) -> i32 {
-        self.index.get(tmpl).map_or(-1, |p| p.slot().index())
+    /// `index_get(&erts_atom_table, tmpl)` between [`atom_lookup_lock`] and its release.
+    #[inline(always)]
+    fn find(&self, bytes: &[u8]) -> Option<Atom> {
+        self.lookup.find(bytes, |atom| self.atom_tab(atom))
     }
 
     // Port of atom.c:231 (erts_atom_put_index): `atom_read_lock; index_get; atom_read_unlock`.
     fn lookup(&self, bytes: &[u8]) -> Option<Atom> {
-        let lock = atom_read_lock();
-        let ix = self.index_get(&AtomTemplate {
-            name: bytes,
-            latin1_chars: 0,
-        });
-        drop(lock);
-        (ix >= 0).then_some(Atom(ix as u32))
+        let _lock = atom_lookup_lock();
+        self.find(bytes)
     }
 
     // Port of atom.c:231 (erts_atom_put_index): `atom_write_lock; index_put; atom_write_unlock`.

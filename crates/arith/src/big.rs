@@ -1,6 +1,7 @@
 //! OTP 29 bignum storage, arithmetic, and conversion routines.
 // Port of `erts/emulator/beam/big.c` and `big.h`, OTP-29.1.1.
 
+mod decimal;
 #[allow(unsafe_code)]
 mod raw;
 pub(crate) use raw::mixed_plus;
@@ -400,6 +401,25 @@ pub fn parse_bytes<H: HeapAlloc + ?Sized>(bytes: &[u8], base: usize, heap: &mut 
 }
 
 pub use raw::TmpBuf;
+
+/// Run `body` on `len` bytes for the text of a bignum: the stack for the common short ones, an
+/// `ERTS_ALC_T_TMP` block, as erts always takes, for the others.
+// Port of erts/emulator/beam/binary.c:110-114 (integer_to_binary), OTP-29.1.1.
+#[inline(always)]
+pub fn with_text_buffer<R>(
+    len: usize,
+    body: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> R,
+) -> R {
+    let mut short = [std::mem::MaybeUninit::uninit(); 128];
+    let mut long;
+    let bytes = if len <= short.len() {
+        &mut short[..len]
+    } else {
+        long = TmpBuf::uninit(len);
+        &mut long[..]
+    };
+    body(bytes)
+}
 
 /// `erts_big_to_binary_bytes(x, base, buf, buf_sz)`: writes the characters of bignum `x` at the
 /// end of `buf` (`big_integer_estimate(x, base)` bytes) and returns their count.

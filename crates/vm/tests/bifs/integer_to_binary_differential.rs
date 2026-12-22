@@ -7,7 +7,7 @@ use arinsal_difftest::{CallResult, RefErl};
 const MODULE: &str = "integer_to_binary_reds_test";
 const SOURCE: &str = r#"
     -module(integer_to_binary_reds_test).
-    -export([run/0]).
+    -export([run/0, edges/0]).
     -compile({no_auto_import, [error/1]}).
 
     id(Value) -> Value.
@@ -50,6 +50,26 @@ const SOURCE: &str = r#"
                   error(fun() -> integer_to_binary(big_words(2), id(big_words(2))) end)],
         {Reds, Radix, [{N, B, binary_to_list(Bin) =:= L} || {N, {B, Bin}, L} <- Dirty], Errors}.
 
+    %% Digits at the edges of the chunks of 19 and of the words, from one word past a small to
+    %% widths that are divided and conquered, as binary and as list.
+    edges() ->
+        Values = [Sign * (Power + Delta)
+                  || Digits <- lists:seq(18, 20) ++ lists:seq(37, 39) ++ lists:seq(56, 58)
+                               ++ [95, 190, 380, 600, 850, 903, 912, 950, 1500, 2500],
+                     Power <- [pow10(Digits), pow10(Digits) * 7 + pow10(Digits div 2),
+                               1 bsl (Digits * 10 div 3)],
+                     Delta <- [-1, 0, 1, 9999999999999999999, 10000000000000000000],
+                     Sign <- [1, -1]],
+        [begin
+             Bin = integer_to_binary(Value),
+             {byte_size(Bin), Bin =:= list_to_binary(integer_to_list(Value)),
+              binary_to_integer(Bin) =:= Value, erlang:phash2(Bin),
+              erlang:phash2([integer_to_list(Value, Base) || Base <- [2, 8, 11, 16, 36]])}
+         end || Value <- Values].
+
+    pow10(0) -> 1;
+    pow10(N) -> 10 * pow10(N - 1).
+
     dirty(F) ->
         erlang:yield(),
         {reductions, Before} = process_info(self(), reductions),
@@ -86,13 +106,15 @@ fn integer_to_binary_reductions_and_dirty_reschedule_match_otp() {
         .compile_named(MODULE, SOURCE, &[])
         .expect("compile integer_to_binary fixture");
     reference.load(MODULE, &beam).unwrap();
-    let CallResult::Ok(expected) = reference.call(MODULE, "run", &[]) else {
-        panic!("OTP integer_to_binary fixture failed");
-    };
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    let actual = vm
-        .eval_scheduled(MODULE, "run", &[], 1)
-        .expect("run integer_to_binary fixture");
-    similar_asserts::assert_eq!(expected, actual.term);
+    for function in ["run", "edges"] {
+        let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
+            panic!("OTP integer_to_binary fixture failed: {function}");
+        };
+        let actual = vm
+            .eval_scheduled(MODULE, function, &[], 1)
+            .expect("run integer_to_binary fixture");
+        similar_asserts::assert_eq!(expected, actual.term, "{function}");
+    }
 }

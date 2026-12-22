@@ -7,7 +7,9 @@
 
 use crate::natives::bif::{bif_badarg, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{AtomEncoding, AtomError, ErtsCodePtr, Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{
+    AtomEncoding, AtomError, ErtsCodePtr, ProcessHeapHandle, Term, TermBuilder, atoms, global_atoms,
+};
 
 /// `atom_to_binary/2`.
 // Port of erts/emulator/beam/erl_unicode.c (atom_to_binary_2), OTP-29.1.1.
@@ -20,25 +22,32 @@ pub(crate) extern "C" fn atom_to_binary_2(
     let Some(atom) = term.as_atom() else {
         return bif_badarg(c_p);
     };
-    let entry = global_atoms().entry(atom);
-    if enc == Term::atom(atoms::LATIN1) {
-        let Ok(chars) = usize::try_from(entry.latin1_chars) else {
+    let ap = global_atoms().atom_tab(atom);
+    if enc == Term::atom(atoms::UTF8) || enc == Term::atom(atoms::UNICODE) {
+        ap.bin()
+    } else if enc == Term::atom(atoms::LATIN1) {
+        let Ok(chars) = usize::try_from(ap.latin1_chars()) else {
             return bif_badarg(c_p);
         };
-        if chars == entry.len {
-            entry.bin
+        if chars == ap.utf8_len() {
+            ap.bin()
         } else {
-            let mut process = crate::CP::bif_p(c_p);
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(process.heap_mut()))
-                .binary_from_fn(chars, |bytes| {
-                    arinsal_term::erts_utf8_to_latin1(bytes, entry.name.as_bytes());
-                })
+            atom_to_latin1_binary(c_p, atom, chars)
         }
-    } else if enc == Term::atom(atoms::UTF8) || enc == Term::atom(atoms::UNICODE) {
-        entry.bin
     } else {
         bif_badarg(c_p)
     }
+}
+
+/// `erts_new_binary` and `erts_utf8_to_latin1` for a name of `chars` characters that is not
+/// ASCII. Out of line: inlined, its frame is set up for every atom.
+// Port of erts/emulator/beam/erl_unicode.c (atom_to_binary_2), OTP-29.1.1.
+#[inline(never)]
+fn atom_to_latin1_binary(c_p: *mut ProcessHeader, atom: arinsal_term::Atom, chars: usize) -> Term {
+    let mut process = crate::CP::bif_p(c_p);
+    TermBuilder::new(&mut ProcessHeapHandle(process.heap_mut())).binary_from_fn(chars, |bytes| {
+        arinsal_term::erts_utf8_to_latin1(bytes, global_atoms().text(atom).as_bytes());
+    })
 }
 
 /// `binary_to_atom/2`.

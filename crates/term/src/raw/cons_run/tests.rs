@@ -64,7 +64,7 @@ fn check_kind<const KIND: u8>(list: &List, areas: &CellAreas, room: usize) {
         ticks: usize::MAX,
     };
     // SAFETY: `list` is a well-formed list inside `list.words`, and `out` holds `room` cells.
-    unsafe { drive::<KIND>(|| *areas, &mut run, list.term(0)) };
+    unsafe { drive::<KIND>(areas, &mut run) };
     assert_eq!((room - run.room, run.list), (heads.len(), left));
     assert!(usize::MAX - run.ticks <= heads.len());
     let first = out.as_ptr() as u64 + 16;
@@ -314,9 +314,55 @@ fn ticks_bound_a_run() {
         let areas = list.areas(0, list.words.len() / 2);
         for ticks in 0..40 {
             let mut rest = Term(list.term(1));
-            let (cells, used) =
-                count_byte_run(|| areas, Term(list.term(0)), &mut rest, usize::MAX, ticks);
+            let (cells, used) = count_byte_run(&areas, &mut rest, usize::MAX, ticks);
             assert!(used <= ticks && used <= cells && cells <= 8 * used);
+        }
+    }
+}
+
+/// [`reverse_singly`] for the first `few` of `room` cells, then [`reverse_rest`], against the
+/// cell-by-cell walk.
+fn check_reversal(list: &List, areas: &CellAreas, few: usize, room: usize) {
+    const TAIL: Term = Term(NIL);
+    let (heads, left) = reference::<REVERSE>(list.term(0), room);
+    let mut out = vec![0u64; 2 * room + 2];
+    let start = out.as_mut_ptr();
+    let (some, end) = (
+        start.wrapping_add(2 * few.min(room)),
+        start.wrapping_add(2 * room),
+    );
+    let (mut top, mut rest, mut reversed) = reverse_singly(start, some, Term(list.term(0)), TAIL);
+    if rest.0 & 2 == 0 && top != start && top < end {
+        (top, rest, reversed) = reverse_rest(areas, top, end, rest);
+    }
+    if few != 0 {
+        assert_eq!(top as usize, start as usize + 16 * heads.len());
+        assert_eq!(rest.0, left);
+    }
+    let taken = (top as usize - start as usize) / 16;
+    let mut at = reversed.0;
+    for head in heads[..taken].iter().rev() {
+        assert_eq!(word(at - 1), *head);
+        at = word(at + 7);
+    }
+    assert_eq!(at, TAIL.0);
+    assert_eq!(std::hint::black_box(&out)[2 * room..], [0, 0]);
+}
+
+#[test]
+fn a_reversal_continues_from_cells_to_blocks() {
+    for cells in (1..45).chain([100, 257]) {
+        for order in orders(cells) {
+            for end in [NIL, 0x2 | 0x1000] {
+                let list = List::new(order.clone(), end);
+                let all = list.words.len() / 2;
+                for few in [0, 1, 2, FEW, FEW_REVERSED] {
+                    for room in [0, 1, 2, 16, 17, 18, 32, 33, 34, cells, cells + 1] {
+                        check_reversal(&list, &list.areas(0, all), few, room);
+                        check_reversal(&list, &list.areas(all / 3, all - all / 4), few, room);
+                    }
+                }
+            }
         }
     }
 }

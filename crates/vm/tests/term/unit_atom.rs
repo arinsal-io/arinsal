@@ -57,7 +57,7 @@ fn fresh_table_matches_index_and_hash_shape() {
 #[test]
 fn grow_and_shrink_follow_load_thresholds() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
+    let mut table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
     let start = table.len();
     let need = 6554_usize.saturating_sub(start);
     for n in 0..need {
