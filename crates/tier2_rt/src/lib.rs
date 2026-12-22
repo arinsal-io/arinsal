@@ -29,8 +29,8 @@ pub use hot::{
     Tier2Function,
 };
 pub use install::{
-    InstallBatch, InstalledRegion, InstanceTables, ModuleSnapshot, PendingInstall, Rendezvous,
-    Retired, ScanDone, ScanStep, SnapshotRequest, TablesRequest, Tier2Regions, UnlinkCause,
+    InstallBatch, InstalledRegion, InstanceTables, ModuleSnapshot, PendingInstall, Retired,
+    ScanDone, ScanStep, SnapshotRequest, TablesRequest, Tier2Regions, UnlinkCause,
 };
 pub use trap::{TRAP_RATIO, TRAP_WINDOW, TrapCounters, TrapVerdict, TrapWindow};
 

@@ -882,6 +882,7 @@ fn installed_verdict(
     let (ir, build_stats) = index
         .build_function_with_stats(&replayed.image, fi)
         .expect("build ir");
+    let ir = arinsal_tier2::codegen::with_cons_loop(ir, true);
     arinsal_tier2::codegen::emit_compiled_ir(
         jit,
         &replayed,

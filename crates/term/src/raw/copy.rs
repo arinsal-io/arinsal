@@ -683,7 +683,8 @@ const ONE_PASS_WORDS: usize = 256;
 
 /// Copy a message to the free words `base..base + free` in one pass, without sizing it first.
 /// `None` when it does not fit, takes more than `ONE_PASS_WORDS` or holds something other than
-/// tuples, lists, flat maps and leaves without a reference count. The free words may then be written, but nothing else has changed.
+/// tuples, lists, flat maps and leaves without a reference count. The free words may then be
+/// written, but nothing else has changed.
 /// Returns the copy and its words, those `size_object_litopt` counts.
 ///
 /// Beyond erts, which always sizes a message (docs/runtime/one-pass-message-copy.md).

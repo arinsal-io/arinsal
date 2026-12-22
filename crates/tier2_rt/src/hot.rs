@@ -17,8 +17,14 @@ use std::sync::{Arc, Condvar, Mutex};
 pub const SAMPLE_RING_SIZE: usize = 64;
 
 /// Samples that make a function hot. One sample is a slice that ended at the function's entry,
-/// so a hot function was entered at least this many times with the slice's reductions spent.
-pub const HOT_THRESHOLD: u32 = 32;
+/// so the samples measure the time the function has run: about 40 µs each. A request costs about
+/// 0.9 ms of CPU, most of it whether or not a region comes out of it (the replay reads the whole
+/// module), and in large programs the install rule admits one request in twenty. At 256 samples
+/// a function has run about ten times as long as its request costs, so tiering up adds at most a
+/// tenth to the time of the functions it tries, while a loop that gains waits some 10 ms.
+// Anchor: HotSpot `share/compiler/compilationPolicy.cpp` (Tier4 thresholds: the optimizing
+// compiler is asked once the profile outweighs the compile).
+pub const HOT_THRESHOLD: u32 = 256;
 
 /// One scheduler's samples of `c_p->current` at schedule-out, owned by the scheduler's
 /// `ErtsSchedulerData` and touched only by its thread: pushed at schedule-out, drained by its
@@ -208,23 +214,26 @@ impl CompileQueue {
         self.ready.notify_one();
     }
 
-    /// The next request, waiting for one, with the requests for the same load that follow it
-    /// merged into it (functions of one module that become hot together are compiled from one
-    /// read of its image), and the number of requests it serves; the queue stays served in
-    /// order.
+    /// The next request, waiting for one, with every queued request for the same load merged
+    /// into it, and the number of requests it serves. A replay reads the module's whole code,
+    /// however few functions it emits, so the functions of one module that became hot while
+    /// the thread was busy share one read; the loads are served in the order of their first
+    /// requests.
     pub fn dequeue(&self) -> (CompileRequest, u64) {
         let mut queue = self.queue.lock().expect("compile queue");
         loop {
             if let Some(mut request) = queue.requests.pop_front() {
-                let mut n = 1;
-                while let Some(next) = queue
-                    .requests
-                    .pop_front_if(|next| Arc::ptr_eq(&next.source, &request.source))
-                {
-                    request.merge(next);
-                    n += 1;
+                let queued = queue.requests.len();
+                for _ in 0..queued {
+                    let next = queue.requests.pop_front().expect("a queued request");
+                    if Arc::ptr_eq(&next.source, &request.source) {
+                        request.merge(next);
+                    } else {
+                        queue.requests.push_back(next);
+                    }
                 }
-                return (request, n);
+                let n = 1 + queued - queue.requests.len();
+                return (request, n as u64);
             }
             queue = self.ready.wait(queue).expect("compile queue");
         }
@@ -315,25 +324,31 @@ mod tests {
     }
 
     #[test]
-    fn queue_serves_the_following_requests_of_one_load_together_and_in_order() {
+    fn queue_serves_every_queued_request_of_one_load_together() {
         let queue = CompileQueue::default();
-        let (a, b) = (source(), source());
+        let (a, b, c) = (source(), source(), source());
         queue.enqueue(request(&a, vec![3]));
-        queue.enqueue(request(&a, vec![5, 3]));
         queue.enqueue(request(&b, vec![0]));
+        queue.enqueue(request(&a, vec![5, 3]));
+        queue.enqueue(request(&c, vec![1]));
+        queue.enqueue(request(&b, vec![2]));
         queue.enqueue(request(&a, vec![7]));
         let (first, n) = queue.dequeue();
         assert!(Arc::ptr_eq(&first.source, &a));
-        assert_eq!((first.functions_to_compile, n), (vec![3, 5], 2));
+        assert_eq!((first.functions_to_compile, n), (vec![3, 5, 7], 3));
         queue.complete(n);
-        assert_eq!(queue.pending(), 2);
+        assert_eq!(queue.pending(), 3);
+        // The other loads keep the order of their first requests.
         let (second, n) = queue.dequeue();
         assert!(Arc::ptr_eq(&second.source, &b));
+        assert_eq!((second.functions_to_compile, n), (vec![0, 2], 2));
         queue.complete(n);
-        assert_eq!(queue.pending(), 1);
         queue.enqueue(request(&a, vec![9]));
         let (third, n) = queue.dequeue();
-        assert_eq!((third.functions_to_compile, n), (vec![7, 9], 2));
+        assert!(Arc::ptr_eq(&third.source, &c));
+        queue.complete(n);
+        let (fourth, n) = queue.dequeue();
+        assert_eq!((fourth.functions_to_compile, n), (vec![9], 1));
         queue.complete(n);
         assert_eq!(queue.pending(), 0);
     }

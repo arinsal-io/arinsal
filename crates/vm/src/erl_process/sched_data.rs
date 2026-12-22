@@ -130,6 +130,9 @@ pub struct ErtsSchedulerData {
     /// Beyond erts: `c_p->current` samples for the optimizing tier's hotness, taken at
     /// schedule-out and counted by this scheduler's aux work.
     pub(crate) tier2_samples: Option<Box<arinsal_tier2_rt::SampleRing>>,
+    /// Beyond erts: the exports the processes on this scheduler applied last; `None` on a dirty
+    /// scheduler, which runs no Erlang code.
+    pub(crate) applied_exports: Option<Box<crate::export::AppliedExports>>,
 }
 
 /// `esdp->io` of one scheduler: owner-only counters, as erts' plain `Uint64` fields.
@@ -457,6 +460,7 @@ pub(super) fn build_normal_scheduler_data(
         // init_scheduler_data: erts_init_atom_cache_map(&esdp->atom_cache_map).
         atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap::default(),
         tier2_samples: Some(Box::new(arinsal_tier2_rt::SampleRing::new())),
+        applied_exports: Some(Box::new(crate::export::AppliedExports::new())),
         virtual_reds: Cell::new(0),
         rand_state: Cell::new(0),
         nif_select_fds: [const { Cell::new(-1) }; 5],
@@ -519,6 +523,7 @@ pub(super) fn build_dirty_scheduler_data(
         // init_scheduler_data: erts_init_atom_cache_map(&esdp->atom_cache_map).
         atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap::default(),
         tier2_samples: None,
+        applied_exports: None,
         virtual_reds: Cell::new(0),
         rand_state: Cell::new(0),
         nif_select_fds: [const { Cell::new(-1) }; 5],

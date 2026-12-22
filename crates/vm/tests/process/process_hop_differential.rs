@@ -243,13 +243,21 @@ fairness() ->
 count(C) -> counters:add(C, 1, 1), count(C).
 count_pings(P, C) -> P ! {ping, self()}, receive pong -> counters:add(C, 1, 1), count_pings(P, C) end.
 
-%% One process makes many runnable: the other schedulers get their share.
+%% One process makes many runnable, and they run until each scheduler has had one of them. How
+%% soon that is depends on the machine: in a short round erts, too, leaves a scheduler out.
 spread() ->
-    Me = self(),
-    Ps = [spawn(fun() -> burn(6000000), Me ! {self(), erlang:system_info(scheduler_id)} end)
-          || _ <- lists:seq(1, 200)],
-    Ids = [receive {P, Id} -> Id after 60000 -> timeout end || P <- Ps],
-    lists:usort(Ids) =:= lists:seq(1, erlang:system_info(schedulers_online)).
+    C = counters:new(erlang:system_info(schedulers_online), []),
+    Ps = [spawn_monitor(fun() -> spread_out(C) end) || _ <- lists:seq(1, 200)],
+    lists:all(fun({P, M}) ->
+                  receive {'DOWN', M, process, P, Reason} -> Reason =:= normal after 60000 -> false end
+              end, Ps).
+spread_out(C) ->
+    burn(100000),
+    counters:add(C, erlang:system_info(scheduler_id), 1),
+    case [S || S <- lists:seq(1, erlang:system_info(schedulers_online)), counters:get(C, S) =:= 0] of
+        [] -> ok;
+        _ -> spread_out(C)
+    end.
 burn(0) -> ok;
 burn(N) -> burn(N - 1).
 "#;

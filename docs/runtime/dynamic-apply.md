@@ -9,9 +9,9 @@ arity, reads the bucket, and compares the entries of the bucket through two poin
 about five cache lines that nothing else in the call needs. A program with many modules has them
 spread over megabytes.
 
-## What a thread remembers
+## What a scheduler remembers
 
-Each thread keeps the 1,024 exports it called this way last, in a table of 8 KB indexed by a hash of
+Each scheduler keeps the 1,024 exports it called this way last, in a table of 8 KB indexed by a hash of
 module, function and arity. A call reads one slot and compares the three words with the export it
 names. If they match, that is the export. If not, the call looks in the export table as OTP does and
 puts the result in the slot.

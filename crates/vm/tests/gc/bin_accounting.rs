@@ -98,7 +98,9 @@ fn ets_table_id_binary_memory_matches_erts() {
 /// first reading, so the beam binary itself is counted on both sides; deallocations are awaited
 /// as in `table_id/0`. Enabling the internal state logs a warning that logger formats
 /// asynchronously (loading modules whose file binaries come and go in `memory(binary)`), also on
-/// erts, so the primary level is raised before it is enabled.
+/// erts, so the primary level is raised before it is enabled. Every process is collected first:
+/// the ones that loaded code during the boot still hold prepared code, and a collection of
+/// theirs between the readings would release it.
 const LITERAL_PROBE_SOURCE: &str = r#"
 -module(bin_accounting_literal_probe).
 -export([run/1]).
@@ -108,7 +110,7 @@ run(Path) ->
     ok = logger:set_primary_config(level, error),
     _ = erts_debug:set_internal_state(available_internal_state, true),
     {ok, Beam} = file:read_file(File),
-    _ = erlang:garbage_collect(),
+    _ = [erlang:garbage_collect(P) || P <- processes()],
     _ = erts_debug:set_internal_state(wait, deallocations),
     Before = erlang:memory(binary),
     {module, bin_accounting_literal} = code:load_binary(bin_accounting_literal, File, Beam),

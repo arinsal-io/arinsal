@@ -2,11 +2,11 @@
 // Anchors: erts/emulator/beam/erl_init.c (erl_init), erl_bif_trace.c (finish_bp),
 // and erl_bif_info.c (erts_debug_wait_completed), OTP-29.1.1.
 
-use super::{ReplayPin, ReplayPinRequest, Tier2Publication, Tier2Storm};
+use super::{Tier2Publication, Tier2Storm};
 use crate::code_ix::ErtsCodeBarrier;
 use arinsal_thr_progress::InitOnceStatic;
 use arinsal_tier2_rt::{
-    CompileQueue, RegionArea, Rendezvous, SKIP_REASONS, SkipReason, Tier2Regions, UNLINK_CAUSES,
+    CompileQueue, RegionArea, SKIP_REASONS, SkipReason, Tier2Regions, UNLINK_CAUSES,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +24,6 @@ pub(crate) struct ErtsTier2 {
     pub(super) unlinks: [AtomicU64; UNLINK_CAUSES.len()],
     skips: [AtomicU64; SKIP_REASONS.len()],
     pub(super) compile_queue: CompileQueue,
-    pub(super) replay_pin: Rendezvous<ReplayPinRequest, Option<ReplayPin>>,
     pub(crate) regions: RegionArea,
     pub(super) region_table: Tier2Regions,
     pub(super) idle_waiters: Mutex<Vec<crate::ProcRef>>,

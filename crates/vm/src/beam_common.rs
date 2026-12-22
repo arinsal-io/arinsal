@@ -175,7 +175,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ApplyFn = apply;
 /// `Module:Function(Args...)` of a fixed arity: the arguments are in `reg[0..arity]`, followed
 /// by the module and the function. Returns as [`apply`].
 ///
-/// An export this thread applied lately is returned at once (docs/runtime/dynamic-apply.md):
+/// An export this scheduler applied lately is returned at once (docs/runtime/dynamic-apply.md):
 /// its MFA proves that both terms are atoms. `erlang:apply/3` is never among them, since
 /// `apply` and `find_fixed_apply` unwrap it before they look up an export.
 // Port of erts/emulator/beam/beam_common.c:1528-1566 (fixed_apply), OTP-29.1.1.

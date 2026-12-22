@@ -10,7 +10,10 @@ on x86-64 and arm64.
 When a normal scheduler finishes a reduction slice and the process is still runnable, it can
 sample the function at which the process yielded. The scheduler records the sample in a
 64-entry buffer and counts the samples in batches. The count belongs to a function in a
-particular loaded version of a module. At 32 samples the function enters the compiler queue.
+particular loaded version of a module. At 256 samples, about 10 ms of running time, the
+function enters the compiler queue. A request costs just under 1 ms of CPU whether or not it
+leads to a region, and most hot functions of a large program lead to none, so the runtime asks
+only for functions that have already run much longer than that.
 This measures where slices end. A function can run many times without tiering up if the
 scheduler usually runs out of reductions elsewhere. Calls in baseline code have no profiling
 counter.
@@ -20,6 +23,13 @@ loader input saved with the module. It looks for a region that removes work on a
 without adding work to any of the hot paths it evaluates. For example, a recursive loop can
 keep values in machine registers, combine heap checks, or omit a type test when a previous
 test or the loaded code's type information establishes the type.
+
+Functions of one module that are waiting in the queue are compiled from one reading of the
+module. The compiler thread looks up everything it needs about the loaded module itself. It
+holds back thread progress and takes the lock that protects old code for the length of each
+lookup, so a function that turns out not to need a region costs the schedulers no work. A
+scheduler takes part only to install a finished region, and checks again at that point that the
+module version is still loaded and that the function has no breakpoint or NIF.
 
 ## Entering and leaving a region
 

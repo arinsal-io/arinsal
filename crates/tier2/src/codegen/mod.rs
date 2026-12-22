@@ -345,29 +345,71 @@ pub fn entry_targets_for(
     })
 }
 
-/// Builds the IR of `func_index` with the module's prebuilt [`ModuleIndex`], and emits its region
-/// when the install rule admits it; `speculate` is false for the recompile after an exit storm.
-pub fn emit_ir_region_with_index(
+/// A function the install rule may admit: the IR its region is generated from.
+pub struct RegionCandidate {
+    pub func_index: usize,
+    ir: FunctionIr,
+    build_stats: FactStats,
+    speculate: bool,
+}
+
+/// Builds the IR of `func_index` with the module's prebuilt [`ModuleIndex`] and takes the part of
+/// the install rule that needs no code: a function whose region could not remove work is
+/// rejected here, from the replay alone. `speculate` is false for the recompile after an exit
+/// storm.
+pub fn region_candidate(
+    replayed: &ReplayedModule,
+    func_index: usize,
+    index: &ModuleIndex,
+    speculate: bool,
+) -> Result<RegionCandidate, CodegenError> {
+    let (ir, build_stats) = index.build_function_with_stats(&replayed.image, func_index)?;
+    let ir = with_cons_loop(ir, speculate);
+    if !crate::install_rule::may_remove_work(&ir, REGION_ENTRY_ADDED) {
+        return Err(CodegenError::RemovesNoWork);
+    }
+    Ok(RegionCandidate {
+        func_index,
+        ir,
+        build_stats,
+        speculate,
+    })
+}
+
+/// Emits the region of `candidate` when the install rule admits it.
+pub fn emit_candidate(
     jit: &arinsal_beamjit::BeamJit,
     replayed: &ReplayedModule,
     installed: &InstalledModule,
     area: Option<&'static RegionArea>,
-    func_index: usize,
-    index: &ModuleIndex,
-    speculate: bool,
+    candidate: RegionCandidate,
 ) -> Result<CompiledIrRegion, CodegenError> {
-    let (ir, build_stats) = index.build_function_with_stats(&replayed.image, func_index)?;
     emit_compiled_ir(
         jit,
         replayed,
         installed,
         area,
-        func_index,
-        &ir,
-        build_stats,
-        speculate,
+        candidate.func_index,
+        &candidate.ir,
+        candidate.build_stats,
+        candidate.speculate,
         true,
     )
+}
+
+/// Body recursion that builds a list becomes a loop where a cell takes the two words of the
+/// frame it stands for: the `RA` layout's return address and `y0` (`FP_RA` frames have three
+/// words, and their test would no longer decide as the cells'). The elided frames are a
+/// speculation that the loop ends inside the region: the recompile after an exit storm keeps the
+/// frames.
+pub fn with_cons_loop(mut ir: FunctionIr, speculate: bool) -> FunctionIr {
+    if speculate
+        && erts_frame_layout() == ErtsFrameLayout::Ra
+        && let Ok(found) = crate::cons_loop::ConsLoop::detect(&ir)
+    {
+        found.into_loop(&mut ir);
+    }
+    ir
 }
 
 /// Emits the IR into sealed executable memory; with `require_gain`, only a region the install
@@ -386,26 +428,6 @@ pub fn emit_compiled_ir(
 ) -> Result<CompiledIrRegion, CodegenError> {
     let targets = entry_targets_for(replayed, installed, func_index)?;
     let func_ops = replayed.image.function_ops(func_index);
-    // Body recursion that builds a list becomes a loop where a cell takes the two words of the
-    // frame it stands for: the `RA` layout's return address and `y0` (`FP_RA` frames have three
-    // words, and their test would no longer decide as the cells'). The elided frames are a
-    // speculation that the loop ends inside the region: the recompile after an exit storm keeps the
-    // frames.
-    let looped;
-    let ir = match crate::cons_loop::ConsLoop::detect(ir) {
-        Ok(found) if speculate && erts_frame_layout() == ErtsFrameLayout::Ra => {
-            let mut l = ir.clone();
-            found.into_loop(&mut l);
-            looped = l;
-            &looped
-        }
-        _ => ir,
-    };
-    // The install rule from the IR the region is generated from (a cons loop's included),
-    // before any code is generated.
-    if require_gain && !crate::install_rule::may_remove_work(ir, REGION_ENTRY_ADDED) {
-        return Err(CodegenError::RemovesNoWork);
-    }
     let trap = TrapCounters::new(ir.reexecs.len());
     let op_hints = arith_operand_type_hints(&replayed.image, func_index);
 

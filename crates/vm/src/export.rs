@@ -151,48 +151,58 @@ pub(crate) fn export_entry_or_stub(mfa: &ErtsCodeMfa) -> &'static ExportEntry {
     raw::table().upsert(mfa)
 }
 
-/// The exports a thread remembers for its dynamic calls.
+/// The exports a scheduler remembers for its dynamic calls.
 const APPLIED_EXPORTS: usize = 1024;
 
-thread_local! {
-    /// The exports this thread applied last, by the hash of their MFA
-    /// (docs/runtime/dynamic-apply.md).
-    static APPLIED: [Cell<Option<&'static ExportEntry>>; APPLIED_EXPORTS] =
-        const { [const { Cell::new(None) }; APPLIED_EXPORTS] };
-}
-
-/// The bucket of `mfa` in `APPLIED`, as hash.h (hash_get_slot) maps a hash value.
-#[inline(always)]
-fn applied_slot(mfa: &ErtsCodeMfa) -> usize {
-    let hash = (mfa
-        .module
-        .tagged_word()
-        .wrapping_mul(mfa.function.tagged_word()))
-        ^ mfa.arity as u64;
-    (hash.wrapping_mul(11_400_714_819_323_198_485) >> (u64::BITS - APPLIED_EXPORTS.ilog2()))
-        as usize
-}
-
-/// The export of `mfa` when this thread applied it lately. The terms of `mfa` need not be
-/// atoms: an export matches only its own two atoms.
+/// The exports a scheduler applied last, by the hash of their MFA (docs/runtime/dynamic-apply.md).
 ///
-/// Beyond erts: a thread keeps the exports it applied. An export is never freed and keeps its
-/// MFA, and every code index calls through the same one, so a remembered export needs no
-/// invalidation when code is loaded, purged or traced.
+/// Part of the scheduler's data and not of its thread-local storage: that lies on the thread's
+/// stack, where `erts_get_stacklimit` leaves one page for it and the system
+/// (ethread.c, ethr_thr_create).
+///
+/// Beyond erts: an export is never freed and keeps its MFA, and every code index calls through
+/// the same one, so a remembered export needs no invalidation when code is loaded, purged or
+/// traced.
+pub(crate) struct AppliedExports([Cell<Option<&'static ExportEntry>>; APPLIED_EXPORTS]);
+
+impl AppliedExports {
+    pub(crate) fn new() -> Self {
+        Self([const { Cell::new(None) }; APPLIED_EXPORTS])
+    }
+
+    /// The slot of `mfa`, as hash.h (hash_get_slot) maps a hash value.
+    #[inline(always)]
+    fn slot(&self, mfa: &ErtsCodeMfa) -> &Cell<Option<&'static ExportEntry>> {
+        let hash = (mfa
+            .module
+            .tagged_word()
+            .wrapping_mul(mfa.function.tagged_word()))
+            ^ mfa.arity as u64;
+        let bits = APPLIED_EXPORTS.ilog2();
+        &self.0[(hash.wrapping_mul(11_400_714_819_323_198_485) >> (u64::BITS - bits)) as usize]
+    }
+}
+
+/// The export of `mfa` when this scheduler applied it lately. The terms of `mfa` need not be
+/// atoms: an export matches only its own two atoms.
 #[inline(always)]
 pub(crate) fn remembered_export(mfa: &ErtsCodeMfa) -> Option<&'static ExportEntry> {
-    APPLIED
-        .with(|applied| applied[applied_slot(mfa)].get())
+    crate::erts_get_scheduler_data(|esdp| esdp.applied_exports.as_ref()?.slot(mfa).get())
+        .flatten()
         .filter(|export| Export::matches(mfa, export))
 }
 
-/// `erts_export_get_or_make_stub` of `apply` and `fixed_apply`, remembered by this thread.
+/// `erts_export_get_or_make_stub` of `apply` and `fixed_apply`, remembered by this scheduler.
 // Port of erts/emulator/beam/beam_common.c:1514-1520,1561 (apply, fixed_apply), OTP-29.1.1.
 #[inline]
 pub(crate) fn applied_export(mfa: &ErtsCodeMfa) -> &'static ExportEntry {
     remembered_export(mfa).unwrap_or_else(|| {
         let export = export_entry_or_stub(mfa);
-        APPLIED.with(|applied| applied[applied_slot(mfa)].set(Some(export)));
+        crate::erts_get_scheduler_data(|esdp| {
+            if let Some(applied) = &esdp.applied_exports {
+                applied.slot(mfa).set(Some(export));
+            }
+        });
         export
     })
 }

@@ -211,7 +211,7 @@ impl RetiredRegions {
 }
 
 /// Single outstanding scheduler request from the compiler thread.
-pub struct Rendezvous<Req, Resp> {
+struct Rendezvous<Req, Resp> {
     state: Mutex<RendezvousState<Req, Resp>>,
     done: Condvar,
 }
@@ -241,14 +241,14 @@ impl<Req, Resp> Rendezvous<Req, Resp> {
     }
 
     /// Posts a request before the compiler schedules its auxiliary work.
-    pub fn request(&self, request: Req) {
+    fn request(&self, request: Req) {
         let mut st = self.state.lock().expect("tier2 rendezvous");
         debug_assert!(st.request.is_none() && st.response.is_none());
         st.request = Some(request);
     }
 
     /// Waits for the scheduler running the request to reply.
-    pub fn wait(&self) -> Resp {
+    fn wait(&self) -> Resp {
         let mut st = self.state.lock().expect("tier2 bridge");
         loop {
             if let Some(resp) = st.response.take() {
@@ -259,22 +259,16 @@ impl<Req, Resp> Rendezvous<Req, Resp> {
     }
 
     /// Takes the pending request inside the scheduler aux job once `CODE_MOD_PERMISSION` is held.
-    pub fn take_request(&self) -> Option<Req> {
+    fn take_request(&self) -> Option<Req> {
         self.state.lock().expect("tier2 bridge").request.take()
     }
 
     /// Delivers the response and wakes the compiler thread.
-    pub fn reply(&self, response: Resp) {
+    fn reply(&self, response: Resp) {
         let mut st = self.state.lock().expect("tier2 bridge");
         debug_assert!(st.response.is_none());
         st.response = Some(response);
         self.done.notify_one();
-    }
-}
-
-impl<Req, Resp> Default for Rendezvous<Req, Resp> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -289,7 +283,6 @@ pub struct Tier2Regions {
     /// Caller-owned later-op node for `erts_schedule_thr_prgr_later_op` (same single-node
     /// re-enqueue protocol as `code_ix.c` `global_code_barrier_lop`).
     later_op: ErtsThrPrgrLaterOp,
-    snapshot_bridge: Rendezvous<SnapshotRequest, Option<ModuleSnapshot>>,
     install_bridge: Rendezvous<InstallBatch, usize>,
     /// Regions whose traps stormed, waiting for the unlink under `CODE_MOD_PERMISSION`.
     storms: Mutex<Storms>,
@@ -372,7 +365,6 @@ impl Tier2Regions {
             live_count: AtomicUsize::new(0),
             retired: Mutex::new(RetiredRegions::new()),
             later_op: ErtsThrPrgrLaterOp::new(),
-            snapshot_bridge: Rendezvous::new(),
             install_bridge: Rendezvous::new(),
             storms: Mutex::new(Storms::default()),
             unpublish: Mutex::new(Unpublish::default()),
@@ -634,25 +626,6 @@ impl Tier2Regions {
     pub fn retired_len(&self) -> usize {
         let retired = self.retired.lock().expect("retired regions");
         retired.draining.len() + retired.pending.len()
-    }
-
-    /// Compiler-thread side of the module snapshot handoff.
-    pub fn call_snapshot(
-        &self,
-        request: SnapshotRequest,
-        schedule: impl FnOnce(),
-    ) -> Option<ModuleSnapshot> {
-        self.snapshot_bridge.call(request, schedule)
-    }
-
-    /// Scheduler-aux side: takes the pending snapshot request under `CODE_MOD_PERMISSION`.
-    pub fn take_snapshot_request(&self) -> Option<SnapshotRequest> {
-        self.snapshot_bridge.take_request()
-    }
-
-    /// Scheduler-aux side: returns the snapshot to the waiting compiler thread.
-    pub fn reply_snapshot(&self, response: Option<ModuleSnapshot>) {
-        self.snapshot_bridge.reply(response);
     }
 
     /// Compiler-thread side of the region installation handoff.

@@ -244,12 +244,6 @@ fn jit() -> &'static arinsal_beamjit::BeamJit {
     crate::beam_jit_main::erts_bga()
 }
 
-struct ReplayPinRequest {
-    module: Atom,
-    code_hdr: usize,
-    source: std::sync::Arc<arinsal_tier2_rt::ImageSource>,
-}
-
 /// Keeps the installed literal area alive across replay and region emission.
 struct ReplayPin(u32);
 
@@ -259,19 +253,23 @@ impl Drop for ReplayPin {
     }
 }
 
-// Port of erts/emulator/beam/beam_bif_load.c:1654-1678 (erts_block_release_literal_area),
-// OTP-29.1.1. The block is taken on a normal scheduler while the validated area is still live.
-fn tier2_pin_replay_aux(_: *mut std::ffi::c_void) {
-    let pins = &erts_tier2().replay_pin;
-    let req = pins.take_request().expect("replay pin request");
-    let code_ix = erts_active_code_ix();
-    let pin = {
+impl ReplayPin {
+    /// Pins the literal area of the instance `request` was made for; `None` when the instance is
+    /// gone. The compiler thread looks the instance up itself: the thread progress delay keeps
+    /// the active code index readable, and makes the block count visible to the collector's
+    /// switch as a scheduler's is; the old-code lock keeps the validated instance and its area
+    /// alive until the block is taken.
+    // Port of erts/emulator/beam/beam_bif_load.c (erts_block_release_literal_area) for an
+    // unmanaged thread, which counts as scheduler 1 as in erts_unblock_release_literal_area;
+    // erl_thr_progress.c (erts_thr_progress_unmanaged_delay), OTP-29.1.1.
+    fn take(request: &CompileRequest) -> Option<Self> {
+        let _delay = crate::erts_thr_progress_unmanaged_delay();
+        let code_ix = erts_active_code_ix();
         let _old_code = erts_rlock_old_code(code_ix);
-        find_instance_by_code_hdr(req.module, req.code_hdr, code_ix)
-            .filter(|instance| instance.has_tier2_source(&req.source))
-            .map(|_| ReplayPin(crate::natives::code::erts_block_release_literal_area()))
-    };
-    pins.reply(pin);
+        find_instance_by_code_hdr(request.module, request.code_hdr, code_ix)
+            .filter(|instance| instance.has_tier2_source(&request.source))
+            .map(|_| Self(arinsal_pterm::global_store().block_release(0)))
+    }
 }
 
 fn replay(request: &CompileRequest) -> arinsal_tier2::image::ReplayedModule {
@@ -301,28 +299,40 @@ fn compile(request: &CompileRequest) {
         tier2.excluded.fetch_add(n as u64, Ordering::Relaxed);
         return;
     }
-    tier2.replay_pin.request(ReplayPinRequest {
-        module: request.module,
-        code_hdr: request.code_hdr,
-        source: request.source.clone(),
-    });
-    crate::code_ix::raw::schedule_code_mod_aux(1, tier2_pin_replay_aux, tier2_aux_arg());
-    let Some(pin) = tier2.replay_pin.wait() else {
+    let Some(pin) = ReplayPin::take(request) else {
         tier2.excluded.fetch_add(n as u64, Ordering::Relaxed);
         return;
     };
-    compile_regions(request, replay(request), pin, n);
+    compile_regions(request, replay(request), pin);
 }
 
-/// Builds the regions of the replayed module's eligible functions and installs those the
-/// install rule admits.
+/// Builds the regions of the replayed module's requested functions and installs those the
+/// install rule admits. Up to an admitted region the compile runs on the compiler thread alone:
+/// the rule rejects most functions that become hot, and those cost the schedulers nothing.
 fn compile_regions(
     request: &CompileRequest,
     mut replayed: arinsal_tier2::image::ReplayedModule,
     pin: ReplayPin,
-    n: usize,
 ) {
     let tier2 = erts_tier2();
+    let index = arinsal_tier2::build::ModuleIndex::new(&replayed.image);
+    replayed.bind_literals(request.source.replay.literal_area.0);
+    let mut candidates = Vec::new();
+    for &function in &request.functions_to_compile {
+        match arinsal_tier2::codegen::region_candidate(
+            &replayed,
+            function as usize,
+            &index,
+            !request.unspeculated.contains(&function),
+        ) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(err) => tier2.record_skip(err.skip_reason()),
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
     let beam = &replayed.stp.beam;
     let module_atom = arinsal_term::Term::atom(beam.module_atom()).word();
     let layout = &replayed.layout;
@@ -357,7 +367,7 @@ fn compile_regions(
         code_hdr: request.code_hdr,
         module_atom,
         tables,
-        requested_functions: request.functions_to_compile.clone(),
+        requested_functions: candidates.iter().map(|c| c.func_index as u32).collect(),
         func_code_infos: replayed
             .image
             .functions
@@ -366,17 +376,14 @@ fn compile_regions(
             .collect(),
     };
 
-    // Snapshot eligible functions, and the installed tables the first time, on a normal
-    // scheduler under `CODE_MOD_PERMISSION` (waits until `commit_code_ix` has published the
-    // instance).
-    let Some(snapshot) = tier2.region_table.call_snapshot(snapshot_req, || {
-        crate::code_ix::raw::schedule_code_mod_aux(1, tier2_snapshot_aux, tier2_aux_arg());
-    }) else {
-        tier2.excluded.fetch_add(n as u64, Ordering::Relaxed);
+    let Some(snapshot) = build_module_snapshot(snapshot_req) else {
+        tier2
+            .excluded
+            .fetch_add(candidates.len() as u64, Ordering::Relaxed);
         return;
     };
     tier2.excluded.fetch_add(
-        (n - snapshot.eligible_functions.len()) as u64,
+        (candidates.len() - snapshot.eligible_functions.len()) as u64,
         Ordering::Relaxed,
     );
     if snapshot.eligible_functions.is_empty() {
@@ -385,7 +392,6 @@ fn compile_regions(
     let tables = snapshot
         .tables
         .expect("snapshot of eligible functions has tables");
-    let index = arinsal_tier2::build::ModuleIndex::new(&replayed.image);
     let layout = &replayed.layout;
     let installed = arinsal_tier2::emit::InstalledModule {
         code_hdr: request.code_hdr,
@@ -407,19 +413,18 @@ fn compile_regions(
         catches: tables.catches,
     };
 
-    replayed.bind_literals(request.source.replay.literal_area.0);
+    candidates.retain(|c| snapshot.eligible_functions.contains(&c.func_index));
     let area = &tier2.regions;
-    let mut pending = Vec::with_capacity(snapshot.eligible_functions.len());
-    for func_index in snapshot.eligible_functions {
+    let mut pending = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let func_index = candidate.func_index;
         let code_info = request.code_hdr + replayed.image.functions[func_index].code_info as usize;
-        match arinsal_tier2::codegen::emit_ir_region_with_index(
+        match arinsal_tier2::codegen::emit_candidate(
             jit(),
             &replayed,
             &installed,
             Some(area),
-            func_index,
-            &index,
-            !request.unspeculated.contains(&(func_index as u32)),
+            candidate,
         ) {
             Ok(compiled) => {
                 tier2.compiled.fetch_add(1, Ordering::Relaxed);
@@ -531,12 +536,20 @@ fn is_nif_function(code_info: usize, nif_funcs: &std::collections::HashSet<(Stri
 
 /// The tables of the requested instance that the compiler thread reads, and its functions
 /// still eligible for a region. `None` when the instance is gone: purged since the request, or
-/// its `code_hdr` now belongs to a later load (the source pin differs). The caller holds the
-/// old-code lock of `code_ix`, which keeps the instance loaded while this reads it.
+/// its `code_hdr` now belongs to a later load (the source pin differs). The compiler thread reads
+/// them itself, as [`ReplayPin::take`] finds the instance: the thread progress delay keeps the
+/// tables of the active code index, the old-code lock the instance. A request names an instance
+/// its samples found in the active index, so its load has committed; what changes after this
+/// (a breakpoint, a NIF, a purge) [`tier2_install_aux`] checks under the code modification
+/// permission.
+// Anchor: erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_unmanaged_delay),
+// OTP-29.1.1.
 fn build_module_snapshot(
     req: arinsal_tier2_rt::SnapshotRequest,
-    code_ix: usize,
 ) -> Option<arinsal_tier2_rt::ModuleSnapshot> {
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    let code_ix = erts_active_code_ix();
+    let _old_code = erts_rlock_old_code(code_ix);
     let atom = |word: u64| {
         arinsal_term::Term::from_immed_word(word)
             .and_then(|term| term.as_atom())
@@ -622,28 +635,6 @@ fn build_module_snapshot(
         }),
         eligible_functions,
     })
-}
-
-/// Scheduler misc-aux job: briefly synchronizes on `CODE_MOD_PERMISSION` so any in-flight
-/// `finish_loading` has committed `req.code_hdr` into `active_code_ix`, acquires the active
-/// old-code read lock, immediately releases `CODE_MOD_PERMISSION`, and performs the read-only
-/// module snapshot under `_old_code` without blocking other `CODE_MOD_PERMISSION` callers
-/// (such as `erlang:trace/3`).
-fn tier2_snapshot_aux(_: *mut std::ffi::c_void) {
-    if !crate::code_ix::try_seize_code_mod_permission_aux(tier2_snapshot_aux, tier2_aux_arg()) {
-        return;
-    }
-    let code_ix = erts_active_code_ix();
-    let _old_code = erts_rlock_old_code(code_ix);
-    crate::code_ix::release_code_mod_permission();
-
-    let tier2 = erts_tier2();
-    let response = tier2
-        .region_table
-        .take_snapshot_request()
-        .and_then(|req| build_module_snapshot(req, code_ix));
-    drop(_old_code);
-    tier2.region_table.reply_snapshot(response);
 }
 
 /// One install waiting for its code barrier: the instance and the `ErtsCodeInfo`s whose region
