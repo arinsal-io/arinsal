@@ -50,6 +50,12 @@ pub const HIGH_WATER: i32 = offset_of!(ProcessHeader, high_water) as i32;
 pub const BIN_VHEAP_SZ: i32 = arinsal_term::ProcessHeap::BIN_VHEAP_SIZE_OFFSET as i32;
 /// `offsetof(Process, off_heap.overhead)`, see [`BIN_VHEAP_SZ`].
 pub const OFF_HEAP_OVERHEAD: i32 = arinsal_term::ProcessHeap::OFF_HEAP_OVERHEAD_OFFSET as i32;
+/// `offsetof(Process, old_heap)`, see [`BIN_VHEAP_SZ`].
+pub const OLD_HEAP: i32 = arinsal_term::ProcessHeap::OLD_HEAP_OFFSET as i32;
+/// `offsetof(Process, old_htop)`, see [`BIN_VHEAP_SZ`].
+pub const OLD_HTOP: i32 = arinsal_term::ProcessHeap::OLD_HTOP_OFFSET as i32;
+/// `offsetof(Process, bin_old_vheap)`, see [`BIN_VHEAP_SZ`].
+pub const BIN_OLD_VHEAP: i32 = arinsal_term::ProcessHeap::BIN_OLD_VHEAP_OFFSET as i32;
 /// `offsetof(Process, def_arg_reg[5])`.
 pub const DEF_ARG_REG5: i32 = arinsal_term::ProcessHeap::DEF_ARG_REG5_OFFSET as i32;
 /// `offsetof(Process, sig_qs.save)`.

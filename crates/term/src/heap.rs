@@ -149,6 +149,15 @@ impl ProcessHeap {
     pub const OFF_HEAP_OVERHEAD_OFFSET: usize = std::mem::offset_of!(ProcessHeap, abi)
         + std::mem::offset_of!(NativeAbi, off_heap)
         + std::mem::offset_of!(ErlOffHeap, overhead);
+    /// Byte offset of `old_heap` in the heap, which starts `c_p`.
+    pub const OLD_HEAP_OFFSET: usize =
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, old_heap);
+    /// Byte offset of `old_htop` in the heap, which starts `c_p`.
+    pub const OLD_HTOP_OFFSET: usize =
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, old_htop);
+    /// Byte offset of `bin_old_vheap` in the heap, which starts `c_p`.
+    pub const BIN_OLD_VHEAP_OFFSET: usize =
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, bin_old_vheap);
     /// Byte offset of `bin_vheap_sz` in the heap, which starts `c_p`.
     pub const BIN_VHEAP_SIZE_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, bin_vheap_sz);

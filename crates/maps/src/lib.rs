@@ -32,6 +32,8 @@ pub use raw::{
     ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, erts_internal_map_next_3, update,
     update_with_freshness,
 };
+use std::ptr::NonNull;
+
 use raw::{boxed, hashmap_delete, hashmap_insert};
 
 const MAP: u64 = 0x2c;
@@ -95,6 +97,14 @@ impl CheckedMap {
     // Port of erts/emulator/beam/erl_map.c:2424-2474 (erts_maps_get), OTP-29.1.1.
     pub fn get(self, key: Term) -> Option<Term> {
         lookup_header(self.map, key, self.header)
+    }
+
+    /// The slot that holds the value of `key`, valid while the owning heap does not move.
+    // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1: the caller
+    // checked the map, and the answer is one pointer in a register, null when the key is absent.
+    #[inline]
+    pub fn get_ptr(self, key: Term) -> Option<NonNull<Term>> {
+        raw::get_ptr(self.map, key, self.header)
     }
 
     /// Selects flatmap or HAMT storage after the map tag check.
@@ -164,10 +174,10 @@ fn check(map: Term) -> MapResult<()> {
 
 #[inline(always)]
 fn checked_header(map: Term) -> MapResult<Header> {
-    map.header()
-        .map(Header::from_bits)
-        .filter(|header| header.thing_subtag() == MAP)
-        .ok_or(MapError::Badmap(map))
+    match map.header().map(Header::from_bits) {
+        Some(header) if header.thing_subtag() == MAP => Ok(header),
+        _ => Err(MapError::Badmap(map)),
+    }
 }
 
 const ATOM_TAG: u64 = 0x0b;
@@ -238,13 +248,6 @@ pub fn size(map: Term) -> MapResult<usize> {
 pub fn get(map: Term, key: Term) -> MapResult<Option<Term>> {
     let header = checked_header(map)?;
     Ok(lookup_header(map, key, header))
-}
-
-/// Returns a pointer to the stored value while the owning process heap remains unmoved.
-// Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1.
-pub fn get_ptr(map: Term, key: Term) -> MapResult<Option<*const Term>> {
-    let header = checked_header(map)?;
-    Ok(raw::get_ptr(map, key, header))
 }
 
 /// Looks up a key using the hash already computed by a native caller.

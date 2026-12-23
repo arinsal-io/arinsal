@@ -671,11 +671,14 @@ pub(crate) extern "C" fn maps_is_key_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
-    match arinsal_maps::get_ptr(map, key) {
-        Ok(Some(_)) => Term::atom(atoms::TRUE),
-        Ok(None) => Term::atom(atoms::FALSE),
-        Err(_) => bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map),
-    }
+    let Ok(checked) = arinsal_maps::checked_map(map) else {
+        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map);
+    };
+    Term::atom(if checked.get_ptr(key).is_some() {
+        atoms::TRUE
+    } else {
+        atoms::FALSE
+    })
 }
 
 /// `maps:put/3`.

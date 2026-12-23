@@ -494,17 +494,11 @@ impl BeamModuleAssembler {
             }
         } else if seg.type_ == PRIVATE_APPEND {
             debug_assert_eq!(alloc, 0);
-            self.code.emit(|e| {
-                load_erl_bits_state(e, ARG1)?;
-                e.mov_reg(ARG2, C_P)
-            });
             self.mov_arg_to_reg(ARG3, seg.src);
             self.emit_bsc_total_size(ARG4, size_reg, num_bits);
-            let live = live as usize;
-            crate::emit_enter_runtime(&mut self.code, live, Update::NONE);
-            let call = self.fragment_label(addr(raw::erts_bs_private_append_checked as *const ()));
-            self.code.bl(call);
-            crate::emit_leave_runtime(&mut self.code, live, Update::NONE);
+            // Speed deviation from erts/emulator/beam/jit/arm/instr_bs.cpp
+            // (emit_i_bs_create_bin), which enters the runtime here for every append.
+            self.fragment_call(self.ga(GlobalLabels::BsPrivateAppendShared));
         } else if estimated_num_bits <= ERL_ONHEAP_BITS_LIMIT {
             if let Some(size_reg) = size_reg {
                 let after_gc_check = self.code.new_label();

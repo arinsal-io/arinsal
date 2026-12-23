@@ -12,7 +12,8 @@ Builds a PGO-optimized release `arinsal` binary on the host architecture:
   1. Build instrumented binary with -C profile-generate
   2. Train on the parity workload (or prims_bench fallback), then on pgo_net.erl: clients, a
      server and a store on loopback sockets
-  3. Merge raw profiles with rustup's llvm-profdata (llvm-tools component)
+  3. Merge raw profiles with rustup's llvm-profdata (llvm-tools component) and leave out the
+     functions the training did not use: they compile as in a build without a profile
   4. Rebuild `arinsal` with -C profile-use
 
 Environment:
@@ -191,8 +192,41 @@ if [ "${#raw_files[@]}" -eq 0 ]; then
 fi
 
 echo "build_pgo.sh: [3/4] merging ${#raw_files[@]} raw profile(s) with llvm-profdata"
+"$llvm_profdata" merge -o "$pgo_work/all.profdata" "${raw_files[@]}"
+
+# A function whose counts are all at or below the cold threshold would be optimised for size,
+# called where it is inlined otherwise, and placed far away. The training calls a quarter of the
+# BIFs, so not called there does not mean rare in a program. Without a record a function is
+# compiled as usual (-fprofile-partial-training of GCC).
+cold=$("$llvm_profdata" show --detailed-summary "$pgo_work/all.profdata" |
+    sed -n 's/.*count >= \([0-9]*\) account for 99.9999%.*/\1/p')
+if [ -z "$cold" ]; then
+    echo "build_pgo.sh: no cold threshold in the profile summary" >&2
+    exit 1
+fi
+"$llvm_profdata" merge -text -o "$pgo_work/all.proftext" "$pgo_work/all.profdata"
+awk -v cold="$cold" '
+    BEGIN { RS = ""; ORS = "\n\n" }
+    NR == 1 {
+        # The header lines of the file precede the first record.
+        while (match($0, /^[:#][^\n]*\n/)) {
+            printf "%s", substr($0, 1, RLENGTH)
+            $0 = substr($0, RLENGTH + 1)
+        }
+    }
+    {
+        n = split($0, line, "\n"); max = -1
+        for (i = 1; i <= n; i++) {
+            if (line[i] == "# Counter Values:") max = 0
+            else if (max >= 0 && line[i] !~ /^[0-9]+$/) break
+            else if (max >= 0 && line[i] + 0 > max) max = line[i] + 0
+        }
+        if (max < 0 || max > cold) { print; kept++ }
+    }
+    END { printf "build_pgo.sh: kept the profile of %d of %d functions\n", kept, NR > "/dev/stderr" }
+' "$pgo_work/all.proftext" > "$pgo_work/kept.proftext"
 merged="$pgo_work/merged.profdata"
-"$llvm_profdata" merge -o "$merged" "${raw_files[@]}"
+"$llvm_profdata" merge -o "$merged" "$pgo_work/kept.proftext"
 if [ -n "$keep_profdata" ]; then
     cp "$merged" "$keep_profdata"
 fi

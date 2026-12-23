@@ -391,6 +391,39 @@ pub(crate) fn erts_binary_part(
     result
 }
 
+/// The unsigned integer in the `size` bytes at `bytes`, 1 to 8 of them.
+///
+/// Speed deviation from do_decode_unsigned, which shifts in one byte after the other: two loads
+/// that overlap in the middle cover every size (docs/runtime/decode-unsigned.md).
+///
+/// # Safety
+/// `size` bytes at `bytes` must be readable.
+#[inline(always)]
+unsafe fn small_word(bytes: *const u8, size: usize, big: bool) -> u64 {
+    debug_assert!((1..=size_of::<u64>()).contains(&size));
+    macro_rules! ends {
+        ($part:ty) => {{
+            let rest = size - size_of::<$part>();
+            // SAFETY: both parts lie within the `size` bytes.
+            let [first, last] = unsafe {
+                [bytes, bytes.add(rest)].map(|part| part.cast::<$part>().read_unaligned())
+            };
+            if big {
+                (u64::from(<$part>::from_be(first)) << (8 * rest))
+                    | u64::from(<$part>::from_be(last))
+            } else {
+                (u64::from(<$part>::from_le(last)) << (8 * rest))
+                    | u64::from(<$part>::from_le(first))
+            }
+        }};
+    }
+    match size {
+        4.. => ends!(u32),
+        2.. => ends!(u16),
+        _ => ends!(u8),
+    }
+}
+
 // Port of erts/emulator/beam/erl_bif_binary.c:2649 (do_decode_unsigned), OTP-29.1.1.
 #[inline(always)]
 pub(super) fn do_decode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> Term {
@@ -443,32 +476,16 @@ pub(super) fn do_decode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: 
 
         const DIGIT_BYTES: usize = size_of::<u64>();
         if size <= DIGIT_BYTES {
-            let mut word = 0;
-            let aligned_byte = |p: *const u8| u64::from(p.read());
-            macro_rules! roll_word {
-                ($byte:expr) => {
-                    if big {
-                        let mut i = 0;
-                        while (i as usize) < size {
-                            word <<= 8;
-                            word |= $byte(bytes.offset(i));
-                            i += 1;
-                        }
-                    } else {
-                        let mut i = size as isize - 1;
-                        while i >= 0 {
-                            word <<= 8;
-                            word |= $byte(bytes.offset(i));
-                            i -= 1;
-                        }
-                    }
-                };
-            }
-            if bitoffs != 0 {
-                roll_word!(unaligned_byte);
+            let word = if bitoffs == 0 {
+                small_word(bytes, size, big)
             } else {
-                roll_word!(aligned_byte);
-            }
+                let next = |word, i| (word << 8) | unaligned_byte(bytes.add(i));
+                if big {
+                    (0..size).fold(0, next)
+                } else {
+                    (0..size).rev().fold(0, next)
+                }
+            };
             return erts_make_integer(word as usize, c_p);
         }
 

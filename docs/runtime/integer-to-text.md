@@ -19,6 +19,10 @@ convert the parts. Other bases use the general digit loop.
 `integer_to_binary/1,2` collects the text of up to 128 bytes on the stack instead of in allocated
 memory.
 
+`integer_to_binary/2` and `integer_to_list/2` with base 10 use the digit loop of the functions
+without a base for integers that fit in a word. Its divisor is a constant, so a digit takes a
+multiplication. The base given at run time took a division for each digit.
+
 ## What stays identical
 
 The text, errors, reductions and the switch to a dirty scheduler for very large integers.
@@ -32,6 +36,7 @@ the same runtime with OTP's loop.
 |---|---:|---:|---:|
 | `integer_to_binary/1`, 200 bits | 1,982 (3,576) | 2,035 (3,750) | 863 (1,458) |
 | `integer_to_binary/1`, small | 81 (378) | 58 (317) | 58 (317) |
+| `integer_to_binary/2`, small, base 10 | 86 (390) | 86 (357) | 69 (327) |
 
 Tests: `crates/arith/src/big/decimal.rs` and
 `crates/vm/tests/bifs/integer_to_binary_differential.rs`, which compares values at the edges of

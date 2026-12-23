@@ -87,20 +87,20 @@ Ryzen 7 9700X, Linux 7.0, MiB. "Before" is the same runtime without these change
 
 The Supavisor rows are medians of three rounds in rotation with release builds, taken before unused table memory and free blocks were given back. Throughput and the time per transaction are the same as before.
 
-What giving that memory back adds, measured with builds without profile-guided optimization; "before" already has everything else on this page. PSS, MiB, medians of three rounds in rotation on a machine under load:
+What giving that memory back adds, measured with release builds; "before" already has everything else on this page. PSS, MiB, medians of three rounds in rotation:
 
 | Supavisor, 64 clients | OTP | Before | After |
 |---|---:|---:|---:|
-| session mode, under load | 127.9 | 105.4 | 104.0 |
-| right after 300,000 processes and 140,000 ports | 174.3 | 180.0 | 161.0 |
-| eight seconds later | 134.2 | 143.0 | 105.1 |
-| transaction mode, under load | 140.7 | 121.6 | 118.3 |
-| right after 300,000 processes and 140,000 ports | 178.3 | 183.0 | 152.3 |
-| eight seconds later | 136.8 | 146.3 | 114.3 |
+| session mode, under load | 128.3 | 102.4 | 98.8 |
+| right after 300,000 processes and 140,000 ports | 158.7 | 159.6 | 135.4 |
+| eight seconds later | 127.6 | 125.5 | 91.8 |
+| transaction mode, under load | 125.1 | 104.8 | 101.7 |
+| right after 300,000 processes and 140,000 ports | 154.7 | 157.3 | 129.7 |
+| eight seconds later | 127.5 | 132.2 | 98.6 |
 
 The process that makes the 300,000 processes and 140,000 ports keeps lists of them. That is most of the memory in the "right after" rows, in every runtime, and it goes within seconds. What stayed in Arinsal was the tables.
 
-The cost: creating a process runs 1.02 times the instructions of the version before, a `gen_server` call the same number.
+Throughput and the time per transaction are the same as before. The cost: creating a process and its exit run 1.013 times the instructions of the version before, a `gen_server` call the same number.
 
 The earlier changes on this page: `code_load` runs 1.013 times the instructions of the version before them, and creating a process 1.003 times.
 

@@ -13,7 +13,7 @@ use arinsal_x64::enc::{self, CondCode, Gp, Mem, byte_ptr, dword_ptr, qword_ptr, 
 
 use super::beam_asm::register::{
     ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG3D, ARG4, ARG4D, ARG5, ARG5D, ARG6, ARG6D,
-    C_P, HTOP, RET, RETB, RETD,
+    C_P, HTOP, RET, RETB, RETD, TMP1,
 };
 use super::beam_asm::{
     BeamAssembler, CpuFeature, Disp, Distance, TAG_PRIMARY_BOXED, Update, emit_boxed_val,
@@ -35,9 +35,12 @@ use crate::common::args::{
     ArgBytePtr, ArgLabel, ArgRegister, ArgSmall, ArgSource, ArgVal, ArgWord,
 };
 use crate::common::bs::{
-    Action, BUILD_SUB_BITSTRING_HEAP_NEED, BscAction, BscInfo, BscReason, BscValue,
-    ERL_ONHEAP_BITS_LIMIT, ERL_SUB_BITS_SIZE, SMALL_BITS, beam_jit_bsc_combine_segments,
-    beam_jit_bsc_init, beam_jit_bsm_init, heap_bits_size, opt_bsm_segments, update_bsc_reason_info,
+    Action, BIN_FLAGS_APPENDING, BIN_REF_VAL_OFFSET, BINARY_APPARENT_SIZE_OFFSET,
+    BINARY_FLAGS_OFFSET, BINARY_ORIG_BYTES_OFFSET, BINARY_ORIG_SIZE_OFFSET,
+    BUILD_SUB_BITSTRING_HEAP_NEED, BscAction, BscInfo, BscReason, BscValue, ERL_ONHEAP_BITS_LIMIT,
+    ERL_SUB_BITS_SIZE, SMALL_BITS, SUB_BITS_END_OFFSET, SUB_BITS_ORIG_OFFSET,
+    beam_jit_bsc_combine_segments, beam_jit_bsc_init, beam_jit_bsm_init, heap_bits_size,
+    opt_bsm_segments, update_bsc_reason_info,
 };
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_term::{Atom, Term, atoms};
@@ -1954,17 +1957,18 @@ impl BeamModuleAssembler {
         } else if segments[0].type_ == atom_arg(atoms::PRIVATE_APPEND) {
             let seg = segments[0];
             debug_assert_eq!(alloc, 0);
-            runtime_entered = self.bs_maybe_enter_runtime(runtime_entered);
+            self.bs_maybe_leave_runtime(runtime_entered);
+            runtime_entered = false;
             self.mov_arg_to_reg(ARG3, seg.src);
             if let Some(size_reg) = size_reg {
                 self.asm.emit(|e| e.mov_rr(ARG4, size_reg));
             } else {
                 self.asm.mov_imm(ARG4, num_bits);
             }
-            self.asm.emit(|e| e.mov_rr(ARG2, C_P));
-            self.asm.load_erl_bits_state(ARG1);
-            self.asm
-                .runtime_call(addr(erts_bs_private_append_checked as *const ()));
+            // Speed deviation from erts/emulator/beam/jit/x86/instr_bs.cpp
+            // (emit_i_bs_create_bin), which enters the runtime here for every append.
+            let append = self.ga_get(GlobalLabels::BsPrivateAppendShared);
+            self.safe_fragment_call(append);
             self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), RET));
         } else if allocated_size < 0 {
             runtime_entered = self.bs_maybe_enter_runtime(runtime_entered);
@@ -2744,6 +2748,72 @@ impl BeamGlobalAssembler {
         a.bind(exiting);
         a.emit_leave_runtime(Update::REDUCTIONS.union(Update::HEAP_ALLOC));
         a.jmp(do_schedule);
+    }
+
+    /// Beyond erts: appends ARG4 bits to the accumulator in ARG3 and returns it in RET, with
+    /// `erl_bits_state` at the end of its old contents. An accumulator that has room is
+    /// extended here; `erts_bs_private_append_checked` takes the first append after a
+    /// collection, the ones that must reallocate and binaries a tracer holds on to.
+    /// docs/runtime/binary-append.md.
+    // Port of erts/emulator/beam/erl_bits.c (erts_bs_private_append_checked,
+    // update_wb_overhead), OTP-29.1.1, for a binary that is writable and large enough.
+    pub(crate) fn emit_bs_private_append_shared(&mut self) {
+        let (sub_bits, extra_bits) = (ARG3, ARG4);
+        let (bin_ref, binary, old_end) = (ARG1, ARG2, ARG5);
+        let (new_end, used_size) = (RET, ARG6);
+        let state = core::mem::offset_of!(crate::SchedulerRegisters, erl_bits_state);
+        let a = &mut self.asm;
+        let runtime = a.new_label();
+        let young = a.new_label();
+        let done = a.new_label();
+
+        a.emit(|e| e.mov_rm(bin_ref, boxed(sub_bits, SUB_BITS_ORIG_OFFSET)));
+        a.emit(|e| e.mov_rm(old_end, boxed(sub_bits, SUB_BITS_END_OFFSET)));
+        a.emit(|e| e.mov_rm(binary, boxed(bin_ref, BIN_REF_VAL_OFFSET)));
+        a.emit(|e| e.lea(new_end, Mem::base_index(old_end, extra_bits, 0, 0, 8)));
+        a.emit(|e| e.lea(used_size, qword_ptr(new_end, 7)));
+        a.emit(|e| e.shr_ri(used_size, 3));
+
+        a.emit(|e| e.mov_rm(TMP1.r32(), dword_ptr(binary, BINARY_FLAGS_OFFSET)));
+        a.emit(|e| e.and_ri(TMP1.r32(), BIN_FLAGS_APPENDING as i64));
+        a.emit(|e| e.cmp_ri(TMP1.r32(), BIN_FLAGS_APPENDING as i64));
+        a.short_jcc(CondCode::NE, runtime);
+        a.emit(|e| e.cmp_mr(qword_ptr(binary, BINARY_ORIG_SIZE_OFFSET), used_size));
+        a.short_jcc(CondCode::B, runtime);
+
+        a.emit(|e| e.mov_mr(boxed(sub_bits, SUB_BITS_END_OFFSET), new_end));
+        a.emit(|e| e.mov_mr(qword_ptr(binary, BINARY_APPARENT_SIZE_OFFSET), used_size));
+        a.emit(|e| e.add_ri(binary, i64::from(BINARY_ORIG_BYTES_OFFSET)));
+        a.emit(|e| e.mov_mr(get_scheduler_reg_ref(state, 8), binary));
+        a.emit(|e| e.mov_mr(get_scheduler_reg_ref(state + 8, 8), old_end));
+
+        // update_wb_overhead: whole words, charged to the generation that holds the BinRef.
+        a.emit(|e| e.add_ri(old_end, 7));
+        a.emit(|e| e.shr_ri(old_end, 6));
+        a.emit(|e| e.shr_ri(used_size, 3));
+        a.emit(|e| e.sub_rr(used_size, old_end));
+        a.emit(|e| e.cmp_rm(bin_ref, qword_ptr(C_P, process::OLD_HEAP)));
+        a.short_jcc(CondCode::B, young);
+        a.emit(|e| e.cmp_rm(bin_ref, qword_ptr(C_P, process::OLD_HTOP)));
+        a.short_jcc(CondCode::AE, young);
+        a.emit(|e| e.add_mr(qword_ptr(C_P, process::BIN_OLD_VHEAP), used_size));
+        a.short_jmp(done);
+        a.bind(young);
+        a.emit(|e| e.add_mr(qword_ptr(C_P, process::OFF_HEAP_OVERHEAD), used_size));
+        a.bind(done);
+        a.emit(|e| e.mov_rr(RET, sub_bits));
+        a.emit(|e| e.ret());
+
+        a.bind(runtime);
+        let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
+        a.emit_enter_frame();
+        a.emit_enter_runtime(update);
+        a.emit(|e| e.mov_rr(ARG2, C_P));
+        a.load_erl_bits_state(ARG1);
+        a.runtime_call(addr(erts_bs_private_append_checked as *const ()));
+        a.emit_leave_runtime(update);
+        a.emit_leave_frame();
+        a.emit(|e| e.ret());
     }
 
     /// The 64 least significant bits of the bignum in ARG1 (ZF clear), or ZF set when ARG1

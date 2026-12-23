@@ -150,17 +150,23 @@ pub fn sint_to_buf(mut value: i64, base: u32, buf: &mut [MaybeUninit<u8>; 128]) 
             value = -value;
         }
 
-        let base = i64::from(base);
-        while value != 0 {
-            let digit = (value % base) as i32;
-            let ch = if digit < 10 {
-                i32::from(b'0') + digit
-            } else {
-                i32::from(b'A') + (digit - 10)
-            };
-            cursor = cursor.sub(1);
-            cursor.write(ch as u8);
-            value /= base;
+        let mut write_digits = |base: i64| {
+            while value != 0 {
+                let digit = (value % base) as i32;
+                let ch = if digit < 10 {
+                    i32::from(b'0') + digit
+                } else {
+                    i32::from(b'A') + (digit - 10)
+                };
+                cursor = cursor.sub(1);
+                cursor.write(ch as u8);
+                value /= base;
+            }
+        };
+        // As a constant the usual base needs no division instruction.
+        match base {
+            10 => write_digits(10),
+            _ => write_digits(i64::from(base)),
         }
 
         if negative {

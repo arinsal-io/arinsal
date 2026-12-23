@@ -572,11 +572,16 @@ fn bs_create_bin_segments_match_erts_dump() {
             }
         }
         saw_error_path |= block.iter().any(|line| line == "# handle error");
+        let block = if block.iter().any(|line| line == PRIVATE_APPEND) {
+            private_append_by_fragment(block)
+        } else {
+            block.clone()
+        };
         let mut matched = false;
         let mut mismatch = None;
         for pad in 0..4 {
-            let expected =
-                expected_with_pad(block, pad, true).expect("GNU binutils must assemble erts block");
+            let expected = expected_with_pad(&block, pad, true)
+                .expect("GNU binutils must assemble erts block");
             let mut module =
                 BeamModuleAssembler::with_fragment_addresses(4096, fragment_addresses());
             for _ in 0..pad {
@@ -732,6 +737,36 @@ fn warm_reg(block: &[String]) -> Option<Gp> {
 }
 
 const WARM: ArgVal = ArgVal::xreg(63);
+
+const PRIVATE_APPEND: &str = "# private append to binary";
+
+/// The erts block of a private append with its runtime call replaced by the call of
+/// `bs_private_append_shared` (docs/runtime/binary-append.md): the runtime is left before the
+/// append, not at the end of the instruction. Every other line is that of erts.
+fn private_append_by_fragment(block: &[String]) -> Vec<String> {
+    const LEAVE_RUNTIME: [&str; 3] = [
+        "mov rsp, qword ptr [r13+88]",
+        "mov r15, qword ptr [r13+80]",
+        "mov r14d, dword ptr [r13+120]",
+    ];
+    let mut lines = block.to_vec();
+    let last_leave = lines.iter().rposition(|l| l == "# leave runtime").unwrap();
+    assert_eq!(lines[last_leave + 1..last_leave + 4], LEAVE_RUNTIME);
+    lines.drain(last_leave..last_leave + 4);
+
+    let append = lines.iter().position(|l| l == PRIVATE_APPEND).unwrap();
+    assert_eq!(
+        lines[append + 3..append + 5],
+        ["mov rsi, r13", "lea rdi, qword ptr [rbx-16]"]
+    );
+    assert!(lines[append + 5].starts_with("call "));
+    lines.splice(
+        append + 3..append + 6,
+        ["call L_bs_private_append_shared".to_owned()],
+    );
+    lines.splice(append + 1..append + 1, LEAVE_RUNTIME.map(str::to_owned));
+    lines
+}
 
 fn fragment_addresses() -> Vec<Option<usize>> {
     (0..GLOBAL_LABELS.len())

@@ -444,6 +444,19 @@ pub(crate) fn beam_jit_bsm_init(
     segments
 }
 
+/// Byte offsets of the objects behind a writable bitstring: `ErlSubBits` (erl_bits.h), `BinRef`
+/// and `Binary` (global.h, erl_binary.h).
+pub(crate) const SUB_BITS_END_OFFSET: i32 = 3 * 8;
+pub(crate) const SUB_BITS_ORIG_OFFSET: i32 = 4 * 8;
+pub(crate) const BIN_REF_VAL_OFFSET: i32 = 8;
+pub(crate) const BINARY_FLAGS_OFFSET: i32 = 0;
+pub(crate) const BINARY_APPARENT_SIZE_OFFSET: i32 = 8;
+pub(crate) const BINARY_ORIG_SIZE_OFFSET: i32 = 3 * 8;
+pub(crate) const BINARY_ORIG_BYTES_OFFSET: i32 = 4 * 8;
+/// `BIN_FLAG_WRITABLE | BIN_FLAG_ACTIVE_WRITER`: an accumulator the C function has appended to
+/// since the last collection (which clears the second flag to shrink idle accumulators).
+pub(crate) const BIN_FLAGS_APPENDING: u64 = 1 << 2 | 1 << 3;
+
 /// `heap_bits_size` (erl_bits.h:155-161).
 pub(crate) fn heap_bits_size(bits: u64) -> u64 {
     2 + bits.div_ceil(8).div_ceil(8)

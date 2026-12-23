@@ -52,6 +52,11 @@ const SOURCE: &str = r#"
                               D <- [binary:copy(<<16#ff>>, N)],
                               B <- [D, <<0, D/binary>>, <<D/binary, 0>>],
                               S <- [B, unaligned(B)], E <- [big, little]]},
+         {dec_word_bytes, [binary:decode_unsigned(S, E)
+                           || N <- lists:seq(1, 9),
+                              D <- [binary:part(<<16#81, 2, 16#93, 4, 16#a5, 6, 16#b7, 8, 16#c9>>, 0, N)],
+                              S <- [D, binary:part(<<7, D/binary, 9>>, 1, N), unaligned(D)],
+                              E <- [big, little]]},
          {dec_small_limit, [binary:decode_unsigned(B, E)
                             || I <- [(1 bsl 59) - 1, 1 bsl 59, (1 bsl 59) + 1],
                                E <- [big, little],

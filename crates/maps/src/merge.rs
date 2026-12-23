@@ -451,7 +451,7 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
                     sp.rbm.write(next);
                     if abm & bit != 0 {
                         if bbm & bit != 0 {
-                            let (src_a, src_b) = (sp.src_a, sp.src_b);
+                            let [src_a, src_b] = sp.sources();
                             ctx.lvl += 1;
                             sp = stack.push(HashmapMergeFrame::new(src_a, src_b));
                             break 'scan merge_recurse(sp, ctx, &mut coll_sz_a, &mut coll_sz_b);
@@ -487,8 +487,7 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
                     sp.append_child(res.tagged_word());
                     sp.mix |= child_mix;
                     if sp.pending() != 0 {
-                        sp.src_a.advance();
-                        sp.src_b.advance();
+                        sp.advance_sources();
                     }
                 } else if (ctx.lvl as usize) < HAMT_MAX_LEVEL {
                     sp.start_children();

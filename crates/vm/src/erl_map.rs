@@ -10,10 +10,10 @@ use arinsal_term::{Header, Term};
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_maps_get(key: Term, map: Term) -> *const Term {
-    match arinsal_maps::get_ptr(map, key) {
-        Ok(Some(value)) => value,
-        Ok(None) | Err(_) => std::ptr::null(),
-    }
+    arinsal_maps::checked_map(map)
+        .ok()
+        .and_then(|map| map.get_ptr(key))
+        .map_or(std::ptr::null(), |value| value.as_ptr())
 }
 
 /// Looks up a key in a map, replacing it only when present.

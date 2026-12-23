@@ -51,6 +51,7 @@ mod lists_error_info;
 mod lists_reverse_differential;
 mod lists_reverse_interval;
 mod map_get_errors_differential;
+mod map_lookup_differential;
 mod map_update_exact;
 mod maps_bits;
 mod maps_iterator_differential;

@@ -243,10 +243,11 @@ pub(super) fn db_prog_match(
                 dmc::MATCH_KEY => {
                     let key = super::raw::term(operand!());
                     let map = super::raw::boxed_term(ep);
-                    match arinsal_maps::get_ptr(map, key).expect("matchMap validated the map") {
+                    let map = arinsal_maps::checked_map(map).expect("matchMap validated the map");
+                    match map.get_ptr(key) {
                         Some(value) => {
                             push_sp!(ep);
-                            ep = value.cast();
+                            ep = value.as_ptr().cast_const().cast();
                         }
                         None => fail!(),
                     }

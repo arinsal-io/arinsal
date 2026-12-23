@@ -928,7 +928,12 @@ mod tests {
         actual.push(own(registers.x_reg_array[0]));
         assert_eq!(
             erts_maps_get(key_b, updated),
-            arinsal_maps::get_ptr(updated, key_b).unwrap().unwrap()
+            arinsal_maps::checked_map(updated)
+                .unwrap()
+                .get_ptr(key_b)
+                .unwrap()
+                .as_ptr()
+                .cast_const()
         );
         let actual = arinsal_etf::OwnedTerm::List {
             elems: actual,

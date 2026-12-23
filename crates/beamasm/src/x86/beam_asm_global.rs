@@ -258,6 +258,8 @@ pub enum GlobalLabels {
     CallMapsPutLinearShared,
     /// Beyond erts: `call_maps_update_linear_shared`, see [`Self::CallMapsPutLinearShared`].
     CallMapsUpdateLinearShared,
+    /// Beyond erts: `bs_private_append_shared`, an append to an accumulator that has room.
+    BsPrivateAppendShared,
     /// `context_switch`.
     ContextSwitch,
     /// `context_switch_simplified`.
@@ -269,10 +271,10 @@ pub enum GlobalLabels {
 }
 
 /// Number of global fragments (`emitPtrs.size()`).
-pub const GLOBAL_FRAGMENT_COUNT: usize = 110;
+pub const GLOBAL_FRAGMENT_COUNT: usize = 111;
 
 /// Every label, in enum order.
-pub const GLOBAL_LABELS: [GlobalLabels; 114] = [
+pub const GLOBAL_LABELS: [GlobalLabels; 115] = [
     GlobalLabels::ApplyFunShared,
     GlobalLabels::ArithCompareShared,
     GlobalLabels::ArithEqShared,
@@ -383,6 +385,7 @@ pub const GLOBAL_LABELS: [GlobalLabels; 114] = [
     GlobalLabels::UpdateMapExactBodyLinearShared,
     GlobalLabels::CallMapsPutLinearShared,
     GlobalLabels::CallMapsUpdateLinearShared,
+    GlobalLabels::BsPrivateAppendShared,
     GlobalLabels::ContextSwitch,
     GlobalLabels::ContextSwitchSimplified,
     GlobalLabels::DoSchedule,
@@ -391,7 +394,7 @@ pub const GLOBAL_LABELS: [GlobalLabels; 114] = [
 
 /// erts `BeamGlobalAssembler::labelNames`, indexed by [`GlobalLabels`].
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (decl_label_names), OTP-29.1.1.
-pub const LABEL_NAMES: [&str; 114] = [
+pub const LABEL_NAMES: [&str; 115] = [
     "apply_fun_shared",
     "arith_compare_shared",
     "arith_eq_shared",
@@ -502,6 +505,7 @@ pub const LABEL_NAMES: [&str; 114] = [
     "update_map_exact_body_linear_shared",
     "call_maps_put_linear_shared",
     "call_maps_update_linear_shared",
+    "bs_private_append_shared",
     "context_switch",
     "context_switch_simplified",
     "do_schedule",
@@ -661,6 +665,7 @@ impl BeamGlobalAssembler {
             G::BsGetUtf8ShortShared => Self::emit_bs_get_utf8_short_shared,
             G::BsCreateBinErrorShared => Self::emit_bs_create_bin_error_shared,
             G::BsInitBitsShared => Self::emit_bs_init_bits_shared,
+            G::BsPrivateAppendShared => Self::emit_bs_private_append_shared,
             G::GetSint64Shared => Self::emit_get_sint64_shared,
             G::ConstructUtf8Shared => Self::emit_construct_utf8_shared,
             G::StoreUnaligned => Self::emit_store_unaligned,
@@ -1066,7 +1071,7 @@ mod tests {
         }
         assert_eq!(GlobalLabels::ApplyFunShared.name(), "apply_fun_shared");
         assert_eq!(
-            GlobalLabels::CallMapsUpdateLinearShared as usize,
+            GlobalLabels::BsPrivateAppendShared as usize,
             GLOBAL_FRAGMENT_COUNT - 1
         );
         assert_eq!(GlobalLabels::ContextSwitch as usize, GLOBAL_FRAGMENT_COUNT);
@@ -1188,7 +1193,11 @@ mod tests {
         let mut fragments: Vec<&str> = LABEL_NAMES[..GLOBAL_FRAGMENT_COUNT]
             .iter()
             .copied()
-            .filter(|name| !beyond_erts_linear(name) && !name.ends_with("_owned_shared"))
+            .filter(|name| {
+                !beyond_erts_linear(name)
+                    && !name.ends_with("_owned_shared")
+                    && *name != GlobalLabels::BsPrivateAppendShared.name()
+            })
             .collect();
         // The internal labels are bound inside process_main, right after its label.
         let main = fragments.iter().position(|n| *n == "process_main").unwrap();
@@ -1295,6 +1304,11 @@ mod tests {
                 continue;
             }
             assert_eq!(range.start % 8, 0);
+            if label == GlobalLabels::BsPrivateAppendShared {
+                // Beyond erts (docs/runtime/binary-append.md); the `bs_private_append_grow`
+                // tests of arinsal_vm compare its results with those of erl.
+                continue;
+            }
             if label == GlobalLabels::ProcessMain {
                 // Compared piecewise by `process_main_matches_erts_dump`.
                 continue;

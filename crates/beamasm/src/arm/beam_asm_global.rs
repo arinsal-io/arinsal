@@ -91,6 +91,7 @@ macro_rules! global_labels {
 global_labels! {
     GarbageCollect = "garbage_collect",
     BsInitBitsShared = "bs_init_bits_shared",
+    BsPrivateAppendShared = "bs_private_append_shared",
     BsCreateBinErrorShared = "bs_create_bin_error_shared",
     ConstructUtf8Shared = "construct_utf8_shared",
     GetSint64Shared = "get_sint64_shared",
@@ -268,6 +269,7 @@ impl BeamGlobalAssembler {
         };
         ga.emit_garbage_collect();
         ga.emit_bs_init_bits_shared();
+        ga.emit_bs_private_append_shared();
         ga.emit_bs_create_bin_error_shared();
         ga.emit_construct_utf8_shared();
         ga.emit_get_sint64_shared();
@@ -720,6 +722,83 @@ impl BeamGlobalAssembler {
             e.tst_imm(TMP1, u64::from(arinsal_term::psflg::EXITING.bits()))
         });
         code.b_cond(Cond::Ne, do_schedule);
+        code.emit(|e| e.ret(Gpr::x(30)));
+    }
+
+    /// Beyond erts: appends ARG4 bits to the accumulator in ARG3 and returns it in ARG1, with
+    /// `erl_bits_state` at the end of its old contents. An accumulator that has room is
+    /// extended here; `erts_bs_private_append_checked` takes the first append after a
+    /// collection, the ones that must reallocate and binaries a tracer holds on to.
+    /// docs/runtime/binary-append.md.
+    // Port of erts/emulator/beam/erl_bits.c (erts_bs_private_append_checked,
+    // update_wb_overhead), OTP-29.1.1, for a binary that is writable and large enough.
+    fn emit_bs_private_append_shared(&mut self) {
+        use crate::common::{bs, process};
+        const BOXED: i32 = 2;
+        const {
+            assert!(process::OLD_HEAP == process::OLD_HTOP + 8);
+            assert!(bs::BINARY_FLAGS_OFFSET == 0);
+        };
+        // ARG3-ARG6 and TMP1-TMP5.
+        let (sub_bits, extra_bits, scratch, scratch2) = (ARG3, Gpr::x(3), Gpr::x(4), Gpr::x(5));
+        let (bin_ref, old_end, binary) = (Gpr::x(8), Gpr::x(9), Gpr::x(10));
+        let (new_end, used_size) = (Gpr::x(11), Gpr::x(12));
+        let field = |offset: i32| offset as u32;
+        let state = crate::arm::beam_asm::ERL_BITS_STATE_REF as i16;
+        self.bind(GlobalLabels::BsPrivateAppendShared);
+        let code = &mut self.code;
+        let runtime = code.new_label();
+        code.emit(|e| {
+            e.ldur(bin_ref, sub_bits, (bs::SUB_BITS_ORIG_OFFSET - BOXED) as i16)?;
+            e.ldur(old_end, sub_bits, (bs::SUB_BITS_END_OFFSET - BOXED) as i16)?;
+            e.ldur(binary, bin_ref, (bs::BIN_REF_VAL_OFFSET - BOXED) as i16)?;
+            e.add_reg(new_end, old_end, extra_bits, Shift::Lsl, 0)?;
+            e.add_imm(used_size, new_end, 7, false)?;
+            e.lsr_imm(used_size, used_size, 3)?;
+            e.ldr_uoff(scratch, binary, field(bs::BINARY_FLAGS_OFFSET))?;
+            e.ldr_uoff(scratch2, binary, field(bs::BINARY_ORIG_SIZE_OFFSET))?;
+            e.and_imm(scratch, scratch, bs::BIN_FLAGS_APPENDING)?;
+            e.cmp_imm(scratch, bs::BIN_FLAGS_APPENDING as u16, false)
+        });
+        code.b_cond(Cond::Ne, runtime);
+        code.emit(|e| e.cmp_reg(scratch2, used_size, Shift::Lsl, 0));
+        code.b_cond(Cond::Cc, runtime);
+        code.emit(|e| {
+            e.stur(new_end, sub_bits, (bs::SUB_BITS_END_OFFSET - BOXED) as i16)?;
+            e.str_uoff(used_size, binary, field(bs::BINARY_APPARENT_SIZE_OFFSET))?;
+            e.add_imm(binary, binary, bs::BINARY_ORIG_BYTES_OFFSET as u16, false)?;
+            e.stp(binary, old_end, SCHEDULER_REGS, state)?;
+
+            // update_wb_overhead: whole words, charged to the generation that holds the BinRef.
+            e.add_imm(old_end, old_end, 7, false)?;
+            e.lsr_imm(used_size, used_size, 3)?;
+            e.sub_reg(used_size, used_size, old_end, Shift::Lsr, 6)?;
+            e.add_imm(new_end, C_P, process::OLD_HTOP as u16, false)?;
+            e.ldp(scratch, scratch2, new_end, 0)?;
+            e.cmp_reg(bin_ref, scratch2, Shift::Lsl, 0)?;
+            // Below `old_heap`: carry set, as for an address at or above `old_htop`.
+            e.ccmp_reg(bin_ref, scratch, 0b0010, Cond::Cs)?;
+            e.add_imm(scratch, C_P, process::BIN_OLD_VHEAP as u16, false)?;
+            e.add_imm(scratch2, C_P, process::OFF_HEAP_OVERHEAD as u16, false)?;
+            e.csel(scratch, scratch, scratch2, Cond::Cc)?;
+            e.ldr_uoff(scratch2, scratch, 0)?;
+            e.add_reg(scratch2, scratch2, used_size, Shift::Lsl, 0)?;
+            e.str_uoff(scratch2, scratch, 0)?;
+            e.mov_reg(ARG1, sub_bits)?;
+            e.ret(Gpr::x(30))
+        });
+
+        code.bind(runtime);
+        crate::raise_frag::enter_runtime_frame(code);
+        code.emit(|e| {
+            e.add_imm(ARG1, SCHEDULER_REGS, state as u16, false)?;
+            e.mov_reg(ARG2, C_P)
+        });
+        emit_enter_runtime(code, 6, Update::NONE);
+        let append = crate::raw::erts_bs_private_append_checked as *const ();
+        code.emit(|e| runtime_call(e, addr(append)));
+        emit_leave_runtime(code, 6, Update::NONE);
+        crate::raise_frag::leave_runtime_frame(code);
         code.emit(|e| e.ret(Gpr::x(30)));
     }
 
