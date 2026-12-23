@@ -243,6 +243,36 @@ pub(crate) fn os_mmap_virtual(ptr: usize, size: usize) -> usize {
     }
 }
 
+/// Zeroes the private block `[ptr, ptr+size)` of a carrier with fresh zero pages under its whole
+/// pages, which take no memory until they are written; false when the kernel refuses them.
+// Beyond erts, whose tables write their zeros (docs/runtime/resident-memory.md).
+pub(crate) fn zero_block(ptr: usize, size: usize) -> bool {
+    let page = crate::raw::page_size();
+    let first = ptr.next_multiple_of(page).min(ptr + size);
+    let last = ((ptr + size) & !(page - 1)).max(first);
+    // SAFETY: both ranges lie in the caller's block, which no one else refers to yet.
+    unsafe {
+        std::ptr::write_bytes(ptr as *mut u8, 0, first - ptr);
+        std::ptr::write_bytes(last as *mut u8, 0, ptr + size - last);
+    }
+    if first == last {
+        return true;
+    }
+    // SAFETY: carriers are private anonymous read-write memory, so the new mapping only replaces
+    // the contents of pages that lie wholly in the caller's block.
+    let res = unsafe {
+        libc::mmap(
+            first as *mut libc::c_void,
+            last - first,
+            ERTS_MMAP_PROT,
+            ERTS_MMAP_FLAGS | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    res != libc::MAP_FAILED
+}
+
 /// `madvise(start, sz, MADV_HUGEPAGE)` of `erts_mmap_init` (`HAVE_LINUX_THP`).
 #[cfg(target_os = "linux")]
 pub(crate) fn madvise_hugepage(start: usize, size: usize) -> bool {
@@ -261,4 +291,40 @@ pub(crate) fn sys_memcpy(dst: usize, src: usize, size: usize) {
 pub(crate) fn erts_mem_discard(ptr: usize, size: usize, advice: libc::c_int) {
     // SAFETY: advice only, on whole pages inside a free block of a live carrier.
     unsafe { libc::madvise(ptr as *mut libc::c_void, size, advice) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirty(pages: usize) -> (usize, &'static mut [u8]) {
+        let size = pages * crate::raw::page_size();
+        let start = os_mmap(0, size);
+        assert_ne!(start, 0);
+        // SAFETY: a fresh private mapping of `size` bytes that is never unmapped.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size) };
+        bytes.fill(0xa5);
+        (start, bytes)
+    }
+
+    /// Blocks that hold whole pages, only parts of pages, and exactly one page.
+    #[test]
+    fn zero_block_clears_the_block_and_nothing_around_it() {
+        let page = crate::raw::page_size();
+        for (from, to) in [
+            (40, 3 * page + 24),
+            (page, 3 * page),
+            (page + 8, 2 * page),
+            (8, 72),
+            (page - 8, page + 8),
+            (page - 8, 2 * page + 8),
+        ] {
+            let (start, bytes) = dirty(4);
+            assert!(zero_block(start + from, to - from));
+            assert!(bytes[..from].iter().all(|&b| b == 0xa5), "{from}..{to}");
+            assert!(bytes[from..to].iter().all(|&b| b == 0), "{from}..{to}");
+            assert!(bytes[to..].iter().all(|&b| b == 0xa5), "{from}..{to}");
+            bytes[from..to].fill(1);
+        }
+    }
 }

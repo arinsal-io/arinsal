@@ -447,8 +447,8 @@ impl BeamGlobalAssembler {
         self.get(GlobalLabels::FuncInfoShared)
     }
 
-    /// `get_i_loop_rec_shared()`: x0 holds the restart address (the call site), x1 the wait
-    /// label; the caller's `x30` is the return address. A message is returned in X0.
+    /// `get_i_loop_rec_shared()`: x0 holds the restart address (the call site); the caller's
+    /// `x30` is the return address. A message is returned in X0, and x0 is 0 without one.
     pub fn loop_rec_shared(&self) -> usize {
         self.get(GlobalLabels::ILoopRecShared)
     }

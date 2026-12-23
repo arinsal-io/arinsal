@@ -174,14 +174,15 @@ impl ReplayedModule {
         emitted: Option<Emitted<'_>>,
     ) -> Self {
         let mut stp = Box::new(LoaderState::new());
-        let literals = arinsal_beamops::beamfile_read_tier2(&mut stp.beam, source)
+        let chunks = source.chunks();
+        let literals = arinsal_beamops::beamfile_read_tier2(&mut stp.beam, source, &chunks)
             .expect("the chunks the instance's load read");
         stp.module = stp.beam.module.word();
         stp.beam.checksum = checksum;
         let result = Self::record(
             jit,
             &mut stp,
-            &source.chunks,
+            &chunks,
             line_breakpoints,
             coverage_mode,
             emitted,

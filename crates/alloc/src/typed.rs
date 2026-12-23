@@ -70,16 +70,15 @@ pub const RECV_MARK_BLK_SIZE: usize = 520;
 pub const MSG_REF_SIZE: usize = 40;
 
 /// `erts_timer_type_size(ERTS_ALC_T_LL_PTIMER)`, `sizeof(ErtsTWTimer)`; checked in
-/// `crates/vm/src/erl_process/timer/raw.rs`. Beyond erts: 8 bytes more than erts (72) for the
-/// receive timer's re-armed deadline.
-pub const LL_PTIMER_SIZE: usize = 80;
+/// `crates/vm/src/erl_process/timer/raw.rs`. Beyond erts: 16 bytes more than erts (72) for the
+/// deadline and timeouts of a receive timer re-armed in place.
+pub const LL_PTIMER_SIZE: usize = 88;
 
 /// `erts_timer_type_size(ERTS_ALC_T_HL_PTIMER)`, `sizeof(ErtsHLTimer)`.
 pub const HL_PTIMER_SIZE: usize = 64;
 
-/// `erts_timer_type_size(ERTS_ALC_T_BIF_TIMER)`, `sizeof(ErtsBifTimer)`: 152 in erts, plus the
-/// wheel timer's receive deadline above.
-pub const BIF_TIMER_SIZE: usize = 160;
+/// `erts_timer_type_size(ERTS_ALC_T_BIF_TIMER)`, `sizeof(ErtsBifTimer)`.
+pub const BIF_TIMER_SIZE: usize = 152;
 
 /// Fixed allocation size of an `ErtsMagicBinary` with an `ErtsMagicIndirectionWord`.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
@@ -2404,6 +2403,20 @@ pub fn erts_alloc_permanent_cache_aligned(
     size: usize,
 ) -> std::ptr::NonNull<u8> {
     erts_alloc_permanent_aligned(allocation_type, size, ERTS_CACHE_LINE_SIZE)
+}
+
+/// [`erts_alloc_permanent_cache_aligned`] for a table that starts as zeros. Its pages take memory
+/// when the table first writes them.
+// Beyond erts, which writes the zeros (docs/runtime/resident-memory.md).
+pub fn erts_alloc_permanent_cache_aligned_zeroed(
+    allocation_type: ErtsAlcType,
+    size: usize,
+) -> std::ptr::NonNull<u8> {
+    let block = erts_alloc_permanent_cache_aligned(allocation_type, size);
+    if !crate::raw::mmap::zero_block(block.as_ptr() as usize, size) {
+        erts_alloc_enomem(allocation_type, size);
+    }
+    block
 }
 
 /// `erts_free(allocation_type, block)` dispatches to the type's allocator free entry.

@@ -10,7 +10,8 @@ usage: build_pgo.sh [--target <triple>] [--out <path>] [--workload <path.erl>] [
 
 Builds a PGO-optimized release `arinsal` binary on the host architecture:
   1. Build instrumented binary with -C profile-generate
-  2. Train on the parity workload (or prims_bench fallback)
+  2. Train on the parity workload (or prims_bench fallback), then on pgo_net.erl: clients, a
+     server and a store on loopback sockets
   3. Merge raw profiles with rustup's llvm-profdata (llvm-tools component)
   4. Rebuild `arinsal` with -C profile-use
 
@@ -167,13 +168,19 @@ case "$module" in
         ;;
 esac
 
-LLVM_PROFILE_FILE="$pgo_work/raw/arinsal_%p_%m.profraw" \
-ARINSAL_OTP_ROOT="$otp_root" \
-ERL_ROOTDIR="$otp_root" \
-ROOTDIR="$otp_root" \
-BINDIR="$otp_root/erts-${ERTS_VERSION}/bin" \
-    "$inst_bin" +S 8 +sbt db -noshell -pa "$pgo_work/ebin" "${train_args[@]}" \
-    > "$pgo_work/train.log"
+train() {
+    LLVM_PROFILE_FILE="$pgo_work/raw/arinsal_%p_%m.profraw" \
+    ARINSAL_OTP_ROOT="$otp_root" \
+    ERL_ROOTDIR="$otp_root" \
+    ROOTDIR="$otp_root" \
+    BINDIR="$otp_root/erts-${ERTS_VERSION}/bin" \
+        "$inst_bin" "$@" -noshell -pa "$pgo_work/ebin"
+}
+train +S 8 +sbt db "${train_args[@]}" > "$pgo_work/train.log"
+
+echo "build_pgo.sh: [2/4] training on pgo_net"
+"$erlc_bin" -o "$pgo_work/ebin" "$repo/tools/release/pgo_net.erl"
+train +S 4 -run pgo_net run 5000
 
 shopt -s nullglob
 raw_files=("$pgo_work/raw"/*.profraw)

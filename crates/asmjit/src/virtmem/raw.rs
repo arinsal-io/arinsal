@@ -80,6 +80,30 @@ fn unmap_memory(address: *mut u8, size: usize) {
     unsafe { libc::munmap(address.cast(), size) };
 }
 
+/// Drops the pages of a dual-mapped span's writable alias, `[rw, rw+size)`, from the process: the
+/// code stays in the memory file, where `rx` maps it, and the next write maps its page again. A
+/// span mapped once is its own only copy and stays.
+// Beyond erts, which keeps both aliases resident (docs/runtime/resident-memory.md).
+pub fn discard_writable_alias(rx: *const u8, rw: *mut u8, size: usize) {
+    if rx == rw.cast_const() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf only reads a constant.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let start = rw.addr() & !(page - 1);
+        let len = (rw.addr() + size).next_multiple_of(page) - start;
+        // SAFETY: the pages belong to the live shared file mapping behind `rw`, for which
+        // MADV_DONTNEED unmaps pages without changing their contents, also those a writer of a
+        // neighbouring span is using.
+        let res = unsafe { libc::madvise(rw.with_addr(start).cast(), len, libc::MADV_DONTNEED) };
+        debug_assert_eq!(res, 0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = size;
+}
+
 /// Changes per-thread MAP_JIT access on Apple Silicon.
 // Port of erts/emulator/asmjit/core/virtmem.cpp (protect_jit_memory), OTP-29.1.1.
 pub fn protect_jit_memory(read_execute: bool) {

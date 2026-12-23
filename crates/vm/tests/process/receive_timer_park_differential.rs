@@ -3,8 +3,10 @@
 //! one: shorter and equal timeouts after a park, many re-arms, a message during a re-armed
 //! wait, exit, suspend and resume with a set or parked timer, a gen-style alias call that times
 //! out with its late reply dropped, parked timers on every scheduler, and processes that park
-//! and re-arm a timer in the wheel of a scheduler they have left. Elapsed times are compared as
-//! bounds.
+//! and re-arm a timer in the wheel of a scheduler they have left. A wait that reads no clock when
+//! it begins (`UnreadDeadlines`) never ends early either: longer timeouts than the parked one, more
+//! of them than one list holds, next to a busy process, and in a process killed or suspended right
+//! after. Elapsed times are compared as bounds.
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
@@ -25,6 +27,13 @@ const CASES: &[&str] = &[
     "migrate",
     "migrate_shorter",
     "migrate_race",
+    "longer",
+    "longer_then_shorter",
+    "crowd",
+    "crowd_messages",
+    "busy",
+    "exit_armed",
+    "suspend_armed",
 ];
 
 const SOURCE: &str = r#"-module(receive_timer_park_differential).
@@ -127,7 +136,81 @@ run(migrate_race) ->
     Rs = [receive {'DOWN', M, process, P, R} -> R after 60000 -> {stuck, process_info(P)} end
           || {P, M} <- Ps],
     Stray = receive X -> X after 0 -> none end,
-    {lists:usort(Rs), Stray, Me =:= self()}.
+    {lists:usort(Rs), Stray, Me =:= self()};
+%% A wait not shorter than the one the timer was set for reads no clock when it begins.
+run(longer) ->
+    on(fun() ->
+        to(1),
+        [begin
+             park(T), T0 = erlang:monotonic_time(),
+             R = receive x -> got after 2 * T -> timeout end,
+             {R, late(T0, 2 * T)}
+         end || T <- [20, 50, 100]]
+    end);
+run(longer_then_shorter) ->
+    on(fun() ->
+        to(1), park(100), park(200), park(400),
+        T0 = now_ms(), R = receive x -> got after 50 -> timeout end, E = ms(T0),
+        {R, E >= 50, E < 1000}
+    end);
+%% More waits begin on the scheduler between two rounds of its duties than it keeps a list for.
+run(crowd) ->
+    crowd(100, fun(_) -> wait_again(20, 30) end);
+run(crowd_messages) ->
+    crowd(100, fun(I) ->
+        case I rem 3 of
+            0 -> wait_again(20, 30);
+            1 -> [park(20) || _ <- lists:seq(1, 20)], wait_again(20, 20);
+            2 -> [park(20) || _ <- lists:seq(1, 10)], wait_again(20, 5)
+        end
+    end);
+%% The other process on the scheduler uses up its time slices while the wait begins and ends.
+run(busy) ->
+    on(fun() ->
+        to(1), Me = self(),
+        B = spawn_opt(fun() -> to(1), Me ! go, burn(0) end, [link]),
+        receive go -> ok end,
+        R = [wait_again(20, 25) || _ <- lists:seq(1, 10)],
+        unlink(B), exit(B, kill), lists:usort(R)
+    end);
+%% The process is killed right after its wait began.
+run(exit_armed) ->
+    on(fun() ->
+        to(1),
+        lists:usort([begin
+            {P, M} = armed(), exit(P, kill),
+            receive {'DOWN', M, _, _, R} -> R after 5000 -> no_down end
+        end || _ <- lists:seq(1, 200)])
+    end);
+run(suspend_armed) ->
+    on(fun() ->
+        to(1),
+        lists:usort([begin
+            {P, M} = armed(),
+            true = erlang:suspend_process(P), true = erlang:resume_process(P),
+            P ! x,
+            receive {'DOWN', M, _, _, R} -> R after 5000 -> no_down end
+        end || _ <- lists:seq(1, 200)])
+    end).
+
+late(T0, T) -> erlang:monotonic_time() - T0 >= erlang:convert_time_unit(T, millisecond, native).
+wait_again(Before, T) ->
+    park(Before), T0 = erlang:monotonic_time(),
+    R = receive x -> got after T -> timeout end,
+    {R, late(T0, T)}.
+crowd(N, Fun) ->
+    Ps = [element(2, spawn_monitor(fun() -> to(1), exit(Fun(I)) end)) || I <- lists:seq(1, N)],
+    lists:usort([receive {'DOWN', M, _, _, R} -> R after 20000 -> lost end || M <- Ps]).
+burn(N) -> burn(N + 1).
+armed() ->
+    Me = self(),
+    PM = {P, _} = spawn_monitor(fun() ->
+        to(1), Me ! {self(), up}, receive one -> ok after 5000 -> exit(early) end,
+        Me ! {self(), ready}, receive x -> exit(got) after 5000 -> exit(early) end
+    end),
+    receive {P, up} -> ok end, P ! one,
+    receive {P, ready} -> ok end,
+    PM.
 
 on(Fun) ->
     {_, M} = spawn_monitor(fun() -> exit(Fun()) end),

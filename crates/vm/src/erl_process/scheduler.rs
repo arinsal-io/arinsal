@@ -819,6 +819,8 @@ fn erts_schedule(
             fcalls = charge_function_calls(esdp);
         }
         if duties && is_normal_sched {
+            // Beyond erts: before the timers are looked at and progress is reported.
+            esdp.unread_deadlines.settle(esdp);
             // Port of erts/emulator/beam/erl_process.c:9803 (check_time_reds) and
             // erl_time_sup.c (erts_get_monotonic_time resets check_time_reds), OTP-29.1.1: a
             // busy scheduler reads the clock once per ERTS_CHECK_TIME_REDS reductions.
@@ -1128,6 +1130,8 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
     }
     sched_waiting(no, run_queue);
     rq.unlock();
+    // Beyond erts: before the timers are looked at and progress is reported.
+    esdp.unread_deadlines.settle(esdp);
 
     let mut spincount = sched_get_busy_wait_params(esdp).tse.load(Ordering::Relaxed) as u32;
     let mut thr_prgr_active = true;

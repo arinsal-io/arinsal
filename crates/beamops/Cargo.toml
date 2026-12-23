@@ -24,6 +24,7 @@ arinsal_spec.workspace = true
 arinsal_term.workspace = true
 flate2.workspace = true
 smallvec = "1.15.1"
+zstd-safe = { version = "=8.0.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 arinsal_etf.workspace = true

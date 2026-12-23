@@ -1197,8 +1197,8 @@ const REPLAY_CHUNKS: [usize; 9] = [
 
 /// Loader input saved for an optimizing-tier replay.
 pub struct BeamReplaySource {
-    /// Chunks concatenated in replay order.
-    pub chunks: Box<[u8]>,
+    /// The chunks concatenated in replay order, as one zstd frame ([`Self::chunks`]).
+    pub packed_chunks: Box<[u8]>,
     /// End offset of each of the retained chunks.
     pub chunk_ends: [u32; REPLAY_CHUNKS.len()],
     /// Global atom indices in file order.
@@ -1214,11 +1214,24 @@ pub struct BeamReplaySource {
 impl BeamReplaySource {
     /// Bytes in the source's backing allocations.
     pub fn retained_bytes(&self) -> usize {
-        self.chunks.len()
+        self.packed_chunks.len()
             + std::mem::size_of_val(&*self.atoms)
             + std::mem::size_of_val(&*self.literals)
     }
+
+    /// The chunks concatenated in replay order.
+    pub fn chunks(&self) -> Vec<u8> {
+        let size = *self.chunk_ends.last().expect("replay chunks") as usize;
+        let mut chunks = Vec::with_capacity(size);
+        zstd_safe::decompress(&mut chunks, &self.packed_chunks).expect("a frame the load packed");
+        assert_eq!(chunks.len(), size);
+        chunks
+    }
 }
+
+/// The zstd level that packs [`BeamReplaySource::packed_chunks`]: about 0.6 of the size. Higher
+/// levels gain 3 % for several times the time, which every module load pays.
+const REPLAY_ZSTD_LEVEL: i32 = 1;
 
 /// A literal's placement after `beamfile_move_literals` has laid out the module's literal area
 /// in index order.
@@ -1241,7 +1254,7 @@ impl ModuleLiteral {
     }
 }
 
-/// Keeps the loader's inputs for the optimizing tier's replay: a copy of the chunks it reads,
+/// Keeps the loader's inputs for the optimizing tier's replay: a packed copy of the chunks it reads,
 /// the global index of each file atom and the installed literal words. Runs after
 /// `beam_load_finish_emit` has moved the literals into the module's literal area.
 pub fn capture_tier2_source(
@@ -1260,6 +1273,9 @@ pub fn capture_tier2_source(
     for index in REPLAY_CHUNKS {
         bytes.extend_from_slice(chunks[index]);
     }
+    let mut packed_chunks = Vec::with_capacity(zstd_safe::compress_bound(size));
+    zstd_safe::compress(&mut packed_chunks, &bytes, REPLAY_ZSTD_LEVEL)
+        .expect("compress_bound holds any frame");
     let atoms = beam.atoms.entries()[1..]
         .iter()
         .map(|term| term.as_atom().expect("file atom").0)
@@ -1272,7 +1288,7 @@ pub fn capture_tier2_source(
         .map(|entry| entry.value)
         .collect();
     BeamReplaySource {
-        chunks: bytes.into_boxed_slice(),
+        packed_chunks: packed_chunks.into_boxed_slice(),
         chunk_ends,
         atoms,
         literals,
@@ -1281,17 +1297,19 @@ pub fn capture_tier2_source(
     }
 }
 
-/// `beamfile_read` of a retained source: the same chunk decoders over the retained chunks,
-/// with the file atoms resolved as the load resolved them. Returns the installed place of
-/// every static and dynamic literal. The caller pins the installed literal area during replay.
+/// `beamfile_read` of a retained source: the same chunk decoders over `replay_chunks`, the
+/// source's unpacked [`BeamReplaySource::chunks`], with the file atoms resolved as the load
+/// resolved them. Returns the installed place of every static and dynamic literal. The caller
+/// pins the installed literal area during replay.
 pub fn beamfile_read_tier2(
     beam: &mut BeamFile,
     source: &BeamReplaySource,
+    replay_chunks: &[u8],
 ) -> Result<Vec<(i64, ModuleLiteral)>, BeamFileReadError> {
     let mut chunks = [&[][..]; CHUNK_IFFS.len()];
     let mut start = 0;
     for (&end, index) in source.chunk_ends.iter().zip(REPLAY_CHUNKS) {
-        chunks[index] = &source.chunks[start..end as usize];
+        chunks[index] = &replay_chunks[start..end as usize];
         start = end as usize;
     }
     parse_code_chunk(beam, chunks[CODE_CHUNK]).map_err(|_| BeamFileReadError::CorruptCodeChunk)?;

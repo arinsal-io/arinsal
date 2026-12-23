@@ -298,7 +298,7 @@ mod tests {
     fn source() -> Arc<ImageSource> {
         Arc::new(ImageSource::new(
             arinsal_beamops::BeamReplaySource {
-                chunks: Box::new([]),
+                packed_chunks: Box::new([]),
                 chunk_ends: [0; 9],
                 atoms: Box::new([]),
                 literals: Box::new([]),

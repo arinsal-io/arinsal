@@ -77,8 +77,8 @@ processes can no longer use them.
 
 ## Cost and limits
 
-Loaded modules retain a copy of the input needed for replay, including selected BEAM chunks,
-atom indices, and literal words. Each function has a small tiering record and each normal
+Loaded modules retain a copy of the input needed for replay: selected BEAM chunks, which are
+[kept compressed](resident-memory.md), atom indices, and literal words. Each function has a small tiering record and each normal
 scheduler has a sample buffer. Installed regions add executable code, a program-counter map,
 and exit counters. Their executable memory is included in `erlang:memory(code)`.
 

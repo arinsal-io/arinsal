@@ -88,15 +88,17 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:236-245 (emit_i_loop_rec), OTP-29.1.1.
+    // Beyond erts (docs/runtime/receive-returns.md), which passes the wait address: the fragment
+    // returns when the queue is empty, too, so that the processor's return stack stays in step.
     pub fn emit_i_loop_rec(&mut self, wait: ArgLabel) {
         let entry = self.asm.new_label();
         self.asm.align_erlang_cp();
         self.asm.bind(entry);
         self.lea_label(ARG1, entry);
-        let wait = self.resolve_beam_label(wait);
-        self.lea_label(ARG2, wait);
         let fragment = self.ga_get(GlobalLabels::ILoopRecShared);
-        self.asm.fragment_call_abs(fragment)
+        self.asm.fragment_call_abs(fragment);
+        let wait = self.resolve_beam_label(wait);
+        self.asm.jcc(CondCode::E, wait);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:247-263 (emit_remove_message),
@@ -203,9 +205,9 @@ impl BeamModuleAssembler {
 }
 
 impl BeamGlobalAssembler {
-    /// `ARG1` = the `loop_rec`'s own address (the yield address), `ARG2` = the wait address:
-    /// the next message's term in X0, or a jump to the wait (queue empty) or to `do_schedule`
-    /// (out of reductions or an exit signal).
+    /// `ARG1` = the `loop_rec`'s own address (the yield address): returns with ZF clear and the
+    /// next message's term in X0, or with ZF set when the queue is empty. Out of reductions or
+    /// with an exit signal it jumps to `do_schedule`.
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:100-234 (emit_i_loop_rec_shared),
     // OTP-29.1.1.
     pub(crate) fn emit_i_loop_rec_shared(&mut self) {
@@ -219,12 +221,11 @@ impl BeamGlobalAssembler {
         let schedule_out = a.new_label();
         let check_is_distributed = a.new_label();
         let done = a.new_label();
-        let (await_addr, message_ptr, get_out) = (tmp_mem_q(0), tmp_mem_q(1), tmp_mem_d(2));
+        let (message_ptr, get_out) = (tmp_mem_q(1), tmp_mem_d(2));
 
         a.emit_enter_frame();
         a.emit(|e| e.or_mi(flags_ref(), i64::from(F_DELAY_GC)));
         a.emit(|e| e.mov_mr(process_ref(process::I, 8), ARG1));
-        a.emit(|e| e.mov_mr(await_addr, ARG2));
 
         a.bind(restart);
         a.emit(|e| e.test_rr(FCALLS, FCALLS));
@@ -259,10 +260,11 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.cmp_mi(get_out, 0));
         a.short_jcc(CondCode::NE, schedule_out);
         // The queue is empty and we neither yield nor exit: on to the wait/timeout
-        // instruction, with the message queue lock still held.
+        // instruction.
         a.emit(|e| e.and_mi(flags_ref(), i64::from(!F_DELAY_GC as i32)));
-        a.emit_unwind_frame();
-        a.emit(|e| e.jmp_m(await_addr));
+        a.emit(|e| e.xor_rr(RETD, RETD));
+        a.emit_leave_frame();
+        a.emit(|e| e.ret());
 
         a.bind(schedule_out);
         // Out of reductions or an exit signal: schedule out. The yield address (`c_p->i`) was
@@ -288,6 +290,7 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.mov_rr(ARG1, RET));
         // !! FALL THROUGH !!
 
+        // ZF is clear, and nothing below changes it.
         a.bind(done);
         a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG1, message_term)));
         a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG1));
@@ -345,6 +348,7 @@ mod tests {
         if is_label(target) {
             return match op {
                 "jmp" => bytes(&[0xe9], 4),
+                "jz" => bytes(&[0x0f, 0x84], 4),
                 "short jz" => bytes(&[0x74], 1),
                 "short jl" => bytes(&[0x7c], 1),
                 other => panic!("unexpected jump `{other}`"),
@@ -434,17 +438,26 @@ mod tests {
         for dump in &dumps {
             let blocks = if op == "i_loop_rec_f" {
                 // `align_erlang_cp` and the entry label split the block: take the label and
-                // the three instructions after it.
+                // the three instructions after it. The one intended difference
+                // (docs/runtime/receive-returns.md): erts passes the address of the wait to
+                // the fragment, here a branch after the call goes there.
                 let lines: Vec<&str> = dump.lines().collect();
                 lines
                     .iter()
                     .enumerate()
                     .filter(|(_, l)| **l == "# i_loop_rec_f")
                     .map(|(i, _)| {
-                        lines[i + 2..i + 6]
-                            .iter()
+                        let [entry, restart, wait, call] = lines[i + 2..i + 6] else {
+                            unreachable!("four lines")
+                        };
+                        let label = wait
+                            .trim()
+                            .strip_prefix("lea rsi, qword ptr [")
+                            .and_then(|l| l.strip_suffix(']'))
+                            .expect("the address of the wait");
+                        [entry, restart, call, &format!("jz {label}")]
                             .map(|l| l.trim().to_string())
-                            .collect()
+                            .to_vec()
                     })
                     .collect()
             } else {
@@ -492,7 +505,7 @@ mod tests {
             Some(Box::new(move |m| m.emit_wait_unlocked(dest)))
         });
         check("i_loop_rec_f", 5, &|b| {
-            let wait = beam_label(b.iter().find(|l| l.starts_with("lea rsi"))?)?;
+            let wait = beam_label(b.last()?)?;
             Some(Box::new(move |m| m.emit_i_loop_rec(wait)))
         });
         check("wait_timeout_locked_sf", 3, &|b| {

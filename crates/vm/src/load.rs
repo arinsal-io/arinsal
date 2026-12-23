@@ -267,6 +267,13 @@ fn beam_load_finalize_code(
     install_record_definitions(&prepared.beam);
     crate::native_bridge::update_perf_map(code_hdr, code_hdr + code_size);
     inst_p.erts_seal_module();
+    // Beyond erts: the load wrote every page of the writable alias, a later change writes a few
+    // words (docs/runtime/resident-memory.md).
+    arinsal_asmjit::discard_writable_alias(
+        prepared.executable_region.cast(),
+        prepared.writable_region,
+        code_size,
+    );
     inst_p.set_tier2_source(stp.release_code());
     module_entry.install(inst_p, on_load);
 }

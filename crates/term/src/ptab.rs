@@ -313,6 +313,16 @@ impl ErtsPTabReadOnlyData {
         (((ix & self.dix_cl_mask) << self.dix_cl_shift)
             + ((ix >> self.dix_cli_shift) & self.dix_cli_mask)) as u32
     }
+
+    /// The word of ring position `ix` and the identifier data `erts_ptab_init_table` starts that
+    /// position with, `ix` modulo the table size. The word holds the position's data xor that
+    /// start, so a ring no one has used is all zeros.
+    // Beyond erts, whose ring holds the data itself (docs/runtime/resident-memory.md).
+    #[inline]
+    fn free_id_word(&self, ix: u32) -> (&AtomicU64, u64) {
+        let word = self.free_id_data(self.ix_to_free_id_data_ix(ix));
+        (word, u64::from(ix) & self.pix_mask)
+    }
 }
 
 // Port of erts/emulator/beam/erl_ptab.c (last_data_cmp), OTP-29.1.1.
@@ -501,14 +511,11 @@ impl ErtsPTab {
                     .fid_ix
                     .fetch_add(1, Ordering::Release)
                     .wrapping_add(1);
-                let ix = self.r.o.ix_to_free_id_data_ix(ix);
-                if self
-                    .r
-                    .o
-                    .free_id_data(ix)
+                let (word, start) = self.r.o.free_id_word(ix);
+                if word
                     .compare_exchange(
-                        self.r.o.invalid_data,
-                        data,
+                        self.r.o.invalid_data ^ start,
+                        data ^ start,
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                     )
@@ -556,8 +563,8 @@ impl ErtsPTab {
                         .is_null()
                     {
                         id_ix = id_ix.wrapping_add(1);
-                        let dix = o.ix_to_free_id_data_ix(id_ix);
-                        o.free_id_data(dix).store(num, Ordering::Relaxed);
+                        let (word, start) = o.free_id_word(id_ix);
+                        word.store(num ^ start, Ordering::Relaxed);
                     }
                 }
                 tile.fid_ix.store(id_ix, Ordering::Relaxed);
@@ -568,13 +575,13 @@ impl ErtsPTab {
                     if id_ix == stop_id_ix {
                         break;
                     }
-                    let dix = o.ix_to_free_id_data_ix(id_ix);
-                    o.free_id_data(dix).store(o.invalid_data, Ordering::Relaxed);
+                    let (word, start) = o.free_id_word(id_ix);
+                    word.store(o.invalid_data ^ start, Ordering::Relaxed);
                 }
             }
             let id_ix = tile.aid_ix.load(Ordering::Relaxed).wrapping_add(1);
-            let dix = o.ix_to_free_id_data_ix(id_ix);
-            i64::try_from(o.free_id_data(dix).load(Ordering::Relaxed))
+            let (word, start) = o.free_id_word(id_ix);
+            i64::try_from(word.load(Ordering::Relaxed) ^ start)
                 .expect("identifier data fits in 60 bits")
         } else {
             // Deprecated legacy algorithm...

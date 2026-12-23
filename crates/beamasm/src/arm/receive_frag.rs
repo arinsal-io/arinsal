@@ -28,7 +28,6 @@ const PROCESS_I: u32 = crate::common::process::I as u32;
 const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
 const PROCESS_CURRENT: u32 = core::mem::offset_of!(crate::ProcessHeader, current) as u32;
 /// `await_addr` (TMP_MEM1q): the waiting path's continuation.
-const AWAIT_ADDR: u32 = tmp_mem_ref(0);
 /// `message_ptr` (TMP_MEM2q): where the receive helper leaves the message it made available.
 const MESSAGE_PTR: u32 = tmp_mem_ref(1);
 /// `get_out` (TMP_MEM3q): nonzero when the process must schedule out.
@@ -75,8 +74,7 @@ impl BeamGlobalAssembler {
                 u64::from(arinsal_term::pflags::F_DELAY_GC.bits()),
             )?;
             e.str_uoff(Gpr::w(8), C_P, PROCESS_FLAGS)?;
-            e.str_uoff(ARG1, C_P, PROCESS_I)?;
-            e.str_uoff(ARG2, SCHEDULER_REGS, AWAIT_ADDR)
+            e.str_uoff(ARG1, C_P, PROCESS_I)
         });
         code.bind(restart);
         code.emit(|e| e.tst_reg(FCALLS, FCALLS, Shift::Lsl, 0));
@@ -110,12 +108,10 @@ impl BeamGlobalAssembler {
         // Did we receive a signal or run out of reductions?
         code.emit(|e| e.ldr_uoff(Gpr::w(8), SCHEDULER_REGS, GET_OUT));
         code.cbnz(Gpr::w(8), schedule_out);
-        // The queue is empty and the process neither yields nor exits: on to the wait.
+        // The queue is empty and the process neither yields nor exits: on to the wait, with
+        // ARG1 still 0. Beyond erts (docs/runtime/receive-returns.md), which branches there.
         clear_delay_gc(code, PROCESS_FLAGS);
-        code.emit(|e| {
-            e.ldr_uoff(TMP1, SCHEDULER_REGS, AWAIT_ADDR)?;
-            e.br(TMP1)
-        });
+        code.emit(|e| e.ret(XREG1));
 
         // Out of reductions or a signal to act on: schedule out at the `loop_rec`, whose
         // address (`c_p->i`) was set on entry.

@@ -20,10 +20,12 @@ pub(crate) use cq::CanceledTimerQueue;
 
 use crate::drv::Port;
 use crate::erl_time_sup;
+use crate::erl_time_sup::erts_get_monotonic_time;
 use arinsal_term::message::{MessageData, NodeFragment};
 use arinsal_term::{Term, atoms};
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
+pub(crate) use raw::UnreadDeadlines;
 pub(crate) use raw::{BifTimerTree, PausedBifTimers, PausedBifTimersPtr, TimerPtr};
 use raw::{
     BtmTreeRoot, ERTS_TMR_ROFLG_BIF_TMR, ERTS_TMR_ROFLG_CALLBACK, ERTS_TMR_ROFLG_HLT,
@@ -160,7 +162,7 @@ pub(crate) fn erts_set_port_timer(c_prt: Port, tmo: i64) {
         return;
     }
     let tmr = crate::erts_get_scheduler_data(|esdp| {
-        let timeout_pos = get_timeout_pos(erl_time_sup::erts_get_monotonic_time(esdp), tmo);
+        let timeout_pos = get_timeout_pos(erts_get_monotonic_time(esdp), tmo);
         let create_timer: ErtsCreateTimerFunc = if tmo < TIMER_WHEEL_MSEC {
             create_tw_timer
         } else {
@@ -280,7 +282,7 @@ pub(crate) fn parse_timeout_pos(
     const BEGIN: i64 = erl_time_sup::ERTS_MONOTONIC_BEGIN / 1_000_000;
     const END: i64 = erl_time_sup::ERTS_MONOTONIC_END / 1_000_000;
     let conv_arg = arinsal_arith::big::to_i64(arg)?;
-    let now = erl_time_sup::erts_get_monotonic_time(esdp);
+    let now = erts_get_monotonic_time(esdp);
     let (pos, msec, short_time) = if abs {
         // external to internal
         let t = conv_arg.checked_sub(erl_time_sup::ERTS_MONOTONIC_OFFSET_MSEC)?;
@@ -329,9 +331,11 @@ impl crate::Process {
         }
         // Thread progress keeps the allocation live even if the timer fires on its owner's
         // scheduler before CANCEL_TIMER takes the word.
-        let time_left =
-            crate::erts_get_scheduler_data(|esdp| time_left_for_timer_in_msec(tmr, esdp))
-                .expect("the receiver pauses its timer on a scheduler thread");
+        let time_left = match tmr.unread_tmo() {
+            Some(tmo) => u64::from(tmo),
+            None => crate::erts_get_scheduler_data(|esdp| time_left_for_timer_in_msec(tmr, esdp))
+                .expect("the receiver pauses its timer on a scheduler thread"),
+        };
         Some(tmr.create_paused_proc(time_left))
     }
 }
@@ -399,24 +403,10 @@ impl crate::CP<'_> {
         if tmo == 0 {
             self.heap_mut().abi.flags |= F_TIMO;
         } else {
+            // Beyond erts: a parked timer that `rearm_parked_proc_timer` could not use.
             let word = self.process().receive_timer().load(Ordering::Relaxed);
             if word & PTMR_PARKED != 0 {
-                let tmr = TimerPtr::from_word(word & !PTMR_TAGS);
-                // Beyond erts: the wheel timer that the last receive left parked is re-armed in
-                // place when the new deadline is not before its wheel position; it fires early
-                // and is re-inserted (`tw_proc_timeout`). The scheduler of its wheel changes
-                // neither while the timer is parked. It may free the timer, which stays
-                // allocated until this thread makes progress.
-                if tmo < TIMER_WHEEL_MSEC && timeout_pos >= tmr.tw_pos() {
-                    tmr.set_tw_deadline(timeout_pos);
-                    if self.retag_proc_timer(esdp, tmr, word, tmr.to_word()) {
-                        self.heap_mut().abi.flags |= F_INSLPQUEUE;
-                        self.heap_mut().abi.flags &= !F_TIMO;
-                        return;
-                    }
-                } else {
-                    self.unpark_proc_timer(esdp, word);
-                }
+                self.unpark_proc_timer(esdp, word);
             }
             self.heap_mut().abi.flags |= F_INSLPQUEUE;
             self.heap_mut().abi.flags &= !F_TIMO;
@@ -434,12 +424,45 @@ impl crate::CP<'_> {
                 Term::from(c_p.pid()),
             );
             if !tmr.hlt() {
-                tmr.set_tw_deadline(timeout_pos);
+                tmr.set_tw_deadline(timeout_pos, tmo as u32);
             }
             self.process()
                 .receive_timer()
                 .store(tmr.to_word(), Ordering::Release);
         }
+    }
+
+    /// Beyond erts: re-arms the wheel timer that the last receive left parked for the timeout
+    /// `etmo` of this one, when its deadline cannot be before the timer's wheel position: it is
+    /// not shorter than the timeout that led there. The timer fires early then and is re-inserted
+    /// (`tw_proc_timeout`). The clock is not read here (`UnreadDeadlines`). The scheduler of the
+    /// wheel leaves a parked timer as it is or frees it; it stays allocated until this thread
+    /// makes progress.
+    #[inline(always)]
+    fn rearm_parked_proc_timer(&mut self, esdp: &crate::ErtsSchedulerData, etmo: Term) -> bool {
+        use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
+        let word = self.process().receive_timer().load(Ordering::Relaxed);
+        if word & PTMR_PARKED == 0 {
+            return false;
+        }
+        let tmr = TimerPtr::from_word(word & !PTMR_TAGS);
+        let Some(tmo) = etmo
+            .as_small()
+            .filter(|tmo| (1..TIMER_WHEEL_MSEC).contains(tmo))
+            .map(|tmo| tmo as u32)
+            .filter(|&tmo| tmr.reaches_tw_pos(tmo))
+        else {
+            return false;
+        };
+        tmr.arm_tw_unread(esdp, tmo);
+        if !self.retag_proc_timer(esdp, tmr, word, tmr.to_word()) {
+            return false;
+        }
+        esdp.unread_deadlines.push(esdp, tmr);
+        let flags = &mut self.heap_mut().abi.flags;
+        *flags |= F_INSLPQUEUE;
+        *flags &= !F_TIMO;
+        true
     }
 
     /// Changes `common.timer` from `word` to `new`, both `tmr` with other tags; whether it still
@@ -492,6 +515,7 @@ impl crate::CP<'_> {
                 })
                 .unwrap_or(false);
             if parked {
+                tmr.clear_tw_deadline();
                 self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
                 return;
             }
@@ -509,6 +533,9 @@ impl crate::CP<'_> {
             word == PTMR_NONE || word & PTMR_PARKED != 0
         });
         crate::erts_proc_sched_data(self, |c_p, esdp| {
+            if c_p.rearm_parked_proc_timer(esdp, etmo) {
+                return true;
+            }
             let Some(parsed) = parse_timeout_pos(esdp, etmo, false) else {
                 return false;
             };
@@ -531,7 +558,7 @@ impl crate::CP<'_> {
         } else {
             let tmo = tmo as i64;
             crate::erts_proc_sched_data(self, |c_p, esdp| {
-                let timeout_pos = get_timeout_pos(erl_time_sup::erts_get_monotonic_time(esdp), tmo);
+                let timeout_pos = get_timeout_pos(erts_get_monotonic_time(esdp), tmo);
                 c_p.set_proc_timer_common(esdp, tmo, timeout_pos, tmo < BIF_TIMER_SHORT_TIME);
             })
             .expect("a suspended process resumes on a scheduler thread");
@@ -1575,8 +1602,12 @@ fn tw_proc_timeout(arg: *mut ()) {
         TimerService::release_entry(index);
         return;
     }
-    let deadline = index.tw_deadline();
+    let (deadline, tmo) = index.fix_tw_deadline(|tmo| {
+        crate::erts_get_scheduler_data(|esdp| get_timeout_pos(erts_get_monotonic_time(esdp), tmo))
+            .expect("wheel timer timeout runs on the owning scheduler")
+    });
     if deadline > index.tw_pos() {
+        index.set_tw_deadline(deadline, tmo);
         crate::erts_get_scheduler_data(|esdp| {
             esdp.timer_wheel()
                 .expect("normal scheduler wheel")
@@ -2080,7 +2111,7 @@ pub(crate) fn erts_resume_paused_bif_timers(
     }) = held.pop()
     {
         let tmo = remaining as i64;
-        let timeout_pos = get_timeout_pos(erl_time_sup::erts_get_monotonic_time(esdp), tmo);
+        let timeout_pos = get_timeout_pos(erts_get_monotonic_time(esdp), tmo);
 
         // Lifted from setup_bif_timer.
         let reference = crate::natives::erl_bif_unique::erts_sched_make_ref_in_buffer(esdp, c_p);
@@ -2415,6 +2446,48 @@ mod tests {
             scheduler,
             esdp,
             deliveries: Arc::default(),
+        }
+    }
+
+    /// The clock is read for the timers armed since the last time when the scheduler settles them
+    /// or the list is full, for each that is still armed, and never for an earlier moment.
+    #[test]
+    fn unread_deadlines_are_settled_together() {
+        let wheel = test_wheel(0);
+        let esdp = wheel.esdp;
+        let list = UnreadDeadlines::new();
+        let arm = |tmo: u32| {
+            let timer = TimerPtr::tw_timer_alloc();
+            timer.arm_tw_unread(esdp, tmo);
+            list.push(esdp, timer);
+            timer
+        };
+        let from = |moment| move |tmo: u32| get_timeout_pos(moment, i64::from(tmo));
+        let start = from(erts_get_monotonic_time(esdp));
+
+        let timers = [100, 50, 5000].map(|tmo| (arm(tmo), tmo));
+        for (timer, tmo) in timers {
+            similar_asserts::assert_eq!(timer.unread_tmo(), Some(tmo));
+        }
+        timers[1].0.clear_tw_deadline();
+        list.settle(esdp);
+        for (timer, tmo) in [timers[0], timers[2]] {
+            similar_asserts::assert_eq!(timer.unread_tmo(), None);
+            assert!(timer.tw_deadline() >= start(tmo));
+        }
+        similar_asserts::assert_eq!(timers[1].0.tw_deadline(), 0);
+
+        let full: Vec<_> = (1..=UnreadDeadlines::LEN as u32)
+            .map(|tmo| (arm(tmo), tmo))
+            .collect();
+        for &(timer, tmo) in &full {
+            similar_asserts::assert_eq!(timer.unread_tmo(), None);
+            assert!(timer.tw_deadline() >= start(tmo));
+        }
+        let next = arm(7);
+        similar_asserts::assert_eq!(next.unread_tmo(), Some(7));
+        for (timer, _) in timers.into_iter().chain(full).chain([(next, 7)]) {
+            timer.destroy();
         }
     }
 

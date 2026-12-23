@@ -325,11 +325,57 @@ fn assemble(bytes: &[u8]) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
     Ok((code, std::mem::take(&mut loaded.spans)))
 }
 
+/// `i_loop_rec` of erts with the one intended difference (docs/runtime/receive-returns.md): erts
+/// hands the shared fragment the address of the wait, here a branch after the call goes there.
+/// Every byte of the function is still compared.
+fn returning_loop_rec(lines: &[String]) -> Vec<String> {
+    let mut lines = lines.to_vec();
+    let address = lines
+        .iter()
+        .position(|line| line.starts_with("lea rsi, "))
+        .expect("erts passes the address of the wait");
+    let wait = lines.remove(address);
+    let label = wait
+        .rsplit_once('[')
+        .and_then(|(_, label)| label.strip_suffix(']'))
+        .expect("the label of the wait");
+    let call = lines
+        .iter()
+        .position(|line| line.starts_with("call "))
+        .expect("erts calls the shared fragment");
+    lines.insert(call + 1, format!("jz {label}"));
+    // The return address stays aligned: from the aligned entry, the shorter `lea` and `call`
+    // take 13 bytes.
+    lines.insert(call, asmjit_align_nop_bytes(3));
+    lines
+}
+
+/// A local call after [`returning_loop_rec`], which is two bytes longer than erts' own: the
+/// padding that aligns the return address, at `offset` of the code.
+fn realigned_call(lines: &[String], offset: usize) -> Vec<String> {
+    const CALL_LEN: usize = 5;
+    let call = lines.iter().filter(|line| !line.starts_with(".db "));
+    let nops = asmjit_align_nop_bytes((offset + CALL_LEN).next_multiple_of(4) - offset - CALL_LEN);
+    std::iter::once(nops).chain(call.cloned()).collect()
+}
+
 fn function_dump_lines(ops: &[(String, Vec<String>)], starts: &[usize]) -> Vec<String> {
     let mut expected = Vec::new();
-    for (index, (_, lines)) in ops.iter().enumerate() {
-        let mut leading = true;
+    let mut after_receive = false;
+    for (index, (name, lines)) in ops.iter().enumerate() {
         let offset = starts.get(index).copied().unwrap_or(0);
+        let intended;
+        let lines = if name == "i_loop_rec_f" {
+            after_receive = true;
+            intended = returning_loop_rec(lines);
+            &intended
+        } else if after_receive && name == "i_call_f" {
+            intended = realigned_call(lines, offset);
+            &intended
+        } else {
+            lines
+        };
+        let mut leading = true;
         for line in lines {
             if line.is_empty() {
                 continue;

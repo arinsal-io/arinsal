@@ -7,7 +7,7 @@ use super::{
     PTAB_MAX_SIZE, fit_in_bits,
 };
 use crate::Term;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned_zeroed};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -34,7 +34,9 @@ unsafe impl Sync for ErtsPTabReadOnlyData {}
 impl ErtsPTab {
     /// Build a table asked to hold `size` elements: the size rounded up to a power of two and
     /// capped at [`PTAB_MAX_SIZE`], `tab` (and, unless `legacy`, `free_id_data`) in one
-    /// `erts_alloc_permanent_cache_aligned` block.
+    /// `erts_alloc_permanent_cache_aligned` block. Both start as zeros that take no memory: a slot
+    /// is `ERTS_AINT_NULL` and a ring word holds its identifier data relative to the data erts
+    /// starts that position with ([`ErtsPTabReadOnlyData::free_id_word`]).
     ///
     /// erts never builds tables below `ERTS_MIN_PROCESSES` (1024); smaller requests are raised to
     /// 16 entries, the least size whose index permutation is a bijection.
@@ -57,11 +59,8 @@ impl ErtsPTab {
 
         let tab_sz = (max as usize * word).next_multiple_of(line);
         let alloc_sz = if legacy { tab_sz } else { 2 * tab_sz };
-        let block = erts_alloc_permanent_cache_aligned(atype, alloc_sz);
+        let block = erts_alloc_permanent_cache_aligned_zeroed(atype, alloc_sz);
         debug_assert_eq!(block.as_ptr().addr() % line, 0);
-        // SAFETY: the aligned permanent block is private and holds `alloc_sz` bytes; zero is
-        // `ERTS_AINT_NULL` for every `tab` entry.
-        unsafe { std::ptr::write_bytes(block.as_ptr(), 0, alloc_sz) };
         let tab = block.as_ptr().cast::<AtomicPtr<()>>();
 
         // `tab_sz / ERTS_CACHE_LINE_SIZE` and `ERTS_CACHE_LINE_SIZE / sizeof(erts_atomic_t)`:
@@ -106,18 +105,6 @@ impl ErtsPTab {
             o.dix_cl_shift = cl_shift;
             o.dix_cli_shift = cli_shift;
             o.dix_cli_mask = cli_mask;
-            let mut ix = 0_usize;
-            for cl in 0..u64::from(tab_cache_lines) {
-                for cli in 0..u64::from(ix_per_cache_line) {
-                    let data = cli * u64::from(tab_cache_lines) + cl;
-                    debug_assert_ne!(data, o.invalid_data);
-                    let entry = free_id_data.wrapping_add(ix);
-                    // SAFETY: `ix < max`; the ring's `max` words follow `tab` in the private
-                    // block.
-                    unsafe { entry.write(AtomicU64::new(data)) };
-                    ix += 1;
-                }
-            }
             tile.aid_ix.store(u32::MAX, Ordering::Relaxed);
             tile.fid_ix.store(u32::MAX, Ordering::Relaxed);
         }
@@ -336,12 +323,8 @@ impl ErtsPTab {
         let (data, _read, _write) = if !self.r.o.free_id_data.is_null() {
             let data = loop {
                 let ix = tile.aid_ix.fetch_add(1, Ordering::Acquire).wrapping_add(1);
-                let ix = self.r.o.ix_to_free_id_data_ix(ix);
-                let data = self
-                    .r
-                    .o
-                    .free_id_data(ix)
-                    .swap(self.r.o.invalid_data, Ordering::Relaxed);
+                let (word, start) = self.r.o.free_id_word(ix);
+                let data = word.swap(self.r.o.invalid_data ^ start, Ordering::Relaxed) ^ start;
                 if data != self.r.o.invalid_data {
                     break data;
                 }

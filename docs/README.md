@@ -33,6 +33,7 @@ Reference documentation for Arinsal, for users and contributors.
   - [Thread-specific pointers](runtime/thread-local-words.md)
   - [Mutexes](runtime/mutexes.md)
   - [Timers of `receive ... after`](runtime/receive-timers.md)
+  - [Leaving a `receive` with an empty queue](runtime/receive-returns.md)
   - [Thread progress on demand](runtime/thread-progress.md)
   - [Giving memory back in batches](runtime/batched-aux-work.md)
   - [Periodic duties of a scheduler](runtime/scheduler-duties.md)
@@ -40,5 +41,6 @@ Reference documentation for Arinsal, for users and contributors.
   - [Copying a message in one pass](runtime/one-pass-message-copy.md)
   - [Freed blocks kept for the next allocation](runtime/block-cache.md)
   - [Rare branches out of the way](runtime/cold-paths.md)
+  - [Memory a node does not use](runtime/resident-memory.md)
 - Contributing
   - [Development setup and testing](contributing/testing.md)

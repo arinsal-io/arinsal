@@ -14,7 +14,7 @@ mod raw;
 use std::{cell::Cell, pin::Pin};
 
 pub use raw::TWheelTimer;
-use raw::{Sentinel, TimerPtr};
+use raw::{Sentinel, TimerPtr, empty_slots};
 
 /// `ErlTimeoutProc`: a timer callback receives the argument stored in its node.
 pub type TimeoutProc = fn(*mut ());
@@ -206,8 +206,7 @@ impl TimerWheel {
     /// current monotonic time in clock ticks.
     pub fn new(pos: i64) -> Self {
         Self {
-            slots: vec![Cell::new(None); (1 + SOON_WHEEL_SIZE + LATER_WHEEL_SIZE) as usize]
-                .into_boxed_slice(),
+            slots: empty_slots((1 + SOON_WHEEL_SIZE + LATER_WHEEL_SIZE) as usize),
             scnt: [const { Cell::new(0) }; SCNT_SIZE],
             bump_scnt: [const { Cell::new(0) }; SCNT_SIZE],
             pos: Cell::new(pos),

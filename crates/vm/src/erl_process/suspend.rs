@@ -952,6 +952,8 @@ pub(super) fn suspend_scheduler(esdp: &ErtsSchedulerData, rq: &mut run_queue::Rq
             evacuate_run_queue(rq, &mut sbp);
         }
         rq.unlock();
+        // Beyond erts: before the timers are looked at and progress is reported.
+        esdp.unread_deadlines.settle(esdp);
         // erts_sched_check_cpu_bind_prep_suspend(esdp).
         erts_sched_check_cpu_bind(esdp, true);
         sched_cpu_bind_main_status(no, false);

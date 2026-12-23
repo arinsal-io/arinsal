@@ -109,9 +109,9 @@ static TW_TIMER_PRE: InitOnceStatic<SspaPool> = InitOnceStatic::new();
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_hl_timer_init: init_tw_timer_alloc),
 // OTP-29.1.1.
 pub(super) fn init_tw_timer_alloc(schedulers: usize) {
-    const { assert!(align_of::<TwTimer>() <= 8) };
+    const { assert!(align_of::<LlPTimer>() <= 8) };
     let pool = SspaPool::new(
-        size_of::<TwTimer>(),
+        size_of::<LlPTimer>(),
         pre_alloc_size(PTIMER_PREALC_SZ),
         schedulers,
     )
@@ -536,17 +536,23 @@ impl TimerPtr {
             None
         };
         let raw = match pre {
-            Some(block) => block.as_ptr().cast::<TwTimer>(),
+            Some(block) => block.as_ptr().cast::<LlPTimer>(),
             None => fix_alloc_payload_at(
                 arinsal_alloc::thread_alloc_ix(),
                 ErtsAlcType::LL_PTIMER,
-                size_of::<TwTimer>(),
+                size_of::<LlPTimer>(),
             )
-            .cast::<TwTimer>(),
+            .cast::<LlPTimer>(),
+        };
+        let timer = LlPTimer {
+            tw: TwTimer::new(0),
+            deadline: AtomicU64::new(0),
+            tmo: AtomicU32::new(0),
+            pos_tmo: AtomicU32::new(0),
         };
         // SAFETY: the block has the timer's size; it is initialized before its address is
         // published.
-        unsafe { raw.write(TwTimer::new(0)) };
+        unsafe { raw.write(timer) };
         Self::from_arg(raw.cast())
     }
 
@@ -1289,11 +1295,26 @@ union TwTimerData {
 struct TwTimer {
     head: TimerHead,
     u: UnsafeCell<TwTimerData>,
-    /// Receive timer only: the deadline the owner last armed, at or after the wheel position
-    /// (a parked timer re-armed in place fires early and is re-inserted; see
-    /// `set_proc_timer_common`). Not in erts.
-    deadline: AtomicU64,
 }
+
+/// An `ERTS_ALC_T_LL_PTIMER` block: the wheel timer of a process or port. The words behind the
+/// `ErtsTWTimer` are of a receive timer, and not in erts.
+#[repr(C)]
+struct LlPTimer {
+    tw: TwTimer,
+    /// The deadline the owner last armed, at or after the wheel position (a parked timer
+    /// re-armed in place fires early and is re-inserted; see `rearm_parked_proc_timer`), or
+    /// `DEADLINE_UNREAD` and the scheduler it was armed on.
+    deadline: AtomicU64,
+    /// The timeout last armed, in ms.
+    tmo: AtomicU32,
+    /// The timeout that led to the wheel position, in ms.
+    pos_tmo: AtomicU32,
+}
+
+/// `LlPTimer::deadline`: the timer waits for `tmo` ms from a moment at which the clock was not
+/// read; the low bits are the scheduler that reads it next (`UnreadDeadlines`).
+const DEADLINE_UNREAD: u64 = 1 << 63;
 
 impl TwTimer {
     fn new(flags: u32) -> Self {
@@ -1302,7 +1323,6 @@ impl TwTimer {
             u: UnsafeCell::new(TwTimerData {
                 tw: ManuallyDrop::new(TWheelTimer::new()),
             }),
-            deadline: AtomicU64::new(0),
         }
     }
 }
@@ -1316,16 +1336,79 @@ impl TimerPtr {
         unsafe { &*self.0.as_ptr().cast::<TwTimer>() }
     }
 
-    /// The deadline of a wheel receive timer.
-    pub(super) fn tw_deadline(self) -> u64 {
-        debug_assert!(!self.is_bif_timer());
-        self.tw_timer().deadline.load(Ordering::Relaxed)
+    /// A wheel timer of a process or port.
+    fn ll_ptimer<'a>(self) -> &'a LlPTimer {
+        debug_assert!(!self.hlt() && !self.is_bif_timer() && !self.is_paused());
+        // SAFETY: `tw_timer_alloc` allocated the block and wrote all of it; it stays allocated
+        // through thread progress, and its fields are interior mutable.
+        unsafe { &*self.0.as_ptr().cast::<LlPTimer>() }
     }
 
-    /// Arms a wheel receive timer for `deadline` (its owner, or its wheel's scheduler).
-    pub(super) fn set_tw_deadline(self, deadline: u64) {
-        debug_assert!(!self.is_bif_timer());
-        self.tw_timer().deadline.store(deadline, Ordering::Relaxed);
+    /// The deadline of a wheel receive timer that has been armed at a known time.
+    pub(super) fn tw_deadline(self) -> u64 {
+        let deadline = self.ll_ptimer().deadline.load(Ordering::Relaxed);
+        debug_assert_eq!(deadline & DEADLINE_UNREAD, 0);
+        deadline
+    }
+
+    /// The deadline of a wheel receive timer whose wheel position has come up, and the timeout
+    /// it was armed with. `from_now` tells the deadline of a timeout that starts now, for a
+    /// timer whose scheduler has not read the clock since it was armed.
+    pub(super) fn fix_tw_deadline(self, from_now: impl FnOnce(i64) -> u64) -> (u64, u32) {
+        let timer = self.ll_ptimer();
+        let tmo = timer.tmo.load(Ordering::Relaxed);
+        let armed = timer.deadline.load(Ordering::Relaxed);
+        if armed & DEADLINE_UNREAD == 0 {
+            return (armed, tmo);
+        }
+        let deadline = from_now(i64::from(tmo));
+        match timer
+            .deadline
+            .compare_exchange(armed, deadline, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => (deadline, tmo),
+            // Its scheduler has read the clock meanwhile.
+            Err(read) => (read, tmo),
+        }
+    }
+
+    /// The timeout of a wheel receive timer armed so recently that the clock has not been read
+    /// since: all of it is left.
+    pub(super) fn unread_tmo(self) -> Option<u32> {
+        if self.hlt() {
+            return None;
+        }
+        let timer = self.ll_ptimer();
+        (timer.deadline.load(Ordering::Relaxed) & DEADLINE_UNREAD != 0)
+            .then(|| timer.tmo.load(Ordering::Relaxed))
+    }
+
+    /// Links a wheel receive timer at `deadline`, `tmo` ms after some moment that has passed.
+    pub(super) fn set_tw_deadline(self, deadline: u64, tmo: u32) {
+        let timer = self.ll_ptimer();
+        timer.deadline.store(deadline, Ordering::Relaxed);
+        timer.tmo.store(tmo, Ordering::Relaxed);
+        timer.pos_tmo.store(tmo, Ordering::Relaxed);
+    }
+
+    /// A deadline `tmo` ms from now is not before the wheel position, which is some earlier
+    /// moment and [`LlPTimer::pos_tmo`]. Asked by the owner of a parked timer.
+    pub(super) fn reaches_tw_pos(self, tmo: u32) -> bool {
+        tmo >= self.ll_ptimer().pos_tmo.load(Ordering::Relaxed)
+    }
+
+    /// The owner arms its parked timer for `tmo` ms from now, a time that `esdp` reads later.
+    pub(super) fn arm_tw_unread(self, esdp: &crate::ErtsSchedulerData, tmo: u32) {
+        let timer = self.ll_ptimer();
+        timer.tmo.store(tmo, Ordering::Relaxed);
+        timer
+            .deadline
+            .store(DEADLINE_UNREAD | esdp.no as u64, Ordering::Relaxed);
+    }
+
+    /// The owner parked the timer, which has no deadline then.
+    pub(super) fn clear_tw_deadline(self) {
+        self.ll_ptimer().deadline.store(0, Ordering::Relaxed);
     }
 
     /// The wheel position a wheel timer is linked at, also of another scheduler's timer.
@@ -1398,7 +1481,7 @@ struct BifEntry {
 // erts_timer_type_size(...), the sizes of ErtsTWTimer, ErtsHLTimer and ErtsBifTimer.
 const _: () = {
     assert!(size_of::<TimerHead>() == 24);
-    assert!(size_of::<TwTimer>() == arinsal_alloc::typed::LL_PTIMER_SIZE);
+    assert!(size_of::<LlPTimer>() == arinsal_alloc::typed::LL_PTIMER_SIZE);
     assert!(size_of::<HlTimer>() == arinsal_alloc::typed::HL_PTIMER_SIZE);
     assert!(size_of::<BifEntry>() == arinsal_alloc::typed::BIF_TIMER_SIZE);
 };
@@ -2334,6 +2417,73 @@ impl RbtInstance for BtmRbt {
 }
 
 type P = ProcBtmRbt;
+
+/// Receive timers this scheduler armed since it last read the clock for them. Beyond erts
+/// (docs/runtime/receive-timers.md): most receives that wait take their message within
+/// microseconds, so the time at which one began to wait is read once for all that still wait at
+/// the scheduler's next round of duties.
+///
+/// A timer in here may have been canceled meanwhile. Its block is freed after thread progress
+/// (`schedule_destroy`), and the scheduler empties the list before it reports progress.
+pub(crate) struct UnreadDeadlines {
+    len: Cell<usize>,
+    timers: [Cell<Option<TimerPtr>>; Self::LEN],
+}
+
+impl UnreadDeadlines {
+    /// More than the shortest runs between two rounds of duties.
+    pub(super) const LEN: usize = 16;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            len: Cell::new(0),
+            timers: [const { Cell::new(None) }; Self::LEN],
+        }
+    }
+
+    /// Adds `tmr`, just armed by [`TimerPtr::arm_tw_unread`] on `esdp`.
+    #[inline(always)]
+    pub(super) fn push(&self, esdp: &crate::ErtsSchedulerData, tmr: TimerPtr) {
+        let len = self.len.get();
+        self.timers[len].set(Some(tmr));
+        self.len.set(len + 1);
+        if len + 1 == Self::LEN {
+            self.read_clock(esdp);
+        }
+    }
+
+    /// Before `esdp` looks at its timers, reports thread progress, or sleeps.
+    #[inline(always)]
+    pub(crate) fn settle(&self, esdp: &crate::ErtsSchedulerData) {
+        if self.len.get() != 0 {
+            self.read_clock(esdp);
+        }
+    }
+
+    /// Gives every timer in the list that its owner still waits for its deadline, and empties
+    /// the list. The clock is not read when none is left.
+    #[inline(never)]
+    fn read_clock(&self, esdp: &crate::ErtsSchedulerData) {
+        let unread = DEADLINE_UNREAD | esdp.no as u64;
+        let mut now = None;
+        for slot in &self.timers[..self.len.replace(0)] {
+            let timer = slot.get().expect("a filled slot").ll_ptimer();
+            if timer.deadline.load(Ordering::Relaxed) != unread {
+                continue;
+            }
+            let now = *now.get_or_insert_with(|| super::erts_get_monotonic_time(esdp));
+            let deadline =
+                super::get_timeout_pos(now, i64::from(timer.tmo.load(Ordering::Relaxed)));
+            // Fails when the owner has parked it on another scheduler, or its wheel was faster.
+            let _too_late = timer.deadline.compare_exchange(
+                unread,
+                deadline,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

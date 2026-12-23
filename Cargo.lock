@@ -114,6 +114,7 @@ dependencies = [
  "flate2",
  "similar-asserts",
  "smallvec",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -1246,6 +1247,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae42c0555055784c70058d19ba8e275528e8a99a706684868ace5da4e716a4ab"
+dependencies = [
+ "zstd-sys",
 ]
 
 [[package]]

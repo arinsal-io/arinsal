@@ -1155,6 +1155,23 @@ mod tests {
     // `global::` labels of `erl +JDdump true`, and every fragment the constructor emits encodes
     // the same instructions as erts' (with Arinsal's process and scheduler register layouts and
     // static addresses), jumps to other fragments compared by form.
+    /// `i_loop_rec_shared` of erts with the one intended difference
+    /// (docs/runtime/receive-returns.md): erts keeps the address of the wait and jumps there when
+    /// the queue is empty, here the fragment returns with ZF set.
+    fn return_from_empty_queue(lines: &mut Vec<&str>) {
+        let position = |lines: &[&str], line: &str| {
+            let mut found = (0..lines.len()).filter(|&i| lines[i] == line);
+            let index = found.next().unwrap_or_else(|| panic!("no `{line}`"));
+            assert!(found.next().is_none(), "one `{line}`");
+            index
+        };
+        lines.remove(position(lines, "mov qword ptr [rbx-56], rsi"));
+        let jump = position(lines, "jmp qword ptr [rbx-56]");
+        assert_eq!(lines[jump - 1], "add rsp, 8");
+        lines[jump - 1] = "xor eax, eax";
+        lines[jump] = "ret";
+    }
+
     #[test]
     fn fragments_match_erts_dump() {
         let Some(dump) = crate::x86::jdump::erts_dump("beam_asm_global") else {
@@ -1295,7 +1312,11 @@ mod tests {
                 GlobalLabels::UpdateMapExactGuardOwnedShared => "update_map_exact_guard_shared",
                 _ => label.name(),
             };
-            let lines: Vec<String> = fragment_lines(&dump, dumped_as)
+            let mut lines = fragment_lines(&dump, dumped_as);
+            if label == GlobalLabels::ILoopRecShared {
+                return_from_empty_queue(&mut lines);
+            }
+            let lines: Vec<String> = lines
                 .into_iter()
                 .map(|l| rewrite(l, &mut static_addresses))
                 .map(|line| {

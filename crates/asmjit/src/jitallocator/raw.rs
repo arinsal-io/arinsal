@@ -671,6 +671,40 @@ mod tests {
         ));
     }
 
+    /// A span with a second mapping keeps its bytes, and those of the spans on its pages, in the
+    /// memory file; a span mapped once is left alone.
+    #[test]
+    fn discarding_the_writable_alias_keeps_the_code() {
+        for dual_mapping in [true, false] {
+            let Ok(allocator) = JitAllocator::new(dual_mapping) else {
+                continue;
+            };
+            let spans: [_; 3] = core::array::from_fn(|_| allocator.alloc(20_000).unwrap());
+            #[cfg(target_os = "linux")]
+            assert_eq!(spans[0].rx() != spans[0].rw().cast_const(), dual_mapping);
+            crate::protect_jit_memory(false);
+            for (i, span) in spans.iter().enumerate() {
+                // SAFETY: the span owns its writable alias.
+                unsafe { span.rw().write_bytes(i as u8 + 1, span.size()) };
+            }
+            let check = |values: [u8; 3]| {
+                for (span, value) in spans.iter().zip(values) {
+                    for view in [span.rx(), span.rw().cast_const()] {
+                        // SAFETY: both aliases stay mapped while the span lives.
+                        let bytes = unsafe { core::slice::from_raw_parts(view, span.size()) };
+                        assert!(bytes.iter().all(|&byte| byte == value));
+                    }
+                }
+            };
+            virtmem::discard_writable_alias(spans[1].rx(), spans[1].rw(), spans[1].size());
+            check([1, 2, 3]);
+            // The next write maps the pages again.
+            // SAFETY: as above.
+            unsafe { spans[1].rw().write_bytes(9, spans[1].size()) };
+            check([1, 9, 3]);
+        }
+    }
+
     #[test]
     fn fragmented_span_reuses_a_run_crossing_bitmap_words() {
         let allocator = JitAllocator::new(false).unwrap();

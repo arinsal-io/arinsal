@@ -76,13 +76,16 @@ impl BeamModuleAssembler {
     }
 
     /// Peeks the next message and branches to the wait label when the queue is empty.
-    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:232-240, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:232-240, OTP-29.1.1. Beyond erts
+    // (docs/runtime/receive-returns.md), which passes the wait address: the fragment returns
+    // when the queue is empty, too, so that the processor's return stack stays in step.
     pub fn emit_i_loop_rec(&mut self, wait: ArgLabel) {
         let entry = self.code.new_label();
         self.code.bind(entry);
         self.code.adr(ARG1, entry);
-        self.mov_arg_to_reg(ARG2, wait.into());
         self.fragment_call(self.ga(GlobalLabels::ILoopRecShared));
+        let wait = self.resolve_beam_label(wait);
+        self.code.cbz(ARG1, wait);
     }
 
     /// Removes the current message and updates the reduction count.

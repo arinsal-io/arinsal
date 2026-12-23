@@ -8,7 +8,7 @@ use std::process::Command;
 
 const SOURCE: &str = r#"
 -module(pid_layout_diff).
--export([main/0, peer_start/0, named_roundtrip/0, peer_roundtrip/0]).
+-export([main/0, laps/0, peer_start/0, named_roundtrip/0, peer_roundtrip/0]).
 
 main() ->
     erts_debug:set_internal_state(available_internal_state, true),
@@ -41,6 +41,31 @@ main() ->
     show(map_order, maps:values(Map)),
     show(set_order, [index_of(K, Keys) || K <- sets:to_list(sets:from_list(Keys, [{version, 2}]))]),
     ok.
+
+%% Four laps of a 1,024 slot table by processes that end at once, with every 50th kept until
+%% later, so the free identifier ring holds data of several laps out of order.
+laps() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    show(set, erts_debug:set_internal_state(next_pid, 4096)),
+    lap(4000, []).
+
+lap(0, Kept) -> show(kept, [pid_to_list(P) || P <- Kept]);
+lap(N, Kept) when N rem 50 =:= 0 ->
+    P = spawn(fun() -> receive stop -> ok end end),
+    show(kept, pid_to_list(P)),
+    case Kept of
+        [K1, K2, K3 | Rest] when N rem 200 =:= 0 -> stop(K2), stop(K3), lap(N - 1, [P, K1 | Rest]);
+        _ -> lap(N - 1, [P | Kept])
+    end;
+lap(N, Kept) ->
+    {P, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, P, normal} -> ok end,
+    show(pid, pid_to_list(P)),
+    lap(N - 1, Kept).
+
+stop(P) ->
+    Ref = monitor(process, P), P ! stop,
+    receive {'DOWN', Ref, process, P, normal} -> ok end.
 
 peer_start() ->
     {ok, Peer, Node} = peer:start_link(#{
@@ -127,12 +152,12 @@ fn compile(dir: &Path) -> bool {
     }
 }
 
-fn run(program: &Path, flags: &[&str], dir: &Path) -> String {
+fn run(program: &Path, flags: &[&str], dir: &Path, function: &str) -> String {
     let output = Command::new(program)
         .args(flags)
         .args(["-noshell", "-pa"])
         .arg(dir)
-        .args(["-eval", "pid_layout_diff:main(), halt()."])
+        .args(["-eval", &format!("pid_layout_diff:{function}(), halt().")])
         .output_polled()
         .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -150,7 +175,7 @@ fn run(program: &Path, flags: &[&str], dir: &Path) -> String {
         .collect()
 }
 
-fn check(flags: &[&str], name: &str) {
+fn check(flags: &[&str], name: &str, function: &str) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     if !compile(&dir) {
         eprintln!("skipping: erlc is not available");
@@ -158,8 +183,8 @@ fn check(flags: &[&str], name: &str) {
     }
     let bin = arinsal();
     assert!(bin.is_file(), "build arinsal_erl_main before this test");
-    let expected = run(Path::new("erl"), flags, &dir);
-    let actual = run(&bin, flags, &dir);
+    let expected = run(Path::new("erl"), flags, &dir, function);
+    let actual = run(&bin, flags, &dir, function);
     for (line, (want, got)) in expected.lines().zip(actual.lines()).enumerate() {
         assert_eq!(got, want, "line {} differs for {flags:?}", line + 1);
     }
@@ -201,7 +226,13 @@ fn run_peer_parent(program: &Path, dir: &Path) -> String {
 
 #[test]
 fn pid_layout_matches_erl_default_table() {
-    check(&[], "pid_layout_default");
+    check(&[], "pid_layout_default", "main");
+}
+
+/// The free identifier ring over several laps (docs/runtime/resident-memory.md).
+#[test]
+fn pids_of_several_table_laps_match_erl() {
+    check(&["+P", "1024", "+S", "1"], "pid_layout_laps", "laps");
 }
 
 #[test]
@@ -268,11 +299,11 @@ fn named_node_peer_etf_round_trips_match_erl() {
 #[test]
 fn pid_layout_matches_erl_rounded_process_limit() {
     // +P 5000 rounds the table up to 8192 entries.
-    check(&["+P", "5000"], "pid_layout_p5000");
+    check(&["+P", "5000"], "pid_layout_p5000", "main");
 }
 
 #[test]
 fn pid_layout_matches_erl_legacy_process_table() {
     // `+P legacy` selects the legacy id search, whose reserved slots hold `erts_invalid_process`.
-    check(&["+P", "legacy"], "pid_layout_legacy");
+    check(&["+P", "legacy"], "pid_layout_legacy", "main");
 }

@@ -155,3 +155,77 @@ fn init_table_zeroes_slots_and_starts_the_ring_at_zero() {
         assert_eq!(table.erts_ptab_count(), 0);
     }
 }
+
+/// Resident bytes of this process.
+#[cfg(target_os = "linux")]
+fn resident() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    let pages: usize = statm.split(' ').nth(1).unwrap().parse().unwrap();
+    pages * arinsal_alloc::raw::page_size()
+}
+
+/// Resident bytes that a process and a port table of 2^20 slots (24 MiB) add with 1000
+/// identifiers each, after every slot was read.
+#[cfg(target_os = "linux")]
+fn resident_of_big_tables() -> usize {
+    let before = resident();
+    let process = table(1 << 20, false);
+    let port = table(1 << 20, true);
+    for data in 0..1000 {
+        assert_eq!(new_element(&process), Some(data));
+        assert_eq!(new_element(&port), Some(data));
+    }
+    for table in [&process, &port] {
+        let used = table
+            .r
+            .o
+            .tab()
+            .iter()
+            .filter(|slot| !slot.load(Ordering::Relaxed).is_null())
+            .count();
+        assert_eq!(used, 1000);
+    }
+    resident().saturating_sub(before)
+}
+
+/// docs/runtime/resident-memory.md: a table takes memory for the slots its identifiers used.
+#[cfg(target_os = "linux")]
+#[test]
+fn unused_slots_take_no_memory() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    // The first round also counts the code it runs for the first time (translated code when the
+    // test runs in an emulator).
+    let first = resident_of_big_tables();
+    let added = resident_of_big_tables();
+    assert!(added < 2 << 20, "{added}, first {first}");
+}
+
+/// Several laps of the ring with elements deleted out of order: every identifier is the one the
+/// ring of erts, which holds the data itself, hands out.
+#[test]
+fn ring_words_follow_erts_over_several_laps() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let table = table(64, false);
+    let mut ring: std::collections::VecDeque<u64> = (0..64).collect();
+    let mut live = Vec::new();
+    let mut state = 1_u64;
+    for _ in 0..2000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        if live.is_empty() || (live.len() < 64 && state >> 63 == 0) {
+            let data = new_element(&table).unwrap();
+            assert_eq!(Some(data), ring.pop_front());
+            live.push(data);
+        } else {
+            let data = live.swap_remove((state >> 40) as usize % live.len());
+            table.erts_ptab_delete_element(Term::pid_from_pixdata(table.r.o.data2pixdata(data)));
+            ring.push_back(data + 64);
+        }
+        let next = ring.front().map(|&data| i64::try_from(data).unwrap());
+        assert_eq!(
+            table.erts_ptab_test_next_id(false, 0),
+            next.unwrap_or(i64::try_from(PTAB_INVALID_DATA).unwrap())
+        );
+    }
+}

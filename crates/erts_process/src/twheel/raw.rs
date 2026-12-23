@@ -87,6 +87,7 @@ impl Drop for TWheelTimer {
 }
 
 /// A pointer to a timer linked into a wheel, or to a wheel's sentinel.
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TimerPtr(NonNull<TWheelTimer>);
 
@@ -154,6 +155,14 @@ impl TimerPtr {
         let node = self.node();
         node.slot.set(SLOT_INACTIVE);
     }
+}
+
+/// `count` empty wheel slots, in zero pages that take no memory until a timer uses them.
+// Port of erts/emulator/beam/time.c (erts_create_timer_wheel, `tiw->w[i] = NULL`), OTP-29.1.1.
+// Beyond erts, which writes the zeros (docs/runtime/resident-memory.md).
+pub(super) fn empty_slots(count: usize) -> Box<[Cell<Option<TimerPtr>>]> {
+    // SAFETY: `TimerPtr` is a transparent `NonNull`, so all zeros are `None`.
+    unsafe { Box::new_zeroed_slice(count).assume_init() }
 }
 
 /// The wheel's sentinel (`ErtsTimerWheel.sentinel`), boxed so its address outlives moves of the
