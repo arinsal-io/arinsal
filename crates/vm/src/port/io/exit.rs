@@ -3,6 +3,8 @@
 // Port of erts/emulator/beam/io.c, OTP-29.1.1.
 
 use super::*;
+use crate::erl_process::ptab::{RELEASE_UNUSED_DELAY, RELEASE_UNUSED_STEP};
+use crate::erl_process::timer::erts_start_timer_callback;
 
 // Port of erts/emulator/beam/io.c:3304 (deliver_result), OTP-29.1.1.
 pub(in crate::port) fn deliver_result(
@@ -96,6 +98,29 @@ pub(in crate::port) fn send_badsig(handle: Port, id: Term) {
     );
 }
 
+/// Start a release pass of `erts_port` when the return of `id` calls for one.
+// Beyond erts (docs/runtime/resident-memory.md).
+fn schedule_release_unused_ports(id: Term) {
+    if erts_port().release_due(id) {
+        erts_start_timer_callback(
+            RELEASE_UNUSED_DELAY,
+            release_unused_ports,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// The step of a release pass at table index `first`, on a scheduler.
+fn release_unused_ports(first: *mut std::ffi::c_void) {
+    if let Some(next) = erts_port().release_unused(first.addr() as u32) {
+        erts_start_timer_callback(
+            RELEASE_UNUSED_STEP,
+            release_unused_ports,
+            std::ptr::without_provenance_mut(next as usize),
+        );
+    }
+}
+
 // Port of erts/emulator/beam/io.c:209 (kill_port), OTP-29.1.1.
 pub(in crate::port) fn kill_port(handle: Port) {
     crate::trace::port_closed(&handle);
@@ -105,6 +130,7 @@ pub(in crate::port) fn kill_port(handle: Port) {
     let runq = crate::run_queue::erts_port_runq(&handle);
     let cleanup = handle.sched_free();
     drop(runq);
+    schedule_release_unused_ports(handle.id());
     if cleanup {
         handle.begin_port_cleanup();
     }

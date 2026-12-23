@@ -500,13 +500,12 @@ pub(crate) fn schedule_trace_session_destroy_aux(session: &crate::trace::ErtsTra
 // Port of erts/emulator/beam/erl_bif_trace.c:1324 (trace_session_destroy_aux), OTP-29.1.1.
 fn trace_session_destroy_aux(arg: *mut std::ffi::c_void) {
     let address = arg.addr();
-    let session = crate::trace::raw::PendingSessionRef::from_address(address)
-        .expect("the destructor retains its session through aux work");
     if !crate::code_ix::try_seize_code_mod_permission_aux(trace_session_destroy_aux, address) {
         return;
     }
-    assert!(crate::trace::begin_destroy_session(&session));
-    let finish = prepare_clear_all_trace_pattern(session.claim());
+    let session = crate::trace::raw::claim_pending_session(address);
+    assert!(crate::trace::begin_destroy_session(session.get()));
+    let finish = prepare_clear_all_trace_pattern(session);
     schedule_smp_bp_finisher(finish);
 }
 

@@ -176,7 +176,7 @@ use std::sync::atomic::Ordering;
 
 pub(crate) use timer::{BifTimerTree, PausedBifTimersPtr, TimerService};
 
-mod ptab;
+pub(crate) mod ptab;
 #[cfg(test)]
 pub(crate) use ptab::proc_tab_insert;
 pub use ptab::{

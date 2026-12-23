@@ -58,6 +58,8 @@ pub(crate) mod ssi_aux_work_flags {
     pub const ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED: u32 = 1 << 16;
     /// Beyond erts: the optimizing tier's sample ring has filled.
     pub const ERTS_SSI_AUX_WORK_TIER2: u32 = 1 << 17;
+    /// Beyond erts: a look at the free blocks of the scheduler's allocator instances.
+    pub use arinsal_alloc::alloc_util::ERTS_SSI_AUX_WORK_FREE_PAGES;
 }
 
 /// Wait kinds of `erts_debug:set_internal_state(wait, _)`.
@@ -403,7 +405,8 @@ const BATCHED_AUX_WORK: u32 = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DELAYED_AW_W
     | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM
     | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC
     | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS
-    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS_THR_PRGR;
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS_THR_PRGR
+    | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES;
 
 impl ErtsSchedulerData {
     /// Whether this pass of `erts_schedule` handles `aux_work`. Beyond erts
@@ -607,6 +610,16 @@ pub(super) fn handle_aux_work(
         let esdp = esdp.expect("sample rings belong to normal schedulers");
         crate::beamasm_integration::tier2::handle_tier2_aux_work(esdp);
         aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_TIER2;
+        if aux_work & !ignore == 0 {
+            return aux_work;
+        }
+    }
+    // Beyond erts: give back the pages of free blocks.
+    ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES;
+    if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES != 0 {
+        ssi::unset_aux_work_flags_mb(ssi, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES);
+        arinsal_alloc::typed::erts_alloc_give_back_free_pages(tid);
+        aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES;
         if aux_work & !ignore == 0 {
             return aux_work;
         }

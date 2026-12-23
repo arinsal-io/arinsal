@@ -12,11 +12,13 @@
 
 #[allow(unsafe_code)]
 mod raw;
+mod unused;
 
 pub use raw::{
     ElementCommon, ErtsPTabStatic, PtabBifInvocation, PtabListData, PtabListRead, PtabListWrite,
     with_element_common,
 };
+pub use unused::ErtsPTabUnused;
 
 use crate::Term;
 use std::cell::UnsafeCell;
@@ -222,6 +224,8 @@ pub struct ErtsPTabReadOnlyData {
     pix_cl_shift: u32,
     /// `pix_cli_shift`.
     pix_cli_shift: u32,
+    /// The ring position without its place in a block (`unused.rs`).
+    dix_block_mask: u64,
     /// `dix_cl_mask`.
     dix_cl_mask: u64,
     /// `dix_cli_mask`.
@@ -300,7 +304,8 @@ impl ErtsPTabReadOnlyData {
         (pixdata & self.pix_mask) as u32
     }
 
-    /// Index into the free identifier ring for a ring position.
+    /// Index into the free identifier ring for a ring position: erts' spread of consecutive
+    /// positions over cache lines, within a block instead of the whole ring.
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:338 (ix_to_free_id_data_ix), OTP-29.1.1.
     #[inline]
@@ -310,18 +315,20 @@ impl ErtsPTabReadOnlyData {
     )]
     const fn ix_to_free_id_data_ix(&self, ix: u32) -> u32 {
         let ix = ix as u64;
-        (((ix & self.dix_cl_mask) << self.dix_cl_shift)
+        ((ix & self.dix_block_mask)
+            + ((ix & self.dix_cl_mask) << self.dix_cl_shift)
             + ((ix >> self.dix_cli_shift) & self.dix_cli_mask)) as u32
     }
 
-    /// The word of ring position `ix` and the identifier data `erts_ptab_init_table` starts that
-    /// position with, `ix` modulo the table size. The word holds the position's data xor that
-    /// start, so a ring no one has used is all zeros.
-    // Beyond erts, whose ring holds the data itself (docs/runtime/resident-memory.md).
+    /// `&ptab->r.o.free_id_data[ix_to_free_id_data_ix(ptab, ix)]`, of a block that is open.
     #[inline]
-    fn free_id_word(&self, ix: u32) -> (&AtomicU64, u64) {
-        let word = self.free_id_data(self.ix_to_free_id_data_ix(ix));
-        (word, u64::from(ix) & self.pix_mask)
+    fn free_id_word(&self, ix: u32) -> &AtomicU64 {
+        self.free_id_data(self.ix_to_free_id_data_ix(ix))
+    }
+
+    /// Whether the table has no ring (`+P legacy`, `+Q legacy`).
+    fn is_legacy(&self) -> bool {
+        self.free_id_data.is_null()
     }
 }
 
@@ -389,6 +396,8 @@ pub struct ErtsPTab {
     pub vola: ErtsPTabVola,
     /// `ptab->r`.
     pub r: ErtsPTabR,
+    /// What is known of the parts not in use.
+    pub unused: ErtsPTabUnused,
 }
 
 impl ErtsPTab {
@@ -511,15 +520,19 @@ impl ErtsPTab {
                     .fid_ix
                     .fetch_add(1, Ordering::Release)
                     .wrapping_add(1);
-                let (word, start) = self.r.o.free_id_word(ix);
-                if word
-                    .compare_exchange(
-                        self.r.o.invalid_data ^ start,
-                        data ^ start,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
+                // A block that is not open holds an identifier at every position.
+                if self.ring_is_open(ix)
+                    && self
+                        .r
+                        .o
+                        .free_id_word(ix)
+                        .compare_exchange(
+                            self.r.o.invalid_data,
+                            data,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
                 {
                     break;
                 }
@@ -543,11 +556,12 @@ impl ErtsPTab {
     /// data the next element gets, or -1 when a legacy table is full.
     // Port of erts/emulator/beam/erl_ptab.c:1356 (erts_ptab_test_next_id), OTP-29.1.1.
     pub fn erts_ptab_test_next_id(&self, set: bool, next: u64) -> i64 {
-        let _rwlock = self.list.data.write();
+        let mut rwlock = self.list.data.write();
         let o = &self.r.o;
         let tile = &self.vola.tile;
         if !o.free_id_data.is_null() {
             if set {
+                self.open_ring(&mut rwlock);
                 let max_ix = o.max - 1;
                 let mut num = next;
                 let mut id_ix = tile.aid_ix.load(Ordering::Relaxed);
@@ -563,8 +577,7 @@ impl ErtsPTab {
                         .is_null()
                     {
                         id_ix = id_ix.wrapping_add(1);
-                        let (word, start) = o.free_id_word(id_ix);
-                        word.store(num ^ start, Ordering::Relaxed);
+                        o.free_id_word(id_ix).store(num, Ordering::Relaxed);
                     }
                 }
                 tile.fid_ix.store(id_ix, Ordering::Relaxed);
@@ -575,13 +588,13 @@ impl ErtsPTab {
                     if id_ix == stop_id_ix {
                         break;
                     }
-                    let (word, start) = o.free_id_word(id_ix);
-                    word.store(o.invalid_data ^ start, Ordering::Relaxed);
+                    o.free_id_word(id_ix)
+                        .store(o.invalid_data, Ordering::Relaxed);
                 }
             }
             let id_ix = tile.aid_ix.load(Ordering::Relaxed).wrapping_add(1);
-            let (word, start) = o.free_id_word(id_ix);
-            i64::try_from(word.load(Ordering::Relaxed) ^ start)
+            self.open_ring_block(id_ix, &mut rwlock);
+            i64::try_from(o.free_id_word(id_ix).load(Ordering::Relaxed))
                 .expect("identifier data fits in 60 bits")
         } else {
             // Deprecated legacy algorithm...

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 mod alcu_test;
 mod block_cache;
 mod cpool;
+mod free_pages;
 
 use crate::ddq::{DdHead, DdTail};
 pub use alcu_test::{erts_alcu_test, erts_aoffalc_test, erts_bfalc_test, erts_gfalc_test};
@@ -29,6 +30,7 @@ pub use cpool::CarrierPool;
 pub(crate) use cpool::{CpoolStat, get_used_allctr_cpool, homecoming_carrier};
 pub(crate) use cpool::{ERTS_ALC_COMMON_CPOOL_IX, ERTS_ALC_TEST_CPOOL_IX};
 use cpool::{carrier_list_link, carrier_list_relink, carrier_list_unlink};
+pub use free_pages::ERTS_SSI_AUX_WORK_FREE_PAGES;
 
 /// Multiplicative hasher for the integer keys of the allocator model; SipHash dominated the hot path.
 #[derive(Default)]
@@ -1726,6 +1728,17 @@ pub struct AllctrState {
     /// `allctr->fix_shrink_scheduled`: the aux work timeout runs the fix shrink of this
     /// instance.
     pub(crate) fix_shrink_scheduled: bool,
+    /// Whether the owner is due to look for free pages (`free_pages.rs`).
+    free_pages: FreePages,
+}
+
+/// The state of `AllctrState::free_pages`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreePages {
+    /// An instance that is not a scheduler's, or whose strategy cannot walk one carrier.
+    Never,
+    Idle,
+    Scheduled,
 }
 
 /// The carriers of the `Allctr_t *` at `owner` and the blocks of allocator number `alloc_no` in
@@ -2134,6 +2147,11 @@ impl AllctrState {
                 .then_some(&crate::mmap::ERTS_LITERAL_MMAPPER),
             t: 0,
             fix_shrink_scheduled: false,
+            free_pages: if enabled {
+                FreePages::Idle
+            } else {
+                FreePages::Never
+            },
         }
     }
 
@@ -2521,6 +2539,7 @@ impl AllctrState {
             return;
         }
         self.link_free_in(crr, start, size);
+        self.schedule_free_pages(size);
         if let Some(region) = discard_region {
             region.finish();
         }

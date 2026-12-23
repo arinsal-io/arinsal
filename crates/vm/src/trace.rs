@@ -2816,16 +2816,17 @@ pub(crate) fn begin_destroy_session(session: &ErtsTraceSession) -> bool {
 pub(crate) fn tracer_session_destructor(session: &ErtsTraceSession) -> bool {
     match session.state.load(Ordering::Acquire) {
         TRACE_SESSION_ALIVE => {
-            // A tracee ref can count and release the session again before the aux job runs.
+            // A tracee can count and release the session again before the aux job has counted it.
+            // Never reset: a thread that released it so may get here only after the job ran.
             if !session.destroy_pending.swap(true, Ordering::AcqRel) {
                 crate::natives::erl_bif_trace::schedule_trace_session_destroy_aux(session);
             }
             false
         }
         TRACE_SESSION_DEAD => true,
-        TRACE_SESSION_CLEARING => {
-            panic!("the cleaner retains a trace session reference while it is clearing")
-        }
+        // The cleaner counted the session before it began, so this count was zero before that. The
+        // session is DEAD, and the count zero again, only after this thread has made progress.
+        TRACE_SESSION_CLEARING => false,
         _ => unreachable!("trace session state is valid"),
     }
 }

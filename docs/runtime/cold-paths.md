@@ -21,4 +21,17 @@ Ryzen 7 9700X (Zen 5), per transaction of a TCP proxy (64 connections, 100 bytes
 | instruction cache lines loaded | 1 | 3,472 | 3,281 (−5.8 %) |
 | user cycles | 4 | 28,099 | 27,536 (−2.0 %) |
 
-A build whose blocks were ordered by a tool from a recorded profile of the same programs needed 10 to 16 % fewer cycles. That is the upper bound for this kind of change.
+A build whose blocks were ordered by a tool from a recorded profile of the same programs needed 10 to 16 % fewer cycles. That is the upper bound for this kind of change in a plain release build.
+
+## The packaged build
+
+The packaged program is built with a recorded profile (`tools/release/build_pgo.sh`), and the compiler already uses it to place blocks and functions. Per transaction of the same proxy, one scheduler, user mode, medians:
+
+| | Plain release build | With the recorded profile | Blocks then reordered by BOLT from the proxy itself |
+|---|---:|---:|---:|
+| taken branches | 3,823 | 1,931 | 1,609 |
+| instruction cache lines loaded | 3,135 | 1,740 | 1,372 |
+| issue slots left empty by instruction fetch | 106,005 | 67,325 | 64,311 |
+| cycles | 18,895 | 13,955 | 13,724 (−2 %) |
+
+The last column is a bound, not a build to ship: its layout was made from the program it is measured with. A layout made from the training runs of the build gave 1.4 % with one scheduler when the profile came from the branch records of the processor, and nothing measurable when it came from an instrumented program, the only way that works on build machines without such records. The packaged program is therefore not reordered after linking.

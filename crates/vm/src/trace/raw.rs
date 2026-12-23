@@ -468,42 +468,17 @@ unsafe impl Send for SessionRef {}
 // SAFETY: See `Send`; references provide shared access to internally synchronized session data.
 unsafe impl Sync for SessionRef {}
 
-/// The temporary owner retained by a zero-ref magic-binary destructor until aux cleanup starts.
-pub(crate) struct PendingSessionRef {
-    ptr: NonNull<ErtsTraceSession>,
-}
-
-impl PendingSessionRef {
-    /// Recover the session while its zero-ref destructor pin is active.
-    pub(crate) fn from_address(address: usize) -> Option<Self> {
-        let ptr = NonNull::new(address as *mut ErtsTraceSession)?;
-        // SAFETY: The destructor pin is published before its address is sent to aux work and is
-        // kept until `claim` transfers it into a counted reference.
-        let session = unsafe { ptr.as_ref() };
-        session
-            .destroy_pending
-            .load(Ordering::Acquire)
-            .then_some(Self { ptr })
-    }
-
-    /// Transfer the destructor pin into the cleanup operation's counted reference.
-    pub(crate) fn claim(self) -> SessionRef {
-        // SAFETY: This object owns the unique destructor pin; it remains active through the CAS.
-        let session = unsafe { self.ptr.as_ref() };
-        assert!(session.destroy_pending.load(Ordering::Acquire));
-        let claimed = reference(session);
-        session.destroy_pending.store(false, Ordering::Release);
-        claimed
-    }
-}
-
-impl Deref for PendingSessionRef {
-    type Target = ErtsTraceSession;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `destroy_pending` pins the allocation until `claim` transfers ownership.
-        unsafe { self.ptr.as_ref() }
-    }
+/// The session of [`super::tracer_session_destructor`]'s aux job, which now counts it for the
+/// cleanup. Counted before the session leaves `ERTS_TRACE_SESSION_ALIVE`: a tracee can still count
+/// and release it (`erts_proc_sig_queue`'s `sig_enqueue_trace`), and that must not be the last
+/// reference while the session is cleared.
+pub(crate) fn claim_pending_session(address: usize) -> SessionRef {
+    let ptr = NonNull::new(address as *mut ErtsTraceSession).expect("a session's address");
+    // SAFETY: the destructor returned without freeing the session, and no one else does before
+    // this job has made it DEAD.
+    let session = unsafe { ptr.as_ref() };
+    debug_assert!(session.destroy_pending.load(Ordering::Acquire));
+    reference(session)
 }
 
 // SAFETY: The pair is read or written only while holding the lock of the sole list that contains

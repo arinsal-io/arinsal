@@ -636,6 +636,7 @@ impl Process {
         self.proc_state().read_bor_relb(psflg::FREE);
         detach_dist_entry();
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
+        super::ptab::schedule_release_unused_processes(self.pid().id);
     }
 
     /// `p->psd` of the process this context acts as, for slot `ix`: the slot's readers hold

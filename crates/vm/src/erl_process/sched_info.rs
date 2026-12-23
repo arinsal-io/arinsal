@@ -25,7 +25,7 @@ const ERTS_SSI_FLGS_MAX: u32 = 6;
 /// `ERTS_SSI_AUX_WORK_*_IX`.
 // Port of erts/emulator/beam/erl_process.c (erts_pre_init_process) and erl_process.h:298-317
 // (ERTS_SSI_AUX_WORK_*_IX), OTP-29.1.1.
-const ERTS_AUX_WORK_FLAG_DESCR: [&str; 18] = [
+const ERTS_AUX_WORK_FLAG_DESCR: [&str; 19] = [
     "DELAYED_AW_WAKEUP",
     "DD",
     "DD_THR_PRGR",
@@ -45,6 +45,8 @@ const ERTS_AUX_WORK_FLAG_DESCR: [&str; 18] = [
     "DEBUG_WAIT_COMPLETED",
     // Beyond erts: the optimizing tier's sample ring.
     "TIER2",
+    // Beyond erts: the look at the free blocks of the allocators.
+    "FREE_PAGES",
 ];
 
 /// `ERTS_RUNQ_FLG_MAX`: `ERTS_RUNQ_FLG_BASE2 + 12`.

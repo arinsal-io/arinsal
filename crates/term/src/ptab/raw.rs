@@ -1,15 +1,19 @@
 //! Permanent typed table-block allocation for `erl_ptab.c`, OTP-29.1.1.
 // Port of erts/emulator/beam/erl_ptab.c:393-463 (erts_ptab_init_table), OTP-29.1.1.
 
+use super::unused::RING_BLOCK;
 use super::{
     ErtsPTab, ErtsPTabAlive, ErtsPTabData, ErtsPTabElementCommon, ErtsPTabList, ErtsPTabR,
-    ErtsPTabReadOnlyData, ErtsPTabVola, ErtsPTabVolatileData, IX_PER_CACHE_LINE, MIN_BITS,
-    PTAB_MAX_SIZE, fit_in_bits,
+    ErtsPTabReadOnlyData, ErtsPTabUnused, ErtsPTabVola, ErtsPTabVolatileData, IX_PER_CACHE_LINE,
+    MIN_BITS, PTAB_MAX_SIZE, fit_in_bits,
 };
 use crate::Term;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned_zeroed};
+use arinsal_alloc::typed::{
+    ErtsAlcType, erts_alloc_permanent_cache_aligned_zeroed, erts_discard_pages,
+};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// `ERTS_CACHE_LINE_SIZE`.
@@ -35,8 +39,8 @@ impl ErtsPTab {
     /// Build a table asked to hold `size` elements: the size rounded up to a power of two and
     /// capped at [`PTAB_MAX_SIZE`], `tab` (and, unless `legacy`, `free_id_data`) in one
     /// `erts_alloc_permanent_cache_aligned` block. Both start as zeros that take no memory: a slot
-    /// is `ERTS_AINT_NULL` and a ring word holds its identifier data relative to the data erts
-    /// starts that position with ([`ErtsPTabReadOnlyData::free_id_word`]).
+    /// is `ERTS_AINT_NULL`, and the blocks of the ring get the identifiers erts writes here when
+    /// they are first used (`unused.rs`).
     ///
     /// erts never builds tables below `ERTS_MIN_PROCESSES` (1024); smaller requests are raised to
     /// 16 entries, the least size whose index permutation is a bijection.
@@ -83,6 +87,7 @@ impl ErtsPTab {
             pix_cli_mask: cli_mask,
             pix_cl_shift: cl_shift,
             pix_cli_shift: cli_shift,
+            dix_block_mask: 0,
             dix_cl_mask: 0,
             dix_cli_mask: 0,
             dix_cl_shift: 0,
@@ -101,10 +106,13 @@ impl ErtsPTab {
         if !legacy {
             let free_id_data = block.as_ptr().wrapping_add(tab_sz).cast::<AtomicU64>();
             o.free_id_data = free_id_data;
-            o.dix_cl_mask = u64::from(pix_cl_mask);
+            let block = max.min(RING_BLOCK);
+            let block_cl_mask = block / ix_per_cache_line - 1;
+            o.dix_block_mask = u64::from(max - block);
+            o.dix_cl_mask = u64::from(block_cl_mask);
             o.dix_cl_shift = cl_shift;
-            o.dix_cli_shift = cli_shift;
-            o.dix_cli_mask = cli_mask;
+            o.dix_cli_shift = fit_in_bits(block_cl_mask);
+            o.dix_cli_mask = u64::from(ix_per_cache_line - 1);
             tile.aid_ix.store(u32::MAX, Ordering::Relaxed);
             tile.fid_ix.store(u32::MAX, Ordering::Relaxed);
         }
@@ -115,6 +123,7 @@ impl ErtsPTab {
             },
             vola: ErtsPTabVola { tile },
             r: ErtsPTabR { o },
+            unused: ErtsPTabUnused::new(max, legacy),
         };
         if max == PTAB_MAX_SIZE {
             // We only have ERTS_PTAB_MAX_SIZE-1 unique identifiers: the slot of the invalid data
@@ -154,6 +163,28 @@ impl ErtsPTabReadOnlyData {
         assert!(!self.free_id_data.is_null() && dix < self.max);
         // SAFETY: a non-null ring holds `max` entries for the life of the run.
         unsafe { &*self.free_id_data.wrapping_add(dix as usize) }
+    }
+
+    /// Give back the whole pages of `tab[slots]`, whose slots are all null.
+    pub(super) fn discard_slots(&self, slots: Range<usize>) {
+        assert!(slots.end <= self.max as usize);
+        let start = self.tab.wrapping_add(slots.start).cast::<u8>().cast_mut();
+        // SAFETY: the slots lie in the table's own block, and a slot that turns to zero stays
+        // null.
+        unsafe { erts_discard_pages(start, slots.len() * size_of::<AtomicPtr<()>>()) };
+    }
+
+    /// Give back the whole pages of `free_id_data[words]`, which no one reads before the block
+    /// they lie in is opened.
+    pub(super) fn discard_ring(&self, words: Range<usize>) {
+        assert!(!self.free_id_data.is_null() && words.end <= self.max as usize);
+        let start = self
+            .free_id_data
+            .wrapping_add(words.start)
+            .cast::<u8>()
+            .cast_mut();
+        // SAFETY: the words lie in the table's own block and hold plain integers.
+        unsafe { erts_discard_pages(start, words.len() * size_of::<AtomicU64>()) };
     }
 }
 
@@ -321,15 +352,31 @@ impl ErtsPTab {
         // SAFETY: the caller's contract: the element is unpublished and ours.
         unsafe { ErtsPTabElementCommon::init_started_interval(ptab_el, started_interval) };
         let (data, _read, _write) = if !self.r.o.free_id_data.is_null() {
+            let (mut read, mut write) = (Some(list), None);
             let data = loop {
                 let ix = tile.aid_ix.fetch_add(1, Ordering::Acquire).wrapping_add(1);
-                let (word, start) = self.r.o.free_id_word(ix);
-                let data = word.swap(self.r.o.invalid_data ^ start, Ordering::Relaxed) ^ start;
+                if !self.ring_is_open(ix) {
+                    // The block opens under the write lock, which then stays until the element
+                    // is in its slot, as for a legacy search that missed too often.
+                    drop(read.take());
+                    let list = write.get_or_insert_with(|| self.list.data.write());
+                    let started_interval = self.list.data.interval().load(Ordering::Relaxed);
+                    // SAFETY: the element remains ours while the block is opened.
+                    unsafe {
+                        ErtsPTabElementCommon::init_started_interval(ptab_el, started_interval);
+                    }
+                    self.open_ring_block(ix, list);
+                }
+                let data = self
+                    .r
+                    .o
+                    .free_id_word(ix)
+                    .swap(self.r.o.invalid_data, Ordering::Relaxed);
                 if data != self.r.o.invalid_data {
                     break data;
                 }
             };
-            (data, Some(list), None)
+            (data, read, write)
         } else if let Some(data) = self.reserve_legacy_slot(Some(ERTS_PTAB_NEW_MAX_RESERVE_FAIL)) {
             (data, Some(list), None)
         } else {

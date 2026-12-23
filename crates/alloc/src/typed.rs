@@ -2078,6 +2078,27 @@ pub fn erts_alloc_fix_alloc_shrink(ix: usize, flgs: u32) -> u32 {
         .unwrap_or_default()
 }
 
+/// `ERTS_SSI_AUX_WORK_FREE_PAGES` of the scheduler with allocator index `ix`: one look at the
+/// free blocks of its instances.
+// Beyond erts (docs/runtime/resident-memory.md).
+pub fn erts_alloc_give_back_free_pages(ix: usize) {
+    let mut more = false;
+    for alloc_no in crate::raw::ERTS_ALC_A_MIN..=crate::raw::ERTS_ALC_A_MAX {
+        if crate::raw::allocator_info_entry(alloc_no).thr_spec != 0
+            && let Some(owner) = allocator_instance(alloc_no, ix)
+        {
+            more |= ThreadSpecificAllocators::give_back_free_pages(owner);
+        }
+    }
+    if !more {
+        arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout(
+            ix,
+            crate::alloc_util::ERTS_SSI_AUX_WORK_FREE_PAGES,
+            false,
+        );
+    }
+}
+
 /// Bytes of the fixed-size type `allocation_type` allocated and in use on `instance`
 /// (`alloc_type_atoms` entries of `fix_types`), `None` for a type that is not fixed-size.
 pub fn fix_bytes(allocation_type: ErtsAlcType, instance: usize) -> Option<(usize, usize)> {
@@ -2417,6 +2438,23 @@ pub fn erts_alloc_permanent_cache_aligned_zeroed(
         erts_alloc_enomem(allocation_type, size);
     }
     block
+}
+
+/// Give the whole pages of `[start, start + size)` back to the operating system at once. A word
+/// of theirs then reads as zero, or as before when the system keeps the page.
+///
+/// # Safety
+/// The range lies in one live block of an erts allocator, and any of its words may turn to zero
+/// at any time.
+// Beyond erts (docs/runtime/resident-memory.md).
+#[allow(unsafe_code)]
+pub unsafe fn erts_discard_pages(start: *mut u8, size: usize) {
+    let page = crate::raw::page_size();
+    let first = (start as usize).next_multiple_of(page);
+    let last = (start as usize + size) & !(page - 1);
+    if first < last {
+        crate::raw::mmap::discard_pages(first, last - first);
+    }
 }
 
 /// `erts_free(allocation_type, block)` dispatches to the type's allocator free entry.

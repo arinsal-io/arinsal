@@ -1226,6 +1226,8 @@ fn instance_locks_are_taken_only_by_the_owner_paths() {
             "validate",
             "stop",
             "fix_shrink",
+            // The scheduler's own aux work, as `fix_shrink`; not an instance with a mutex.
+            "give_back_free_pages",
             "alcu_info",
             "alcu_info_options",
             "lock_instance",
@@ -1303,4 +1305,76 @@ fn read_write_allocation_ptr_do_not_wait_for_owner_instance() {
         Err(AllocError::OutOfBounds)
     ));
     allocators.free(handle);
+}
+
+/// docs/runtime/resident-memory.md: a free block unchanged between two looks loses its whole
+/// pages, a block used between them and the blocks in use keep theirs.
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_free_blocks_give_their_pages_back() {
+    const SIZE: usize = 128 * 1024;
+    start();
+    let allocators = Arc::new(ThreadSpecificAllocators::new(
+        2,
+        Strategy::AoffCbf,
+        AllocUtilOptions {
+            sbct: 32 * 1024 * 1024,
+            mmbcs: 4 * 1024 * 1024,
+            acul: 60,
+            // No block of a carrier is discarded when it is freed.
+            acful: 0,
+            acnl: 8,
+            cpool: Some('H'),
+            ..AllocUtilOptions::default()
+        },
+    ));
+    on_owner(&allocators, 1, |allocators| {
+        let fill = |ptr: *mut u64| {
+            for word in 0..SIZE / 8 {
+                // SAFETY: the word lies in a live block of `SIZE` bytes.
+                unsafe { ptr.add(word).write_volatile(0x5a5a) };
+            }
+        };
+        // SAFETY: the blocks stay mapped: their carrier holds blocks in use.
+        let middle = |ptr: *mut u64| unsafe { ptr.add(SIZE / 16).read_volatile() };
+        let blocks: Vec<_> = (0..8)
+            .map(|_| allocators.alloc_with_ptr(SIZE).unwrap())
+            .collect();
+        for block in &blocks {
+            fill(block.1);
+        }
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), false);
+        let (cold, late) = ([1, 3], 5);
+        for ix in cold {
+            allocators.free(blocks[ix].0);
+        }
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), true);
+        similar_asserts::assert_eq!(cold.map(|ix| middle(blocks[ix].1)), [0x5a5a; 2]);
+        allocators.free(blocks[late].0);
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), true);
+        similar_asserts::assert_eq!(cold.map(|ix| middle(blocks[ix].1)), [0; 2]);
+        similar_asserts::assert_eq!(middle(blocks[late].1), 0x5a5a);
+        // The three blocks are used again; one of them once more between two looks.
+        let mut again: Vec<_> = (0..3)
+            .map(|_| allocators.alloc_with_ptr(SIZE).unwrap())
+            .collect();
+        let hot = again.pop().unwrap();
+        fill(hot.1);
+        allocators.free(hot.0);
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), true);
+        let used = allocators.alloc_with_ptr(SIZE).unwrap();
+        similar_asserts::assert_eq!(used.1, hot.1);
+        fill(used.1);
+        allocators.free(used.0);
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), true);
+        similar_asserts::assert_eq!(middle(hot.1), 0x5a5a);
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), false);
+        similar_asserts::assert_eq!(middle(hot.1), 0);
+        // Nothing follows until a block is freed again.
+        similar_asserts::assert_eq!(allocators.give_back_free_pages_at(1), false);
+        for ix in [0, 2, 4, 6, 7] {
+            similar_asserts::assert_eq!(middle(blocks[ix].1), 0x5a5a);
+        }
+        allocators.validate(1);
+    });
 }

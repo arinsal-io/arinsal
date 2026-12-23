@@ -8,7 +8,7 @@ use std::process::Command;
 
 const SOURCE: &str = r#"
 -module(pid_layout_diff).
--export([main/0, laps/0, peer_start/0, named_roundtrip/0, peer_roundtrip/0]).
+-export([main/0, laps/0, laps_released/0, table_memory/0, heap_memory/0, peer_start/0, named_roundtrip/0, peer_roundtrip/0]).
 
 main() ->
     erts_debug:set_internal_state(available_internal_state, true),
@@ -48,6 +48,52 @@ laps() ->
     erts_debug:set_internal_state(available_internal_state, true),
     show(set, erts_debug:set_internal_state(next_pid, 4096)),
     lap(4000, []).
+
+%% Laps of a 65,536 slot table with pauses in which the table gives back what it does not use.
+laps_released() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    show(set, erts_debug:set_internal_state(next_pid, 1 bsl 20)),
+    Kept = lists:foldl(fun(_, Ks) ->
+        {K, Crc} = many(50000, [], 0),
+        show(crc, Crc), show(kept, [pid_to_list(P) || P <- K]),
+        timer:sleep(1300),
+        case Ks of [K1, _ | _] -> [stop(P) || P <- K1]; _ -> ok end,
+        [K | Ks]
+    end, [], [1, 2, 3, 4]),
+    show(alive, [is_process_alive(P) || K <- Kept, P <- K]),
+    show(order, erlang:crc32(pid_to_list(self()) ++ [pid_to_list(P) || P <- processes(), lists:member(P, hd(Kept))])).
+
+many(0, Kept, Crc) -> {Kept, Crc};
+many(N, Kept, Crc) when N rem 1000 =:= 0 ->
+    P = spawn(fun() -> receive stop -> ok end end),
+    many(N - 1, [P | Kept], erlang:crc32(Crc, pid_to_list(P)));
+many(N, Kept, Crc) ->
+    {P, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, P, normal} -> ok end,
+    many(N - 1, Kept, erlang:crc32(Crc, pid_to_list(P))).
+
+%% Resident KiB before every page of the process table is used, and some time after.
+table_memory() ->
+    many(1000, [], 0),
+    Before = resident(),
+    many(150000, [], 0),
+    timer:sleep(2500),
+    show(memory, {Before, resident()}).
+
+%% Resident KiB while 300 processes hold heaps of 100 KiB, and after every third is gone.
+heap_memory() ->
+    Ps = [spawn(fun() -> L = lists:seq(1, 6000), garbage_collect(), receive stop -> hd(L) end end)
+          || _ <- lists:seq(1, 300)],
+    [{message_queue_len, 0} = process_info(P, message_queue_len) || P <- Ps],
+    timer:sleep(500),
+    Before = resident(),
+    lists:foldl(fun(P, N) -> N rem 3 =:= 0 andalso stop(P), N + 1 end, 0, Ps),
+    timer:sleep(3500),
+    show(memory, {Before, resident()}).
+
+resident() ->
+    {ok, B} = file:read_file("/proc/self/statm"),
+    list_to_integer(lists:nth(2, string:lexemes(binary_to_list(B), " "))) * 4.
 
 lap(0, Kept) -> show(kept, [pid_to_list(P) || P <- Kept]);
 lap(N, Kept) when N rem 50 =:= 0 ->
@@ -233,6 +279,47 @@ fn pid_layout_matches_erl_default_table() {
 #[test]
 fn pids_of_several_table_laps_match_erl() {
     check(&["+P", "1024", "+S", "1"], "pid_layout_laps", "laps");
+}
+
+/// The same with a table large enough to give memory back between the laps.
+#[test]
+fn pids_of_laps_match_erl_when_the_table_gives_memory_back() {
+    let flags = ["+P", "65536", "+S", "1"];
+    check(&flags, "pid_layout_laps_released", "laps_released");
+}
+
+/// The two KiB numbers `function` shows.
+#[cfg(target_os = "linux")]
+fn resident_before_and_after(function: &str) -> (usize, usize) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pid_layout_{function}"));
+    assert!(compile(&dir), "erlc is required for this test");
+    let output = run(&arinsal(), &["+S", "1"], &dir, function);
+    let kib: Vec<usize> = output
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let [before, after] = kib[..] else {
+        panic!("unexpected output {output}")
+    };
+    (before, after)
+}
+
+/// The heaps of processes that ended leave free blocks between those of others; the node gives
+/// their pages back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_node_gives_the_memory_of_free_heap_blocks_back() {
+    let (before, after) = resident_before_and_after("heap_memory");
+    assert!(after + 6 * 1024 < before, "{before} KiB, then {after} KiB");
+}
+
+/// 150,000 processes touch the 8 MiB of slots of the default table and 1.1 MiB of its ring; the
+/// node gives the pages back, the last of them without further processes ending.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_node_gives_the_memory_of_empty_slots_back() {
+    let (before, after) = resident_before_and_after("table_memory");
+    assert!(after < before + 7 * 1024, "{before} KiB, then {after} KiB");
 }
 
 #[test]

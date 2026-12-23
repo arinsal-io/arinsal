@@ -229,3 +229,182 @@ fn ring_words_follow_erts_over_several_laps() {
         );
     }
 }
+
+fn delete(table: &ErtsPTab, data: u64) {
+    table.erts_ptab_delete_element(Term::pid_from_pixdata(table.r.o.data2pixdata(data)));
+}
+
+/// A whole release pass.
+fn release(table: &ErtsPTab) {
+    let mut next = Some(0);
+    while let Some(first) = next {
+        next = table.release_unused(first);
+    }
+}
+
+/// Release passes between inserts and deletes out of order, over several laps of a ring of
+/// eight blocks: blocks turn to their short form and back, and every identifier is the one the
+/// ring of erts hands out.
+#[test]
+fn ring_order_survives_release_passes() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    const SIZE: u64 = 1 << 16;
+    let table = table(SIZE as u32, false);
+    let mut ring: std::collections::VecDeque<u64> = (0..SIZE).collect();
+    let mut live = Vec::new();
+    let mut state = 1_u64;
+    for step in 0..400_000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        if live.is_empty() || (live.len() < 300 && state >> 63 == 0) {
+            let data = new_element(&table).unwrap();
+            assert_eq!(Some(data), ring.pop_front());
+            live.push(data);
+        } else {
+            let data = live.swap_remove((state >> 40) as usize % live.len());
+            delete(&table, data);
+            ring.push_back(data + SIZE);
+        }
+        if step % 9001 == 0 {
+            release(&table);
+            assert_eq!(table.erts_ptab_count(), live.len());
+        }
+    }
+    release(&table);
+    assert_eq!(
+        table.erts_ptab_test_next_id(false, 0),
+        i64::try_from(ring[0]).unwrap()
+    );
+}
+
+/// Tables smaller than a page of slots or a ring block.
+#[test]
+fn release_passes_leave_small_tables_alone() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    for (size, legacy) in [(16, false), (1024, false), (1024, true), (4096, false)] {
+        let table = table(size, legacy);
+        let size = u64::from(size);
+        for data in 0..size {
+            assert_eq!(new_element(&table), Some(data));
+            delete(&table, data);
+            release(&table);
+        }
+        assert_eq!(new_element(&table), Some(size));
+        release(&table);
+        assert_eq!(table.erts_ptab_count(), 1);
+    }
+}
+
+/// A block whose identifiers lie too far apart for the short form keeps its words.
+#[test]
+fn a_block_of_scattered_identifiers_stays_open() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    const SIZE: u64 = 1 << 14;
+    let table = table(SIZE as u32, false);
+    let low: Vec<u64> = (0..SIZE / 2)
+        .map(|_| new_element(&table).unwrap())
+        .collect();
+    table.erts_ptab_test_next_id(true, 1 << 40);
+    let high: Vec<u64> = (0..SIZE / 2)
+        .map(|_| new_element(&table).unwrap())
+        .collect();
+    assert_eq!(new_element(&table), None);
+    let mut expected = Vec::new();
+    for (&low, &high) in low.iter().zip(&high) {
+        for data in [low, high] {
+            delete(&table, data);
+            expected.push(data + SIZE);
+        }
+    }
+    release(&table);
+    let again: Vec<u64> = (0..SIZE).map(|_| new_element(&table).unwrap()).collect();
+    assert_eq!(again, expected);
+}
+
+/// Elements enter and leave on four threads while another runs release passes: no slot and no
+/// identifier is lost.
+#[test]
+fn release_passes_run_beside_inserts_and_deletes() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let table = &table(1 << 16, false);
+    let done = &std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(move || {
+                let mut live = std::collections::VecDeque::new();
+                for n in 0..200_000_u64 {
+                    let data = new_element(table).unwrap();
+                    let slot = table.erts_ptab_pix2intptr(table.r.o.data2pix(data));
+                    live.push_back((data, slot, slot.load(Ordering::Relaxed)));
+                    if live.len() > (n % 97) as usize {
+                        let (data, slot, element) = live.pop_front().unwrap();
+                        assert_eq!(slot.load(Ordering::Relaxed), element);
+                        delete(table, data);
+                    }
+                }
+                for (data, ..) in live {
+                    delete(table, data);
+                }
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        while done.load(Ordering::Relaxed) < 4 {
+            release(table);
+        }
+    });
+    assert_eq!(table.erts_ptab_count(), 0);
+    let mut seen = vec![false; 1 << 16];
+    for _ in 0..1 << 16 {
+        let data = new_element(table).unwrap();
+        assert!(!std::mem::replace(
+            &mut seen[table.r.o.data2pix(data) as usize],
+            true
+        ));
+    }
+    assert_eq!(new_element(table), None);
+}
+
+/// docs/runtime/resident-memory.md: a table whose every slot was used once takes memory for the
+/// elements it holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn slots_used_once_give_their_memory_back() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let lap = || {
+        let before = resident();
+        let (process, port) = (table(1 << 20, false), table(1 << 20, true));
+        let kept: Vec<u64> = (0..500).map(|_| new_element(&process).unwrap()).collect();
+        // One element for all the slots: they are deleted before the next is entered.
+        for _ in 0..(1 << 20) + 1000 {
+            for table in [&process, &port] {
+                let element = Box::new(ErtsPTabElementCommon::new());
+                let element = Box::leak(element) as *mut ErtsPTabElementCommon;
+                let mut entered = 0;
+                let init = |data| {
+                    entered = data;
+                    let id = Term::pid_from_pixdata(table.r.o.data2pixdata(data));
+                    // SAFETY: the element is still unpublished.
+                    unsafe { ErtsPTabElementCommon::init_id(element, id.tagged_word()) };
+                };
+                // SAFETY: the element is ours until it is deleted below.
+                assert!(unsafe { table.erts_ptab_new_element(element, init) });
+                delete(table, entered);
+                // SAFETY: the table no longer refers to the element, and no one else saw it.
+                drop(unsafe { Box::from_raw(element) });
+            }
+        }
+        let used = resident().saturating_sub(before);
+        release(&process);
+        release(&port);
+        for data in &kept {
+            let slot = process.erts_ptab_pix2intptr(process.r.o.data2pix(*data));
+            assert!(!slot.load(Ordering::Relaxed).is_null());
+        }
+        (used, resident().saturating_sub(before))
+    };
+    lap();
+    let (used, left) = lap();
+    assert!(used > 20 << 20, "{used}");
+    assert!(left < 4 << 20, "{left} of {used}");
+}

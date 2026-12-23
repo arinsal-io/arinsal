@@ -598,6 +598,35 @@ pub(crate) fn erts_ptab_delete_element(pid: Pid) {
     erts_proc().erts_ptab_delete_element(pid.id);
 }
 
+/// Milliseconds from the return of an identifier that calls for a release pass to its start, and
+/// between two steps of the pass.
+pub(crate) const RELEASE_UNUSED_DELAY: u64 = 1000;
+pub(crate) const RELEASE_UNUSED_STEP: u64 = 1;
+
+/// Start a release pass of `erts_proc` when the return of `id` calls for one.
+// Beyond erts (docs/runtime/resident-memory.md).
+#[inline]
+pub(crate) fn schedule_release_unused_processes(id: arinsal_term::Term) {
+    if erts_proc().release_due(id) {
+        super::timer::erts_start_timer_callback(
+            RELEASE_UNUSED_DELAY,
+            release_unused_processes,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// The step of a release pass at table index `first`, on a scheduler.
+fn release_unused_processes(first: *mut std::ffi::c_void) {
+    if let Some(next) = erts_proc().release_unused(first.addr() as u32) {
+        super::timer::erts_start_timer_callback(
+            RELEASE_UNUSED_STEP,
+            release_unused_processes,
+            std::ptr::without_provenance_mut(next as usize),
+        );
+    }
+}
+
 impl Scheduler {
     #[cfg(test)]
     /// Spawn a normal-priority process with no code to run yet.

@@ -987,6 +987,19 @@ impl ThreadSpecificAllocators {
         erts_alcu_fix_alloc_shrink(&mut state, flgs)
     }
 
+    /// One look at the free blocks of the calling thread's instance (allocator index `ix`), run
+    /// from the owner's aux work; returns whether another one is to follow.
+    // Beyond erts (docs/runtime/resident-memory.md).
+    pub fn give_back_free_pages_at(&self, ix: usize) -> bool {
+        Self::give_back_free_pages(self.allctr(self.instance_for(ix)))
+    }
+
+    /// [`AllctrState::give_back_free_pages`] of the instance at `owner`, on the thread it
+    /// belongs to.
+    pub(crate) fn give_back_free_pages(owner: usize) -> bool {
+        !crate::raw::allctr_thread_safe(owner) && lock_allctr(owner).give_back_free_pages()
+    }
+
     /// Blocks of fixed-size type `fix_ix` in use and allocated (in use or on the free list) on
     /// `instance` (`erts_alloc_fix_info` `used` and `allocated`), read racily on a scheduler
     /// instance as erts reads it.

@@ -293,6 +293,19 @@ pub(crate) fn erts_mem_discard(ptr: usize, size: usize, advice: libc::c_int) {
     unsafe { libc::madvise(ptr as *mut libc::c_void, size, advice) };
 }
 
+/// Gives the pages `[ptr, ptr + size)` back at once: they read as zero, or as before when the
+/// system keeps them (macOS until memory runs short; locked pages).
+// Beyond erts, whose `erts_mem_discard` frees the pages when memory runs short
+// (docs/runtime/resident-memory.md).
+pub(crate) fn discard_pages(ptr: usize, size: usize) {
+    let advice = if cfg!(target_os = "linux") {
+        libc::MADV_DONTNEED
+    } else {
+        libc::MADV_FREE
+    };
+    erts_mem_discard(ptr, size, advice);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
