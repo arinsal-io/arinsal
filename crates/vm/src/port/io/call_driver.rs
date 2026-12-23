@@ -102,6 +102,23 @@ impl Port {
         self.add_bytes_out(size);
     }
 
+    /// Beyond erts (docs/runtime/inet-send.md): [`Self::outputv`] of a packet of `prim_inet:send`
+    /// to `tcp_inet`, without the header that names the caller and with the answer as the result:
+    /// `ok` or the reason of the error. `header`: the size of the header, which the counters
+    /// include.
+    #[inline(always)]
+    pub(crate) fn inet_send(&self, ev: &mut ErlIOVec, caller: Pid, header: usize) -> Term {
+        let size = header + ev.size;
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
+        self.set_caller(caller.into());
+        crate::inet_drv::tcp_inet_send(*self, caller, ev);
+        let answer = self.caller();
+        debug_assert!(answer.as_atom().is_some(), "tcp_inet answers in the call");
+        self.clear_caller();
+        self.add_bytes_out(size);
+        answer
+    }
+
     /// `(*prt->drv_ptr->outputv)(prt->drv_data, ev)`.
     pub(crate) fn call_outputv(&self, ev: &mut ErlIOVec) {
         if let Some(outputv) = self.f_driver().outputv {

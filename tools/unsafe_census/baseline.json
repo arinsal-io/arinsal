@@ -19,7 +19,7 @@
     "etf": 0,
     "external": 44,
     "float": 33,
-    "maps": 207,
+    "maps": 209,
     "nif": 353,
     "nif-buffer": 29,
     "nif-file": 57,
@@ -37,7 +37,7 @@
     "thr_progress": 144,
     "tier2": 0,
     "tier2_rt": 0,
-    "vm": 2278,
+    "vm": 2280,
     "x64": 7,
     "zlib-sys": 3
   }

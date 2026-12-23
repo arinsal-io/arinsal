@@ -208,6 +208,7 @@ pub(super) fn insert_session(
         next_to_free: AtomicPtr::new(std::ptr::null_mut()),
         to_insert: AtomicPtr::new(std::ptr::null_mut()),
     }));
+    super::ERTS_ACTIVE_BP_INDEX.fetch_add(super::ONE_BREAKPOINT, Ordering::Relaxed);
     let code_info = info(ci);
     let old = code_info.gen_bp.load(Ordering::Acquire) as *mut GenericBp;
     // SAFETY: `g` was just allocated, and `old` is a live chain head (see `deref`).
@@ -296,6 +297,7 @@ pub(super) fn consolidate(ci: usize, mi: Option<&ModuleInstance>, local: bool) {
             let free = BREAKPOINT_FREE_LIST.load(Ordering::Relaxed);
             g.next_to_free.store(free, Ordering::Relaxed);
             BREAKPOINT_FREE_LIST.store(std::ptr::from_ref(g).cast_mut(), Ordering::Relaxed);
+            super::ERTS_ACTIVE_BP_INDEX.fetch_sub(super::ONE_BREAKPOINT, Ordering::Relaxed);
         } else {
             prev = Some(g);
         }

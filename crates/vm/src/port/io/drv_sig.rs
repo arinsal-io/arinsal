@@ -27,7 +27,7 @@ pub(crate) use control::control;
 pub(in crate::port) use control::{call, info};
 pub(in crate::port) use exit::{bad_port_signal, unlink, unlink_ack};
 pub(crate) use exit::{connect, demonitor, exit, exit_for_process_termination, link, monitor};
-pub(crate) use output::{output, output_async};
+pub(crate) use output::{inet_send, output, output_async};
 
 // Port of erts/emulator/beam/erl_port.h:362-381 (ERTS_PORT_REDS_*), OTP-29.1.1.
 const CONTEXT_REDS: i32 = 4000;

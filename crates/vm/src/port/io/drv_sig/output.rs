@@ -350,3 +350,74 @@ pub(crate) fn output(
     );
     finish_scheduled_output(drv, flags.force, ns_pthp, reference)
 }
+
+/// Beyond erts (docs/runtime/inet-send.md): the reductions of `prim_inet:send/3` from its first
+/// call to its return when the port is free and answers at once: the port operations of
+/// `monitor/2`, `port_command/3` and `demonitor/2`, and eight for the calls and returns between.
+const REDS_INET_SEND: i32 = REDS_MONITOR + REDS_CMD_OUTPUTV + REDS_DEMONITOR + 8;
+
+/// The size of the header `send/3` puts in front of the data: a 16-bit length and the caller's
+/// reference in the external format.
+const INET_SEND_HEADER: usize = 2 + crate::natives::external::LOCAL_REF_ETF_LEN;
+
+/// Beyond erts (docs/runtime/inet-send.md): `prim_inet:send(Port, Data, [])` as one operation: the
+/// port signal of `port_command/3`, whose driver callback answers the caller directly. The
+/// monitor, the reference in front of the data and the reply message, which only serve to wait
+/// for that answer, are left out.
+///
+/// `None` when somebody could see that, when the port cannot take the command now, or when its
+/// answer would come later: nothing has happened, and the Erlang code does the send.
+///
+/// `NON_VALUE` is a trap that returns the answer once the caller has handled its signals.
+#[inline(always)]
+pub(crate) fn inet_send(p: &mut crate::CP<'_>, port: Term, data: Term) -> Option<Term> {
+    let signals = crate::psflg::SIG_Q | crate::psflg::NMSG_SIG_IN_Q;
+    // A trace, a counter, a sequential trace, `last_calls` or a limit on the message queue
+    // reports the calls or the messages; a signal that waits is handled in the calls.
+    if p.process().erts_trace_flags() != 0
+        || crate::trace_bp::any_breakpoint()
+        || crate::seq_trace::has_token(p.process())
+        || crate::trace::saves_calls(p.process().psd())
+        || p.heap_mut().abi.sig_qs.flags & crate::receive::FS_MON_MSGQ_LEN_HIGH != 0
+        || p.process().proc_state().read_nob().intersects(signals)
+    {
+        std::hint::cold_path();
+        return None;
+    }
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    let handle = port
+        .is_port()
+        .then(|| crate::port::port_tab_lookup_in_interval(port))
+        .flatten()?;
+    if !std::ptr::eq(
+        handle.driver().entry(),
+        &crate::inet_drv::TCP_INET_DRIVER_ENTRY,
+    ) {
+        return None;
+    }
+    let mut small = SmallWriteVec::new();
+    let mut buf = OutputvBuf::build(data, &mut small, true)?;
+    let imm = handle.try_unseen_call(p, crate::inet_drv::tcp_inet_answers_at_once, "command")?;
+    let caller = p.process().self_pid().expect("a port caller has a pid");
+    let answer = handle.inet_send(buf.ev_mut(), caller, INET_SEND_HEADER);
+    imm.finalize(Some(p));
+    drop(buf);
+    crate::natives::bif::bump_reds(p, REDS_INET_SEND);
+    // The reference of the monitor: later ones have the same numbers as with it.
+    crate::unique::erts_make_ref_in_array(&mut [0; 3]);
+    let result = if answer == Term::atom(atoms::OK) {
+        answer
+    } else {
+        std::hint::cold_path();
+        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+        arinsal_term::TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::ERROR), answer)
+    };
+    // As after `port_command/3`: an exit signal the port sent before its answer comes first.
+    if p.process().proc_state().read_acqb().intersects(signals) {
+        std::hint::cold_path();
+        return Some(crate::natives::bif::handle_signals_from_return(
+            p, port, result,
+        ));
+    }
+    Some(result)
+}

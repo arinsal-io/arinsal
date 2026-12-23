@@ -1,0 +1,137 @@
+send/3
+label u1
+is_port f0 x0
+is_list f0 x2
+allocate u4 u3
+move x2 y1
+move x1 y2
+move x0 y3
+recv_marker_reserve y0
+move x0 x1
+move aport x0
+call_ext u2 uerlang:monitor/2
+recv_marker_bind y0 x0
+move x0 y0
+move q[local] x1
+call_ext u2 uerlang:term_to_binary/2
+gc_bif1 p0 u1 uerlang:byte_size/1 x0 x1
+gc_bif2 p0 u2 uerlang:band/2 x1 i65535 x2
+is_eq_exact f2 x2 x1
+bs_create_bin p0 u4 u2 u8 x0 u12 ainteger u1 u1 n0 x1 i16 abinary u2 u8 n0 x0 aall
+put_list y2 n0 x1
+put_list x0 x1 x1
+move y0 x3
+move y1 x2
+move y3 x0
+call_last u4 f4 u4
+label u2
+recv_marker_clear y0
+badmatch x2
+send/4
+label u4
+allocate u5 u4
+move x3 y0
+move x2 y1
+move x1 y2
+move x0 y3
+try y4 f20
+call_ext u3 uerlang:port_command/3
+try_end y4
+select_val x0 f19 u4 afalse f18 atrue f5
+label u5
+recv_marker_use y0
+label u6
+loop_rec f17 x0
+is_tuple f16 x0
+select_tuple_arity x0 f16 u6 u3 f9 u4 f8 u5 f7
+label u7
+get_tuple_element x0 u0 x1
+get_tuple_element x0 u1 x0
+is_eq_exact f16 x1 a'DOWN'
+is_eq_exact f16 x0 y0
+jump f12
+label u8
+get_tuple_element x0 u0 x1
+get_tuple_element x0 u1 x2
+get_tuple_element x0 u3 x3
+is_eq_exact f16 x1 ainet_reply
+is_eq_exact f16 x2 y3
+is_eq_exact f16 x3 y0
+move x0 y4
+remove_message
+move q[flush] x1
+move y0 y3
+trim u3 u2
+move y0 x0
+call_ext u2 uerlang:demonitor/2
+recv_marker_clear y0
+get_tuple_element y1 u2 x0
+deallocate u2
+return
+label u9
+get_tuple_element x0 u0 x1
+get_tuple_element x0 u1 x2
+get_tuple_element x0 u2 x0
+is_eq_exact f16 x1 ainet_reply
+is_eq_exact f16 x2 y3
+is_eq_exact f16 x0 y0
+remove_message
+recv_marker_use y0
+label u10
+loop_rec f15 x0
+is_tuple f14 x0
+select_tuple_arity x0 f14 u4 u4 f13 u5 f11
+label u11
+get_tuple_element x0 u0 x1
+get_tuple_element x0 u1 x0
+is_eq_exact f14 x1 a'DOWN'
+is_eq_exact f14 x0 y0
+label u12
+recv_marker_clear y0
+remove_message
+move q{error,closed} x0
+deallocate u5
+return
+label u13
+get_tuple_element x0 u0 x1
+get_tuple_element x0 u1 x2
+get_tuple_element x0 u2 x3
+get_tuple_element x0 u3 x0
+is_eq_exact f14 x1 ainet_reply
+is_eq_exact f14 x3 aok
+is_eq_exact f14 x2 y3
+is_eq_exact f14 x0 y0
+remove_message
+move y0 x3
+move y1 x2
+move y2 x1
+move y3 x0
+call_last u4 f4 u5
+label u14
+loop_rec_end f10
+label u15
+wait f10
+label u16
+loop_rec_end f6
+label u17
+wait f6
+label u18
+recv_marker_clear y0
+move q{error,busy} x0
+deallocate u5
+return
+label u19
+recv_marker_clear y0
+try_case_end x0
+label u20
+try_case y4
+is_eq_exact f21 x0 aerror
+move q[flush] x1
+move y0 x0
+trim u5 u0
+call_ext u2 uerlang:demonitor/2
+move q{error,einval} x0
+deallocate u0
+return
+label u21
+raise x2 x1

@@ -4,7 +4,7 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "binary_search_differential";
 const SOURCE: &str = r#"
 -module(binary_search_differential).
--export([results/0, badargs/0, large/0, needles/0, needles_across_traps/0]).
+-export([results/0, badargs/0, large/0, needles/0, needles_across_traps/0, tries/0]).
 
 results() ->
     Subject = <<"ababababx">>,
@@ -66,6 +66,21 @@ needles() ->
      end || Length <- [0, 1, 2, 7, 8, 9, 10, 31, 32, 33, 34, 39, 40, 41, 63, 64, 65, 66, 95, 100, 257],
             Letters <- [1, 2, 3, 20]].
 
+%% Sets of patterns over few letters: common prefixes, patterns inside other patterns and at
+%% their ends (failure functions of every depth), and duplicates.
+tries() ->
+    [begin
+         Seed = Count * 1009 + Max * 101 + Letters * 11 + Round,
+         Patterns = [letters(1 + (Seed * I) rem Max, Letters, Seed + I * 7919)
+                     || I <- lists:seq(1, Count)],
+         Subject = letters(200, Letters, Seed),
+         Compiled = binary:compile_pattern(Patterns),
+         {Patterns, binary:match(Subject, Compiled), binary:match(Subject, Patterns, [{scope, {50, 150}}]),
+          binary:matches(Subject, Compiled),
+          erlang:phash2({binary:split(Subject, Patterns, [global]),
+                         binary:replace(Subject, Compiled, <<"<>">>, [global])})}
+     end || Count <- [2, 3, 5, 12], Max <- [1, 2, 4, 9], Letters <- [1, 2, 3, 20], Round <- [1, 2, 3]].
+
 needles_across_traps() ->
     [begin
          Subject = letters(300000, Letters, Size),
@@ -99,7 +114,7 @@ fn binary_search_results_and_error_info_match_otp() {
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
 
-    for function in ["results", "badargs", "needles"] {
+    for function in ["results", "badargs", "needles", "tries"] {
         let expected = reference.call(MODULE, function, &[]);
         let actual = vm
             .eval_scheduled(MODULE, function, &[], 1)

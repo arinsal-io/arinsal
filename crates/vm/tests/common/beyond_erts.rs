@@ -1,13 +1,13 @@
 //! The loader instructions and transformation rules Arinsal adds to erts' `tab/<arch>/ops.tab`:
-//! the in-place map updates and the map token (`docs/runtime/maps-in-place-update.md`). The
-//! tests that compare the loader with erts (the tables and programs `beam_makeops` generates,
-//! the instructions a module loads into) remove exactly these and compare everything else
-//! exactly.
+//! the in-place map updates and the map token (`docs/runtime/maps-in-place-update.md`), and the
+//! send of `prim_inet` (`docs/runtime/inet-send.md`). The tests that compare the loader with erts
+//! (the tables and programs `beam_makeops` generates, the instructions a module loads into)
+//! remove exactly these and compare everything else exactly.
 
 use std::collections::BTreeMap;
 
 /// The generic instructions `ops.tab` declares beyond erts.
-pub(crate) const GENERIC: [&str; 20] = [
+pub(crate) const GENERIC: [&str; 21] = [
     "call_maps_put_linear",
     "call_maps_put_owned",
     "call_maps_update_linear",
@@ -18,6 +18,7 @@ pub(crate) const GENERIC: [&str; 20] = [
     "i_call_fun2_linear",
     "i_call_fun_entry",
     "i_call_fun_linear",
+    "i_inet_send",
     "i_put_map_assoc_linear",
     "i_put_map_assoc_owned",
     "i_put_map_exact_linear",
@@ -34,9 +35,8 @@ pub(crate) const GENERIC: [&str; 20] = [
 type Specific = (&'static str, &'static str);
 
 /// The specific instructions beyond erts, each with the stock instruction that erts loads in
-/// its place; `None` for an instruction the loader's linearity analysis inserts, where erts
-/// loads nothing.
-pub(crate) const SPECIFIC: [(&str, &str, Option<Specific>); 16] = [
+/// its place; `None` for an instruction the loader inserts where erts loads nothing.
+pub(crate) const SPECIFIC: [(&str, &str, Option<Specific>); 17] = [
     (
         "call_maps_put_linear",
         "tFe",
@@ -60,6 +60,7 @@ pub(crate) const SPECIFIC: [(&str, &str, Option<Specific>); 16] = [
     ("i_call_fun2_linear", "FtSt", Some(("i_call_fun2", "FtS"))),
     ("i_call_fun_entry", "ttt", Some(("i_call_fun", "t"))),
     ("i_call_fun_linear", "tt", Some(("i_call_fun", "t"))),
+    ("i_inet_send", "", None),
     (
         "put_map_assoc_linear",
         "sdttFI",

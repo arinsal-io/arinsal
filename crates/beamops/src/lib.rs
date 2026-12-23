@@ -24,6 +24,7 @@ pub use beam_op::{
 #[doc(hidden)]
 pub mod erts_tables;
 pub use erts_tables::beam_opcodes;
+mod inet_send;
 mod load_code;
 mod loader_state;
 mod map_ownership;

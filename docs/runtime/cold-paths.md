@@ -53,3 +53,35 @@ User-space cycles per call, Ryzen 7 9700X (Zen 5), one core, medians of five rot
 | `binary:decode_unsigned/1`, 7 bytes | 24.6 | 30.3 | 28.4 |
 
 What the profile is for stays. Per transaction of the TCP proxy with one scheduler, the build with the whole profile took 11,993 cycles, a copy of it 12,095, and the build without the unused records, which also has a few faster library functions, 11,790. With four schedulers it took 19,047, the two copies 18,857 and 19,029. Compiling four modules of the standard library took 1 % more instructions than before, 1.6 % fewer than OTP.
+
+## Where the functions without a record lie
+
+A function without a record is no longer marked as cold, so the linker does not move it behind the others. It does not spread the busy code over more memory either. The linker first places the functions that call each other in the profile, in the order of these calls, and everything else after them. In a load test of a PostgreSQL connection pooler, 99 % of the time in the runtime falls on functions that start on 137 pages of 4 KB with the whole profile and on 131 without the unused records. The TCP proxy was sampled in the packaged builds before and after the change: 77 and 76 pages, and in both 89 % of the time falls on the first 0.6 MB of the code.
+
+Two builds that differ only in the profile rule, made from one training run, are level:
+
+| | Whole profile | Without the unused records | The second one, linked in another order |
+|---|---:|---:|---:|
+| proxy, 4 schedulers, transactions per second | 480,600 | 480,800 | 480,900 / 476,200 |
+| user cycles per transaction | 18,230 | 18,220 | 18,260 / 18,380 |
+| compiling four modules, cycles | 18.67 G | 18.78 G | 18.86 G / 18.93 G |
+
+## Differences between two builds of the same source
+
+The counts of two training runs are never quite the same, so functions change a little in size and those behind them move in steps of 16 bytes. For a short loop it matters whether it crosses a border of 64 bytes, the unit in which the processor fetches instructions. The same machine code, linked four times with one function moved, takes per call
+
+| Start of the function in its 64 bytes | 0 | 16 | 32 | 48 |
+|---|---:|---:|---:|---:|
+| `lists:subtract/2`, 100 and 10 elements | 1,884 | 1,994 | 1,956 | 2,126 |
+| `maps:from_list/1`, 8 keys | 146 | 143 | 154 | 145 |
+
+A difference of up to 13 % in one function between two builds therefore says nothing about a change, as long as the instructions are the same. No position is best for all loops, so aligning every function does not help.
+
+One loop was sensitive enough to be changed. Loading a module looks for processes that still run old code, and for that passes over all slots of the process table, by default more than a million and nearly all of them empty. A turn of the loop used to test eight slots, one cache line; it now tests 32. Per load of a module with 40 functions, the same build linked four times:
+
+| Start of the scan in its 64 bytes | 0 | 16 | 32 | 48 | OTP 29.1.1 |
+|---|---:|---:|---:|---:|---:|
+| 8 slots per turn, thousand cycles | 1,814 | 1,809 | 1,531 | 1,529 | 5,159 |
+| 32 slots per turn | 1,542 | 1,559 | 1,534 | 1,536 | |
+
+Tests: `crates/vm/tests/bifs/processes_next_differential.rs` walks a table with gaps in batches of 1 to 4,000 processes.

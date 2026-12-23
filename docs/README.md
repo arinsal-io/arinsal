@@ -33,6 +33,7 @@ Reference documentation for Arinsal, for users and contributors.
   - [The input event of an idle port](runtime/port-input-slot.md)
   - [Immediate port calls](runtime/immediate-port-calls.md)
   - [The hash of a local external term](runtime/local-external-hash.md)
+  - [The hash of a table key](runtime/table-key-hash.md)
   - [Calls to a module and function known at run time](runtime/dynamic-apply.md)
   - [Thread-specific pointers](runtime/thread-local-words.md)
   - [Mutexes](runtime/mutexes.md)

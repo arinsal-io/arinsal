@@ -7,7 +7,8 @@ use arinsal_alloc::typed::{
 };
 use std::ptr::NonNull;
 
-/// Visit the occupied `erts_proc` slots under a single thread-progress delay.
+/// Visit at most `max` occupied `erts_proc` slots, at least one, under a single thread-progress
+/// delay. Returns the slot after the last one inspected.
 // Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next), OTP-29.1.1.
 #[inline(never)]
 pub(crate) fn proc_tab_with_slot_range_inner(
@@ -25,36 +26,41 @@ pub(crate) fn proc_tab_with_slot_range_inner(
     let tab = ptab.r.o.tab();
     let limit = limit.min(ptab.r.o.max());
     let max = max.unwrap_or(usize::MAX);
+    debug_assert!(max > 0);
     let first = first.min(limit);
-    let mut slots = &tab[first as usize..limit as usize];
+    let slots = &tab[first as usize..limit as usize];
     let mut visited = 0;
-    while visited < max {
-        // Most slots are empty: a cache line of them is passed with one branch. An empty slot
-        // has nothing to acquire.
-        if let Some((line, rest)) = slots.split_first_chunk::<8>() {
-            let any = line
-                .iter()
-                .fold(0, |any, slot| any | slot.load(Ordering::Relaxed).addr());
-            if any == 0 {
-                slots = rest;
+    let mut pix = limit;
+    // Most slots are empty: four cache lines of them are passed with one branch. A turn for one
+    // line would be so short that its speed depended on where the linker puts it. An empty slot
+    // has nothing to acquire.
+    'scan: for (at, block) in slots.chunks(4 * 8).enumerate() {
+        if let Some(block) = block.as_array::<32>() {
+            let line = |at: usize| {
+                block[8 * at..8 * at + 8]
+                    .iter()
+                    .fold(0, |any, slot| any | slot.load(Ordering::Relaxed).addr())
+            };
+            if line(0) | line(1) | line(2) | line(3) == 0 {
                 continue;
             }
         }
-        let Some((slot, rest)) = slots.split_first() else {
-            break;
-        };
-        slots = rest;
-        let raw = slot.load(Ordering::Acquire);
-        // `el != invalid_element` of ptab_list_bif_engine / erts_ptab_processes_next.
-        if !raw.is_null() && raw != invalid {
-            let _lookup = LookupScope::enter();
-            // SAFETY: the table holds the element reference through the delay, or
-            // until the caller releases the write lock for a ptab list scan.
-            unsafe { crate::ProcRef::with_borrowed(raw.cast(), &mut *f) };
-            visited += 1;
+        for (slot, i) in block.iter().zip(0..) {
+            let raw = slot.load(Ordering::Acquire);
+            // `el != invalid_element` of ptab_list_bif_engine / erts_ptab_processes_next.
+            if !raw.is_null() && raw != invalid {
+                let _lookup = LookupScope::enter();
+                // SAFETY: the table holds the element reference through the delay, or
+                // until the caller releases the write lock for a ptab list scan.
+                unsafe { crate::ProcRef::with_borrowed(raw.cast(), &mut *f) };
+                visited += 1;
+                if visited == max {
+                    pix = first + 32 * at as u32 + i + 1;
+                    break 'scan;
+                }
+            }
         }
     }
-    let pix = limit - slots.len() as u32;
     drop(delay);
     pix
 }

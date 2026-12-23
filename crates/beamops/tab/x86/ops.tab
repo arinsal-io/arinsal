@@ -593,6 +593,13 @@ call_maps_update_linear t F e
 clear_uniq_map
 
 #
+# Beyond erts (docs/runtime/inet-send.md): the loader puts `i_inet_send` in front of the body of
+# the release's prim_inet:send/3. It sends and returns, or changes nothing and goes on to the body.
+#
+
+i_inet_send
+
+#
 # The load_nif/2 BIF is an instruction.
 #
 

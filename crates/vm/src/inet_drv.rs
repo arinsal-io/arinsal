@@ -572,6 +572,14 @@ fn tcp_inet_commandv(
         handle.driver_failure_posix(libc::EINVAL);
         return;
     }
+    tcp_inet_command_ev(handle, inner, ev);
+}
+
+/// The packet of `tcp_inet_commandv`, once `init_caller_iov` has taken the caller tag off it:
+/// send and reply. Also the body of [`tcp_inet_send`].
+// Port of erts/emulator/drivers/common/inet_drv.c:12670-12700 (tcp_inet_commandv), OTP-29.1.1.
+#[inline(always)]
+fn tcp_inet_command_ev(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) {
     if !is_connected(&inner.inet) {
         if inner.tcp_add_flags & TCP_ADDF_DELAYED_CLOSE_SEND != 0 {
             inner.tcp_add_flags &= !TCP_ADDF_DELAYED_CLOSE_SEND;
@@ -590,6 +598,27 @@ fn tcp_inet_commandv(
     } else if tcp_sendv(handle, inner, ev) == 0 {
         inet_reply_ok(handle, &mut inner.inet);
     }
+}
+
+/// Beyond erts (docs/runtime/inet-send.md): whether a packet given to the driver now is
+/// answered before the driver returns. It is unless data is queued or a sendfile runs: then the
+/// packet goes behind them, and at the high watermark its answer waits until they are written.
+// The conditions of tcp_sendv in erts/emulator/drivers/common/inet_drv.c:13762, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn tcp_inet_answers_at_once(handle: Port) -> bool {
+    let inner = sock_of(handle.data());
+    inner.tcp_add_flags & TCP_ADDF_SENDFILE == 0 && handle.driver_sizeq() == 0
+}
+
+/// Beyond erts (docs/runtime/inet-send.md): `tcp_inet_commandv` for a caller that waits for the
+/// answer in the call, after [`tcp_inet_answers_at_once`]. `inet_reply_finish` leaves the answer
+/// in `prt->caller`.
+#[inline(always)]
+pub(crate) fn tcp_inet_send(handle: Port, caller: Pid, ev: &mut ErlIOVec) {
+    let inner = sock_of(handle.data());
+    inner.inet.caller = caller.into();
+    inner.inet.caller_ref = CallerRef::InCall;
+    tcp_inet_command_ev(handle, inner, ev);
 }
 
 /// `if (desc->busy_on_send) { cancel_multi_timer(desc, port, &tcp_inet_send_timeout);
@@ -2768,6 +2797,8 @@ enum CallerRef {
         tag_buf: *mut u8,
     },
     Local([u32; 3]),
+    /// Beyond erts: the caller is in [`tcp_inet_send`] and takes the answer from there.
+    InCall,
 }
 
 impl CallerRef {
@@ -3021,6 +3052,12 @@ fn demonitor_op(port: Port, op: &InetAsyncOp) {
 // Port of erts/emulator/drivers/common/inet_drv.c:2618 (inet_reply_finish), OTP-29.1.1.
 fn inet_reply_finish(port: Port, desc: &mut InetDescriptor, atom: Term, error: bool) -> i32 {
     let result = Pid::from_term(desc.caller).map_or(0, |caller| {
+        if let CallerRef::InCall = desc.caller_ref {
+            // `ok` or the reason of the error, which is never `ok`.
+            debug_assert_eq!(error, atom != Term::atom(arinsal_term::atoms::OK));
+            port.set_caller(atom);
+            return 1;
+        }
         send_inet_reply(port, desc.dport, caller, &desc.caller_ref, atom, error)
     });
     desc.caller = AM_UNDEFINED;

@@ -52,41 +52,115 @@ pub fn internal_salted_hash(term: Term, salt: u64) -> u64 {
     }
 }
 
+// IHASH_MIX_ALPHA and IHASH_MIX_BETA over the state in the caller's locals.
+macro_rules! ihash_mix_alpha {
+    ($alpha:ident, $beta:ident, $ticks:ident, $value:expr) => {{
+        let value: u64 = $value;
+        $alpha ^= value.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        $alpha = $alpha
+            .rotate_left(27)
+            .wrapping_add($beta)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+        $ticks += 1;
+    }};
+}
+
+macro_rules! ihash_mix_beta {
+    ($alpha:ident, $beta:ident, $ticks:ident, $value:expr) => {{
+        let value: u64 = $value;
+        $beta ^= value.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        $beta = $beta
+            .rotate_left(31)
+            .wrapping_add($alpha)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+        $ticks += 1;
+    }};
+}
+
+/// `IHASH_FINAL_MIX` of the state.
+#[inline(always)]
+fn finish(mut alpha: u64, mut beta: u64, ticks: u64) -> u64 {
+    alpha ^= ticks;
+    beta ^= ticks;
+    alpha = alpha.wrapping_add(beta);
+    beta = beta.wrapping_add(alpha);
+    alpha = mix64(alpha);
+    beta = mix64(beta);
+    alpha = alpha.wrapping_add(beta);
+    beta = beta.wrapping_add(alpha);
+    alpha ^ beta
+}
+
+/// Up to eight bytes as a little-endian number, combined in registers as the `switch` over the
+/// tail in erts does. A copy to a zeroed word would be read back before its bytes have left
+/// the store buffer.
+#[inline(always)]
+fn tail_word(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if let (Some(first), Some(last)) = (bytes.first_chunk(), bytes.last_chunk()) {
+        let high = u64::from(u32::from_le_bytes(*last));
+        u64::from(u32::from_le_bytes(*first)) | high << (8 * (len - 4))
+    } else if let [first, .., last] = *bytes {
+        u64::from(first)
+            | u64::from(bytes[len / 2]) << (8 * (len / 2))
+            | u64::from(last) << (8 * (len - 1))
+    } else {
+        bytes.first().map_or(0, |&byte| u64::from(byte))
+    }
+}
+
+/// The hash of a compound term. A tuple of immediates, the usual key of a table, is hashed
+/// here in registers; the first compound element hands the state over to the walk with a stack.
 // Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
-fn make_internal_hash(mut term: Term, salt: u64) -> u64 {
+fn make_internal_hash(term: Term, salt: u64) -> u64 {
+    let (mut hash_alpha, mut hash_beta, mut hash_ticks) = (salt, salt, 0);
+    if term.bits() & 3 != 2 {
+        return walk(hash_alpha, hash_beta, hash_ticks, term, None);
+    }
+    let header = Header::from_bits(raw::boxed_word(term, 0));
+    if header.thing_subtag() != ARITY {
+        return walk(hash_alpha, hash_beta, hash_ticks, term, None);
+    }
+    let tuple = Tuple::from_header(term, header);
+    ihash_mix_alpha!(hash_alpha, hash_beta, hash_ticks, 6);
+    ihash_mix_beta!(hash_alpha, hash_beta, hash_ticks, tuple.arity() as u64);
+    for i in 0..tuple.arity() {
+        let element = tuple.element(i);
+        if element.bits() & 3 != 3 {
+            return walk(hash_alpha, hash_beta, hash_ticks, term, Some((tuple, i)));
+        }
+        ihash_mix_alpha!(hash_alpha, hash_beta, hash_ticks, 1);
+        ihash_mix_beta!(hash_alpha, hash_beta, hash_ticks, element.bits());
+    }
+    finish(hash_alpha, hash_beta, hash_ticks)
+}
+
+/// The walk of `make_internal_hash` over `term`, or over the elements of a tuple from the
+/// given one on, whose header and earlier elements are in the state.
+// Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
+fn walk(
+    mut hash_alpha: u64,
+    mut hash_beta: u64,
+    mut hash_ticks: u64,
+    mut term: Term,
+    elements: Option<(Tuple<'_>, usize)>,
+) -> u64 {
     let mut default = [MaybeUninit::uninit(); 16];
     let mut stack = ErtsEStack::new(&mut default);
-    let mut hash_alpha = salt;
-    let mut hash_beta = salt;
-    let mut hash_ticks = 0u64;
 
-    // IHASH_MIX_ALPHA, IHASH_MIX_BETA and IHASH_PUSH_TERM update the walker's local state.
     macro_rules! mix_alpha {
-        ($value:expr) => {{
-            let value: u64 = $value;
-            hash_alpha ^= value.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
-            hash_alpha = hash_alpha
-                .rotate_left(27)
-                .wrapping_add(hash_beta)
-                .wrapping_mul(5)
-                .wrapping_add(0x52dc_e729);
-            hash_ticks += 1;
-        }};
+        ($value:expr) => {
+            ihash_mix_alpha!(hash_alpha, hash_beta, hash_ticks, $value)
+        };
     }
-
     macro_rules! mix_beta {
-        ($value:expr) => {{
-            let value: u64 = $value;
-            hash_beta ^= value.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
-            hash_beta = hash_beta
-                .rotate_left(31)
-                .wrapping_add(hash_alpha)
-                .wrapping_mul(5)
-                .wrapping_add(0x3849_5ab5);
-            hash_ticks += 1;
-        }};
+        ($value:expr) => {
+            ihash_mix_beta!(hash_alpha, hash_beta, hash_ticks, $value)
+        };
     }
-
+    // IHASH_PUSH_TERM.
     macro_rules! push_term {
         ($value:expr) => {{
             let value: Term = $value;
@@ -98,6 +172,13 @@ fn make_internal_hash(mut term: Term, salt: u64) -> u64 {
                 stack.push(value.bits());
             }
         }};
+    }
+
+    if let Some((tuple, first)) = elements {
+        for i in first..tuple.arity() - 1 {
+            push_term!(tuple.element(i));
+        }
+        term = tuple.element(tuple.arity() - 1);
     }
 
     loop {
@@ -265,17 +346,13 @@ fn make_internal_hash(mut term: Term, salt: u64) -> u64 {
                         let low_size = rest.len().min(8);
                         let (low, high) = rest.split_at(low_size);
                         if !high.is_empty() {
-                            let mut data = [0; 8];
-                            data[..high.len()].copy_from_slice(high);
-                            hash_beta ^= u64::from_le_bytes(data)
+                            hash_beta ^= tail_word(high)
                                 .wrapping_mul(C2)
                                 .rotate_left(33)
                                 .wrapping_mul(C1);
                         }
                         if !low.is_empty() {
-                            let mut data = [0; 8];
-                            data[..low.len()].copy_from_slice(low);
-                            hash_alpha ^= u64::from_le_bytes(data)
+                            hash_alpha ^= tail_word(low)
                                 .wrapping_mul(C1)
                                 .rotate_left(31)
                                 .wrapping_mul(C2);
@@ -343,15 +420,7 @@ fn make_internal_hash(mut term: Term, salt: u64) -> u64 {
         // pop_next: only saved words can carry the CAR or CDR marker.
         if stack.is_empty() {
             drop(stack);
-            hash_alpha ^= hash_ticks;
-            hash_beta ^= hash_ticks;
-            hash_alpha = hash_alpha.wrapping_add(hash_beta);
-            hash_beta = hash_beta.wrapping_add(hash_alpha);
-            hash_alpha = mix64(hash_alpha);
-            hash_beta = mix64(hash_beta);
-            hash_alpha = hash_alpha.wrapping_add(hash_beta);
-            hash_beta = hash_beta.wrapping_add(hash_alpha);
-            return hash_alpha ^ hash_beta;
+            return finish(hash_alpha, hash_beta, hash_ticks);
         }
         term = Term(match stack.pop() {
             IHASH_CAR_MARKER => {

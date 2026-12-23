@@ -18,6 +18,7 @@ mod inet_port_tasks;
 mod inet_recv_binary;
 mod inet_refc_send;
 mod inet_sched_poll;
+mod inet_send;
 mod inet_sendq;
 mod inet_tcp;
 mod inet_udp;

@@ -702,6 +702,8 @@ unsafe extern "C" {
         timeout_value: Term,
         next: arinsal_term::ErtsCodePtr,
     ) -> i32;
+    /// Beyond erts (docs/runtime/inet-send.md): the send of `i_inet_send`.
+    pub safe fn beam_jit_inet_send(c_p: *mut crate::ProcessHeader, reg: *mut Term) -> Term;
     /// `void beam_jit_timeout(Process *c_p)` (beam_jit_common.hpp).
     pub safe fn beam_jit_timeout(c_p: *mut crate::ProcessHeader);
     /// `int erts_proc_sig_receive_helper(Process *c_p, int fcalls, int neg_o_reds,
@@ -738,6 +740,7 @@ const _: crate::common::beam_jit_common_hpp::ErtsMsgqSetSaveNextFn = erts_msgq_s
 const _: crate::common::beam_jit_common_hpp::BeamJitRemoveMessageFn = beam_jit_remove_message;
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitTimeoutFn = beam_jit_wait_timeout;
 const _: crate::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
+const _: crate::common::beam_jit_common_hpp::BeamJitInetSendFn = beam_jit_inet_send;
 const _: crate::common::beam_jit_common_hpp::ErtsProcSigReceiveHelperFn =
     erts_proc_sig_receive_helper;
 const _: crate::common::beam_jit_common_hpp::BeamJitDecodeDistFn = beam_jit_decode_dist;

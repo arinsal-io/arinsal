@@ -22,8 +22,9 @@ use super::beam_asm::{
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::{
-    addr, beam_jit_call_bif, beam_jit_call_nif, beam_jit_load_nif, erts_gc_after_bif_call_lhf,
-    erts_printable_return_address, erts_trapping_length_1, get_on_load_address, ubif2mfa,
+    addr, beam_jit_call_bif, beam_jit_call_nif, beam_jit_inet_send, beam_jit_load_nif,
+    erts_gc_after_bif_call_lhf, erts_printable_return_address, erts_trapping_length_1,
+    get_on_load_address, ubif2mfa,
 };
 use crate::common::beam_asm_h::ErtsCodeInfo;
 use crate::common::beam_asm_h::{BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_ASM_NFUNC_SIZE};
@@ -795,6 +796,37 @@ impl BeamModuleAssembler {
             .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
         let fragment = self.ga_get(GlobalLabels::CallLightBifShared);
         self.asm.fragment_call_abs(fragment)
+    }
+
+    /// Beyond erts (docs/runtime/inet-send.md): `i_inet_send`, in front of the body of
+    /// `prim_inet:send/3`. A result is the function's, a trap continues at `c_p->i`; with neither
+    /// the body does the send, and X0 to X2 are as they were.
+    pub fn emit_i_inet_send(&mut self) {
+        let (body, returned) = (self.asm.new_label(), self.asm.new_label());
+        self.asm.emit_enter_runtime(LIGHT_BIF_UPDATE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
+        self.asm.runtime_call(addr(beam_jit_inet_send as *const ()));
+        self.asm
+            .emit_leave_runtime(LIGHT_BIF_UPDATE.union(Update::CODE_INDEX));
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.jcc(CondCode::NE, returned);
+        self.asm.emit(|e| {
+            e.cmp_mi(
+                process_ref(process::FREASON, 8),
+                arinsal_term::exc::TRAP as i64,
+            )
+        });
+        self.asm.jcc(CondCode::NE, body);
+        self.asm
+            .emit(|e| e.mov_rm(ARG3, process_ref(process::I, 8)));
+        let context_switch = self.ga_get(GlobalLabels::ContextSwitchSimplified);
+        self.asm.pic_jmp(context_switch);
+        self.asm.bind(returned);
+        self.asm.emit_light_bif_result();
+        self.emit_return();
+        self.asm.bind(body);
+        self.reg_cache.invalidate_all();
     }
 
     /// `nif_start` marks the function as a replaceable NIF body in the loader.

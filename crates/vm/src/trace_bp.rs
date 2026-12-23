@@ -377,11 +377,23 @@ pub(crate) struct GenericBpData {
 }
 
 // Port of erts/emulator/beam/beam_bp.c (erts_bp_init, erts_commit_staged_bp), OTP-29.1.1.
+// Beyond erts (docs/runtime/inet-send.md): the index is bit 0, the bits above it count the
+// `GenericBp`s that hang off a function or an export, so that one load answers
+// `any_breakpoint`. Written with code modification permission.
 static ERTS_ACTIVE_BP_INDEX: AtomicU32 = AtomicU32::new(0);
+const ONE_BREAKPOINT: u32 = 2;
 
 /// Breakpoint data readers use this slot until the next code barrier.
 pub(crate) fn erts_active_bp_ix() -> usize {
-    ERTS_ACTIVE_BP_INDEX.load(Ordering::Acquire) as usize
+    (ERTS_ACTIVE_BP_INDEX.load(Ordering::Acquire) % ONE_BREAKPOINT) as usize
+}
+
+/// Whether any function or export has a breakpoint of any kind. It is set before the
+/// breakpoint takes effect: trace_pattern/3 returns after a code barrier, which every
+/// scheduler passes in between.
+#[inline(always)]
+pub(crate) fn any_breakpoint() -> bool {
+    ERTS_ACTIVE_BP_INDEX.load(Ordering::Relaxed) >= ONE_BREAKPOINT
 }
 
 /// The code modification holder writes to the other slot.
@@ -629,7 +641,7 @@ fn consolidate_bp_data_session(src: &GenericBpData, dst: &mut GenericBpData) {
 /// Make the staged breakpoint data active by advancing the node's breakpoint index.
 // Port of erts/emulator/beam/beam_bp.c (erts_commit_staged_bp), OTP-29.1.1.
 pub(crate) fn erts_commit_staged_bp() {
-    ERTS_ACTIVE_BP_INDEX.store(erts_staging_bp_ix() as u32, Ordering::Release);
+    ERTS_ACTIVE_BP_INDEX.fetch_xor(1, Ordering::Release);
 }
 
 /// Copy the active data to the staging slot, unlinking disabled breakpoints.

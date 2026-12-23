@@ -174,6 +174,42 @@ impl BeamModuleAssembler {
         self.code.bind(next);
     }
 
+    /// Beyond erts (docs/runtime/inet-send.md): `i_inet_send`, in front of the body of
+    /// `prim_inet:send/3`. A result is the function's, a trap continues at `c_p->i`; with neither
+    /// the body does the send, and X0 to X2 are as they were.
+    pub fn emit_i_inet_send(&mut self) {
+        let (body, returned) = (self.code.new_label(), self.code.new_label());
+        let update = Update::REDUCTIONS
+            .union(Update::STACK)
+            .union(Update::HEAP)
+            .union(Update::X_REGS);
+        emit_enter_runtime(&mut self.code, 3, update);
+        self.code.emit(|e| {
+            e.mov_reg(Gpr::x(0), Gpr::x(21))?;
+            crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(1))?;
+            runtime_call(e, addr(crate::arm::rt::beam_jit_inet_send as *const ()))
+        });
+        emit_leave_runtime(&mut self.code, 3, update.union(Update::CODE_INDEX));
+        self.code.cbnz(Gpr::x(0), returned);
+        self.code.emit(|e| {
+            e.ldr_uoff(
+                Gpr::x(8),
+                Gpr::x(21),
+                crate::common::process::FREASON as u32,
+            )?;
+            e.cmp_imm(Gpr::x(8), arinsal_term::exc::TRAP as u16, false)
+        });
+        self.code.b_cond(Cond::Ne, body);
+        self.code
+            .emit(|e| e.ldr_uoff(Gpr::x(2), Gpr::x(21), crate::common::process::I as u32));
+        self.fragment_branch(self.ga(GlobalLabels::ContextSwitchSimplified));
+        self.code.bind(returned);
+        self.code
+            .emit(|e| e.mov_reg(super::beam_asm::XREGS[0], Gpr::x(0)));
+        self.emit_return();
+        self.code.bind(body);
+    }
+
     /// `erlang:call_on_load_function/1` as an instruction: calls the on_load code of the module
     /// in XREG0, or raises `badarg` with the BIF's MFA when it has none.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:1010-1031 (emit_i_call_on_load_function),

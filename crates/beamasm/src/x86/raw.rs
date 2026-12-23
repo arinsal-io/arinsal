@@ -789,6 +789,8 @@ unsafe extern "C" {
         timeout_value: Term,
         next: arinsal_term::ErtsCodePtr,
     ) -> i32;
+    /// Beyond erts (docs/runtime/inet-send.md): the send of `i_inet_send`.
+    pub safe fn beam_jit_inet_send(c_p: *mut crate::ProcessHeader, reg: *mut Term) -> Term;
     /// `void beam_jit_timeout(Process *c_p)` (beam_jit_common.hpp).
     pub safe fn beam_jit_timeout(c_p: *mut crate::ProcessHeader);
     /// `void copy_out_registers(Process *c_p, Eterm *reg)` (beam_common.h): saves the
@@ -832,6 +834,7 @@ const _: crate::common::beam_jit_common_hpp::BeamJitWaitUnlockedFn = beam_jit_wa
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitLockedFn = beam_jit_wait_locked;
 const _: crate::common::beam_jit_common_hpp::BeamJitWaitTimeoutFn = beam_jit_wait_timeout;
 const _: crate::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
+const _: crate::common::beam_jit_common_hpp::BeamJitInetSendFn = beam_jit_inet_send;
 const _: crate::common::beam_jit_common_hpp::CopyOutRegistersFn = copy_out_registers;
 const _: crate::common::beam_jit_common_hpp::CopyInRegistersFn = copy_in_registers;
 const _: crate::common::beam_jit_common_hpp::ErtsPsdGetFn = erts_psd_get;

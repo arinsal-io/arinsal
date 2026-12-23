@@ -109,6 +109,9 @@ pub type BeamJitRemoveMessageFn =
 pub type BeamJitReturnToTraceFn = extern "C" fn(*mut crate::ProcessHeader, Term, *mut u64);
 /// `void beam_jit_timeout(Process *c_p)`.
 pub type BeamJitTimeoutFn = extern "C" fn(*mut crate::ProcessHeader);
+/// Beyond erts (docs/runtime/inet-send.md): the send of `i_inet_send`, its result or
+/// `THE_NON_VALUE` when the Erlang code has to do it.
+pub type BeamJitInetSendFn = extern "C" fn(*mut crate::ProcessHeader, *mut Term) -> Term;
 /// `void beam_jit_wait_locked(Process *c_p, ErtsCodePtr cp)`.
 pub type BeamJitWaitLockedFn = extern "C" fn(*mut crate::ProcessHeader, arinsal_term::ErtsCodePtr);
 /// `enum beam_jit_tmo_ret beam_jit_wait_timeout(Process *c_p, Eterm timeout_value, ErtsCodePtr next)`.

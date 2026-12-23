@@ -314,6 +314,23 @@ pub extern "C" fn beam_jit_wait_timeout(
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitTimeoutFn = beam_jit_wait_timeout;
 
+/// Beyond erts (docs/runtime/inet-send.md): `i_inet_send` with `prim_inet:send/3`'s arguments in
+/// `reg`: the result, or `THE_NON_VALUE` with `freason` `TRAP` for a trap that returns it, or with
+/// `EXC_NULL` when the function's own code has to do the send.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_inet_send(header: *mut ProcessHeader, reg: *mut Term) -> Term {
+    let p = &mut crate::CP::bif_p(header);
+    let [port, data, options] = crate::bif_table::bif_args::<3>(reg);
+    let result = (options == Term::NIL)
+        .then(|| crate::port::io::drv_sig::inet_send(p, port, data))
+        .flatten();
+    result.unwrap_or_else(|| {
+        p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_NULL;
+        Term::NON_VALUE
+    })
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitInetSendFn = beam_jit_inet_send;
+
 /// Clears the receive timeout state.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {

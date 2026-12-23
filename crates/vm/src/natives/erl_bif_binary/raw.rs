@@ -1007,6 +1007,30 @@ struct Node {
     edges: [NodePtr; ALPHABET_SIZE],
 }
 
+/// A node of a trie under construction, by its position among the nodes: the edge that leads to
+/// it, and its links in the list of its parent's children and in the breadth-first queue.
+/// 0 is the root, which is nobody's child, so it ends a list. A trie of 2^32 nodes would
+/// take 8 TB.
+struct TrieEdge {
+    c: u8,
+    child: u32,
+    sibling: u32,
+    queue: u32,
+}
+
+impl TrieEdge {
+    const NONE: u32 = 0;
+
+    fn to(c: u8) -> Self {
+        Self {
+            c,
+            child: Self::NONE,
+            sibling: Self::NONE,
+            queue: Self::NONE,
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_bif_binary.c:456-459, 541-544 (ACNode initialization),
 // OTP-29.1.1.
 #[inline(always)]
@@ -1247,9 +1271,12 @@ impl AhoCorasick {
             let root = NodePtr(nodes as usize);
             (*act).root = root;
             init_ac_node(nodes, 0, NodePtr::NULL);
-            let queue = erts_alloc(ErtsAlcType::TMP, characters * size_of::<NodePtr>());
-            let qbuff = queue.cast::<NodePtr>().as_ptr();
-            let mut next = nodes.add(1);
+            // `qbuff`: the edges of the trie as lists, so that the pass over it visits its nodes
+            // and not the 256 slots of each.
+            let queue = erts_alloc(ErtsAlcType::TMP, (characters + 1) * size_of::<TrieEdge>());
+            let edges = queue.cast::<TrieEdge>().as_ptr();
+            edges.write(TrieEdge::to(0));
+            let mut count = 1_u32;
             // ac_add_one_pattern
             let mut t = patterns;
             while let Ok(cell) = arinsal_term::raw::Cons::try_from(t) {
@@ -1265,10 +1292,17 @@ impl AhoCorasick {
                         if g != NodePtr::NULL {
                             acn = g.0 as *mut Node;
                         } else {
+                            let next = nodes.add(count as usize);
                             init_ac_node(next, (i + 1) as u32, root);
                             (*acn).edges[c as usize] = NodePtr(next as usize);
+                            let parent = edges.add(acn.offset_from_unsigned(nodes));
+                            edges.add(count as usize).write(TrieEdge {
+                                sibling: (*parent).child,
+                                ..TrieEdge::to(c)
+                            });
+                            (*parent).child = count;
                             acn = next;
-                            next = next.add(1);
+                            count += 1;
                         }
                     }
                     if (*acn).final_pattern == 0 {
@@ -1277,37 +1311,29 @@ impl AhoCorasick {
                 })
                 .expect("ASSERT(bytes)");
             }
-            // ac_compute_failure_functions
-            let mut qt = 0_i32;
-            for i in 0..ALPHABET_SIZE {
-                let g = (*nodes).edges[i];
-                if g != NodePtr::NULL {
-                    (*(g.0 as *mut Node)).failure = root;
-                    // There is at most one non-root node per input byte.
-                    qbuff.add(qt as usize).write(g);
-                    qt += 1;
-                }
-            }
-            let mut qh = 0_i32;
-            while qh < qt {
-                let parent = qbuff.add(qh as usize).read().0 as *const Node;
-                qh += 1;
-                for i in 0..ALPHABET_SIZE {
-                    let child = (*parent).edges[i];
-                    if child == NodePtr::NULL {
+            // ac_compute_failure_functions, breadth first. The children of the root keep the
+            // root as failure function. The order inside a level does not matter: a failure
+            // function always leads to a level above, which is complete.
+            let mut tail = 0_u32;
+            let mut qh = 0_u32;
+            loop {
+                let parent = nodes.add(qh as usize);
+                let mut at = (*edges.add(qh as usize)).child;
+                while at != TrieEdge::NONE {
+                    (*edges.add(tail as usize)).queue = at;
+                    tail = at;
+                    let child = nodes.add(at as usize);
+                    let edge = &*edges.add(at as usize);
+                    at = edge.sibling;
+                    let i = edge.c as usize;
+                    let mut r = (*parent).failure;
+                    if r == NodePtr::NULL {
                         continue;
                     }
-                    qbuff.add(qt as usize).write(child);
-                    qt += 1;
-                    let child = child.0 as *mut Node;
-                    let mut r = (*parent).failure;
                     while r != NodePtr::NULL && (*(r.0 as *const Node)).edges[i] == NodePtr::NULL {
                         r = (*(r.0 as *const Node)).failure;
                     }
-                    if r == NodePtr::NULL {
-                        let g = (*nodes).edges[i];
-                        (*child).failure = if g == NodePtr::NULL { root } else { g };
-                    } else {
+                    if r != NodePtr::NULL {
                         (*child).failure = (*(r.0 as *const Node)).edges[i];
                         if (*child).final_pattern == 0
                             && (*((*child).failure.0 as *const Node)).final_pattern != 0
@@ -1315,6 +1341,10 @@ impl AhoCorasick {
                             (*child).final_pattern = -1;
                         }
                     }
+                }
+                qh = (*edges.add(qh as usize)).queue;
+                if qh == TrieEdge::NONE {
+                    break;
                 }
             }
             (*nodes).failure = root;

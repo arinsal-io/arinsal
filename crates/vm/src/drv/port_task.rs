@@ -889,6 +889,40 @@ impl Port {
             std::hint::cold_path();
             return Err(ImmFail::InvalidSchedFlags(act));
         }
+        Ok(self.begin_imm_call(guard, act, sched, c_p, where_))
+    }
+
+    /// Beyond erts (docs/runtime/inet-send.md): [`Port::try_imm_call`] for a call that nothing
+    /// may see, neither a trace nor a profile, when `ready` holds for the locked port.
+    #[inline(always)]
+    pub(crate) fn try_unseen_call(
+        &self,
+        c_p: &mut crate::CP<'_>,
+        ready: impl FnOnce(Self) -> bool,
+        where_: &'static str,
+    ) -> Option<ImmCall<'_>> {
+        let guard = self.try_lock_lists(c_p)?;
+        let act = self.sched_flags();
+        if act & PTS_FLGS_BUSY != 0 || !ready(*self) {
+            std::hint::cold_path();
+            return None;
+        }
+        Some(self.begin_imm_call(guard, act, None, Some(c_p), where_))
+    }
+
+    /// The rest of `try_imm_drv_call` on a locked port that takes the call: the port is marked
+    /// as executing and the caller releases its MAIN.
+    // Port of erts/emulator/beam/io.c:960-1020 (try_imm_drv_call), OTP-29.1.1.
+    #[inline(always)]
+    fn begin_imm_call<'a>(
+        &self,
+        guard: crate::drv::ports::raw::PortLockGuard<'a>,
+        act: u32,
+        sched: Option<raw::PortSchedGuard<'_>>,
+        c_p: Option<&mut crate::CP<'_>>,
+        where_: &'static str,
+    ) -> ImmCall<'a> {
+        let prof_runnable_ports = sched.is_some();
         self.f_exec_imm().store(true, Ordering::Relaxed);
         let with_c_p = c_p.is_some();
         let reds_left_in = match c_p {
@@ -920,7 +954,7 @@ impl Port {
         if let Some(sched) = sched {
             drop(sched);
         }
-        Ok(ImmCall {
+        ImmCall {
             port: *self,
             _guard: guard,
             where_,
@@ -928,7 +962,7 @@ impl Port {
             with_c_p,
             finalized: false,
             sched_flags: act,
-        })
+        }
     }
 
     /// Lock the port so that `c_p`, which keeps its MAIN, can change the port's monitor or link

@@ -171,6 +171,9 @@ pub struct LoadCode<'a> {
     /// Beyond erts: the read ahead stopped at a malformed operation, reported when the loader
     /// asks for the next one.
     read_error: bool,
+    /// Beyond erts (docs/runtime/inet-send.md): the module is a `prim_inet` with the send of the
+    /// release.
+    inet_send: bool,
 }
 
 impl<'a> LoadCode<'a> {
@@ -185,6 +188,7 @@ impl<'a> LoadCode<'a> {
             analysis: crate::map_ownership::Analysis::new(stp),
             module: Default::default(),
             read_error: false,
+            inet_send: crate::inet_send::has_shipped_send(stp, input),
         }
     }
 
@@ -269,6 +273,11 @@ impl<'a> LoadCode<'a> {
             {
                 break;
             }
+        }
+        if self.inet_send
+            && let Some(first) = first
+        {
+            crate::inet_send::mark(st, first);
         }
         // The entry label is the operation after `int_func_start`.
         if let Some(first) = first
