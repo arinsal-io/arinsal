@@ -48,9 +48,9 @@ pub(crate) use self::codes::{
 };
 pub(crate) use self::ctl::{inet_ctl_fdopen, inet_ctl_open};
 pub(crate) use self::deliver::{inet_port_binary_data, load_packet_data, packet_passive_message};
-pub(crate) use self::descriptor::{
-    InetDescriptor, inet_input_count, inet_output_count, is_connected, is_open,
-};
+#[cfg(target_os = "linux")]
+pub(crate) use self::descriptor::is_connected;
+pub(crate) use self::descriptor::{InetDescriptor, inet_input_count, inet_output_count, is_open};
 pub(crate) use self::driver::{
     INET_DRIVER_ENTRY, TCP_INET_DRIVER_ENTRY, am, set_default_msgq_limits,
 };

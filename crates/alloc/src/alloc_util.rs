@@ -1355,13 +1355,22 @@ impl CarrierRef {
     /// `SET_PREV_BLK_FREE` on the block header at `addr`.
     #[inline(always)]
     fn set_prev_free(self, addr: usize) {
-        self.store(addr, self.load(addr) | PREV_FREE);
+        self.store_used_hdr(addr, self.load(addr) | PREV_FREE);
     }
 
     /// `SET_PREV_BLK_ALLOCED` on the block header at `addr`.
     #[inline(always)]
     fn clear_prev_free(self, addr: usize) {
-        self.store(addr, self.load(addr) & !PREV_FREE);
+        self.store_used_hdr(addr, self.load(addr) & !PREV_FREE);
+    }
+
+    /// Stores the header of an allocated block, which [`get_used_allctr`] of a thread that frees
+    /// the block may load meanwhile. None of the bits it looks at changes.
+    #[inline(always)]
+    fn store_used_hdr(self, addr: usize, bhdr: usize) {
+        let stored =
+            WordView::new(addr as *mut u64, 1).atomic_store(0, bhdr as u64, Ordering::Relaxed);
+        debug_assert!(stored);
     }
 }
 
