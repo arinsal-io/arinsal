@@ -1,0 +1,24 @@
+AArch64 retire_and_free
+(* expect: Never
+A row or segment is unlinked, retired and freed after thread progress (RetireList,
+erts_schedule_thr_prgr_later_cleanup_op), beside a walk that began before.
+P0 = writer, P1 = scheduler with the walk, which confirms the progress value 1 only after it,
+P2 = leader, which makes 1 the current value after all have confirmed.
+x10 = link, x11 = old row, x12 = new row, x13 = confirmed value of P1, x14 = current value.
+Forbidden: the walk reads what was written to the row after it was freed (9). *)
+{
+0:X10=k; 0:X11=o; 0:X12=n; 0:X14=u;
+1:X10=k; 1:X13=f;
+2:X13=f; 2:X14=u;
+k=o; int64_t o=1; int64_t n=2;
+}
+ P0             | P1            | P2            ;
+ STLR X12,[X10] | LDAR X9,[X10] | LDR W1,[X13]  ;
+ DMB ISH        | LDR X3,[X9]   | CBZ W1,L20    ;
+ LDAR W1,[X14]  | MOV W1,#1     | STLR W1,[X14] ;
+ CBZ W1,L00     | STLR W1,[X13] | DMB ISH       ;
+ MOV X2,#9      | DMB ISH       | L20:          ;
+ STR X2,[X11]   |               |               ;
+ L00:           |               |               ;
+exists
+(1:X3=9)

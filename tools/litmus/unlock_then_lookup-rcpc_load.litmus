@@ -1,0 +1,17 @@
+AArch64 unlock_then_lookup-rcpc_load
+(* expect: Sometimes
+Sections is loaded with an acquire that is weaker than SeqCst. *)
+{
+0:X10=l0; 0:X11=x; 0:X12=s; 0:X13=y;
+1:X10=l1; 1:X11=y; 1:X12=s; 1:X13=x;
+int l0=1; int l1=1;
+}
+ P0                | P1                ;
+ MOV W1,#1         | MOV W1,#1         ;
+ MOV W5,#1         | MOV W5,#1         ;
+ STLR W1,[X11]     | STLR W1,[X11]     ;
+ CASL W5,WZR,[X10] | CASL W5,WZR,[X10] ;
+ LDAPR W6,[X12]    | LDAPR W6,[X12]    ;
+ LDAPR W2,[X13]    | LDAPR W2,[X13]    ;
+exists
+(0:X2=0 /\ 1:X2=0)

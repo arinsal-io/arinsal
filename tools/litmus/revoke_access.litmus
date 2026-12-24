@@ -1,0 +1,20 @@
+AArch64 revoke_access
+(* expect: Never
+A table becomes private, loses its name, or begins a change of several rows (set_protection,
+rename, hide_from_lookups, set_busy: status, then access_changes) beside a lookup that checked
+the old state (DbTable::lockless).
+x10 = status (1 = open), x11 = access_changes, x12 = a word of a row written after that.
+Forbidden: the lookup returns the new word. *)
+{
+0:X10=t; 0:X11=c; 0:X12=r;
+1:X10=t; 1:X11=c; 1:X12=r;
+int t=1;
+}
+ P0             | P1            ;
+ STLR WZR,[X10] | LDAR W1,[X11] ;
+ MOV W1,#1      | LDAR W2,[X10] ;
+ STLR W1,[X11]  | LDR W3,[X12]  ;
+ DMB ISH        | DMB ISHLD     ;
+ STR W1,[X12]   | LDR W4,[X11]  ;
+exists
+(1:X1=0 /\ 1:X2=1 /\ 1:X3=1 /\ 1:X4=0)

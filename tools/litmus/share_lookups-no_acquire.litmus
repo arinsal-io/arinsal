@@ -1,0 +1,18 @@
+AArch64 share_lookups-no_acquire
+(* expect: Sometimes
+The state is loaded without acquire, as it was before this was fixed. *)
+{
+0:X10=l; 0:X12=k; 0:X13=o; 0:X14=n;
+1:X10=l; 1:X11=s;
+2:X11=s; 2:X12=k;
+int l=1; k=o; int64_t o=1; int64_t n=2;
+}
+ P0                | P1               | P2            ;
+ STLR X14,[X12]    | MOV W1,#1        | LDR W1,[X11]  ;
+ MOV X4,#9         | MOV W2,WZR       | CBZ W1,L20    ;
+ STR X4,[X13]      | CASA W2,W1,[X10] | LDAR X9,[X12] ;
+ MOV W5,#1         | CBNZ W2,L10      | LDR X3,[X9]   ;
+ CASL W5,WZR,[X10] | STR W1,[X11]     | L20:          ;
+                   | L10:             |               ;
+exists
+(2:X1=1 /\ 2:X3=9)

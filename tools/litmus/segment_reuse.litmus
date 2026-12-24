@@ -1,0 +1,17 @@
+AArch64 segment_reuse
+(* expect: Never
+The table shrank and grows again: a new segment is stored to the directory entry that a
+lookup with the old number of buckets still uses (Segtab::alloc_seg_raw, init_in_place;
+bucket_lockless).
+x10 = directory entry, x11 = new segment, whose memory held something else (7).
+Forbidden: the lookup reads a bucket head that was never written. *)
+{
+0:X10=d; 0:X11=g;
+1:X10=d;
+d=o; int64_t o=0; int64_t g=7;
+}
+ P0             | P1            ;
+ STR XZR,[X11]  | LDAR X9,[X10] ;
+ STLR X11,[X10] | LDAR X1,[X9]  ;
+exists
+(1:X1=7)

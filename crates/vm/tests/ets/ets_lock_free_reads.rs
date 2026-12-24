@@ -4,7 +4,6 @@ use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
 use similar_asserts::assert_eq;
 
-const MODULE: &str = "ets_lock_free_reads";
 const SCHEDULERS: usize = 4;
 
 fn options(entries: &[&str]) -> OwnedTerm {
@@ -44,21 +43,36 @@ fn bags() -> Vec<Vec<OwnedTerm>> {
 }
 
 fn compare(function: &str, calls: &[Vec<OwnedTerm>]) {
+    let source = include_str!("ets_lock_free_reads.erl");
+    compare_module("ets_lock_free_reads", source, function, calls);
+}
+
+fn soak(function: &str, calls: &[Vec<OwnedTerm>]) {
+    let source = include_str!("ets_lockless_soak.erl");
+    compare_module("ets_lockless_soak", source, function, calls);
+}
+
+/// What broke when random writers ran beside lookups for a moment. The long run is
+/// `erl -run ets_lockless_soak main Minutes Seed`.
+fn scene(name: &str) {
+    soak("short", &[vec![OwnedTerm::atom(name)]]);
+}
+
+fn compare_module(module: &str, source: &str, function: &str, calls: &[Vec<OwnedTerm>]) {
     crate::common::Vm::request_eval_plus_s(SCHEDULERS);
     let erl = RefErl::start_with_erl_args(&["+S", "4"]).expect("OTP 29 reference runtime");
-    let source = include_str!("ets_lock_free_reads.erl");
-    let beam = erl.compile_named(MODULE, source, &[]).unwrap();
-    erl.load(MODULE, &beam).unwrap();
+    let beam = erl.compile_named(module, source, &[]).unwrap();
+    erl.load(module, &beam).unwrap();
     crate::common::load_fixture(&mut crate::common::node(), &beam).unwrap();
     for args in calls {
-        let expected = erl.call(MODULE, function, args);
+        let expected = erl.call(module, function, args);
         let mut heap = VecHeap::new();
         let terms: Vec<_> = args
             .iter()
             .map(|arg| from_owned(arg, &mut heap).unwrap())
             .collect();
         let actual = crate::common::node()
-            .eval_scheduled(MODULE, function, &terms, SCHEDULERS)
+            .eval_scheduled(module, function, &terms, SCHEDULERS)
             .unwrap_or_else(|error| panic!("{function}({args:?}): {error}"));
         assert_eq!(
             expected,
@@ -172,4 +186,54 @@ fn a_row_version_is_never_used_twice() {
 #[test]
 fn unlinked_rows_are_freed_beside_readers() {
     compare("reclaim", &[vec![]]);
+}
+
+#[test]
+fn a_table_counted_below_zero_does_not_shrink() {
+    soak("count_below_zero", &sets());
+}
+
+#[test]
+fn each_change_of_a_key_is_seen_in_order() {
+    scene("keys");
+}
+
+#[test]
+fn changes_of_all_keys_are_seen_in_order() {
+    scene("wide");
+}
+
+#[test]
+fn the_objects_of_a_bag_key_come_and_go_as_one() {
+    scene("bags");
+}
+
+#[test]
+fn counters_of_a_row_change_together() {
+    scene("counters");
+}
+
+#[test]
+fn no_key_is_lost_while_random_writes_resize_the_table() {
+    scene("resize");
+}
+
+#[test]
+fn a_part_of_a_list_or_a_failed_default_is_never_seen() {
+    scene("batch");
+}
+
+#[test]
+fn a_name_leads_to_rows_written_under_it() {
+    scene("names");
+}
+
+#[test]
+fn rows_of_a_private_time_are_never_seen() {
+    scene("owners");
+}
+
+#[test]
+fn a_part_of_a_list_for_one_key_is_never_seen() {
+    scene("whole");
 }

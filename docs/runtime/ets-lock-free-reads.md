@@ -33,7 +33,8 @@ and one that found nothing, or that read a bag, checks that none was open or beg
 - the table is `compressed` or an `ordered_set`;
 - a writer changed the row during the lookup, or is making several changes that are one for other processes;
 - a list of objects is being inserted, or all objects are being deleted: to other processes these are one
-  change;
+  change, and a lookup that began before it does not return a part of it either;
+- an update with a default is putting a new object into the table, until it is clear that the update succeeds;
 - a key of a bag has more than 16 objects;
 - the protection or the name of the table changed during the lookup.
 
@@ -41,6 +42,43 @@ and one that found nothing, or that read a bag, checks that none was open or beg
 several. As long as no lookup can run on another scheduler, a write changes and frees rows as before.
 The first lookup from a second scheduler takes the write lock once to change this. A private table never
 leaves the first state while it stays private.
+
+## Why a lookup sees no torn, lost or freed row
+
+Each case below is a pair of stores and loads that must not be seen in the wrong order, also on arm64, where
+the hardware may reorder them. The names are those of the tests in `tools/litmus`, written from the arm64
+instructions of the release build. `tools/litmus/run.sh` runs them with `herd7`: the forbidden outcome has to
+be impossible, and possible in the same test with one barrier less.
+
+- **A copy belongs to one version** (`row_update`). The writer stores the odd version, then a release fence,
+  then the words, then the even version with release. The lookup loads the version with acquire, copies, and
+  loads the version again after an acquire fence. A copy with one newer word finds a newer version. A version
+  that is used up moves the row to a new block (`row_version_reused`).
+- **A link leads to a complete row** (`row_publish`), a directory entry to a complete segment
+  (`segment_reuse`), and a name to a complete table (`name_slot_reuse`): a store with release, a load with
+  acquire. This also holds when the place was used before and the lookup came with an old size.
+- **A miss is a miss** (`section_split`). A split or a join runs between the opening of a section, which is
+  followed by a release fence, and its closing with release. A lookup that saw one of its stores also sees that
+  the section was opened.
+- **An own change comes first** (`unlock_then_lookup`). The first load of a lookup is sequentially consistent
+  and so stays behind the store that released an earlier lock of the same thread. Two processes that each write
+  a row and then look up the row of the other cannot both miss.
+- **The first shared lookup** (`share_lookups`, `private_to_public`). Writers that expect no lookup change and
+  free rows in place. The word that allows lookups is stored with release after them, under the write lock, and
+  loaded with acquire. A table that was deleted meanwhile is not shared any more.
+- **Taking access away** (`revoke_access`). A private table, a new name, a list insert and
+  `delete_all_objects` first change the status and then a counter, followed by a release fence. A lookup
+  compares the counter at its end after an acquire fence, so it never returns something written after that.
+- **Freed after use** (`retire_and_free`, `retire_and_new_walk`). A scheduler confirms thread progress with a
+  release store after its last lookup, the leader stores the new value after it has loaded all confirmations,
+  and rows are freed after an acquire load of that value.
+
+`persistent_term` publishes terms and tables the same way (`persistent_term_put`, `persistent_term_table`).
+
+The copy of a row reads plain words that a writer can change. The version check discards such a copy, and the
+machine instructions are ordered as above, but in the memory model of Rust and C this is a data race
+(`c11_row_update-plain_words`), as in every sequence lock without atomic data. The compiler is not known to
+break it; there is no proof that it never will.
 
 ## What stays the same
 

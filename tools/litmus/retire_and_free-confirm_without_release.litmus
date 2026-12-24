@@ -1,0 +1,19 @@
+AArch64 retire_and_free-confirm_without_release
+(* expect: Sometimes
+The scheduler confirms without release and without the fence. *)
+{
+0:X10=k; 0:X11=o; 0:X12=n; 0:X14=u;
+1:X10=k; 1:X13=f;
+2:X13=f; 2:X14=u;
+k=o; int64_t o=1; int64_t n=2;
+}
+ P0             | P1            | P2            ;
+ STLR X12,[X10] | LDAR X9,[X10] | LDR W1,[X13]  ;
+ DMB ISH        | LDR X3,[X9]   | CBZ W1,L20    ;
+ LDAR W1,[X14]  | MOV W1,#1     | STLR W1,[X14] ;
+ CBZ W1,L00     | STR W1,[X13]  | DMB ISH       ;
+ MOV X2,#9      |               | L20:          ;
+ STR X2,[X11]   |               |               ;
+ L00:           |               |               ;
+exists
+(1:X3=9)

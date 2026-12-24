@@ -4,7 +4,7 @@ use crate::db::HashDbTerm;
 use crate::db::db_alloc::{
     erts_db_alc_mem_update, erts_db_alloc, erts_db_free, erts_schedule_db_free,
 };
-use crate::db::dbterm::raw_lockless::{HashWriter, ResizeGuard, RowCursor};
+use crate::db::dbterm::raw_lockless::{HashWriter, ResizeGuard, RowCursor, take_chain};
 use crate::db::ets_rwmtx_spin_count;
 use crate::db::flxctr::FlxCtr;
 use crate::db::hash::{HashBucket, HashNode, HashStorage};
@@ -28,6 +28,10 @@ const NSEG_INC: usize = 128;
 
 type Segment = UnsafeCell<HashBucket>;
 
+/// An entry of the segment directory. Lookups without a lock load it, so a new segment is stored
+/// with release: one that was in the directory at the same index before may still be looked for.
+type SegmentEntry = AtomicPtr<Segment>;
+
 /// The inline tuple of a live, uncompressed hash record.
 // Port of erts/emulator/beam/erl_db_util.c:6196 (db_match_dbterm_uncompressed), OTP-29.1.1.
 #[inline(always)]
@@ -43,14 +47,14 @@ pub(in crate::db) fn uncompressed_dbterm_tuple(row: &HashNode) -> Term {
 struct ExtSegtab {
     later_op: ErtsThrPrgrLaterOp,
     /// The segment table to restore when the table shrinks below this one.
-    prev_segtab: *mut *mut Segment,
+    prev_segtab: *mut SegmentEntry,
     prev_nsegs: usize,
     nsegs: usize,
-    segtab: [*mut Segment; 0],
+    segtab: [SegmentEntry; 0],
 }
 
 /// `ErtsContainerStruct(segtab, struct ext_segtab, segtab)`.
-fn ext_segtab_of(segtab: *mut *mut Segment) -> *mut ExtSegtab {
+fn ext_segtab_of(segtab: *mut SegmentEntry) -> *mut ExtSegtab {
     segtab
         .wrapping_byte_sub(std::mem::offset_of!(ExtSegtab, segtab))
         .cast()
@@ -59,7 +63,7 @@ fn ext_segtab_of(segtab: *mut *mut Segment) -> *mut ExtSegtab {
 /// `SIZEOF_EXT_SEGTAB(nsegs)`.
 // Port of erts/emulator/beam/erl_db_hash.c (SIZEOF_EXT_SEGTAB), OTP-29.1.1.
 fn sizeof_ext_segtab(nsegs: usize) -> usize {
-    std::mem::offset_of!(ExtSegtab, segtab) + nsegs * size_of::<*mut Segment>()
+    std::mem::offset_of!(ExtSegtab, segtab) + nsegs * size_of::<SegmentEntry>()
 }
 
 /// `SIZEOF_SEGMENT(nslots)`: one bucket pointer per slot.
@@ -126,8 +130,8 @@ fn dealloc_ext_segtab(data: *mut ()) {
 // Port of erts/emulator/beam/erl_db_hash.h (DbTableHash), OTP-29.1.1.
 #[repr(C)]
 pub(in crate::db) struct Segtab {
-    segtab: AtomicPtr<*mut Segment>,
-    first_segtab: [*mut Segment; NSEG_1],
+    segtab: AtomicPtr<SegmentEntry>,
+    first_segtab: [SegmentEntry; NSEG_1],
     /// Protected by `is_resizing` or the table write lock.
     nsegs: AtomicUsize,
 }
@@ -143,7 +147,7 @@ impl Segtab {
     pub(in crate::db) fn new() -> Self {
         Self {
             segtab: AtomicPtr::new(ptr::null_mut()),
-            first_segtab: [ptr::null_mut()],
+            first_segtab: [const { AtomicPtr::new(ptr::null_mut()) }; NSEG_1],
             nsegs: AtomicUsize::new(NSEG_1),
         }
     }
@@ -153,8 +157,8 @@ impl Segtab {
     // Port of erts/emulator/beam/erl_db_hash.c (db_create_hash), OTP-29.1.1.
     pub(in crate::db) fn init_in_place(&mut self, counters: &FlxCtr) {
         let first = self.first_segtab.as_mut_ptr();
-        *self.segtab.get_mut() = first;
-        self.first_segtab[0] = allocate_segment(counters, FIRST_SEGSZ);
+        self.segtab.store(first, Ordering::Release);
+        self.first_segtab[0].store(allocate_segment(counters, FIRST_SEGSZ), Ordering::Release);
     }
 
     // Port of erl_db_hash.c (SEGTAB, SLOT_IX_TO_SEG_IX, BUCKET), OTP-29.1.1.
@@ -165,6 +169,7 @@ impl Segtab {
         // remains allocated until every managed thread using that directory reaches progress.
         unsafe {
             (*segtab.add(segment_index(slot)))
+                .load(Ordering::Relaxed)
                 .add(slot & (EXT_SEGSZ - 1))
                 .cast()
         }
@@ -198,8 +203,7 @@ impl Segtab {
         // the directory and its segments stay allocated; `free_seg` can only clear the first
         // entry, which is loaded as the word it is.
         unsafe {
-            let entry = &*segtab.add(segment_index(slot)).cast::<AtomicPtr<Segment>>();
-            let segment = entry.load(Ordering::Acquire);
+            let segment = (*segtab.add(segment_index(slot))).load(Ordering::Acquire);
             if segment.is_null() {
                 return None;
             }
@@ -294,7 +298,7 @@ impl Segtab {
                     nsegs: count,
                     segtab: [],
                 });
-                let entries = ptr::addr_of_mut!((*est).segtab).cast::<*mut Segment>();
+                let entries = ptr::addr_of_mut!((*est).segtab).cast::<SegmentEntry>();
                 ptr::copy_nonoverlapping(segtab, entries, nsegs);
                 entries.add(nsegs).write_bytes(0, count - nsegs);
                 segtab = entries;
@@ -305,10 +309,8 @@ impl Segtab {
         // SAFETY: index is now within the live directory. The new bucket range is invisible to
         // readers until nactive includes it.
         unsafe {
-            segtab
-                .add(index)
-                .write(allocate_segment(counters, EXT_SEGSZ))
-        };
+            (*segtab.add(index)).store(allocate_segment(counters, EXT_SEGSZ), Ordering::Release);
+        }
     }
 
     /// Unlink the top segment with the table write lock held.
@@ -325,7 +327,7 @@ impl Segtab {
         counters: HashWriter<'_>,
     ) -> (usize, isize) {
         let (segment, slots) = if nslots == FIRST_SEGSZ {
-            let segment = std::mem::replace(&mut self.first_segtab[0], ptr::null_mut());
+            let segment = self.first_segtab[0].swap(ptr::null_mut(), Ordering::Relaxed);
             (
                 RemovedSegment {
                     segment,
@@ -350,9 +352,9 @@ impl Segtab {
         let buckets = unsafe { std::slice::from_raw_parts_mut(segment.segment, slots) };
         for offset in 0..active {
             let index = last.wrapping_sub(offset) & mask;
-            let mut row = buckets[index].get_mut().head.take();
+            let mut row = take_chain(&mut buckets[index].get_mut().head);
             while let Some(mut object) = row {
-                row = object.prefix.next.take();
+                row = take_chain(&mut object.prefix.next);
                 counters.free_unlinked(object);
                 records += 1;
             }
@@ -376,7 +378,7 @@ impl Segtab {
         let index = segment_index(nslots) - 1;
         let segtab = self.segtab.load(Ordering::Relaxed);
         // SAFETY: this is the allocated top segment in the current directory.
-        let segment = unsafe { segtab.add(index).read() };
+        let segment = unsafe { (*segtab.add(index)).load(Ordering::Relaxed) };
         let mut retired = ptr::null_mut();
         if self.nsegs.load(Ordering::Relaxed) > NSEG_1 {
             let est = ext_segtab_of(segtab);
@@ -396,8 +398,9 @@ impl Drop for Segtab {
     fn drop(&mut self) {
         debug_assert_eq!(*self.nsegs.get_mut(), NSEG_1);
         // `free_seg` released the first segment unless the table is freed at emulator exit.
-        if !self.first_segtab[0].is_null() {
-            free_segment_nt(self.first_segtab[0], FIRST_SEGSZ);
+        let first = *self.first_segtab[0].get_mut();
+        if !first.is_null() {
+            free_segment_nt(first, FIRST_SEGSZ);
         }
     }
 }

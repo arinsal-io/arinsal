@@ -341,6 +341,14 @@ impl HashPrefix {
         (word & PSEUDO_DELETED_BIT == 0).then_some(word)
     }
 
+    /// The hash value and whether the object is pseudo-deleted, both read at once while a writer
+    /// can change the second.
+    #[inline(always)]
+    pub(in crate::db) fn shared_hvalue(&self) -> (u64, bool) {
+        let word = self.hvalue_and_flg.atomic().load(Ordering::Relaxed);
+        (word & !PSEUDO_DELETED_BIT, word & PSEUDO_DELETED_BIT != 0)
+    }
+
     #[inline]
     pub(in crate::db) fn pseudo_deleted(&self) -> bool {
         self.hvalue_and_flg.get() & PSEUDO_DELETED_BIT != 0

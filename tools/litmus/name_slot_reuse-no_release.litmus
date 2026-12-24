@@ -1,0 +1,16 @@
+AArch64 name_slot_reuse-no_release
+(* expect: Sometimes
+The table of the slot is stored without release. *)
+{
+0:X10=z; 0:X11=e; 0:X12=n;
+1:X10=z; 1:X11=e;
+int z=1; e=o; int64_t o=1; int64_t n=7;
+}
+ P0            | P1            ;
+ MOV X1,#1     | LDAR W1,[X10] ;
+ STR X1,[X12]  | CBZ W1,L10    ;
+ STR WZR,[X10] | LDAR X9,[X11] ;
+ STR X12,[X11] | LDR X3,[X9]   ;
+ STLR W1,[X10] | L10:          ;
+exists
+(1:X1=1 /\ 1:X3=7)

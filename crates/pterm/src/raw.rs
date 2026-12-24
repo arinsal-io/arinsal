@@ -692,6 +692,8 @@ impl Iterator for DeleteList {
 /// The word of an empty bucket.
 const EMPTY_BUCKET: u64 = Term::NIL.tagged_word() << HASH_BITS;
 /// A bucket word is the tuple's 48-bit address above the 16 highest bits of the key's hash.
+/// `literal_alloc`, where the tuples live, gets no address that needs more: the runtime ends when
+/// the system returns one (crates/alloc/src/raw/mmap.rs, `obtained`).
 const HASH_BITS: u32 = 16;
 
 fn tagged_bucket(tuple: Term, hash: u64) -> u64 {

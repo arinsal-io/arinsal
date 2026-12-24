@@ -229,7 +229,11 @@ pub(crate) fn erts_db_foreach_table(alive_only: bool, mut f: impl FnMut(&DbTable
 /// `func(off_heap)` for the off-heap list of every term a table keeps alive only through a
 /// pending thread-progress operation. The caller blocks thread progress.
 // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_thr_prgr_offheap), OTP-29.1.1.
-// `erts_db_foreach_thr_prgr_offheap_hash` and `..._tree` have empty bodies there.
-pub(crate) fn erts_db_foreach_thr_prgr_offheap(func: impl FnMut(usize)) {
+// `erts_db_foreach_thr_prgr_offheap_hash` and `..._tree` have empty bodies there; here the rows
+// that a hash table retired beside lookups without its lock wait as well.
+pub(crate) fn erts_db_foreach_thr_prgr_offheap(mut func: impl FnMut(usize)) {
+    for tables in crate::erl_process::raw::erts_sched_ets_tables() {
+        tables.retired.foreach_offheap(&mut func);
+    }
     super::catree::erts_db_foreach_thr_prgr_offheap_catree(func);
 }

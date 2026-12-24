@@ -2153,7 +2153,8 @@ pub(crate) extern "C" fn ets_info_2(
         let value = if item == Term::atom(atoms::MEMORY) {
             crate::db::memory_words_of(counters.memory_bytes) as i128
         } else {
-            counters.size as i128
+            // `erts_make_integer` takes a `Uint`.
+            counters.size as u64 as i128
         };
         // Port of erts/emulator/beam/big.c (erts_make_integer), OTP-29.1.1.
         let mut heap = ProcessHeapHandle(p.heap_mut());

@@ -1,0 +1,13 @@
+AArch64 segment_reuse-no_release
+(* expect: Sometimes
+The entry is stored without release, as it was before this was fixed. *)
+{
+0:X10=d; 0:X11=g;
+1:X10=d;
+d=o; int64_t o=0; int64_t g=7;
+}
+ P0            | P1            ;
+ STR XZR,[X11] | LDAR X9,[X10] ;
+ STR X11,[X10] | LDAR X1,[X9]  ;
+exists
+(1:X1=7)

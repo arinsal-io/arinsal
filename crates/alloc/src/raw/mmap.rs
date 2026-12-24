@@ -113,6 +113,35 @@ const ERTS_MMAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
 /// `ERTS_MMAP_PROT`.
 const ERTS_MMAP_PROT: libc::c_int = libc::PROT_READ | libc::PROT_WRITE;
 
+/// Every address of a mapping fits in this many bits. A `persistent_term` bucket keeps the
+/// address of a literal below 16 bits of its key's hash (crates/pterm/src/raw.rs), and
+/// `literal_alloc` has no memory but the mappings made here.
+///
+/// The kernels keep to it unless a mapping is asked for at a higher address, which no caller here
+/// does: Linux on x86-64 with 5-level paging returns addresses below 2^47
+/// (Documentation/arch/x86/x86_64/5level-paging.rst), on arm64 with 52-bit addresses below 2^48
+/// (Documentation/arch/arm64/memory.rst), and macOS ends the user address space at 2^47 on both
+/// (`MACH_VM_MAX_ADDRESS`).
+const ADDRESS_BITS: u32 = 48;
+
+/// The start of the `size` bytes that `mmap` or `mremap` returned, 0 on failure.
+fn obtained(res: *mut libc::c_void, size: usize) -> usize {
+    if res == libc::MAP_FAILED {
+        return 0;
+    }
+    if !fits_address_bits(res as usize, size) {
+        eprintln!("erts_mmap: the system returned memory above the {ADDRESS_BITS}-bit range");
+        std::process::abort();
+    }
+    res as usize
+}
+
+fn fits_address_bits(start: usize, size: usize) -> bool {
+    start
+        .checked_add(size)
+        .is_some_and(|end| end <= 1 << ADDRESS_BITS)
+}
+
 /// `os_mmap`: a fresh anonymous read-write mapping of `size` bytes near `hint`, 0 on failure.
 pub(crate) fn os_mmap(hint: usize, size: usize) -> usize {
     // SAFETY: a non-fixed anonymous mapping; the kernel picks a free range (`hint` is advisory).
@@ -126,11 +155,7 @@ pub(crate) fn os_mmap(hint: usize, size: usize) -> usize {
             0,
         )
     };
-    if res == libc::MAP_FAILED {
-        0
-    } else {
-        res as usize
-    }
+    obtained(res, size)
 }
 
 /// `os_munmap`. Callers pass a range the mapper owns (from `os_mmap`/`os_mmap_aligned`/
@@ -179,11 +204,7 @@ pub(crate) fn os_mremap(ptr: usize, old_size: usize, new_size: usize) -> usize {
             libc::MREMAP_MAYMOVE,
         )
     };
-    if res == libc::MAP_FAILED {
-        0
-    } else {
-        res as usize
-    }
+    obtained(res, new_size)
 }
 
 /// `os_reserve_physical`: commit `[ptr, ptr+size)` of the supercarrier's virtual range.
@@ -236,11 +257,7 @@ pub(crate) fn os_mmap_virtual(ptr: usize, size: usize) -> usize {
             0,
         )
     };
-    if res == libc::MAP_FAILED {
-        0
-    } else {
-        res as usize
-    }
+    obtained(res, size)
 }
 
 /// Zeroes the private block `[ptr, ptr+size)` of a carrier with fresh zero pages under its whole
@@ -318,6 +335,25 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size) };
         bytes.fill(0xa5);
         (start, bytes)
+    }
+
+    #[test]
+    fn a_mapping_ends_below_the_address_limit() {
+        let limit = 1 << ADDRESS_BITS;
+        assert!(fits_address_bits(limit - 4096, 4096));
+        assert!(!fits_address_bits(limit - 4096, 4097));
+        assert!(!fits_address_bits(limit, 4096));
+        assert!(!fits_address_bits(usize::MAX - 4095, 4096));
+    }
+
+    /// The kernel gives a mapping above the limit to one who asks for it there, if it has such
+    /// addresses at all; without a hint it does not.
+    #[test]
+    fn a_mapping_without_a_hint_is_below_the_limit() {
+        for _ in 0..64 {
+            let start = os_mmap_virtual(0, 1 << 30);
+            assert!(start != 0 && fits_address_bits(start, 1 << 30));
+        }
     }
 
     /// Blocks that hold whole pages, only parts of pages, and exactly one page.

@@ -1,0 +1,17 @@
+AArch64 row_publish
+(* expect: Never
+A new row is linked into a chain, or takes the place of another (publish, link_in, replace)
+beside a walk (RowCursor::first, next).
+x10 = link; the row at n has its key, hash value and fields in one word here.
+Forbidden: the walk reaches the row before what was written to it. *)
+{
+0:X10=l; 0:X11=n;
+1:X10=l;
+l=o; int64_t o=1; int64_t n=0;
+}
+ P0             | P1            ;
+ MOV X1,#1      | LDAR X9,[X10] ;
+ STR X1,[X11]   | LDR X1,[X9]   ;
+ STLR X11,[X10] |               ;
+exists
+(1:X1=0)

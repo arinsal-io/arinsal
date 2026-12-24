@@ -1,0 +1,17 @@
+AArch64 retire_and_free-free_without_acquire
+(* expect: Sometimes
+The writer loads the current value without acquire and does not depend on it. *)
+{
+0:X10=k; 0:X11=o; 0:X12=n; 0:X14=u;
+1:X10=k; 1:X13=f;
+2:X13=f; 2:X14=u;
+k=o; int64_t o=1; int64_t n=2;
+}
+ P0             | P1            | P2            ;
+ STLR X12,[X10] | LDAR X9,[X10] | LDR W1,[X13]  ;
+ DMB ISH        | LDR X3,[X9]   | CBZ W1,L20    ;
+ LDR W1,[X14]   | MOV W1,#1     | STLR W1,[X14] ;
+ MOV X2,#9      | STLR W1,[X13] | DMB ISH       ;
+ STR X2,[X11]   | DMB ISH       | L20:          ;
+exists
+(0:X1=1 /\ 1:X3=9)

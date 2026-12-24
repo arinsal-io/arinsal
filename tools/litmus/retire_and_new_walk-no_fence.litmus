@@ -1,0 +1,16 @@
+AArch64 retire_and_new_walk-no_fence
+(* expect: Sometimes
+P1 confirms without release and without the fence. *)
+{
+0:X10=k; 0:X13=f;
+1:X10=k; 1:X14=u; 1:X15=g;
+2:X13=f; 2:X14=u;
+}
+ P0            | P1            | P2            ;
+ MOV W1,#1     | LDR W1,[X14]  | LDR W1,[X13]  ;
+ STLR W1,[X10] | STR W1,[X15]  | CBZ W1,L20    ;
+ STLR W1,[X13] | LDAR W2,[X10] | STLR W1,[X14] ;
+ DMB ISH       |               | DMB ISH       ;
+               |               | L20:          ;
+exists
+(1:X1=1 /\ 1:X2=0)

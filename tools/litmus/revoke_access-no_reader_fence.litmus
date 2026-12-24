@@ -1,0 +1,16 @@
+AArch64 revoke_access-no_reader_fence
+(* expect: Sometimes
+Without the acquire fence before access_changes is read again. *)
+{
+0:X10=t; 0:X11=c; 0:X12=r;
+1:X10=t; 1:X11=c; 1:X12=r;
+int t=1;
+}
+ P0             | P1            ;
+ STLR WZR,[X10] | LDAR W1,[X11] ;
+ MOV W1,#1      | LDAR W2,[X10] ;
+ STLR W1,[X11]  | LDR W3,[X12]  ;
+ DMB ISH        | LDR W4,[X11]  ;
+ STR W1,[X12]   |               ;
+exists
+(1:X1=0 /\ 1:X2=1 /\ 1:X3=1 /\ 1:X4=0)

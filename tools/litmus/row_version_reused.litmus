@@ -1,0 +1,20 @@
+AArch64 row_version_reused
+(* expect: Never
+A row whose version is used up moves to a new block (HashWriter::renew) before the version
+could come back to an old value.
+x10 = link, x20 = old block (version, word, word), x30 = new block.
+Forbidden: words of two states from one block. *)
+{
+0:X10=l; 0:X30=w;
+1:X10=l;
+l=v; int64_t v[3]={0,0,0}; int64_t w[3]={0,0,0};
+}
+ P0               | P1              ;
+ MOV X1,#1        | LDAR X9,[X10]   ;
+ STR X1,[X30,#8]  | LDAR X1,[X9]    ;
+ STR X1,[X30,#16] | LDR X2,[X9,#8]  ;
+ STLR X30,[X10]   | LDR X3,[X9,#16] ;
+                  | DMB ISHLD       ;
+                  | LDR X4,[X9]     ;
+exists
+(1:X1=0 /\ 1:X4=0 /\ ((1:X2=0 /\ 1:X3=1) \/ (1:X2=1 /\ 1:X3=0)))

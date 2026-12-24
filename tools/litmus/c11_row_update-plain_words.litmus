@@ -1,0 +1,21 @@
+C c11_row_update-plain_words
+(* expect: Undef
+The same with plain words, as the row is really copied: a data race in the language model,
+which no version check can undo. See docs/runtime/ets-lock-free-reads.md. *)
+{}
+P0(atomic_int* v, int* a, int* b) {
+  atomic_store_explicit(v, 1, memory_order_relaxed);
+  atomic_thread_fence(memory_order_release);
+  *a = 1;
+  *b = 1;
+  atomic_store_explicit(v, 2, memory_order_release);
+}
+P1(atomic_int* v, int* a, int* b) {
+  int r1 = atomic_load_explicit(v, memory_order_acquire);
+  int r2 = *a;
+  int r3 = *b;
+  atomic_thread_fence(memory_order_acquire);
+  int r4 = atomic_load_explicit(v, memory_order_relaxed);
+}
+exists
+((1:r1=0 /\ 1:r4=0 /\ (1:r2=1 \/ 1:r3=1)) \/ (1:r1=2 /\ 1:r4=2 /\ (1:r2=0 \/ 1:r3=0)))

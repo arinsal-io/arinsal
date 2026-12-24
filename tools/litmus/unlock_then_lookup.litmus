@@ -1,0 +1,21 @@
+AArch64 unlock_then_lookup
+(* expect: Never
+A process changes a row under a lock and then looks up another one without it, and a second
+process does the same with the rows exchanged. With the lock of erts one of them sees the
+change of the other (Sections::begin_read loads with SeqCst).
+x10 = lock of the changed bucket (held, 1), x11 and x13 = the two links, x12 = Sections.
+Forbidden: neither sees the change. *)
+{
+0:X10=l0; 0:X11=x; 0:X12=s; 0:X13=y;
+1:X10=l1; 1:X11=y; 1:X12=s; 1:X13=x;
+int l0=1; int l1=1;
+}
+ P0                | P1                ;
+ MOV W1,#1         | MOV W1,#1         ;
+ MOV W5,#1         | MOV W5,#1         ;
+ STLR W1,[X11]     | STLR W1,[X11]     ;
+ CASL W5,WZR,[X10] | CASL W5,WZR,[X10] ;
+ LDAR W6,[X12]     | LDAR W6,[X12]     ;
+ LDAR W2,[X13]     | LDAR W2,[X13]     ;
+exists
+(0:X2=0 /\ 1:X2=0)

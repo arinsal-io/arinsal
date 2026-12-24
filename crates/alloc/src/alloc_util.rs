@@ -3803,10 +3803,12 @@ impl AllctrState {
             let base = c.start();
             let end = base + c.size();
             let mut pos = c.first_blk(self.mbc_header_size());
+            // A carrier fetched back from the pool keeps HOMECOMING until its marker is dequeued.
+            let owner = WordView::new(base as *mut u64, CARRIER_ALLCTR_WORD + 1)
+                .read_word(CARRIER_ALLCTR_WORD)
+                .map(|word| word & !(CRR_ALCTR_FLG_HOMECOMING as u64));
             if (!sbc && (base & !SACRR_UNIT_MASK) != 0)
-                || WordView::new(base as *mut u64, CARRIER_ALLCTR_WORD + 1)
-                    .read_word(CARRIER_ALLCTR_WORD)
-                    != Some(crr_allctr_word(self.owner_address(), 0))
+                || owner != Some(crr_allctr_word(self.owner_address(), 0))
             {
                 allocator_abort("Invalid carrier alignment or owner");
             }

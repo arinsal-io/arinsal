@@ -1,0 +1,18 @@
+AArch64 persistent_term_table
+(* expect: Never
+persistent_term makes a new table for a put or an erase that needs one (the table pointer is
+stored after all buckets), beside get/1.
+x10 = the_hash_table, x11 = new table; its mask and a bucket are the words at 0 and 8.
+Forbidden: the lookup uses a mask or a bucket that was not written yet. *)
+{
+0:X10=h; 0:X11=n;
+1:X10=h;
+h=o; int64_t o[2]={1,1}; int64_t n[2]={0,0};
+}
+ P0              | P1            ;
+ MOV X1,#1       | LDAR X9,[X10] ;
+ STR X1,[X11]    | LDR X1,[X9]   ;
+ STR X1,[X11,#8] | ADD X8,X9,#8  ;
+ STLR X11,[X10]  | LDAR X2,[X8]  ;
+exists
+(1:X1=0 \/ 1:X2=0)

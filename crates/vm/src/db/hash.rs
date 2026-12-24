@@ -5,7 +5,7 @@ use crate::ProcessHeap;
 use crate::db::db_alloc::erts_db_alc_mem_update;
 use crate::db::dbterm::raw_lockless::{
     HashWriter, LazySection, ResizeGuard, RowCursor, Sections, copy_bag_elements, copy_bag_rows,
-    copy_row_element, copy_set_row,
+    copy_row_element, copy_set_row, held, relink, take_chain,
 };
 use crate::db::dbterm::{TmpDbTerm, db_free_term, get_term_list};
 use crate::db::flxctr::FlxCtr;
@@ -383,17 +383,20 @@ impl HashDbHandle<'_> {
     #[cold]
     #[inline(never)]
     fn finalize_flags(&mut self, ok: bool, update: &mut DbUpdateTerm, tb: &DbTable) {
-        if update.must_resize() && (ok || self.new == HashNewObject::No) {
+        if self.new != HashNewObject::No && !ok {
+            // The default never was an object of the table: it stays held, so that no lookup
+            // returns it, until its block is freed or written again.
+            update.free_tmp();
+            self.erase_new_object(tb);
+            return;
+        }
+        if update.must_resize() {
             // The held block is replaced, so its version stays odd.
             self.finalize_resize(update, tb);
         } else {
             HashWriter::end_update(update.record().0);
         }
         update.free_tmp();
-        if self.new != HashNewObject::No && !ok {
-            self.erase_new_object(tb);
-            return;
-        }
         if self.new == HashNewObject::Appended {
             self.inc_try_grow(tb);
         } else {
@@ -722,9 +725,10 @@ fn split_bucket(
             counters.unlink(link, &mut free_us);
             free_term_list(counters, free_us);
         } else if node.prefix.hvalue() as usize & mask == new_slot {
-            let mut node = link.take().expect("current bucket link");
-            *link = node.prefix.next.take();
-            moved = &mut moved.insert(node).prefix.next;
+            let mut node = take_chain(link).expect("current bucket link");
+            relink(link, take_chain(&mut node.prefix.next));
+            relink(moved, Some(node));
+            moved = &mut moved.as_mut().expect("the moved row").prefix.next;
         } else {
             link = &mut link.as_mut().expect("current bucket link").prefix.next;
         }
@@ -736,7 +740,8 @@ fn join_bucket(counters: HashWriter<'_>, source: Option<HashDbTerm>, destination
     if source.is_none() {
         return;
     }
-    let tail = std::mem::replace(&mut destination.head, source);
+    let tail = take_chain(&mut destination.head);
+    relink(&mut destination.head, source);
     let mut link = &mut destination.head;
     while let Some(node) = link.as_mut() {
         if node.prefix.pseudo_deleted() {
@@ -747,7 +752,7 @@ fn join_bucket(counters: HashWriter<'_>, source: Option<HashDbTerm>, destination
             link = &mut link.as_mut().expect("current bucket link").prefix.next;
         }
     }
-    *link = tail;
+    relink(link, tail);
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (add_fixed_deletion, alloc_fixdel, link_fixdel), OTP-29.1.1.
@@ -840,8 +845,9 @@ impl HashStorage {
             nslots += EXT_SEGMENT;
         }
         self.locks = HashLocks::new(counters, nlocks, r#type & DB_FREQ_READ != 0);
-        *self.nactive.get_mut() = nslots;
-        *self.szm.get_mut() = nslots.next_power_of_two() - 1;
+        self.nactive.store(nslots, Ordering::Relaxed);
+        self.szm
+            .store(nslots.next_power_of_two() - 1, Ordering::Relaxed);
         self.set_nslots(counters, nslots);
     }
 
@@ -1313,6 +1319,9 @@ impl HashStorage {
         if nitems >= self.shrink_limit() || fixed.load(Ordering::Acquire) != 0 {
             return;
         }
+        // `shrink` of erts takes a `UWord`: a count that went below zero (`ets:take/2` counts the
+        // pseudo-deleted objects between live ones again) never shrinks the table.
+        let nitems = nitems as usize;
         for _ in 0..5 {
             let Some(resize) = self.begin_resizing() else {
                 break;
@@ -1331,7 +1340,7 @@ impl HashStorage {
                 break;
             }
             self.open_section(counters);
-            let source_head = self.segtab.bucket_mut(source, &mut lock).head.take();
+            let source_head = take_chain(&mut self.segtab.bucket_mut(source, &mut lock).head);
             self.nactive.store(source, Ordering::Release);
             if destination == 0 {
                 self.szm.store(low_mask, Ordering::Release);
@@ -1720,7 +1729,6 @@ impl HashStorage {
         }
         self.free_table_continue(counters, reds);
         if *reds >= 0 {
-            self.segtab = Segtab::new();
             let nlocks = self.lock_count();
             self.db_create_hash(&counters, r#type, nlocks);
             self.reset_nitems(&counters);
@@ -2108,7 +2116,7 @@ impl HashStorage {
         if destination == 0 {
             self.szm.store(mask, Ordering::Relaxed);
         }
-        let source_head = self.segtab.bucket_exclusive(source).head.take();
+        let source_head = take_chain(&mut self.segtab.bucket_exclusive(source).head);
         let nslots = self.nslots.load(Ordering::Relaxed);
         let removed = (nslots - source >= EXT_SEGMENT).then(|| {
             let removed = self.segtab.remove_seg(nslots);
@@ -2218,8 +2226,8 @@ fn put_in_bucket(
                     return (true, None, extra_reds);
                 }
                 // Move to the head of the key's run to preserve key insertion order.
-                let mut node = cursor.take().unwrap();
-                *cursor = node.prefix.next.take();
+                let mut node = take_chain(cursor).unwrap();
+                relink(cursor, take_chain(&mut node.prefix.next));
                 revived = Some(node);
                 break;
             }
@@ -2228,8 +2236,8 @@ fn put_in_bucket(
             extra_reds += 1;
         }
         if let Some(mut node) = revived {
-            node.prefix.next = link.take();
-            *link = Some(node);
+            relink(&mut node.prefix.next, take_chain(link));
+            relink(link, Some(node));
             close();
             free_term(&counters, object);
             return (true, None, extra_reds);
@@ -2324,8 +2332,8 @@ fn put_term_in_bucket(
                     close();
                     return Ok((true, None));
                 }
-                let mut node = cursor.take().unwrap();
-                *cursor = node.prefix.next.take();
+                let mut node = take_chain(cursor).unwrap();
+                relink(cursor, take_chain(&mut node.prefix.next));
                 revived = Some(node);
                 break;
             }
@@ -2334,8 +2342,8 @@ fn put_term_in_bucket(
             *consumed_reds_p += 1;
         }
         if let Some(mut node) = revived {
-            node.prefix.next = link.take();
-            *link = Some(node);
+            relink(&mut node.prefix.next, take_chain(link));
+            relink(link, Some(node));
             close();
             return Ok((true, None));
         }
@@ -2723,13 +2731,15 @@ impl HashStorage {
         };
         loop {
             cursor = cursor.next();
-            let Some(row) = cursor
-                .row()
-                .filter(|row| row.prefix.hvalue() == hash && exact_eq(key, row.key(keypos)))
+            let Some((row, (hvalue, deleted))) =
+                cursor.row().map(|row| (row, row.prefix.shared_hvalue()))
             else {
                 break;
             };
-            if !row.prefix.pseudo_deleted() {
+            if hvalue != hash || !exact_eq(key, row.key(keypos)) {
+                break;
+            }
+            if !deleted {
                 *run.rows.get_mut(run.count)? = row;
                 run.count += 1;
             }
@@ -2790,8 +2800,11 @@ pub(super) fn db_member_hash_lockless(tb: &DbTable, key: Term) -> Option<bool> {
     let hash = ets_hash(key);
     let storage = tb.hash_shared();
     let state = storage.sections.begin_read()?;
-    let found = storage.find_lockless(state, tb.keypos(), key, hash)?;
-    Some(matches!(found, Found::Row(..)))
+    match storage.find_lockless(state, tb.keypos(), key, hash)? {
+        Found::Absent => Some(false),
+        // A held row can be the default of an update that fails.
+        Found::Row(row, _) => (!held(row)).then_some(true),
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_erase_hash), OTP-29.1.1.

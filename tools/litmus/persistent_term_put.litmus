@@ -1,0 +1,16 @@
+AArch64 persistent_term_put
+(* expect: Never
+persistent_term:put/2 of a new key or a new value beside get/1 (Table::set_bucket, bucket).
+x10 = bucket word, x11 = the new literal area.
+Forbidden: the lookup reads the area before the term was copied into it. *)
+{
+0:X10=b; 0:X11=n;
+1:X10=b;
+b=o; int64_t o=1; int64_t n=0;
+}
+ P0             | P1            ;
+ MOV X1,#1      | LDAR X9,[X10] ;
+ STR X1,[X11]   | LDR X1,[X9]   ;
+ STLR X11,[X10] |               ;
+exists
+(1:X1=0)

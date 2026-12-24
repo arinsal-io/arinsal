@@ -1271,6 +1271,9 @@ impl TableWriteGuard<'_> {
             (status & !DB_BUSY) | (common.r#type & DB_PROTECTION)
         };
         common.status.set(status);
+        if busy {
+            common.access_changed();
+        }
     }
 
     /// Make the next caller continue releasing the table's objects.
@@ -2074,7 +2077,8 @@ pub struct DbTableCommon {
     /// Who can look up rows without the table lock (docs/runtime/ets-lock-free-reads.md): the
     /// scheduler of this number, or one of the `LOOKUPS_*` values.
     lookups: AtomicU16,
-    /// Changes of the protection and the name so far.
+    /// How often a change began that a lookup may not see a part of: of the protection, of the
+    /// name, or one of several objects ([`Self::hide_from_lookups`]).
     access_changes: AtomicU32,
     continuation_ctx: raw::InsertListContinuation,
 }
@@ -2175,24 +2179,27 @@ impl DbTableCommon {
     /// already begun, so this is for good.
     pub(crate) fn open_private_lookups(&self) {
         if self.lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_OWNER {
-            self.lookups.store(LOOKUPS_ALL, AtomicOrdering::Relaxed);
+            self.lookups.store(LOOKUPS_ALL, AtomicOrdering::Release);
         }
     }
 
-    /// The protection or the name was changed under the write lock. What is written to the table
+    /// The status or the name was changed under the write lock. What is written to the table
     /// from now on is not returned by a lookup that checked the old ones.
     fn access_changed(&self) {
         let changes = self.access_changes.load(AtomicOrdering::Relaxed);
         self.access_changes
             .store(changes.wrapping_add(1), AtomicOrdering::Release);
+        // A release store does not order the stores after it.
+        std::sync::atomic::fence(AtomicOrdering::Release);
     }
 
-    /// Send lookups to the table lock until the returned status is stored back. A change of
-    /// several objects that is atomic to other processes runs like this; the caller holds the
-    /// write lock.
+    /// Send lookups to the table lock until the returned status is stored back, also those that
+    /// have begun and see a part of what follows. A change of several objects that is atomic to
+    /// other processes runs like this; the caller holds the write lock.
     pub(crate) fn hide_from_lookups(&self) -> u32 {
         let status = self.status.get();
         self.status.set(status & !DB_PROTECTION);
+        self.access_changed();
         status
     }
 
@@ -2312,7 +2319,9 @@ impl DbTable {
     fn permits_lockless(&self, pid: Term) -> bool {
         let common = self.common();
         let status = common.status.acquire();
-        let lookups = common.lookups.load(AtomicOrdering::Relaxed);
+        // Until now writers may have changed and freed rows in place, without a word that a
+        // lookup checks. The acquire makes all of that older than the first load of a row.
+        let lookups = common.lookups.load(AtomicOrdering::Acquire);
         if lookups != LOOKUPS_ALL
             && lookups != LOOKUPS_OWNER
             && usize::from(lookups) != crate::erts_get_scheduler_id()
@@ -2328,19 +2337,20 @@ impl DbTable {
 
     /// The first lookup from this scheduler: one scheduler looks up without the lock, then all.
     /// The write lock waits for the writers that still assume that no lookup runs beside them.
+    /// The one that frees a deleted table holds no lock, so a table without access stays as it is.
     #[cold]
     #[inline(never)]
     fn share_lookups(&self) {
         let table = self.write();
-        let lookups = &self.common().lookups;
-        lookups.store(
-            if lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_NONE {
-                crate::erts_get_scheduler_id() as u16
-            } else {
-                LOOKUPS_ALL
-            },
-            AtomicOrdering::Relaxed,
-        );
+        let common = self.common();
+        if common.status.get() & DB_PROTECTION != 0 {
+            let first = common.lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_NONE;
+            let scheduler = crate::erts_get_scheduler_id() as u16;
+            common.lookups.store(
+                if first { scheduler } else { LOOKUPS_ALL },
+                AtomicOrdering::Release,
+            );
+        }
         table.unlock();
     }
 
@@ -2741,6 +2751,41 @@ pub(crate) fn db_info(to: &mut impl std::io::Write, show: bool) {
     erts_db_foreach_table(true, |tb| {
         tb.with_blocked_view(|tb| db_info_print(tb, to, show));
     });
+}
+
+#[cfg(test)]
+mod lookup_state_tests {
+    use super::*;
+
+    /// The one that frees a deleted table walks and frees its rows without a lock and without
+    /// waiting for lookups, so a late first lookup of a scheduler may not begin.
+    #[test]
+    fn a_deleted_table_is_not_shared_with_lookups() {
+        crate::nif_test_support::run_on_normal_scheduler(|| {
+            for deleted in [false, true] {
+                let options = TableOptions {
+                    name: arinsal_term::atoms::TRUE,
+                    named_table: false,
+                    table_type: TableType::Set,
+                    keypos: 1,
+                    protection: Protection::Public,
+                    owner: Term::NIL,
+                    read_concurrency: false,
+                    write_concurrency: WriteConcurrency::Disabled,
+                    decentralized_counters: false,
+                    compressed: false,
+                };
+                let table = std::mem::ManuallyDrop::new(NewTable::new(options, [0, 1, 2]));
+                let table = table.0.table();
+                if deleted {
+                    table.common().hide_from_lookups();
+                }
+                table.share_lookups();
+                let lookups = table.common().lookups.load(AtomicOrdering::Relaxed);
+                assert_eq!(lookups == LOOKUPS_NONE, deleted);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

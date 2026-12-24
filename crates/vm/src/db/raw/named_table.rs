@@ -202,7 +202,7 @@ pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<crate::db::DbTablePtr> 
         for index in 0..size {
             let slot = &*entry_at(entries, index);
             if slot.name.load(Ordering::Relaxed) == name {
-                return NonNull::new(slot.table.load(Ordering::Relaxed)).map(crate::db::DbTablePtr);
+                return NonNull::new(slot.table.load(Ordering::Acquire)).map(crate::db::DbTablePtr);
             }
         }
     }
@@ -345,7 +345,8 @@ unsafe fn write_inline(slot: *mut Entry, name: u64, table: *mut DbTable) {
     // SAFETY: this is the initialized inline slot. Readers may concurrently access both atomics.
     let slot = unsafe { &*slot };
     slot.name.store(name, Ordering::Relaxed);
-    slot.table.store(table, Ordering::Relaxed);
+    // A reader that still has the size of the entry before this one can load the table too.
+    slot.table.store(table, Ordering::Release);
 }
 
 unsafe fn allocated_entries(entries: *mut Entries) -> *mut AllocatedEntries {

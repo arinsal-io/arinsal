@@ -1,0 +1,21 @@
+AArch64 retire_and_new_walk
+(* expect: Never
+The other half of retire_and_free: a walk that begins after its scheduler confirmed a value that
+follows on the writer's own confirmation does not reach the row any more.
+P0 = writer, P1 = scheduler that starts a new walk, P2 = leader.
+x10 = link (0 = old row, 1 = without it), x13 = confirmed value of P0, x14 = current value,
+x15 = confirmed value of P1.
+Forbidden: P1 has seen the value and still loads the old link. *)
+{
+0:X10=k; 0:X13=f;
+1:X10=k; 1:X14=u; 1:X15=g;
+2:X13=f; 2:X14=u;
+}
+ P0            | P1            | P2            ;
+ MOV W1,#1     | LDR W1,[X14]  | LDR W1,[X13]  ;
+ STLR W1,[X10] | STLR W1,[X15] | CBZ W1,L20    ;
+ STLR W1,[X13] | DMB ISH       | STLR W1,[X14] ;
+ DMB ISH       | LDAR W2,[X10] | DMB ISH       ;
+               |               | L20:          ;
+exists
+(1:X1=1 /\ 1:X2=0)

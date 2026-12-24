@@ -1,0 +1,21 @@
+AArch64 private_to_public
+(* expect: Never
+The owner of a table that was private since its creation changed rows in place, then makes the
+table public (set_protection, open_private_lookups).
+x10 = status, x11 = lookups (two bytes in the table), x12 = link, x13 = old row, x14 = new row.
+Forbidden: a lookup that is allowed walks to the old row and reads what was written over it. *)
+{
+0:X10=t; 0:X11=s; 0:X12=k; 0:X13=o; 0:X14=n;
+1:X10=t; 1:X11=s; 1:X12=k;
+k=o; int64_t o=1; int64_t n=2;
+}
+ P0             | P1            ;
+ STLR X14,[X12] | LDAR W2,[X10] ;
+ MOV X4,#9      | LDAR W1,[X11] ;
+ STR X4,[X13]   | CBZ W2,L10    ;
+ MOV W1,#1      | CBZ W1,L10    ;
+ STLR W1,[X11]  | LDAR X9,[X12] ;
+ STLR W1,[X10]  | LDR X3,[X9]   ;
+                | L10:          ;
+exists
+(1:X2=1 /\ 1:X1=1 /\ 1:X3=9)

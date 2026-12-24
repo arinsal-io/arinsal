@@ -206,6 +206,22 @@ fn publish(link: &mut Option<HashDbTerm>, node: *mut HashNode) {
     link_word(link).store(node, Ordering::Release);
 }
 
+/// `*link = rest` inside a [`Sections`] section, whose opening orders all that was written to the
+/// rows before. The caller owns what `link` named.
+#[inline(always)]
+pub(in crate::db) fn relink(link: &mut Option<HashDbTerm>, rest: Option<HashDbTerm>) {
+    link_word(link).store(node_ptr(&rest), Ordering::Relaxed);
+    std::mem::forget(rest);
+}
+
+/// `*link = NULL` as [`relink`]; the chain that was there belongs to the caller.
+#[inline(always)]
+pub(in crate::db) fn take_chain(link: &mut Option<HashDbTerm>) -> Option<HashDbTerm> {
+    let head = link_word(link).load(Ordering::Relaxed);
+    relink(link, None);
+    NonNull::new(head).map(|ptr| HashDbTerm { ptr })
+}
+
 #[inline(always)]
 fn node_ptr(link: &Option<HashDbTerm>) -> *mut HashNode {
     link.as_ref()
@@ -464,7 +480,12 @@ fn store_in_place(row: &mut HashDbTerm, term: Term, keypos: usize) -> bool {
     // writers, and the odd version makes readers discard what they copy meanwhile.
     let first_oh = unsafe {
         if all_immed && row.is_flat_immed() {
-            ptr::copy_nonoverlapping(source, tpl, size);
+            ptr::copy_nonoverlapping(source.add(1), tpl.add(1), keypos - 1);
+            ptr::copy_nonoverlapping(
+                source.add(keypos + 1),
+                tpl.add(keypos + 1),
+                size - keypos - 1,
+            );
             HashWriter::end_update(&mut row.data);
             return true;
         }
@@ -523,6 +544,19 @@ fn version(row: &HashNode) -> Option<u64> {
     (version & VERSION_ONE == 0).then_some(version)
 }
 
+/// Whether a writer holds `row`.
+#[inline(always)]
+pub(in crate::db) fn held(row: &HashNode) -> bool {
+    row.data.meta.atomic().load(Ordering::Relaxed) & VERSION_ONE != 0
+}
+
+/// The words of `row`, whose number is a part of `version`.
+#[inline(always)]
+fn row_words(row: &HashNode, version: u64) -> *const [u64] {
+    let words = ptr::from_ref(&row.data).wrapping_add(1).cast::<u64>();
+    ptr::slice_from_raw_parts(words, (version & (VERSION_ONE - 1)) as usize)
+}
+
 /// Whether what was read from `row` since `version` belongs to one state of the row.
 #[inline(always)]
 fn unchanged(row: &HashNode, version: u64) -> bool {
@@ -575,10 +609,11 @@ fn copy_part(
 #[inline(always)]
 pub(in crate::db) fn copy_set_row(row: &HashNode, dst: &mut ProcessHeapHandle<'_>) -> Option<Term> {
     let version = version(row)?;
-    let words = row.term_size_words();
+    let part = row_words(row, version);
+    let words = part.len();
     let hp = dst.alloc_halloc(words + 2);
     let block = (hp, hp.wrapping_add(words + 2));
-    if !copy_part(row, version, row.words(), block, dst) {
+    if !copy_part(row, version, part, block, dst) {
         return None;
     }
     // SAFETY: the allocation has two more words after the copied tuple.
@@ -619,30 +654,31 @@ pub(in crate::db) fn copy_row_element(
     dst: &mut ProcessHeapHandle<'_>,
 ) -> Option<Result<Term, EtsError>> {
     let version = version(row)?;
-    let words = row.words();
-    // The arity word of a row never changes.
-    let arity = (words[0] >> 6) as usize;
+    let block = row_words(row, version);
+    let words = block.cast::<u64>();
+    // SAFETY: the arity word, which is never written again, or a field of the row, which is a term;
+    // one that a writer is replacing is only used after the version check below.
+    let word = |at: usize| unsafe { Term::from_raw_bits(words.add(at).read_volatile()) };
+    let arity = (word(0).tagged_word() >> 6) as usize;
     if index >= arity {
         return Some(Err(EtsError::BadArg));
     }
-    // SAFETY: a field of the row is a term; one that a writer is replacing is only used after
-    // the version check below.
-    let field =
-        |at: usize| unsafe { Term::from_raw_bits((&raw const words[at + 1]).read_volatile()) };
+    let field = |at: usize| word(at + 1);
     let element = field(index);
     if !element.is_pointer() || element.is_literal() {
         return unchanged(row, version).then_some(Ok(element));
     }
     let word_index =
-        |term: Term| ((term.tagged_word() & !7) as usize).wrapping_sub(words.as_ptr() as usize) / 8;
+        |term: Term| ((term.tagged_word() & !7) as usize).wrapping_sub(words as usize) / 8;
     let end = (index + 1..arity)
         .map(field)
         .find(|next| next.is_pointer() && !next.is_literal())
-        .map_or(words.len(), word_index);
+        .map_or(block.len(), word_index);
     if !unchanged(row, version) {
         return None;
     }
-    let part = &words[word_index(element)..end];
+    let start = word_index(element);
+    let part = ptr::slice_from_raw_parts(words.wrapping_add(start), end - start);
     let hp = dst.alloc_halloc(part.len());
     let block = (hp, hp.wrapping_add(part.len()));
     copy_part(row, version, part, block, dst).then(|| {
@@ -720,9 +756,21 @@ impl RetireList {
     /// destructor.
     #[inline(always)]
     fn with<R>(&self, f: impl FnOnce(&mut RetireLists) -> R) -> R {
-        // SAFETY: only this scheduler's thread uses the list, and no caller of `with` runs
-        // inside another one.
+        // SAFETY: only this scheduler's thread uses the list, or a thread that blocks all
+        // others, and no caller of `with` runs inside another one.
         f(unsafe { &mut *self.0.get() })
+    }
+
+    /// `func(first_oh)` of every row in the list. The caller blocks thread progress, so the
+    /// list's scheduler does not use it.
+    pub(in crate::db) fn foreach_offheap(&self, func: &mut impl FnMut(usize)) {
+        self.with(|lists| {
+            [&lists.unlinked, &lists.waiting, &lists.ready]
+                .into_iter()
+                .flatten()
+                .filter_map(|row| RowCursor(row.as_ptr()).row())
+                .for_each(|row| func(row.data.first_oh()));
+        });
     }
 
     #[inline]
