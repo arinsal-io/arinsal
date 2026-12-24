@@ -7,9 +7,9 @@
 use super::raw::{list_links, node_flags, node_to_main, set_node_flags};
 use super::{
     ContainedNode, MonLnkDistPtr, MonLnkTree, MonLnkTreeYieldState, MonitorData,
-    MonitorDataExtended, MonitorDataHeap, MonitorDataPart, MonitorDataTagged, MonitorOther,
-    MonitorSuspend, NodeHandle, NodePtr, OriginHalf, OriginMonitor, ProcessSuspendMonitor,
-    ReferenceOrder, dl_list_delete, dl_list_insert, node_flag, node_other, node_type, raw,
+    MonitorDataExtended, MonitorDataHeap, MonitorDataPart, MonitorOther, MonitorSuspend,
+    NodeHandle, NodePtr, OriginHalf, OriginMonitor, ProcessSuspendMonitor, ReferenceOrder,
+    dl_list_delete, dl_list_insert, node_flag, node_other, node_type, raw,
 };
 use arinsal_erts_process::unique;
 use arinsal_term::Term;
@@ -327,36 +327,26 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
         raw::resource_ptr(self.node)
     }
 
-    /// `erts_monitor_size(mon)`: this half's share of the monitor block and its extended data.
+    /// `erts_monitor_size(mon)`: this half's share of the monitor block. Like erts it leaves out
+    /// a saved tag and the words reserved for a pending spawn's pid.
     // Port of erts/emulator/beam/erl_monitor_link.c:1205 (erts_monitor_size), OTP-29.1.1.
     pub fn size(self) -> usize {
         let data = MonitorData::<I, O, S>::from_node(self.node);
-        let flags = self.flags();
-        use arinsal_alloc::typed::ErtsAlcType;
-        use std::mem::size_of;
-        let size = match raw::monitor_alloc_type(flags) {
-            ErtsAlcType::MONITOR => size_of::<MonitorDataHeap<I, O, S>>(),
-            ErtsAlcType::MONITOR_TAG => size_of::<MonitorDataTagged<I, O, S>>(),
-            ErtsAlcType::MONITOR_SUSPEND => size_of::<MonitorSuspend<I, O, S>>(),
-            ErtsAlcType::ALIAS => size_of::<MonitorData<I, O, S>>(),
-            ErtsAlcType::MONITOR_EXT => {
-                let other_words = if self.spawn_pending() {
-                    raw::EXTERNAL_PID_HEAP_SIZE
-                } else {
-                    arinsal_term::size_object(node_other(raw::origin_node(data)))
-                };
-                let origin_words = if self.kind() == node_type::MONITOR_RESOURCE {
-                    0
-                } else {
-                    arinsal_term::size_object(node_other(raw::target_node(data)))
-                };
-                let words = other_words
-                    + arinsal_term::size_object(data.reference)
-                    + origin_words
-                    + usize::from(flags & node_flag::TAG != 0);
+        let size = match self.kind() {
+            node_type::MONITOR_ALIAS => size_of::<MonitorData<I, O, S>>(),
+            node_type::MONITOR_SUSPEND => size_of::<MonitorSuspend<I, O, S>>(),
+            _ if self.flags() & node_flag::EXTENDED == 0 => size_of::<MonitorDataHeap<I, O, S>>(),
+            kind => {
+                let mut words = arinsal_term::size_object(data.reference);
+                if matches!(
+                    kind,
+                    node_type::MONITOR_DIST_PROC | node_type::MONITOR_DIST_PORT
+                ) {
+                    words += arinsal_term::size_object(node_other(raw::origin_node(data)))
+                        + arinsal_term::size_object(node_other(raw::target_node(data)));
+                }
                 size_of::<MonitorDataExtended<I, O, S>>() + words * size_of::<u64>()
             }
-            _ => unreachable!("monitor allocation type"),
         };
         size / data.reference_count.load(AtomicOrdering::Relaxed) as usize
     }

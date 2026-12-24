@@ -18,7 +18,6 @@ pub struct DistOrigin {
 }
 
 impl DistOrigin {
-    /// Copy both external terms into the monitor's heap (erts_monitor_create).
     pub fn new(watcher: Term, reference: Term, dist: MonLnkDistPtr) -> Self {
         Self {
             watcher,
@@ -50,13 +49,8 @@ pub enum OriginMonitor {
         object: Term,
     },
     Alias,
-    Suspend,
     /// `ERTS_MON_TYPE_RESOURCE`: its origin belongs to the resource monitor tree.
     Resource,
-    /// `ERTS_MON_TYPE_NODE`, keyed by the node name.
-    Node,
-    /// `ERTS_MON_TYPE_NODES`, keyed by the node monitor options word.
-    Nodes,
     /// `ERTS_MON_TYPE_TIME_OFFSET`: monitors `clock_service` for time offset changes.
     TimeOffset,
     /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
@@ -65,25 +59,6 @@ pub enum OriginMonitor {
 }
 
 impl crate::monitor_link::MonitorDataPart for OriginMonitor {}
-
-impl OriginMonitor {
-    /// The erts monitor type of this entry (`ERTS_MON_TYPE_*`).
-    pub fn kind(&self) -> u32 {
-        use crate::monitor_link::node_type;
-        match self {
-            Self::Process(_) => node_type::MONITOR_PROC,
-            Self::Distributed => node_type::MONITOR_DIST_PROC,
-            Self::Port { .. } | Self::PortOrigin => node_type::MONITOR_PORT,
-            Self::DistPort { .. } => node_type::MONITOR_DIST_PORT,
-            Self::Alias => node_type::MONITOR_ALIAS,
-            Self::Suspend => node_type::MONITOR_SUSPEND,
-            Self::Resource => node_type::MONITOR_RESOURCE,
-            Self::Node => node_type::MONITOR_NODE,
-            Self::Nodes => node_type::MONITOR_NODES,
-            Self::TimeOffset => node_type::MONITOR_TIME_OFFSET,
-        }
-    }
-}
 
 /// Origin state of a local process monitor; the target is the half's `other` and the shared
 /// data is its [`MonitorInfo`].

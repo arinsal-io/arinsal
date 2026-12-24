@@ -94,30 +94,13 @@ fn check(list: &List, areas: &CellAreas) {
     }
 }
 
-fn has_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    let has = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let has = false;
-    has
-}
-
 /// One block at `base`: its verdict and the output it wrote, links made relative.
-fn block_of<const KIND: u8, const ASC: bool>(base: u64, portable: bool) -> Option<Vec<u64>> {
+fn block_of<B: BlockOps, const KIND: u8, const ASC: bool>(base: u64) -> Option<Vec<u64>> {
     let mut out = [0u64; 18];
     let to = out.as_mut_ptr().wrapping_add(2).cast();
-    let good = if portable || !has_avx2() {
-        // SAFETY: the test passes a block inside its list and `to` addresses eight cells.
-        unsafe { Portable::block::<KIND, ASC>(base, to) }
-    } else {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: as above, and AVX2 is present.
-        unsafe {
-            Avx2::block::<KIND, ASC>(base, to)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        unreachable!()
-    };
+    // SAFETY: the test passes a block inside its list, `to` addresses eight cells, and this CPU
+    // has the features of `B`.
+    let good = unsafe { B::block::<KIND, ASC>(base, to) };
     if KIND == REVERSE {
         let start = to as u64;
         out.iter_mut()
@@ -128,23 +111,27 @@ fn block_of<const KIND: u8, const ASC: bool>(base: u64, portable: bool) -> Optio
     good.then(|| out[2..].to_vec())
 }
 
-fn same_blocks<const ASC: bool>(list: &List) {
+/// `B` against the portable block and the cell-by-cell move.
+fn same_blocks<B: BlockOps, const ASC: bool>(list: &List) {
     let base = block_base::<ASC>(list.term(0));
     macro_rules! same {
         ($($kind:expr),+) => {$(
             assert_eq!(
-                block_of::<{ $kind }, ASC>(base, false),
-                block_of::<{ $kind }, ASC>(base, true)
+                block_of::<B, { $kind }, ASC>(base),
+                block_of::<Portable, { $kind }, ASC>(base)
             );
         )+};
     }
     same!(COUNT_BYTES, STORE_BYTES, COUNT_CELLS, REVERSE);
-    for portable in [false, true] {
-        assert_eq!(
-            moved::<ASC>(list, portable),
-            moved_singly(list),
-            "{portable}"
-        );
+    assert_eq!(moved::<B, ASC>(list), moved_singly(list));
+}
+
+/// Every implementation this CPU has.
+fn all_agree<const ASC: bool>(list: &List) {
+    same_blocks::<Portable, ASC>(list);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        same_blocks::<Avx2, ASC>(list);
     }
 }
 
@@ -164,34 +151,26 @@ fn relative(list: &List, words: &[u64], to: &[u64]) -> (Vec<u64>, Vec<u64>) {
     )
 }
 
-fn moved<const ASC: bool>(list: &List, portable: bool) -> Moved {
-    let from = List::new(list.order.clone(), NIL);
-    // Rebuild the words, keeping changed heads.
-    let mut from = from;
-    for (i, w) in from.words.iter_mut().enumerate().step_by(2) {
-        *w = list.words[i];
+/// The list again at another place, with the heads `list` has now.
+fn copy_of(list: &List) -> List {
+    let mut copy = List::new(list.order.clone(), NIL);
+    for (to, from) in copy.words.iter_mut().zip(&list.words).step_by(2) {
+        *to = *from;
     }
+    copy
+}
+
+fn moved<B: BlockOps, const ASC: bool>(list: &List) -> Moved {
+    let from = copy_of(list);
+    let before = from.words.clone();
     let mut to = [0u64; 16];
     let base = block_base::<ASC>(from.term(0));
     let top = to.as_mut_ptr() as u64;
-    let good = if portable || !has_avx2() {
-        // SAFETY: `from` and `to` are private to the test.
-        unsafe { Portable::move_block::<ASC>(base, top) }
-    } else {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: as above, and AVX2 is present.
-        unsafe {
-            Avx2::move_block::<ASC>(base, top)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        unreachable!()
-    };
+    // SAFETY: `from` and `to` are private to the test, and this CPU has the features of `B`.
+    let good = unsafe { B::move_block::<ASC>(base, top) };
     let words = std::hint::black_box(&from.words).clone();
     if !good {
-        assert_eq!(
-            words.iter().step_by(2).collect::<Vec<_>>().len() * 2,
-            words.len()
-        );
+        assert_eq!(words, before);
         assert_eq!(to, [0; 16]);
         return None;
     }
@@ -201,10 +180,7 @@ fn moved<const ASC: bool>(list: &List, portable: bool) -> Moved {
 
 /// Eight `move_cons`, or `None` when a head is no immediate or a link leaves the block's order.
 fn moved_singly(list: &List) -> Moved {
-    let mut from = List::new(list.order.clone(), NIL);
-    for (i, w) in from.words.iter_mut().enumerate().step_by(2) {
-        *w = list.words[i];
-    }
+    let from = copy_of(list);
     let step = from.term(1).wrapping_sub(from.term(0));
     let mut to = [0u64; 16];
     let top = to.as_ptr() as u64;
@@ -235,18 +211,18 @@ fn block_implementations_agree() {
                 let cell = list.order[position];
                 list.words[2 * cell] = head;
                 if order[0] == 0 {
-                    same_blocks::<true>(&list);
+                    all_agree::<true>(&list);
                 } else {
-                    same_blocks::<false>(&list);
+                    all_agree::<false>(&list);
                 }
             }
         }
         // The cell at `position` links two places on.
         let mut order = (0..10).collect::<Vec<_>>();
         order.remove(position + 1);
-        same_blocks::<true>(&List::new(order.clone(), NIL));
+        all_agree::<true>(&List::new(order.clone(), NIL));
         order.iter_mut().for_each(|cell| *cell = 9 - *cell);
-        same_blocks::<false>(&List::new(order, NIL));
+        all_agree::<false>(&List::new(order, NIL));
     }
 }
 

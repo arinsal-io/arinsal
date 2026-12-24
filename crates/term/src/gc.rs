@@ -8,7 +8,7 @@
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
 use crate::message::{erts_foreach_sig_privqs, erts_heap_altact_from_mut, erts_msg_mut};
-use crate::raw::cons_run::{CellAreas, move_run};
+use crate::raw::cons_run::{BLOCK, CellAreas, move_run};
 use crate::raw::heap_frag::{ErlHeapFragment, HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{OffHeapHeader, OffHeapSlot, copy_words};
@@ -497,7 +497,7 @@ impl Copier<'_> {
         mut at: HeapAddr,
         mut top: HeapTop,
     ) -> (HeapAddr, HeapAddr) {
-        // Cells left before the next look for a block; a failed one means the run breaks soon.
+        // Cells left before the next look for a block: a failed one means the run breaks within it.
         let mut singles = 1;
         let mut gval = at.read();
         while gval & 3 == 1 {
@@ -519,7 +519,7 @@ impl Copier<'_> {
             let mut next = at.read();
             singles -= 1;
             if singles == 0 {
-                singles = 8;
+                singles = BLOCK;
                 if next & 3 == 1 {
                     let cells = &self.cells[usize::from(INTO_OLD)];
                     let (list, end) = move_run(cells, gval, next, top.at.addr() as u64);

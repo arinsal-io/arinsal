@@ -14,7 +14,6 @@ use std::ptr::NonNull;
 pub(super) type NodePtr = NonNull<MonLnkNode>;
 
 /// Monitor and link node types (`ERTS_MON_TYPE_*`, `ERTS_LNK_TYPE_*`).
-#[allow(dead_code)]
 pub mod node_type {
     pub const MONITOR_PROC: u32 = 0;
     pub const MONITOR_PORT: u32 = 1;
@@ -33,7 +32,6 @@ pub mod node_type {
 }
 
 /// Node flags (`ERTS_ML_*` in erl_monitor_link.h).
-#[allow(dead_code)]
 pub mod node_flag {
     const TYPE_BITS: u32 = 5;
     pub const TYPE_MASK: u32 = (1 << TYPE_BITS) - 1;

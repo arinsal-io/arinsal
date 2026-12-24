@@ -270,8 +270,7 @@ pub(super) fn elink_refc(elink: NonNull<ELink>) -> u32 {
 
 // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_external_create), OTP-29.1.1.
 pub(super) fn elink_pid(elink: NonNull<ELink>) -> Term {
-    // SAFETY: the caller borrows a half of this live link. The other item was fixed at creation.
-    // SAFETY: the initialized process half is part of the live link allocation.
+    // SAFETY: the caller borrows a half of this live link, whose process half is initialized.
     let half = unsafe { &raw mut (*elink.as_ptr()).proc_half };
     // SAFETY: this field projection stays in the live link; it does not borrow the other half.
     let half = unsafe { NonNull::new_unchecked(half) };
@@ -1095,16 +1094,6 @@ pub(super) fn init_list_links(node: NodePtr, next: NodePtr, prev: NodePtr) {
             next: Some(next),
             prev: Some(prev),
         });
-    }
-}
-
-pub(super) fn monitor_alloc_type(flags: u32) -> ErtsAlcType {
-    match flags & node_flag::TYPE_MASK {
-        node_type::MONITOR_ALIAS => ErtsAlcType::ALIAS,
-        node_type::MONITOR_SUSPEND => ErtsAlcType::MONITOR_SUSPEND,
-        _ if flags & node_flag::EXTENDED != 0 => ErtsAlcType::MONITOR_EXT,
-        _ if flags & node_flag::TAG != 0 => ErtsAlcType::MONITOR_TAG,
-        _ => ErtsAlcType::MONITOR,
     }
 }
 

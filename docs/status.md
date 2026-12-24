@@ -17,5 +17,4 @@ Linux x86-64, Linux arm64 and macOS on Apple silicon are supported; see
 
 ## Performance
 
-No benchmark claims are made here. Performance reports will be linked from this
-page when they are published with a date and method.
+See [Performance](performance.md).

@@ -438,6 +438,59 @@ await_waiting(Pid) ->
     similar_asserts::assert_eq!(expected, CallResult::Ok(OwnedTerm::Atom("true".into())));
 }
 
+/// What one link or one monitor of each kind adds to `process_info(Pid, memory)`: the exact
+/// share erts counts for it, which leaves out a tag.
+#[test]
+fn process_info_memory_of_each_monitor_kind_matches_otp_29() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping process_info monitor memory differential test");
+        return;
+    };
+    let source = r#"
+-module(pinfo_monitor_memory_diff).
+-export([run/0]).
+run() ->
+    Self = self(),
+    %% Room on the heap: no heap fragment and no collection between two measurements.
+    spawn_opt(fun() -> Self ! {result, kinds()} end, [{min_heap_size, 20000}]),
+    receive {result, Result} -> Result end.
+kinds() ->
+    Peer = spawn(fun() -> receive stop -> ok end end),
+    register(pinfo_monitor_memory_peer, Peer),
+    Port = hd(erlang:ports()),
+    Kinds = [{link, fun() -> link(Peer) end},
+             {alias, fun() -> alias() end},
+             {time_offset, fun() -> monitor(time_offset, clock_service) end} |
+             [{{Type, Name, Opts}, fun() -> monitor(Type, Item, Opts) end} ||
+                 {Type, Name, Item} <- [{process, pid, Peer},
+                                        {process, name, pinfo_monitor_memory_peer},
+                                        {port, id, Port}],
+                 Opts <- [[], [{tag, atom}], [{tag, {a, "tuple"}}], [{alias, demonitor}]]]],
+    Result = [{Kind, added(Fun)} || {Kind, Fun} <- Kinds],
+    unlink(Peer),
+    Peer ! stop,
+    Result.
+added(Fun) ->
+    Before = memory(),
+    Keep = Fun(),
+    After = memory(),
+    put(keep, Keep),
+    After - Before.
+memory() -> {memory, Bytes} = process_info(self(), memory), Bytes.
+"#;
+    let beam = reference
+        .compile_named("pinfo_monitor_memory_diff", source, &[])
+        .unwrap();
+    reference.load("pinfo_monitor_memory_diff", &beam).unwrap();
+    let expected = reference.call("pinfo_monitor_memory_diff", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("pinfo_monitor_memory_diff", "run", &[], 1)
+        .unwrap_or_else(|error| panic!("process_info monitor memory scenario: {error}"));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
 /// `erts_process_memory` counts the target's own heap, its links and its monitors: the
 /// differences, not the sizes, are compared with erts.
 #[test]

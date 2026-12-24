@@ -32,6 +32,10 @@ Each release has two builds. The default build is for servers. The `-wx` build
 (version suffix `-wx`) also includes wx and observer for desktop use; it needs
 the wxWidgets libraries on Linux.
 
+## Performance
+
+Arinsal gives the same results as ERTS with less CPU and memory. Supavisor, a PostgreSQL connection pooler written in Elixir, handles 28 to 43 % more transactions per second and needs about 28 % less memory. [Performance](docs/performance.md) has the numbers, how they were made, and where Arinsal is not faster.
+
 ## Platforms
 
 - Linux on x86-64

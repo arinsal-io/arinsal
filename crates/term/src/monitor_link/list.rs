@@ -47,7 +47,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
         self.first.is_none()
     }
 
-    /// `erts_ml_dl_list_insert__`: append before the first node.
+    /// Append `monitor`.
     // Port of erts/emulator/beam/erl_monitor_link.h:1444 (`ERTS_GLB_INLINE erts_monitor_list_insert`),
     // OTP-29.1.1.
     #[inline]
@@ -55,38 +55,15 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
         debug_assert!(monitor.view().is_target());
         let ml = monitor.into_node();
         debug_assert_eq!(node_flags(ml) & node_flag::IN_TABLE, 0);
-        match self.first {
-            None => {
-                raw::init_list_links(ml, ml, ml);
-                self.first = Some(ml);
-            }
-            Some(first) => {
-                let last = list_links(first).prev.expect("circular list");
-                raw::init_list_links(ml, first, last);
-                raw::set_list_prev(first, ml);
-                raw::set_list_next(last, ml);
-            }
-        }
+        dl_list_insert(&mut self.first, ml);
         set_node_flags(ml, node_flags(ml) | node_flag::IN_TABLE);
     }
 
-    /// `erts_ml_dl_list_delete__`.
     // Port of erts/emulator/beam/erl_monitor_link.h:1450 (`ERTS_GLB_INLINE erts_monitor_list_delete`),
     // OTP-29.1.1.
     #[inline]
     fn delete_node(&mut self, ml: NodePtr) {
-        let links = list_links(ml);
-        let next = links.next.expect("circular list");
-        if next == ml {
-            self.first = None;
-        } else {
-            let prev = links.prev.expect("circular list");
-            if self.first == Some(ml) {
-                self.first = Some(next);
-            }
-            raw::set_list_next(prev, next);
-            raw::set_list_prev(next, prev);
-        }
+        dl_list_delete(&mut self.first, ml);
         set_node_flags(ml, node_flags(ml) & !node_flag::IN_TABLE);
     }
 
@@ -260,6 +237,7 @@ pub(super) fn list_foreach_delete_yielding<H: NodeHandle>(
 }
 
 /// `erts_ml_dl_list_insert__`: append `node` before the first node of a circular list.
+#[inline]
 pub(super) fn dl_list_insert(first: &mut Option<NodePtr>, node: NodePtr) {
     match *first {
         None => {
@@ -276,6 +254,7 @@ pub(super) fn dl_list_insert(first: &mut Option<NodePtr>, node: NodePtr) {
 }
 
 /// `erts_ml_dl_list_delete__`.
+#[inline]
 pub(super) fn dl_list_delete(first: &mut Option<NodePtr>, node: NodePtr) {
     let links = list_links(node);
     let next = links.next.expect("circular list");
