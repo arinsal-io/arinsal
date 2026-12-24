@@ -1,8 +1,16 @@
 use super::*;
+use crate::common::args::{ArgLabel, ArgVal};
+use crate::common::bs::{Action, beam_jit_bsm_init, opt_bsm_segments};
 use crate::common::types::{ArgType, type_id};
-use crate::x86::beam_asm_global::GLOBAL_LABELS;
+use crate::x86::beam_asm::Update;
+use crate::x86::beam_asm::register::{ARG1, ARG3, ARG3D, ARG5, RET, RETD};
+use crate::x86::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS, GlobalLabels};
+use crate::x86::beam_asm_module::BeamModuleAssembler;
 use crate::x86::jdump::{beam_register, erts_to_arinsal, gnu_as};
+use crate::x86::rt::{addr, erts_bs_get_utf8};
+use arinsal_term::{Term, atoms};
 use arinsal_x64::buf::Section;
+use arinsal_x64::enc::{self, Gp, Mem, dword_ptr, qword_ptr};
 use similar_asserts::assert_eq;
 use std::path::PathBuf;
 use std::process::Command;

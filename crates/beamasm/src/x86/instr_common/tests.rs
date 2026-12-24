@@ -1,9 +1,13 @@
 use super::*;
-use crate::common::types::ArgType;
-use crate::x86::beam_asm::register::TMP1;
+use crate::common::args::{ArgLabel, ArgVal, Type};
+use crate::common::types::{ArgType, type_id};
+use crate::x86::beam_asm::register::{ARG1, ARG2, TMP1};
+use crate::x86::beam_asm::{BeamAssembler, CpuFeature, TAG_PRIMARY_BOXED, process};
+use crate::x86::beam_asm_module::BeamModuleAssembler;
 use crate::x86::jdump::{
     beam_register, erts_boot_atom_word, erts_dump, gnu_as, gnu_as_variants, op_blocks,
 };
+use arinsal_term::{Term, atoms};
 use arinsal_x64::buf::Section;
 use similar_asserts::assert_eq;
 

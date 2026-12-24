@@ -103,12 +103,8 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         String::from_utf8_lossy(&package.stdout)
     );
 
-    let release_binary = repository.join("target/release/arinsal");
-    let binary = if release_binary.is_file() {
-        release_binary.as_path()
-    } else {
-        Path::new(env!("CARGO_BIN_EXE_arinsal"))
-    };
+    // The programs of the runtime lie beside the binary of this build.
+    let binary = Path::new(env!("CARGO_BIN_EXE_arinsal"));
     let otp = prefix.join("lib/arinsal/otp");
     let mut install = Command::new("bash");
     install

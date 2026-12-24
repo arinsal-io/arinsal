@@ -1,35 +1,31 @@
 //! Port of erts/emulator/beam/jit/x86/instr_common.cpp, OTP-29.1.1.
 
-use crate::common::args::Type;
-use arinsal_x64::enc::{self, Xmm};
+mod compare_shared;
+mod exceptions;
 
-use arinsal_term::{Term, atoms};
-use arinsal_x64::enc::{CondCode, Mem, qword_ptr};
-
-use super::beam_asm::register::{
-    ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG3D, ARG4, ARG5, ARG5D, C_P, E, HTOP, RET, RETB, RETD,
+use crate::common::args::{
+    ArgAtom, ArgLabel, ArgRegister, ArgSmall, ArgSource, ArgVal, ArgWord, ArgYRegister, Relation,
+    Type, memory_relation,
 };
-use super::beam_asm::{
-    BeamAssembler, CpuFeature, Disp, Distance, Imm, TAG_PRIMARY_BOXED, TAG_PRIMARY_LIST,
-    TAG_PRIMARY_MASK, emit_boxed_val, get_arg_ref, get_car_ref, get_cdr_ref, get_y_ref, process,
+use crate::common::types::{BeamModuleAssemblerCommon, type_id};
+use crate::x86::beam_asm::register::{
+    ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG4, C_P, E, HTOP, RET, RETB, RETD,
+};
+use crate::x86::beam_asm::{
+    Disp, Distance, Imm, TAG_PRIMARY_BOXED, TAG_PRIMARY_LIST, TAG_PRIMARY_MASK, Update,
+    emit_boxed_val, get_arg_ref, get_car_ref, get_cdr_ref, get_x_ref_at, get_y_ref, process,
     process_ref, tmp_mem_q,
 };
-use super::beam_asm::{Update, get_x_ref_at};
-use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
-use super::beam_asm_module::{BeamModuleAssembler, Patch, PatchCatch, arg_label, arg_word};
-use super::rt::addr;
-pub use super::rt::{
-    add_stacktrace, build_stacktrace, erl_is_function, erts_cmp_atoms, erts_cmp_compound,
-    erts_continue_exit_process, erts_do_exit_process, erts_pd_hash_get, erts_pd_hash_get_with_hx,
-    erts_sanitize_freason, perf_counter_address, raw_raise,
+use crate::x86::beam_asm_global::GlobalLabels;
+use crate::x86::beam_asm_module::{BeamModuleAssembler, arg_label, arg_word};
+use crate::x86::rt::{
+    addr, erl_is_function, erts_continue_exit_process, erts_do_exit_process, erts_pd_hash_get,
+    erts_pd_hash_get_with_hx, perf_counter_address,
 };
-use crate::common::args::{
-    ArgAtom, ArgLabel, ArgRegister, ArgSmall, ArgSource, ArgVal, ArgWord, ArgYRegister,
-};
-use crate::common::args::{Relation, memory_relation};
-use crate::common::types::{BeamModuleAssemblerCommon, type_id};
-use arinsal_term::TermKind;
 use arinsal_term::raw::{Cons, Tuple, bitstring_extent, term_from_bits};
+use arinsal_term::{Term, TermKind, atoms};
+use arinsal_x64::enc;
+use arinsal_x64::enc::{CondCode, Mem, qword_ptr};
 
 const NIL: i64 = 0x3b;
 const TAG_IMMED1_MASK: i64 = 0x0f;
@@ -39,11 +35,9 @@ const TAG_IMMED1_PORT: i64 = 0x07;
 const TAG_IMMED2_MASK: i64 = 0x3f;
 const TAG_IMMED2_ATOM: i64 = 0x0b;
 const TAG_HEADER_MASK: i64 = 0x3f;
-const TAG_PTR_MASK: i64 = 0x7;
 const TAG_HEADER_POS_BIG: i64 = 0x08;
 const TAG_HEADER_REF: i64 = 0x10;
 const TAG_HEADER_FLOAT: i64 = 0x58;
-const TAG_HEADER_FLOAT_MASKED: i64 = TAG_HEADER_FLOAT & TAG_HEADER_MASK;
 const TAG_HEADER_EXTERNAL_PID: i64 = 0x30;
 const TAG_HEADER_EXTERNAL_PORT: i64 = 0x34;
 const TAG_HEADER_EXTERNAL_REF: i64 = 0x38;
@@ -112,22 +106,6 @@ fn literal_is_empty_map(term: arinsal_term::Term) -> bool {
             .flatmap_keys_tuple()
             .and_then(|keys| Tuple::try_from(keys).ok())
             .is_some_and(|tuple| tuple.arity() == 0)
-}
-
-fn emit_vmovsd(m: &mut BeamAssembler, dst: arinsal_x64::enc::Xmm, src: arinsal_x64::enc::Mem) {
-    if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-        m.emit(|e| e.vmovsd_xm(dst, src))
-    } else {
-        m.emit(|e| e.movsd_xm(dst, src))
-    }
-}
-
-fn emit_vucomisd_xx(m: &mut BeamAssembler, lhs: arinsal_x64::enc::Xmm, rhs: arinsal_x64::enc::Xmm) {
-    if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-        m.emit(|e| e.vucomisd_xx(lhs, rhs))
-    } else {
-        m.emit(|e| e.ucomisd_xx(lhs, rhs))
-    }
 }
 
 fn arg_ref(arg: ArgVal, size: u8) -> Mem {
@@ -1099,349 +1077,6 @@ impl BeamModuleAssembler {
     }
 }
 
-impl BeamGlobalAssembler {
-    /// Compares the literal cons chain element by element.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1728-1767
-    // (emit_is_eq_exact_list_shared), OTP-29.1.1.
-    pub(crate) fn emit_is_eq_exact_list_shared(&mut self) {
-        let loop_label = self.asm.new_label();
-        let mid = self.asm.new_label();
-        let done = self.asm.new_label();
-        self.asm.short_jmp(mid);
-        self.asm.bind(loop_label);
-        self.asm.emit_ptr_val(ARG1, ARG1);
-        self.asm.emit_ptr_val(ARG2, ARG2);
-        self.asm.emit(|e| e.mov_rm(RET, get_car_ref(ARG1, 8)));
-        self.asm.emit(|e| e.mov_rm(ARG1, get_cdr_ref(ARG1, 8)));
-        self.asm.emit(|e| e.cmp_mr(get_car_ref(ARG2, 8), RET));
-        self.asm.short_jcc(CondCode::NE, done);
-        self.asm.emit(|e| e.mov_rm(ARG2, get_cdr_ref(ARG2, 8)));
-        self.asm.bind(mid);
-        self.asm.emit(|e| e.cmp_rr(ARG1, ARG2));
-        self.asm.short_jcc(CondCode::E, done);
-        self.asm.emit(|e| e.mov_rr(RETD, ARG1D));
-        self.asm.emit(|e| e.or_rr(RETD, ARG2D));
-        self.asm.emit_is_not_cons(loop_label, RET, Distance::Long);
-        self.asm.emit(|e| e.cmp_ri(RETB, 0));
-        self.asm.bind(done);
-        self.asm.emit(|e| e.ret());
-    }
-
-    /// Compares a literal tuple, bignum or float's heap words.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1770-1818
-    // (emit_is_eq_exact_shallow_boxed_shared), OTP-29.1.1.
-    pub(crate) fn emit_is_eq_exact_shallow_boxed_shared(&mut self) {
-        let loop_label = self.asm.new_label();
-        let done = self.asm.new_label();
-        let not_equal = self.asm.new_label();
-        self.asm.emit(|e| e.mov_rr(RETD, ARG1D));
-        self.asm.emit(|e| e.or_rr(RETD, ARG2D));
-        self.asm.emit_is_boxed(not_equal, RET, Distance::Long);
-        self.asm.emit(|e| e.and_ri(ARG1, !TAG_PTR_MASK));
-        self.asm.emit(|e| e.and_ri(ARG2, !TAG_PTR_MASK));
-        self.asm.emit(|e| e.mov_rm(ARG3, qword_ptr(ARG1, 0)));
-        self.asm.emit(|e| e.shr_ri(ARG3, HEADER_ARITY_OFFS));
-        self.asm.emit(|e| e.dec_r(ARG3));
-        self.asm.mov_imm(ARG4, 0);
-        self.asm.bind(loop_label);
-        if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-            self.asm
-                .emit(|e| e.vmovdqu_xm(Xmm(0), Mem::base_index(ARG1, ARG4, 0, 0, 16)));
-            self.asm
-                .emit(|e| e.vpxor_xxm(Xmm(0), Xmm(0), Mem::base_index(ARG2, ARG4, 0, 0, 16)));
-            self.asm.emit(|e| e.vptest_xx(Xmm(0), Xmm(0)));
-        } else {
-            let lhs0 = Mem::base_index(ARG1, ARG4, 0, 0, 8);
-            let rhs0 = Mem::base_index(ARG2, ARG4, 0, 0, 8);
-            let lhs1 = Mem::base_index(ARG1, ARG4, 0, 8, 8);
-            let rhs1 = Mem::base_index(ARG2, ARG4, 0, 8, 8);
-            self.asm.emit(|e| e.mov_rm(RET, lhs0));
-            self.asm.emit(|e| e.cmp_rm(RET, rhs0));
-            self.asm.short_jcc(CondCode::NE, done);
-            self.asm.emit(|e| e.mov_rm(RET, lhs1));
-            self.asm.emit(|e| e.cmp_rm(RET, rhs1));
-        }
-        self.asm.short_jcc(CondCode::NE, done);
-        self.asm.emit(|e| e.add_ri(ARG4, 16));
-        self.asm.emit(|e| e.sub_ri(ARG3, 2));
-        self.asm.jcc(CondCode::GE, loop_label);
-        self.asm.emit(|e| e.cmp_ri(ARG3.r8(), -2));
-        self.asm.short_jcc(CondCode::E, done);
-        let lhs = Mem::base_index(ARG1, ARG4, 0, 0, 8);
-        let rhs = Mem::base_index(ARG2, ARG4, 0, 0, 8);
-        self.asm.emit(|e| e.mov_rm(RET, lhs));
-        self.asm.emit(|e| e.cmp_rm(RET, rhs));
-        self.asm.bind(done);
-        self.asm.emit(|e| e.ret());
-        self.asm.bind(not_equal);
-        self.asm.emit(|e| e.cmp_ri(RETB, 0));
-        self.asm.emit(|e| e.ret());
-    }
-}
-
-impl BeamGlobalAssembler {
-    /// Compares numeric terms for arithmetic equality, returning flags for the caller.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2138-2179
-    // (emit_arith_eq_shared), OTP-29.1.1.
-    pub(crate) fn emit_arith_eq_shared(&mut self) {
-        let generic = self.asm.new_label();
-        self.asm.emit(|e| e.mov_rr(ARG3D, ARG1D));
-        self.asm.emit(|e| e.or_rr(ARG3D, ARG2D));
-        self.asm.emit(|e| e.and_ri(ARG3D, 1));
-        self.asm.short_jcc(CondCode::NE, generic);
-        let boxed = self.asm.emit_ptr_val(ARG3, ARG1);
-        self.asm
-            .emit(|e| e.mov_rm(ARG3, emit_boxed_val(boxed, 0, 8)));
-        let boxed = self.asm.emit_ptr_val(ARG5, ARG2);
-        self.asm
-            .emit(|e| e.mov_rm(ARG5, emit_boxed_val(boxed, 0, 8)));
-        self.asm.emit(|e| e.and_ri(ARG3D, TAG_HEADER_MASK));
-        self.asm.emit(|e| e.and_ri(ARG5D, TAG_HEADER_MASK));
-        self.asm.emit(|e| e.sub_ri(ARG3D, TAG_HEADER_FLOAT_MASKED));
-        self.asm.emit(|e| e.sub_ri(ARG5D, TAG_HEADER_FLOAT_MASKED));
-        self.asm.emit(|e| e.or_rr(ARG3D, ARG5D));
-        self.asm.short_jcc(CondCode::NE, generic);
-
-        let boxed = self.asm.emit_ptr_val(ARG1, ARG1);
-        emit_vmovsd(&mut self.asm, Xmm(0), emit_boxed_val(boxed, 8, 8));
-        let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
-        emit_vmovsd(&mut self.asm, Xmm(1), emit_boxed_val(boxed, 8, 8));
-        emit_vucomisd_xx(&mut self.asm, Xmm(0), Xmm(1));
-        self.asm.emit(|e| e.ret());
-
-        self.asm.bind(generic);
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.mov_imm(ARG3, 0);
-        self.asm.mov_imm(ARG4, 1);
-        self.asm.runtime_call(addr(erts_cmp_compound as *const ()));
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.emit(|e| e.ret());
-    }
-
-    /// Compares terms in Erlang term order, returning flags for the caller.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2222-2319
-    // (emit_arith_compare_shared), OTP-29.1.1.
-    pub(crate) fn emit_arith_compare_shared(&mut self) {
-        let atom_compare = self.asm.new_label();
-        let generic_compare = self.asm.new_label();
-        self.asm.emit_enter_frame();
-
-        self.asm.emit(|e| e.mov_rr(ARG3D, ARG1D));
-        self.asm.emit(|e| e.or_rr(ARG3D, ARG2D));
-        self.asm.emit(|e| e.and_ri(ARG3D, 1));
-        self.asm.short_jcc(CondCode::NE, atom_compare);
-        let boxed = self.asm.emit_ptr_val(ARG3, ARG1);
-        self.asm
-            .emit(|e| e.mov_rm(ARG3, emit_boxed_val(boxed, 0, 8)));
-        let boxed = self.asm.emit_ptr_val(ARG5, ARG2);
-        self.asm
-            .emit(|e| e.mov_rm(ARG5, emit_boxed_val(boxed, 0, 8)));
-        self.asm.emit(|e| e.and_ri(ARG3D, TAG_HEADER_MASK));
-        self.asm.emit(|e| e.and_ri(ARG5D, TAG_HEADER_MASK));
-        self.asm.emit(|e| e.sub_ri(ARG3D, TAG_HEADER_FLOAT_MASKED));
-        self.asm.emit(|e| e.sub_ri(ARG5D, TAG_HEADER_FLOAT_MASKED));
-        self.asm.emit(|e| e.or_rr(ARG3D, ARG5D));
-        self.asm.jcc(CondCode::NE, generic_compare);
-        let boxed = self.asm.emit_ptr_val(ARG1, ARG1);
-        emit_vmovsd(&mut self.asm, Xmm(0), emit_boxed_val(boxed, 8, 8));
-        let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
-        emit_vmovsd(&mut self.asm, Xmm(1), emit_boxed_val(boxed, 8, 8));
-        emit_vucomisd_xx(&mut self.asm, Xmm(0), Xmm(1));
-        self.asm.emit(|e| e.setcc_r(CondCode::A, enc::AL));
-        self.asm.emit(|e| e.setcc_r(CondCode::B, enc::AH));
-        self.asm.emit(|e| e.sub_rr(enc::AL, enc::AH));
-        self.asm.emit_leave_frame();
-        self.asm.emit(|e| e.ret());
-
-        self.asm.bind(atom_compare);
-        self.asm.emit(|e| e.mov_rr(ARG3D, ARG1D));
-        self.asm.emit(|e| e.mov_rr(ARG5D, ARG2D));
-        self.asm.emit(|e| e.and_ri(ARG3D, TAG_IMMED2_MASK));
-        self.asm.emit(|e| e.and_ri(ARG5D, TAG_IMMED2_MASK));
-        self.asm.emit(|e| e.sub_ri(ARG3D, TAG_IMMED2_ATOM));
-        self.asm.emit(|e| e.sub_ri(ARG5D, TAG_IMMED2_ATOM));
-        self.asm.emit(|e| e.or_rr(ARG3D, ARG5D));
-        self.asm.jcc(CondCode::NE, generic_compare);
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.runtime_call(addr(erts_cmp_atoms as *const ()));
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.asm.emit(|e| e.test_rr(RETD, RETD));
-        self.asm.emit_leave_frame();
-        self.asm.emit(|e| e.ret());
-
-        self.asm.bind(generic_compare);
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.mov_imm(ARG3, 0);
-        self.asm.mov_imm(ARG4, 0);
-        self.asm.runtime_call(addr(erts_cmp_compound as *const ()));
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.emit_leave_frame();
-        self.asm.emit(|e| e.ret());
-    }
-
-    /// Compares a source against an inclusive integer range using float and generic fallbacks.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2577-2652
-    // (emit_is_in_range_shared), OTP-29.1.1.
-    pub(crate) fn emit_is_in_range_shared(&mut self) {
-        let immediate = self.asm.new_label();
-        let generic_compare = self.asm.new_label();
-        let done = self.asm.new_label();
-        self.asm.emit_is_boxed(immediate, ARG1, Distance::Long);
-        let boxed = self.asm.emit_ptr_val(ARG4, ARG1);
-        self.asm
-            .emit(|e| e.cmp_mi(emit_boxed_val(boxed, 0, 8), TAG_HEADER_FLONUM));
-        self.asm.short_jcc(CondCode::NE, generic_compare);
-        emit_vmovsd(&mut self.asm, Xmm(0), emit_boxed_val(boxed, 8, 8));
-        self.asm.emit(|e| e.sar_ri(ARG2, TAG_IMMED1_SIZE));
-        self.asm.emit(|e| e.sar_ri(ARG3, TAG_IMMED1_SIZE));
-        if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-            self.asm.emit(|e| e.vcvtsi2sd_xxr(Xmm(1), Xmm(1), ARG2));
-            self.asm.emit(|e| e.vcvtsi2sd_xxr(Xmm(2), Xmm(2), ARG3));
-        } else {
-            self.asm.emit(|e| e.cvtsi2sd_xr(Xmm(1), ARG2));
-            self.asm.emit(|e| e.cvtsi2sd_xr(Xmm(2), ARG3));
-        }
-        self.asm.mov_imm(RET, u64::MAX);
-        self.asm.mov_imm(enc::RCX, 0);
-        emit_vucomisd_xx(&mut self.asm, Xmm(0), Xmm(2));
-        self.asm.emit(|e| e.setcc_r(CondCode::A, enc::CL));
-        emit_vucomisd_xx(&mut self.asm, Xmm(1), Xmm(0));
-        self.asm.emit(|e| e.cmovcc_rr(CondCode::BE, RET, enc::RCX));
-        self.asm.emit(|e| e.cmp_ri(RET, 0));
-        self.asm.emit(|e| e.ret());
-
-        self.asm.bind(immediate);
-        self.asm.mov_imm(RET, 1);
-        self.asm.emit(|e| e.cmp_ri(RET, 0));
-        self.asm.emit(|e| e.ret());
-
-        self.asm.bind(generic_compare);
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG1));
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3));
-        self.asm.mov_imm(ARG3, 0);
-        self.asm.mov_imm(ARG4, 0);
-        self.asm.runtime_call(addr(erts_cmp_compound as *const ()));
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.jcc(CondCode::S, done);
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
-        self.asm.mov_imm(ARG3, 0);
-        self.asm.mov_imm(ARG4, 0);
-        self.asm.runtime_call(addr(erts_cmp_compound as *const ()));
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.bind(done);
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.asm.emit(|e| e.ret());
-    }
-
-    /// Checks `Src >= A && Src < B` after generic term comparisons.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2776-2822
-    // (emit_is_ge_lt_shared), OTP-29.1.1.
-    pub(crate) fn emit_is_ge_lt_shared(&mut self) {
-        let done = self.asm.new_label();
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG1));
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3));
-        self.asm.mov_imm(ARG3, 0);
-        self.asm.mov_imm(ARG4, 0);
-        self.asm.runtime_call(addr(erts_cmp_compound as *const ()));
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.short_jcc(CondCode::S, done);
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(1)));
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(0)));
-        self.asm.mov_imm(ARG3, 0);
-        self.asm.mov_imm(ARG4, 0);
-        self.asm.runtime_call(addr(erts_cmp_compound as *const ()));
-        self.asm.mov_imm(ARG1, u64::MAX);
-        self.asm.mov_imm(ARG4, 1);
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.emit(|e| e.cmovcc_rr(CondCode::S, RET, ARG1));
-        self.asm.emit(|e| e.cmovcc_rr(CondCode::G, RET, ARG4));
-        self.asm.emit(|e| e.add_ri(RET, 1));
-        self.asm.bind(done);
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.asm.emit(|e| e.ret());
-    }
-}
-
-impl BeamGlobalAssembler {
-    /// Attaches a stacktrace to an error reason: `ARG3` is the reason, `ARG2` the trace.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3138-3152 (emit_raise_shared),
-    // OTP-29.1.1.
-    pub(crate) fn emit_raise_shared(&mut self) {
-        let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG3));
-        a.emit(|e| e.mov_mr(process_ref(process::FTRACE, 8), ARG2));
-        a.emit_enter_runtime(Update::NONE);
-        a.emit(|e| e.mov_rr(ARG1, C_P));
-        a.runtime_call(addr(erts_sanitize_freason as *const ()));
-        a.emit_leave_runtime(Update::NONE);
-        a.mov_imm(ARG4, 0);
-        let label = self.label(GlobalLabels::RaiseException);
-        self.asm.jmp(label);
-    }
-
-    /// The value of a `catch`: a thrown value as is, an error reason with its stacktrace,
-    /// anything else as `{'EXIT', Reason}`; class in x3, value in x1, trace in x2, result in
-    /// x0.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3021-3083 (emit_catch_end_shared),
-    // OTP-29.1.1.
-    pub(crate) fn emit_catch_end_shared(&mut self) {
-        let throw = Imm::from(Term::atom(atoms::THROW));
-        let error = Imm::from(Term::atom(atoms::ERROR));
-        let exit = Imm::from(Term::atom(atoms::EXIT_2));
-        let garbage_collect = self.label(GlobalLabels::GarbageCollect);
-        let a = &mut self.asm;
-        let (not_throw, not_error, after_gc) = (a.new_label(), a.new_label(), a.new_label());
-        a.emit_enter_frame();
-        // Load thrown value / reason into ARG2 for add_stacktrace.
-        a.emit(|e| e.mov_rm(ARG2, get_x_ref_at(1, 8)));
-        a.emit(|e| e.cmp_mi(get_x_ref_at(3, 8), throw.get()));
-        a.short_jcc(CondCode::NE, not_throw);
-        // Thrown value, return it in x0.
-        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG2));
-        a.emit_leave_frame();
-        a.emit(|e| e.ret());
-
-        a.bind(not_throw);
-        a.emit(|e| e.cmp_mi(get_x_ref_at(3, 8), error.get()));
-        a.jcc(CondCode::NE, not_error);
-        // This is an error, attach a stacktrace to the reason.
-        a.emit_enter_runtime(Update::HEAP_ALLOC);
-        a.emit(|e| e.mov_rr(ARG1, C_P));
-        a.emit(|e| e.mov_rm(ARG3, get_x_ref_at(2, 8)));
-        a.runtime_call(addr(add_stacktrace as *const ()));
-        a.emit_leave_runtime(Update::HEAP_ALLOC);
-        // not_error assumes stacktrace/reason is in ARG2.
-        a.emit(|e| e.mov_rr(ARG2, RET));
-
-        a.bind(not_error);
-        let bytes_needed = Disp::try_from((3 + arinsal_term::s_reserved()) * 8)
-            .expect("catch tuple heap displacement");
-        a.emit(|e| e.lea(ARG3, qword_ptr(HTOP, bytes_needed.get())));
-        a.emit(|e| e.cmp_rr(ARG3, E));
-        a.short_jcc(CondCode::BE, after_gc);
-        // Preserve stacktrace / reason.
-        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG2));
-        a.mov_imm(ARG4, 1);
-        a.aligned_call_label(garbage_collect);
-        a.emit(|e| e.mov_rm(ARG2, get_x_ref_at(0, 8)));
-        a.bind(after_gc);
-        // make_arityval(2).
-        a.emit(|e| e.mov_mi(qword_ptr(HTOP, 0), 2 << 6));
-        a.emit(|e| e.mov_mi(qword_ptr(HTOP, 8), exit.get()));
-        a.emit(|e| e.mov_mr(qword_ptr(HTOP, 16), ARG2));
-        a.emit(|e| e.lea(RET, qword_ptr(HTOP, 2)));
-        a.emit(|e| e.add_ri(HTOP, 24));
-        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
-        a.emit_leave_frame();
-        a.emit(|e| e.ret());
-    }
-}
-
 impl BeamModuleAssembler {
     /// `emit_gc_test_preserve(Need, Live, Preserve, preserve_reg)`: a heap test whose garbage
     /// collection keeps `preserve` (held in `preserve_reg`) alive.
@@ -1734,163 +1369,7 @@ impl BeamModuleAssembler {
     }
 }
 
-// Port of erts/emulator/beam/jit/x86/instr_common.cpp:82-106, 2966-3197, OTP-29.1.1.
 impl BeamModuleAssembler {
-    /// Emits the common raise path after setting `freason`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:82-86 (emit_error), OTP-29.1.1.
-    fn emit_error(&mut self, reason: u64) {
-        self.asm
-            .emit(|e| e.mov_mi(process_ref(process::FREASON, 8), reason as i64));
-        self.emit_raise_exception()
-    }
-
-    /// `badmatch(Src)`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2966-2969 (emit_badmatch), OTP-29.1.1.
-    pub fn emit_badmatch(&mut self, src: ArgVal) {
-        self.mov_arg_to_mem(process_ref(process::FVALUE, 8), src, ARG1);
-        self.emit_error(crate::exc::EXC_BADMATCH)
-    }
-
-    /// `case_end(Src)`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2971-2974 (emit_case_end), OTP-29.1.1.
-    pub fn emit_case_end(&mut self, src: ArgVal) {
-        self.mov_arg_to_mem(process_ref(process::FVALUE, 8), src, ARG1);
-        self.emit_error(crate::exc::EXC_CASE_CLAUSE)
-    }
-
-    /// Raises `system_limit`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2976-2978
-    // (emit_system_limit_body), OTP-29.1.1.
-    pub fn emit_system_limit_body(&mut self) {
-        self.emit_error(crate::exc::EXC_SYSTEM_LIMIT)
-    }
-
-    /// Raises `if_clause`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2980-2982 (emit_if_end), OTP-29.1.1.
-    pub fn emit_if_end(&mut self) {
-        self.emit_error(crate::exc::EXC_IF_CLAUSE)
-    }
-
-    /// `badrecord(Src)`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2984-2987 (emit_badrecord), OTP-29.1.1.
-    pub fn emit_badrecord(&mut self, src: ArgVal) {
-        self.mov_arg_to_mem(process_ref(process::FVALUE, 8), src, ARG1);
-        self.emit_error(crate::exc::EXC_BADRECORD)
-    }
-
-    /// Registers a catch handler and leaves its tag for `patch_catches`.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:2989-3011 (emit_catch), OTP-29.1.1.
-    pub fn emit_catch(&mut self, catch_tag: ArgVal, handler: ArgVal) {
-        debug_assert!(catch_tag.is_y_register(), "catch tag must be a Y register");
-        let handler = self.resolve_beam_label(arg_label(handler));
-        self.asm.emit(|e| e.inc_m(process_ref(process::CATCHES, 8)));
-        let patch_at = self.asm.new_label();
-        self.asm.bind(patch_at);
-        self.asm.emit(|e| e.mov_ri(RETD, i32::MAX as i64));
-        self.mov_arg_from_reg(catch_tag, RET);
-        self.catches.push(PatchCatch {
-            patch: Patch {
-                at: patch_at,
-                ptr_offs: 1,
-                val_offs: 0,
-            },
-            handler,
-        });
-    }
-
-    /// Stores `Src` and raises with the `try_clause` reason.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3133-3135 (emit_try_case_end),
-    // OTP-29.1.1.
-    pub fn emit_try_case_end(&mut self, src: ArgVal) {
-        self.mov_arg_to_mem(process_ref(process::FVALUE, 8), src, ARG1);
-        self.emit_error(crate::exc::EXC_TRY_CLAUSE)
-    }
-
-    /// Handles an exception marker in X0 after clearing the active catch.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3089-3097 (emit_catch_end),
-    // OTP-29.1.1.
-    pub fn emit_catch_end(&mut self, catch_tag: ArgVal) {
-        let next = self.asm.new_label();
-        self.emit_try_end(catch_tag);
-        self.asm
-            .emit(|e| e.cmp_mi(get_x_ref_at(0, 8), arinsal_term::THE_NON_VALUE as i64));
-        self.asm.short_jcc(CondCode::NE, next);
-        let fragment = self.ga_get(GlobalLabels::CatchEndShared);
-        self.asm.fragment_call_abs(fragment);
-        self.asm.bind(next);
-    }
-
-    /// Decrements the catch count and clears its Y slot.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3100-3103 (emit_try_end), OTP-29.1.1.
-    pub fn emit_try_end(&mut self, catch_tag: ArgVal) {
-        self.asm.emit(|e| e.dec_m(process_ref(process::CATCHES, 8)));
-        self.mov_arg_word(catch_tag, Term::NIL.word(), ARG1)
-    }
-
-    /// Decrements the catch count and deallocates its frame.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3105-3108
-    // (emit_try_end_deallocate), OTP-29.1.1.
-    pub fn emit_try_end_deallocate(&mut self, deallocate: ArgVal) {
-        self.asm.emit(|e| e.dec_m(process_ref(process::CATCHES, 8)));
-        self.emit_deallocate(deallocate)
-    }
-
-    /// Transfers the caught exception class from X3 to X0.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3110-3130 (emit_try_case), OTP-29.1.1.
-    pub fn emit_try_case(&mut self, _catch_tag: ArgVal) {
-        self.asm.emit(|e| e.dec_m(process_ref(process::CATCHES, 8)));
-        self.asm.emit(|e| e.mov_rm(RET, get_x_ref_at(3, 8)));
-        self.asm.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
-    }
-
-    /// Raises with the provided stacktrace and value through the shared fragment.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3154-3164 (emit_raise), OTP-29.1.1.
-    pub fn emit_raise(&mut self, trace: ArgVal, value: ArgVal) {
-        let fragment = self.ga_get(GlobalLabels::RaiseShared);
-        self.mov_arg_to_reg(ARG3, value);
-        self.mov_arg_to_reg(ARG2, trace);
-        // `fragment_call(resolve_fragment(ga->get_raise_shared()))`: a call to the module's
-        // thunk of the fragment.
-        let thunk = self.resolve_fragment(fragment);
-        self.asm.fragment_call(thunk);
-        self.last_error_offset = self.asm.a.offset();
-    }
-
-    /// Builds the stacktrace for X0 through the runtime helper.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3166-3178
-    // (emit_build_stacktrace), OTP-29.1.1.
-    pub fn emit_build_stacktrace(&mut self) {
-        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0));
-        self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
-        self.asm.runtime_call(addr(build_stacktrace as *const ()));
-        self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
-        self.asm.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
-    }
-
-    /// Re-raises X2's saved trace, X0's class, and X1's value.
-    // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3179-3197 (emit_raw_raise),
-    // OTP-29.1.1.
-    pub fn emit_raw_raise(&mut self) {
-        let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG1, ArgVal::xreg(2));
-        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0));
-        self.mov_arg_to_reg(ARG3, ArgVal::xreg(1));
-        self.asm.emit_enter_runtime(Update::NONE);
-        self.asm.emit(|e| e.mov_rr(ARG4, C_P));
-        self.asm.runtime_call(addr(raw_raise as *const ()));
-        self.asm.emit_leave_runtime(Update::NONE);
-        self.asm.emit(|e| e.test_rr(RET, RET));
-        self.asm.short_jcc(CondCode::NE, next);
-        self.emit_raise_exception();
-        self.asm.bind(next);
-        self.mov_arg_to_mem(
-            get_x_ref_at(0, 8),
-            ArgVal::immed(Term::atom(atoms::BADARG).word()),
-            ARG1,
-        )
-    }
-
     /// Returns `true` in X0 and calls the shared dispatch return fragment.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3254-3263 (emit_i_yield), OTP-29.1.1.
     pub fn emit_i_yield(&mut self) {
