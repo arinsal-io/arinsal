@@ -335,7 +335,7 @@ impl Store {
             .store(update.fast_update_index, Ordering::Relaxed);
         self.fast_update
             .term
-            .store(term.tagged_word(), Ordering::Relaxed);
+            .store(new_bucket(term), Ordering::Relaxed);
         self.active_table().as_ptr()
     }
 
@@ -344,10 +344,9 @@ impl Store {
         let current = self.active_table();
         if next == current.as_ptr() {
             let index = self.fast_update.index.load(Ordering::Relaxed);
-            let term = self.fast_update.term.load(Ordering::Relaxed);
-            // SAFETY: stage_update transferred ownership of the new literal to this store.
-            let term = unsafe { Term::from_raw_bits(term) };
-            current.replace(index, term).map(DeleteOp::tuple)
+            // stage_update transferred ownership of the new literal to this store.
+            let word = self.fast_update.term.load(Ordering::Relaxed);
+            current.replace(index, word).map(DeleteOp::tuple)
         } else {
             self.table.store(next, Ordering::Release);
             Some(DeleteOp::table(Table::from_raw(current.as_ptr())))
@@ -690,6 +689,30 @@ impl Iterator for DeleteList {
     }
 }
 
+/// The word of an empty bucket.
+const EMPTY_BUCKET: u64 = Term::NIL.tagged_word() << HASH_BITS;
+/// A bucket word is the tuple's 48-bit address above the 16 highest bits of the key's hash.
+const HASH_BITS: u32 = 16;
+
+fn tagged_bucket(tuple: Term, hash: u64) -> u64 {
+    debug_assert_eq!(tuple.tagged_word() >> (64 - HASH_BITS), 0);
+    tuple.tagged_word() << HASH_BITS | hash >> (64 - HASH_BITS)
+}
+
+/// The bucket word of a `{Key, Value}` tuple or NIL.
+fn new_bucket(value: Term) -> u64 {
+    if value == Term::NIL {
+        EMPTY_BUCKET
+    } else {
+        tagged_bucket(value, lookup_hash(Bucket(value).pair().0))
+    }
+}
+
+fn bucket_term(word: u64) -> Term {
+    // SAFETY: a bucket word holds NIL or the address of a live two-tuple above its hash bits.
+    unsafe { Term::from_raw_bits(word >> HASH_BITS) }
+}
+
 /// The active or temporary table address protected by update permission and thread progress.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TableRef(NonNull<HashTable>);
@@ -768,22 +791,27 @@ impl TableRef {
     }
 
     // Port of erl_bif_persistent.c (set_bucket/get_bucket).
-    fn init_bucket(self, index: usize, value: Term) {
+    fn init_bucket(self, index: usize, word: u64) {
         // SAFETY: copy_table initializes each bucket before any atomic access to that word.
-        unsafe {
-            self.bucket_ptr(index)
-                .write(AtomicU64::new(value.tagged_word()))
-        };
+        unsafe { self.bucket_ptr(index).write(AtomicU64::new(word)) };
+    }
+
+    fn bucket_word(self, index: usize) -> u64 {
+        // SAFETY: the bucket has been initialized and the table is live.
+        unsafe { (*self.bucket_ptr(index)).load(Ordering::Acquire) }
     }
 
     fn get_bucket(self, index: usize) -> Term {
-        // SAFETY: the bucket has been initialized and the table is live.
-        unsafe { Term::from_raw_bits((*self.bucket_ptr(index)).load(Ordering::Acquire)) }
+        bucket_term(self.bucket_word(index))
     }
 
     fn set_bucket(self, index: usize, value: Term) {
+        self.store_bucket(index, new_bucket(value));
+    }
+
+    fn store_bucket(self, index: usize, word: u64) {
         // SAFETY: the bucket has been initialized and the table is live.
-        unsafe { (*self.bucket_ptr(index)).store(value.tagged_word(), Ordering::Release) };
+        unsafe { (*self.bucket_ptr(index)).store(word, Ordering::Release) };
     }
 
     /// `erts_init_persistent_dumping`: overwrite the bucket words of this table with the
@@ -821,22 +849,37 @@ impl TableRef {
         self.set_bucket(index, Term::NIL);
     }
 
-    pub(super) fn replace(self, index: usize, value: Term) -> Option<Stored> {
+    fn replace(self, index: usize, word: u64) -> Option<Stored> {
         let old = self.get_bucket(index);
-        self.set_bucket(index, value);
+        self.store_bucket(index, word);
         (old != Term::NIL).then(|| Stored(Bucket(old)))
     }
 
     // Port of erl_bif_persistent.c (lookup).
     #[inline(always)]
     pub(super) fn lookup(self, key: Term) -> (usize, Option<Bucket>) {
+        self.lookup_hashed(key, lookup_hash(key))
+    }
+
+    /// The bucket of `key`, or the empty one where it belongs. A key with other hash bits in its
+    /// bucket word is passed over without a look at its tuple.
+    // Port of erl_bif_persistent.c (lookup).
+    #[inline(always)]
+    fn lookup_hashed(self, key: Term, hash: u64) -> (usize, Option<Bucket>) {
         // SAFETY: mask is immutable and the table is live.
         let mask = unsafe { (*self.as_ptr()).mask };
-        let mut index = lookup_hash(key) as usize & mask;
+        let mut index = hash as usize & mask;
+        let hash_bits = (hash >> (64 - HASH_BITS)) as u16;
         loop {
-            let bucket = self.bucket(index);
-            if bucket.is_none_or(|tuple| exact_eq(key, tuple.pair().0)) {
-                return (index, bucket);
+            let word = self.bucket_word(index);
+            if word == EMPTY_BUCKET {
+                return (index, None);
+            }
+            if word as u16 == hash_bits {
+                let bucket = Bucket(bucket_term(word));
+                if exact_eq(key, bucket.pair().0) {
+                    return (index, Some(bucket));
+                }
             }
             index = (index + 1) & mask;
         }
@@ -889,7 +932,7 @@ impl Table {
     pub(super) fn initial(allocated: usize) -> Self {
         let table = Self::allocate(allocated, 0, ErtsAlcType::PERSISTENT_TERM);
         for index in 0..allocated {
-            table.0.init_bucket(index, Term::NIL);
+            table.0.init_bucket(index, EMPTY_BUCKET);
         }
         table
     }
@@ -984,7 +1027,7 @@ impl CopyTableCtx {
         if matches!(self.location, CopyLocation::Exact) {
             let end = (self.iterations_done + self.max_iterations).min(self.new_size);
             for index in self.iterations_done..end {
-                new.init_bucket(index, self.old_table.get_bucket(index));
+                new.init_bucket(index, self.old_table.bucket_word(index));
             }
             self.total_iterations_done = end - self.iterations_done;
             if end < self.new_size {
@@ -997,7 +1040,7 @@ impl CopyTableCtx {
         if matches!(self.location, CopyLocation::Initialize) {
             let end = (self.iterations_done + self.max_iterations).min(self.new_size);
             for index in self.iterations_done..end {
-                new.init_bucket(index, Term::NIL);
+                new.init_bucket(index, EMPTY_BUCKET);
             }
             self.total_iterations_done = end - self.iterations_done;
             self.max_iterations -= self.total_iterations_done;
@@ -1011,7 +1054,10 @@ impl CopyTableCtx {
         let end = (self.iterations_done + self.max_iterations).min(old_size);
         for index in self.iterations_done..end {
             if let Some(bucket) = self.old_table.bucket(index) {
-                new.set_bucket(new.lookup(bucket.pair().0).0, bucket.0);
+                let key = bucket.pair().0;
+                let hash = lookup_hash(key);
+                let index = new.lookup_hashed(key, hash).0;
+                new.store_bucket(index, tagged_bucket(bucket.0, hash));
             }
         }
         self.total_iterations_done += end - self.iterations_done;

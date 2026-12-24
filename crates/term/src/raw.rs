@@ -3504,6 +3504,33 @@ pub(crate) fn eq_array_words<'a>(left: u64, right: u64, count: usize) -> (&'a [u
     (suffix(left), suffix(right))
 }
 
+/// `(half + other) * 5`, the end of `IHASH_MIX_ALPHA` and `IHASH_MIX_BETA`. Each mix waits for
+/// `other`, the result of the one before, so the length of a hash is the time from `other` to the
+/// result. The compiler would move the constant in `half` behind the multiplication, into that
+/// path.
+// Port of erts/emulator/beam/erl_term_hashing.c (IHASH_MIX_ALPHA, IHASH_MIX_BETA), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn ihash_mix_end(half: u64, other: u64) -> u64 {
+    let mixed: u64;
+    // SAFETY: two instructions on registers; no memory, stack or flags are assumed or kept.
+    unsafe {
+        core::arch::asm!(
+            #[cfg(target_arch = "x86_64")]
+            "add {mixed}, {other}",
+            #[cfg(target_arch = "x86_64")]
+            "lea {mixed}, [{mixed} + {mixed} * 4]",
+            #[cfg(target_arch = "aarch64")]
+            "add {mixed}, {mixed}, {other}",
+            #[cfg(target_arch = "aarch64")]
+            "add {mixed}, {mixed}, {mixed}, lsl #2",
+            mixed = inlateout(reg) half => mixed,
+            other = in(reg) other,
+            options(pure, nomem, nostack),
+        );
+    }
+    mixed
+}
+
 /// Selects the term array of two map objects after matching their headers and sizes.
 // Port of erts/emulator/beam/utils.c:1446-1486 (eq, MAP_SUBTAG), OTP-29.1.1.
 #[inline(always)]

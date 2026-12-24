@@ -600,7 +600,7 @@ def signed(v):
     return f"{'+' if v > 0 else '-' if v < 0 else '±'}{abs(v):.1f}%"
 
 
-VERDICT = {"faster": "faster", "slower": "**slower**", "same": "no difference"}
+VERDICT = {"faster": "🟢", "slower": "🔴", "same": "⚪"}
 
 
 def render_md(rows, header, max_load):
@@ -618,22 +618,23 @@ def render_md(rows, header, max_load):
            f"ns = wall-clock nanoseconds per loop iteration: one call plus the loop step, the "
            f"median over {STARTS} VM starts of each start's p50 ({SAMPLES} samples). The "
            "percentage after an Arinsal value is its difference from ERTS: (Arinsal - ERTS) / "
-           "ERTS; negative means less time, CPU or memory than ERTS. **Difference** is the result "
-           f"of the Mann-Whitney U test over the {STARTS} per-start p50s of each runtime at a "
-           f"{FDR:.0%} false discovery rate (Benjamini-Hochberg over all cases): \"no difference\" "
-           "means the two runtimes cannot be told apart by this run, whatever the sign of the "
-           "percentage.",
+           "ERTS; negative means less time, CPU or memory than ERTS.",
+           "",
+           "🟢 Arinsal is faster, 🔴 Arinsal is slower, ⚪ this run cannot tell the two runtimes "
+           "apart, whatever the sign of the percentage: the result of the Mann-Whitney U test over "
+           f"the {STARTS} per-start p50s of each runtime at a {FDR:.0%} false discovery rate "
+           "(Benjamini-Hochberg over all cases).",
            ""]
     if ok:
-        md += [f"Arinsal is faster in {count['faster']} of {len(ok)} cases, slower in "
-               f"{count['slower']}, no difference in {count['same']}. Geometric mean "
+        md += [f"Of {len(ok)} cases: 🟢 {count['faster']}, 🔴 {count['slower']}, "
+               f"⚪ {count['same']}. Geometric mean "
                f"against ERTS: time {signed(geo_pct(ok, 'p50'))}, p99 {signed(geo_pct(ok, 'p99'))}"
                + (f", CPU {signed(geo_pct(ok, 'cpu'))}" if geo_pct(ok, 'cpu') is not None else "")
                + (f", RSS {signed(geo_pct(ok, 'rss_hwm_mb'))}"
                   if geo_pct(ok, 'rss_hwm_mb') is not None else "")
                + (f", instructions {signed(geo_pct(ok, 'instructions'))}" if instr else "")
                + f". Failed cases: {len(rows) - len(ok)}.", ""]
-    cols = ["function", "input", "ERTS ns", "Arinsal ns", "difference", "p99 ERTS / Arinsal ns",
+    cols = ["function", "input", "ERTS ns", "Arinsal ns", "", "p99 ERTS / Arinsal ns",
             "CPU ns ERTS / Arinsal", "RSS MB ERTS / Arinsal"]
     if instr:
         cols.append("instructions ERTS / Arinsal")
@@ -642,12 +643,12 @@ def render_md(rows, header, max_load):
         if not sec:
             continue
         md += [f"## {title}", "", "| " + " | ".join(cols) + " |",
-               "|---|---|" + "--:|" * 2 + "---|" + "--:|" * (len(cols) - 5)]
+               "|---|---|" + "--:|" * 2 + ":-:|" + "--:|" * (len(cols) - 5)]
         for r in sec:
             e, a = r["erts"], r["arinsal"]
             if r["status"] != "ok":
-                md.append(f"| `{r['function']}` | {r['input']} | {fmt(e.get('p50'))} | FAIL |"
-                          + " |" * (len(cols) - 4))
+                md.append(f"| `{r['function']}` | {r['input']} | {fmt(e.get('p50'))} | FAIL | ❌ |"
+                          + " |" * (len(cols) - 5))
                 continue
             line = (f"| `{r['function']}` | {r['input']} | {fmt(e['p50'])} "
                     f"| {fmt(a['p50'])}{pct(e['p50'], a['p50'])} "

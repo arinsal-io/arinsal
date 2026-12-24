@@ -90,7 +90,7 @@ JSON document whose encoding is at least 1024 bytes. The exact inputs are the
 | CPU ns per call | utime + stime of the whole OS process (all threads) from `/proc/self/stat`, read before and after the measured samples of a start, divided by 30 × K; the mean over the starts. The kernel counts CPU time in clock ticks (10 ms with USER_HZ 100) |
 | RSS MB | `VmHWM` (peak resident set) from `/proc/self/status` after the run, in MiB (1 048 576 bytes); `VmRSS` goes to `tmp/bench_modules/results.json` |
 | VM starts | 10 per case and runtime; in each pass every case runs once on ERTS and then once on Arinsal, each in a fresh VM. The time of a case moves more between VM starts than between the samples of one start (each start places code and data at different addresses and builds a different allocator state), so a case is measured in many starts with few samples each |
-| difference | the Mann-Whitney U test (two-sided; exact, or the normal approximation when values repeat) compares the 10 per-start p50s of ERTS with those of Arinsal; the p-values of all cases are adjusted by the Benjamini-Hochberg procedure, and a case is "faster" or "slower" when its adjusted value is below 0.05, otherwise "no difference" |
+| 🟢 🔴 ⚪ | the Mann-Whitney U test (two-sided; exact, or the normal approximation when values repeat) compares the 10 per-start p50s of ERTS with those of Arinsal; the p-values of all cases are adjusted by the Benjamini-Hochberg procedure, and a case is 🟢 (faster) or 🔴 (slower) when its adjusted value is below 0.05, otherwise ⚪ (no difference) |
 | instructions per call | when `perf stat` works (Linux), every VM runs under `perf stat -e instructions:u,cycles:u` with the counters off; they are switched on after the warm-up and off after the last measured sample, so they count only the measured samples. Divided by 30 × K, this is the user-space instructions (and cycles, in the raw file) of one loop iteration. The median over the starts is shown |
 | flags | `+S 1:1` (one scheduler, one dirty CPU scheduler) on both runtimes, `-noshell`; nothing else |
 | pinning | both runtimes run under `taskset -c 4,12` (the two hardware threads of one physical core) |
@@ -164,7 +164,7 @@ so they stay in the measurement.
   sampled;
 - a statistical test over the per-start values instead of the sign of the
   difference of two medians, corrected for testing 124 cases at once; a
-  difference smaller than the start-to-start spread shows as "no difference";
+  difference smaller than the start-to-start spread shows as ⚪;
 - instructions per call next to time, because they do not depend on clock
   frequency or other load and show small changes in the executed code; when
   time and instructions disagree, the cause is in memory (cache misses,
@@ -208,9 +208,8 @@ directory), `--cpus <list>` (taskset CPU list, empty for no pinning),
 
 - **ERTS ns / Arinsal ns**: wall-clock nanoseconds per loop iteration (one
   call plus the loop step), p50, median of 10 VM starts.
-- **difference**: "faster" or "slower" when the test above finds the two
-  runtimes different for this case; "no difference" when this run cannot tell
-  them apart, whatever the sign of the percentage.
+- 🟢 / 🔴 / ⚪: Arinsal is faster, slower, or this run cannot tell the two
+  runtimes apart, by the test above; ❌ marks a case that failed.
 - **(%)** after an Arinsal value: its difference from ERTS in the same column,
   (Arinsal - ERTS) / ERTS. Negative means Arinsal takes less time, CPU or
   memory; -50% means a call takes half the time on Arinsal. The summary line
