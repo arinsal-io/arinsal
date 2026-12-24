@@ -403,7 +403,9 @@ impl Copier<'_> {
     /// Sweep the objects copied to `n_htop` (or, with `INTO_OLD`, to `old_htop`) from
     /// `n_hp` until the scan catches up with the top.
     // Port of erts/emulator/beam/erl_gc.c:1728-1813 (do_minor sweep) and
-    // erl_gc.c:2281 (sweep), OTP-29.1.1.
+    // erl_gc.c:2281 (sweep), OTP-29.1.1. Inlined where the areas are known to be empty in a full
+    // sweep, so that the loop does not test them.
+    #[inline(always)]
     fn sweep<const MATURE: bool, const INTO_OLD: bool>(&mut self, start: usize) {
         let mut n_htop = self.n_htop;
         let mut old_htop = self.old_htop;
@@ -1556,18 +1558,18 @@ impl ProcessHeap {
     }
 
     /// Copy the live objects and the stack of `from` to `to`, or to the old heap those a minor
-    /// collection tenures. Returns the new heap top and the words tenured.
+    /// collection tenures. Returns the new heap top and the words tenured. One copy of the code
+    /// for each kind of collection, as in erts.
     // Port of erts/emulator/beam/erl_gc.c:1638-1850 (do_minor) and 1963-2065 (full_sweep_heaps),
     // OTP-29.1.1.
-    fn copy_live_data(
+    fn copy_live_data<const MAJOR: bool>(
         &mut self,
         from: &mut FromSpace,
         to: HeapTop,
         objv: &mut [GcRootRange<'_>],
         live_hf_end: Option<*mut ErlHeapFragment>,
-        major: bool,
     ) -> (*mut u64, usize) {
-        let (mature, old) = if major {
+        let (mature, old) = if MAJOR {
             (Area::EMPTY, Area::EMPTY)
         } else {
             (self.mature_area(), self.old_area())
@@ -1581,13 +1583,13 @@ impl ProcessHeap {
         #[cfg(debug_assertions)]
         let fragment_ranges = self.fragment_ranges(&from.mbuf);
         let n_heap = to.at.addr();
-        let (tenured_from, old_end) = if major {
+        let (tenured_from, old_end) = if MAJOR {
             (0, 0)
         } else {
             (self.abi.old_htop as usize, self.abi.old_hend as usize)
         };
         let young_end = self.abi.htop as u64;
-        let from_old = if major {
+        let from_old = if MAJOR {
             (self.abi.old_heap as u64, self.abi.old_htop as u64)
         } else {
             (0, 0)
@@ -1608,7 +1610,7 @@ impl ProcessHeap {
                 end: HeapAddr::from_addr(old_end),
             },
             from,
-            major,
+            major: MAJOR,
             #[cfg(debug_assertions)]
             n_heap,
             #[cfg(debug_assertions)]
@@ -1657,7 +1659,7 @@ impl ProcessHeap {
             copier.sweep::<false, true>(tenured_from);
         }
         let to_htop = copier.n_htop.at.as_ptr();
-        if !major {
+        if !MAJOR {
             self.abi.old_htop = copier.old_htop.at.as_ptr();
             self.abi.high_water = to_htop;
         }
@@ -1666,7 +1668,7 @@ impl ProcessHeap {
         if self.abi.off_heap.first != 0 || self.abi.wrt_bins != 0 {
             copier.sweep_off_heap(self);
         }
-        if major {
+        if MAJOR {
             // Port of erl_gc.c:2051-2057 (full_sweep_heaps): old space can be returned
             // as soon as the sweep rewrites its references, before copying the stack.
             heap_free(ErtsAlcType::OLD_HEAP, self.take_old_heap());
@@ -1726,7 +1728,11 @@ impl ProcessHeap {
             at: HeapAddr::from_ptr(to_heap),
             end: HeapAddr::from_ptr(to_heap.wrapping_add(capacity - self.stack_words())),
         };
-        let (to_htop, promoted) = self.copy_live_data(&mut from, to, objv, live_hf_end, major);
+        let (to_htop, promoted) = if major {
+            self.copy_live_data::<true>(&mut from, to, objv, live_hf_end)
+        } else {
+            self.copy_live_data::<false>(&mut from, to, objv, live_hf_end)
+        };
         self.abi.abandoned_heap = std::ptr::null_mut();
         self.set_flag(crate::pflags::F_ABANDONED_HEAP_USE, false);
         from.release(self);

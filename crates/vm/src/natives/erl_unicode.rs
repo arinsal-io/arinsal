@@ -1139,6 +1139,34 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     build_list_return(c_p, i, p, bytes, &state, rest_term, arg2, state.left)
 }
 
+/// Both phases of [`do_bif_utf8_to_list`] in one walk (docs/runtime/utf8-to-list.md) when `left`
+/// iterations last for both, so that erts does not trap either: the state, the bytes accepted and
+/// their characters.
+#[inline(always)]
+fn utf8_to_list_at_once(
+    p: &mut crate::CP<'_>,
+    bytes: &[u8],
+    left: i32,
+) -> Option<(i32, usize, Term)> {
+    let most_chars = usize::try_from(left).unwrap_or(0) / 2;
+    // A character has at most four bytes: a longer binary has too many of them, and counting
+    // them would be work without a yield.
+    if bytes.len() > 4 * most_chars {
+        return None;
+    }
+    let starts = raw::count_starts(bytes);
+    if starts == 0 || starts > most_chars {
+        return None;
+    }
+    let heap = p.heap_mut();
+    let (state, accepted, chars, list, unused) = raw::utf8_to_list(heap.halloc(2 * starts), bytes);
+    heap.hrelease(unused.end, unused.start);
+    // One charge for each phase.
+    cost_to_proc(p, chars as i64);
+    cost_to_proc(p, chars as i64);
+    Some((state, accepted, list))
+}
+
 /// `do_bif_utf8_to_list`: a plain UTF-8 binary is analyzed from its start while the result is
 /// built from the end of the accepted part, trapping in either phase.
 // Port of erts/emulator/beam/erl_unicode.c (do_bif_utf8_to_list), OTP-29.1.1.
@@ -1157,28 +1185,10 @@ fn do_bif_utf8_to_list(
     with_aligned_bytes(orig_bin, |bytes| {
         let size = bytes.len();
         let mut left = allowed_iterations(p.process()) as i32;
-        // A character has at most four bytes: a longer binary cannot pass the test below, and
-        // counting it would be work without a yield.
         let first_call = state == ERTS_UTF8_ANALYZE_MORE && num_bytes_to_process == 0;
-        let most_chars = usize::try_from(left).unwrap_or(0) / 2;
-        let starts = if first_call && size <= 4 * most_chars {
-            raw::count_starts(bytes)
-        } else {
-            0
-        };
-        // erts analyzes and builds without a trap when the iterations last for both. Then one
-        // walk does both; otherwise they are the two phases below.
-        let in_one_walk = starts != 0 && starts <= most_chars;
-        let mut built = tail;
-        if in_one_walk {
-            let heap = p.heap_mut();
-            let (found, accepted, chars, list, unused) =
-                raw::utf8_to_list(heap.halloc(2 * starts), bytes);
-            heap.hrelease(unused.end, unused.start);
-            (state, num_bytes_to_process, built) = (found, accepted, list);
-            // One charge for each phase of erts.
-            cost_to_proc(p, chars as i64);
-            cost_to_proc(p, chars as i64);
+        let mut built = None;
+        if first_call && let Some((found, accepted, list)) = utf8_to_list_at_once(p, bytes, left) {
+            (state, num_bytes_to_process, built) = (found, accepted, Some(list));
         } else if state == ERTS_UTF8_ANALYZE_MORE {
             let (analyzed, end, numchar) =
                 raw::erts_analyze_utf8(&bytes[num_bytes_to_process..], Some(&mut left));
@@ -1198,8 +1208,10 @@ fn do_bif_utf8_to_list(
             }
         }
         // Everything is analyzed: build.
-        let converted = if in_one_walk || num_bytes_to_process == 0 {
-            built
+        let converted = if let Some(list) = built {
+            list
+        } else if num_bytes_to_process == 0 {
+            tail
         } else {
             let (list, num_built, num_eaten) = do_utf8_to_list(
                 p,

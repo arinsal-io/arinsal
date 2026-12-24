@@ -729,6 +729,23 @@ const ONE_PASS_STACK: usize = 64;
 /// The most words a one-pass copy takes: what a copy that is given up can have cost.
 const ONE_PASS_WORDS: usize = 256;
 
+/// The words of the object at `objp` with the header `hdr`, and the first of them that may be a
+/// pointer. `None` for an object [`copy_struct_one_pass`] does not take.
+#[inline(always)]
+fn one_pass_object(hdr: u64, objp: *const u64) -> Option<(usize, usize)> {
+    let words = (hdr >> 6) as usize + 1;
+    match hdr & 63 {
+        ARITY => Some((words, 1)),
+        MAP if (hdr >> 6) & 3 == 0 => {
+            let size = usize::try_from(load(objp.wrapping_add(1)));
+            Some((size.expect("flatmap size is Uint") + 3, 2))
+        }
+        SUB_BITS | FUN | RECORD | MAP | EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => None,
+        REF if crate::is_magic_ref_thing_with_hdr(hdr, load(objp.wrapping_add(1))) => None,
+        _ => Some((words, words)),
+    }
+}
+
 /// Copy a message to the free words `base..base + free` in one pass, without sizing it first.
 /// `None` when it does not fit, takes more than `ONE_PASS_WORDS` or holds something other than
 /// tuples, lists, flat maps and leaves without a reference count. The free words may then be
@@ -791,24 +808,7 @@ pub unsafe fn copy_struct_one_pass(
             let objp = (obj - 2) as *const u64;
             if !kept(objp) {
                 let hdr = load(objp);
-                // The words to copy, and the first of them that may be a pointer.
-                let (words, first) = match hdr & 63 {
-                    ARITY => ((hdr >> 6) as usize + 1, 1),
-                    MAP if (hdr >> 6) & 3 == 0 => {
-                        let size = usize::try_from(load(objp.wrapping_add(1)));
-                        (size.expect("flatmap size is Uint") + 3, 2)
-                    }
-                    SUB_BITS | FUN | RECORD | MAP | EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                        return None;
-                    }
-                    REF if crate::is_magic_ref_thing_with_hdr(hdr, load(objp.wrapping_add(1))) => {
-                        return None;
-                    }
-                    _ => {
-                        let words = (hdr >> 6) as usize + 1;
-                        (words, words)
-                    }
-                };
+                let (words, first) = one_pass_object(hdr, objp)?;
                 if words == 1 {
                     // The empty tuple is one global literal.
                     store(argp, crate::global_empty_tuple().0);

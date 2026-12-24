@@ -12,89 +12,85 @@ use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
+/// Whether `byte` is `10xxxxxx`.
+#[inline(always)]
+fn continues(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+/// Whether a character of two bytes, the first `110xxxxx`, is valid: not one that fits in one.
+// Port of erts/emulator/beam/erl_unicode.c:1177 (analyze_utf8), OTP-29.1.1, as the next two.
+#[inline(always)]
+fn valid_two(&[first, second]: &[u8; 2]) -> bool {
+    continues(second) && first >= 0xC2
+}
+
+/// Whether a character of three bytes, the first `1110xxxx`, is valid: not one that fits in two
+/// and no surrogate.
+#[inline(always)]
+fn valid_three(&[first, second, third]: &[u8; 3]) -> bool {
+    continues(second)
+        && continues(third)
+        && !(first == 0xE0 && second < 0xA0)
+        && !(first == 0xED && second >= 0xA0)
+}
+
+/// Whether a character of four bytes, the first `11110xxx`, is valid: not one that fits in three
+/// and none above U+10FFFF.
+#[inline(always)]
+fn valid_four(&[first, second, third, fourth]: &[u8; 4]) -> bool {
+    continues(second)
+        && continues(third)
+        && continues(fourth)
+        && !(first == 0xF0 && second < 0x90)
+        && first <= 0xF4
+        && !(first == 0xF4 && second >= 0x90)
+}
+
 /// Return the state, bytes accepted and characters accepted by the UTF-8 scan.
 // Port of erts/emulator/beam/erl_unicode.c:1177-1280 (analyze_utf8, erts_analyze_utf8), OTP-29.1.1.
 #[inline(always)]
 pub(super) fn erts_analyze_utf8(bytes: &[u8], mut left: Option<&mut i32>) -> (i32, usize, usize) {
-    let mut res = ERTS_UTF8_OK;
-    let mut source = bytes.as_ptr();
-    let mut size = bytes.len();
-    let mut nchars = 0;
-    // SAFETY: size is the number of bytes from source to the end of bytes.
-    // Each width is checked before reading its continuation bytes.
-    unsafe {
-        while size != 0 {
-            let byte = source.read();
-            if byte & 0x80 == 0 {
-                source = source.add(1);
-                size -= 1;
-            } else if byte & 0xE0 == 0xC0 {
-                if size < 2 {
-                    res = ERTS_UTF8_INCOMPLETE;
-                    break;
-                }
-                if source.add(1).read() & 0xC0 != 0x80 || byte < 0xC2 {
-                    res = ERTS_UTF8_ERROR;
-                    break;
-                }
-                source = source.add(2);
-                size -= 2;
-            } else if byte & 0xF0 == 0xE0 {
-                if size < 3 {
-                    res = ERTS_UTF8_INCOMPLETE;
-                    break;
-                }
-                let second = source.add(1).read();
-                if second & 0xC0 != 0x80
-                    || source.add(2).read() & 0xC0 != 0x80
-                    || (byte == 0xE0 && second < 0xA0)
-                {
-                    res = ERTS_UTF8_ERROR;
-                    break;
-                }
-                if byte & 0xF == 0xD && second & 0x20 != 0 {
-                    res = ERTS_UTF8_ERROR;
-                    break;
-                }
-                source = source.add(3);
-                size -= 3;
-            } else if byte & 0xF8 == 0xF0 {
-                if size < 4 {
-                    res = ERTS_UTF8_INCOMPLETE;
-                    break;
-                }
-                let second = source.add(1).read();
-                if second & 0xC0 != 0x80
-                    || source.add(2).read() & 0xC0 != 0x80
-                    || source.add(3).read() & 0xC0 != 0x80
-                    || (byte == 0xF0 && second < 0x90)
-                {
-                    res = ERTS_UTF8_ERROR;
-                    break;
-                }
-                if byte & 0x7 > 0x4 || (byte & 0x7 == 0x4 && second & 0x3F > 0xF) {
-                    res = ERTS_UTF8_ERROR;
-                    break;
-                }
-                source = source.add(4);
-                size -= 4;
-            } else {
-                res = ERTS_UTF8_ERROR;
-                break;
-            }
-            nchars += 1;
-            if let Some(left) = left.as_deref_mut() {
-                *left = left.wrapping_sub(1);
-                if *left <= 0 && size != 0 {
-                    res = ERTS_UTF8_ANALYZE_MORE;
-                    break;
-                }
-            }
+    /// The bytes behind a character of `N` bytes.
+    #[inline(always)]
+    fn behind<const N: usize>(bytes: &[u8], valid: fn(&[u8; N]) -> bool) -> Result<&[u8], i32> {
+        let (char, rest) = bytes.split_first_chunk().ok_or(ERTS_UTF8_INCOMPLETE)?;
+        if valid(char) {
+            Ok(rest)
+        } else {
+            Err(ERTS_UTF8_ERROR)
         }
     }
-    // SAFETY: source stays within bytes or one-past-end.
-    let accepted = unsafe { source.offset_from_unsigned(bytes.as_ptr()) };
-    (res, accepted, nchars)
+    let mut rest = bytes;
+    let mut nchars = 0;
+    let state = loop {
+        let Some(&first) = rest.first() else {
+            break ERTS_UTF8_OK;
+        };
+        let next = if first & 0x80 == 0 {
+            Ok(&rest[1..])
+        } else if first & 0xE0 == 0xC0 {
+            behind(rest, valid_two)
+        } else if first & 0xF0 == 0xE0 {
+            behind(rest, valid_three)
+        } else if first & 0xF8 == 0xF0 {
+            behind(rest, valid_four)
+        } else {
+            Err(ERTS_UTF8_ERROR)
+        };
+        match next {
+            Ok(next) => rest = next,
+            Err(state) => break state,
+        }
+        nchars += 1;
+        if let Some(left) = left.as_deref_mut() {
+            *left = left.wrapping_sub(1);
+            if *left <= 0 && !rest.is_empty() {
+                break ERTS_UTF8_ANALYZE_MORE;
+            }
+        }
+    };
+    (state, bytes.len() - rest.len(), nchars)
 }
 
 /// How many characters start in `bytes`: the bytes that are not `10xxxxxx`. No valid prefix
@@ -110,7 +106,7 @@ pub(super) fn count_starts(bytes: &[u8]) -> usize {
             (((!word >> 7) | (word >> 6)) & EACH).wrapping_mul(EACH) >> 56
         })
         .sum();
-    in_words as usize + rest.iter().filter(|&&byte| byte & 0xC0 != 0x80).count()
+    in_words as usize + rest.iter().filter(|&&byte| !continues(byte)).count()
 }
 
 /// [`erts_analyze_utf8`] and [`erts_make_list_from_utf8_buf`] of what it accepts in one walk from
@@ -139,19 +135,17 @@ pub(super) fn utf8_to_list(
         hp = next;
     };
     let mut rest = bytes;
-    let continues = |byte: u8| byte & 0xC0 == 0x80;
     let low = |byte: u8| u32::from(byte & 0x3F);
     let state = 'done: loop {
-        if let Some((ascii, tail)) = rest.split_first_chunk::<8>()
+        while let Some((ascii, tail)) = rest.split_first_chunk::<8>()
             && u64::from_le_bytes(*ascii) & HIGH_BITS == 0
         {
             for &byte in ascii {
                 cons(u32::from(byte));
             }
             rest = tail;
-            continue;
         }
-        // One by one past these eight bytes.
+        // One by one past the next eight bytes.
         let stop = rest.len().saturating_sub(8);
         while rest.len() > stop {
             let first = rest[0];
@@ -159,38 +153,29 @@ pub(super) fn utf8_to_list(
                 cons(u32::from(first));
                 rest = &rest[1..];
             } else if first & 0xE0 == 0xC0 {
-                let Some((&[_, second], tail)) = rest.split_first_chunk() else {
+                let Some((char @ &[_, second], tail)) = rest.split_first_chunk() else {
                     break 'done ERTS_UTF8_INCOMPLETE;
                 };
-                if !continues(second) || first < 0xC2 {
+                if !valid_two(char) {
                     break 'done ERTS_UTF8_ERROR;
                 }
                 cons((u32::from(first & 0x1F) << 6) | low(second));
                 rest = tail;
             } else if first & 0xF0 == 0xE0 {
-                let Some((&[_, second, third], tail)) = rest.split_first_chunk() else {
+                let Some((char @ &[_, second, third], tail)) = rest.split_first_chunk() else {
                     break 'done ERTS_UTF8_INCOMPLETE;
                 };
-                if !continues(second)
-                    || !continues(third)
-                    || (first == 0xE0 && second < 0xA0)
-                    || (first == 0xED && second >= 0xA0)
-                {
+                if !valid_three(char) {
                     break 'done ERTS_UTF8_ERROR;
                 }
                 cons((u32::from(first & 0xF) << 12) | (low(second) << 6) | low(third));
                 rest = tail;
             } else if first & 0xF8 == 0xF0 {
-                let Some((&[_, second, third, fourth], tail)) = rest.split_first_chunk() else {
+                let Some((char @ &[_, second, third, fourth], tail)) = rest.split_first_chunk()
+                else {
                     break 'done ERTS_UTF8_INCOMPLETE;
                 };
-                if !continues(second)
-                    || !continues(third)
-                    || !continues(fourth)
-                    || (first == 0xF0 && second < 0x90)
-                    || first > 0xF4
-                    || (first == 0xF4 && second >= 0x90)
-                {
+                if !valid_four(char) {
                     break 'done ERTS_UTF8_ERROR;
                 }
                 cons(

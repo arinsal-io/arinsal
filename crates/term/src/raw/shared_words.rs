@@ -260,26 +260,22 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_copy_keeps_the_avx_registers_of_its_caller() {
-        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+        use std::arch::x86_64::{_mm256_extract_epi64, _mm256_set1_epi64x};
 
         #[target_feature(enable = "avx")]
-        fn copy_with_live_register(live: &mut [u64; 4], from: &[u64; 32], to: &mut [u64; 32]) {
-            // SAFETY: `live` is 32 bytes.
-            let mut register: __m256i = unsafe { _mm256_loadu_si256(live.as_ptr().cast()) };
-            // SAFETY: the empty block changes nothing; the compiler cannot load the value again
-            // after the copy instead of keeping it.
-            unsafe { std::arch::asm!("/* {0} */", inout(ymm_reg) register) };
+        fn upper_word_after_copy(from: &[u64; 32], to: &mut [u64; 32]) -> i64 {
+            // Not a constant, so that it stays in a register during the copy.
+            let live = std::hint::black_box(_mm256_set1_epi64x(7));
             copy_shared_words(from.as_ptr(), to.as_mut_ptr(), from.len());
-            // SAFETY: as for the load.
-            unsafe { _mm256_storeu_si256(live.as_mut_ptr().cast(), register) };
+            _mm256_extract_epi64::<3>(live)
         }
 
         if std::arch::is_x86_feature_detected!("avx") {
             let from: [u64; 32] = std::array::from_fn(|at| at as u64);
-            let (mut live, mut to) = ([1, 2, 3, 4], [0; 32]);
+            let mut to = [0; 32];
             // SAFETY: the processor has AVX.
-            unsafe { copy_with_live_register(&mut live, &from, &mut to) };
-            assert_eq!((live, to), ([1, 2, 3, 4], from));
+            let live = unsafe { upper_word_after_copy(&from, &mut to) };
+            assert_eq!((live, to), (7, from));
         }
     }
 }

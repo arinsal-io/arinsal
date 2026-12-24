@@ -521,26 +521,6 @@ unsafe fn blocks_portable<const KIND: u8, const ASC: bool>(
     unsafe { blocks::<KIND, ASC, Portable>(list, area, out, most) }
 }
 
-/// [`blocks`] with the implementation of this CPU, chosen as the JIT chooses its instructions.
-///
-/// # Safety
-/// That of [`blocks`].
-#[inline(always)]
-unsafe fn blocks_of_this_cpu<const KIND: u8, const ASC: bool>(
-    list: u64,
-    area: (u64, u64),
-    out: *mut u8,
-    most: usize,
-) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is present, and the caller's contract.
-        return unsafe { blocks_avx2::<KIND, ASC>(list, area, out, most) };
-    }
-    // SAFETY: the caller's contract.
-    unsafe { blocks_portable::<KIND, ASC>(list, area, out, most) }
-}
-
 /// The area to read blocks in from the cell `list` on when it holds two of them and the second
 /// passes the probe: a run of two blocks repays the call that reads them.
 #[inline(always)]
@@ -565,7 +545,8 @@ fn blocks_ahead<const KIND: u8>(areas: impl BlockAreas, list: u64, room: usize) 
         }
 }
 
-/// Consume blocks from the cell `run.list` when there are [`two_ahead`].
+/// Consume blocks from the cell `run.list` when there are [`two_ahead`], with the implementation
+/// of this CPU, chosen as the JIT chooses its instructions.
 ///
 /// # Safety
 /// As [`drive`]; `run.list` is a cell, `run.room >= 2 * BLOCK` and `run.ticks != 0`.
@@ -575,8 +556,17 @@ unsafe fn try_blocks<const KIND: u8, const ASC: bool>(areas: impl BlockAreas, ru
         return;
     };
     let most = (run.room / BLOCK).min(run.ticks);
-    // SAFETY: the block is inside `area` and the output holds `room` cells.
-    let done = unsafe { blocks_of_this_cpu::<KIND, ASC>(run.list, area, run.out, most) };
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2").then(|| {
+        // SAFETY: AVX2 is present, the block is inside `area` and the output holds `room` cells.
+        unsafe { blocks_avx2::<KIND, ASC>(run.list, area, run.out, most) }
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = None;
+    let done = avx2.unwrap_or_else(|| {
+        // SAFETY: the block is inside `area` and the output holds `room` cells.
+        unsafe { blocks_portable::<KIND, ASC>(run.list, area, run.out, most) }
+    });
     let bytes = done as u64 * BLOCK_BYTES;
     run.list = if ASC {
         run.list.wrapping_add(bytes)

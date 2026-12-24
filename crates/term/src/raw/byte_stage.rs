@@ -131,14 +131,12 @@ unsafe fn copy_fixed<const N: usize>(to: *mut u8, from: *const u8) {
     unsafe { std::ptr::copy_nonoverlapping(from, to, N) };
 }
 
-/// Copy `n < 32` bytes with at most two overlapping moves per width instead of a
-/// variable-length library call.
+/// Copy `n` bytes: fewer than 32 with at most two overlapping moves instead of a library call.
 ///
 /// # Safety
 /// `n` bytes are readable at `from` and writable at `to`, and the ranges are disjoint.
 #[inline(always)]
-unsafe fn copy_short(to: *mut u8, from: *const u8, n: usize) {
-    debug_assert!(n < 32);
+unsafe fn copy_bytes(to: *mut u8, from: *const u8, n: usize) {
     macro_rules! ends {
         ($width:literal) => {{
             let last = n - $width;
@@ -148,7 +146,10 @@ unsafe fn copy_short(to: *mut u8, from: *const u8, n: usize) {
             unsafe { copy_fixed::<$width>(to.wrapping_add(last), from.wrapping_add(last)) };
         }};
     }
-    if n >= 16 {
+    if n >= 32 {
+        // SAFETY: the caller's contract.
+        unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
+    } else if n >= 16 {
         ends!(16)
     } else if n >= 8 {
         ends!(8)
@@ -394,13 +395,8 @@ impl<'a> ByteStage<'a> {
         let from = view.base as *const u8;
         if start % 8 == 0 {
             let from = from.wrapping_add(start / 8);
-            if n < 32 {
-                // SAFETY: the live leaf has `n` bytes, disjoint from the stage's `n` free ones.
-                unsafe { copy_short(self.out, from, n) };
-            } else {
-                // SAFETY: as above.
-                unsafe { std::ptr::copy_nonoverlapping(from, self.out, n) };
-            }
+            // SAFETY: the live leaf has `n` bytes, disjoint from the stage's `n` free ones.
+            unsafe { copy_bytes(self.out, from, n) };
         } else {
             // SAFETY: as above; the destination starts at a byte and gets whole bytes.
             unsafe { copy_binary_to_buffer_raw(self.out, 0, from, start, bits) };
@@ -613,13 +609,8 @@ impl Output {
             let (from, taken) = bytes.take(n);
             if self.filled.is_multiple_of(8) {
                 let to = self.base.wrapping_add(self.filled / 8);
-                if taken < 32 {
-                    // SAFETY: the payload has room for `n` more bytes, and the stage is disjoint.
-                    unsafe { copy_short(to, from, taken) };
-                } else {
-                    // SAFETY: as above.
-                    unsafe { std::ptr::copy_nonoverlapping(from, to, taken) };
-                }
+                // SAFETY: the payload has room for `n` more bytes, and the stage is disjoint.
+                unsafe { copy_bytes(to, from, taken) };
             } else {
                 // SAFETY: as above; the partial byte before `filled` is written.
                 unsafe { copy_binary_to_buffer_raw(self.base, self.filled, from, 0, 8 * taken) };

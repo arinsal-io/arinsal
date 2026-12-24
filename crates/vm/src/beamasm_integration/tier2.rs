@@ -303,38 +303,22 @@ fn compile(request: &CompileRequest) {
         tier2.excluded.fetch_add(n as u64, Ordering::Relaxed);
         return;
     };
-    compile_regions(request, replay(request), pin);
+    let batch = compile_regions(request, replay(request));
+    drop(pin);
+    if let Some(batch) = batch {
+        let _ = tier2.region_table.call_install(batch, || {
+            crate::code_ix::raw::schedule_code_mod_aux(1, tier2_install_aux, tier2_aux_arg());
+        });
+    }
 }
 
-/// Builds the regions of the replayed module's requested functions and installs those the
-/// install rule admits. Up to an admitted region the compile runs on the compiler thread alone:
-/// the rule rejects most functions that become hot, and those cost the schedulers nothing.
-fn compile_regions(
+/// What the emitter needs of the installed instance to emit regions of `candidates`.
+fn snapshot_request(
     request: &CompileRequest,
-    mut replayed: arinsal_tier2::image::ReplayedModule,
-    pin: ReplayPin,
-) {
-    let tier2 = erts_tier2();
-    let index = arinsal_tier2::build::ModuleIndex::new(&replayed.image);
-    replayed.bind_literals(request.source.replay.literal_area.0);
-    let mut candidates = Vec::new();
-    for &function in &request.functions_to_compile {
-        match arinsal_tier2::codegen::region_candidate(
-            &replayed,
-            function as usize,
-            &index,
-            !request.unspeculated.contains(&function),
-        ) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(err) => tier2.record_skip(err.skip_reason()),
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-
+    replayed: &arinsal_tier2::image::ReplayedModule,
+    candidates: &[arinsal_tier2::codegen::RegionCandidate],
+) -> arinsal_tier2_rt::SnapshotRequest {
     let beam = &replayed.stp.beam;
-    let module_atom = arinsal_term::Term::atom(beam.module_atom()).word();
     let layout = &replayed.layout;
     let tables = arinsal_tier2_rt::TablesRequest {
         literals: replayed.literals.clone(),
@@ -362,10 +346,10 @@ fn compile_regions(
             .collect(),
         expected_catches: layout.catch_count,
     };
-    let snapshot_req = arinsal_tier2_rt::SnapshotRequest {
+    arinsal_tier2_rt::SnapshotRequest {
         source: request.source.clone(),
         code_hdr: request.code_hdr,
-        module_atom,
+        module_atom: arinsal_term::Term::atom(beam.module_atom()).word(),
         tables,
         requested_functions: candidates.iter().map(|c| c.func_index as u32).collect(),
         func_code_infos: replayed
@@ -374,44 +358,81 @@ fn compile_regions(
             .iter()
             .map(|f| f.code_info)
             .collect(),
-    };
-
-    let Some(snapshot) = build_module_snapshot(snapshot_req) else {
-        tier2
-            .excluded
-            .fetch_add(candidates.len() as u64, Ordering::Relaxed);
-        return;
-    };
-    tier2.excluded.fetch_add(
-        (candidates.len() - snapshot.eligible_functions.len()) as u64,
-        Ordering::Relaxed,
-    );
-    if snapshot.eligible_functions.is_empty() {
-        return;
     }
-    let tables = snapshot
-        .tables
-        .expect("snapshot of eligible functions has tables");
-    let layout = &replayed.layout;
-    let installed = arinsal_tier2::emit::InstalledModule {
-        code_hdr: request.code_hdr,
+}
+
+/// The installed instance as the emitter refers to it.
+fn installed_module(
+    code_hdr: usize,
+    layout: &arinsal_tier2::image::ModulePatchLayout,
+    tables: arinsal_tier2_rt::InstanceTables,
+) -> arinsal_tier2::emit::InstalledModule {
+    arinsal_tier2::emit::InstalledModule {
+        code_hdr,
         code_length: tables.code_length,
         labels: layout
             .labels
             .iter()
-            .map(|(&l, &off)| (l, request.code_hdr + off as usize))
+            .map(|(&l, &off)| (l, code_hdr + off as usize))
             .collect(),
         lambda_trampolines: layout
             .lambda_trampolines
             .iter()
-            .map(|opt| opt.map(|off| request.code_hdr + off as usize))
+            .map(|opt| opt.map(|off| code_hdr + off as usize))
             .collect(),
         literals: tables.literals.into_iter().collect(),
         imports: tables.imports,
         lambdas: tables.lambdas,
         string_table: tables.string_table,
         catches: tables.catches,
+    }
+}
+
+/// Builds the regions of the replayed module's requested functions that the install rule admits.
+/// The caller keeps the module's literal area alive meanwhile. Up to an admitted region the
+/// compile runs on the compiler thread alone: the rule rejects most functions that become hot,
+/// and those cost the schedulers nothing.
+fn compile_regions(
+    request: &CompileRequest,
+    mut replayed: arinsal_tier2::image::ReplayedModule,
+) -> Option<arinsal_tier2_rt::InstallBatch> {
+    let tier2 = erts_tier2();
+    let index = arinsal_tier2::build::ModuleIndex::new(&replayed.image);
+    replayed.bind_literals(request.source.replay.literal_area.0);
+    let mut candidates = Vec::new();
+    for &function in &request.functions_to_compile {
+        match arinsal_tier2::codegen::region_candidate(
+            &replayed,
+            function as usize,
+            &index,
+            !request.unspeculated.contains(&function),
+        ) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(err) => tier2.record_skip(err.skip_reason()),
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let Some(snapshot) = build_module_snapshot(snapshot_request(request, &replayed, &candidates))
+    else {
+        tier2
+            .excluded
+            .fetch_add(candidates.len() as u64, Ordering::Relaxed);
+        return None;
     };
+    tier2.excluded.fetch_add(
+        (candidates.len() - snapshot.eligible_functions.len()) as u64,
+        Ordering::Relaxed,
+    );
+    if snapshot.eligible_functions.is_empty() {
+        return None;
+    }
+    let tables = snapshot
+        .tables
+        .expect("snapshot of eligible functions has tables");
+    let installed = installed_module(request.code_hdr, &replayed.layout, tables);
 
     candidates.retain(|c| snapshot.eligible_functions.contains(&c.func_index));
     let area = &tier2.regions;
@@ -445,21 +466,12 @@ fn compile_regions(
             }
         }
     }
-    drop(replayed);
-    drop(pin);
-    if pending.is_empty() {
-        return;
-    }
-
-    let batch = arinsal_tier2_rt::InstallBatch {
+    (!pending.is_empty()).then(|| arinsal_tier2_rt::InstallBatch {
         source: request.source.clone(),
         code_hdr: request.code_hdr,
-        module_atom,
+        module_atom: arinsal_term::Term::atom(replayed.stp.beam.module_atom()).word(),
         regions: pending,
-    };
-    let _ = tier2.region_table.call_install(batch, || {
-        crate::code_ix::raw::schedule_code_mod_aux(1, tier2_install_aux, tier2_aux_arg());
-    });
+    })
 }
 
 /// Locates the live `ModuleInstance` with `code_hdr` in `code_ix` (`curr`, `old`, or `on_load`).
