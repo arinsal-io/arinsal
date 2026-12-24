@@ -9,28 +9,53 @@
 //! `call_light_bif_shared` / `call_bif_shared` with `(c_p, reg, I)`; GC after the BIF is the
 //! fragment's. The BIFs reach `esdp` through `erts_proc_sched_data(c_p)`.
 
-use crate::Process;
 use crate::bif_table::bif_args;
 use crate::monitor_link::node_type;
 use crate::natives::erl_process::{
     CreateError, ErlSpawnOpts, ParseResult, erl_create_process, erts_parse_spawn_opts,
 };
 use crate::proc_create::ProcessMonitor;
-use crate::{ERTS_PROC_LOCK_MAIN, Pid};
+use crate::{ERTS_PROC_LOCK_MAIN, Pid, Process};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{
-    AtomEncoding, AtomError, ErtsCodePtr, Term, TermBuilder, TermKind, atoms, cmp_exact,
-    global_atoms, make_hash,
-};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, TermKind, atoms};
 
+mod atom;
+mod bif_h;
 #[cfg(test)]
 mod bif_tests;
 mod display;
+mod dtrace;
+mod export;
+mod float;
+mod hash_compare;
+mod list_tuple;
 mod raw;
 mod system_flag;
 mod trap;
 
+pub(crate) use atom::{atom_to_list_1, list_to_atom_1, list_to_existing_atom_1};
+pub(crate) use bif_h::{
+    badarg_ext, bif_badarg, bif_badarg_with_cause, bif_error, bif_error_trapped, bif_system_limit,
+    bif_trap_export, bif_yield, bump_all_reds, bump_reds, erts_bif_prep_error, erts_bif_prep_trap,
+    erts_bif_prep_trap_export, erts_bif_prep_trap_ret, erts_bif_prep_yield_return,
+    erts_bif_yield_ret,
+};
 pub(crate) use display::{display_1, display_string_2, term_to_string_2};
+pub(crate) use dtrace::{
+    dt_append_vm_tag_data_1, dt_get_tag_0, dt_get_tag_data_0, dt_prepend_vm_tag_data_1,
+    dt_put_tag_1, dt_restore_tag_1, dt_spread_tag_1,
+};
+pub(crate) use export::{function_exported_3, is_builtin_3, make_fun_3};
+pub(crate) use float::{
+    binary_to_float, float_to_binary_1, float_to_binary_2, float_to_list_1, float_to_list_2,
+    list_to_float, string_list_to_float_1,
+};
+pub(crate) use hash_compare::{cmp_term_2, phash_2};
+use list_tuple::ERTS_MAX_TUPLE_SIZE;
+pub(crate) use list_tuple::{
+    append_element_2, delete_element_2, element_2, hd_1, insert_element_3, list_to_tuple_1,
+    make_tuple_2, make_tuple_3, setelement_3, tl_1, tuple_size_1, tuple_to_list_1,
+};
 pub(crate) use system_flag::{scheduler_wall_time_1, system_flag_2};
 pub(crate) use trap::{
     await_exit_trap_export, await_result_export, bif_return_trap_export, delay_trap_export,
@@ -55,76 +80,6 @@ fn modified_timing_result(p: &mut crate::CP<'_>, value: Term) -> Term {
         ],
     )
 }
-
-/// `ERTS_BIF_PREP_TRAPn(Ret, Trap, Proc, A0..)` under BEAMASM: the arguments go to `reg[0..n]`,
-/// `c_p->i = beam_bif_export_trap`, `c_p->arity = n`, `c_p->freason = TRAP` and
-/// `c_p->current = &Trap->info.mfa`. `beam_bif_export_trap` calls that export on schedule-in;
-/// nothing here looks at the BIF that trapped.
-// Port of erts/emulator/beam/bif.h:316-388 (ERTS_BIF_PREP_TRAP, ERTS_BIF_PREP_TRAP0..4) and
-// jit/x86/beam_asm_global.cpp:143-154 (emit_bif_export_trap), OTP-29.1.1.
-pub(crate) fn erts_bif_prep_trap(
-    c_p: &mut crate::CP<'_>,
-    reg: &mut [Term],
-    entry: &'static arinsal_term::ExportEntry,
-    args: &[Term],
-) {
-    let arity = args.len();
-    debug_assert!(arity <= 4, "BIF_TRAP passes at most four arguments");
-    erts_bif_prep_trap_export(c_p, entry, arity as u8);
-    reg[..arity].copy_from_slice(args);
-}
-
-/// Prepare the trap while retaining the arguments already in the X registers.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_TRAP), OTP-29.1.1.
-#[inline]
-pub(crate) fn erts_bif_prep_trap_export(
-    c_p: &mut crate::CP<'_>,
-    entry: &'static arinsal_term::ExportEntry,
-    arity: u8,
-) {
-    let abi = &mut c_p.heap_mut().abi;
-    abi.i = crate::beam_jit_main::beam_bif_export_trap();
-    abi.arity = arity;
-    abi.exc.freason = arinsal_term::exc::TRAP;
-    abi.current = std::ptr::from_ref(&entry.info.mfa);
-}
-
-/// `ERTS_BIF_PREP_TRAP0..4(Ret, Trap, Proc, A0..)`: prepare the trap export and return
-/// `Term::NON_VALUE` without allocating a trap wrapper.
-// Port of erts/emulator/beam/bif.h:339-381 (ERTS_BIF_PREP_TRAP0..4), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn erts_bif_prep_trap_ret(
-    c_p: &mut crate::CP<'_>,
-    entry: &'static arinsal_term::ExportEntry,
-    args: &[Term],
-) -> Term {
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(c_p.process());
-    erts_bif_prep_trap(c_p, reg, entry, args);
-    Term::NON_VALUE
-}
-
-/// `ERTS_BIF_YIELD0..4(BIF_TRAP_EXPORT(bif), p, args..)`: `ERTS_VBUMP_ALL_REDS`, then
-/// `ERTS_BIF_PREP_TRAPn` to the BIF's own export, returning `Term::NON_VALUE`.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD0..4), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn erts_bif_yield_ret(
-    c_p: &mut crate::CP<'_>,
-    bif_number: usize,
-    args: &[Term],
-) -> Term {
-    crate::bif_traps::vbump_all_reds(c_p);
-    erts_bif_prep_trap_ret(c_p, crate::bif_table::trap_export(bif_number), args)
-}
-
-/// `BIF_TRAP0..4(Trap, p, A0..)`: prepare the trap export and return `THE_NON_VALUE`.
-// Port of erts/emulator/beam/bif.h:392-434 (BIF_TRAP0..4), OTP-29.1.1.
-pub(crate) use erts_bif_prep_trap_ret as bif_trap_export;
-
-/// `ERTS_BIF_YIELD0..4` returning `THE_NON_VALUE` directly for `bif_table[].f` bodies.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD0..4), OTP-29.1.1.
-pub(crate) use erts_bif_yield_ret as bif_yield;
 
 /// `hibernate/3`.
 // Port of erts/emulator/beam/bif.c:1366-1428 (`hibernate_3`), OTP-29.1.1.
@@ -177,85 +132,6 @@ pub(crate) extern "C" fn hibernate_3(
     p.heap_mut().abi.i = crate::beam_jit_main::beam_run_process();
     p.heap_mut().abi.exc.freason = arinsal_term::exc::TRAP;
     Term::NON_VALUE
-}
-
-/// `BIF_ERROR(c_p, freason)`: only `freason` (a cause is already in `fvalue`); `handle_error`
-/// names the BIF from `c_p->current` and its arguments from the register array the BIF was
-/// called with.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_error(c_p: *mut ProcessHeader, freason: u64) -> Term {
-    crate::raw::beam_common_ffi::exception_fields(c_p).freason = freason;
-    Term::NON_VALUE
-}
-
-/// Store the reason while preparing a BIF helper's `THE_NON_VALUE` return.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_ERROR), OTP-29.1.1.
-pub(crate) fn erts_bif_prep_error(c_p: &mut crate::CP<'_>, freason: u64) -> Term {
-    c_p.heap_mut().abi.exc.freason = freason;
-    Term::NON_VALUE
-}
-
-/// `ERTS_BIF_ERROR_TRAPPED0..3`: restore the original BIF's export and argument
-/// registers before returning `THE_NON_VALUE` with its reason.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_ERROR_TRAPPED0..3), OTP-29.1.1.
-pub(crate) fn bif_error_trapped(
-    c_p: &mut crate::CP<'_>,
-    reg: *mut Term,
-    bif: &'static arinsal_term::ExportEntry,
-    args: &[Term],
-    freason: u64,
-) -> Term {
-    let abi = &mut c_p.heap_mut().abi;
-    abi.exc.freason = freason;
-    abi.current = std::ptr::from_ref(&bif.info.mfa);
-    for (index, arg) in args.iter().copied().enumerate() {
-        crate::bif_table::set_bif_arg(reg, index, arg);
-    }
-    Term::NON_VALUE
-}
-
-/// `BIF_ERROR(c_p, BADARG)`.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_badarg(c_p: *mut ProcessHeader) -> Term {
-    bif_error(c_p, arinsal_term::exc::EXC_BADARG)
-}
-
-/// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_badarg_with_cause(c_p: *mut ProcessHeader, cause: Term) -> Term {
-    let exc = crate::raw::beam_common_ffi::exception_fields(c_p);
-    exc.fvalue = cause;
-    exc.freason = arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
-    Term::NON_VALUE
-}
-
-/// `BIF_ERROR(c_p, SYSTEM_LIMIT)`.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_system_limit(c_p: *mut ProcessHeader) -> Term {
-    bif_error(c_p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
-}
-
-/// `BUMP_REDS(p, gc)`: consume `gc` reductions from `p->fcalls`, clamping at zero.
-// Port of erts/emulator/beam/bif.h:71-78 (BUMP_REDS, BEAMASM branch), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn bump_reds(c_p: &mut crate::CP<'_>, gc: i32) {
-    let fcalls = &mut c_p.heap_mut().abi.fcalls;
-    *fcalls = fcalls.wrapping_sub(gc).max(0);
-}
-
-/// `BUMP_ALL_REDS(p)`: consume the rest of the process's reduction budget.
-// Port of erts/emulator/beam/bif.h:80-83 (BUMP_ALL_REDS, BEAMASM branch), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn bump_all_reds(c_p: &mut crate::CP<'_>) {
-    c_p.heap_mut().abi.fcalls = 0;
 }
 
 /// `bump_reductions/1`: `BIF_RET2(am_true, min(reds, CONTEXT_REDS))`.
@@ -633,40 +509,6 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(Demonitor, 
         kind => unreachable!("demonitor of an origin of monitor type {kind}"),
     }
     Ok((Demonitor::True, false))
-}
-
-/// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-pub(crate) fn badarg_ext(p: &mut crate::CP<'_>, cause: Term) -> Term {
-    p.heap_mut().abi.exc.fvalue = cause;
-    p.heap_mut().abi.exc.freason =
-        arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
-    Term::NON_VALUE
-}
-
-/// `make_fun/3`: `BIF_RET(ep->lambda)` of the export, made a stub when it does not exist.
-// Port of erts/emulator/beam/bif.c (make_fun_3), OTP-29.1.1.
-pub(crate) extern "C" fn make_fun_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [module, function, arity] = bif_args::<3>(reg);
-    let (Some(module), Some(function), Some(arity)) =
-        (module.as_atom(), function.as_atom(), arity.as_small())
-    else {
-        return bif_badarg(c_p);
-    };
-    // `arity < 0 || arity > MAX_ARG`.
-    let Ok(arity) = u32::try_from(arity) else {
-        return bif_badarg(c_p);
-    };
-    if arity > u32::from(u8::MAX) {
-        return bif_badarg(c_p);
-    }
-    // erts_export_get_or_make_stub, then `BIF_RET(ep->lambda)`: the export's shared literal
-    // fun, built at its first request.
-    arinsal_term::export_lambda(module, function, arity)
 }
 
 /// `self/0`: `c_p->common.id`, already the tagged pid on the header.
@@ -1092,23 +934,6 @@ fn send_return(p: &mut crate::CP<'_>, value: Term) -> Term {
     }
     std::hint::cold_path();
     erts_bif_prep_yield_return(p, value)
-}
-
-/// `ERTS_BIF_PREP_YIELD_RETURN(retval, p, value)`: `ERTS_VBUMP_ALL_REDS`, then the value
-/// through `bif_return_trap/2`.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_YIELD_RETURN_X), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn erts_bif_prep_yield_return(p: &mut crate::CP<'_>, value: Term) -> Term {
-    crate::bif_traps::vbump_all_reds(p);
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
-    erts_bif_prep_trap(
-        p,
-        reg,
-        crate::natives::bif::bif_return_trap_export(),
-        &[value, Term::atom(atoms::UNDEFINED)],
-    );
-    Term::NON_VALUE
 }
 
 /// Trap to the preloaded `erts_internal:await_port_send_result/3` export with the reference
@@ -2265,73 +2090,6 @@ pub(crate) extern "C" fn unalias_1(
     })
 }
 
-/// `hd/1`. The JIT has its own implementation (`get_hd` and the guard BIF); this is the body
-/// `apply` and the export entry reach.
-// Port of erts/emulator/beam/bif.c (hd_1), OTP-29.1.1.
-pub(crate) extern "C" fn hd_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    let [list] = bif_args::<1>(reg);
-    match arinsal_term::raw::Cons::try_from(list) {
-        Ok(cons) => cons.head(),
-        Err(_) => bif_badarg(c_p),
-    }
-}
-
-/// `tl/1`.
-// Port of erts/emulator/beam/bif.c (tl_1), OTP-29.1.1.
-pub(crate) extern "C" fn tl_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    let [list] = bif_args::<1>(reg);
-    match arinsal_term::raw::Cons::try_from(list) {
-        Ok(cons) => cons.tail(),
-        Err(_) => bif_badarg(c_p),
-    }
-}
-
-/// `element/2`.
-// Port of erts/emulator/beam/bif.c (element_2), OTP-29.1.1.
-pub(crate) extern "C" fn element_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [index, tuple] = bif_args::<2>(reg);
-    let element = index
-        .as_small()
-        .filter(|ix| *ix >= 1)
-        .zip(arinsal_term::raw::Tuple::try_from(tuple).ok())
-        .and_then(|(ix, tuple)| tuple.get(ix as usize - 1));
-    match element {
-        Some(value) => value,
-        None => bif_badarg(c_p),
-    }
-}
-
-/// `tuple_size/1`.
-// Port of erts/emulator/beam/bif.c (tuple_size_1), OTP-29.1.1.
-pub(crate) extern "C" fn tuple_size_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [term] = bif_args::<1>(reg);
-    match arinsal_term::raw::Tuple::try_from(term) {
-        // A tuple's arity is below 2^24, a small integer.
-        Ok(tuple) => Term::make_small(tuple.arity() as i64),
-        Err(_) => bif_badarg(c_p),
-    }
-}
-
-/// `setelement/3`: one `HAlloc` of `arity + 1` words, the copy of the tuple, then the replaced
-/// element.
-// Port of erts/emulator/beam/bif.c:2976-3002 (setelement_3), OTP-29.1.1.
-pub(crate) extern "C" fn setelement_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    raw::setelement_body(p.heap_mut(), reg, || bif_badarg(c_p))
-}
-
 /// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, freason)`.
 // Port of erts/emulator/beam/bif.c:1436-1440,1536-1541,4132-4136
 // (error_1, exit_1, throw_1), OTP-29.1.1.
@@ -2418,366 +2176,6 @@ fn error_with_value(p: &mut crate::CP<'_>, values: &[Term], freason: u64) -> Ter
     Term::NON_VALUE
 }
 
-/// `atom_to_list/1`.
-// Port of erts/emulator/beam/bif.c (atom_to_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn atom_to_list_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [term] = bif_args::<1>(reg);
-    let Some(name) = term.as_atom().map(|atom| global_atoms().text(atom)) else {
-        return bif_badarg(c_p);
-    };
-    let count = name.chars().count();
-    let list = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .reserve_cons_list(count);
-    let values = name
-        .chars()
-        .rev()
-        .map(|character| Term::small(i64::from(character as u32)).expect("Unicode point is small"));
-    list.prepend_exact_with_tail(values, Term::NIL)
-}
-
-const MAX_ATOM_CHARACTERS: usize = 255;
-const MAX_ATOM_BYTES: usize = MAX_ATOM_CHARACTERS * 4;
-
-fn unicode_list_bytes(list: Term, bytes: &mut [u8; MAX_ATOM_BYTES]) -> Result<usize, bool> {
-    let mut written = 0;
-    let mut characters = 0;
-    let mut tail = list;
-    while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
-        if characters == MAX_ATOM_CHARACTERS {
-            return Err(true);
-        }
-        let Some(value) = cons
-            .head()
-            .as_small()
-            .and_then(|value| u32::try_from(value).ok())
-        else {
-            return Err(false);
-        };
-        let character = char::from_u32(value).ok_or(false)?;
-        let mut encoded = [0; 4];
-        let encoded = character.encode_utf8(&mut encoded).as_bytes();
-        let Some(destination) = bytes.get_mut(written..written + encoded.len()) else {
-            return Err(true);
-        };
-        destination.copy_from_slice(encoded);
-        written += encoded.len();
-        characters += 1;
-        tail = cons.tail();
-    }
-    if tail != Term::NIL {
-        return Err(false);
-    }
-    Ok(written)
-}
-
-/// `list_to_atom/1`.
-// Port of erts/emulator/beam/bif.c (list_to_atom_1), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_atom_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    atom_from_list(c_p, reg, false)
-}
-
-/// `list_to_existing_atom/1`.
-// Port of erts/emulator/beam/bif.c (list_to_existing_atom_1), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_existing_atom_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    atom_from_list(c_p, reg, true)
-}
-
-fn atom_from_list(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> Term {
-    let [list] = bif_args::<1>(reg);
-    let mut bytes = [0; MAX_ATOM_BYTES];
-    let written = match unicode_list_bytes(list, &mut bytes) {
-        Ok(written) => written,
-        Err(true) if !existing => return bif_system_limit(c_p),
-        Err(_) => return bif_badarg(c_p),
-    };
-    if existing {
-        return global_atoms()
-            .existing(&bytes[..written], AtomEncoding::Utf8)
-            .map_or_else(|| bif_badarg(c_p), Term::atom);
-    }
-    match global_atoms().put(&bytes[..written], AtomEncoding::Utf8, false) {
-        Ok(atom) => Term::atom(atom),
-        Err(AtomError::TooLong | AtomError::SystemLimit) => bif_system_limit(c_p),
-        Err(AtomError::BadEncoding) => bif_badarg(c_p),
-    }
-}
-
-/// `erlang:phash/2`.
-// Port of erts/emulator/beam/bif.c (phash_2), OTP-29.1.1.
-pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    let [term, range_term] = bif_args::<2>(reg);
-    let range = if arinsal_arith::big::term_equals_2pow32(range_term) {
-        0
-    } else {
-        let Some(range) = arinsal_arith::big::term_to_uint(range_term) else {
-            return bif_badarg(c_p);
-        };
-        if range >> 32 != 0 || range == 0 {
-            return bif_badarg(c_p);
-        }
-        range as u32
-    };
-
-    let hash = make_hash(term);
-    let final_hash = if range != 0 {
-        1 + hash % range
-    } else {
-        let value = hash.wrapping_add(1);
-        if value == 0 {
-            return crate::erl_arith::erts_mixed_plus(
-                c_p,
-                Term::make_small(i64::from(hash)),
-                Term::make_small(1),
-            );
-        }
-        value
-    };
-    // `erts_make_integer`: the 32-bit result fits the small tag on both supported targets.
-    Term::make_small(i64::from(final_hash))
-}
-
-/// `erts_internal:cmp_term/2`.
-// Port of erts/emulator/beam/bif.c (erts_internal_cmp_term_2), OTP-29.1.1.
-pub(crate) extern "C" fn cmp_term_2(
-    _c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [left, right] = bif_args::<2>(reg);
-    // `erts_internal_cmp_term_2` maps the Sint to -1, 0 or 1.
-    let value = cmp_exact(left, right).signum() as i64;
-    Term::small(value).expect("comparison result is small")
-}
-
-/// `erlang:is_builtin/3`.
-// Port of erts/emulator/beam/bif.c (is_builtin_3), OTP-29.1.1.
-pub(crate) extern "C" fn is_builtin_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [module, function, arity] = bif_args::<3>(reg);
-    let Some(arity) = arity.as_small() else {
-        return bif_badarg(c_p);
-    };
-    if !module.is_atom() || !function.is_atom() {
-        return bif_badarg(c_p);
-    }
-    Term::atom(
-        if crate::beam_common::erts_is_builtin(module, function, arity as i32) {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        },
-    )
-}
-
-// Port of erts/emulator/beam/bif.c (do_float_to_charbuf), OTP-29.1.1.
-fn float_to_charbuf(
-    value: Term,
-    option_list: Term,
-    buffer: &mut arinsal_float::FloatBuffer,
-) -> Option<&[u8]> {
-    const SYS_DEFAULT_FLOAT_DECIMALS: i32 = 20;
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum FmtType {
-        Legacy,
-        Short,
-        Fixed,
-        Scientific,
-    }
-
-    let value = arinsal_term::raw::float_value(value)?;
-    let mut decimals = SYS_DEFAULT_FLOAT_DECIMALS;
-    let mut compact = false;
-    let mut fmt_type = FmtType::Legacy;
-    let mut tail = option_list;
-    while let Some(cons) = arinsal_term::raw::Cons::list_val(tail) {
-        let option = cons.head();
-        if option == Term::atom(atoms::COMPACT) {
-            compact = true;
-        } else if let Ok(tuple) = arinsal_term::raw::Tuple2::try_from(option) {
-            let (name, digits) = tuple.pair();
-            decimals = digits.as_small()? as i32;
-            if name == Term::atom(atoms::DECIMALS) {
-                fmt_type = FmtType::Fixed;
-            } else if name == Term::atom(atoms::SCIENTIFIC) {
-                fmt_type = FmtType::Scientific;
-            } else {
-                return None;
-            }
-        } else if option == Term::atom(atoms::SHORT) {
-            fmt_type = FmtType::Short;
-        } else {
-            return None;
-        }
-        tail = cons.tail();
-    }
-    if tail != Term::NIL {
-        return None;
-    }
-    if fmt_type == FmtType::Fixed {
-        arinsal_float::sys_double_to_chars_fast(value, buffer, decimals, compact)
-    } else if fmt_type == FmtType::Short {
-        arinsal_float::d2s_buffered(value, buffer)
-    } else {
-        arinsal_float::sys_double_to_chars_ext(value, buffer, decimals)
-    }
-}
-
-/// `float_to_list/1` and `/2`.
-// Port of erts/emulator/beam/bif.c (do_float_to_charbuf, do_float_to_list), OTP-29.1.1.
-pub(crate) extern "C" fn float_to_list_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [value] = bif_args::<1>(reg);
-    float_to_list_output(c_p, value, Term::NIL)
-}
-
-/// `float_to_list/2`.
-// Port of erts/emulator/beam/bif.c (float_to_list_2), OTP-29.1.1.
-pub(crate) extern "C" fn float_to_list_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [value, options] = bif_args::<2>(reg);
-    float_to_list_output(c_p, value, options)
-}
-
-/// `float_to_binary/1` and `/2`.
-// Port of erts/emulator/beam/bif.c (do_float_to_charbuf, do_float_to_binary), OTP-29.1.1.
-pub(crate) extern "C" fn float_to_binary_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [value] = bif_args::<1>(reg);
-    float_to_binary_output(c_p, value, Term::NIL)
-}
-
-/// `float_to_binary/2`.
-// Port of erts/emulator/beam/bif.c (float_to_binary_2), OTP-29.1.1.
-pub(crate) extern "C" fn float_to_binary_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [value, options] = bif_args::<2>(reg);
-    float_to_binary_output(c_p, value, options)
-}
-
-/// `do_float_to_list`.
-// Port of erts/emulator/beam/bif.c (do_float_to_list), OTP-29.1.1.
-fn float_to_list_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> Term {
-    let mut buffer = arinsal_float::FloatBuffer::uninit();
-    let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
-        return bif_badarg(c_p);
-    };
-    let p = &mut crate::CP::bif_p(c_p);
-    TermBuilder::new(p.heap_mut()).bytes_to_list(bytes)
-}
-
-/// `do_float_to_binary`.
-// Port of erts/emulator/beam/bif.c (do_float_to_binary), OTP-29.1.1.
-fn float_to_binary_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> Term {
-    let mut buffer = arinsal_float::FloatBuffer::uninit();
-    let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
-        return bif_badarg(c_p);
-    };
-    let p = &mut crate::CP::bif_p(c_p);
-    TermBuilder::new(p.heap_mut()).new_binary_from_data(bytes)
-}
-
-/// `list_to_float/1`.
-// Port of erts/emulator/beam/bif.c (list_to_float_1), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_float(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [list] = bif_args::<1>(reg);
-    let mut bytes = Vec::new();
-    let mut tail = list;
-    while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
-        let Some(byte) = cons.head().as_small().and_then(|n| u8::try_from(n).ok()) else {
-            return bif_badarg(c_p);
-        };
-        bytes.push(byte);
-        tail = cons.tail();
-    }
-    if tail != Term::NIL {
-        return bif_badarg(c_p);
-    }
-    parse_float(c_p, p, &bytes)
-}
-
-/// `string:list_to_float/1`.
-// Port of erts/emulator/beam/bif.c:3517 (string_list_to_float_1), OTP-29.1.1.
-pub(crate) extern "C" fn string_list_to_float_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [list] = bif_args::<1>(reg);
-    crate::natives::misc::string_list_to_float(p, list)
-}
-
-/// `binary_to_float/1`.
-// Port of erts/emulator/beam/bif.c (binary_to_float_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_to_float(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [binary] = bif_args::<1>(reg);
-    let Some(bytes) = arinsal_term::raw::BinRef::try_from(binary)
-        .ok()
-        .and_then(|binary| binary.bytes())
-    else {
-        return binary_to_float_copied(c_p, p, binary);
-    };
-    parse_float(c_p, p, bytes)
-}
-
-/// The rest of `erts_get_aligned_binary_bytes` for `binary_to_float_1`: a binary that starts
-/// inside a byte is parsed from an aligned copy; tail bits and other terms are badarg.
-#[cold]
-#[inline(never)]
-fn binary_to_float_copied(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, binary: Term) -> Term {
-    let Some(Ok(value)) =
-        arinsal_term::erl_bits::with_aligned_bytes(binary, arinsal_float::list_to_float)
-    else {
-        return bif_badarg(c_p);
-    };
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).float(value)
-}
-
-fn parse_float(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
-    let Ok(value) = arinsal_float::list_to_float(bytes) else {
-        return bif_badarg(c_p);
-    };
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).float(value)
-}
-
 /// `exit/1`.
 // Port of erts/emulator/beam/bif.c (exit_1), OTP-29.1.1.
 pub(crate) extern "C" fn exit_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
@@ -2814,186 +2212,6 @@ pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut Term, _i: Er
     }
     p.heap_mut().abi.exc.freason = reason;
     Term::NON_VALUE
-}
-
-/// `ERTS_MAX_TUPLE_SIZE`.
-// Port of erts/emulator/beam/erl_term.h (ERTS_MAX_TUPLE_SIZE), OTP-29.1.1.
-const ERTS_MAX_TUPLE_SIZE: usize = arinsal_term::MAX_ARITYVAL;
-
-/// `tuple_to_list/1`: `n` cons cells, filled from the last element to the first.
-// Port of erts/emulator/beam/bif.c:3762-3786 (tuple_to_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn tuple_to_list_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [term] = bif_args::<1>(reg);
-    let Ok(tuple) = arinsal_term::raw::Tuple::try_from(term) else {
-        return bif_badarg(c_p);
-    };
-    tuple.to_list(p.heap_mut())
-}
-
-/// `list_to_tuple/1`.
-// Port of erts/emulator/beam/bif.c:3789-3814 (list_to_tuple_1), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_tuple_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [list] = bif_args::<1>(reg);
-    raw::list_to_tuple_body(p.heap_mut(), list, || bif_badarg(c_p))
-}
-
-/// The arity argument of `make_tuple/2,3`, `None` for `BADARG`.
-fn make_tuple_arity(n: Term) -> Option<usize> {
-    n.as_small()
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| *n <= ERTS_MAX_TUPLE_SIZE)
-}
-
-/// `make_tuple/2`.
-// Port of erts/emulator/beam/bif.c:3006-3024 (make_tuple_2), OTP-29.1.1.
-pub(crate) extern "C" fn make_tuple_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [n, initial] = bif_args::<2>(reg);
-    let Some(n) = make_tuple_arity(n) else {
-        return bif_badarg(c_p);
-    };
-    p.heap_mut().make_tuple(n, initial)
-}
-
-/// `make_tuple/3`: the tuple of `BIF_ARG_2`, then each `{Index, Value}` of the list stored.
-// Port of erts/emulator/beam/bif.c:3027-3077 (make_tuple_3), OTP-29.1.1.
-pub(crate) extern "C" fn make_tuple_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [n, initial, mut list] = bif_args::<3>(reg);
-    let Some(limit) = make_tuple_arity(n) else {
-        return bif_badarg(c_p);
-    };
-    let mut builder = TermBuilder::new(p.heap_mut());
-    let mut tuple = builder.reserve_tuple(limit, initial);
-    while let Ok(cons) = arinsal_term::raw::Cons::try_from(list) {
-        list = cons.tail();
-        let Some(entry) = arinsal_term::raw::Tuple::try_from(cons.head())
-            .ok()
-            .filter(|entry| entry.arity() == 2)
-        else {
-            return bif_badarg(c_p);
-        };
-        let Some(index) = entry.get(0).and_then(Term::as_small) else {
-            return bif_badarg(c_p);
-        };
-        let index = (index as usize).wrapping_sub(1);
-        if index >= limit {
-            return bif_badarg(c_p);
-        }
-        tuple.set(
-            index,
-            entry.get(1).expect("a two-tuple has a second element"),
-        );
-    }
-    if list != Term::NIL {
-        return bif_badarg(c_p);
-    }
-    tuple.finish()
-}
-
-/// `append_element/2`.
-// Port of erts/emulator/beam/bif.c:3083-3108 (append_element_2), OTP-29.1.1.
-pub(crate) extern "C" fn append_element_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [tuple, value] = bif_args::<2>(reg);
-    let Some(source) = arinsal_term::raw::Tuple::try_from(tuple)
-        .ok()
-        .filter(|source| source.arity() < ERTS_MAX_TUPLE_SIZE)
-    else {
-        return bif_badarg(c_p);
-    };
-    p.heap_mut().append_element(source, value)
-}
-
-/// `delete_element/2`.
-// Port of erts/emulator/beam/bif.c:3144-3180 (delete_element_2), OTP-29.1.1.
-pub(crate) extern "C" fn delete_element_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [index, tuple] = bif_args::<2>(reg);
-    let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple) else {
-        return bif_badarg(c_p);
-    };
-    let Some(ix) = index
-        .as_small()
-        .filter(|ix| *ix >= 1 && *ix as usize <= source.arity())
-    else {
-        return bif_badarg(c_p);
-    };
-    p.heap_mut().delete_element(source, ix as usize)
-}
-
-/// `insert_element/3`.
-// Port of erts/emulator/beam/bif.c:3110-3141 (insert_element_3), OTP-29.1.1.
-pub(crate) extern "C" fn insert_element_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [index, tuple, value] = bif_args::<3>(reg);
-    let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple) else {
-        return bif_badarg(c_p);
-    };
-    let Some(ix) = index
-        .as_small()
-        .filter(|ix| *ix >= 1 && *ix as usize <= source.arity() + 1)
-    else {
-        return bif_badarg(c_p);
-    };
-    p.heap_mut().insert_element(source, ix as usize, value)
-}
-
-/// `erlang:function_exported/3`: the export of the active code index, plus `apply/2,3` and
-/// `yield/0`, which have none.
-// Port of erts/emulator/beam/bif.c (function_exported_3), OTP-29.1.1.
-pub(crate) extern "C" fn function_exported_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [module, function, arity] = bif_args::<3>(reg);
-    if !module.is_atom() || !function.is_atom() {
-        return bif_badarg(c_p);
-    }
-    let Some(arity) = arity.as_small() else {
-        return bif_badarg(c_p);
-    };
-    let arity = arity as i32;
-    let mfa = arinsal_term::ErtsCodeMfa {
-        module,
-        function,
-        arity: arity as u32 as usize,
-    };
-    let ix = arinsal_term::code_ix::erts_active_code_ix_nob();
-    let exported = crate::export::find_function(&mfa, ix).is_some()
-        || crate::beam_common::erts_is_builtin(module, function, arity);
-    Term::atom(if exported { atoms::TRUE } else { atoms::FALSE })
 }
 
 /// `erlang:pid_to_list/1`.
@@ -3378,91 +2596,6 @@ pub(crate) extern "C" fn erts_internal_garbage_collect_1(
     Term::atom(atoms::TRUE)
 }
 
-/// `erlang:dt_put_tag/1`.
-// Port of erts/emulator/beam/bif.c:5929 (dt_put_tag_1), OTP-29.1.1: without USE_VM_PROBES
-// the argument is not checked and the result is `undefined`.
-pub(crate) extern "C" fn dt_put_tag_1(
-    _c_p: *mut ProcessHeader,
-    _reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    Term::atom(atoms::UNDEFINED)
-}
-
-/// `erlang:dt_get_tag/0`.
-// Port of erts/emulator/beam/bif.c:5957 (dt_get_tag_0), OTP-29.1.1: without USE_VM_PROBES
-// the result is `undefined`.
-pub(crate) extern "C" fn dt_get_tag_0(
-    _c_p: *mut ProcessHeader,
-    _reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    Term::atom(atoms::UNDEFINED)
-}
-
-/// `erlang:dt_get_tag_data/0`.
-// Port of erts/emulator/beam/bif.c:5965 (dt_get_tag_data_0), OTP-29.1.1: without USE_VM_PROBES
-// the result is `undefined`.
-pub(crate) extern "C" fn dt_get_tag_data_0(
-    _c_p: *mut ProcessHeader,
-    _reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    Term::atom(atoms::UNDEFINED)
-}
-
-/// `erlang:dt_prepend_vm_tag_data/1`.
-// Port of erts/emulator/beam/bif.c:5973 (dt_prepend_vm_tag_data_1), OTP-29.1.1: without
-// USE_VM_PROBES the argument is returned as is.
-pub(crate) extern "C" fn dt_prepend_vm_tag_data_1(
-    _c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    bif_args::<1>(reg)[0]
-}
-
-/// `erlang:dt_append_vm_tag_data/1`.
-// Port of erts/emulator/beam/bif.c:6001 (dt_append_vm_tag_data_1), OTP-29.1.1: without
-// USE_VM_PROBES the argument is returned as is.
-pub(crate) extern "C" fn dt_append_vm_tag_data_1(
-    _c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    bif_args::<1>(reg)[0]
-}
-
-/// `erlang:dt_spread_tag/1`.
-// Port of erts/emulator/beam/bif.c:6032 (dt_spread_tag_1), OTP-29.1.1: without USE_VM_PROBES
-// the BIF only checks the boolean and returns `true`.
-pub(crate) extern "C" fn dt_spread_tag_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [flag] = bif_args::<1>(reg);
-    if flag != Term::atom(atoms::TRUE) && flag != Term::atom(atoms::FALSE) {
-        return bif_badarg(c_p);
-    }
-    Term::atom(atoms::TRUE)
-}
-
-/// `erlang:dt_restore_tag/1`.
-// Port of erts/emulator/beam/bif.c:6066 (dt_restore_tag_1), OTP-29.1.1: without USE_VM_PROBES
-// only `true` is accepted.
-pub(crate) extern "C" fn dt_restore_tag_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    _i: ErtsCodePtr,
-) -> Term {
-    let [flag] = bif_args::<1>(reg);
-    if flag != Term::atom(atoms::TRUE) {
-        return bif_badarg(c_p);
-    }
-    Term::atom(atoms::TRUE)
-}
-
 // Scheduling of BIFs via ErtsNativeFunc.
 // Port of erts/emulator/beam/bif.c:5583-5851 (schedule, dirty_bif_result, dirty_bif_trap,
 // dirty_bif_exception, erts_schedule_bif, call_bif, erts_call_dirty_bif), OTP-29.1.1.
@@ -3803,10 +2936,15 @@ pub(crate) fn erts_call_dirty_bif<'p>(
 
 #[cfg(test)]
 mod process_bif_table_tests {
-    use super::*;
+    use super::{
+        dt_append_vm_tag_data_1, dt_get_tag_0, dt_get_tag_data_0, dt_prepend_vm_tag_data_1,
+        dt_put_tag_1, dt_restore_tag_1, dt_spread_tag_1, list_to_pid_1, list_to_port_1,
+        list_to_ref_1,
+    };
     use arinsal_difftest::{CallResult, RefErl};
     use arinsal_etf::OwnedTerm;
     use arinsal_term::{ErtsCodePtr, to_owned};
+    use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
     use similar_asserts::assert_eq;
 
     type TableBif = crate::bif_table::Bif;
