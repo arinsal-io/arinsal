@@ -3,7 +3,7 @@ use arinsal_difftest::{CallResult, RefErl};
 const SOURCE: &str = r#"
 -module(ets_gaps_diff).
 -export([all_tables/0, run_r/0, stats/0, errors/0, dets_catch/0, select_delete_large/0,
-         write_concurrency_lookup_element/0, compiled_reference_lifetime/0]).
+         write_concurrency_lookup_element/0, compiled_reference_lifetime/0, count_below_zero/0]).
 
 all_tables() ->
     Named = ets:new(gap_named, [named_table, public, set]),
@@ -212,6 +212,44 @@ compiled_reference_lifetime() ->
     Restored = binary_to_term(Serialized),
     {ets:is_compiled_ms(Restored),
      caught(fun() -> ets:match_spec_run([anything], Restored) end)}.
+
+%% `ets:take/2` on a bag that another process has fixed counts deleted objects again. With their
+%% count below zero, every later delete finds the table smaller than its shrink limit.
+count_below_zero() ->
+    [{Type, Opts, count_below_zero(Type, Opts)}
+     || Type <- [bag, duplicate_bag],
+        Opts <- [[], [{write_concurrency, true}], [{write_concurrency, auto}]]].
+
+count_below_zero(Type, Opts) ->
+    T = ets:new(t, [Type, public | Opts]),
+    Self = self(),
+    Fixer = spawn_link(fun() -> fixer(T, Self) end),
+    [begin
+         fix(Fixer, true),
+         ets:insert(T, [{k, 1}, {k, 2}]),
+         ets:delete_object(T, {k, 2}),
+         ets:insert(T, [{k, 3}, {k, 4}]),
+         ets:delete_object(T, {k, 4}),
+         ets:take(T, k),
+         fix(Fixer, false)
+     end || _ <- lists:seq(1, 10)],
+    Found = [begin
+                 ets:insert(T, {N, a}),
+                 Before = ets:lookup(T, N),
+                 ets:delete(T, N),
+                 {Before =:= [{N, a}], ets:lookup(T, N)}
+             end || N <- lists:seq(1, 600)],
+    ets:insert(T, [{N, b} || N <- lists:seq(1, 1000)]),
+    {lists:usort(Found), lists:sort(ets:tab2list(T))}.
+
+fix(Fixer, Fix) ->
+    Fixer ! {fix, Fix},
+    receive {Fixer, done} -> ok end.
+
+fixer(T, Owner) ->
+    receive {fix, Fix} -> ets:safe_fixtable(T, Fix) end,
+    Owner ! {self(), done},
+    fixer(T, Owner).
 "#;
 
 #[test]
@@ -250,6 +288,11 @@ fn ets_error_cases_match_otp_29() {
         text.starts_with("{6") || text.starts_with("{7"),
         "expected at least 40 error cases, got {text}"
     );
+}
+
+#[test]
+fn a_bag_with_a_count_below_zero_matches_otp_29() {
+    assert_same("count_below_zero");
 }
 
 #[test]

@@ -1128,10 +1128,11 @@ impl HashStorage {
         if count != 0 {
             self.add_items(counters, hash, -count);
             // Port of erts/emulator/beam/erl_db_hash.c (try_shrink/shrink), OTP-29.1.1.
-            let nitems = self.estimated_items(counters, hash);
-            if !fixed && nitems < self.shrink_limit() as isize {
+            // A count below zero is large here, see `shrink_after_delete_shared`.
+            let nitems = self.estimated_items(counters, hash) as usize;
+            if !fixed && nitems < self.shrink_limit() {
                 for _ in 0..5 {
-                    if nitems >= self.shrink_limit() as isize || self.nactive() <= FIRST_SEGMENT {
+                    if nitems >= self.shrink_limit() || self.nactive() <= FIRST_SEGMENT {
                         break;
                     }
                     self.shrink(counters, false);
@@ -1274,8 +1275,12 @@ impl HashStorage {
         fixed: &AtomicUsize,
         resize_state: Option<&AtomicUsize>,
     ) {
-        // Port of erts/emulator/beam/erl_db_hash.c (try_shrink), OTP-29.1.1.
-        if nitems >= self.shrink_limit() as isize || fixed.load(Ordering::Acquire) != 0 {
+        // Port of erts/emulator/beam/erl_db_hash.c (try_shrink, shrink), OTP-29.1.1.
+        //
+        // The count goes below zero when `ets:take/2` counts pseudo-deleted objects of a fixed bag
+        // again. `shrink` takes it unsigned, so that such a table never loses its last buckets.
+        let nitems = nitems as usize;
+        if nitems >= self.shrink_limit() || fixed.load(Ordering::Acquire) != 0 {
             return;
         }
         for _ in 0..5 {
@@ -1283,7 +1288,7 @@ impl HashStorage {
                 break;
             };
             let old_active = self.nactive();
-            if nitems >= self.shrink_limit() as isize {
+            if nitems >= self.shrink_limit() {
                 break;
             }
             let source = old_active - 1;
