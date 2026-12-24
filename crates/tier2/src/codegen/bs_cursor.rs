@@ -30,8 +30,8 @@
 use super::CodegenError;
 use super::homes::{covered_inst_exit, is_covered_terminator, is_opaque_op, stops_block};
 use arinsal_opt_ir::{
-    BsSize, FunctionIr, IrInst, IrOp, Phi, ReexecId, Terminator, TypeFact, ValueId, ValueInfo,
-    ValueKind,
+    BsSize, Dominators, FunctionIr, IrInst, IrOp, Phi, ReexecId, Terminator, TypeFact, ValueId,
+    ValueInfo, ValueKind,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -262,7 +262,7 @@ struct Pass<'a> {
     /// Phis whose result reaches a use that can observe a match position.
     position_users: HashSet<ValueId>,
     /// Immediate dominators ([`FunctionIr::dominators`]).
-    idom: Vec<usize>,
+    dom: Dominators,
     /// The (point, cursor) pairs committed right after the point rather than by its exits.
     eager: HashSet<(ReexecId, ValueId)>,
 }
@@ -431,8 +431,7 @@ impl Pass<'_> {
         // loads it anew.
         st.cursors.retain(|q, _| {
             let d = self.def_block[q];
-            (d != b || plan.phis.iter().any(|p| p.dst == *q))
-                && FunctionIr::dominates(&self.idom, d, b)
+            (d != b || plan.phis.iter().any(|p| p.dst == *q)) && self.dom.dominates(d, b)
         });
         let mut out: Vec<IrInst> = Vec::new();
         let leading_reexec = matches!(blk.insts.first().map(|i| &i.op), Some(IrOp::Reexec(_)));
@@ -805,7 +804,7 @@ pub(crate) fn insert_cursors(ir: &FunctionIr) -> Result<(FunctionIr, CursorExits
         preds,
         def_block,
         position_users,
-        idom: ir.dominators(),
+        dom: ir.dominators(),
         eager: HashSet::new(),
     };
 

@@ -74,6 +74,12 @@ Installing waits until every scheduler has passed a point where it cannot be rea
 - Addresses inside a region resolve to the function and line of the original code, in stack traces, `current_function`, long schedule reports and crash dumps.
 - Modules compiled for the debugger or for coverage, NIF functions and functions with breakpoints are not compiled a second time. Functions of different modules are not merged into each other, since each can be replaced alone.
 
+## Checks on the compiler
+
+After every pass that moves, renames or adds code the compiler checks the graph: each value is defined on every path that reads it, a loop does not read what only its first turn may see, the inputs of a phi match the edges, every edge into a block brings the same re-execution point, and every register that a collection looks at holds a term. The checks are part of every compilation, not only of debug builds. A function that fails one keeps the first compiler's code.
+
+Two tests look for wrong results. An interpreter of the graph runs each function before and after every pass and compares the results. A generator writes random programs and runs each on OTP 29.1.1 and on Arinsal: before a region exists, as it is installed, long after, while it is traced, and after a reload. It compares results, exceptions with stack traces, the order of effects, and reductions.
+
 ## What stays the same
 
 Results, exceptions with their stack traces, the order of effects, trace events, and garbage collection at the same points. A region charges at most the reductions that OTP charges.

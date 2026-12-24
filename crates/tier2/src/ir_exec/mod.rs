@@ -243,7 +243,7 @@ fn stages(index: &ModuleIndex, replayed: &ReplayedModule, function: usize) -> Op
     Some(Stages {
         irs,
         plan,
-        rounds: stats.loop_fixpoint_iters as usize,
+        rounds: stats.loop_fixpoint_iters,
     })
 }
 

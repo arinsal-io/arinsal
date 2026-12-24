@@ -23,7 +23,7 @@
 // (ErlSubBits.start), OTP-29.1.1.
 
 use super::bs_cursor::{is_bs_guard_block, moves_cursor};
-use arinsal_opt_ir::{FunctionIr, IrInst, IrOp, Terminator, ValueId, ValueKind};
+use arinsal_opt_ir::{Dominators, FunctionIr, IrInst, IrOp, Terminator, ValueId, ValueKind};
 use std::collections::HashMap;
 
 /// Whether `op` keeps the position of every match context: it reads none, or reads one only
@@ -64,11 +64,9 @@ impl Read {
 
     /// Per block, whether `ctx` is at `pos` on entry, on every path from the read: a forward
     /// "all paths" problem from the read, solved optimistically to its greatest fixpoint.
-    fn unmoved_on_entry(&self, ir: &FunctionIr, idom: &[usize]) -> Vec<bool> {
+    fn unmoved_on_entry(&self, ir: &FunctionIr, dom: &Dominators) -> Vec<bool> {
         let nb = ir.blocks.len();
-        let dominated: Vec<bool> = (0..nb)
-            .map(|b| FunctionIr::dominates(idom, self.def, b))
-            .collect();
+        let dominated: Vec<bool> = (0..nb).map(|b| dom.dominates(self.def, b)).collect();
         let mut entry = dominated.clone();
         let mut changed = true;
         while changed {
@@ -144,12 +142,12 @@ pub(crate) fn sink_positions(ir: &FunctionIr) -> (FunctionIr, usize) {
         return (ir.clone(), 0);
     }
     // Instruction edits keep the blocks and edges, so the dominator tree holds throughout.
-    let idom = ir.dominators();
+    let dom = ir.dominators();
     let mut cur = ir.clone();
     let mut dropped = 0;
     for pos in positions {
         if let Some(read) = find_read(&cur, pos) {
-            let (next, n) = sink_read(&cur, &idom, &read);
+            let (next, n) = sink_read(&cur, &dom, &read);
             cur = next;
             dropped += n;
         }
@@ -186,8 +184,8 @@ enum Edit {
 
 /// Returns `ir` with `read` sunk (see the module documentation), and the number of
 /// instructions dropped.
-fn sink_read(ir: &FunctionIr, idom: &[usize], read: &Read) -> (FunctionIr, usize) {
-    let unmoved = read.unmoved_on_entry(ir, idom);
+fn sink_read(ir: &FunctionIr, dom: &Dominators, read: &Read) -> (FunctionIr, usize) {
+    let unmoved = read.unmoved_on_entry(ir, dom);
     let mut edits: HashMap<(usize, usize), Edit> = HashMap::new();
     let mut pinned = false;
     for (b, blk) in ir.blocks.iter().enumerate() {

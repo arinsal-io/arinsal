@@ -13,13 +13,13 @@
 // reused), OTP-29.1.1.
 
 use arinsal_opt_ir::{
-    Block, BlockId, FunctionIr, IrInst, IrOp, ReexecId, Terminator, ValueId, ValueKind,
+    Block, BlockId, Dominators, FunctionIr, IrInst, IrOp, ReexecId, Terminator, ValueId, ValueKind,
 };
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
 /// The re-execution point dominating the end of block `b`.
-fn reexec_at_end(ir: &FunctionIr, idom: &[usize], mut b: usize) -> Option<ReexecId> {
+fn reexec_at_end(ir: &FunctionIr, dom: &Dominators, mut b: usize) -> Option<ReexecId> {
     loop {
         let found = ir.blocks[b].insts.iter().rev().find_map(|i| match i.op {
             IrOp::Reexec(r) => Some(r),
@@ -28,10 +28,10 @@ fn reexec_at_end(ir: &FunctionIr, idom: &[usize], mut b: usize) -> Option<Reexec
         if found.is_some() {
             return found;
         }
-        if b == ir.entry.index() || idom[b] == b {
+        if b == ir.entry.index() || dom.idom(b) == b {
             return None;
         }
-        b = idom[b];
+        b = dom.idom(b);
     }
 }
 
@@ -52,7 +52,7 @@ fn reexec_at_end(ir: &FunctionIr, idom: &[usize], mut b: usize) -> Option<Reexec
 // reused, the fail label taken only for a non-bitstring), OTP-29.1.1.
 fn peel_guard_start(
     ir: &FunctionIr,
-    idom: &[usize],
+    dom: &Dominators,
     preds: &[Vec<usize>],
     h: usize,
     k: usize,
@@ -72,7 +72,7 @@ fn peel_guard_start(
     else {
         return false;
     };
-    let back = |p: usize| FunctionIr::dominates(idom, h, p);
+    let back = |p: usize| dom.dominates(h, p);
     let phi = &head.phis[k];
     // Every back edge passes the context; one entry edge, its predecessor's only exit.
     let entries: Vec<(BlockId, ValueId)> = phi
@@ -84,7 +84,7 @@ fn peel_guard_start(
     let [(entry, entry_src)] = entries[..] else {
         return false;
     };
-    let entry_reexec = reexec_at_end(ir, idom, entry.index());
+    let entry_reexec = reexec_at_end(ir, dom, entry.index());
     if !phi
         .inputs
         .iter()
@@ -113,7 +113,7 @@ fn peel_guard_start(
         let mut ok = true;
         ir.blocks[b].term.for_each_succ(|s| {
             let s = s.index();
-            ok &= FunctionIr::dominates(idom, f, s);
+            ok &= dom.dominates(f, s);
             if !seen[s] {
                 seen[s] = true;
                 closed.push(s);
@@ -257,7 +257,7 @@ fn peel_guard_start(
 /// context moved onto the head's entry edges (see the module documentation).
 pub(crate) fn peel_loop_start_match(ir: &FunctionIr) -> FunctionIr {
     let nb = ir.blocks.len();
-    let idom = ir.dominators();
+    let dom = ir.dominators();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
     for (b, blk) in ir.blocks.iter().enumerate() {
         blk.term.for_each_succ(|s| preds[s.index()].push(b));
@@ -296,7 +296,7 @@ pub(crate) fn peel_loop_start_match(ir: &FunctionIr) -> FunctionIr {
         // A start that ends its block with a fail edge (`bs_start_match3` of a value that may
         // be no bitstring): only the loop's entry may take that edge.
         if i + 1 == head.insts.len() && matches!(head.term, Terminator::GuardFailBranch { .. }) {
-            if peel_guard_start(ir, &idom, &preds, h, k, &mut out) {
+            if peel_guard_start(ir, &dom, &preds, h, k, &mut out) {
                 out.values[src.index()] = ir.values[ctx.index()];
                 subst.insert(ctx, src);
                 heads.push(src);
@@ -304,14 +304,14 @@ pub(crate) fn peel_loop_start_match(ir: &FunctionIr) -> FunctionIr {
             continue;
         }
         let phi = &head.phis[k];
-        let back = |p: usize| FunctionIr::dominates(&idom, h, p);
+        let back = |p: usize| dom.dominates(h, p);
         // Every back edge passes the context; every entry edge is its predecessor's only exit.
         let peelable = phi.inputs.iter().all(|&(p, v)| {
             if back(p.index()) {
                 v == ctx
             } else {
                 matches!(ir.blocks[p.index()].term, Terminator::Jump(_))
-                    && reexec_at_end(ir, &idom, p.index()).is_some()
+                    && reexec_at_end(ir, &dom, p.index()).is_some()
             }
         }) && phi.inputs.iter().any(|&(p, _)| !back(p.index()));
         if !peelable {
@@ -326,7 +326,7 @@ pub(crate) fn peel_loop_start_match(ir: &FunctionIr) -> FunctionIr {
             }
             let peeled = ValueId(u32::try_from(out.values.len()).expect("value count"));
             out.values.push(info);
-            let reexec = reexec_at_end(ir, &idom, p.index());
+            let reexec = reexec_at_end(ir, &dom, p.index());
             out.blocks[p.index()].insts.push(IrInst {
                 dst: Some(peeled),
                 op: IrOp::BsStartMatch {

@@ -295,9 +295,8 @@ pub struct Tier2ElidedFrames {
     /// The elided call's return address, the continuation of every frame.
     pub return_address: usize,
     /// The region's counts of elided frames its loop end completed and its exits rebuilt: the
-    /// frames were elided on the speculation that the loop ends inside the region. `None` for code
-    /// that is never installed.
-    pub counts: Option<Tier2FrameCounts>,
+    /// frames were elided on the speculation that the loop ends inside the region.
+    pub counts: Tier2FrameCounts,
 }
 
 /// Addresses of a region's two elided-frame counters (`TrapCounters`).

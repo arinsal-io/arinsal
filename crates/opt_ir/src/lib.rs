@@ -10,11 +10,13 @@
 
 #![forbid(unsafe_code)]
 
+mod dominators;
 pub mod facts;
 pub mod ir;
 mod reg;
 mod verify;
 
+pub use dominators::Dominators;
 pub use facts::{
     AtomInfo, BsCtxInfo, ConsTail, FALSE_WORD, IntRange, MAX_TUPLE_ARITY, NIL_WORD, TRUE_WORD,
     TupleInfo, TypeFact, is_small_int, type_bits,

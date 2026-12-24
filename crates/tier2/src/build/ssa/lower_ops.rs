@@ -234,6 +234,7 @@ impl SsaCtx<'_> {
                 }
             }
             DecodedOp::DivRem {
+                first,
                 fail,
                 lhs,
                 rhs,
@@ -271,16 +272,21 @@ impl SsaCtx<'_> {
                 }
                 let qv = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
                 let mv = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
+                // The first of the two is the one that fails.
+                let [(op1, v1), (op2, v2)] = match first {
+                    ArithOp::Rem => [(ArithOp::Rem, mv), (ArithOp::IntDiv, qv)],
+                    _ => [(ArithOp::IntDiv, qv), (ArithOp::Rem, mv)],
+                };
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
-                    let qop = IrOp::Arith {
-                        op: ArithOp::IntDiv,
+                    let op = IrOp::Arith {
+                        op: op1,
                         lhs: lv,
                         rhs: rv,
                         reexec: None,
                         raises: false,
                     };
                     self.b
-                        .emit_typed(*cur_b, Some(qv), qop.clone(), step.pc, state, false);
+                        .emit_typed(*cur_b, Some(v1), op.clone(), step.pc, state, false);
                     let ok_cfg = self.cfg.block_of(step.idx + 1);
                     let fail_cfg = self.resolve_cfg_block(fl);
                     let rem_b = self.b.new_block(None, false);
@@ -291,13 +297,13 @@ impl SsaCtx<'_> {
                     self.record_edge(fail_cfg, *cur_b, state)?;
                     {
                         let values = &self.b.func.values;
-                        apply_op_operand_facts(&qop, &mut state.facts, |id| values[id.index()].ty);
+                        apply_op_operand_facts(&op, &mut state.facts, |id| values[id.index()].ty);
                     }
                     self.b.emit_typed(
                         rem_b,
-                        Some(mv),
+                        Some(v2),
                         IrOp::Arith {
-                            op: ArithOp::Rem,
+                            op: op2,
                             lhs: lv,
                             rhs: rv,
                             reexec: None,
@@ -316,9 +322,9 @@ impl SsaCtx<'_> {
                 } else {
                     self.b.emit_typed(
                         *cur_b,
-                        Some(qv),
+                        Some(v1),
                         IrOp::Arith {
-                            op: ArithOp::IntDiv,
+                            op: op1,
                             lhs: lv,
                             rhs: rv,
                             reexec: Some(state.reexec),
@@ -330,9 +336,9 @@ impl SsaCtx<'_> {
                     );
                     self.b.emit_typed(
                         *cur_b,
-                        Some(mv),
+                        Some(v2),
                         IrOp::Arith {
-                            op: ArithOp::Rem,
+                            op: op2,
                             lhs: lv,
                             rhs: rv,
                             reexec: None,
@@ -470,7 +476,7 @@ impl SsaCtx<'_> {
                         0,
                         state,
                         step.live_after,
-                    );
+                    )?;
                     state.reexec = r_ok;
                     self.b.func.blocks[ok_step.index()].term =
                         Terminator::Jump(self.cfg_to_ir[ok_cfg].expect("ok"));
@@ -497,7 +503,7 @@ impl SsaCtx<'_> {
                         0,
                         state,
                         step.live_after,
-                    );
+                    )?;
                     state.reexec = r_after;
                 }
             }
@@ -525,7 +531,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
             DecodedOp::CallExt { export, arity } => {
@@ -550,7 +556,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
             DecodedOp::CallLightBif {
@@ -567,7 +573,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     self.cfg.live[step.idx],
-                );
+                )?;
                 state.reexec = r_at;
                 let args = collect_x_args(state, *arity)?;
                 let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
@@ -590,7 +596,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
             DecodedOp::CallFun {
@@ -622,7 +628,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
             DecodedOp::Apply {
@@ -655,7 +661,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
             DecodedOp::Send => {
@@ -673,7 +679,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
 
@@ -690,7 +696,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
 

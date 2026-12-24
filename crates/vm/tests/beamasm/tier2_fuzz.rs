@@ -1,6 +1,6 @@
 //! Beyond erts: differential random-program fuzzer gate.
 //!
-//! Runs the first 200 seeds through `tools/tier2_fuzz/run.sh`, compiling each generated
+//! Runs the first 400 seeds through `tools/tier2_fuzz/run.sh`, compiling each generated
 //! module with `erlc` and comparing results, exceptions (class, reason, stack trace), and
 //! reductions on `erl` 29.1.1 vs this build's `arinsal` binary. On Arinsal the worker first makes
 //! every function of the module hot, and the compiler thread installs the regions the install
@@ -10,18 +10,25 @@ use arinsal_difftest::child::CommandExt as _;
 use std::path::Path;
 use std::process::Command;
 
-/// The first 200 seeds, covering all generator archetypes (self tail recursion with 4000-red
-/// yields, binary loops, body recursion, select_val/select_tuple_arity, guards/type tests, edge
-/// arithmetic, maps/tuples/lists/binaries, funs/closures, try/catch, exceptions, receive). A
-/// region may charge fewer reductions than erl, never more.
-const GATE_SEEDS: &str = "0..199";
+/// The first 400 seeds: two of three are random self-recursive functions whose arguments are
+/// joins, swaps and leftovers of other iterations, the others cover all
+/// generator archetypes (self tail recursion with 4000-red yields, binary loops, body recursion,
+/// select_val/select_tuple_arity, guards/type tests, edge arithmetic, maps/tuples/lists/binaries,
+/// funs/closures, try/catch, exceptions, receive). A region may charge fewer reductions than erl,
+/// never more.
+const GATE_SEEDS: &str = "0..399";
 
-/// Functions of the gate's modules that ran in a tier-2 region: the install rule admitted 129 of
-/// them when the gate was set; fewer means the gate tests less tier-2 code.
-const MIN_INSTALLED: u64 = 129;
+/// Functions of the gate's modules that ran in a tier-2 region: as many as the install rule, which
+/// counts each backend's own instructions, admitted when the gate was set; fewer means the gate
+/// tests less tier-2 code.
+const MIN_INSTALLED: u64 = if cfg!(target_arch = "aarch64") {
+    267
+} else {
+    270
+};
 
 #[test]
-fn tier2_fuzz_200_fixed_seeds_match_reference_erl() {
+fn tier2_fuzz_400_fixed_seeds_match_reference_erl() {
     let arinsal_bin = crate::common::arinsal_binary()
         .expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
 
@@ -51,7 +58,7 @@ fn tier2_fuzz_200_fixed_seeds_match_reference_erl() {
         out_dir.display()
     );
     assert!(
-        stdout.contains("evaluated=200 passed=200 mismatches=0 compile_errors=0"),
+        stdout.contains("evaluated=400 passed=400 mismatches=0 compile_errors=0"),
         "unexpected tier2_fuzz summary:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     let installed: u64 = stdout

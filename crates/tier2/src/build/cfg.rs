@@ -301,7 +301,9 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
     match op {
         DecodedOp::Label(_) | DecodedOp::Nop | DecodedOp::ClearUniqMap | DecodedOp::Jump(_) => {}
         // emit_gc_test (jit/{x86,arm}/instr_common.cpp, OTP-29.1.1) makes X[0..Live)
-        // roots even when the instructions after the collection never read them.
+        // roots even when the instructions after the collection never read them. So does every
+        // instruction below that collects itself: the region may leave to it or run it as the
+        // baseline does, with whatever it left in a register it took for dead.
         DecodedOp::TestHeap { live, .. } => add_x_range(&mut uses, *live),
         DecodedOp::Allocate { live, .. } => {
             add_x_range(&mut uses, *live);
@@ -433,9 +435,15 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
                 add_src(&mut uses, s);
             }
         }
-        DecodedOp::BsStartMatch { src, dst, .. } => {
+        DecodedOp::BsStartMatch {
+            src,
+            live,
+            fail: _,
+            dst,
+        } => {
             fall.remove(*dst);
             uses.add(src.0);
+            add_x_range(&mut uses, *live);
         }
         DecodedOp::BsEnsureAtLeast { ctx, .. }
         | DecodedOp::BsEnsureExactly { ctx, .. }
@@ -445,18 +453,53 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
         | DecodedOp::BsSkipUtf16 { ctx, .. } => {
             uses.add(ctx.0);
         }
-        DecodedOp::BsGetInteger { ctx, size, dst, .. }
-        | DecodedOp::BsGetBinary { ctx, size, dst, .. }
-        | DecodedOp::BsGetFloat { ctx, size, dst, .. } => {
+        DecodedOp::BsGetInteger {
+            ctx,
+            live,
+            size,
+            dst,
+            in_bs_match,
+            ..
+        }
+        | DecodedOp::BsGetBinary {
+            ctx,
+            live,
+            size,
+            dst,
+            in_bs_match,
+            ..
+        } => {
             fall.remove(*dst);
             uses.add(ctx.0);
+            // The heap test of a `bs_match` is an operation of its own.
+            if !in_bs_match {
+                add_x_range(&mut uses, *live);
+            }
             if let DecodedBsSize::Dynamic { size: sz, .. } = size {
                 add_src(&mut uses, *sz);
             }
         }
-        DecodedOp::BsGetBinaryAll { ctx, dst, .. }
-        | DecodedOp::BsGetTail { ctx, dst, .. }
-        | DecodedOp::BsGetPosition { ctx, dst }
+        DecodedOp::BsGetFloat {
+            ctx,
+            live,
+            size,
+            dst,
+            ..
+        } => {
+            fall.remove(*dst);
+            uses.add(ctx.0);
+            add_x_range(&mut uses, *live);
+            if let DecodedBsSize::Dynamic { size: sz, .. } = size {
+                add_src(&mut uses, *sz);
+            }
+        }
+        DecodedOp::BsGetBinaryAll { ctx, live, dst, .. }
+        | DecodedOp::BsGetTail { ctx, live, dst } => {
+            fall.remove(*dst);
+            uses.add(ctx.0);
+            add_x_range(&mut uses, *live);
+        }
+        DecodedOp::BsGetPosition { ctx, dst }
         | DecodedOp::BsGetUtf8 { ctx, dst, .. }
         | DecodedOp::BsGetUtf16 { ctx, dst, .. } => {
             fall.remove(*dst);
@@ -476,8 +519,14 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             add_src(&mut uses, *val);
             uses.add(ctx.0);
         }
-        DecodedOp::BsCreateBin { dst, segments, .. } => {
+        DecodedOp::BsCreateBin {
+            live,
+            dst,
+            segments,
+            ..
+        } => {
             fall.remove(*dst);
+            add_x_range(&mut uses, *live);
             for seg in segments {
                 if let Some(s) = seg.src {
                     add_src(&mut uses, s);

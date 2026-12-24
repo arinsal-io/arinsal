@@ -207,6 +207,7 @@ pub(super) fn decode_arch_op(
         }
         op_i_div_rem_jIssdd => {
             push(DecodedOp::DivRem {
+                first: ArithOp::IntDiv,
                 fail: decode_label(a[0], op, i)?,
                 lhs: decode_src(a[2], op, i)?,
                 rhs: decode_src(a[3], op, i)?,
@@ -216,6 +217,7 @@ pub(super) fn decode_arch_op(
         }
         op_i_rem_div_jIssdd => {
             push(DecodedOp::DivRem {
+                first: ArithOp::Rem,
                 fail: decode_label(a[0], op, i)?,
                 lhs: decode_src(a[2], op, i)?,
                 rhs: decode_src(a[3], op, i)?,

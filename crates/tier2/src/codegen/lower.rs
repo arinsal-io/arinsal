@@ -176,13 +176,15 @@ fn unary_arith_always_badarith(op: UnaryArithOp, sf: TypeFact) -> bool {
 
 /// The out-of-line exit stubs of a region, one per distinct (re-execution point, register
 /// snapshot, trap): exits that leave with the same values in the same places share a stub.
-pub(super) struct ExitStubs<'t> {
+pub(super) struct ExitStubs {
     stubs: Vec<ExitStub>,
     /// The `(block, instruction index)` whose exits are being emitted: the match positions an exit
     /// writes back depend on it.
-    pub(super) site: (usize, usize),
-    /// The region's trap counters; `None` for code that is never installed.
-    trap: Option<&'t TrapCounters>,
+    site: (usize, usize),
+    /// The value registers the exits of `site` asked for so far read: baseline slots, and the
+    /// contexts and cursors of match positions. The operation at `site` leaves them alone until
+    /// its last exit.
+    reads: SmallVec<[arinsal_beamasm::tier2_core::Tier2Reg; 6]>,
 }
 
 /// The out-of-line path of a heap test whose baseline state is complete: the collection the
@@ -223,13 +225,24 @@ enum StubKind {
     Trap,
 }
 
-impl<'t> ExitStubs<'t> {
-    fn new(trap: Option<&'t TrapCounters>) -> Self {
+impl ExitStubs {
+    fn new() -> Self {
         Self {
             stubs: Vec::new(),
             site: (0, 0),
-            trap,
+            reads: SmallVec::new(),
         }
+    }
+
+    /// Starts the emission of the operation at `site`.
+    fn begin(&mut self, site: (usize, usize)) {
+        self.site = site;
+        self.reads.clear();
+    }
+
+    /// Whether an exit of the current operation reads the register `r`.
+    fn reads(&self, r: arinsal_beamasm::tier2_core::Tier2Reg) -> bool {
+        self.reads.contains(&r)
     }
 
     /// The stub label of a planned exit to `r` from the allocator's current state: a reduction
@@ -247,12 +260,7 @@ impl<'t> ExitStubs<'t> {
     /// test the region speculated on (a typed loop head's entry test, a guard, a small operand or
     /// result). It counts against the region's trap limit.
     fn trap(&mut self, ba: &mut BeamModuleAssembler, ra: &RegAlloc<'_>, r: ReexecId) -> Label {
-        let kind = if self.trap.is_some() {
-            StubKind::Trap
-        } else {
-            StubKind::Planned
-        };
-        self.stub(ba, ra, r, kind)
+        self.stub(ba, ra, r, StubKind::Trap)
     }
 
     fn stub(
@@ -264,6 +272,15 @@ impl<'t> ExitStubs<'t> {
     ) -> Label {
         let slots = ra.exit_state(r);
         let cursors = ra.exit_cursors(self.site, r);
+        let sources = slots.iter().map(|&(_, src)| src);
+        self.reads.extend(
+            sources
+                .chain(cursors.iter().flat_map(|c| [c.ctx, c.cursor]))
+                .filter_map(|src| match src {
+                    Tier2Operand::Reg(g) => Some(g),
+                    _ => None,
+                }),
+        );
         if let Some(&(_, _, _, l, _)) = self
             .stubs
             .iter()
@@ -497,9 +514,15 @@ fn max_x_slot(ir: &FunctionIr, plan: &HomePlan) -> u32 {
     homes.chain(points).chain(tail_args).max().unwrap_or(0)
 }
 
-/// What lowering a region produces besides its code: statistics, the PC map, and the return loops'
-/// resume points with the continuation offset each stands for.
-pub type LoweredRegion = (CodegenStats, Vec<PcMapEntry>, Vec<(Label, u32)>);
+/// What lowering a region produces besides its code: statistics, the PC map, the return loops'
+/// resume points with the continuation offset each stands for, and the trap counters the code
+/// writes, which live as long as it does.
+pub type LoweredRegion = (
+    CodegenStats,
+    Vec<PcMapEntry>,
+    Vec<(Label, u32)>,
+    TrapCounters,
+);
 
 /// Lowers `ir` into `ba` (without finalizing/relocating). `op_hints` are the operand types of
 /// the arithmetic instructions by baseline offset; `image_ops` are the function's replayed
@@ -514,7 +537,6 @@ pub fn emit_ir_into_assembler(
     build_stats: FactStats,
     op_hints: &HashMap<u32, [TypeFact; 2]>,
     image_ops: &[ImageOp],
-    trap: Option<&TrapCounters>,
     speculate: bool,
 ) -> Result<LoweredRegion, CodegenError> {
     // The binary-matching ops keep their contexts' positions in cursors. A loop over a binary
@@ -527,6 +549,8 @@ pub fn emit_ir_into_assembler(
     let (with_cursors, cursor_exits) = insert_cursors(&peeled)?;
     with_cursors.verify().map_err(CodegenError::BrokenIr)?;
     let ir = &with_cursors;
+    // One counter per point of the code emitted: the passes above add points.
+    let trap = TrapCounters::new(ir.reexecs.len());
     let plan = HomePlan::build_with_cursor_exits(ir, cursor_exits)?;
     let heap = HeapPlan::build(ir, &plan)?;
     // A loop that builds a list front to back keeps its entry's heap top in the X slot above every
@@ -534,10 +558,10 @@ pub fn emit_ir_into_assembler(
     let elided = ir.cons_loop.map(|c| Tier2ElidedFrames {
         base_slot: 1 + max_x_slot(ir, &plan),
         return_address: code_hdr + c.return_pc as usize,
-        counts: trap.map(|t| Tier2FrameCounts {
-            kept: t.frames_kept_addr(),
-            rebuilt: t.frames_rebuilt_addr(),
-        }),
+        counts: Tier2FrameCounts {
+            kept: trap.frames_kept_addr(),
+            rebuilt: trap.frames_rebuilt_addr(),
+        },
     });
     // A region raises `badarith` itself only where its stack is erts' stack: inside a loop that
     // builds a list, erts has the elided frames there, so the exit rebuilds them and the
@@ -563,13 +587,11 @@ pub fn emit_ir_into_assembler(
     // Every entry runs the linked prologue's `jmp rel32` on top of the `jmp short` the baseline
     // prologue also runs, and the trap limit's entry count.
     paths.entry_added = ba.emit_tier2_ir_entry(ArgLabel::new(ir.entry_label), targets);
-    if let Some(trap) = trap {
-        paths.entry_added += ba.emit_tier2_trap_count(trap.entries_addr());
-        debug_assert_eq!(paths.entry_added, super::REGION_ENTRY_ADDED);
-    }
+    paths.entry_added += ba.emit_tier2_trap_count(trap.entries_addr());
+    debug_assert_eq!(paths.entry_added, super::REGION_ENTRY_ADDED);
 
     let block_labels: Vec<Label> = (0..nb).map(|_| ba.tier2_new_label()).collect();
-    let mut exits = ExitStubs::new(trap);
+    let mut exits = ExitStubs::new();
 
     let emitted_order = emission_order(ir, &plan);
     let mut trampolines: Vec<EdgeTrampoline> = Vec::new();
@@ -711,7 +733,7 @@ pub fn emit_ir_into_assembler(
             if fused == Some(i) || i < bs_read_end {
                 continue;
             }
-            exits.site = (b, i);
+            exits.begin((b, i));
             ba.tier2_check_pending_stubs();
             record_pc_entry(&mut pc_entries, ba.tier2_offset(), inst.baseline_pc);
             narrow_by_op_hints(inst, &mut cur_facts, op_hints, base_ty);
@@ -1067,15 +1089,12 @@ pub fn emit_ir_into_assembler(
                     } else {
                         None
                     };
-                    let exit_regs = exit_registers(&ra, r);
                     ra.end_inst(i);
                     let dst_loc = ra.define(dst, i);
                     // The result may be built in its register before the last check when no
                     // exit reads that register, or it held an operand (restored on overflow).
                     let early_dst = match dst_loc {
-                        Tier2Loc::Reg(d) => {
-                            !exit_regs.contains(&d) || ops.contains(&Tier2Operand::Reg(d))
-                        }
+                        Tier2Loc::Reg(d) => !exits.reads(d) || ops.contains(&Tier2Operand::Reg(d)),
                         Tier2Loc::Home(_) => false,
                     };
                     stats.tag_tests_emitted += ba.emit_tier2_int_arith_with_badarith(
@@ -1312,7 +1331,7 @@ pub fn emit_ir_into_assembler(
             paths.blocks[b].added = added_in_block(&stats, added_before);
             continue;
         }
-        exits.site = (b, limit);
+        exits.begin((b, limit));
 
         // If this block hit an uncovered op or terminator, exit to its dominating ReexecPoint.
         if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
@@ -1621,10 +1640,7 @@ pub fn emit_ir_into_assembler(
         ba.tier2_check_pending_stubs();
         record_pc_entry(&mut pc_entries, ba.tier2_offset(), reexec.baseline_pc);
         let baseline_pc = code_hdr + reexec.baseline_pc as usize;
-        let trap_count = (kind == StubKind::Trap).then(|| {
-            trap.expect("trap stubs are emitted with trap counters")
-                .exit_addr(r_id.index())
-        });
+        let trap_count = (kind == StubKind::Trap).then(|| trap.exit_addr(r_id.index()));
         // A schedule-out at the loop head: the process resumes in the region through the linked
         // prologue, and the region's return loop returns the frames.
         let schedules_out = targets.baseline_test_yield == Some(baseline_pc);
@@ -1636,16 +1652,14 @@ pub fn emit_ir_into_assembler(
                     // A schedule-out's frames are returned by the region it resumes in: they
                     // count as completed, so they do not tip the balance of rebuilt against
                     // completed frames.
-                    counts: frames.counts.map(|c| {
-                        if schedules_out {
-                            Tier2FrameCounts {
-                                rebuilt: c.kept,
-                                ..c
-                            }
-                        } else {
-                            c
+                    counts: if schedules_out {
+                        Tier2FrameCounts {
+                            rebuilt: frames.counts.kept,
+                            ..frames.counts
                         }
-                    }),
+                    } else {
+                        frames.counts
+                    },
                     ..frames
                 }),
             slots,
@@ -1736,7 +1750,7 @@ pub fn emit_ir_into_assembler(
 
     stats.subchecks_omitted = emit_stats.subchecks_omitted;
     stats.regalloc = ra.stats;
-    Ok((stats, pc_entries, resume_points))
+    Ok((stats, pc_entries, resume_points, trap))
 }
 
 /// Baseline checks the code generator has removed so far: tests and switch arms that facts
@@ -1850,20 +1864,6 @@ fn mark_calls(
     }
 }
 
-/// The value registers an exit to `r` from the current state reads.
-fn exit_registers(
-    ra: &RegAlloc<'_>,
-    r: ReexecId,
-) -> SmallVec<[arinsal_beamasm::tier2_core::Tier2Reg; 5]> {
-    ra.exit_state(r)
-        .into_iter()
-        .filter_map(|(_, op)| match op {
-            Tier2Operand::Reg(g) => Some(g),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Emits, at the end of the self loop's preheader, the test of each typed phi's entry value,
 /// exiting to the region entry when one has another type.
 #[allow(clippy::too_many_arguments)]
@@ -1872,7 +1872,7 @@ fn emit_entry_types(
     ra: &mut RegAlloc<'_>,
     ir: &FunctionIr,
     lp: &LoopPlan,
-    exits: &mut ExitStubs<'_>,
+    exits: &mut ExitStubs,
     term_pos: usize,
     facts: &BlockFacts,
     emit_stats: &mut Tier2EmitStats,
@@ -1905,7 +1905,7 @@ fn emit_rotated_head(
     ir: &FunctionIr,
     plan: &HomePlan,
     lp: &LoopPlan,
-    exits: &mut ExitStubs<'_>,
+    exits: &mut ExitStubs,
     block_labels: &[Label],
     trampolines: &mut Vec<EdgeTrampoline>,
     op_hints: &HashMap<u32, [TypeFact; 2]>,
@@ -1929,7 +1929,7 @@ fn emit_rotated_head(
     let mut pending = plan.entry_pending[h];
     for (i, inst) in blk.insts.iter().enumerate() {
         // The head's own exits: the positions they write back are the head's.
-        exits.site = (h, i);
+        exits.begin((h, i));
         match inst.op {
             IrOp::Reexec(_) => {
                 ba.emit_tier2_commit_htop(pending);
@@ -2313,8 +2313,10 @@ fn count_type_test(
 
 /// Narrows the operands of an arithmetic `inst` by the compiler's types at its baseline
 /// instruction (`arith_operand_type_hints`: the Type chunk entries BeamAsm's `instr_arith.cpp`
-/// reads as `exact_type`). Applied before both the call prediction and the emission, so the two
-/// see the same facts.
+/// reads as `exact_type`). They hold where the instruction stands in the baseline, after every
+/// operation before it succeeded: an operation that exits instead of raising may have been moved
+/// ahead of one (`self_loop::sink_loop_carried`) and gets none. Applied before both the call
+/// prediction and the emission, so the two see the same facts.
 pub(crate) fn narrow_by_op_hints(
     inst: &arinsal_opt_ir::IrInst,
     facts: &mut BlockFacts,
@@ -2325,11 +2327,22 @@ pub(crate) fn narrow_by_op_hints(
         return;
     };
     match &inst.op {
-        IrOp::Arith { lhs, rhs, .. } => {
+        IrOp::Arith {
+            lhs,
+            rhs,
+            reexec,
+            raises,
+            ..
+        } if *raises || reexec.is_none() => {
             facts.narrow(*lhs, h0, base_ty);
             facts.narrow(*rhs, h1, base_ty);
         }
-        IrOp::UnaryArith { src, .. } => {
+        IrOp::UnaryArith {
+            src,
+            reexec,
+            raises,
+            ..
+        } if *raises || reexec.is_none() => {
             facts.narrow(*src, h0, base_ty);
         }
         _ => {}

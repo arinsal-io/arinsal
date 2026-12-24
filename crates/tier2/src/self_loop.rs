@@ -66,12 +66,32 @@ fn movable(op: &IrOp) -> bool {
 /// Whether a movable operation may pass `op`: `op` is pure, or only exits to a re-execution
 /// point that dominates it (whose state cannot hold the moved value, defined before it).
 /// Re-execution markers, heap and frame operations and anything with an effect stay ordered.
+/// Arithmetic that a failing operation moved past is told so ([`run_ahead`]).
 fn passable(op: &IrOp) -> bool {
     movable(op)
         || matches!(
             op,
             IrOp::Guard { .. } | IrOp::MakeCons { .. } | IrOp::MakeTuple(_)
         )
+}
+
+/// `op` now runs before an operation the baseline runs first, and that one may fail. `op` may
+/// then neither raise itself (the baseline raises for the other operation) nor use the
+/// compiler's types of its operands, which hold only once the other one succeeded
+/// (`{gc_bif,'bxor',_,_,[A,B],_}`, then `{gc_bif,'+',_,_,[{tr,A,integer},{tr,B,integer}],_}`):
+/// it exits, and the baseline runs both in their order.
+fn run_ahead(op: &mut IrOp) {
+    if let IrOp::Arith { raises, .. } | IrOp::UnaryArith { raises, .. } = op {
+        *raises = false;
+    }
+}
+
+/// Whether `op` fails on some operands.
+fn can_fail(op: &IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::Arith { .. } | IrOp::MulAdd { .. } | IrOp::UnaryArith { .. }
+    )
 }
 
 /// Moves each back-edge input of the self loop head that is computed from the phi it replaces,
@@ -118,10 +138,13 @@ pub fn sink_loop_carried(func: &mut FunctionIr) {
         }
         let insts = std::mem::take(&mut blk.insts);
         let (mut keep, mut tail): (Vec<_>, Vec<_>) = (Vec::new(), Vec::new());
-        for (k, inst) in insts.into_iter().enumerate() {
+        for (k, mut inst) in insts.into_iter().enumerate() {
             if moved.contains(&k) {
                 tail.push(inst);
             } else {
+                if tail.iter().any(|t: &IrInst| can_fail(&t.op)) {
+                    run_ahead(&mut inst.op);
+                }
                 keep.push(inst);
             }
         }

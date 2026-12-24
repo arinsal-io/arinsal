@@ -123,10 +123,9 @@ fn otp_corpus_lowers_with_small_int_arith() {
                         build_stats,
                         &HashMap::new(),
                         replayed.image.function_ops(fi),
-                        None,
                         true,
                     )
-                    .map(|(stats, pc_entries, _)| (stats, pc_entries))?;
+                    .map(|(stats, pc_entries, ..)| (stats, pc_entries))?;
                     ba.emit_dispatch_table();
                     ba.tier2_codegen(
                         None,
@@ -285,10 +284,9 @@ fn bool_and_tl_bifs_lower_on_every_target() {
                 build_stats,
                 &HashMap::new(),
                 replayed.image.function_ops(fi),
-                None,
                 true,
             )
-            .map(|(stats, pc_entries, _)| (stats, pc_entries))?;
+            .map(|(stats, pc_entries, ..)| (stats, pc_entries))?;
             ba.emit_dispatch_table();
             ba.tier2_codegen(
                 None,

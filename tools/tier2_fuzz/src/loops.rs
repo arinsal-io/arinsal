@@ -151,8 +151,14 @@ impl Gen {
         if depth == 0 {
             return self.pick_num(s);
         }
-        match self.rng.range(30) {
+        match self.rng.range(34) {
             0..=4 => self.pick_num(s),
+            // A step that leaves the small range from an argument at its border.
+            30..=33 => {
+                let op = *self.rng.pick(&[BinOp::Add, BinOp::Sub]);
+                let l = self.pick_num(s);
+                bin(op, l, int(1 + self.rng.range(3)))
+            }
             5..=8 => {
                 let op = *self.rng.pick(&[BinOp::Add, BinOp::Sub]);
                 let l = self.num(s, depth - 1);
@@ -169,9 +175,12 @@ impl Gen {
             10 | 11 => {
                 let l = self.pick_num(s);
                 let r = self.pick_num(s);
-                let mask = *self
-                    .rng
-                    .pick(&["255", "134217727", "576460752303423487", "18446744073709551615"]);
+                let mask = *self.rng.pick(&[
+                    "255",
+                    "134217727",
+                    "576460752303423487",
+                    "18446744073709551615",
+                ]);
                 let mut product = bin(BinOp::Mul, l, r);
                 if self.rng.chance(1, 2) {
                     let c = self.pick_num(s);
@@ -285,7 +294,30 @@ impl Gen {
         } else {
             gvar(&self.rng.pick(&s.nums).clone())
         };
-        match self.rng.range(12) {
+        match self.rng.range(20) {
+            12..=16 => {
+                let f = *self.rng.pick(&[
+                    "is_binary",
+                    "is_bitstring",
+                    "is_map",
+                    "is_pid",
+                    "is_port",
+                    "is_reference",
+                    "is_boolean",
+                    "is_tuple",
+                    "is_function",
+                ]);
+                GuardExpr::Bif(f.into(), vec![a])
+            }
+            17 => GuardExpr::Bif("is_function".into(), vec![a, gint(self.rng.range(3))]),
+            18 | 19 => {
+                let f = *self.rng.pick(&["byte_size", "bit_size", "tuple_size"]);
+                GuardExpr::Binary(
+                    BinOp::Gt,
+                    Box::new(GuardExpr::Bif(f.into(), vec![a])),
+                    Box::new(gint(self.rng.range(3))),
+                )
+            }
             0..=6 => {
                 let op = *self.rng.pick(&[
                     BinOp::Lt,
@@ -305,9 +337,10 @@ impl Gen {
                 GuardExpr::Binary(op, Box::new(a), Box::new(r))
             }
             7 => {
-                let f = *self
-                    .rng
-                    .pick(&["is_integer", "is_atom", "is_float", "is_number", "is_list"]);
+                let f =
+                    *self
+                        .rng
+                        .pick(&["is_integer", "is_atom", "is_float", "is_number", "is_list"]);
                 GuardExpr::Bif(f.into(), vec![a])
             }
             8 => GuardExpr::Binary(
@@ -416,15 +449,104 @@ impl Gen {
         Expr::Case(Box::new(scrut), clauses)
     }
 
-    /// An accumulator: holds numbers and at most one other accumulator.
+    /// `{A, B, ..} = if .. end` or `case .. end`: several values joined at one merge, some of
+    /// them computed in one branch and only passed on in the other.
+    fn join_many(&mut self, s: &mut Scope) -> Expr {
+        let n = self.rng.range(2) + 2;
+        let join = if self.rng.chance(1, 3) {
+            Expr::If(vec![
+                IfClause {
+                    guard: self.guard(s),
+                    body: vec![self.branch(s, n)],
+                },
+                IfClause {
+                    guard: guard_true(),
+                    body: vec![self.branch(s, n)],
+                },
+            ])
+        } else {
+            let scrut = if s.accs.is_empty() || self.rng.chance(1, 3) {
+                self.pick_num(s)
+            } else {
+                var(&self.rng.pick(&s.accs).clone())
+            };
+            let mut inner = s.clone();
+            let pattern = if self.rng.chance(2, 3) {
+                let (h, t) = (self.var("H"), self.var("T"));
+                inner.nums.push(h.clone());
+                inner.accs.push(t.clone());
+                Pattern::Cons(Box::new(Pattern::Var(h)), Box::new(Pattern::Var(t)))
+            } else {
+                Pattern::Lit(Lit::Int(self.rng.pick(TYPED_INTS).to_string()))
+            };
+            Expr::Case(
+                Box::new(scrut),
+                vec![
+                    CaseClause {
+                        pattern,
+                        guard: None,
+                        body: vec![self.branch(&inner, n)],
+                    },
+                    CaseClause {
+                        pattern: Pattern::Wild,
+                        guard: None,
+                        body: vec![self.branch(s, n)],
+                    },
+                ],
+            )
+        };
+        let names: Vec<String> = (0..n).map(|_| self.var("J")).collect();
+        s.nums.extend(names.iter().cloned());
+        Expr::Match(
+            Pattern::Tuple(names.into_iter().map(Pattern::Var).collect()),
+            Box::new(join),
+        )
+    }
+
+    /// The `n` values one branch gives to a merge.
+    fn branch(&mut self, s: &Scope, n: usize) -> Expr {
+        Expr::Tuple(
+            (0..n)
+                .map(|_| {
+                    if self.rng.chance(1, 2) {
+                        self.num(s, 1)
+                    } else {
+                        self.pick_num(s)
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// An accumulator: holds numbers and at most one other accumulator, or appends a
+    /// number to a binary.
     fn acc(&mut self, s: &Scope) -> Expr {
         let old = if s.accs.is_empty() {
             Expr::Lit(Lit::Nil)
         } else {
             var(&self.rng.pick(&s.accs).clone())
         };
-        match self.rng.range(12) {
+        match self.rng.range(14) {
             0..=3 => old,
+            12 | 13 => Expr::BinConstruct(vec![
+                BinExprSeg {
+                    expr: old,
+                    size: None,
+                    ty: if self.rng.chance(1, 2) {
+                        BinSegType::Binary
+                    } else {
+                        BinSegType::Bitstring
+                    },
+                },
+                BinExprSeg {
+                    expr: self.num(s, 1),
+                    size: Some(int(self.rng.pick(&["3", "8", "8", "16", "32"]))),
+                    ty: BinSegType::Integer {
+                        signed: false,
+                        little: self.rng.chance(1, 3),
+                    },
+                },
+            ]),
             4 | 5 => Expr::Cons(Box::new(self.num(s, 1)), Box::new(old)),
             6 => Expr::Tuple(vec![self.pick_num(s), old]),
             7 => Expr::Tuple(vec![self.pick_num(s), self.pick_num(s)]),
@@ -468,7 +590,7 @@ impl Gen {
         for (i, &kind) in f.kinds.iter().enumerate() {
             args.push(if i == f.at {
                 next.clone()
-            } else if self.rng.chance(1, 5) {
+            } else if self.rng.chance(1, 3) {
                 var(&params[i])
             } else if kind == Kind::Num {
                 match self.rng.range(4) {
@@ -487,8 +609,11 @@ impl Gen {
     }
 
     /// The statements before the result, extending the scope.
-    fn statements(&mut self, s: &mut Scope) -> Vec<Expr> {
+    /// `small` bodies leave most values with one use, and the last operation that can fail with
+    /// the values that die there.
+    fn statements(&mut self, s: &mut Scope, small: bool) -> Vec<Expr> {
         let n = match self.rng.range(8) {
+            _ if small => self.rng.range(2) + 1,
             0 => 0,
             1..=5 => self.rng.range(3) + 1,
             6 => self.rng.range(4) + 3,
@@ -523,8 +648,9 @@ impl Gen {
                     ));
                     s.nums.push(name);
                 }
+                k if k < 4 || (small && k < 14) => body.push(self.join_many(s)),
                 _ => {
-                    let depth = self.rng.range(3) + 1;
+                    let depth = if small { 1 } else { self.rng.range(3) + 1 };
                     let e = self.num(s, depth);
                     let v = self.var("L");
                     body.push(Expr::Match(Pattern::Var(v.clone()), Box::new(e)));
@@ -607,6 +733,33 @@ impl Gen {
                 },
             };
         }
+        if self.rng.chance(1, 8) {
+            let (ty, size) = match self.rng.range(8) {
+                5..=7 => (BinSegType::Utf8, None),
+                0 => {
+                    let little = self.rng.chance(1, 3);
+                    (BinSegType::Float { little }, Some(BinSize::Lit(64)))
+                }
+                1 => (BinSegType::Utf8, None),
+                // A size matched just before.
+                k => match s.nums.iter().rev().find(|v| v.starts_with('B')) {
+                    Some(n) if k == 2 => (BinSegType::Binary, Some(BinSize::Var(n.clone()))),
+                    Some(n) => (ty, Some(BinSize::Var(n.clone()))),
+                    None => (ty, Some(BinSize::Lit(8))),
+                },
+            };
+            let v = self.var("B");
+            if ty == BinSegType::Binary {
+                s.accs.push(v.clone());
+            } else {
+                s.nums.push(v.clone());
+            }
+            return BinPatSeg {
+                pat: Pattern::Var(v),
+                size,
+                ty,
+            };
+        }
         let pat = match self.rng.range(8) {
             0 => Pattern::Lit(Lit::Int(self.rng.range(4).to_string())),
             1 => Pattern::Wild,
@@ -627,6 +780,7 @@ impl Gen {
         let mut clauses = Vec::new();
         let n_rec = self.rng.range(3) + 1;
         let mut rec_clauses = Vec::new();
+        let small = self.rng.chance(1, 3);
         for c in 0..n_rec {
             let mut scope = Scope::default();
             let mut params = Vec::new();
@@ -708,18 +862,18 @@ impl Gen {
                     segs.push(BinPatSeg {
                         pat: Pattern::Var(t.clone()),
                         size: None,
-                        ty: BinSegType::Bitstring,
+                        ty: if self.rng.chance(1, 3) {
+                            BinSegType::Binary
+                        } else {
+                            BinSegType::Bitstring
+                        },
                     });
                     patterns[f.at] = Pattern::Binary(segs);
                     var(&t)
                 }
             };
             let counter = (f.driver == Driver::Counter).then(|| {
-                GuardExpr::Binary(
-                    BinOp::Gt,
-                    Box::new(gvar(&params[f.at])),
-                    Box::new(gint(0)),
-                )
+                GuardExpr::Binary(BinOp::Gt, Box::new(gvar(&params[f.at])), Box::new(gint(0)))
             });
             let mut guard = (c + 1 < n_rec || self.rng.chance(1, 8)).then(|| self.guard(&scope));
             if let Some(positive) = counter {
@@ -731,7 +885,7 @@ impl Gen {
                     b.insert(0, positive.clone());
                 }
             }
-            let mut body = self.statements(&mut scope);
+            let mut body = self.statements(&mut scope, small);
             let depth = self.rng.range(3);
             let tail = self.rec_tree(f, &params, &scope, &next, depth);
             body.push(tail);
@@ -751,6 +905,8 @@ impl Gen {
                 Driver::Counter if i == f.at && self.rng.chance(1, 2) => {
                     Pattern::Lit(Lit::Int("0".into()))
                 }
+                // The leftovers of a match end the loop with an exception.
+                Driver::Binary if i == f.at && self.rng.chance(1, 2) => Pattern::Binary(vec![]),
                 _ => {
                     if i != f.at && k == Kind::Num {
                         scope.nums.push(v.clone());
@@ -761,6 +917,13 @@ impl Gen {
                 }
             });
         }
+        // The code after the loop is in the loop's region too.
+        let mut body = if self.rng.chance(1, 2) {
+            let small = self.rng.chance(1, 2);
+            self.statements(&mut scope, small)
+        } else {
+            Vec::new()
+        };
         let builds_list = f.recs.iter().all(|r| matches!(r, Rec::Cons | Rec::Cons2));
         let end = if builds_list && self.rng.chance(1, 2) {
             Expr::Lit(Lit::Nil)
@@ -771,7 +934,8 @@ impl Gen {
                 .chain(&scope.accs)
                 .map(|v| var(v))
                 .collect();
-            if self.rng.chance(1, 3) && !all.is_empty() {
+            // Without an allocation the last operation that can fail is one of the statements.
+            if self.rng.chance(1, 2) && !all.is_empty() {
                 self.rng.pick(&all).clone()
             } else if builds_list {
                 Expr::List(all)
@@ -779,10 +943,11 @@ impl Gen {
                 Expr::Tuple(all)
             }
         };
+        body.push(end);
         let end = Clause {
             patterns,
             guard: None,
-            body: vec![end],
+            body,
         };
         // A binary's last clause takes what the others leave.
         if f.driver != Driver::Binary && self.rng.chance(1, 2) {
@@ -818,7 +983,13 @@ impl Gen {
                 int(self.rng.range_i64(-3, 12))
             };
         }
-        match self.rng.range(12) {
+        match self.rng.range(17) {
+            12 | 13 => Expr::Lit(Lit::Bytes(
+                (0..self.rng.range(4)).map(|b| b as u8).collect(),
+            )),
+            14 => Expr::MapNew(vec![(int(1), int(2))]),
+            15 => Expr::Lit(Lit::Atom("true".into())),
+            16 => Expr::FunRefRemote("erlang".into(), "abs".into(), 1),
             0..=4 => int(self.rng.range_i64(-3, 12)),
             5 | 6 => int(self.rng.pick(BORDER_INTS)),
             7 | 8 => Expr::Lit(Lit::Float(self.rng.pick(FLOATS).to_string())),
@@ -893,16 +1064,31 @@ impl Gen {
         }
     }
 
-    fn case(&mut self, f: &Loop, wild: bool) -> TestCase {
+    /// An integer within 3 of an end of the small range: arithmetic on it in a loop, and once
+    /// more after it, overflows in some iteration or not at all.
+    fn near_border(&mut self) -> Expr {
+        let end: i64 = if self.rng.chance(1, 2) {
+            (1 << 59) - 1
+        } else {
+            -(1 << 59)
+        };
+        int(end + self.rng.range_i64(-3, 4))
+    }
+
+    fn case(&mut self, f: &Loop, wild: bool, border: bool) -> TestCase {
         let args = (0..f.kinds.len())
             .map(|i| {
                 if i == f.at {
                     self.driver_arg(f, wild)
+                } else if border && f.kinds[i] == Kind::Num && self.rng.chance(2, 3) {
+                    self.near_border()
                 } else if f.kinds[i] == Kind::Num {
                     let w = wild && self.rng.chance(1, 2);
                     self.arg_num(w)
-                } else if self.rng.chance(3, 4) {
+                } else if self.rng.chance(1, 2) {
                     Expr::Lit(Lit::Nil)
+                } else if self.rng.chance(1, 2) {
+                    Expr::BinConstruct(vec![])
                 } else {
                     self.arg_num(true)
                 }
@@ -915,8 +1101,8 @@ impl Gen {
     }
 }
 
-/// A module of 2-4 random self-recursive functions, each called with integers and with
-/// arguments of any type.
+/// A module of 2-4 random self-recursive functions, each called with integers, with
+/// arguments of any type and with integers at the ends of the small range.
 pub fn generate_loops(seed: u64) -> Module {
     let mut g = Gen {
         rng: Rng::from_seed(seed ^ 0x6c6f_6f70_735f_7632),
@@ -985,8 +1171,15 @@ pub fn generate_loops(seed: u64) -> Module {
     });
     let mut cases = Vec::new();
     for f in &loops {
-        for k in 0..4 {
-            cases.push(g.case(f, k >= 2));
+        for (wild, border) in [
+            (false, false),
+            (false, false),
+            (true, false),
+            (true, false),
+            (false, true),
+            (false, true),
+        ] {
+            cases.push(g.case(f, wild, border));
         }
     }
     Module {

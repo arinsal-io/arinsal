@@ -149,6 +149,7 @@ pub(super) fn decode_arch_op(
         // x86 fused div/rem
         op_i_div_rem_ssjdd => {
             push(DecodedOp::DivRem {
+                first: ArithOp::IntDiv,
                 lhs: decode_src(a[0], op, i)?,
                 rhs: decode_src(a[1], op, i)?,
                 fail: decode_label(a[2], op, i)?,
@@ -158,6 +159,7 @@ pub(super) fn decode_arch_op(
         }
         op_i_rem_div_ssjdd => {
             push(DecodedOp::DivRem {
+                first: ArithOp::Rem,
                 lhs: decode_src(a[0], op, i)?,
                 rhs: decode_src(a[1], op, i)?,
                 fail: decode_label(a[2], op, i)?,

@@ -687,7 +687,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     self.cfg.live[step.idx],
-                );
+                )?;
                 state.reexec = r_at;
                 let ir_segs: Box<[BsCreateSegment]> = segments
                     .iter()
@@ -734,7 +734,7 @@ impl SsaCtx<'_> {
                         0,
                         &fail_st,
                         self.cfg.live[fail_op],
-                    );
+                    )?;
                     fail_st.reexec = r_fail;
                     self.b.func.blocks[fail_step.index()].term =
                         Terminator::Jump(self.cfg_to_ir[fail_cfg].expect("fail"));
@@ -748,7 +748,7 @@ impl SsaCtx<'_> {
                         0,
                         state,
                         step.live_after,
-                    );
+                    )?;
                     state.reexec = r_ok;
                     self.b.func.blocks[ok_step.index()].term =
                         Terminator::Jump(self.cfg_to_ir[ok_cfg].expect("ok"));
@@ -776,7 +776,7 @@ impl SsaCtx<'_> {
                         0,
                         state,
                         step.live_after,
-                    );
+                    )?;
                     state.reexec = r_after;
                 }
             }
@@ -788,7 +788,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     self.cfg.live[step.idx],
-                );
+                )?;
                 state.reexec = r_at;
                 let sz = self.b.read_typed_reg(state, 0, 0, *cur_b)?;
                 let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::BINARY);
@@ -808,7 +808,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_after;
             }
             _ => return Ok(false),

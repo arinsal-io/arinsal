@@ -50,10 +50,9 @@ fn lower_hand_ir(ir: &FunctionIr, ext_labels: &HashMap<u32, usize>) -> (CodegenS
             FactStats::default(),
             &HashMap::new(),
             &[],
-            None,
             true,
         )
-        .map(|(stats, _, _)| stats)
+        .map(|(stats, ..)| stats)
         .expect("emit_ir_into_assembler");
         ba.emit_dispatch_table();
         (stats, placed_code(ba, &Placeholders::default()))
@@ -183,7 +182,8 @@ fn hand_ir_all_test_ops_and_fact_omission() {
         assert!(is_all_native_ir(&ir));
         let (stats, code) = lower_hand_ir(&ir, &HashMap::new());
         assert!(stats.all_native);
-        assert_eq!(stats.exits_emitted, 1);
+        // The reduction check's planned exit, and the guard's, which counts as a trap.
+        assert_eq!(stats.exits_emitted, 2);
         assert!(!code.is_empty());
     }
 
@@ -577,10 +577,9 @@ fn stdlib_all_native_corpus_lowers_cleanly() {
                     build_stats,
                     &HashMap::new(),
                     replayed.image.function_ops(fi),
-                    None,
                     true,
                 )
-                .map(|(stats, _, _)| stats)?;
+                .map(|(stats, ..)| stats)?;
                 ba.emit_dispatch_table();
                 assert!(!placed_code(ba, &placeholders).is_empty());
                 Ok::<_, arinsal_tier2::codegen::CodegenError>(stats)
@@ -775,10 +774,9 @@ guard_chain_exit(X, Y, Z) when is_tuple(X), is_integer(Y), Y >= 1, Y =< 9, is_at
                     build_stats,
                     &HashMap::new(),
                     replayed.image.function_ops(fi),
-                    None,
                     true,
                 )
-                .map(|(stats, _, _)| stats)
+                .map(|(stats, ..)| stats)
                 .expect("emit region with facts");
                 let end = code_offset(ba);
                 ba.emit_dispatch_table();
@@ -804,10 +802,9 @@ guard_chain_exit(X, Y, Z) when is_tuple(X), is_integer(Y), Y >= 1, Y =< 9, is_at
                     FactStats::default(),
                     &HashMap::new(),
                     replayed.image.function_ops(fi),
-                    None,
                     true,
                 )
-                .map(|(stats, _, _)| stats)
+                .map(|(stats, ..)| stats)
                 .expect("emit region without facts");
                 let end = code_offset(ba);
                 ba.emit_dispatch_table();
@@ -835,6 +832,35 @@ guard_chain_exit(X, Y, Z) when is_tuple(X), is_integer(Y), Y >= 1, Y =< 9, is_at
     assert_eq!(checked, 3);
 }
 
+/// An installed instance of `replayed` at synthetic addresses.
+fn synthetic_instance(
+    replayed: &arinsal_tier2::image::ReplayedModule,
+) -> arinsal_tier2::emit::InstalledModule {
+    use arinsal_beamops::beam_opcodes as ops;
+    let placeholders = Placeholders::of(&replayed.stp.beam);
+    let mut labels: HashMap<u32, usize> = HashMap::new();
+    for op in &replayed.image.ops {
+        if matches!(
+            op.specific,
+            ops::op_label_L | ops::op_aligned_label_Lt | ops::op_i_func_info_IaaI
+        ) && let Some(arg) = op.args.first()
+        {
+            labels.insert(arg.val as u32, 0x2000_0000 + op.code.start as usize);
+        }
+    }
+    arinsal_tier2::emit::InstalledModule {
+        code_hdr: 0x2000_0000,
+        code_length: 0,
+        labels,
+        lambda_trampolines: vec![Some(0x3000_0000); placeholders.lambdas.len()],
+        literals: placeholders.literals,
+        imports: placeholders.imports,
+        lambdas: placeholders.lambdas,
+        string_table: 0,
+        catches: Vec::new(),
+    }
+}
+
 /// The install rule's verdict on function `name/arity` of `beam` as the runtime takes it:
 /// lowered by `emit_compiled_ir` (every entry counted by the trap counters, a cons loop made a
 /// loop, the operand type hints) against an installed instance at synthetic addresses.
@@ -847,17 +873,6 @@ fn installed_verdict(
     let jit = test_jit();
     let (replayed, _area, _source) = common::recorded(jit, beam);
     let index = ModuleIndex::new(&replayed.image);
-    let placeholders = Placeholders::of(&replayed.stp.beam);
-    let mut labels: HashMap<u32, usize> = HashMap::new();
-    for op in &replayed.image.ops {
-        if matches!(
-            op.specific,
-            ops::op_label_L | ops::op_aligned_label_Lt | ops::op_i_func_info_IaaI
-        ) && let Some(arg) = op.args.first()
-        {
-            labels.insert(arg.val as u32, 0x2000_0000 + op.code.start as usize);
-        }
-    }
     let name_word = Term::atom(global_atoms().intern(name).unwrap()).tagged_word();
     let fi = (0..replayed.image.functions.len())
         .find(|&i| {
@@ -868,17 +883,6 @@ fn installed_verdict(
             })
         })
         .unwrap_or_else(|| panic!("missing {name}/{arity}"));
-    let installed = arinsal_tier2::emit::InstalledModule {
-        code_hdr: 0x2000_0000,
-        code_length: 0,
-        labels,
-        lambda_trampolines: vec![Some(0x3000_0000); placeholders.lambdas.len()],
-        literals: placeholders.literals,
-        imports: placeholders.imports,
-        lambdas: placeholders.lambdas,
-        string_table: 0,
-        catches: Vec::new(),
-    };
     let (ir, build_stats) = index
         .build_function_with_stats(&replayed.image, fi)
         .expect("build ir");
@@ -886,7 +890,7 @@ fn installed_verdict(
     arinsal_tier2::codegen::emit_compiled_ir(
         jit,
         &replayed,
-        &installed,
+        &synthetic_instance(&replayed),
         None,
         fi,
         &ir,
@@ -897,6 +901,55 @@ fn installed_verdict(
     .unwrap_or_else(|e| panic!("lower {name}/{arity}: {e}"))
     .stats
     .paths
+}
+
+/// Lowers every function of `beam` with and without speculation, whatever the install rule says:
+/// the checks of the lowering (the IR after each pass, the back edges' types, the registers
+/// every exit reads) hold for all of them. Returns how many were lowered.
+fn lower_all(name: &str, beam: &[u8]) -> usize {
+    use arinsal_tier2::codegen::{CodegenError, emit_compiled_ir, with_cons_loop};
+    let jit = test_jit();
+    let (replayed, _area, _source) = common::recorded(jit, beam);
+    let index = ModuleIndex::new(&replayed.image);
+    let installed = synthetic_instance(&replayed);
+    let mut lowered = 0;
+    for f in 0..replayed.image.functions.len() {
+        for speculate in [true, false] {
+            let Ok((ir, stats)) = index.build_function_with_stats(&replayed.image, f) else {
+                continue;
+            };
+            let ir = with_cons_loop(ir, speculate);
+            match emit_compiled_ir(
+                jit, &replayed, &installed, None, f, &ir, stats, speculate, false,
+            ) {
+                Ok(_) => lowered += 1,
+                Err(
+                    e @ (CodegenError::BrokenIr(_)
+                    | CodegenError::BackEdgeUnproven(_)
+                    | CodegenError::UnassignedValue(_)
+                    | CodegenError::Assembler(_)),
+                ) => panic!("{name} function {f}: {e}"),
+                Err(_) => {}
+            }
+        }
+    }
+    lowered
+}
+
+/// The modules compiled into `tmp/ir_exec` of the checkout: a long run by hand.
+#[test]
+#[ignore = "runs over modules put into tmp/ir_exec by hand"]
+fn every_function_of_a_corpus_is_lowered() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp/ir_exec");
+    let mut lowered = 0;
+    for entry in std::fs::read_dir(dir).expect("corpus") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|e| e == "beam") {
+            let beam = std::fs::read(&path).expect("module");
+            lowered += lower_all(&path.display().to_string(), &beam);
+        }
+    }
+    println!("{lowered} functions lowered");
 }
 
 /// Lowers function `name/arity` of `beam` both ways: the baseline body bytes (BeamAsm emitters) and
@@ -976,10 +1029,9 @@ fn lower_named_both_ways(
             build_stats,
             &HashMap::new(),
             replayed.image.function_ops(fi),
-            None,
             true,
         )
-        .map(|(stats, _, _)| stats)
+        .map(|(stats, ..)| stats)
         .unwrap_or_else(|e| panic!("lower {name}/{arity}: {e}"));
         let end = code_offset(ba);
         ba.emit_dispatch_table();
@@ -1430,10 +1482,9 @@ fn cons_loop_lowers_to_a_frameless_loop() {
             build_stats,
             &HashMap::new(),
             replayed.image.function_ops(fi),
-            None,
             true,
         )
-        .map(|(stats, _, _)| stats)
+        .map(|(stats, ..)| stats)
         .expect("lower row_body/5");
         let end = code_offset(ba);
         ba.emit_dispatch_table();

@@ -195,12 +195,10 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.mov_rr(ARG2, HTOP));
         self.asm.emit(|e| e.sub_rr(ARG2, ARG1));
         self.asm.jcc(CondCode::E, done);
-        if let Some(counts) = frames.counts {
-            self.asm.emit(|e| e.mov_rr(ARG3, ARG2));
-            self.asm.emit(|e| e.shr_ri(ARG3, 4));
-            self.asm.mov_imm(TMP1, counts.rebuilt as u64);
-            self.asm.emit(|e| e.add_mr(qword_ptr(TMP1, 0), ARG3));
-        }
+        self.asm.emit(|e| e.mov_rr(ARG3, ARG2));
+        self.asm.emit(|e| e.shr_ri(ARG3, 4));
+        self.asm.mov_imm(TMP1, frames.counts.rebuilt as u64);
+        self.asm.emit(|e| e.add_mr(qword_ptr(TMP1, 0), ARG3));
         self.asm.emit(|e| e.mov_rr(RET, E));
         self.asm.emit(|e| e.sub_rr(E, ARG2));
         // 1. ARG3 = destination, ARG4 = source.
@@ -279,10 +277,10 @@ impl BeamModuleAssembler {
         // Frames rebuilt here are returned by the return loop, also after a schedule-out (the
         // process resumes in it): they count as completed.
         let returned = Tier2ElidedFrames {
-            counts: frames.counts.map(|c| Tier2FrameCounts {
-                rebuilt: c.kept,
-                ..c
-            }),
+            counts: Tier2FrameCounts {
+                rebuilt: frames.counts.kept,
+                ..frames.counts
+            },
             ..frames
         };
         // `val` may be in any value register; ARG2 = H0, TMP1 = 16k (then k).
@@ -303,10 +301,8 @@ impl BeamModuleAssembler {
         // `Tier2Clobber::SCRATCH`).
         self.tier2_store_mem_via(qword_ptr(HTOP, -8), val, ARG1);
         self.asm.emit(|e| e.lea(RET, qword_ptr(ARG2, 1)));
-        if let Some(counts) = frames.counts {
-            self.asm.mov_imm(ARG1, counts.kept as u64);
-            self.asm.emit(|e| e.add_mr(qword_ptr(ARG1, 0), TMP1));
-        }
+        self.asm.mov_imm(ARG1, frames.counts.kept as u64);
+        self.asm.emit(|e| e.add_mr(qword_ptr(ARG1, 0), TMP1));
         self.emit_tier2_move(Tier2Loc::Home(Tier2Home::X(0)), Tier2Operand::Reg(RET));
         self.asm.jmp(ret_loop);
         self.asm.bind(gc);
@@ -448,16 +444,14 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.cmp_rr(ARG5, HTOP));
         self.asm.jcc(CondCode::B, compact);
         self.asm.emit(|e| e.sub_rr(ARG3, ARG2));
-        if let Some(counts) = frames.counts {
-            self.asm.emit(|e| e.mov_rr(ARG6, ARG2));
-            self.asm.emit(|e| e.shr_ri(ARG6, 3));
-            self.asm.mov_imm(TMP1, counts.kept as u64);
-            self.asm.emit(|e| e.add_mr(qword_ptr(TMP1, 0), ARG6));
-            self.asm.emit(|e| e.mov_rr(ARG6, ARG3));
-            self.asm.emit(|e| e.shr_ri(ARG6, 3));
-            self.asm.mov_imm(TMP1, counts.rebuilt as u64);
-            self.asm.emit(|e| e.add_mr(qword_ptr(TMP1, 0), ARG6));
-        }
+        self.asm.emit(|e| e.mov_rr(ARG6, ARG2));
+        self.asm.emit(|e| e.shr_ri(ARG6, 3));
+        self.asm.mov_imm(TMP1, frames.counts.kept as u64);
+        self.asm.emit(|e| e.add_mr(qword_ptr(TMP1, 0), ARG6));
+        self.asm.emit(|e| e.mov_rr(ARG6, ARG3));
+        self.asm.emit(|e| e.shr_ri(ARG6, 3));
+        self.asm.mov_imm(TMP1, frames.counts.rebuilt as u64);
+        self.asm.emit(|e| e.add_mr(qword_ptr(TMP1, 0), ARG6));
         // The stack pointer moves first, so nothing is written below it.
         self.asm.emit(|e| e.sub_rr(E, ARG3));
         self.asm.emit(|e| e.sub_rr(E, ARG3));
@@ -640,7 +634,10 @@ mod tests {
         let frames = Tier2ElidedFrames {
             base_slot: 4,
             return_address: 0x0000_1234_5678_0040,
-            counts: None,
+            counts: Tier2FrameCounts {
+                kept: 0x0000_1234_5678_1000,
+                rebuilt: 0x0000_1234_5678_1008,
+            },
         };
         let next = ba.asm.new_label();
         let resume = ba.emit_tier2_cons_frames_return(frames, next);

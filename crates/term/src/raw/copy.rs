@@ -2109,7 +2109,16 @@ fn copy_object_words(objp: *const u64, hdr: u64) -> usize {
             1 => 1 + ((hdr >> 16) & 0xffff).count_ones() as usize,
             _ => 2 + ((hdr >> 16) & 0xffff).count_ones() as usize,
         },
-        SUB_BITS => 5,
+        SUB_BITS => {
+            let orig = (load(objp.wrapping_add(4)) - 2) as *const u64;
+            if load(orig) == super::HEADER_BIN_REF {
+                ERL_SUB_BITS_SIZE
+            } else {
+                // A match context over a heap bitstring is copied as the bits of its window.
+                let at = |i| usize::from_ne_bytes(load(objp.wrapping_add(i)).to_ne_bytes());
+                heap_bits_words(at(3).wrapping_sub(at(2)))
+            }
+        }
         _ => ((hdr >> 6) as usize) + 1,
     }
 }

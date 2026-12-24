@@ -1,6 +1,7 @@
 -module(by_hand).
 -export([same_body/2, skips/2, two_ways/3, cells/5, skipping/5, picked/4, bounded/3, joined/3, joined2/4, scan/3, tagged/2, sized/2, handed/2, pairs/3, sum/2,
-         positions/2, fused/3, deep/3, words/1]).
+         positions/2, fused/3, deep/3, words/1, in_order/3, rem_first/3, div_first/3,
+         product_first/3]).
 
 %% Lists built front to back whose elements read arguments through joins.
 cells(_, [], _, _, _) -> [];
@@ -104,3 +105,17 @@ words(<<W:32, R/binary>>) when W band 1 =:= 0 -> [W | words(R)];
 words(<<W:32/little, R/binary>>) -> [-W | words(R)];
 words(<<X, R/binary>>) -> [X | words(R)];
 words(<<>>) -> [].
+
+%% Two operations fail on the same element: the first one raises, and the second one's types hold
+%% only after it.
+in_order(A, B, [H | T]) -> in_order(B + H, B bxor H, T);
+in_order(A, B, []) -> {A, B}.
+
+rem_first([H | T], A, B) -> X = H rem A, Y = H div A, rem_first(T, A, B + X * 7 + Y);
+rem_first([], _, B) -> B.
+
+div_first([H | T], A, B) -> X = H div A, Y = H rem A, div_first(T, A, B + X * 7 + Y);
+div_first([], _, B) -> B.
+
+product_first([H | T], A, B) -> product_first(T, A + H, (B * H) bxor A);
+product_first([], A, B) -> {A, B}.

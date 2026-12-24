@@ -71,6 +71,12 @@ pub enum VerifyError {
         guard_block: BlockId,
         guard_inst: usize,
     },
+    /// An instruction that collects with its own live count scans an X register that the point
+    /// it runs from does not name: whatever the region left there.
+    UnnamedRoot {
+        reexec: ReexecId,
+        reg: Reg,
+    },
 }
 
 impl FunctionIr {
@@ -159,7 +165,7 @@ impl FunctionIr {
             }
         }
 
-        let idom = self.dominators();
+        let dom = self.dominators();
         // The heads through which each value enters a loop as the input of a head phi. Past the
         // head the register the phi stands for holds another value in each iteration, so the
         // value itself is out of reach of the baseline code there. Dominance does not see this:
@@ -167,7 +173,7 @@ impl FunctionIr {
         let mut enters: Vec<(ValueId, usize)> = Vec::new();
         for b in self.blocks.iter().filter(|b| !b.phis.is_empty()) {
             let h = b.id.index();
-            let back = |p: usize| Self::dominates(&idom, h, p);
+            let back = |p: usize| dom.dominates(h, p);
             if !preds[h].iter().any(|p| back(p.index())) {
                 continue;
             }
@@ -184,7 +190,7 @@ impl FunctionIr {
         let check_val_dom = |v: ValueId, use_b: usize, use_ord: usize| -> Result<(), VerifyError> {
             let first = enters.partition_point(|&(e, _)| e < v);
             for &(_, h) in enters[first..].iter().take_while(|&&(e, _)| e == v) {
-                if Self::dominates(&idom, h, use_b) {
+                if dom.dominates(h, use_b) {
                     return Err(VerifyError::LoopEntryValueRead {
                         value: v,
                         head: BlockId(h as u32),
@@ -201,7 +207,7 @@ impl FunctionIr {
             let ok = if def_b == use_b {
                 def_ord <= use_ord
             } else {
-                Self::dominates(&idom, def_b, use_b)
+                dom.dominates(def_b, use_b)
             };
             if !ok {
                 return Err(VerifyError::ValueDoesNotDominate {
@@ -224,7 +230,7 @@ impl FunctionIr {
                 let ok = if rb == use_b {
                     rk <= use_k
                 } else {
-                    Self::dominates(&idom, rb, use_b)
+                    dom.dominates(rb, use_b)
                 };
                 if !ok {
                     return Err(VerifyError::ReexecDoesNotDominate {
@@ -264,7 +270,17 @@ impl FunctionIr {
                     check_val_dom(v, p.index(), p_end)?;
                 }
             }
+            let mut point = None;
             for (k, inst) in b.insts.iter().enumerate() {
+                if let IrOp::Reexec(rid) = inst.op {
+                    point = Some(rid);
+                }
+                if let (&IrOp::BsCreateBin { live, .. }, Some(reexec)) = (&inst.op, point) {
+                    let regs = &self.reexecs[reexec.index()].regs;
+                    if let Some(reg) = (0..live).find(|&x| regs.iter().all(|&(r, _)| r != x)) {
+                        return Err(VerifyError::UnnamedRoot { reexec, reg });
+                    }
+                }
                 let mut err = None;
                 inst.op.for_each_use(|v| {
                     if err.is_none() {
@@ -303,92 +319,104 @@ impl FunctionIr {
             }
         }
 
-        // Verify the StateSplit invariant: tracking the active ReexecId along every CFG path,
-        // no impure instruction intervenes between a ReexecPoint and a guard referring to it.
-        // At every block entry, all predecessors must agree unless the block starts with a new
-        // Reexec marker.
-        let mut out_reexec: Vec<Option<ReexecId>> = vec![None; n];
-        // The fail edge of a block ending in a guard BIF: a failing BIF has built nothing, so
-        // that edge leaves with the state from before it.
-        let mut fail_out: Vec<Option<ReexecId>> = vec![None; n];
-        let mut in_reexec: Vec<Option<ReexecId>> = vec![None; n];
-        for b in &self.blocks {
-            let bi = b.id.index();
-            let mut cur = if bi == 0 {
-                None
-            } else {
-                let mut agreed: Option<ReexecId> = None;
-                let mut conflict = false;
+        self.verify_points(&preds)
+    }
+
+    /// The point a block leaves with on its ordinary edges, and on the fail edge of a block
+    /// ending in a guard BIF: a failing BIF has built nothing, so that edge leaves with the
+    /// state from before it. `None`: something impure ran since the last point.
+    fn points_after(
+        &self,
+        block: usize,
+        mut cur: Option<ReexecId>,
+    ) -> (Option<ReexecId>, Option<ReexecId>) {
+        let b = &self.blocks[block];
+        let mut before_last = cur;
+        for inst in &b.insts {
+            before_last = cur;
+            match &inst.op {
+                IrOp::Reexec(rid) => cur = Some(*rid),
+                op if op.is_impure() => cur = None,
+                _ => {}
+            }
+        }
+        (cur, before_last)
+    }
+
+    /// Verifies the StateSplit invariant: on every path to a guard, the last impure instruction
+    /// comes before the re-execution point the guard refers to. A block is entered with a point
+    /// only if every edge into it, back edges included, brings that point.
+    fn verify_points(&self, preds: &[Vec<BlockId>]) -> Result<(), VerifyError> {
+        let n = self.blocks.len();
+        // `None`: no path to the block was seen yet.
+        let mut entry: Vec<Option<Option<ReexecId>>> = vec![None; n];
+        entry[0] = Some(None);
+        let mut out: Vec<Option<(Option<ReexecId>, Option<ReexecId>)>> = vec![None; n];
+        out[0] = Some(self.points_after(0, None));
+        // Every entry only goes from unseen to a point to no point, so this ends.
+        loop {
+            let mut changed = false;
+            for bi in 1..n {
+                let mut agreed: Option<Option<ReexecId>> = None;
                 for &p in &preds[bi] {
-                    let out = match self.blocks[p.index()].term {
-                        Terminator::GuardFailBranch { ok_bb, fail_bb }
-                            if fail_bb == b.id && ok_bb != b.id =>
-                        {
-                            fail_out[p.index()]
-                        }
-                        _ => out_reexec[p.index()],
+                    let Some((end, fail)) = out[p.index()] else {
+                        continue;
                     };
-                    if let Some(r) = out {
-                        match agreed {
-                            None => agreed = Some(r),
-                            Some(prev) if prev != r => conflict = true,
-                            _ => {}
-                        }
-                    }
-                }
-                if conflict { None } else { agreed }
-            };
-            in_reexec[bi] = cur;
-            let mut dirty = false;
-            let last = b.insts.len().wrapping_sub(1);
-            for (k, inst) in b.insts.iter().enumerate() {
-                if k == last && matches!(b.term, Terminator::GuardFailBranch { .. }) {
-                    fail_out[bi] = if dirty { None } else { cur };
-                }
-                match &inst.op {
-                    IrOp::Reexec(rid) => {
-                        cur = Some(*rid);
-                        dirty = false;
-                    }
-                    op if op.is_impure() => {
-                        // A guard on the impure op itself (e.g. GuardBif) executes before the
-                        // impure op completes, so check before setting dirty.
-                        if let Some(rid) = op.reexec_ref()
-                            && (dirty || cur != Some(rid))
+                    let brings = match self.blocks[p.index()].term {
+                        Terminator::GuardFailBranch { ok_bb, fail_bb }
+                            if fail_bb.index() == bi && ok_bb.index() != bi =>
                         {
-                            return Err(VerifyError::ImpureBetweenReexecAndGuard {
-                                reexec: rid,
-                                guard_block: b.id,
-                                guard_inst: k,
-                            });
+                            fail
                         }
-                        dirty = true;
-                    }
-                    op => {
-                        if let Some(rid) = op.reexec_ref()
-                            && (dirty || cur != Some(rid))
-                        {
-                            return Err(VerifyError::ImpureBetweenReexecAndGuard {
-                                reexec: rid,
-                                guard_block: b.id,
-                                guard_inst: k,
-                            });
-                        }
-                    }
+                        _ => end,
+                    };
+                    agreed = Some(match agreed {
+                        Some(prev) if prev != brings => None,
+                        _ => brings,
+                    });
+                }
+                if agreed != entry[bi] {
+                    entry[bi] = agreed;
+                    out[bi] = agreed.map(|cur| self.points_after(bi, cur));
+                    changed = true;
                 }
             }
-            if let Some(rid) = b.term.reexec_ref()
-                && (dirty || cur != Some(rid))
-            {
-                return Err(VerifyError::ImpureBetweenReexecAndGuard {
+            if !changed {
+                break;
+            }
+        }
+        for b in &self.blocks {
+            // No path leads to the block: it has no state to rebuild.
+            let Some(mut cur) = entry[b.id.index()] else {
+                continue;
+            };
+            let check = |cur: Option<ReexecId>, rid: ReexecId, guard_inst: usize| {
+                if cur == Some(rid) {
+                    return Ok(());
+                }
+                Err(VerifyError::ImpureBetweenReexecAndGuard {
                     reexec: rid,
                     guard_block: b.id,
-                    guard_inst: b.insts.len(),
-                });
+                    guard_inst,
+                })
+            };
+            for (k, inst) in b.insts.iter().enumerate() {
+                if let IrOp::Reexec(rid) = inst.op {
+                    cur = Some(rid);
+                    continue;
+                }
+                // A guard on an impure op itself (e.g. GuardBif) exits before the op completes.
+                if let Some(rid) = inst.op.reexec_ref() {
+                    check(cur, rid, k)?;
+                }
+                if inst.op.is_impure() {
+                    cur = None;
+                }
             }
-            out_reexec[bi] = if dirty { None } else { cur };
+            if let Some(rid) = b.term.reexec_ref() {
+                check(cur, rid, b.insts.len())?;
+            }
         }
-
         Ok(())
     }
 }

@@ -59,3 +59,152 @@ f([], A) -> A.
         &["tier2_same_body:f/2"],
     );
 }
+
+/// `X rem Y` before `X div Y`: the loader fuses both into `i_rem_div`, which raises for `rem`.
+#[test]
+fn tier2_rem_before_div_raises_for_rem() {
+    assert_region_matches_erl(
+        "tier2_rem_div",
+        r"
+-module(tier2_rem_div).
+-export([rd/3, dr/3]).
+rd([H | T], D, S) -> X = H rem D, Y = H div D, rd(T, D, S + X * 7 + Y);
+rd([], _, S) -> S.
+dr([H | T], D, S) -> X = H div D, Y = H rem D, dr(T, D, S + X * 7 + Y);
+dr([], _, S) -> S.
+",
+        "[tier2_proof_call:each(tier2_rem_div, F, [[[1, 20, 3], 7, 0], [[5], 0, 0], [[1, a], 3, 0], \
+         [[1 bsl 70, 5], 3, 0], [[1 bsl 70, 5], 0, 0], [[-(1 bsl 59)], -1, 0], [[1, 2], [], 0], \
+         [[1.5, 2], 1, 0]]) || F <- [rd, dr]]",
+        &["tier2_rem_div:rd/3", "tier2_rem_div:dr/3"],
+    );
+}
+
+/// `P bxor H` is the next `P`, so the loop computes it last, after `Q + H`. erlc annotates the
+/// operands of the `+` as integers because the `bxor` did not raise: the region tested them for a
+/// number by the one bit in which `[]` equals a small integer, and computed with it. Without
+/// annotations (`g/3`) it raised for the second operation.
+#[test]
+fn tier2_operation_run_ahead_of_one_that_fails_does_not_use_its_types() {
+    assert_region_matches_erl(
+        "tier2_run_ahead",
+        r"
+-module(tier2_run_ahead).
+-export([f/3, g/3]).
+f([H | T], P, Q) -> N = P bxor H, f(T, N, Q + H);
+f([], P, Q) -> {P, Q}.
+g([H | T], A, B) -> g(T, A + H, (B * H) bxor A);
+g([], A, B) -> {A, B}.
+",
+        "[tier2_proof_call:each(tier2_run_ahead, F, [[[1, 2, 3], 6, 1], [[[], 7, 5], 6, 1], \
+         [[1, [], 5], 6, 1], [[1, a], 6, 1], [[1, {}], 6, 1], [[1, 2.5], 6, 1], \
+         [[1 bsl 59, 1 bsl 80], 6, 1], [[1, 2], [], 1], [[1, 2], 6, []]]) || F <- [f, g]]",
+        &["tier2_run_ahead:f/3", "tier2_run_ahead:g/3"],
+    );
+}
+
+/// After the loop `A + 1` is the last operation that can leave the region (nothing after it
+/// allocates), so the match position dies there, and the join wants the sum in its register. The
+/// sum was built in that register before the overflow test: the exit wrote the sum back as the
+/// position of `R`, and the baseline matched on from there.
+#[test]
+fn tier2_sum_does_not_overwrite_the_match_position_an_exit_writes_back() {
+    assert_region_matches_erl(
+        "tier2_dead_cursor",
+        r"
+-module(tier2_dead_cursor).
+-export([f/3]).
+f(<<B, R/bitstring>>, A, C) -> f(R, A bxor B, C);
+f(<<>>, A, C) ->
+    {P, Q} = case C of [X | Y] -> {Y, X}; _ -> {A + 1, C} end,
+    if P =:= Q -> eq; true -> Q end.
+",
+        "tier2_proof_call:each(tier2_dead_cursor, f, [[<<1, 2, 3>>, (1 bsl 59) - 1, 3], \
+         [<<1, 2, 3>>, 4, 5], [<<1, 2, 3>>, 4, [1 | 2]], [<<>>, (1 bsl 59) - 1, 3], \
+         [<<1, 2, 3>>, a, 3], [<<1, 2:4>>, 1, 2]])",
+        &["tier2_dead_cursor:f/3"],
+    );
+}
+
+/// The start of the match moves to the loop's entry, which adds a re-execution point for the
+/// clause that takes what is no bitstring. The region's trap counters were made for the points
+/// from before: the addition's exit in that clause had none, and the compiler thread's index
+/// past the end stopped the runtime.
+#[test]
+fn tier2_exit_of_the_clause_after_a_binary_loop_has_a_trap_counter() {
+    assert_region_matches_erl(
+        "tier2_late_point",
+        r"
+-module(tier2_late_point).
+-export([f/2]).
+f(<<_:8, T/bitstring>>, _) -> f(T, 0);
+f(P, Q) -> {Q + 1, P}.
+",
+        "tier2_proof_call:each(tier2_late_point, f, [[<<1, 2, 3>>, 7], [<<1, 2:4>>, 7], \
+         [[], (1 bsl 59) - 1], [x, 7], [x, a], [<<>>, (1 bsl 59) - 1], [<<>>, 1.5]])",
+        &["tier2_late_point:f/2"],
+    );
+}
+
+/// A traced loop over a short binary sends its match context: `copy_struct` copies the bits of
+/// the window, which take fewer words than the match context. The size check of debug builds
+/// asked for the words of the match context.
+#[test]
+fn traced_match_context_of_a_heap_binary_is_copied_as_its_window() {
+    assert_region_matches_erl(
+        "tier2_traced_context",
+        r"
+-module(tier2_traced_context).
+-export([f/2, run/0]).
+f(<<B, R/bitstring>>, A) -> f(R, A bxor B);
+f(<<>>, A) -> A.
+run() ->
+    [calls(B, 0) || B <- [<<>>, <<1>>, <<1, 2, 3>>, <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10>>]].
+calls(Bin, A) ->
+    Self = self(),
+    Tracer = spawn(fun() -> collect(Self, []) end),
+    erlang:trace_pattern({?MODULE, f, 2}, true, [local]),
+    erlang:trace(Self, true, [call, {tracer, Tracer}]),
+    V = f(Bin, A),
+    erlang:trace(Self, false, [all]),
+    erlang:trace_pattern({?MODULE, f, 2}, false, [local]),
+    Ref = erlang:trace_delivered(Self),
+    receive {trace_delivered, Self, Ref} -> ok end,
+    Tracer ! done,
+    receive {calls, Calls} -> {V, Calls} end.
+collect(To, Acc) ->
+    receive
+        {trace, To, call, {_, f, As}} -> collect(To, [As | Acc]);
+        done -> To ! {calls, lists:reverse(Acc)}
+    end.
+",
+        "tier2_traced_context:run()",
+        &["tier2_traced_context:f/2"],
+    );
+}
+
+/// `bs_create_bin` collects with its own live count, so it scans the registers of `B` and of the
+/// dead arguments too. The liveness counted only what the instruction reads: the region left its
+/// match position, a raw bit count, in the register of `B`, and the collector took it for a list
+/// (the skip of an odd number of bits gives the position that tag). `E` only reuses operands
+/// already tested, so the region pays for storing the registers on x86-64 and AArch64.
+#[test]
+fn tier2_every_register_a_binary_construction_collects_with_holds_a_term() {
+    assert_region_matches_erl(
+        "tier2_live_prefix",
+        r"
+-module(tier2_live_prefix).
+-export([f/5, run/0]).
+f(<<_:600001, T/bitstring>>, _, A, C, _) -> f(T, 0, 0, C, A);
+f(<<B, S:3/binary, T/bitstring>>, _, A, _, C) when is_integer(C) ->
+    D = A + A,
+    E = (A bxor C) + (A band C),
+    L = case A - C of 2 -> 1; 0 -> D * B; _ -> B - 3 end,
+    f(T, 0, 0, <<S/binary, (trunc(A))>>, bnot (L + (E band 7)));
+f(P, X, _, Z, _) -> case Z of -1 -> 1; _ -> X - 1 end, P.
+run() -> [f(binary:copy(<<17, 8, 94, 186>>, N), 2, 57, [], -5) || N <- [1, 10, 100000]].
+",
+        "tier2_live_prefix:run()",
+        &["tier2_live_prefix:f/5"],
+    );
+}

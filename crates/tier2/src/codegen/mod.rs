@@ -432,11 +432,10 @@ pub fn emit_compiled_ir(
 ) -> Result<CompiledIrRegion, CodegenError> {
     let targets = entry_targets_for(replayed, installed, func_index)?;
     let func_ops = replayed.image.function_ops(func_index);
-    let trap = TrapCounters::new(ir.reexecs.len());
     let op_hints = arith_operand_type_hints(&replayed.image, func_index);
 
     arinsal_beamjit::with_function_assembler(jit, &replayed.stp, |ba| {
-        let (mut stats, mut pc_entries, resume_labels) = lower::emit_ir_into_assembler(
+        let (mut stats, mut pc_entries, resume_labels, trap) = lower::emit_ir_into_assembler(
             ba,
             ir,
             targets,
@@ -445,7 +444,6 @@ pub fn emit_compiled_ir(
             build_stats,
             &op_hints,
             func_ops,
-            Some(&trap),
             speculate,
         )?;
         // Lowering is the first point that knows the actual register moves, folded

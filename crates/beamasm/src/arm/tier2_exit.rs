@@ -222,10 +222,8 @@ impl BeamModuleAssembler {
         self.tier2_load_reg(h0, Tier2Operand::Home(Tier2Home::X(frames.base_slot)));
         self.code.emit(|e| e.subs_reg(len, HTOP, h0, Shift::Lsl, 0));
         self.code.b_cond(Cond::Eq, done);
-        if let Some(counts) = frames.counts {
-            self.code.emit(|e| e.lsr_imm(dst, len, 4));
-            self.tier2_exit_count_add(counts.rebuilt, dst);
-        }
+        self.code.emit(|e| e.lsr_imm(dst, len, 4));
+        self.tier2_exit_count_add(frames.counts.rebuilt, dst);
         self.code.emit(|e| {
             e.mov_reg(e0, E)?;
             e.sub_reg(E, E, len, Shift::Lsl, 0)?;
@@ -308,10 +306,10 @@ impl BeamModuleAssembler {
         // Frames rebuilt here are returned by the return loop, also after a schedule-out (the
         // process resumes in it): they count as completed.
         let returned = Tier2ElidedFrames {
-            counts: frames.counts.map(|c| Tier2FrameCounts {
-                rebuilt: c.kept,
-                ..c
-            }),
+            counts: Tier2FrameCounts {
+                rebuilt: frames.counts.kept,
+                ..frames.counts
+            },
             ..frames
         };
         // `val` is in no scratch register (the terminator declares `Tier2Clobber::SCRATCH`):
@@ -342,9 +340,7 @@ impl BeamModuleAssembler {
             e.stur(v, HTOP, -8)?;
             e.add_imm(x0, x1, TAG_PRIMARY_LIST as u16, false)
         });
-        if let Some(counts) = frames.counts {
-            self.tier2_exit_count_add(counts.kept, TMP1);
-        }
+        self.tier2_exit_count_add(frames.counts.kept, TMP1);
         self.emit_tier2_move(Tier2Loc::Home(Tier2Home::X(0)), Tier2Operand::Reg(x0));
         self.code.b(ret_loop);
         self.code.bind(gc);
@@ -499,12 +495,10 @@ impl BeamModuleAssembler {
         });
         self.code.b_cond(Cond::Cc, compact);
         self.code.emit(|e| e.sub_reg(m8, m8, f8, Shift::Lsl, 0));
-        if let Some(counts) = frames.counts {
-            self.code.emit(|e| e.lsr_imm(w, f8, 3));
-            self.tier2_exit_count_add(counts.kept, w);
-            self.code.emit(|e| e.lsr_imm(w, m8, 3));
-            self.tier2_exit_count_add(counts.rebuilt, w);
-        }
+        self.code.emit(|e| e.lsr_imm(w, f8, 3));
+        self.tier2_exit_count_add(frames.counts.kept, w);
+        self.code.emit(|e| e.lsr_imm(w, m8, 3));
+        self.tier2_exit_count_add(frames.counts.rebuilt, w);
         self.code.emit(|e| {
             // The stack pointer moves first, so nothing is written below it.
             e.sub_reg(E, E, m8, Shift::Lsl, 1)?;
@@ -770,7 +764,10 @@ mod tests {
         let frames = Tier2ElidedFrames {
             base_slot: 6,
             return_address: 0x0000_1234_5678_0040,
-            counts: None,
+            counts: Tier2FrameCounts {
+                kept: 0x0000_1234_5678_1000,
+                rebuilt: 0x0000_1234_5678_1008,
+            },
         };
         ba.emit_tier2_rebuild_elided_frames(frames);
         let words = ba.code.finish().expect("finish rebuild");
@@ -797,7 +794,10 @@ mod tests {
         let frames = Tier2ElidedFrames {
             base_slot: 6,
             return_address: 0x0000_1234_5678_0040,
-            counts: None,
+            counts: Tier2FrameCounts {
+                kept: 0x0000_1234_5678_1000,
+                rebuilt: 0x0000_1234_5678_1008,
+            },
         };
         let next = ba.code.new_label();
         let resume = ba.emit_tier2_cons_frames_return(frames, next);

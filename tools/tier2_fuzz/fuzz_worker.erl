@@ -82,11 +82,17 @@ run_module(ModBin, Beam, TimeoutMs, Pretty) ->
     _ = code:purge(Mod),
     _ = code:delete(Mod),
     _ = code:purge(Mod),
+    await_literal_collector(),
     FileName = binary_to_list(ModBin) ++ ".beam",
     case code:load_binary(Mod, FileName, Beam) of
         {module, Mod} ->
             try
                 run_phases(Mod, FileName, Beam, TimeoutMs, Pretty)
+            catch
+                throw:{no_end, What, Func, Arity} ->
+                    Msg = iolist_to_binary(io_lib:format("case ~p:~p/~p ~s",
+                                                         [Mod, Func, Arity, What])),
+                    <<3, Msg/binary>>
             after
                 _ = code:delete(Mod),
                 _ = code:purge(Mod)
@@ -108,7 +114,8 @@ run_module(ModBin, Beam, TimeoutMs, Pretty) ->
 %%               calls are part of the outcome;
 %%   untraced    the regions are installed again;
 %%   reloaded    a process still runs the old instance while the module is loaded again; its
-%%               outcomes are checked, then the cases run in the new instance.
+%%               outcomes are checked, then the cases run in the new instance while the literal
+%%               area collector still has its `copy_literals` task carried out by every process.
 run_phases(Mod, FileName, Beam, TimeoutMs, Pretty) ->
     Cases = Mod:fuzz_cases(),
     Run = fun(Stage) -> run_stage(Stage, Mod, Cases, TimeoutMs, Pretty) end,
@@ -129,9 +136,25 @@ run_phases(Mod, FileName, Beam, TimeoutMs, Pretty) ->
     request_tier2(Mod),
     _ = await_tier2(Mod),
     Reloaded = Run(reloaded),
-    encode_results(Mod, TimeoutMs, Installed,
+    encode_results(Installed,
                    lists:append([Cold, Installing, Hot, Worn, Traced, Untraced, OldResults,
                                  Reloaded])).
+
+%% The purge before a module's first stage leaves the literal area collector work: it asks every
+%% process to look for the literals of the purged instance, and the process is charged for that.
+await_literal_collector() ->
+    [Collector] = [P || P <- processes(),
+                        {initial_call, {erts_literal_area_collector, start, 0}} =:=
+                            process_info(P, initial_call)],
+    await_idle(Collector).
+
+await_idle(Collector) ->
+    Ref = make_ref(),
+    Collector ! {get_status, Ref, self()},
+    receive
+        {Ref, idle} -> ok;
+        {Ref, working} -> timer:sleep(1), await_idle(Collector)
+    end.
 
 %% On Arinsal every function of `Mod` becomes hot (`{tier2_install, M, F, A}`), as when its
 %% samples reach the threshold.
@@ -162,45 +185,60 @@ run_stage(Stage, Mod, Cases, TimeoutMs, Pretty) ->
     [run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty)
      || {I, {Func, Args}} <- lists:enumerate(Cases)].
 
-encode_results(Mod, TimeoutMs, Installed, Results) ->
-    case lists:keyfind(timeout, 1, Results) of
-        {timeout, Func, Arity} ->
-            Msg = iolist_to_binary(
-                io_lib:format("case ~p:~p/~p timed out after ~pms", [Mod, Func, Arity, TimeoutMs])),
-            <<3, Msg/binary>>;
-        false ->
-            Num = length(Results),
-            Payload = iolist_to_binary(
-                [<<Reds:64/unsigned,
-                   (byte_size(Canon)):32/unsigned, Canon/binary,
-                   (byte_size(Text)):32/unsigned, Text/binary>>
-                 || {ok, Reds, Canon, Text} <- Results]),
-            <<0, Installed:32/unsigned, Num:16/unsigned, Payload/binary>>
-    end.
+encode_results(Installed, Results) ->
+    Num = length(Results),
+    Payload = iolist_to_binary(
+        [<<Reds:64/unsigned,
+           (byte_size(Canon)):32/unsigned, Canon/binary,
+           (byte_size(Text)):32/unsigned, Text/binary>>
+         || {ok, Reds, Canon, Text} <- Results]),
+    <<0, Installed:32/unsigned, Num:16/unsigned, Payload/binary>>.
+
+%% What a case may use: the generated ones stay far below it. A candidate of the minimizer that
+%% lost its terminating clause has no end on either runtime, and one building a list all along
+%% takes gigabytes a second.
+-define(MAX_HEAP_WORDS, (32 * 1024 * 1024)).
+
+heap_limit() ->
+    #{size => ?MAX_HEAP_WORDS, kill => true, error_logger => false,
+      include_shared_binaries => true}.
+
+%% A case without an end is no outcome to compare: it ends the module.
+-spec no_end(string(), atom(), arity()) -> no_return().
+no_end(What, Func, Arity) ->
+    throw({no_end, What, Func, Arity}).
+
+%% The next case starts only once this one's memory is gone.
+kill_case(Pid, Ref) ->
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok end.
 
 %% One process that calls every case through the module, each call entering the current
 %% instance, and stays in the old one for the calls already begun.
 start_old_runner(Mod, Cases) ->
     Self = self(),
-    spawn_monitor(fun() ->
+    spawn_opt(fun() ->
         Self ! {old_case, self(), [outcome(Mod, F, A) || {F, A} <- Cases]}
-    end).
+    end, [monitor, {max_heap_size, heap_limit()}]).
 
 old_runner_results({Pid, Ref}, N, TimeoutMs, Pretty) ->
     receive
         {old_case, Pid, Outcomes} ->
             receive {'DOWN', Ref, process, Pid, _} -> ok end,
             [pack(0, O, Pretty) || O <- Outcomes];
+        {'DOWN', Ref, process, Pid, killed} ->
+            no_end("over the heap limit", old_runner, 0);
         {'DOWN', Ref, process, Pid, Reason} ->
             [pack(0, {down, Reason}, Pretty) || _ <- lists:seq(1, N)]
     after TimeoutMs ->
-        exit(Pid, kill),
-        [{timeout, old_runner, 0}]
+        kill_case(Pid, Ref),
+        no_end("timed out", old_runner, 0)
     end.
 
 %% The heap holds everything the call builds, or collections happen all along it.
 proc_opts(H) ->
-    [{min_heap_size, element(H rem 4 + 1, {1, 233, 610, 200000})},
+    [{max_heap_size, heap_limit()},
+     {min_heap_size, element(H rem 4 + 1, {1, 233, 610, 200000})},
      {fullsweep_after, element(H div 4 rem 3 + 1, {0, 1, 65535})}].
 
 run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty) ->
@@ -216,6 +254,10 @@ run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty) ->
     {Pid, Ref} = spawn_opt(fun() ->
         receive go -> ok end,
         _ = [outcome(Mod, Func, Args) || _ <- lists:seq(1, Again)],
+        %% The call starts in a new slice. What is left of this one depends on whether the
+        %% receive waited and on what the calls above were charged, and a call that is
+        %% scheduled out is charged by where in the slice it started.
+        erlang:yield(),
         erlang:bump_reductions(Burn),
         {reductions, R0} = process_info(self(), reductions),
         Res = outcome(Mod, Func, Args),
@@ -235,21 +277,24 @@ run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty) ->
                     _ = erlang:trace_pattern({Mod, '_', '_'}, false, [local]),
                     %% Tracing is charged to the process: its reductions are not the region's.
                     pack(0, {traced, Res, trace_messages(Pid)}, Pretty);
-                false when H rem 4 =:= 3, Again =:= 0, element(1, Res) =/= effects ->
+                false when H rem 4 =:= 3, Again =:= 0, Stage =/= reloaded,
+                           element(1, Res) =/= effects ->
                     pack(Reds, Res, Pretty);
                 false ->
                     %% A collection is charged by what it moves (erts_garbage_collect), and a
                     %% region tests the heap at fewer places, with a smaller stack, than the
                     %% baseline: only a call without collections has comparable reductions.
-                    %% Fetching self-sent messages is charged by the receive, not the region.
+                    %% Fetching self-sent messages is charged by the receive, not the region, and
+                    %% in the stage after a purge the literal area collector's task is charged.
                     pack(0, Res, Pretty)
             end;
+        {'DOWN', Ref, process, Pid, killed} ->
+            no_end("over the heap limit", Func, length(Args));
         {'DOWN', Ref, process, Pid, Reason} ->
             pack(0, {down, Reason}, Pretty)
     after TimeoutMs ->
-        exit(Pid, kill),
-        receive {'DOWN', Ref, process, Pid, _} -> ok after 1000 -> ok end,
-        {timeout, Func, length(Args)}
+        kill_case(Pid, Ref),
+        no_end("timed out", Func, length(Args))
     end.
 
 %% The outcome of a call and the messages it sent to its own process, in order.

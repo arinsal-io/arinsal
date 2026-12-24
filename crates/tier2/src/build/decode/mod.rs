@@ -172,7 +172,9 @@ pub(crate) enum DecodedOp {
         src: Src,
         dst: Reg,
     },
+    /// `i_div_rem` / `i_rem_div`: both results, `first` being the operation erts raises for.
     DivRem {
+        first: ArithOp,
         fail: u32,
         lhs: Src,
         rhs: Src,

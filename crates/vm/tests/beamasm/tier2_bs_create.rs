@@ -165,18 +165,12 @@ run() ->
 "#;
 
 /// Region binary construction equals erl on results, exceptions, reductions, collections and
-/// binary references.
+/// binary references. `hex`, `split` and `tag` keep their baseline code, and on x86-64 `unesc`
+/// too: storing the registers their constructions collect with costs what a region would save,
+/// counted in the backend's own instructions.
 #[test]
 fn tier2_bs_create_matches_erl() {
-    crate::tier2_erl::Tier2Diff {
-        sources: &[("tier2_bs_create", SOURCE)],
-        flags: &[],
-        hot: "[{tier2_bs_create, F, A} || {F, A} <- [{segs, 3}, {str, 2}, {app, 2}, {utf, 2}, \
-              {flt, 2}, {dyn, 3}, {sized, 3}, {words, 2}, {keep, 3}, {unesc, 3}, {hex, 2}, \
-              {split, 3}, {tag, 3}, {pre, 2}]]",
-        expr: "tier2_bs_create:run()",
-    }
-    .assert_matches_erl(&[
+    let mut installed = vec![
         "tier2_bs_create:segs/3",
         "tier2_bs_create:str/2",
         "tier2_bs_create:app/2",
@@ -186,7 +180,18 @@ fn tier2_bs_create_matches_erl() {
         "tier2_bs_create:sized/3",
         "tier2_bs_create:words/2",
         "tier2_bs_create:keep/3",
-        "tier2_bs_create:unesc/3",
-        "tier2_bs_create:pre/2",
-    ]);
+    ];
+    if cfg!(target_arch = "aarch64") {
+        installed.push("tier2_bs_create:unesc/3");
+    }
+    installed.push("tier2_bs_create:pre/2");
+    crate::tier2_erl::Tier2Diff {
+        sources: &[("tier2_bs_create", SOURCE)],
+        flags: &[],
+        hot: "[{tier2_bs_create, F, A} || {F, A} <- [{segs, 3}, {str, 2}, {app, 2}, {utf, 2}, \
+              {flt, 2}, {dyn, 3}, {sized, 3}, {words, 2}, {keep, 3}, {unesc, 3}, {hex, 2}, \
+              {split, 3}, {tag, 3}, {pre, 2}]]",
+        expr: "tier2_bs_create:run()",
+    }
+    .assert_matches_erl(&installed);
 }

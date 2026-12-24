@@ -382,11 +382,13 @@ pub enum IrOp {
         lhs: ValueId,
         rhs: ValueId,
         reexec: Option<ReexecId>,
-        /// Whether the BEAM instruction has no fail label (body context): erts raises
+        /// Whether the region may raise for this operation: the BEAM instruction has no fail
+        /// label (body context), and all the baseline runs before it has run. erts raises
         /// `badarith` on operands it cannot compute (`instr_arith.cpp`, `Fail.get() == 0`).
         /// `false` when its failure jumps to a label: a local one (`reexec` is `None`, the
         /// block ends in a `GuardFailBranch`) or the function's `func_info` label
-        /// (`function_clause`, re-executed in the baseline through `reexec`).
+        /// (`function_clause`, re-executed in the baseline through `reexec`), or when a pass
+        /// moved it before an operation that may fail and that the baseline runs first.
         raises: bool,
     },
     MulAdd {
@@ -399,11 +401,13 @@ pub enum IrOp {
         op: UnaryArithOp,
         src: ValueId,
         reexec: Option<ReexecId>,
-        /// Whether the BEAM instruction has no fail label (body context): erts raises
+        /// Whether the region may raise for this operation: the BEAM instruction has no fail
+        /// label (body context), and all the baseline runs before it has run. erts raises
         /// `badarith` on operands it cannot compute (`instr_arith.cpp`, `Fail.get() == 0`).
         /// `false` when its failure jumps to a label: a local one (`reexec` is `None`, the
         /// block ends in a `GuardFailBranch`) or the function's `func_info` label
-        /// (`function_clause`, re-executed in the baseline through `reexec`).
+        /// (`function_clause`, re-executed in the baseline through `reexec`), or when a pass
+        /// moved it before an operation that may fail and that the baseline runs first.
         raises: bool,
     },
 
@@ -1358,61 +1362,6 @@ impl FunctionIr {
         &self.blocks[id.index()]
     }
 
-    /// Computes immediate dominators for all blocks (Cooper-Harvey-Kennedy iterative algorithm;
-    /// blocks are already in RPO). `idom[0] == 0`.
-    pub fn dominators(&self) -> Vec<usize> {
-        let n = self.blocks.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in &self.blocks {
-            let from = b.id.index();
-            b.term.for_each_succ(|succ| {
-                let to = succ.index();
-                if to < n {
-                    preds[to].push(from);
-                }
-            });
-        }
-        const UNDEF: usize = usize::MAX;
-        let mut idom = vec![UNDEF; n];
-        idom[0] = 0;
-        let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
-            while a != b {
-                while a > b {
-                    a = idom[a];
-                }
-                while b > a {
-                    b = idom[b];
-                }
-            }
-            a
-        };
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in 1..n {
-                let mut new_idom = UNDEF;
-                for &p in &preds[b] {
-                    if idom[p] == UNDEF {
-                        continue;
-                    }
-                    new_idom = if new_idom == UNDEF {
-                        p
-                    } else {
-                        intersect(&idom, p, new_idom)
-                    };
-                }
-                if new_idom != UNDEF && idom[b] != new_idom {
-                    idom[b] = new_idom;
-                    changed = true;
-                }
-            }
-        }
-        idom
-    }
-
     /// Renumbers the blocks in reverse postorder from the entry, the order
     /// [`Self::dominators`] requires, after a pass added blocks out of that order. Blocks the
     /// entry does not reach follow in their previous order. Returns each old block's new id.
@@ -1475,20 +1424,6 @@ impl FunctionIr {
             map(&mut r.block);
         }
         new_of.into_iter().map(BlockId).collect()
-    }
-
-    /// Whether block `a` dominates block `b` given `idom` from [`Self::dominators`].
-    pub fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
-        if a == b {
-            return true;
-        }
-        while b != 0 && b != usize::MAX {
-            b = idom[b];
-            if b == a {
-                return true;
-            }
-        }
-        a == 0
     }
 
     /// Formats the IR with human-readable atom names via `atom_name(atom_word)`.
@@ -2328,6 +2263,78 @@ mod tests {
                 guard_block: BlockId(0),
                 guard_inst: 2,
             })
+        );
+    }
+
+    #[test]
+    fn verify_rejects_a_collection_with_an_unnamed_root() {
+        let v0 = ValueId(0);
+        let v1 = ValueId(1);
+        let r0 = ReexecId(0);
+        let ir = FunctionIr {
+            module: 0,
+            function: 0,
+            arity: 1,
+            func_label: 1,
+            entry_label: 2,
+            entry: BlockId(0),
+            self_loop_head: None,
+            cons_loop: None,
+            params: vec![(0, v0)],
+            consts: Vec::new(),
+            values: vec![
+                ValueInfo {
+                    kind: ValueKind::Tagged,
+                    type_index: 0,
+                    ty: TypeFact::ANY,
+                },
+                ValueInfo {
+                    kind: ValueKind::Tagged,
+                    type_index: 0,
+                    ty: TypeFact::ANY,
+                },
+            ],
+            reexecs: vec![ReexecPoint {
+                id: r0,
+                kind: ReexecKind::BeforeOpaque,
+                block: BlockId(0),
+                baseline_pc: 16,
+                fcalls_delta: 1,
+                frame_size: 0,
+                regs: smallvec![(0, v0)],
+                cached: SmallVec::new(),
+            }],
+            blocks: vec![Block {
+                id: BlockId(0),
+                beam_label: Some(2),
+                is_loop_header: false,
+                facts: SmallVec::new(),
+                phis: Vec::new(),
+                insts: vec![
+                    IrInst {
+                        dst: None,
+                        op: IrOp::Reexec(r0),
+                        baseline_pc: 16,
+                    },
+                    IrInst {
+                        dst: Some(v1),
+                        // Its collection scans x0 and x1; the point names x0.
+                        op: IrOp::BsCreateBin {
+                            alloc: 0,
+                            live: 2,
+                            segments: Box::new([]),
+                            reexec: Some(r0),
+                        },
+                        baseline_pc: 32,
+                    },
+                ],
+                term: Terminator::Return(v1),
+                removed_checks: 0,
+            }],
+        };
+        assert_eq!(
+            ir.verify(),
+            Err(VerifyError::UnnamedRoot { reexec: r0, reg: 1 })
         );
     }
 }

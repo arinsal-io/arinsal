@@ -75,6 +75,28 @@ pub(super) struct Optimized<'a> {
     pub exit_at: Option<usize>,
 }
 
+/// Which of the operations of one baseline instruction this is (`i_rem_div` is two).
+fn operation(op: &IrOp) -> String {
+    match op {
+        IrOp::Arith { op, .. } => format!("{op:?}"),
+        _ => String::new(),
+    }
+}
+
+/// Whether the region raises `badarith` for this operation instead of leaving for the baseline.
+fn raises(op: &IrOp, operands: &[V]) -> bool {
+    let number = |v: &V| matches!(v, V::Int(_) | V::Float(_));
+    match op {
+        IrOp::Arith { op, raises, .. } => {
+            let zero = matches!(op, ArithOp::IntDiv | ArithOp::Rem)
+                && matches!(&operands[1], V::Int(i) if i.is_zero());
+            *raises && (zero || !operands.iter().all(number))
+        }
+        IrOp::UnaryArith { raises, .. } => *raises && !operands.iter().all(number),
+        _ => false,
+    }
+}
+
 /// The edges a run took, by function entry label, each with how often up to three.
 pub(super) type Taken = BTreeSet<(u32, BlockId, usize, u8)>;
 
@@ -399,12 +421,20 @@ impl<'a> Machine<'a> {
                         if branches && !builds {
                             failed = true;
                         } else if let Some(r) = target {
-                            if optimized.is_none() {
-                                let mut operands = Vec::new();
-                                op.for_each_use(|v| operands.push(v));
-                                let operands = frame.all(&operands)?;
+                            let mut operands = Vec::new();
+                            op.for_each_use(|v| operands.push(v));
+                            let operands = frame.all(&operands)?;
+                            // The region raises itself where it is told it may.
+                            if optimized.is_none()
+                                || (ir.cons_loop.is_none() && raises(op, &operands))
+                            {
                                 break 'run End::Fails(
-                                    format!("{}: {}", inst.baseline_pc, self.show_all(&operands)),
+                                    format!(
+                                        "{}: {} {}",
+                                        inst.baseline_pc,
+                                        operation(op),
+                                        self.show_all(&operands)
+                                    ),
                                     0,
                                 );
                             }

@@ -34,7 +34,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
             }
             DecodedOp::Move { src, dst } => {
                 let v = self.b.read_src(state, *src, *cur_b)?;
@@ -310,7 +310,7 @@ impl SsaCtx<'_> {
                     0,
                     state,
                     step.live_after,
-                );
+                )?;
                 state.reexec = r_new;
             }
             DecodedOp::Deallocate { slots } => {
@@ -338,7 +338,7 @@ impl SsaCtx<'_> {
                         0,
                         state,
                         step.live_after,
-                    );
+                    )?;
                     state.reexec = r_new;
                 }
             }
@@ -354,7 +354,7 @@ impl SsaCtx<'_> {
                         0,
                         state,
                         step.live_after,
-                    );
+                    )?;
                     state.reexec = r_new;
                 }
             }

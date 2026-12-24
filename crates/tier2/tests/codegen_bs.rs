@@ -116,10 +116,9 @@ fn lower_named_both_ways(
             build_stats,
             &HashMap::new(),
             replayed.image.function_ops(fi),
-            None,
             true,
         )
-        .map(|(stats, _, _)| stats)
+        .map(|(stats, ..)| stats)
         .unwrap_or_else(|e| panic!("lower {name}/{arity}: {e}"));
         let end = code_offset(ba);
         ba.emit_dispatch_table();

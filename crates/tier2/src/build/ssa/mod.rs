@@ -325,13 +325,12 @@ impl<'a> IrBuilder<'a> {
         fcalls_delta: i32,
         state: &RegState,
         live: Regs,
-    ) -> ReexecId {
+    ) -> Result<ReexecId, BuildError> {
         let id = ReexecId(self.func.reexecs.len() as u32);
         let mut regs = SmallVec::new();
         for r in live.iter() {
-            if let Some(v) = state.get_reg(r) {
-                regs.push((r, v));
-            }
+            // The baseline reads or scans every one of them from here.
+            regs.push((r, state.defined_reg(r)?));
         }
         self.reexec_frame_sizes.push(state.frame_size);
         self.func.reexecs.push(ReexecPoint {
@@ -345,7 +344,7 @@ impl<'a> IrBuilder<'a> {
             cached: self.image.cached_at(baseline_pc).iter().copied().collect(),
         });
         self.emit(block, None, IrOp::Reexec(id), baseline_pc);
-        id
+        Ok(id)
     }
 }
 
@@ -443,7 +442,7 @@ pub(super) fn build_ssa(
             0,
             &entry_state,
             args_live,
-        );
+        )?;
         entry_state.reexec = r0;
         Some(pre)
     } else {
@@ -497,7 +496,7 @@ pub(super) fn build_ssa(
                 fcalls_delta,
                 &st,
                 entry_live,
-            );
+            )?;
             st.reexec = r0;
             if hdr.yield_pc.is_some() {
                 ctx.b.emit(
@@ -536,7 +535,7 @@ pub(super) fn build_ssa(
                 fcalls_delta,
                 &st,
                 entry_live,
-            );
+            )?;
             st.reexec = r_loop;
             if hdr.yield_pc.is_some() {
                 ctx.b.emit(
@@ -579,7 +578,7 @@ pub(super) fn build_ssa(
                 0,
                 &st,
                 cfg.live[start],
-            );
+            )?;
             st.reexec = r_loop;
             st
         } else {
@@ -650,7 +649,7 @@ pub(super) fn build_ssa(
                         0,
                         &st,
                         cfg.live[start],
-                    );
+                    )?;
                     st.reexec = r_merge;
                 }
                 st
