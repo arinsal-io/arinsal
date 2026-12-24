@@ -123,6 +123,7 @@ pub(crate) fn load_preloaded(erts_ebin: &Path) {
         crate::load::erts_finish_loading(&staging, stp);
     }
     staging.end().commit();
+    crate::port::io::drv_sig::keep_preloaded_port_command();
 }
 
 /// The beam a preloaded module is compiled into: only the chunks the loader needs, in chunk-id

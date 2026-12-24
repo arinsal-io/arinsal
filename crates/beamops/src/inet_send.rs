@@ -116,9 +116,13 @@ fn listing(st: &mut LoaderState, input: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Whether the module being loaded is a `prim_inet` whose `send/3` and `send/4` are the
-/// release's.
+/// release's. Not when it counts coverage: that would miss the calls of `send/4`.
 pub(crate) fn has_shipped_send(st: &mut LoaderState, input: &[u8]) -> bool {
-    if global_atoms().text(st.beam.module_atom()) != "prim_inet" {
+    if global_atoms().text(st.beam.module_atom()) != "prim_inet"
+        || st
+            .load_hdr()
+            .is_some_and(|hdr| hdr.coverage_mode != crate::CoverageMode::None as u64)
+    {
         return false;
     }
     listing(st, input).is_some_and(|listing| listing == SEND)

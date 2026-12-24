@@ -169,6 +169,19 @@ fn db_get_table<'a>(
     kind: DbLockKind,
     freason_p: &mut u64,
 ) -> Option<ets::TableGuard<'a>> {
+    let (tb, name) = db_find_table(p, id, freason_p)?;
+    db_lock_table(p, tb, name, what, kind, freason_p)
+}
+
+/// The part of `db_get_table_aux` before the lock: the table of `id`, and the name it was found
+/// by.
+// Port of erts/emulator/beam/erl_db.c (db_get_table_aux), OTP-29.1.1.
+#[inline(always)]
+fn db_find_table<'a>(
+    p: &mut crate::CP<'_>,
+    id: Term,
+    freason_p: &mut u64,
+) -> Option<(&'a DbTable, Option<arinsal_term::Atom>)> {
     debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
     let (ptr, name) = if let Some(name) = id.as_atom() {
         let Some(ptr) = crate::raw::ets::name_tab_lookup(name) else {
@@ -185,7 +198,20 @@ fn db_get_table<'a>(
             }
         }
     };
-    let tb = ptr.table();
+    Some((ptr.table(), name))
+}
+
+/// The part of `db_get_table_aux` from the lock on.
+// Port of erts/emulator/beam/erl_db.c (db_get_table_aux), OTP-29.1.1.
+#[inline(always)]
+fn db_lock_table<'a>(
+    p: &mut crate::CP<'_>,
+    tb: &'a DbTable,
+    name: Option<arinsal_term::Atom>,
+    what: u32,
+    kind: DbLockKind,
+    freason_p: &mut u64,
+) -> Option<ets::TableGuard<'a>> {
     tb.adapt_hash_locks();
     let guard = db_lock(tb, kind);
     // The name <-> id mapping is re-checked under the lock (ABA of a rename).
@@ -246,6 +272,26 @@ macro_rules! db_trap_get_table {
         match db_get_table($p, $tid, $what, $kind, &mut freason__) {
             Some(tb) => tb,
             None => return db_bif_fail_exp($c_p, freason__, $exp),
+        }
+    }};
+}
+
+/// `DB_BIF_GET_TABLE(tb, DB_READ, LCK_READ, bif_ix)` of a lookup of one key. `$lookup` is first
+/// tried without the lock (docs/runtime/ets-lock-free-reads.md) and its value returned; the
+/// locked table is for every lookup that it could not answer.
+macro_rules! db_bif_lookup_table {
+    ($c_p:expr, $p:expr, $tid:expr, $bif_ix:expr, |$tb:ident| $lookup:expr) => {{
+        let mut freason__: u64 = 0;
+        let Some((tb, name)) = db_find_table($p, $tid, &mut freason__) else {
+            return db_bif_fail($c_p, freason__, $bif_ix);
+        };
+        let pid = $p.process().id();
+        if let Some(ret) = tb.lockless(pid, name, |$tb| $lookup) {
+            return ret;
+        }
+        match db_lock_table($p, tb, name, DB_READ, DbLockKind::Read, &mut freason__) {
+            Some(tb) => tb,
+            None => return db_bif_fail($c_p, freason__, $bif_ix),
         }
     }};
 }
@@ -448,16 +494,22 @@ fn insert_list(
         if yes {
             // ets_insert_2_list_from_p_heap: db_put straight from the heap, so an object whose key
             // is in the table overwrites the stored one in place.
+            let status = tb.common().hide_from_lookups();
             let mut insert_cursor = objects;
-            while let Some((object, tail)) = ets::list_next(insert_cursor) {
+            let mut inserted = Ok(true);
+            while let Some((object, tail)) = ets::list_next(insert_cursor)
+                && inserted.is_ok()
+            {
                 // One iteration, then `YCF_CONSUME_REDS(consumed_reds)`: 1, plus one per object
                 // a bag's key chain walk passes.
                 loops -= 1;
                 let mut consumed_reds = 1;
-                (tb.common().meth.db_put)(&mut tb, object, false, &mut consumed_reds)?;
+                inserted = (tb.common().meth.db_put)(&mut tb, object, false, &mut consumed_reds);
                 loops -= consumed_reds;
                 insert_cursor = tail;
             }
+            tb.common().show_to_lookups(status);
+            inserted?;
         }
         db_unlock(tb);
         return done(p, loops, yes);
@@ -506,7 +558,12 @@ fn insert_list(
         // ets_insert_2_list_destroy_copied_dbterms can yield while releasing the copies.
         table.destroy_prepared_batch(&mut pending, &mut loops);
     } else if member_cursor.is_none() {
+        let status = table.common().hide_from_lookups();
         table.insert_prepared_batch(&mut pending, &mut loops);
+        // For the rest of the list the table becomes busy below, under the same lock.
+        if pending.is_empty() && loops > 0 {
+            table.common().show_to_lookups(status);
+        }
     }
     if pending.is_empty() && loops > 0 {
         table.unlock();
@@ -740,7 +797,8 @@ pub(crate) extern "C" fn ets_lookup_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_lookup_table!(c_p, p, tid, BIF_IX, |tb| tb
+        .lookup_lockless(key, ProcessHeapHandle(p.heap_mut())));
     let ret = (tb.common().meth.db_get)(&tb, key, ProcessHeapHandle(p.heap_mut()));
     db_unlock(tb);
     if ret.is_non_value() {
@@ -759,7 +817,9 @@ pub(crate) extern "C" fn ets_member_2(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_MEMBER_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
+    let tb = db_bif_lookup_table!(c_p, p, tid, BIF_IX, |tb| tb
+        .member_lockless(key)
+        .map(ets::boolean_term));
     let ret = ets::boolean_term((tb.common().meth.db_member)(&tb, key));
     db_unlock(tb);
     ret
@@ -775,8 +835,15 @@ pub(crate) extern "C" fn ets_lookup_element_3(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_ELEMENT_3;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, pos] = bif_args::<3>(reg);
-    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let Some(index) = pos.as_small().filter(|&index| index >= 1) else {
+    let index = pos.as_small().filter(|&index| index >= 1);
+    let tb = db_bif_lookup_table!(c_p, p, tid, BIF_IX, |tb| index
+        .and_then(|index| tb.lookup_element_lockless(
+            key,
+            index as usize,
+            &mut ProcessHeapHandle(p.heap_mut())
+        ))
+        .map(|cret| db_switch_cret(c_p, cret, BIF_IX)));
+    let Some(index) = index else {
         db_unlock(tb);
         return crate::natives::bif::bif_badarg(c_p);
     };
@@ -800,8 +867,20 @@ pub(crate) extern "C" fn ets_lookup_element_4(
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_ELEMENT_4;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key, pos, default] = bif_args::<4>(reg);
-    let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let Some(index) = pos.as_small().filter(|&index| index >= 1) else {
+    let index = pos.as_small().filter(|&index| index >= 1);
+    let or_default = |cret| match cret {
+        // DB_ERROR_BADKEY
+        Err(EtsError::BadArgCause(atoms::BADKEY)) => default,
+        cret => db_switch_cret(c_p, cret, BIF_IX),
+    };
+    let tb = db_bif_lookup_table!(c_p, p, tid, BIF_IX, |tb| index
+        .and_then(|index| tb.lookup_element_lockless(
+            key,
+            index as usize,
+            &mut ProcessHeapHandle(p.heap_mut())
+        ))
+        .map(or_default));
+    let Some(index) = index else {
         db_unlock(tb);
         return crate::natives::bif::bif_badarg(c_p);
     };
@@ -812,11 +891,7 @@ pub(crate) extern "C" fn ets_lookup_element_4(
         &mut ProcessHeapHandle(p.heap_mut()),
     );
     db_unlock(tb);
-    match cret {
-        // DB_ERROR_BADKEY
-        Err(EtsError::BadArgCause(atoms::BADKEY)) => default,
-        cret => db_switch_cret(c_p, cret, BIF_IX),
-    }
+    or_default(cret)
 }
 
 /// `ets:delete/2`.
@@ -1437,12 +1512,14 @@ pub(crate) extern "C" fn ets_internal_delete_all_2(
             break 'cret (get_nitems(count, &mut heap), None);
         }
         let mut holder = Term::NON_VALUE;
+        let status = table.common().hide_from_lookups();
         (table.common().meth.db_delete_all_objects)(
             &mut table,
             &mut reds,
             Some((&mut heap, &mut holder)),
         );
         if reds >= 0 {
+            table.common().show_to_lookups(status);
             break 'cret (get_nitems(holder, &mut heap), None);
         }
         table.begin_busy_delete_all();

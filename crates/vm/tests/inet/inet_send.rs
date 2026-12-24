@@ -59,6 +59,7 @@ cases! {
     bad_data_and_options_fail_as_in_erts => "bad_arguments",
     a_closed_or_reset_socket_answers_as_in_erts => "closed",
     the_exit_signal_of_a_failed_send_comes_before_its_result => "linked_exit",
+    the_messages_of_a_port_a_send_ends_come_before_its_result => "active_exit",
     a_partial_write_queues_the_rest_and_later_sends_wait => "partial",
     socket_options_apply_to_the_send => "options",
     messages_like_the_answer_stay_in_the_queue => "mailbox",
@@ -68,6 +69,7 @@ cases! {
     a_traced_port_reports_the_command_and_the_answer => "port_trace",
     traced_functions_of_the_send_are_called => "call_trace",
     counted_functions_of_the_send_are_counted => "call_count",
+    saved_calls_are_those_of_the_steps => "saved_calls",
     a_sequential_trace_sees_the_send => "seq_trace",
     a_long_message_queue_is_reported_in_the_send => "system_monitor",
     the_counters_of_the_port_and_socket_grow_as_in_erts => "counters",
@@ -108,12 +110,20 @@ fn an_observed_send_runs_the_steps() {
         "last_calls",
         "seq_trace",
         "long_message_queue",
+        "session",
+        "session_function",
+        "parallelism",
         "profile",
     ] {
         let ways = tuple(vec![steps.clone(), one.clone()]);
         expected.push(tuple(vec![atom(observer), ways]));
     }
     let ways = tuple(vec![one.clone(), one]);
+    let seen = expected
+        .iter()
+        .position(|e| matches!(e, OwnedTerm::Tuple(t) if t[0] == atom("long_message_queue")));
+    let below = tuple(vec![atom("below_the_limit"), ways.clone()]);
+    expected.insert(seen.expect("the case") + 1, below);
     expected.push(tuple(vec![atom("queued"), ways]));
     expected.push(tuple(vec![atom("behind_a_queue"), steps]));
     assert_eq!(OwnedTerm::list(expected), on_arinsal(&beam, &atom("paths")));
@@ -152,50 +162,32 @@ fn a_sending_process_is_preempted() {
 
 /// The release's `prim_inet`, compiled with `from` replaced by `to` in its source.
 fn changed_prim_inet(from: &str, to: &str) -> OwnedTerm {
+    changed_preloaded("prim_inet", from, to)
+}
+
+/// The same for any preloaded `module`.
+fn changed_preloaded(module: &str, from: &str, to: &str) -> OwnedTerm {
     let otp = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/otp");
-    let source = std::fs::read_to_string(format!("{otp}/erts/preloaded/src/prim_inet.erl"))
-        .expect("the source of prim_inet");
+    let source = std::fs::read_to_string(format!("{otp}/erts/preloaded/src/{module}.erl"))
+        .expect("the source of the module");
     assert_eq!(1, source.matches(from).count(), "{from}");
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("prim_inet-{}", std::process::id()));
+        .join(format!("{module}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create the scratch directory");
-    std::fs::write(dir.join("prim_inet.erl"), source.replace(from, to)).expect("write the source");
+    let file = dir.join(format!("{module}.erl"));
+    std::fs::write(&file, source.replace(from, to)).expect("write the source");
     let compiled = std::process::Command::new("erlc")
         .args(["-I", &format!("{otp}/lib/kernel/src")])
         .args(["-I", &format!("{otp}/lib/kernel/include")])
         .arg("-o")
         .arg(&dir)
-        .arg(dir.join("prim_inet.erl"))
+        .arg(&file)
         .output()
         .expect("run erlc");
     assert!(compiled.status.success(), "{compiled:?}");
-    let beam = std::fs::read(dir.join("prim_inet.beam")).expect("the compiled module");
+    let beam = std::fs::read(file.with_extension("beam")).expect("the compiled module");
     drop(std::fs::remove_dir_all(&dir));
     OwnedTerm::Binary(beam)
-}
-
-/// A send that fails on an active socket ends the port. Its messages and its exit signal reach the
-/// caller before the send returns.
-#[test]
-fn the_messages_of_a_port_a_send_ends_come_before_its_result() {
-    let reference = RefErl::start().expect("start OTP reference");
-    let beam = load(&reference);
-    let [erts, ours] = [
-        on_erts(&reference, atom("active_exit")),
-        on_arinsal(&beam, &atom("active_exit")),
-    ]
-    .map(|result| match &result {
-        OwnedTerm::Tuple(items) => match items.as_slice() {
-            [OwnedTerm::Int(failed), OwnedTerm::Int(late), shapes] => {
-                assert!(*failed > 0, "no send met the error first");
-                (*late, shapes.clone())
-            }
-            other => panic!("{other:?}"),
-        },
-        other => panic!("{other:?}"),
-    });
-    assert_eq!(erts, ours);
-    assert_eq!(0, ours.0);
 }
 
 /// A `prim_inet` whose `send/4` returns something else, as a user's own may, is loaded as it is and
@@ -236,4 +228,24 @@ fn a_rebuilt_prim_inet_sends_by_one_operation() {
         ]),
         on_arinsal(&beam, &paths)
     );
+}
+
+/// A module that counts coverage runs the steps, so that `send/4` is counted.
+#[test]
+fn a_prim_inet_with_coverage_counts_its_send() {
+    let reference = RefErl::start().expect("start OTP reference");
+    let shipped = changed_prim_inet("-module(prim_inet).", "-module(prim_inet). ");
+    compare_arg(&reference, &tuple(vec![atom("covered"), shipped]));
+}
+
+/// The `port_command/3` of a user's `erlang` is called by every send, as in erts.
+#[test]
+fn a_replaced_port_command_is_called() {
+    let reference = RefErl::start().expect("start OTP reference");
+    let changed = changed_preloaded(
+        "erlang",
+        "port_command(Port, Data, Flags) ->\n",
+        "port_command(Port, Data, Flags) ->\n    erlang:put(port_command, Flags),\n",
+    );
+    compare_arg(&reference, &tuple(vec![atom("own_erlang"), changed]));
 }

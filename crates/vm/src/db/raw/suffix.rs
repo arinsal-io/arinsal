@@ -121,6 +121,16 @@ impl DbTable {
             .cast()
     }
 
+    /// `&tb->hash` of a lookup that holds no lock, which reads only the atomic members.
+    #[inline(always)]
+    pub(in crate::db) fn hash_shared(&self) -> &HashStorage {
+        debug_assert!(self.is_hash_table());
+        // SAFETY: the member was written when the table was made, and the table block outlives
+        // the thread progress of the caller. `DbTableRelease` does not reach the members that a
+        // lookup loads.
+        unsafe { &*self.hash_ptr() }
+    }
+
     /// `&tb->tree`.
     #[inline(always)]
     pub(in crate::db) fn tree_ptr(&self) -> *mut TreeRoot {

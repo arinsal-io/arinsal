@@ -239,6 +239,15 @@ pub(crate) fn erts_chk_sys_mon_long_msgq_on(p: &mut crate::CP<'_>) {
     }
 }
 
+/// Beyond erts (docs/runtime/inet-send.md): whether one more message in the queue goes
+/// unreported, so that no fetch has to count it: there is no long_message_queue limit, or the
+/// queue stays below the lowest upper one and waits for no lower one.
+#[inline(always)]
+pub(crate) fn long_msgq_ignores_next(qs: &arinsal_term::message::ErtsSignalPrivQueues) -> bool {
+    let on = crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on.load(Ordering::Relaxed);
+    on == 0 || (qs.flags & FS_MON_MSGQ_LEN_LOW == 0 && qs.mq_len as u64 + 1 < on)
+}
+
 /// `erts_chk_sys_mon_long_msgq_off`: after messages left the message queue.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:1987-1994 (erts_chk_sys_mon_long_msgq_off),
 // OTP-29.1.1.

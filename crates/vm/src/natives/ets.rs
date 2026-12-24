@@ -278,8 +278,11 @@ pub(crate) fn handle_lacking_permission(
         return Err(EtsError::NoTable);
     }
     let caller = direct_caller(process).ok_or(EtsError::BadArg)?;
-    if caller != table.owner() && !ets_super_user(process) {
-        return Err(EtsError::BadArgCause(arinsal_term::atoms::ACCESS));
+    if caller != table.owner() {
+        if !ets_super_user(process) {
+            return Err(EtsError::BadArgCause(arinsal_term::atoms::ACCESS));
+        }
+        table.common().open_private_lookups();
     }
     Ok(())
 }

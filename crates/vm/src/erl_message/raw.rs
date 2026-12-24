@@ -240,6 +240,8 @@ pub(crate) fn deliver_immediate_inet(
         || receiver.has_buffers()
         || !receiver.sig_qs_cont_is_empty(&main)
         || crate::trace::is_c_p_traced_fl(receiver, crate::trace::RECEIVE)
+        // `last_calls` shows that the port BIF fetched the reply on its return.
+        || crate::trace::saves_calls(receiver.psd())
     {
         return None;
     }
@@ -249,7 +251,7 @@ pub(crate) fn deliver_immediate_inet(
     // driver callback with MAIN temporarily released by the immediate call.
     let heap = unsafe { &(*c_p).heap };
     // Queue-length events belong to the normal fetch, after driver schedule-out tracing.
-    if heap.abi.sig_qs.flags & crate::receive::FS_MON_MSGQ_LEN_HIGH != 0
+    if !crate::natives::erts_debug::long_msgq_ignores_next(&heap.abi.sig_qs)
         || !erts_try_alloc_message_on_heap_fields(heap, state, words)
     {
         return None;

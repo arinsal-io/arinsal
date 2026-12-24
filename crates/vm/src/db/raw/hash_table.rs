@@ -4,6 +4,7 @@ use crate::db::HashDbTerm;
 use crate::db::db_alloc::{
     erts_db_alc_mem_update, erts_db_alloc, erts_db_free, erts_schedule_db_free,
 };
+use crate::db::dbterm::raw_lockless::{HashWriter, ResizeGuard, RowCursor};
 use crate::db::ets_rwmtx_spin_count;
 use crate::db::flxctr::FlxCtr;
 use crate::db::hash::{HashBucket, HashNode, HashStorage};
@@ -103,7 +104,7 @@ fn free_segment(counters: &FlxCtr, segment: *mut Segment, slots: usize) {
 }
 
 /// `erts_free(ERTS_ALC_T_DB_SEG, segp)` of a segment whose table counter is going away.
-fn free_segment_nt(segment: *mut Segment, slots: usize) {
+pub(in crate::db) fn free_segment_nt(segment: *mut Segment, slots: usize) {
     // SAFETY: this unlinked segment owns exactly `slots` initialized buckets and is unreachable
     // to readers.
     unsafe {
@@ -181,6 +182,32 @@ impl Segtab {
         unsafe { &*self.bucket_ptr(slot) }
     }
 
+    /// The first row of a bucket for a lookup that holds no lock. `consistent` tells whether the
+    /// array that `slot` was computed for is still the current one.
+    #[inline(always)]
+    pub(in crate::db) fn bucket_lockless(
+        &self,
+        slot: usize,
+        consistent: impl Fn() -> bool,
+    ) -> Option<RowCursor> {
+        let segtab = self.segtab.load(Ordering::Acquire);
+        if !consistent() {
+            return None;
+        }
+        // SAFETY: `slot` was active in this directory. The caller stays on a normal scheduler, so
+        // the directory and its segments stay allocated; `free_seg` can only clear the first
+        // entry, which is loaded as the word it is.
+        unsafe {
+            let entry = &*segtab.add(segment_index(slot)).cast::<AtomicPtr<Segment>>();
+            let segment = entry.load(Ordering::Acquire);
+            if segment.is_null() {
+                return None;
+            }
+            let bucket = &*segment.add(slot & (EXT_SEGSZ - 1)).cast::<HashBucket>();
+            Some(RowCursor::first(&bucket.head))
+        }
+    }
+
     /// Mutate a bucket while its hash write lock is held.
     #[inline(always)]
     pub(in crate::db) fn bucket_mut<'a>(
@@ -236,7 +263,7 @@ impl Segtab {
         &self,
         counters: &FlxCtr,
         nslots: usize,
-        _resize: &crate::db::hash::ResizeGuard<'_>,
+        _resize: &ResizeGuard<'_>,
     ) {
         // SAFETY: only the resizer can publish a directory and the new slot indexes cannot be
         // observed by bucket readers until the owner publishes nactive.
@@ -295,7 +322,7 @@ impl Segtab {
         &mut self,
         nslots: usize,
         nactive: usize,
-        counters: &FlxCtr,
+        counters: HashWriter<'_>,
     ) -> (usize, isize) {
         let (segment, slots) = if nslots == FIRST_SEGSZ {
             let segment = std::mem::replace(&mut self.first_segtab[0], ptr::null_mut());
@@ -326,7 +353,7 @@ impl Segtab {
             let mut row = buckets[index].get_mut().head.take();
             while let Some(mut object) = row {
                 row = object.prefix.next.take();
-                crate::db::dbterm::db_free_term(counters, object);
+                counters.free_unlinked(object);
                 records += 1;
             }
         }
@@ -338,7 +365,7 @@ impl Segtab {
     pub(in crate::db) fn remove_seg_resizing(
         &self,
         nslots: usize,
-        _resize: &crate::db::hash::ResizeGuard<'_>,
+        _resize: &ResizeGuard<'_>,
     ) -> RemovedSegment {
         // SAFETY: the resizer owns directory publication and the removed buckets are inactive.
         unsafe { self.remove_seg_raw(nslots) }
@@ -384,11 +411,11 @@ pub(in crate::db) struct RemovedSegment {
 impl RemovedSegment {
     /// Release a segment once bucket locks are released, retiring the directory at thread progress.
     // Port of erl_db_hash.c (dealloc_seg), OTP-29.1.1.
-    pub(in crate::db) fn dealloc(self, counters: &FlxCtr, concurrent: bool) {
+    pub(in crate::db) fn dealloc(self, counters: HashWriter<'_>, concurrent: bool) {
         self.dealloc_slots(counters, concurrent, EXT_SEGSZ);
     }
 
-    fn dealloc_slots(self, counters: &FlxCtr, concurrent: bool, slots: usize) {
+    fn dealloc_slots(self, counters: HashWriter<'_>, concurrent: bool, slots: usize) {
         if let Some(est) = NonNull::new(self.retired) {
             // SAFETY: the header has been unlinked; only old readers use it until the later op
             // frees it, and the embedded later-op node is not queued elsewhere.
@@ -398,13 +425,17 @@ impl RemovedSegment {
                     sizeof_ext_segtab((*est.as_ptr()).nsegs),
                 )
             };
-            if concurrent {
-                erts_schedule_db_free(counters, dealloc_ext_segtab, est.cast(), op, bytes);
+            if concurrent || counters.concurrent() {
+                erts_schedule_db_free(&counters, dealloc_ext_segtab, est.cast(), op, bytes);
             } else {
-                erts_db_free(ErtsAlcType::DB_SEG, counters, est.cast(), bytes);
+                erts_db_free(ErtsAlcType::DB_SEG, &counters, est.cast(), bytes);
             }
         }
-        free_segment(counters, self.segment, slots);
+        if counters.concurrent() {
+            counters.retire_segment(self.segment, slots, sizeof_segment(slots));
+        } else {
+            free_segment(&counters, self.segment, slots);
+        }
     }
 }
 

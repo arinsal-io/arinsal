@@ -2,6 +2,7 @@
 // Port of erts/emulator/beam/io.c (erts_port_output, port_sig_output, port_sig_outputv), OTP-29.1.1.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// Port of erts/emulator/beam/io.c:1468 (call_driver_output): the bang form checks the
 /// connected process first.
@@ -356,6 +357,35 @@ pub(crate) fn output(
 /// `monitor/2`, `port_command/3` and `demonitor/2`, and eight for the calls and returns between.
 const REDS_INET_SEND: i32 = REDS_MONITOR + REDS_CMD_OUTPUTV + REDS_DEMONITOR + 8;
 
+/// Beyond erts (docs/runtime/inet-send.md): `erlang:port_command/3` and the address of its preloaded
+/// code, which [`inet_send`] does the work of. The other functions a send calls are BIFs, which no
+/// loaded `erlang` replaces.
+static PORT_COMMAND: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static PRELOADED_PORT_COMMAND: AtomicUsize = AtomicUsize::new(0);
+
+/// Remembers the preloaded `erlang:port_command/3`, before any process runs.
+pub(crate) fn keep_preloaded_port_command() {
+    let name = |text| {
+        arinsal_term::global_atoms()
+            .intern(text)
+            .expect("an atom of erlang")
+    };
+    // Looked up and not made before the modules load: that would change the order of the exports.
+    let export = crate::export::active_export_entry((name("erlang"), name("port_command"), 3))
+        .expect("erlang is preloaded");
+    PORT_COMMAND.set(export);
+    PRELOADED_PORT_COMMAND.store(port_command_code(), Ordering::Relaxed);
+}
+
+/// The code a call of `erlang:port_command/3` enters now.
+#[inline(always)]
+fn port_command_code() -> usize {
+    PORT_COMMAND
+        .get()
+        .dispatch
+        .address(crate::code_ix::erts_active_code_ix())
+}
+
 /// The size of the header `send/3` puts in front of the data: a 16-bit length and the caller's
 /// reference in the external format.
 const INET_SEND_HEADER: usize = 2 + crate::natives::external::LOCAL_REF_ETF_LEN;
@@ -372,14 +402,23 @@ const INET_SEND_HEADER: usize = 2 + crate::natives::external::LOCAL_REF_ETF_LEN;
 #[inline(always)]
 pub(crate) fn inet_send(p: &mut crate::CP<'_>, port: Term, data: Term) -> Option<Term> {
     let signals = crate::psflg::SIG_Q | crate::psflg::NMSG_SIG_IN_Q;
-    // A trace, a counter, a sequential trace, `last_calls` or a limit on the message queue
-    // reports the calls or the messages; a signal that waits is handled in the calls.
+    // A trace, a counter, a sequential trace or `last_calls` reports the calls or the messages; a
+    // signal that waits is handled in the calls. A limit on the message queue reports the reply
+    // that reaches it, or the messages the receive fetches with the reply. An `erlang` loaded later
+    // has its own `port_command/3`.
     if p.process().erts_trace_flags() != 0
         || crate::trace_bp::any_breakpoint()
+        || port_command_code() != PRELOADED_PORT_COMMAND.load(Ordering::Relaxed)
         || crate::seq_trace::has_token(p.process())
         || crate::trace::saves_calls(p.process().psd())
-        || p.heap_mut().abi.sig_qs.flags & crate::receive::FS_MON_MSGQ_LEN_HIGH != 0
         || p.process().proc_state().read_nob().intersects(signals)
+        || (p.heap().abi.sig_qs.flags & crate::receive::FS_MON_MSGQ_LEN_HIGH != 0
+            && (p
+                .process()
+                .proc_state()
+                .read_nob()
+                .intersects(crate::psflg::MSG_SIG_IN_Q)
+                || !crate::natives::erts_debug::long_msgq_ignores_next(&p.heap().abi.sig_qs)))
     {
         std::hint::cold_path();
         return None;

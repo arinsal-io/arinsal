@@ -24,8 +24,9 @@ can be copied into the `DbTerm` block with a single word copy.
 
 ## How it works
 
-1. **Header bit.** `StoredTerm.meta` packs the row's word count in its low 62 bits alongside
-   OTP's `COMPRESSED_BIT` (bit 63) and `FLAT_IMMED_BIT` (bit 62). The two flags are mutually
+1. **Header bit.** `StoredTerm.meta` packs the row's word count in its low 40 bits alongside
+   OTP's `COMPRESSED_BIT` (bit 63), `FLAT_IMMED_BIT` (bit 62) and the version that
+   [lookups without the table lock](ets-lock-free-reads.md) check. The two flags are mutually
    exclusive: compressed rows never set `FLAT_IMMED_BIT`.
 2. **Insert and replace (`store_term`).** During the element sizing loop, Arinsal tracks whether
    every tuple field is an immediate (`element.is_immed()`). When all fields are immediates, the

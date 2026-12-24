@@ -35,6 +35,13 @@ pub(in crate::db) fn load_name(name: &AtomicU64) -> Atom {
         .expect("common.the_name is an atom")
 }
 
+/// `tb->common.owner`.
+#[inline(always)]
+pub(in crate::db) fn load_owner(owner: &AtomicU64) -> Term {
+    // SAFETY: ets_new_2 and the ownership changes store only pid terms.
+    unsafe { Term::from_raw_bits(owner.load(Ordering::Acquire)) }
+}
+
 impl StoredTerm {
     /// The validated key field of a stored table object.
     // Port of erts/emulator/beam/erl_db_util.h (GETKEY), OTP-29.1.1.

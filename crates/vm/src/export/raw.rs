@@ -30,7 +30,7 @@ impl ExportPtr {
     }
 
     /// `x_trap = erts_export_put(...)`.
-    pub(super) fn set(&self, ep: &'static ExportEntry) {
+    pub(crate) fn set(&self, ep: &'static ExportEntry) {
         self.0.store(
             std::ptr::from_ref(ep).cast_mut(),
             std::sync::atomic::Ordering::Relaxed,

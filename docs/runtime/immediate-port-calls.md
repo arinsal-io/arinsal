@@ -34,6 +34,8 @@ The system call itself differs in three ways:
 - The call is made in place. The C library's `writev` is a cancellation point for POSIX threads and goes through several nested functions, and the runtime never cancels a thread. (On macOS the C library is used.)
 - The functions between the BIF and the driver are inlined into each other. After a system call the processor has forgotten the return addresses it predicted, so every function above the call costs a mispredicted return, about 65 cycles on Zen 5.
 
+`prim_inet:send/3` usually needs no `port_command/3` at all, see [A TCP send as one operation](inet-send.md).
+
 ## Received data
 
 A driver describes a message to a process as a list of instructions, for example "this atom, this port, this binary, a tuple of three". OTP reads the list twice, once to check it and to compute the size, and once to build the term.

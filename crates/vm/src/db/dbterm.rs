@@ -17,12 +17,15 @@ use arinsal_term::{HeapAlloc, Term, cmp, size_object};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
 
 mod raw;
 use raw::Path;
 pub(in crate::db) use raw::{
     DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, get_term_list, getkey, store_term, store_term_comp,
 };
+pub(in crate::db) mod raw_lockless;
+use raw_lockless::RowWord;
 pub(in crate::db) mod raw_select;
 
 /// The `dbterm`, `new_size`, `flags` and `old_tpl` fields of `DbUpdateHandle`, from
@@ -166,7 +169,7 @@ impl DbUpdateTerm {
         counters: &FlxCtr,
     ) -> DbTerm<P> {
         // `erts_db_alloc(ERTS_ALC_T_DB_TERM, tbl, alloc_sz)` charges the replacement; the caller
-        // frees the returned old row with `db_free_term`.
+        // puts it in the place of the row and frees that with `db_free_term`.
         let replacement = if let Some(temporary) = &self.temporary {
             let mut fresh = None;
             store_term_comp(
@@ -198,14 +201,14 @@ impl DbUpdateTerm {
                 copy_ets_tuple(heap, len - 1, fields)
             });
             if all_immed {
-                replacement.data.meta |= FLAT_IMMED_BIT;
+                let meta = replacement.data.meta.get() | FLAT_IMMED_BIT;
+                replacement.data.meta.set(meta);
             }
             replacement
         };
-        let old = row.replace_row(replacement);
         drop(self.temporary.take());
         self.old_tpl.free();
-        old
+        replacement
     }
 }
 
@@ -219,12 +222,17 @@ const FLAT_IMMED_BIT: u64 = 1 << 62;
 
 const META_FLAGS: u64 = COMPRESSED_BIT | FLAT_IMMED_BIT;
 
+/// Beyond-erts version of a hash row for lookups without a lock
+/// (`docs/runtime/ets-lock-free-reads.md`), odd while a writer changes the row in place.
+const VERSION_ONE: u64 = 1 << 40;
+const VERSION_MASK: u64 = (1 << 62) - VERSION_ONE;
+
 /// The two header words of `DbTerm`, followed by the inline tuple and its fields.
 // Port of erts/emulator/beam/erl_db_util.h (DbTerm), OTP-29.1.1.
 #[repr(C, align(8))]
 pub(in crate::db) struct StoredTerm {
     first_oh: usize,
-    meta: u64,
+    meta: RowWord,
 }
 
 impl StoredTerm {
@@ -235,7 +243,7 @@ impl StoredTerm {
 
     #[inline]
     pub(in crate::db) fn term_size_words(&self) -> usize {
-        (self.meta & !META_FLAGS) as usize
+        (self.meta.get() & (VERSION_ONE - 1)) as usize
     }
 
     #[inline]
@@ -259,12 +267,12 @@ impl StoredTerm {
 
     #[inline]
     pub(in crate::db) fn is_compressed(&self) -> bool {
-        self.meta & COMPRESSED_BIT != 0
+        self.meta.get() & COMPRESSED_BIT != 0
     }
 
     #[inline]
     pub(in crate::db) fn is_flat_immed(&self) -> bool {
-        self.meta & FLAT_IMMED_BIT != 0
+        self.meta.get() & FLAT_IMMED_BIT != 0
     }
 }
 
@@ -310,34 +318,40 @@ impl<P> std::ops::DerefMut for Node<P> {
 #[repr(C)]
 pub(in crate::db) struct HashPrefix {
     pub(in crate::db) next: Option<HashDbTerm>,
-    hvalue_and_flg: u64,
+    hvalue_and_flg: RowWord,
 }
 
 impl HashPrefix {
     #[inline]
     pub(in crate::db) fn hvalue(&self) -> u64 {
-        self.hvalue_and_flg & !PSEUDO_DELETED_BIT
+        self.hvalue_and_flg.get() & !PSEUDO_DELETED_BIT
     }
 
     #[inline]
     pub(in crate::db) fn set_hvalue(&mut self, hvalue: u64) {
         debug_assert!(hvalue & PSEUDO_DELETED_BIT == 0);
-        self.hvalue_and_flg =
-            (self.hvalue_and_flg & PSEUDO_DELETED_BIT) | (hvalue & !PSEUDO_DELETED_BIT);
+        let flag = self.hvalue_and_flg.get() & PSEUDO_DELETED_BIT;
+        self.hvalue_and_flg.set(flag | hvalue);
+    }
+
+    /// The hash value of an object that is not pseudo-deleted, both read at once.
+    #[inline(always)]
+    pub(in crate::db) fn live_hvalue(&self) -> Option<u64> {
+        let word = self.hvalue_and_flg.atomic().load(Ordering::Relaxed);
+        (word & PSEUDO_DELETED_BIT == 0).then_some(word)
     }
 
     #[inline]
     pub(in crate::db) fn pseudo_deleted(&self) -> bool {
-        self.hvalue_and_flg & PSEUDO_DELETED_BIT != 0
+        self.hvalue_and_flg.get() & PSEUDO_DELETED_BIT != 0
     }
 
     #[inline]
     pub(in crate::db) fn set_pseudo_deleted(&mut self, deleted: bool) {
-        if deleted {
-            self.hvalue_and_flg |= PSEUDO_DELETED_BIT;
-        } else {
-            self.hvalue_and_flg &= !PSEUDO_DELETED_BIT;
-        }
+        let flag = if deleted { PSEUDO_DELETED_BIT } else { 0 };
+        self.hvalue_and_flg
+            .atomic()
+            .store(self.hvalue() | flag, Ordering::Release);
     }
 }
 
@@ -363,7 +377,7 @@ impl Prefix for HashPrefix {
     fn empty() -> Self {
         Self {
             next: None,
-            hvalue_and_flg: 0,
+            hvalue_and_flg: RowWord::new(0),
         }
     }
 }
@@ -482,7 +496,7 @@ impl<P: Prefix> DbTerm<P> {
         }
         // `db_store_term` writes each live tuple word after reuse or realloc, so it never clears
         // the old payload before copying.
-        self.data.meta = nwords as u64;
+        self.data.meta.set(nwords as u64);
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_store_term: db_realloc_term), OTP-29.1.1.
@@ -501,7 +515,7 @@ impl<P: Prefix> DbTerm<P> {
 // Port of erts/emulator/beam/erl_db_util.c (db_store_term allocation), OTP-29.1.1.
 #[inline]
 pub(in crate::db) fn new_block<P: Prefix>(counters: Option<&FlxCtr>, nwords: usize) -> DbTerm<P> {
-    debug_assert_eq!((nwords as u64) & META_FLAGS, 0);
+    debug_assert_eq!((nwords as u64) & (META_FLAGS | VERSION_MASK), 0);
     let head_words = DbTerm::<P>::HEAD_WORDS;
     let size = (head_words + nwords) * size_of::<u64>();
     let user = match counters {
@@ -515,7 +529,7 @@ pub(in crate::db) fn new_block<P: Prefix>(counters: Option<&FlxCtr>, nwords: usi
             prefix: P::empty(),
             data: StoredTerm {
                 first_oh: 0,
-                meta: nwords as u64,
+                meta: RowWord::new(nwords as u64),
             },
         });
     }
@@ -732,7 +746,9 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
         if self.new_object && !ok {
             self.erase_default(tb.keypos());
         } else if update.must_resize() {
-            let old = update.finalize_resize(node(self.bp.link()), tb, self.counters);
+            let row = node(self.bp.link());
+            let replacement = update.finalize_resize(row, tb, self.counters);
+            let old = row.replace_row(replacement);
             reset_update_stack(&mut self.static_stack);
             db_free_term(self.counters, old);
         }

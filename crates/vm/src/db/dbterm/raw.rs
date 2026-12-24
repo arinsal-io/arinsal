@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
+use super::raw_lockless::RowWord;
 use super::{
     BlockHeap, COMPRESSED_BIT, DIR_END, DbTerm, DbTreeStack, EtsError, FLAT_IMMED_BIT,
     OwnedStackSlots, Prefix, STACK_NEED, Slot, StackStorage, StoredTerm, Term, TreeNode,
@@ -127,7 +128,7 @@ impl HeirData {
         let (data, words, boxed) = unsafe {
             ptr.write(StoredTerm {
                 first_oh: 0,
-                meta: size as u64,
+                meta: RowWord::new(size as u64),
             });
             let data = &mut *ptr.as_ptr();
             let words = std::slice::from_raw_parts_mut(data.words_mut_ptr().cast(), size);
@@ -219,7 +220,7 @@ impl TmpDbTerm {
         unsafe {
             ptr.write(StoredTerm {
                 first_oh: 0,
-                meta: size as u64,
+                meta: RowWord::new(size as u64),
             });
         }
         let mut temporary = Self(ptr);
@@ -393,7 +394,7 @@ impl StoredTerm {
     /// Copy the row and cons it onto `tail` in the caller's reserved heap block.
     // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
     #[inline(always)]
-    fn copy_cons_at<H: HeapWithOffHeap>(
+    pub(super) fn copy_cons_at<H: HeapWithOffHeap>(
         &self,
         keypos: usize,
         offset: usize,
@@ -908,7 +909,7 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
     unsafe {
         tpl.write(term.raw_ptr().read());
         tpl.add(arity + 1).write(allocation_bytes as u64);
-        row.data.meta = expanded_words as u64 | COMPRESSED_BIT;
+        row.data.meta.set(expanded_words as u64 | COMPRESSED_BIT);
         let key_start = tpl.add(arity + 2).cast::<MaybeUninit<u64>>();
         let mut key_heap =
             BlockHeap::over_uninit(std::slice::from_raw_parts_mut(key_start, key_words));
@@ -980,7 +981,7 @@ pub(in crate::db) fn store_term<P: Prefix>(
     }
 
     let block = if let Some(old) = old {
-        debug_assert_eq!(old.data.meta & COMPRESSED_BIT, 0);
+        debug_assert_eq!(old.data.meta.get() & COMPRESSED_BIT, 0);
         let head = std::mem::take(&mut old.data.first_oh);
         // SAFETY: the exclusive table or base-node lock protects the old payload
         // and its owned off-heap chain until this call finishes.
@@ -1000,7 +1001,7 @@ pub(in crate::db) fn store_term<P: Prefix>(
             if all_immed {
                 std::ptr::copy_nonoverlapping(source, top, size);
                 block.data.first_oh = 0;
-                block.data.meta = (size as u64) | FLAT_IMMED_BIT;
+                block.data.meta.set((size as u64) | FLAT_IMMED_BIT);
             } else {
                 let mut off_heap = BlockHeap::over_uninit(std::slice::from_raw_parts_mut(
                     top.cast::<MaybeUninit<u64>>(),

@@ -130,13 +130,16 @@ loop(0) -> ok;
 loop(N) -> loop(N - 1).
 "#;
 
+/// The trace text of a case. erl 29.1.1 itself reports the wait for `go` twice in about one run
+/// of a hundred, so a wait reported twice in a row counts as one.
 fn trace_text(term: OwnedTerm) -> String {
+    const WAIT: &str = "out:trace_sched_outs:wait_for_go/0 in:trace_sched_outs:wait_for_go/0";
     let OwnedTerm::Binary(ref bytes) = term else {
         panic!("expected trace text, got {term:?}");
     };
     std::str::from_utf8(bytes)
         .expect("UTF-8 trace text")
-        .to_owned()
+        .replace(&format!("{WAIT} {WAIT}"), WAIT)
 }
 
 #[test]

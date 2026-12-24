@@ -943,11 +943,31 @@ pub fn copy_shallow_x(
     hpp: &mut *mut u64,
     off_heap: &mut crate::ErlOffHeap,
 ) -> *mut u64 {
-    let mut tp = block.as_ptr();
-    let mut remaining = block.len();
+    copy_shallow_from(block.as_ptr(), block.len(), block.as_ptr(), hpp, off_heap)
+}
+
+/// Finish a word-for-word copy of a table block, made at `copy` from `base`: offset its pointers.
+/// The block has no off-heap things.
+// Port of erts/emulator/beam/copy.c:1936 (`copy_shallow_x`), OTP-29.1.1.
+pub fn offset_shallow_copy(copy: *mut u64, words: usize, base: *const u64) {
+    let mut off_heap = crate::ErlOffHeap::default();
+    copy_shallow_from(copy, words, base, &mut { copy }, &mut off_heap);
+    debug_assert_eq!(off_heap.first, 0);
+}
+
+/// `copy_shallow_x` of `words` words at `tp`, whose pointers are into the block at `base`.
+#[inline(always)]
+fn copy_shallow_from(
+    mut tp: *const u64,
+    words: usize,
+    base: *const u64,
+    hpp: &mut *mut u64,
+    off_heap: &mut crate::ErlOffHeap,
+) -> *mut u64 {
+    let mut remaining = words;
     let start = *hpp;
     let mut hp = start;
-    let offset = (hp as u64).wrapping_sub(tp as u64);
+    let offset = (hp as u64).wrapping_sub(base as u64);
     let empty = crate::global_empty_tuple().0;
     while remaining != 0 {
         remaining -= 1;
@@ -3478,11 +3498,10 @@ pub extern "C" fn eq(a: Term, b: Term) -> i32 {
 // Port of erts/emulator/beam/utils.c:1511-1519 (eq, pop_next), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn eq_array_words<'a>(left: u64, right: u64, count: usize) -> (&'a [u64], &'a [u64]) {
-    // SAFETY: eq saves a suffix of the live left term array, which cannot move during the walk.
-    let left = unsafe { std::slice::from_raw_parts(left as *const u64, count) };
-    // SAFETY: the saved right array has a matching live suffix and cannot move either.
-    let right = unsafe { std::slice::from_raw_parts(right as *const u64, count) };
-    (left, right)
+    // SAFETY: eq saves the suffixes of two live term arrays of one length, which cannot move
+    // during the walk.
+    let suffix = |words: u64| unsafe { std::slice::from_raw_parts(words as *const u64, count) };
+    (suffix(left), suffix(right))
 }
 
 /// Selects the term array of two map objects after matching their headers and sizes.

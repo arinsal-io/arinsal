@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler table lists), OTP-29.1.1.
 
+use super::dbterm::raw_lockless::RetireList;
 use super::{DbTable, SharedTable, raw};
 use arinsal_term::{Atom, HeapAlloc, Term, TermBuilder};
 use std::cell::Cell;
@@ -10,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct SchedulerTables {
     first: raw::TablePointer,
     count: AtomicUsize,
+    /// Rows and segments of hash tables that wait for thread progress.
+    pub(in crate::db) retired: RetireList,
     scheduler_owned: PhantomData<Cell<()>>,
 }
 
@@ -19,6 +22,7 @@ impl Default for SchedulerTables {
         Self {
             first: raw::TablePointer::new(),
             count: AtomicUsize::new(0),
+            retired: RetireList::new(),
             scheduler_owned: PhantomData,
         }
     }

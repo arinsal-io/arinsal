@@ -43,6 +43,9 @@ call(reductions, none) -> reductions();
 call(own_module, Beam) -> own_module(Beam);
 call(paths, none) -> paths();
 call(other_module_paths, Beam) -> other_module_paths(Beam);
+call(covered, Beam) -> covered(Beam);
+call(own_erlang, Beam) -> own_erlang(Beam);
+call(saved_calls, none) -> saved_calls();
 call(preempted, none) -> preempted().
 
 pair(Extra) -> pair(Extra, Extra).
@@ -123,7 +126,10 @@ bad_arguments() ->
         {D, O, Rs, norm(flush())}
     end,
     {ok, U} = gen_udp:open(0, [{inet_backend, inet}, {ip, {127,0,0,1}}]),
-    Ps = [{norm(P), catch_send(P, <<"abc">>, [])} || P <- [U, foo, self(), 1]],
+    %% NEW_PORT_EXT and V4_PORT_EXT of a port `7` of another node.
+    Far = [binary_to_term(<<131, 89, 119, 3, "a@b", 7:32, 1:32>>),
+           binary_to_term(<<131, 120, 119, 3, "a@b", 7:64, 1:32>>)],
+    Ps = [{norm(P), catch_send(P, <<"abc">>, [])} || P <- [U, foo, self(), 1 | Far]],
     gen_udp:close(U),
     {[Fresh(D, []) || D <- [foo, {a}, [foo], [256], [-1], [<<1:3>>], <<1:7>>, [<<"ok">>, x], 1,
                             [a | b]]],
@@ -186,29 +192,24 @@ linked_exit() ->
          {Trap, Reason, [norm({R, Ms, I}) || {result, _, R, Ms, I} <- flush()]}
      end || Trap <- [true, false]].
 
-%% An active socket ends its port when a write fails. The write and the event of the reset race, so
-%% this counts the sends that met the error first, and those whose port's messages came late.
+%% An active socket ends its port when a write fails. Its write side is shut down and the peer is
+%% open, so the write meets the error and no input event does.
 active_exit() ->
     process_flag(trap_exit, true),
-    lists:foldl(fun(_, {Failed, Late, Shapes}) ->
-        {C, S} = pair([{show_econnreset, true}]),
-        inet:setopts(S, [{linger, {true, 0}}]),
-        gen_tcp:close(S),
-        ok = inet:setopts(C, [{active, true}]),
-        R = prim_inet:send(C, <<"abc">>),
-        {messages, Now} = process_info(self(), messages),
-        receive after 2 -> ok end,
-        {messages, All} = process_info(self(), messages),
-        flush_now(),
-        case R of
-            {error, econnreset} when Now =:= All ->
-                {Failed + 1, Late, lists:usort([norm(All) | Shapes])};
-            {error, econnreset} -> {Failed + 1, Late + 1, Shapes};
-            _ -> {Failed, Late, Shapes}
-        end
-    end, {0, 0, []}, lists:seq(1, 300)).
-
-flush_now() -> receive _ -> flush_now() after 0 -> ok end.
+    [begin
+         {C, S} = pair([{active, true} | Opts]),
+         ok = gen_tcp:shutdown(C, write),
+         R = prim_inet:send(C, <<"abc">>),
+         {messages, Now} = process_info(self(), messages),
+         {links, Links} = process_info(self(), links),
+         Port = erlang:port_info(C, connected),
+         Left = norm(flush()),
+         gen_tcp:close(S),
+         catch gen_tcp:close(C),
+         flush(),
+         {Opts, R, [norm(M) || M <- Now, element(2, M) =:= C], lists:member(C, Links), norm(Port),
+          lists:sort(Left)}
+     end || Opts <- [[], [{exit_on_close, false}]], _ <- lists:seq(1, 5)].
 
 partial() ->
     Big = binary:copy(<<"0123456789abcdef">>, 256 * 1024),
@@ -402,13 +403,21 @@ system_monitor() ->
     R1 = prim_inet:send(C, <<"abc">>),
     erlang:system_monitor(undefined),
     Queue = [E || E = {monitor, P, _, _} <- collected(T), P =:= self()],
+    %% The reply is the message that reaches the limit, or one short of it.
+    Reached = [begin
+                   erlang:system_monitor(T, [{long_message_queue, {0, Limit}}]),
+                   erlang:yield(),
+                   ok = prim_inet:send(C, <<"abc">>),
+                   erlang:system_monitor(undefined),
+                   {Limit, [E || {monitor, P, _, _} = E <- collected(T), P =:= self()]}
+               end || Limit <- [4, 5]],
     [filler, filler, filler] = flush(),
     erlang:system_monitor(T, [busy_port, {long_schedule, 10000}]),
     R2 = prim_inet:send(C, <<"abc">>),
     erlang:system_monitor(undefined),
-    Got = gen_tcp:recv(S, 6, 5000),
+    Got = gen_tcp:recv(S, 12, 5000),
     close(Pair),
-    {R1, norm(Queue), R2, [E || E = {monitor, P, _, _} <- collected(T), P =:= self()], Got}.
+    {R1, norm(Queue), norm(Reached), R2, [E || E = {monitor, P, _, _} <- collected(T), P =:= self()], Got}.
 
 counters() ->
     {C, S} = Pair = pair([]),
@@ -499,6 +508,17 @@ path(C, Opts) ->
 
 path(C) -> path(C, []).
 
+%% A connected socket whose port has the parallelism hint.
+open_parallel() ->
+    {ok, L} = gen_tcp:listen(0, [{inet_backend, inet}, binary, {ip, {127,0,0,1}}]),
+    {ok, Port} = inet:port(L),
+    C = open_port({spawn_driver, "tcp_inet"}, [binary, {parallelism, true}]),
+    %% INET_REQ_OPEN, with the IPv4, stream and TCP selectors.
+    <<1>> = iolist_to_binary(port_control(C, 16#03f1a301, [1, [1], 1])),
+    ok = prim_inet:connect(C, {127,0,0,1}, Port, 5000),
+    {ok, _} = gen_tcp:accept(L, 5000),
+    C.
+
 %% Which way a send goes in each case.
 paths() ->
     process_flag(min_heap_size, 233),
@@ -536,9 +556,32 @@ paths() ->
           {seq_trace, With(fun() -> seq_trace:set_token(label, 1) end,
                            fun() -> seq_trace:set_token([]) end)},
           {long_message_queue,
+           With(fun() -> erlang:system_monitor(T, [{long_message_queue, {0, 1}}]),
+                         erlang:yield() end,
+                fun() -> erlang:system_monitor(undefined) end)},
+          {below_the_limit,
            With(fun() -> erlang:system_monitor(T, [{long_message_queue, {0, 1000}}]),
                          erlang:yield() end,
                 fun() -> erlang:system_monitor(undefined) end)},
+          {session, With(fun() ->
+                             Ses = trace:session_create(inet_send, T, []),
+                             put(session, Ses),
+                             1 = trace:process(Ses, Self, true, ['receive'])
+                         end,
+                         fun() -> trace:session_destroy(erase(session)) end)},
+          {session_function, With(fun() ->
+                             Ses = trace:session_create(inet_send, T, []),
+                             put(session, Ses),
+                             1 = trace:function(Ses, {lists, seq, 2}, true, [call_count])
+                         end,
+                         fun() -> trace:session_destroy(erase(session)),
+                                  receive after 200 -> ok end end)},
+          {parallelism, begin
+              Parallel = open_parallel(),
+              Way = path(Parallel),
+              port_close(Parallel),
+              {Way, path(C)}
+          end},
           {profile, With(fun() -> erlang:system_profile(T, [runnable_ports]) end,
                          fun() -> erlang:system_profile(undefined, []) end)},
           {queued, With(fun() -> self() ! {inet_reply, C, ok} end, fun flush/0)}],
@@ -576,6 +619,41 @@ other_module_paths(Beam) ->
     Changed = {path(C), prim_inet:send(C, <<"abc">>)},
     close(Pair),
     {Before, Changed}.
+
+%% The calls save_calls keeps of a send.
+saved_calls() ->
+    {C, _} = Pair = pair([]),
+    process_flag(save_calls, 20),
+    ok = prim_inet:send(C, <<"abc">>),
+    {last_calls, Calls} = process_info(self(), last_calls),
+    process_flag(save_calls, 0),
+    close(Pair),
+    Calls.
+
+%% A user's erlang:port_command/3 notes its options in the process dictionary.
+own_erlang(Beam) ->
+    {C, S} = Pair = pair([]),
+    ok = prim_inet:send(C, <<"abc">>),
+    Before = get(port_command),
+    code:unstick_mod(erlang),
+    {module, erlang} = erlang:load_module(erlang, Beam),
+    R = prim_inet:send(C, <<"def">>),
+    After = get(port_command),
+    Got = gen_tcp:recv(S, 6, 5000),
+    close(Pair),
+    {Before, R, After, Got}.
+
+%% The calls a prim_inet with coverage counters counts.
+covered(Beam) ->
+    none = code:set_coverage_mode(function_counters),
+    {module, prim_inet} = erlang:load_module(prim_inet, Beam),
+    function_counters = code:set_coverage_mode(none),
+    {C, _} = Pair = pair([]),
+    ok = code:reset_coverage(prim_inet),
+    [ok = prim_inet:send(C, <<"abc">>) || _ <- lists:seq(1, 10)],
+    Counts = code:get_coverage(function, prim_inet),
+    close(Pair),
+    [Count || {{send, _}, _} = Count <- Counts].
 
 %% A process that only sends gives way: the switches 20000 sends make at the least.
 preempted() ->

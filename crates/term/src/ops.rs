@@ -5,9 +5,9 @@ use crate::bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 use crate::raw::estack::{ErtsEStack, read_size_word};
 use crate::raw::with_bignum_digits;
 use crate::raw::{
-    BinRef, Cons, Tuple, WStackDefault, WordStack, boxed_header, boxed_word, eq_array_words,
-    eq_map_arrays, fun_view, hashmap_iterator_init, hashmap_iterator_next, heap_children,
-    record_view,
+    BinRef, Cons, Tuple, WStackDefault, WordStack, boxed_header, boxed_word, boxed_words_at,
+    eq_array_words, eq_map_arrays, fun_view, hashmap_iterator_init, hashmap_iterator_next,
+    heap_children, record_view,
 };
 use crate::stack::{EStack, WStack};
 use crate::{
@@ -256,11 +256,86 @@ fn bits_cmp(a: BinRef<'_>, b: BinRef<'_>, eq_only: bool) -> isize {
     }
     sign3(a_size, b_size)
 }
-/// Bitstring equality: the sizes first, then the bits.
+/// Bitstring equality: the sizes first, then the bits. Heap bitstrings are compared by the words
+/// of their blocks, and short byte strings by loads that overlap at the end, both without a call.
 // Port of erts/emulator/beam/utils.c (eq: HEAP_BITS_SUBTAG / SUB_BITS_SUBTAG, `a_size == b_size`
 // before `erts_cmp_bits`) and erl_bits.h (erts_cmp_bits), OTP-29.1.1.
-fn bits_eq(a: BinRef<'_>, b: BinRef<'_>) -> bool {
-    a.bit_len() == b.bit_len() && crate::raw::erts_cmp_bits(a, b, a.bit_len()) == 0
+#[inline(always)]
+fn bits_eq(a: Term, a_header: u64, b: Term, b_header: u64) -> bool {
+    if a_header & 63 == HEAP_BITS && b_header & 63 == HEAP_BITS {
+        let size = boxed_word(a, 1);
+        if size != boxed_word(b, 1) {
+            return false;
+        }
+        if size.is_multiple_of(8) {
+            // Bytes after the end of the last word are not part of the value.
+            let words = usize::try_from(size.div_ceil(64)).unwrap();
+            let mut unlike = 0;
+            for i in 2..words + 2 {
+                if unlike != 0 {
+                    return false;
+                }
+                unlike = boxed_word(a, i) ^ boxed_word(b, i);
+            }
+            return unlike << (size.wrapping_neg() & 63) == 0;
+        }
+    }
+    bits_eq_window(a, a_header, b, b_header)
+}
+
+/// [`bits_eq`] for bitstrings at any place in any storage.
+#[inline(never)]
+fn bits_eq_window(a: Term, a_header: u64, b: Term, b_header: u64) -> bool {
+    let (a, b) = (
+        BinRef::from_header(a, a_header),
+        BinRef::from_header(b, b_header),
+    );
+    if a.bit_len() != b.bit_len() {
+        return false;
+    }
+    match (a.bytes(), b.bytes()) {
+        (Some(a), Some(b)) => bytes_eq(a, b),
+        _ => shifted_bits_eq(a, b),
+    }
+}
+
+/// The bits of two bitstrings of one size that are not both whole bytes at a byte boundary.
+fn shifted_bits_eq(a: BinRef<'_>, b: BinRef<'_>) -> bool {
+    let size = a.bit_len();
+    let ((a, a_offset), (b, b_offset)) = (a.byte_window(), b.byte_window());
+    // Up to 56 bits from bit `at` of the window, left justified.
+    let load = |bytes: &[u8], at: usize, bits: usize| {
+        let bytes = &bytes[at / 8..];
+        let word = bytes.first_chunk().map_or_else(
+            || {
+                let mut word = [0; 8];
+                word[..bytes.len()].copy_from_slice(bytes);
+                u64::from_be_bytes(word)
+            },
+            |word| u64::from_be_bytes(*word),
+        );
+        word << (at % 8) >> (64 - bits)
+    };
+    (0..size).step_by(56).all(|at| {
+        let bits = (size - at).min(56);
+        load(a, a_offset + at, bits) == load(b, b_offset + at, bits)
+    })
+}
+
+/// `sys_memcmp(a, b, len) == 0` for two strings of one length.
+#[inline(always)]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let load = |bytes: &[u8]| bytes.last_chunk().map(|word| u64::from_le_bytes(*word));
+    if a.len() > 64 {
+        a == b
+    } else if let (Some(last_a), Some(last_b)) = (load(a), load(b)) {
+        let (a, b) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
+        a.iter().zip(b).all(|(a, b)| a == b) && last_a == last_b
+    } else if let (Some(first_a), Some(first_b)) = (a.first_chunk::<4>(), b.first_chunk::<4>()) {
+        first_a == first_b && a.last_chunk::<4>() == b.last_chunk::<4>()
+    } else {
+        a.iter().zip(b).all(|(a, b)| a == b)
+    }
 }
 
 /// Whether `needle` occurs anywhere in the heap terms reachable from `root`.
@@ -1590,19 +1665,34 @@ fn eq_term_array<'d>(
     default_slot: &mut Option<&'d mut WStackDefault>,
 ) -> EqScan {
     debug_assert_eq!(left.len(), right.len());
-    let Some((offset, (&x, &y))) = left
-        .iter()
-        .zip(right)
-        .enumerate()
-        .find(|(_, (x, y))| x != y)
-    else {
-        return EqScan::Equal;
+    let mut pairs = left.iter().zip(right);
+    let (x, y) = loop {
+        let Some((&x, &y)) = pairs.next() else {
+            return EqScan::Equal;
+        };
+        if x == y {
+            continue;
+        }
+        let (x, y) = (Term(x), Term(y));
+        if both_immed(x, y) {
+            return EqScan::NotEqual;
+        }
+        // A bitstring, or a tuple with the same words, is settled here without a push.
+        let (Some(xh), Some(yh)) = (boxed_header(x), boxed_header(y)) else {
+            break (x, y);
+        };
+        if matches!(xh & 63, HEAP_BITS | SUB_BITS) {
+            if !matches!(yh & 63, HEAP_BITS | SUB_BITS) || !bits_eq(x, xh, y, yh) {
+                return EqScan::NotEqual;
+            }
+        } else if xh != yh
+            || xh & 63 != ARITY
+            || !(1..(xh >> 6) as usize + 1).all(|i| boxed_word(x, i) == boxed_word(y, i))
+        {
+            break (x, y);
+        }
     };
-    let (x, y) = (Term(x), Term(y));
-    if both_immed(x, y) {
-        return EqScan::NotEqual;
-    }
-    let next = offset + 1;
+    let next = left.len() - pairs.len();
     if next < left.len() {
         // A word-aligned address has TAG_PRIMARY_HEADER, so pop_next recognizes the array.
         eq_wstack(pending, default_slot).push3(
@@ -1626,8 +1716,8 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
     let mut pending: Option<WordStack<'_>> = None;
     let (mut a, mut b) = (a, b);
     loop {
-        // `tailrecur_ne:`
-        'ne: loop {
+        // `tailrecur_ne:` decides a pair of terms without parts, or gives their term arrays.
+        let mut arrays: (&[u64], &[u64]) = 'ne: loop {
             // Port of erts/emulator/beam/utils.c:1136-1484 (eq), OTP-29.1.1.
             match a.0 & 3 {
                 1 => {
@@ -1649,7 +1739,7 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
                             continue 'ne;
                         }
                         if at == bt {
-                            break 'ne;
+                            break 'ne (&[], &[]);
                         }
                         a = at;
                         b = bt;
@@ -1673,25 +1763,9 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
                             }
                             let len = (hdr >> 6) as usize;
                             if len == 0 {
-                                break 'ne;
+                                break 'ne (&[], &[]);
                             }
-                            let header = Header::from_bits(hdr);
-                            let left = Tuple::from_header(a, header);
-                            let right = Tuple::from_header(b, header);
-                            match eq_term_array(
-                                left.words(),
-                                right.words(),
-                                &mut pending,
-                                &mut default_slot,
-                            ) {
-                                EqScan::Equal => break 'ne,
-                                EqScan::NotEqual => return false,
-                                EqScan::Next(x, y) => {
-                                    a = x;
-                                    b = y;
-                                    continue 'ne;
-                                }
-                            }
+                            break 'ne (boxed_words_at(a, 1, len), boxed_words_at(b, 1, len));
                         }
                         REF => {
                             // Port of erts/emulator/beam/utils.c:1356-1403 (REF_SUBTAG), OTP-29.1.1.
@@ -1768,9 +1842,7 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
                             let Some(bh) = boxed_header(b) else {
                                 return false;
                             };
-                            if !matches!(bh & 63, HEAP_BITS | SUB_BITS)
-                                || !bits_eq(BinRef::from_header(a, hdr), BinRef::from_header(b, bh))
-                            {
+                            if !matches!(bh & 63, HEAP_BITS | SUB_BITS) || !bits_eq(a, hdr, b, bh) {
                                 return false;
                             }
                         }
@@ -1783,15 +1855,7 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
                             else {
                                 return false;
                             };
-                            match eq_term_array(left, right, &mut pending, &mut default_slot) {
-                                EqScan::Equal => break 'ne,
-                                EqScan::NotEqual => return false,
-                                EqScan::Next(x, y) => {
-                                    a = x;
-                                    b = y;
-                                    continue 'ne;
-                                }
-                            }
+                            break 'ne (left, right);
                         }
                         RECORD => {
                             if boxed_header(b) != Some(hdr) {
@@ -1802,15 +1866,7 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
                             let arity = Header::from_bits(hdr).arityval();
                             let left = crate::raw::boxed_words_at(a, 1, arity);
                             let right = crate::raw::boxed_words_at(b, 1, arity);
-                            match eq_term_array(left, right, &mut pending, &mut default_slot) {
-                                EqScan::Equal => break 'ne,
-                                EqScan::NotEqual => return false,
-                                EqScan::Next(x, y) => {
-                                    a = x;
-                                    b = y;
-                                    continue 'ne;
-                                }
-                            }
+                            break 'ne (left, right);
                         }
                         FUN => {
                             let Some(bh) = boxed_header(b) else {
@@ -1872,36 +1928,33 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
                 // pids and ports of this node are canonical words.
                 _ => return false,
             }
-            break 'ne;
-        }
-        // `pop_next:`
+            break 'ne (&[], &[]);
+        };
+        // `term_array:` and `pop_next:`
         loop {
-            let Some(stack) = pending.as_mut() else {
-                return true;
-            };
-            let Some(word) = stack.pop() else {
-                return true;
-            };
-            if word & 3 == 0 {
-                let right = stack.pop_word();
-                let count = usize::try_from(stack.pop_word()).unwrap();
-                let (left, right) = eq_array_words(word, right, count);
-                match eq_term_array(left, right, &mut pending, &mut default_slot) {
-                    EqScan::Equal => continue,
-                    EqScan::NotEqual => return false,
-                    EqScan::Next(x, y) => {
-                        a = x;
-                        b = y;
-                        break;
-                    }
+            match eq_term_array(arrays.0, arrays.1, &mut pending, &mut default_slot) {
+                EqScan::Equal => {}
+                EqScan::NotEqual => return false,
+                EqScan::Next(x, y) => {
+                    a = x;
+                    b = y;
+                    break;
                 }
+            }
+            let Some(word) = pending.as_mut().and_then(WordStack::pop) else {
+                return true;
+            };
+            let right = eq_wstack(&mut pending, &mut default_slot).pop_word();
+            if word & 3 == 0 {
+                let count = eq_wstack(&mut pending, &mut default_slot).pop_word();
+                arrays = eq_array_words(word, right, usize::try_from(count).unwrap());
             } else {
                 a = Term(word);
-                b = Term(stack.pop_word());
-                if a == b {
-                    continue;
+                b = Term(right);
+                if a != b {
+                    break;
                 }
-                break;
+                arrays = (&[], &[]);
             }
         }
     }

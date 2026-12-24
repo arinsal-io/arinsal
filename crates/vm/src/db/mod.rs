@@ -113,6 +113,7 @@ use arinsal_drv as _;
 use catree::CATree;
 #[cfg(test)]
 use dbterm::TreePrefix;
+use dbterm::raw_lockless::HashWriter;
 pub(in crate::db) use dbterm::{
     DbTerm, DbUpdateTerm, HashDbTerm, HashPrefix, Prefix, StoredTerm, TreeDbTerm,
 };
@@ -134,7 +135,7 @@ use arinsal_term::{
 use raw::update_counter_record;
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use hash::{HashStorage, ets_hash};
 
@@ -1475,9 +1476,11 @@ impl TableWriteGuard<'_> {
     // Port of erts/emulator/beam/erl_db.c (ets_setopts_2), OTP-29.1.1.
     pub(crate) fn set_protection(&mut self, protection: Protection) {
         let common = self.common();
+        common.open_private_lookups();
         common
             .status
             .set((common.status.get() & !DB_PROTECTION) | protection.status_bits());
+        common.access_changed();
     }
 
     /// `tb->common.heir = heir`.
@@ -1508,7 +1511,7 @@ impl TableReadGuard<'_> {
     pub(crate) fn db_unfix_table_hash(&self) -> isize {
         hash::HashTableWrite::FineLocked(
             self.hash(),
-            &self.common().counters,
+            HashWriter::new(self.common()),
             self.hash_resize_state(),
         )
         .unfix(|| self.is_fixed())
@@ -1525,7 +1528,7 @@ impl TableWriteGuard<'_> {
     // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
     pub(crate) fn db_unfix_table_hash(&mut self) -> isize {
         let common = self.common();
-        let counters = &common.counters;
+        let counters = HashWriter::new(common);
         let fixed = &common.fix_count;
         self.hash_mut()
             .unfix(counters, || fixed.load(AtomicOrdering::Acquire) != 0)
@@ -2051,7 +2054,7 @@ pub struct DbTableCommon {
     pub(crate) is_thread_safe: Cell<bool>,
     /// `DbTable.common.type`: the immutable copy of the status at creation.
     r#type: u32,
-    owner: Cell<Term>,
+    owner: OwnerWord,
     heir: Cell<Term>,
     heir_data: Cell<dbterm::HeirData>,
     heir_started_interval: Cell<u64>,
@@ -2065,10 +2068,70 @@ pub struct DbTableCommon {
     pub(in crate::db) counters: flxctr::FlxCtr,
     /// The fixing process tree and its first-fix time, protected by `fixlock`.
     fixation: UnsafeCell<FixationState>,
-    status: Cell<u32>,
+    status: StatusWord,
     keypos: i32,
     compress: bool,
+    /// Who can look up rows without the table lock (docs/runtime/ets-lock-free-reads.md): the
+    /// scheduler of this number, or one of the `LOOKUPS_*` values.
+    lookups: AtomicU16,
+    /// Changes of the protection and the name so far.
+    access_changes: AtomicU32,
     continuation_ctx: raw::InsertListContinuation,
+}
+
+/// Every scheduler can look up without the table lock.
+const LOOKUPS_ALL: u16 = 0;
+/// Lookups of this table always take the table lock. This and the greater values are no
+/// scheduler number, and no lookup runs beside a write.
+const LOOKUPS_LOCKED: u16 = u16::MAX - 2;
+/// A table that has been private since its creation: only its owner looks up, and only its owner
+/// writes, so a write never runs beside a lookup.
+const LOOKUPS_OWNER: u16 = u16::MAX - 1;
+/// No lookup without the table lock has been made yet.
+const LOOKUPS_NONE: u16 = u16::MAX;
+
+/// `tb->common.status`: written under the table write lock, read without it by lookups.
+struct StatusWord(AtomicU32);
+
+impl StatusWord {
+    const fn new(status: u32) -> Self {
+        Self(AtomicU32::new(status))
+    }
+
+    /// The status, under the table lock.
+    #[inline(always)]
+    fn get(&self) -> u32 {
+        self.0.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The status without the table lock.
+    #[inline(always)]
+    fn acquire(&self) -> u32 {
+        self.0.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline(always)]
+    fn set(&self, status: u32) {
+        self.0.store(status, AtomicOrdering::Release);
+    }
+}
+
+/// `tb->common.owner`: written under the table write lock, compared without it by the owner.
+struct OwnerWord(AtomicU64);
+
+impl OwnerWord {
+    fn new(owner: Term) -> Self {
+        Self(AtomicU64::new(owner.tagged_word()))
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Term {
+        raw::load_owner(&self.0)
+    }
+
+    fn set(&self, owner: Term) {
+        self.0.store(owner.tagged_word(), AtomicOrdering::Release);
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_util.h (DbTableCommon.refc, DbTable.release), OTP-29.1.1.
@@ -2090,6 +2153,52 @@ impl DbTableCommon {
     /// `tb->common.the_name`.
     pub fn the_name(&self) -> Atom {
         raw::load_name(&self.the_name)
+    }
+
+    /// Whether the table holds several objects per key.
+    #[inline(always)]
+    pub(in crate::db) fn is_bag(&self) -> bool {
+        self.r#type & (DB_BAG | DB_DUPLICATE_BAG) != 0
+    }
+
+    /// Whether a lookup without the table lock can run beside the caller, a writer that holds
+    /// the lock.
+    #[inline(always)]
+    pub(in crate::db) fn lookups_run_beside(&self) -> bool {
+        let lookups = self.lookups.load(AtomicOrdering::Relaxed);
+        lookups < LOOKUPS_LOCKED
+            && (lookups == LOOKUPS_ALL || usize::from(lookups) != crate::erts_get_scheduler_id())
+    }
+
+    /// Other processes use a private table from now on, under the table lock: its protection
+    /// changes, or a super user got access. A later `private` cannot stop a lookup that has
+    /// already begun, so this is for good.
+    pub(crate) fn open_private_lookups(&self) {
+        if self.lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_OWNER {
+            self.lookups.store(LOOKUPS_ALL, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The protection or the name was changed under the write lock. What is written to the table
+    /// from now on is not returned by a lookup that checked the old ones.
+    fn access_changed(&self) {
+        let changes = self.access_changes.load(AtomicOrdering::Relaxed);
+        self.access_changes
+            .store(changes.wrapping_add(1), AtomicOrdering::Release);
+    }
+
+    /// Send lookups to the table lock until the returned status is stored back. A change of
+    /// several objects that is atomic to other processes runs like this; the caller holds the
+    /// write lock.
+    pub(crate) fn hide_from_lookups(&self) -> u32 {
+        let status = self.status.get();
+        self.status.set(status & !DB_PROTECTION);
+        status
+    }
+
+    /// End [`Self::hide_from_lookups`].
+    pub(crate) fn show_to_lookups(&self, status: u32) {
+        self.status.set(status);
     }
 
     /// `tb->common.status |= bit` or `&= ~bit`, under the table write lock.
@@ -2174,6 +2283,90 @@ impl DbTable {
         }
     }
 
+    /// `lookup` made without the table lock, if the process `pid` can do that: the checks of
+    /// `db_get_table_aux` hold, and still held when `lookup` returned.
+    // Port of erts/emulator/beam/erl_db.c (db_get_table_aux: the access and name checks),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn lockless<R>(
+        &self,
+        pid: Term,
+        name: Option<Atom>,
+        lookup: impl FnOnce(&Self) -> Option<R>,
+    ) -> Option<R> {
+        let common = self.common();
+        if common.lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_LOCKED {
+            return None;
+        }
+        let changes = common.access_changes.load(AtomicOrdering::Acquire);
+        if !self.permits_lockless(pid) || name.is_some_and(|name| self.name() != name) {
+            return None;
+        }
+        let result = lookup(self)?;
+        std::sync::atomic::fence(AtomicOrdering::Acquire);
+        (common.access_changes.load(AtomicOrdering::Relaxed) == changes).then_some(result)
+    }
+
+    /// The access check of [`Self::lockless`], and whether this scheduler can look up.
+    #[inline(always)]
+    fn permits_lockless(&self, pid: Term) -> bool {
+        let common = self.common();
+        let status = common.status.acquire();
+        let lookups = common.lookups.load(AtomicOrdering::Relaxed);
+        if lookups != LOOKUPS_ALL
+            && lookups != LOOKUPS_OWNER
+            && usize::from(lookups) != crate::erts_get_scheduler_id()
+        {
+            if status & (DB_PUBLIC | DB_PROTECTED) != 0 {
+                self.share_lookups();
+            }
+            return false;
+        }
+        status & (DB_PUBLIC | DB_PROTECTED) != 0
+            || status & DB_PRIVATE != 0 && common.owner.get() == pid
+    }
+
+    /// The first lookup from this scheduler: one scheduler looks up without the lock, then all.
+    /// The write lock waits for the writers that still assume that no lookup runs beside them.
+    #[cold]
+    #[inline(never)]
+    fn share_lookups(&self) {
+        let table = self.write();
+        let lookups = &self.common().lookups;
+        lookups.store(
+            if lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_NONE {
+                crate::erts_get_scheduler_id() as u16
+            } else {
+                LOOKUPS_ALL
+            },
+            AtomicOrdering::Relaxed,
+        );
+        table.unlock();
+    }
+
+    /// `db_get` of a hash table without a lock; `None` sends the caller to the locked lookup.
+    #[inline(always)]
+    pub(crate) fn lookup_lockless(&self, key: Term, ret: ProcessHeapHandle<'_>) -> Option<Term> {
+        hash::db_get_hash_lockless(self, key, ret)
+    }
+
+    /// `db_get_element` of a hash table without a lock.
+    #[inline(always)]
+    pub(crate) fn lookup_element_lockless(
+        &self,
+        key: Term,
+        ndex: usize,
+        ret: &mut ProcessHeapHandle<'_>,
+    ) -> Option<Result<Term, EtsError>> {
+        hash::db_get_element_hash_lockless(self, key, ndex, ret)
+    }
+
+    /// `db_member` of a hash table without a lock.
+    #[inline(always)]
+    pub(crate) fn member_lockless(&self, key: Term) -> Option<bool> {
+        hash::db_member_hash_lockless(self, key)
+    }
+
     /// The immutable key position used by `ets_insert_2_list` before taking the table lock.
     pub fn keypos(&self) -> usize {
         self.common().keypos as usize
@@ -2224,6 +2417,7 @@ impl DbTable {
         self.common()
             .the_name
             .store(Term::atom(new_name).tagged_word(), AtomicOrdering::Relaxed);
+        self.common().access_changed();
         Ok(Some(named))
     }
 
@@ -2250,7 +2444,7 @@ impl DbTable {
             fixlock: raw::db_init_fixlock(),
             is_thread_safe: Cell::new(status & DB_FINE_LOCKED == 0),
             r#type: status,
-            owner: Cell::new(creation.owner),
+            owner: OwnerWord::new(creation.owner),
             heir: Cell::new(Term::atom(arinsal_term::atoms::NONE)),
             heir_data: Cell::new(heir_data),
             heir_started_interval: Cell::new(0),
@@ -2271,9 +2465,19 @@ impl DbTable {
                 },
                 fixing_procs: raw::FixingProcs::new(),
             }),
-            status: Cell::new(status),
+            status: StatusWord::new(status),
             keypos: creation.keypos as i32,
             compress: creation.compressed,
+            lookups: AtomicU16::new(
+                if creation.compressed || status & (DB_ORDERED_SET | DB_CA_ORDERED_SET) != 0 {
+                    LOOKUPS_LOCKED
+                } else if status & DB_PRIVATE != 0 {
+                    LOOKUPS_OWNER
+                } else {
+                    LOOKUPS_NONE
+                },
+            ),
+            access_changes: AtomicU32::new(0),
             continuation_ctx: raw::InsertListContinuation::new(),
         };
         // Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.

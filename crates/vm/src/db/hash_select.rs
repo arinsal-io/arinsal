@@ -162,7 +162,7 @@ impl TableWriteGuard<'_> {
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let tb = self.db_table();
         let fixed = &self.common().fix_count;
-        let counters = &self.common().counters;
+        let counters = HashWriter::new(self.db_table().common());
         let storage = self.hash_mut();
         TableReadGuard::db_select_hash_modify(
             HashTableWrite::Exclusive(storage, counters),
@@ -192,7 +192,7 @@ impl crate::db::TableReadGuard<'_> {
         Self::db_select_hash_modify(
             HashTableWrite::FineLocked(
                 self.hash(),
-                &self.common().counters,
+                HashWriter::new(self.common()),
                 self.hash_resize_state(),
             ),
             (
