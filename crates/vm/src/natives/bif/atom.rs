@@ -3,8 +3,8 @@
 //! Port of erts/emulator/beam/bif.c (atom_to_list_1, list_to_atom_1, list_to_existing_atom_1),
 //! OTP-29.1.1.
 
-use super::bif_badarg;
-use super::bif_system_limit;
+use super::bif_h::bif_badarg;
+use super::bif_h::bif_system_limit;
 use crate::bif_table::bif_args;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::AtomEncoding;

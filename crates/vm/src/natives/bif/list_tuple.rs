@@ -6,7 +6,7 @@
 //! tuple_to_list_1, list_to_tuple_1, make_tuple_2, make_tuple_3, append_element_2,
 //! delete_element_2, insert_element_3), OTP-29.1.1.
 
-use super::bif_badarg;
+use super::bif_h::bif_badarg;
 use super::raw;
 use crate::bif_table::bif_args;
 use arinsal_beamasm::ProcessHeader;

@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/bif.c (phash_2, erts_internal_cmp_term_2), OTP-29.1.1.
 
-use super::bif_badarg;
+use super::bif_h::bif_badarg;
 use crate::bif_table::bif_args;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsCodePtr;

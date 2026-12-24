@@ -4,7 +4,7 @@
 //! float_to_binary_1, float_to_binary_2, list_to_float_1, string_list_to_float_1,
 //! binary_to_float_1), OTP-29.1.1.
 
-use super::bif_badarg;
+use super::bif_h::bif_badarg;
 use crate::bif_table::bif_args;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsCodePtr;

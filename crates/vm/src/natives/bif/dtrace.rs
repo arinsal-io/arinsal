@@ -4,7 +4,7 @@
 //! dt_prepend_vm_tag_data_1, dt_append_vm_tag_data_1, dt_spread_tag_1, dt_restore_tag_1),
 //! OTP-29.1.1.
 
-use super::bif_badarg;
+use super::bif_h::bif_badarg;
 use crate::bif_table::bif_args;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsCodePtr;

@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/bif.c (make_fun_3, is_builtin_3, function_exported_3), OTP-29.1.1.
 
-use super::bif_badarg;
+use super::bif_h::bif_badarg;
 use crate::bif_table::bif_args;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsCodePtr;
