@@ -2,7 +2,7 @@
 //! queue with selective-receive save positions.
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c and erl_message.h, OTP-29.1.1.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::proc_ref::raw::MsgqLock;
 use crate::process_lock::ERTS_PROC_LOCK_MSGQ;
@@ -127,6 +127,10 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1453-1513 (erts_proc_sig_fetch__),
     // OTP-29.1.1.
     fn lost_buffer_race(p_state: &ErtsPsState, buffers: &SignalBuffers) -> SigNotify {
+        // The clear comes before the look at the slots, see `try_enqueue_buffer`. In erts the
+        // acquire of the clear is enough, since the receiver keeps MSGQ until it waits and the
+        // enqueuer looks for a waiting receiver after that.
+        fence(Ordering::SeqCst);
         // `erts_atomic64_read_acqb(&buffers->nonempty_slots)`.
         if buffers.nonempty_slots().load(Ordering::Acquire) == 0 {
             return SigNotify::default();
@@ -315,14 +319,19 @@ impl Process {
                     }
                     break;
                 }
+                // The slot is marked before the look at the state word: a receiver that clears
+                // a bit found here sees the slot in `lost_buffer_race`
+                // (tools/litmus/buffered_signal).
+                fence(Ordering::SeqCst);
                 let state = p_state.read_nob();
                 let set = buffer.queue.enqueue_signals(run);
                 let state = Self::set_enqueued_flags(p_state, state, set);
                 buffer.enqueues += 1;
                 // proc_sig_queue_unlock_buffer.
                 drop(buffer);
-                // The receiver may still hold MSGQ while it prepares to sleep after an empty
-                // fetch. Wait for it to release MSGQ so it cannot overwrite the notification.
+                // The receiver may still hold MSGQ while it hibernates after an empty fetch
+                // (`hibernate_mq_empty_after_fetch`). Wait for it to release MSGQ so it cannot
+                // overwrite the notification.
                 if nonempty_slots_before == 0 {
                     crate::process_lock::flags::erts_proc_lock_wait_until_released(
                         self.native_abi(),

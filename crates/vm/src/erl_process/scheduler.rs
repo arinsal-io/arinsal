@@ -759,12 +759,85 @@ pub fn erts_aux_thread_poke() {
     }
 }
 
-/// `erts_schedule(esdp, p, calls)` of a normal scheduler, one function as in erts: the
-/// schedule-out of `p` (the process that ran last, its main lock held, `calls` its reductions;
-/// `sched_out_proc:`), then `check_activities_to_run` (CPU binding, aux work, timers, balance,
-/// ports, the dequeue, the schedule-in). Every path without a process to run, and a schedule-in
-/// that ended in `goto sched_out_proc`, continues the loop; it returns the process selected
-/// with its main lock held.
+/// The timers, the balance of the run queues and the processes to take over from another one.
+/// Entered and left with `rq` locked; returns whether there may be more to take over.
+// Port of erts/emulator/beam/erl_process.c:9803-9822 (erts_schedule: check_activities_to_run),
+// OTP-29.1.1.
+fn check_timers_and_balance(esdp: &ErtsSchedulerData, rq: &mut run_queue::RqHold<'_>) -> bool {
+    // Beyond erts: before the timers are looked at and progress is reported.
+    esdp.unread_deadlines.settle(esdp);
+    // Port of erts/emulator/beam/erl_process.c:9803 (check_time_reds) and erl_time_sup.c
+    // (erts_get_monotonic_time resets check_time_reds), OTP-29.1.1: a busy scheduler reads the
+    // clock once per ERTS_CHECK_TIME_REDS reductions. erts_bump_timers runs with the run queue
+    // unlocked, and only once a timer is due.
+    poll_timers_with(esdp, false, &mut || rq.unlock());
+    rq.lock();
+    let own_rq = esdp.runq();
+    if own_rq.check_balance_reds.load(Ordering::Relaxed) <= 0 {
+        // It unlocks rq only when it does the check.
+        balance::check_balance(rq);
+    }
+    let path = balance::migration_path_managed(own_rq.ix);
+    if path.flags & balance::IMMIGRATE_QMASK == 0 {
+        return false;
+    }
+    immigrate(rq, path);
+    // One process of a priority at each pass, as long as the path stands.
+    true
+}
+
+/// Thread progress and auxiliary work. Leader work can block for thread progress; it and the
+/// auxiliary work share one interval with `rq` unlocked, and the flags of the latter are read
+/// before either runs. Returns whether auxiliary work is left that can continue at once.
+// Port of erts/emulator/beam/erl_process.c:9857-9866 (erts_schedule), OTP-29.1.1.
+fn report_progress_and_do_aux_work(
+    esdp: &ErtsSchedulerData,
+    rq: &mut run_queue::RqHold<'_>,
+) -> bool {
+    // Before the auxiliary work, which runs an operation that has its progress.
+    esdp.duties.see_progress(thr_progress::has_reached_value);
+    let managed_thread = &esdp.thr_progress_data;
+    let leader_update = thr_progress::erts_thr_progress_update(managed_thread);
+    let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
+    let aux_work_due = esdp.aux_work_is_due(aux_work);
+    if !leader_update && !aux_work_due {
+        return false;
+    }
+    rq.unlock();
+    if leader_update {
+        thr_progress::erts_thr_progress_leader_update(managed_thread);
+    }
+    let unfinished = aux_work_due && esdp.handle_due_aux_work(aux_work);
+    rq.lock();
+    unfinished
+}
+
+/// Poll for I/O, without waiting for any, and look at the timers, with `rq` unlocked meanwhile.
+// Port of erts/emulator/beam/erl_process.c:9953-9968 (erts_schedule: `sys_schedule`),
+// OTP-29.1.1.
+#[cold]
+fn sys_schedule(esdp: &ErtsSchedulerData, rq: &mut run_queue::RqHold<'_>) {
+    // ERTS_MSACC_PUSH_STATE_CACHED_M() before the unlock, then
+    // ERTS_MSACC_SET_STATE_CACHED_M(ERTS_MSACC_STATE_CHECK_IO) and ERTS_MSACC_POP_STATE_M()
+    // around erts_check_io.
+    let msacc = crate::msacc::erts_msacc_push_state();
+    rq.unlock();
+    crate::msacc::erts_msacc_set_state(MsaccState::CheckIo);
+    erts_check_io(
+        esdp.ssi.poll_thread().expect("scheduler poll thread"),
+        ERTS_POLL_NO_TIMEOUT,
+        false,
+    );
+    drop(msacc);
+    poll_timers(esdp, true);
+    rq.lock();
+}
+
+/// `erts_schedule(esdp, p, calls)`: the schedule-out of `p` (the process that ran last, its main
+/// lock held, `calls` its reductions; `sched_out_proc:`), then `check_activities_to_run` (timers,
+/// balance, CPU binding, aux work, ports, the dequeue, the schedule-in). Every path without a
+/// process to run, and a schedule-in that ended in `goto sched_out_proc`, continues the loop; it
+/// returns the process selected with its main lock held.
 // Port of erts/emulator/beam/erl_process.c:9607-10450 (erts_schedule, with the label
 // `check_activities_to_run` as the loop head and :9853-9866 continue_check_activities_to_run:
 // ERTS_RUNQ_FLG_CHK_CPU_BIND -> erts_sched_check_cpu_bind), OTP-29.1.1.
@@ -782,8 +855,6 @@ fn erts_schedule(
     // erl_process.c:9640 (`rq = erts_get_runq_current(esdp)`): this scheduler's run queue,
     // its counters and flags, found once.
     let own_rq = esdp.runq();
-    let id = own_rq.ix;
-    let managed_thread = &esdp.thr_progress_data;
     // erl_process.c:9612 (`int fcalls = 0`): the function_calls total the schedule-out reads,
     // checked by every pass of this call.
     let mut fcalls = 0;
@@ -819,26 +890,7 @@ fn erts_schedule(
             fcalls = charge_function_calls(esdp);
         }
         if duties && is_normal_sched {
-            // Beyond erts: before the timers are looked at and progress is reported.
-            esdp.unread_deadlines.settle(esdp);
-            // Port of erts/emulator/beam/erl_process.c:9803 (check_time_reds) and
-            // erl_time_sup.c (erts_get_monotonic_time resets check_time_reds), OTP-29.1.1: a
-            // busy scheduler reads the clock once per ERTS_CHECK_TIME_REDS reductions.
-            // erts_bump_timers runs with the run queue unlocked, and only once a timer is due.
-            poll_timers_with(esdp, false, &mut || rq.unlock());
-            rq.lock();
-            // Port of erts/emulator/beam/erl_process.c:9812-9822 (check_activities_to_run:
-            // check_balance and immigrate), OTP-29.1.1.
-            if own_rq.check_balance_reds.load(Ordering::Relaxed) <= 0 {
-                // Entered and left with rq locked; it unlocks rq only when it does the check.
-                balance::check_balance(&mut rq);
-            }
-            let path = balance::migration_path_managed(id);
-            if path.flags & balance::IMMIGRATE_QMASK != 0 {
-                immigrate(&mut rq, path);
-                // One process of a priority at each pass, as long as the path stands.
-                unfinished = true;
-            }
+            unfinished = check_timers_and_balance(esdp, &mut rq);
         }
         // erl_process.c:9833 (`continue_check_activities_to_run:`): the label the sys-schedule,
         // steal and suspend paths return to, past the timers and the balance check.
@@ -869,32 +921,15 @@ fn erts_schedule(
                         suspend_scheduler(esdp, &mut rq);
                         flags = own_rq.set_executing(true);
                         esdp.duties.set_due();
+                        // This pass looked at the timers before the suspension.
+                        unfinished = true;
                     }
                     if flags & balance::FLG_CHK_CPU_BIND != 0 {
                         erts_sched_chk_cpu_bind_flag(esdp, &mut rq);
                     }
                 }
                 if duties {
-                    // Port of erts/emulator/beam/erl_process.c:9857-9866 (erts_schedule),
-                    // OTP-29.1.1. Leader work can block for thread progress. It and auxiliary
-                    // work share one unlocked interval, with the auxiliary flags read before
-                    // either runs.
-                    // Asked before the auxiliary work, which runs an operation that has its
-                    // progress.
-                    unfinished |= esdp.duties.awaits_progress(thr_progress::has_reached_value);
-                    let leader_update = thr_progress::erts_thr_progress_update(managed_thread);
-                    let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
-                    let aux_work_due = esdp.aux_work_is_due(aux_work);
-                    if leader_update || aux_work_due {
-                        rq.unlock();
-                        if leader_update {
-                            thr_progress::erts_thr_progress_leader_update(managed_thread);
-                        }
-                        if aux_work_due {
-                            unfinished |= esdp.handle_due_aux_work(aux_work);
-                        }
-                        rq.lock();
-                    }
+                    unfinished |= report_progress_and_do_aux_work(esdp, &mut rq);
                     if !unfinished {
                         esdp.duties.done(esdp.reductions.load(Ordering::Relaxed));
                     }
@@ -979,23 +1014,7 @@ fn erts_schedule(
                     // (2 * context_reds) && prepare_for_sys_schedule(esdp)`), OTP-29.1.1.
                     if is_normal_sched && fcalls > 2 * context_reds() && prepare_for_sys_schedule()
                     {
-                        // Port of erts/emulator/beam/erl_process.c:9953-9971 (erts_runq_unlock around
-                        // erts_check_io and the timer bump, `fcalls = 0`, clear_sys_scheduling, then
-                        // `goto continue_check_activities_to_run`), OTP-29.1.1.
-                        // ERTS_MSACC_PUSH_STATE_CACHED_M() before the unlock, then
-                        // ERTS_MSACC_SET_STATE_CACHED_M(ERTS_MSACC_STATE_CHECK_IO) and
-                        // ERTS_MSACC_POP_STATE_M() around erts_check_io.
-                        let msacc = crate::msacc::erts_msacc_push_state();
-                        rq.unlock();
-                        crate::msacc::erts_msacc_set_state(MsaccState::CheckIo);
-                        erts_check_io(
-                            esdp.ssi.poll_thread().expect("scheduler poll thread"),
-                            ERTS_POLL_NO_TIMEOUT,
-                            false,
-                        );
-                        drop(msacc);
-                        poll_timers(esdp, true);
-                        rq.lock();
+                        sys_schedule(esdp, &mut rq);
                         fcalls = 0;
                         clear_sys_scheduling();
                         continue 'continue_check_activities_to_run;

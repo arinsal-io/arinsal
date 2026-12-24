@@ -20,10 +20,10 @@
 //! `schedule_process` sets `ACTIVE`; `change_proc_schedule_state` makes a run-queue entry
 //! only when the new state is `ACTIVE` and neither `SUSPENDED`, running nor `IN_RUNQ`, so
 //! exactly one setter enqueues. A process that finds no message in `receive` clears `ACTIVE`
-//! (`beam_jit_wait_locked`) unless an in-queue bit is set in the same word; a sender whose bit comes
-//! later sets `ACTIVE` again. At schedule-out `erts_schedule` clears `RUNNING` and enqueues the process again
-//! when `ACTIVE`/`ACTIVE_SYS` is still set, so a signal that arrived while it ran is not lost.
-//! The scheduler accounts for reductions.
+//! (`beam_jit_wait_locked`) unless an in-queue bit is set in the same word; a sender whose bit
+//! comes later sets `ACTIVE` again. At schedule-out `erts_schedule` clears `RUNNING` and enqueues
+//! the process again when `ACTIVE`/`ACTIVE_SYS` is still set, so a signal that arrived while it
+//! ran is not lost. The scheduler accounts for reductions.
 //!
 //! Scheduling-statistics port: `erts/emulator/beam/erl_process.c`
 //! (`erts_sched_stat`, `schedule`, and `erts_sched_stat_modify`), OTP-29.1.1.

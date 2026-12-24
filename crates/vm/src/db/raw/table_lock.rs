@@ -202,8 +202,10 @@ impl<'a> TableWriteGuard<'a> {
             self.db_table().is_hash_table(),
             "db_hash method on a hash table"
         );
-        // SAFETY: the write lock or the table's lifecycle gives this guard exclusive access.
-        // `&mut self` excludes every shared view of this guard while the result lives.
+        // SAFETY: the write lock or the table's lifecycle excludes every other guard, and
+        // `&mut self` every shared view of this one while the result lives. A lookup without a
+        // lock still loads atomics of the hash member (`hash_shared`): it is not `Unpin`, so
+        // `&mut` to it does not claim that nobody else does.
         unsafe { &mut *self.table.table.hash_ptr() }
     }
 
@@ -214,7 +216,7 @@ impl<'a> TableWriteGuard<'a> {
             self.db_table().is_tree_table(),
             "db_tree method on a tree table"
         );
-        // SAFETY: as `hash_mut`.
+        // SAFETY: as `hash_mut`; every user of a tree holds a guard.
         unsafe { &mut *self.table.table.tree_ptr() }
     }
 
@@ -225,7 +227,7 @@ impl<'a> TableWriteGuard<'a> {
             self.db_table().is_catree_table(),
             "db_catree method on a CA tree table"
         );
-        // SAFETY: as `hash_mut`.
+        // SAFETY: as `tree_mut`.
         unsafe { &mut *self.table.table.catree_ptr() }
     }
 

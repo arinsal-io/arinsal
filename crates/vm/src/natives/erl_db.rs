@@ -322,6 +322,115 @@ fn db_switch_cret_exp(
     }
 }
 
+/// What [`ets_insert_2_list_check`] found.
+enum ListCheck {
+    Valid,
+    /// The slice is used up; the check goes on at the cursor.
+    Yield,
+    /// The cursor is at an object the table cannot hold, or at an improper tail.
+    Invalid,
+}
+
+/// Check the objects from `cursor` on and count them in `checked`. The cursor is part of the state
+/// a trap saves, so the check never starts again at the head of the list.
+// Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_check), OTP-29.1.1.
+fn ets_insert_2_list_check(
+    keypos: usize,
+    cursor: &mut Term,
+    checked: &mut usize,
+    loops: &mut isize,
+) -> ListCheck {
+    while let Some((object, tail)) = ets::list_next(*cursor) {
+        // YCF consumes the automatic loop reduction before entering its body and yields
+        // at that point when the counter reaches zero.
+        *loops -= 1;
+        if *loops <= 0 {
+            return ListCheck::Yield;
+        }
+        if DbTable::check_object(keypos, object).is_err() {
+            return ListCheck::Invalid;
+        }
+        *cursor = tail;
+        *checked += 1;
+    }
+    match *cursor == Term::NIL {
+        true => ListCheck::Valid,
+        false => ListCheck::Invalid,
+    }
+}
+
+/// Whether the table holds the key of one of `objects`.
+// Port of erts/emulator/beam/erl_db.c (ets_insert_new_2_list_has_member), OTP-29.1.1.
+fn ets_insert_new_2_list_has_member(
+    table: &crate::db::TableWriteGuard<'_>,
+    objects: Term,
+    loops: &mut isize,
+) -> Result<bool, EtsError> {
+    let mut cursor = objects;
+    while let Some((object, tail)) = ets::list_next(cursor) {
+        *loops -= 1;
+        if table.member_object(object)? {
+            return Ok(true);
+        }
+        cursor = tail;
+    }
+    Ok(false)
+}
+
+/// Insert straight from the heap, so an object whose key is in the table overwrites the stored one
+/// in place. Lookups see none or all of the objects.
+// Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_from_p_heap), OTP-29.1.1.
+fn ets_insert_2_list_from_p_heap(
+    tb: &mut ets::TableGuard<'_>,
+    objects: Term,
+    loops: &mut isize,
+) -> Result<(), EtsError> {
+    let status = tb.common().hide_from_lookups();
+    let mut cursor = objects;
+    let mut inserted = Ok(true);
+    while let Some((object, tail)) = ets::list_next(cursor)
+        && inserted.is_ok()
+    {
+        // One iteration, then `YCF_CONSUME_REDS(consumed_reds)`: 1, plus one per object
+        // a bag's key chain walk passes.
+        *loops -= 1;
+        let mut consumed_reds = 1;
+        inserted = (tb.common().meth.db_put)(tb, object, false, &mut consumed_reds);
+        *loops -= consumed_reds;
+        cursor = tail;
+    }
+    tb.common().show_to_lookups(status);
+    inserted.map(drop)
+}
+
+/// Help with an insert that is installed in the table, as every other user of the table does.
+/// Returns its result once it is complete, else `None`.
+// Port of erts/emulator/beam/erl_db.c (ets_insert_2_list, the ETS_INSERT_2_LIST_GLOBAL case),
+// OTP-29.1.1.
+fn help_global_insert(
+    p: &mut crate::CP<'_>,
+    btid: &crate::db::Tid,
+    info: &InsertListInfo,
+) -> Result<Option<Term>, EtsError> {
+    let pending = crate::raw::ets::btid2tab(btid).map(|table| {
+        table.with(|shared| {
+            let mut table = shared.write();
+            table.has_insert_continuation(info) && !ets::continue_busy_table(p, &mut table)
+        })
+    });
+    if pending == Some(true) {
+        return Ok(None);
+    }
+    // A helper may have completed the insert before the table was deleted.
+    let result = info.return_value.load(AtomicOrdering::Acquire);
+    if result == Term::NON_VALUE.tagged_word() {
+        return Err(EtsError::BadArgCause(arinsal_term::atoms::ID));
+    }
+    Ok(Some(ets::boolean_term(
+        result == ets::boolean_term(true).tagged_word(),
+    )))
+}
+
 /// `ets:insert/2` and `ets:insert_new/2` with a list of two or more objects.
 ///
 /// Port of erts/emulator/beam/erl_db.c (ets_insert_2_list, ets_insert_2_list_driver),
@@ -401,23 +510,10 @@ fn insert_list(
             let info = state
                 .and_then(|owner| owner.downcast_ref::<InsertListInfo>())
                 .expect("global list insert retains its magic payload");
-            let pending = crate::raw::ets::btid2tab(&btid).map(|table| {
-                table.with(|shared| {
-                    let mut table = shared.write();
-                    table.has_insert_continuation(info) && !ets::continue_busy_table(p, &mut table)
-                })
-            });
-            if pending == Some(true) {
-                return trap(btid, EtsInsert::Global);
-            }
-            // A helper may have completed the insert before the table was deleted.
-            let result = info.return_value.load(AtomicOrdering::Acquire);
-            if result == Term::NON_VALUE.tagged_word() {
-                return Err(EtsError::BadArgCause(arinsal_term::atoms::ID));
-            }
-            return Ok(ListInsert::Value(ets::boolean_term(
-                result == ets::boolean_term(true).tagged_word(),
-            )));
+            return match help_global_insert(p, &btid, info)? {
+                Some(result) => Ok(ListInsert::Value(result)),
+                None => trap(btid, EtsInsert::Global),
+            };
         }
     };
     let check_failure =
@@ -431,14 +527,10 @@ fn insert_list(
             Err(EtsError::Busy) => trap(btid, EtsInsert::Check { cursor, count }),
             Err(error) => Err(error),
         };
-    // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_check), OTP-29.1.1: the
-    // check pass advances a saved list cursor, so a trap never rescans its prefix.
     if prepared.is_none() {
-        while let Some((object, tail)) = ets::list_next(cursor) {
-            // YCF consumes the automatic loop reduction before entering its body and yields
-            // at that point when the counter reaches zero.
-            loops -= 1;
-            if loops <= 0 {
+        match ets_insert_2_list_check(keypos, &mut cursor, &mut checked, &mut loops) {
+            ListCheck::Valid => {}
+            ListCheck::Yield => {
                 return trap(
                     btid,
                     EtsInsert::Check {
@@ -447,14 +539,7 @@ fn insert_list(
                     },
                 );
             }
-            if DbTable::check_object(keypos, object).is_err() {
-                return check_failure(p, btid, cursor, checked);
-            }
-            cursor = tail;
-            checked += 1;
-        }
-        if cursor != Term::NIL {
-            return check_failure(p, btid, cursor, checked);
+            ListCheck::Invalid => return check_failure(p, btid, cursor, checked),
         }
     }
     if prepared.is_none()
@@ -478,38 +563,10 @@ fn insert_list(
             Err(error) => return Err(error),
         };
         // A failure leaves through `?`, where the guard's drop is `db_unlock`.
-        let mut yes = true;
-        if insert_new {
-            let mut check_cursor = objects;
-            while let Some((object, tail)) = ets::list_next(check_cursor) {
-                loops -= 1;
-                if table.member_object(object)? {
-                    yes = false;
-                    break;
-                }
-                check_cursor = tail;
-            }
-        }
+        let yes = !(insert_new && ets_insert_new_2_list_has_member(&table, objects, &mut loops)?);
         let mut tb = ets::TableGuard::Write(table);
         if yes {
-            // ets_insert_2_list_from_p_heap: db_put straight from the heap, so an object whose key
-            // is in the table overwrites the stored one in place.
-            let status = tb.common().hide_from_lookups();
-            let mut insert_cursor = objects;
-            let mut inserted = Ok(true);
-            while let Some((object, tail)) = ets::list_next(insert_cursor)
-                && inserted.is_ok()
-            {
-                // One iteration, then `YCF_CONSUME_REDS(consumed_reds)`: 1, plus one per object
-                // a bag's key chain walk passes.
-                loops -= 1;
-                let mut consumed_reds = 1;
-                inserted = (tb.common().meth.db_put)(&mut tb, object, false, &mut consumed_reds);
-                loops -= consumed_reds;
-                insert_cursor = tail;
-            }
-            tb.common().show_to_lookups(status);
-            inserted?;
+            ets_insert_2_list_from_p_heap(&mut tb, objects, &mut loops)?;
         }
         db_unlock(tb);
         return done(p, loops, yes);
@@ -521,15 +578,16 @@ fn insert_list(
     if cursor == Term::NIL && prepared.is_empty() {
         cursor = objects;
     }
+    // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_copy_term_list), OTP-29.1.1: the
+    // generated loop yields before copying the current object when this consumes the slice.
     while let Some((object, tail)) = ets::list_next(cursor) {
-        // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_copy_term_list): the
-        // generated loop yields before copying the current object when this consumes the slice.
         loops -= 1;
         if loops <= 0 {
             return trap(btid, EtsInsert::Copy { cursor, prepared });
         }
-        let object = DbTable::prepare_object(table_type, compressed, keypos, object)?;
-        prepared.push(object);
+        prepared.push(DbTable::prepare_object(
+            table_type, compressed, keypos, object,
+        )?);
         cursor = tail;
     }
     let mut table = match ets_insert_2_list_lock_tbl(p, &btid, target) {

@@ -1,0 +1,25 @@
+AArch64 buffered_signal
+(* expect: Never
+A sender puts a signal into a parallel buffer while the receiver, whose flush has already passed
+that buffer, clears the in-queue bit of an earlier signal (Process::try_enqueue_buffer,
+publish_fetch and lost_buffer_race in erl_proc_sig_queue/mailbox.rs).
+x10 = nonempty_slots, x11 = state word (1 = the in-queue bit). The sender runs the exclusive pair
+of a processor without LSE atomics.
+Forbidden: the sender finds the old bit and leaves it to the receiver, which clears it and finds
+the buffers empty: the receiver then waits with a signal in the buffer. *)
+{
+0:X10=n; 0:X11=s;
+1:X10=n; 1:X11=s;
+int n=0; int s=1;
+}
+ P0                 | P1                 ;
+ MOV W1,#1          | MOV W1,#1          ;
+ LDAXR W2,[X10]     | LDCLRA W1,W2,[X11] ;
+ ORR W4,W2,W1       | DMB ISH            ;
+ STLXR W5,W4,[X10]  | LDAR W3,[X10]      ;
+ CBNZ W5,L10        |                    ;
+ DMB ISH            |                    ;
+ LDR W3,[X11]       |                    ;
+ L10:               |                    ;
+exists
+(0:X5=0 /\ 0:X3=1 /\ 1:X3=0)

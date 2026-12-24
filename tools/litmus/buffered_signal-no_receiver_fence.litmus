@@ -1,0 +1,19 @@
+AArch64 buffered_signal-no_receiver_fence
+(* expect: Sometimes
+The receiver looks at the buffers after an acquire clear alone. *)
+{
+0:X10=n; 0:X11=s;
+1:X10=n; 1:X11=s;
+int n=0; int s=1;
+}
+ P0                 | P1                 ;
+ MOV W1,#1          | MOV W1,#1          ;
+ LDAXR W2,[X10]     | LDCLRA W1,W2,[X11] ;
+ ORR W4,W2,W1       |                    ;
+ STLXR W5,W4,[X10]  | LDAR W3,[X10]      ;
+ CBNZ W5,L10        |                    ;
+ DMB ISH            |                    ;
+ LDR W3,[X11]       |                    ;
+ L10:               |                    ;
+exists
+(0:X5=0 /\ 0:X3=1 /\ 1:X3=0)

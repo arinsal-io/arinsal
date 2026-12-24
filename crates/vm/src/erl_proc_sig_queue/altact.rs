@@ -32,21 +32,19 @@ impl crate::CP<'_> {
             };
             // Beyond erts (docs/runtime/direct-signals.md): with no signal ahead of this one the
             // alias is what the receiver would find, so its message needs no signal around it.
-            let mut _main = None;
-            if !priority && alias != Term::NIL && token == Term::NIL {
-                _main = super::direct::try_lock_sig_free(receiver.proc_ref());
-                if let Some(main) = &mut _main {
-                    rp_locks |= crate::ERTS_PROC_LOCK_MAIN;
-                    match crate::CP::new(receiver.proc_ref(), main)
-                        .take_alias_message(process, alias)
-                    {
-                        Some(true) => {
-                            process.erts_send_message(receiver, rp_locks, value);
-                            return;
-                        }
-                        Some(false) => return,
-                        None => {}
+            // MAIN, once taken, is kept until the signal is queued.
+            let mut receiver_main = (!priority && alias != Term::NIL && token == Term::NIL)
+                .then(|| super::direct::try_lock_sig_free(receiver.proc_ref()))
+                .flatten();
+            if let Some(main) = &mut receiver_main {
+                rp_locks |= crate::ERTS_PROC_LOCK_MAIN;
+                match crate::CP::new(receiver.proc_ref(), main).take_alias_message(process, alias) {
+                    Some(true) => {
+                        process.erts_send_message(receiver, rp_locks, value);
+                        return;
                     }
+                    Some(false) => return,
+                    None => {}
                 }
             }
             let literals = arinsal_term::copy_literal_areas();

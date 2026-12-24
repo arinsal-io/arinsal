@@ -434,7 +434,7 @@ impl HashDbHandle<'_> {
                 storage.grow_after_insert(counters, nitems, fixed, tb.hash_resize_state())
             }
             HashBpReleased::Exclusive(storage) => {
-                storage.maybe_grow(counters, fixed.load(Ordering::Acquire) != 0, tb.keypos())
+                storage.grow_exclusive(counters, nitems, || fixed.load(Ordering::Acquire) != 0)
             }
         }
     }
@@ -478,7 +478,7 @@ impl HashDbHandle<'_> {
                 storage.shrink_after_delete_shared(counters, nitems, fixed, tb.hash_resize_state())
             }
             HashBpReleased::Exclusive(storage) => {
-                storage.shrink_after_delete(counters, tb.keypos(), fixed_count() != 0)
+                storage.shrink_after_delete(counters, nitems, fixed_count() != 0)
             }
         }
         free_term_list(counters, free_me);
@@ -905,11 +905,6 @@ impl HashStorage {
         old
     }
 
-    #[inline]
-    pub(super) fn size(&self, counters: &FlxCtr) -> isize {
-        counters.read_approx(NITEMS_COUNTER_ID)
-    }
-
     // Port of erts/emulator/beam/erl_db_hash.c (get_nitems_from_locks_or_counter), OTP-29.1.1.
     pub(super) fn count_items_exclusive(&self, counters: &FlxCtr) -> usize {
         let count = if self.is_decentralized_ctrs(counters) {
@@ -1058,9 +1053,10 @@ impl HashStorage {
         Ok(accepted)
     }
 
-    /// `insert_exclusive` with the extra hash-bag comparison reductions reported by erts.
+    /// Insert the stored `object` under the exclusive table lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_put_dbterm_hash), OTP-29.1.1.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn insert_exclusive_counted(
+    pub(super) fn insert_object_exclusive(
         &mut self,
         counters: HashWriter<'_>,
         mut object: HashDbTerm,
@@ -1068,24 +1064,23 @@ impl HashStorage {
         table_type: TableType,
         keypos: usize,
         fixed: bool,
-        new_only: bool,
-    ) -> (bool, usize) {
+        consumed_reds_p: &mut isize,
+    ) {
         erts_db_alc_mem_update(&counters, 0, object.db_size_bytes());
         object.prefix.set_hvalue(hash);
         let slot = self.slot_index(hash);
-        let (accepted, nitems, extra_reds) = put_in_bucket(
+        let nitems = put_in_bucket(
             self.segtab.bucket_exclusive(slot),
             object,
             table_type,
             keypos,
-            new_only,
             counters,
             (&self.locks, &self.sections),
+            consumed_reds_p,
         );
         if let Some(nitems) = nitems {
             self.grow_exclusive(counters, nitems, || fixed);
         }
-        (accepted, extra_reds)
     }
 
     /// Delete all objects at a key while holding its write stripe.
@@ -1100,7 +1095,8 @@ impl HashStorage {
     ) {
         let (nitems, free_us) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |slot, bucket| {
-                let (count, free_us) = bag_section(&self.sections, counters, || {
+                let (count, free_us) = {
+                    let _section = counters.removal_section(&self.sections);
                     erase_in_bucket(counters, bucket, hash, keypos, key, || {
                         fixed.load(Ordering::Acquire) != 0
                             && add_fixed_deletion(
@@ -1111,7 +1107,7 @@ impl HashStorage {
                                 0,
                             )
                     })
-                });
+                };
                 let nitems = (count != 0).then(|| {
                     self.add_items(&counters, hash, -count);
                     self.estimated_items(&counters, hash)
@@ -1137,24 +1133,16 @@ impl HashStorage {
         let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (count, free_us) = bag_section(&self.sections, counters, || {
+        let (count, free_us) = {
+            let _section = counters.removal_section(&self.sections);
             erase_in_bucket(counters, bucket, hash, keypos, key, || {
                 fixed && add_fixed_deletion(fixdel, &counters, slot, || usize::from(fixed), 0)
             })
-        });
+        };
         if count != 0 {
             self.add_items(&counters, hash, -count);
-            // Port of erts/emulator/beam/erl_db_hash.c (try_shrink/shrink), OTP-29.1.1.
-            // A count below zero is large here, see `shrink_after_delete_shared`.
-            let nitems = self.estimated_items(&counters, hash) as usize;
-            if !fixed && nitems < self.shrink_limit() {
-                for _ in 0..5 {
-                    if nitems >= self.shrink_limit() || self.nactive() <= FIRST_SEGMENT {
-                        break;
-                    }
-                    self.shrink(counters, false);
-                }
-            }
+            let nitems = self.estimated_items(&counters, hash);
+            self.shrink_after_delete(counters, nitems, fixed);
         }
         free_term_list(counters, free_us);
     }
@@ -1172,7 +1160,8 @@ impl HashStorage {
     ) {
         let (nitems, free_us) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |slot, bucket| {
-                let (count, free_us) = bag_section(&self.sections, counters, || {
+                let (count, free_us) = {
+                    let _section = counters.removal_section(&self.sections);
                     erase_object_in_bucket(
                         counters,
                         bucket,
@@ -1192,7 +1181,7 @@ impl HashStorage {
                                 )
                         },
                     )
-                });
+                };
                 let nitems = (count != 0).then(|| {
                     self.add_items(&counters, hash, -count);
                     self.estimated_items(&counters, hash)
@@ -1220,7 +1209,8 @@ impl HashStorage {
         let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (count, free_us) = bag_section(&self.sections, counters, || {
+        let (count, free_us) = {
+            let _section = counters.removal_section(&self.sections);
             erase_object_in_bucket(
                 counters,
                 bucket,
@@ -1231,11 +1221,12 @@ impl HashStorage {
                 table_type,
                 || fixed && add_fixed_deletion(fixdel, &counters, slot, || usize::from(fixed), 0),
             )
-        });
+        };
         free_term_list(counters, free_us);
         if count != 0 {
             self.add_items(&counters, hash, -count);
-            self.shrink_after_delete(counters, keypos, fixed);
+            let nitems = self.estimated_items(&counters, hash);
+            self.shrink_after_delete(counters, nitems, fixed);
         }
     }
 
@@ -1252,7 +1243,8 @@ impl HashStorage {
     ) -> Result<Vec<Term>, EtsError> {
         let (values, nitems, free_us) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |slot, bucket| {
-                let (values, count, free_us) = bag_section(&self.sections, counters, || {
+                let (values, count, free_us) = {
+                    let _section = counters.removal_section(&self.sections);
                     take_in_bucket(counters, bucket, hash, keypos, key, table_type, dst, || {
                         fixed.load(Ordering::Acquire) != 0
                             && add_fixed_deletion(
@@ -1263,7 +1255,7 @@ impl HashStorage {
                                 0,
                             )
                     })
-                })?;
+                }?;
                 let nitems = (count != 0).then(|| {
                     self.add_items(&counters, hash, -count);
                     self.estimated_items(&counters, hash)
@@ -1292,15 +1284,17 @@ impl HashStorage {
         let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (values, count, free_us) = bag_section(&self.sections, counters, || {
+        let (values, count, free_us) = {
+            let _section = counters.removal_section(&self.sections);
             take_in_bucket(counters, bucket, hash, keypos, key, table_type, dst, || {
                 fixed && add_fixed_deletion(fixdel, &counters, slot, || usize::from(fixed), 0)
             })
-        })?;
+        }?;
         free_term_list(counters, free_us);
         if count != 0 {
             self.add_items(&counters, hash, -count);
-            self.shrink_after_delete(counters, keypos, fixed);
+            let nitems = self.estimated_items(&counters, hash);
+            self.shrink_after_delete(counters, nitems, fixed);
         }
         Ok(values)
     }
@@ -1337,7 +1331,7 @@ impl HashStorage {
             if fixed.load(Ordering::Acquire) != 0 {
                 break;
             }
-            self.open_section(counters);
+            let section = counters.section(&self.sections);
             let source_head = take_chain(&mut self.segtab.bucket_mut(source, &mut lock).head);
             self.nactive.store(source, Ordering::Release);
             if destination == 0 {
@@ -1355,7 +1349,7 @@ impl HashStorage {
                 source_head,
                 self.segtab.bucket_mut(destination, &mut lock),
             );
-            self.close_section(counters);
+            drop(section);
             drop(lock);
             if let Some(removed) = removed {
                 removed.dealloc(counters, true);
@@ -1422,7 +1416,7 @@ impl HashStorage {
             return false;
         }
         // The routing change and the split share the same write-lock scope.
-        self.open_section(counters);
+        let section = counters.section(&self.sections);
         self.nactive.store(old_active + 1, Ordering::Relaxed);
         if source == 0 {
             self.szm.store(new_mask, Ordering::Release);
@@ -1431,23 +1425,8 @@ impl HashStorage {
 
         let (from, to) = self.segtab.bucket_pair_mut(source, destination, &mut lock);
         split_bucket(counters, from, to, destination, new_mask);
-        self.close_section(counters);
+        drop(section);
         true
-    }
-
-    /// Open a [`Sections`] section when lookups can run beside this writer.
-    #[inline]
-    fn open_section(&self, counters: HashWriter<'_>) {
-        if counters.concurrent() {
-            self.sections.open();
-        }
-    }
-
-    #[inline]
-    fn close_section(&self, counters: HashWriter<'_>) {
-        if counters.concurrent() {
-            self.sections.close();
-        }
     }
 
     pub(super) fn with_objects_hash<R>(
@@ -1692,11 +1671,13 @@ impl HashStorage {
                 return;
             }
         }
-        while *self.nslots.get_mut() != 0 {
-            let nslots = *self.nslots.get_mut();
-            let (slots, records) = self
-                .segtab
-                .free_seg(nslots, *self.nactive.get_mut(), counters);
+        loop {
+            let nslots = self.nslots.load(Ordering::Relaxed);
+            if nslots == 0 {
+                break;
+            }
+            let nactive = self.nactive.load(Ordering::Relaxed);
+            let (slots, records) = self.segtab.free_seg(nslots, nactive, counters);
             self.set_nslots(&counters, nslots - slots);
             *reds -= (EXT_SEGMENT / 64) as isize + records;
             if *reds < 0 {
@@ -1825,12 +1806,7 @@ impl HashTableWrite<'_> {
 
     /// Attempt to shrink after a completed `select_delete` traversal.
     // Port of erts/emulator/beam/erl_db_hash.c (select_delete_on_loop_ended), OTP-29.1.1.
-    pub(super) fn shrink_after_select_delete(
-        &mut self,
-        keypos: usize,
-        fixed: &AtomicUsize,
-        hash: u64,
-    ) {
+    pub(super) fn shrink_after_select_delete(&mut self, fixed: &AtomicUsize, hash: u64) {
         match self {
             Self::FineLocked(table, counters, state) => {
                 let nitems = if table.is_decentralized_ctrs(counters) {
@@ -1842,7 +1818,8 @@ impl HashTableWrite<'_> {
                 table.shrink_after_delete_shared(*counters, nitems, fixed, *state);
             }
             Self::Exclusive(table, counters) => {
-                table.shrink_after_delete(*counters, keypos, fixed.load(Ordering::Acquire) != 0)
+                let nitems = table.estimated_items(counters, hash);
+                table.shrink_after_delete(*counters, nitems, fixed.load(Ordering::Acquire) != 0)
             }
         }
     }
@@ -2034,12 +2011,6 @@ impl HashStorage {
         }
     }
 
-    /// Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
-    #[inline]
-    pub(super) fn maybe_grow(&mut self, counters: HashWriter<'_>, fixed: bool, _keypos: usize) {
-        self.grow_exclusive(counters, self.size(&counters), || fixed);
-    }
-
     // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash, grow), OTP-29.1.1.
     fn grow_exclusive(
         &mut self,
@@ -2063,14 +2034,14 @@ impl HashStorage {
             } else {
                 (0, (old_mask << 1) | 1)
             };
-            self.open_section(counters);
+            let section = counters.section(&self.sections);
             self.nactive.store(old_active + 1, Ordering::Release);
             if source == 0 {
                 self.szm.store(mask, Ordering::Release);
             }
             let (from, to) = self.segtab.bucket_pair_exclusive(source, old_active);
             split_bucket(counters, from, to, old_active, mask);
-            self.close_section(counters);
+            drop(section);
         }
     }
 
@@ -2096,62 +2067,109 @@ impl HashStorage {
         self.shrink_limit.load(Ordering::Relaxed)
     }
 
-    /// Port of erts/emulator/beam/erl_db_hash.c (shrink), OTP-29.1.1.
-    fn shrink(&mut self, counters: HashWriter<'_>, fixed: bool) {
-        let nactive = self.nactive();
-        if nactive <= FIRST_SEGMENT {
-            return;
-        }
-        let source = nactive - 1;
+    /// Join the last active bucket with the one it was split from. The table is not fixed and has
+    /// more than its first segment.
+    // Port of erts/emulator/beam/erl_db_hash.c (shrink: the body of its loop), OTP-29.1.1.
+    fn join_last_bucket(&mut self, counters: HashWriter<'_>) {
+        let source = self.nactive() - 1;
         let mask = self.szm.load(Ordering::Relaxed) >> 1;
         let destination = source & mask;
-        // The caller owns the table lock, the equivalent of WLOCK_HASH before IS_FIXED.
-        if fixed {
-            return;
-        }
-        self.open_section(counters);
+        let section = counters.section(&self.sections);
         self.nactive.store(source, Ordering::Release);
         if destination == 0 {
             self.szm.store(mask, Ordering::Relaxed);
         }
         let source_head = take_chain(&mut self.segtab.bucket_exclusive(source).head);
         let nslots = self.nslots.load(Ordering::Relaxed);
-        let removed = (nslots - source >= EXT_SEGMENT).then(|| {
-            let removed = self.segtab.remove_seg(nslots);
+        let mut removed = None;
+        if nslots - source >= EXT_SEGMENT {
+            removed = Some(self.segtab.remove_seg(nslots));
             self.set_nslots(&counters, nslots - EXT_SEGMENT);
-            removed
-        });
+        }
         join_bucket(
             counters,
             source_head,
             self.segtab.bucket_exclusive(destination),
         );
-        self.close_section(counters);
+        drop(section);
         if let Some(removed) = removed {
             removed.dealloc(counters, false);
         }
     }
 
-    /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
-    pub(super) fn shrink_after_delete(
-        &mut self,
-        counters: HashWriter<'_>,
-        _keypos: usize,
-        fixed: bool,
-    ) {
+    /// [`Self::shrink_after_delete_shared`] under the exclusive table lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (try_shrink, shrink), OTP-29.1.1.
+    fn shrink_after_delete(&mut self, counters: HashWriter<'_>, nitems: isize, fixed: bool) {
+        // A count below zero is large here, see `shrink_after_delete_shared`.
+        let nitems = nitems as usize;
+        if fixed {
+            return;
+        }
         for _ in 0..5 {
-            // A count below zero is large here, see `shrink_after_delete_shared`.
-            if self.size(&counters) as usize >= self.shrink_limit()
-                || self.nactive() <= FIRST_SEGMENT
-            {
+            if nitems >= self.shrink_limit() || self.nactive() <= FIRST_SEGMENT {
                 break;
             }
-            self.shrink(counters, fixed);
-            if fixed {
-                break;
-            }
+            self.join_last_bucket(counters);
         }
     }
+}
+
+/// Whether an object of the key whose run starts at `run` is live.
+fn has_live_object(run: &Option<HashDbTerm>, has_key: impl Fn(&HashNode) -> bool) -> bool {
+    let mut node = run.as_deref();
+    while let Some(current) = node.filter(|node| has_key(node)) {
+        if !current.prefix.pseudo_deleted() {
+            return true;
+        }
+        node = current.prefix.next.as_deref();
+    }
+    false
+}
+
+/// Look for an object that a bag must not hold twice in the run of its key, which starts at `run`.
+/// A pseudo-deleted one lives again, at the head of the run to preserve key insertion order.
+/// Returns whether the bag holds the object now; each object that differs costs a reduction.
+// Port of erts/emulator/beam/erl_db_hash.c (db_put_hash, db_put_dbterm_hash: the DB_BAG branch),
+// OTP-29.1.1.
+#[inline(always)]
+fn find_in_bag(
+    run: &mut Option<HashDbTerm>,
+    hvalue: u64,
+    has_key: impl Fn(&HashNode) -> bool,
+    is_object: impl Fn(&HashNode) -> bool,
+    counters: HashWriter<'_>,
+    (locks, sections): (&HashLocks, &Sections),
+    consumed_reds_p: &mut isize,
+) -> bool {
+    let mut link = &mut *run;
+    let mut at_head = true;
+    loop {
+        match link.as_deref() {
+            Some(node) if has_key(node) => {
+                if is_object(node) {
+                    if !node.prefix.pseudo_deleted() {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            _ => return false,
+        }
+        link = &mut link.as_mut().unwrap().prefix.next;
+        at_head = false;
+        *consumed_reds_p += 1;
+    }
+    add_nitems(&counters, locks, hvalue, 1);
+    // Readers that passed the head of the run may not see this object alone.
+    let _section = counters.section(sections);
+    link.as_mut().unwrap().prefix.set_pseudo_deleted(false);
+    if !at_head {
+        let mut node = take_chain(link).unwrap();
+        relink(link, take_chain(&mut node.prefix.next));
+        relink(&mut node.prefix.next, take_chain(run));
+        relink(run, Some(node));
+    }
+    true
 }
 
 /// Insert a preallocated row, returning the growth estimate only for `Lnew`.
@@ -2161,26 +2179,15 @@ fn put_in_bucket(
     object: HashDbTerm,
     table_type: TableType,
     keypos: usize,
-    new_only: bool,
     counters: HashWriter<'_>,
     (locks, sections): (&HashLocks, &Sections),
-) -> (bool, Option<isize>, usize) {
+    consumed_reds_p: &mut isize,
+) -> Option<isize> {
     let hvalue = object.prefix.hvalue();
     let key = object.key(keypos);
     let has_key =
         |node: &HashNode| node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
-    let open = || {
-        if counters.concurrent() {
-            sections.open();
-        }
-    };
-    let close = || {
-        if counters.concurrent() {
-            sections.close();
-        }
-    };
     let mut link = &mut bucket.head;
-    let mut extra_reds = 0;
     while link.as_ref().is_some_and(|node| !has_key(node)) {
         link = &mut link.as_mut().unwrap().prefix.next;
     }
@@ -2189,68 +2196,27 @@ fn put_in_bucket(
     {
         if node.prefix.pseudo_deleted() {
             add_nitems(&counters, locks, hvalue, 1);
-        } else if new_only {
-            free_term(&counters, object);
-            return (false, None, 0);
         }
         counters.replace(link, object);
-        return (true, None, 0);
+        return None;
     }
-    if new_only {
-        // key_clash_fail: only pseudo-deleted nodes of the key may be present; the new object
-        // never revives one of them.
-        let mut node = link.as_deref();
-        while let Some(current) = node.filter(|node| has_key(node)) {
-            if !current.prefix.pseudo_deleted() {
-                free_term(&counters, object);
-                return (false, None, 0);
-            }
-            node = current.prefix.next.as_deref();
-        }
-    } else if table_type == TableType::Bag {
-        let mut cursor = &mut *link;
-        let mut at_group_head = true;
-        let mut revived = None;
-        while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
-            if node.exact_eq_stored(&object, keypos, HASH_DBTERM_OFFSET) {
-                if !node.prefix.pseudo_deleted() {
-                    free_term(&counters, object);
-                    return (true, None, extra_reds);
-                }
-                add_nitems(&counters, locks, hvalue, 1);
-                // Readers that passed the head of the run may not see this object alone.
-                open();
-                node.prefix.set_pseudo_deleted(false);
-                if at_group_head {
-                    close();
-                    free_term(&counters, object);
-                    return (true, None, extra_reds);
-                }
-                // Move to the head of the key's run to preserve key insertion order.
-                let mut node = take_chain(cursor).unwrap();
-                relink(cursor, take_chain(&mut node.prefix.next));
-                revived = Some(node);
-                break;
-            }
-            cursor = &mut cursor.as_mut().unwrap().prefix.next;
-            at_group_head = false;
-            extra_reds += 1;
-        }
-        if let Some(mut node) = revived {
-            relink(&mut node.prefix.next, take_chain(link));
-            relink(link, Some(node));
-            close();
-            free_term(&counters, object);
-            return (true, None, extra_reds);
-        }
+    if table_type == TableType::Bag
+        && find_in_bag(
+            link,
+            hvalue,
+            has_key,
+            |node| node.exact_eq_stored(&object, keypos, HASH_DBTERM_OFFSET),
+            counters,
+            (locks, sections),
+            consumed_reds_p,
+        )
+    {
+        free_term(&counters, object);
+        return None;
     }
     HashWriter::link_in(link, object);
     add_nitems(&counters, locks, hvalue, 1);
-    (
-        true,
-        Some(nitems_estimate(&counters, locks, hvalue)),
-        extra_reds,
-    )
+    Some(nitems_estimate(&counters, locks, hvalue))
 }
 
 /// Insert a source term at the point where erts receives the caller's heap object.
@@ -2297,57 +2263,22 @@ fn put_term_in_bucket(
     }
 
     let counters = HashWriter::new(common);
-    let open = || {
-        if counters.concurrent() {
-            sections.open();
-        }
-    };
-    let close = || {
-        if counters.concurrent() {
-            sections.close();
-        }
-    };
     if key_clash_fail {
-        // key_clash_fail accepts only a key run containing pseudo-deleted rows.
-        let mut node = link.as_deref();
-        while let Some(current) = node.filter(|node| has_key(node)) {
-            if !current.prefix.pseudo_deleted() {
-                return Ok((false, None));
-            }
-            node = current.prefix.next.as_deref();
+        if has_live_object(link, has_key) {
+            return Ok((false, None));
         }
-    } else if common.status.get() & DB_BAG != 0 {
-        let mut cursor = &mut *link;
-        let mut at_group_head = true;
-        let mut revived = None;
-        while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
-            if node.exact_eq_input(term, keypos, HASH_DBTERM_OFFSET) {
-                if !node.prefix.pseudo_deleted() {
-                    return Ok((true, None));
-                }
-                add_nitems(&counters, locks, hvalue, 1);
-                // Readers that passed the head of the run may not see this object alone.
-                open();
-                node.prefix.set_pseudo_deleted(false);
-                if at_group_head {
-                    close();
-                    return Ok((true, None));
-                }
-                let mut node = take_chain(cursor).unwrap();
-                relink(cursor, take_chain(&mut node.prefix.next));
-                revived = Some(node);
-                break;
-            }
-            cursor = &mut cursor.as_mut().unwrap().prefix.next;
-            at_group_head = false;
-            *consumed_reds_p += 1;
-        }
-        if let Some(mut node) = revived {
-            relink(&mut node.prefix.next, take_chain(link));
-            relink(link, Some(node));
-            close();
-            return Ok((true, None));
-        }
+    } else if common.status.get() & DB_BAG != 0
+        && find_in_bag(
+            link,
+            hvalue,
+            has_key,
+            |node| node.exact_eq_input(term, keypos, HASH_DBTERM_OFFSET),
+            counters,
+            (locks, sections),
+            consumed_reds_p,
+        )
+    {
+        return Ok((true, None));
     }
 
     let mut object = StoredTerm::copy_for_table::<crate::db::HashPrefix>(
@@ -2360,20 +2291,6 @@ fn put_term_in_bucket(
     HashWriter::link_in(link, object);
     add_nitems(&counters, locks, hvalue, 1);
     Ok((true, Some(nitems_estimate(&counters, locks, hvalue))))
-}
-
-/// Run `change`, which removes the objects of one key, as one step for lookups in a bag.
-#[inline(always)]
-fn bag_section<R>(sections: &Sections, counters: HashWriter<'_>, change: impl FnOnce() -> R) -> R {
-    let section = counters.concurrent_bag();
-    if section {
-        sections.open();
-    }
-    let result = change();
-    if section {
-        sections.close();
-    }
-    result
 }
 
 /// The bucket walk of `db_erase_hash`; returns the number of items removed from the count.
@@ -2999,17 +2916,17 @@ pub(super) fn db_put_dbterm_hash(
     let keypos = tb.keypos();
     let fixed = tb.is_fixed();
     let table_type = tb.table_type();
-    let (accepted, consumed_reds) = tb.hash_mut().insert_exclusive_counted(
+    let mut consumed_reds = 0;
+    tb.hash_mut().insert_object_exclusive(
         counters,
         obj.stored.hash_object(),
         obj.hash,
         table_type,
         keypos,
         fixed,
-        false,
+        &mut consumed_reds,
     );
-    debug_assert!(accepted);
-    consumed_reds
+    consumed_reds as usize
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_foreach_offheap_hash), OTP-29.1.1.
@@ -3126,6 +3043,22 @@ mod concurrent_tests {
             bucket
         );
         assert_eq!(storage.estimated_items(&counters, 11), 192);
+    }
+
+    /// Lookups without a lock load these types while a writer has `&mut` to them, which only a
+    /// type that is not `Unpin` allows: the call below is ambiguous for any other.
+    #[test]
+    fn types_that_lookups_share_with_writers_are_pinned() {
+        trait Pinned<Case> {
+            fn check() {}
+        }
+        impl<T> Pinned<()> for T {}
+        impl<T: Unpin> Pinned<bool> for T {}
+
+        <HashStorage as Pinned<_>>::check();
+        <HashBucket as Pinned<_>>::check();
+        <HashNode as Pinned<_>>::check();
+        <Option<HashDbTerm> as Pinned<_>>::check();
     }
 
     #[test]

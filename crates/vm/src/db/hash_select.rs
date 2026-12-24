@@ -261,7 +261,7 @@ impl TableReadGuard<'_> {
             let hash = (std::ptr::from_ref(&storage) as u64)
                 .wrapping_add(end.iterations_left as u64)
                 .wrapping_add(scheduler_reductions);
-            storage.shrink_after_select_delete(keypos, fixed, hash);
+            storage.shrink_after_select_delete(fixed, hash);
         }
         Ok((end, changed))
     }

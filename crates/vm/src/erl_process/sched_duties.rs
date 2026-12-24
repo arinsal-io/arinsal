@@ -43,30 +43,29 @@ impl SchedDuties {
     }
 
     /// An operation waits for thread progress `later`. Its effect can be observed, unlike that
-    /// of a cleanup, so the progress is reported at every pass until then, as in erts.
+    /// of a cleanup, so the duties stay due and the progress is reported at every pass until then,
+    /// as in erts.
     #[inline]
     pub(super) fn await_progress(&self, later: u64) {
         self.awaited.set(Some(later));
         self.set_due();
     }
 
-    /// Whether an operation still waits; `reached` tells it of a thread progress value.
+    /// The operations that waited can run now if `reached` tells so of their thread progress.
     #[inline(always)]
-    pub(super) fn awaits_progress(&self, reached: impl FnOnce(u64) -> bool) -> bool {
-        match self.awaited.get() {
-            None => false,
-            Some(later) if reached(later) => {
-                self.awaited.set(None);
-                false
-            }
-            Some(_) => true,
+    pub(super) fn see_progress(&self, reached: impl FnOnce(u64) -> bool) {
+        if self.awaited.get().is_some_and(reached) {
+            self.awaited.set(None);
         }
     }
 
-    /// They have been seen to at `reductions`.
+    /// They have been seen to at `reductions`. An operation that waits, which may have been
+    /// scheduled by the last thing done, keeps them due.
     #[inline(always)]
     pub(super) fn done(&self, reductions: u64) {
-        self.next.set(reductions + ERTS_SCHED_DUTY_REDUCTIONS);
+        if self.awaited.get().is_none() {
+            self.next.set(reductions + ERTS_SCHED_DUTY_REDUCTIONS);
+        }
     }
 
     /// `function_calls += reds`, kept here until the next round.
@@ -109,12 +108,26 @@ mod tests {
     fn an_operation_waits_until_its_progress_is_reached() {
         let duties = SchedDuties::default();
         duties.done(0);
-        assert!(!duties.awaits_progress(|_| unreachable!("nothing waits")));
+        duties.see_progress(|_| unreachable!("nothing waits"));
+        assert!(!duties.are_due(1));
         duties.await_progress(7);
-        assert!(duties.are_due(0));
-        assert!(duties.awaits_progress(|later| 6 >= later));
-        assert!(!duties.awaits_progress(|later| 7 >= later));
-        assert!(!duties.awaits_progress(|_| unreachable!("nothing waits")));
+        duties.see_progress(|later| 6 >= later);
+        duties.done(1);
+        assert!(duties.are_due(1));
+        duties.see_progress(|later| 7 >= later);
+        duties.done(1);
+        assert!(!duties.are_due(1));
+    }
+
+    #[test]
+    fn an_operation_scheduled_by_another_one_keeps_the_duties_due() {
+        let duties = SchedDuties::default();
+        duties.await_progress(7);
+        duties.see_progress(|later| 7 >= later);
+        // The operation that waited for 7 runs as auxiliary work of this round.
+        duties.await_progress(9);
+        duties.done(1);
+        assert!(duties.are_due(1));
     }
 
     #[test]

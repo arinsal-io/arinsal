@@ -15,6 +15,7 @@ use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::Term;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::cell::UnsafeCell;
+use std::marker::PhantomPinned;
 use std::mem::size_of;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
@@ -127,6 +128,9 @@ fn dealloc_ext_segtab(data: *mut ()) {
 
 /// `DbTableHash.segtab`, `first_segtab` and `nsegs`: `segtab` points at `first_segtab` or at the
 /// array of the current `ext_segtab`.
+///
+/// Lookups without a lock load these words while the owner of the table lock has them, and the
+/// `HashStorage` around them, borrowed mutably: `PhantomPinned`, as in `DbTerm`.
 // Port of erts/emulator/beam/erl_db_hash.h (DbTableHash), OTP-29.1.1.
 #[repr(C)]
 pub(in crate::db) struct Segtab {
@@ -134,6 +138,7 @@ pub(in crate::db) struct Segtab {
     first_segtab: [SegmentEntry; NSEG_1],
     /// Protected by `is_resizing` or the table write lock.
     nsegs: AtomicUsize,
+    shared: PhantomPinned,
 }
 
 // SAFETY: the table owns all its segments and moving their pointers leaves the buckets live.
@@ -149,6 +154,7 @@ impl Segtab {
             segtab: AtomicPtr::new(ptr::null_mut()),
             first_segtab: [const { AtomicPtr::new(ptr::null_mut()) }; NSEG_1],
             nsegs: AtomicUsize::new(NSEG_1),
+            shared: PhantomPinned,
         }
     }
 

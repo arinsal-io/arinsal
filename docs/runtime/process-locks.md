@@ -29,6 +29,8 @@ Senders work as before. They take the queue lock to add a signal, so signals of 
 
 The bit of a new signal and the mark of a waiting process are in the same word, and all changes of one word happen in one order. If the sender's change comes first, the compare-and-swap of the process sees the bit. If the process comes first, the sender sees a waiting process and makes it runnable.
 
+A signal in a parallel buffer has a second mark, that its buffer is in use. The sender sets that mark and then looks at the state word. The process clears the bit in the state word and then looks at the marks of the buffers. A full barrier stands between the two steps on both sides, so either the sender finds the bit cleared and sets it, or the process finds the buffer and sets the bit again. `tools/litmus/buffered_signal.litmus` checks this for arm64, and that it fails without one of the barriers.
+
 ## What stays the same
 
 The order of signals between each pair of processes, results and timeouts of `receive`, exits, reductions, `process_info/2`, trace events, the messages of `erlang:system_profile/2` and `erlang:system_monitor/2`, and their order.

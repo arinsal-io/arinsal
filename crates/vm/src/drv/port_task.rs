@@ -244,9 +244,7 @@ impl ImmCall<'_> {
         if prof_runnable_ports && prt.sched_flags_acq() & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
             crate::port::io::profile_runnable_port(&prt, false);
         }
-        if let Some(sched) = sched {
-            drop(sched);
-        }
+        drop(sched);
         reds
     }
 
@@ -281,8 +279,8 @@ impl ImmCall<'_> {
 
 /// The `trace_sched` and exclusive `profile_runnable_proc` of the process that makes an
 /// immediate driver call: `out`/`inactive` before the call, where erts releases MAIN,
-/// `in`/`active` after it, with MAIN locked in both. No status lock is needed: only this thread can send such messages for `c_p`
-/// until it is scheduled out.
+/// `in`/`active` after it, with MAIN locked in both. No status lock is needed: only this thread can
+/// send such messages for `c_p` until it is scheduled out.
 // Port of erts/emulator/beam/io.c:976-990 (try_imm_drv_call) and :1064-1077
 // (finalize_imm_drv_call), OTP-29.1.1.
 #[inline(always)]
@@ -951,9 +949,7 @@ impl Port {
             crate::port::io::profile_runnable_port(self, true);
         }
         crate::port::io::trace_sched_port(self, true, Some(where_));
-        if let Some(sched) = sched {
-            drop(sched);
-        }
+        drop(sched);
         ImmCall {
             port: *self,
             _guard: guard,
@@ -1336,6 +1332,63 @@ enum Work {
     Task(TaskPtr),
 }
 
+/// Do what a claimed task is for. Returns its reductions and its name in `long_schedule` messages.
+// Port of erts/emulator/beam/erl_port_task.c:1758-1831 (erts_port_task_execute: `switch
+// (ptp->type)`), OTP-29.1.1.
+#[inline]
+fn execute_task(port: Port, task: TaskPtr, io_tasks_executed: &mut usize) -> (i32, &'static str) {
+    match task.ty() {
+        ErtsPortTaskType::Timeout => {
+            reset_handle(task);
+            let timer = &port.f_common().timer;
+            // ERTS_PTMR_IS_TIMED_OUT: a timeout canceled or set anew runs nothing.
+            if timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_TIMEDOUT {
+                return (0, "timeout");
+            }
+            timer.store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
+            if port.live() {
+                crate::port::io::trace_timeout(&port);
+                crate::drv::task::call1(port.f_driver().timeout, port.data());
+            }
+            (crate::drv::REDS_TIMEOUT, "timeout")
+        }
+        ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {
+            port.run_io(ty as usize, task.io_fd());
+            reset_executed_io_task_handle(port, task);
+            if task.is_scheduler_event() {
+                *io_tasks_executed += 1;
+            }
+            let op = if ty == ErtsPortTaskType::Input {
+                "input"
+            } else {
+                "output"
+            };
+            (crate::drv::REDS_INPUT, op)
+        }
+        ErtsPortTaskType::DistCmd => {
+            reset_handle(task);
+            // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
+            let initial_reds =
+                port.locked_reds(port.lock().is_locked(), |reds| CONTEXT_REDS - *reds);
+            (
+                crate::port::io::dist_command(&port, initial_reds),
+                "dist_cmd",
+            )
+        }
+        ErtsPortTaskType::ProcSig => {
+            reset_handle(task);
+            let state = port.port_state();
+            let bpq = port.bpq_enabled();
+            let size = if bpq { task.size() } else { 0 };
+            let reds = task.invoke_signal(Some(port), state, SigOp::Exec);
+            if bpq {
+                port.dequeued_proc2port_data(size);
+            }
+            (reds, "proc_sig")
+        }
+    }
+}
+
 /// Port of erts/emulator/beam/erl_port_task.c:1677 (erts_port_task_execute): run the
 /// port's tasks until it runs out of tasks or reductions. The scheduler re-enqueues the
 /// port when it is still active and accounts the returned reductions.
@@ -1398,59 +1451,7 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
                 }
                 (crate::drv::REDS_INPUT, "input")
             }
-            Work::Task(task) => match task.ty() {
-                ErtsPortTaskType::Timeout => {
-                    reset_handle(task);
-                    // ERTS_PTMR_IS_TIMED_OUT: a timeout canceled or set anew runs nothing.
-                    let reds = if port.f_common().timer.load(Ordering::Relaxed)
-                        != crate::erl_process::PTMR_TIMEDOUT
-                    {
-                        0
-                    } else {
-                        port.f_common()
-                            .timer
-                            .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
-                        if port.live() {
-                            crate::port::io::trace_timeout(&port);
-                            crate::drv::task::call1(port.f_driver().timeout, port.data());
-                        }
-                        crate::drv::REDS_TIMEOUT
-                    };
-                    (reds, "timeout")
-                }
-                ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {
-                    let fd = task.io_fd();
-                    let dir = ty as usize;
-                    port.run_io(dir, fd);
-                    reset_executed_io_task_handle(port, task);
-                    if task.is_scheduler_event() {
-                        io_tasks_executed += 1;
-                    }
-                    (
-                        crate::drv::REDS_INPUT,
-                        if dir == 0 { "input" } else { "output" },
-                    )
-                }
-                ErtsPortTaskType::DistCmd => {
-                    reset_handle(task);
-                    // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
-                    let initial_reds =
-                        port.locked_reds(port.lock().is_locked(), |reds| CONTEXT_REDS - *reds);
-                    let reds = crate::port::io::dist_command(&port, initial_reds);
-                    (reds, "dist_cmd")
-                }
-                ErtsPortTaskType::ProcSig => {
-                    reset_handle(task);
-                    let state = port.port_state();
-                    let bpq = port.bpq_enabled();
-                    let size = if bpq { task.size() } else { 0 };
-                    let reds = task.invoke_signal(Some(port), state, SigOp::Exec);
-                    if bpq {
-                        port.dequeued_proc2port_data(size);
-                    }
-                    (reds, "proc_sig")
-                }
-            },
+            Work::Task(task) => execute_task(port, task, &mut io_tasks_executed),
         };
         let reds = reds + port.driver_callback_epilogue();
         if let Some(started) = started {

@@ -25,7 +25,7 @@ use arinsal_term::raw::shared_words::{copy_shared_words, load_shared_word, store
 use arinsal_term::raw::{copy_ets_element_shared, finish_shallow_copy};
 use arinsal_term::{HeapAlloc, HeapWithOffHeap, ProcessHeapHandle, Term, TermBuilder};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{OnceCell, UnsafeCell};
 use std::marker::PhantomPinned;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
@@ -99,38 +99,51 @@ impl Sections {
     }
 }
 
-/// A section that opens before the first of several changes that are one for lookups, and closes
-/// when it is dropped, before the lock over the changes is released.
+/// The time in which several changes are made that are one for lookups, if any lookup can run
+/// beside them. It must be dropped before the lock over the changes is released.
+#[must_use]
+pub(in crate::db) struct Section<'a>(Option<&'a Sections>);
+
+impl<'a> Section<'a> {
+    #[inline(always)]
+    fn open_if(needed: bool, sections: &'a Sections) -> Self {
+        Self(needed.then(|| {
+            sections.open();
+            sections
+        }))
+    }
+}
+
+impl Drop for Section<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(sections) = self.0 {
+            sections.close();
+        }
+    }
+}
+
+/// A [`Section`] that opens before the first of the changes, if there is one.
 pub(in crate::db) struct LazySection<'a> {
     sections: &'a Sections,
-    wanted: Cell<bool>,
-    open: Cell<bool>,
+    counters: HashWriter<'a>,
+    section: OnceCell<Section<'a>>,
 }
 
 impl<'a> LazySection<'a> {
-    pub(in crate::db) fn new(sections: &'a Sections, counters: HashWriter<'_>) -> Self {
+    pub(in crate::db) fn new(sections: &'a Sections, counters: HashWriter<'a>) -> Self {
         Self {
             sections,
-            wanted: Cell::new(counters.concurrent()),
-            open: Cell::new(false),
+            counters,
+            section: OnceCell::new(),
         }
     }
 
     /// The next store belongs to the section.
     #[inline(always)]
     pub(in crate::db) fn enter(&self) {
-        if self.wanted.replace(false) {
-            self.sections.open();
-            self.open.set(true);
-        }
-    }
-}
-
-impl Drop for LazySection<'_> {
-    fn drop(&mut self) {
-        if self.open.get() {
-            self.sections.close();
-        }
+        self.section
+            .get_or_init(|| self.counters.section(self.sections));
     }
 }
 
@@ -298,10 +311,17 @@ impl<'a> HashWriter<'a> {
         self.beside != Beside::Nothing
     }
 
-    /// Whether removing the objects of one key is visible to readers as several steps.
+    /// The changes made until the result is dropped are one for lookups.
     #[inline(always)]
-    pub(in crate::db) fn concurrent_bag(self) -> bool {
-        self.beside == Beside::BagLookups
+    pub(in crate::db) fn section(self, sections: &Sections) -> Section<'_> {
+        Section::open_if(self.concurrent(), sections)
+    }
+
+    /// [`Self::section`] for the removal of the objects of one key: only in a bag are there
+    /// several.
+    #[inline(always)]
+    pub(in crate::db) fn removal_section(self, sections: &Sections) -> Section<'_> {
+        Section::open_if(self.beside == Beside::BagLookups, sections)
     }
 
     /// `object->next = *link; *link = object`.
