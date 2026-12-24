@@ -2,7 +2,8 @@
 //! Port of erts/emulator/beam/erl_db_hash.c (db_erase_hash, db_erase_object_hash, db_take_hash), OTP-29.1.1.
 
 use super::fixed_deletions::add_fixed_deletion;
-use super::{HashBucket, HashNode, HashStorage, ets_hash, exact_key};
+use super::lookup::exact_key;
+use super::{HashBucket, HashNode, HashStorage, ets_hash};
 use crate::db::dbterm::db_free_term;
 use crate::db::dbterm::raw_lockless::HashWriter;
 use crate::db::flxctr::FlxCtr;

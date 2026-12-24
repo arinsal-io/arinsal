@@ -3,7 +3,8 @@
 
 use super::delete::free_term;
 use super::item_counters::{add_nitems, nitems_estimate};
-use super::{HashBucket, HashNode, HashStorage, ets_hash, exact_key};
+use super::lookup::exact_key;
+use super::{HashBucket, HashNode, HashStorage, ets_hash};
 use crate::db::db_alloc::erts_db_alc_mem_update;
 use crate::db::dbterm::raw_lockless::{HashWriter, Sections, relink, take_chain};
 use crate::db::raw::hash_table::HashLocks;
