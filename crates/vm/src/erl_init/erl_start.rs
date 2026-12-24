@@ -6,7 +6,6 @@ use super::early_init::early_init;
 use crate::Vm;
 use crate::beam_jit_main::{DEFAULT_PERF_DIRECTORY, PERF_DIRECTORY_SIZE};
 use arinsal_alloc::usage::{erts_fprintf_stderr_line, erts_usage};
-use std::path::Path;
 use std::sync::atomic::Ordering;
 
 /// `ERTS_ASYNC_THREAD_MIN_STACK_SIZE`, `ERTS_ASYNC_THREAD_MAX_STACK_SIZE` (erl_async.h).
@@ -78,13 +77,11 @@ pub(super) fn from(arg: &str, n: usize) -> &str {
 pub fn erl_start(
     argv: Vec<String>,
     pre: crate::natives::erl_cpu_topology::ErtsPreEarlyCpuTopology,
-    root: &Path,
     initial_env: &[(String, String)],
 ) -> Vm {
     let (mut vm, init, boot_argv) = erl_start_init(argv, pre, initial_env);
 
-    let erts_ebin = root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin"));
-    crate::boot::load_preloaded(&erts_ebin);
+    crate::boot::load_preloaded();
     arinsal_thr_progress::erl_init::erts_set_initialized();
     let init_pid = crate::boot::erl_first_process_otp_init(&mut vm, &init, &boot_argv);
     arinsal_term::ptab::set_erts_init_process_id(init_pid.into());

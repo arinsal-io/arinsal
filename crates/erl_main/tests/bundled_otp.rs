@@ -57,11 +57,8 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
     let temp = TempDir::new();
     let prefix = temp.0.join("prefix");
     let rejected_prefix = temp.0.join("wrong-version-prefix");
-    let bin_dir = prefix.join("bin");
-    let no_erl_path = temp.0.join("path-without-erl");
     let source = temp.0.join("compile_probe.erl");
-    fs::create_dir_all(&bin_dir).unwrap();
-    fs::create_dir_all(&no_erl_path).unwrap();
+    fs::create_dir_all(&prefix).unwrap();
     fs::write(
         &source,
         "-module(compile_probe).\n-export([run/0]).\nrun() -> lists:sum([1, 2, 3]).\n",
@@ -106,33 +103,26 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         String::from_utf8_lossy(&package.stdout)
     );
 
-    let arinsal = bin_dir.join("arinsal");
     let release_binary = repository.join("target/release/arinsal");
     let binary = if release_binary.is_file() {
         release_binary.as_path()
     } else {
         Path::new(env!("CARGO_BIN_EXE_arinsal"))
     };
-    fs::copy(binary, &arinsal).unwrap();
-    // tools/release/package.sh installs `erl_child_setup` next to the executable and links it
-    // as the bundle's `erts-17.1/bin/erl_child_setup`, where forker_start looks (`$BINDIR`).
-    let helper = binary.with_file_name("erl_child_setup");
+    let otp = prefix.join("lib/arinsal/otp");
+    let mut install = Command::new("bash");
+    install
+        .arg(repository.join("tools/release/install_runtime.sh"))
+        .arg(binary.parent().unwrap())
+        .arg(&otp)
+        .current_dir("/tmp");
+    let install = timed(install, "60");
     assert!(
-        helper.is_file(),
-        "build it with `cargo build -p arinsal_vm --bin erl_child_setup` (release when {} is): {}",
-        binary.display(),
-        helper.display()
+        install.status.success(),
+        "{}\nbuild the programs with `cargo build -p arinsal_vm --bin erl_child_setup -p arinsal_erts_etc --bins`",
+        String::from_utf8_lossy(&install.stderr)
     );
-    fs::copy(&helper, bin_dir.join("erl_child_setup")).unwrap();
-    std::os::unix::fs::symlink(
-        "../../../../../bin/erl_child_setup",
-        prefix.join(concat!(
-            "lib/arinsal/otp/erts-",
-            env!("ARINSAL_ERTS_VERSION"),
-            "/bin/erl_child_setup"
-        )),
-    )
-    .unwrap();
+    let erl = otp.join("bin/erl");
     let expression = format!(
         "io:format(\"root=~s~nstdlib=~s~ncompiler=~s~nroot_arg=~p~n\",[code:root_dir(),code:lib_dir(stdlib),code:lib_dir(compiler),init:get_argument(root)]), {{ok,Module,Binary}}=compile:file(\"{}\",[binary]), io:format(\"compiled=~p/~p~n\",[Module,byte_size(Binary)]), halt().",
         source.display()
@@ -151,10 +141,9 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
 
     let mut actual_command = arinsal_difftest::child::timeout();
     actual_command
-        .args(["60", arinsal.to_str().unwrap(), "-noshell", "-eval"])
+        .args(["60", erl.to_str().unwrap(), "-noshell", "-eval"])
         .arg(&expression)
-        .env("PATH", &no_erl_path)
-        .env("ERL_ROOTDIR", temp.0.join("deliberately-wrong-root"))
+        .env("PATH", "/usr/bin:/bin")
         .env("ROOTDIR", temp.0.join("deliberately-wrong-root"))
         .env(
             "BINDIR",
@@ -165,6 +154,7 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
             )),
         )
         .env_remove("ARINSAL_OTP_ROOT")
+        .env_remove("ERL_ROOTDIR")
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")
@@ -183,18 +173,17 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         "{}",
         String::from_utf8_lossy(&actual.stderr)
     );
-    let normalized = String::from_utf8(expected.stdout.clone()).unwrap().replace(
-        source_root.to_str().unwrap(),
-        prefix.join("lib/arinsal/otp").to_str().unwrap(),
-    );
+    let normalized = String::from_utf8(expected.stdout.clone())
+        .unwrap()
+        .replace(source_root.to_str().unwrap(), otp.to_str().unwrap());
     assert_eq!(String::from_utf8(actual.stdout).unwrap(), normalized);
     assert_eq!(actual.stderr, expected.stderr);
 
     let mut override_command = arinsal_difftest::child::timeout();
     override_command
-        .args(["60", arinsal.to_str().unwrap(), "-noshell", "-eval"])
+        .args(["60", erl.to_str().unwrap(), "-noshell", "-eval"])
         .arg(&expression)
-        .env("PATH", &no_erl_path)
+        .env("PATH", "/usr/bin:/bin")
         .env("ARINSAL_OTP_ROOT", &source_root)
         .env_remove("ERL_ROOTDIR")
         .env_remove("ROOTDIR")

@@ -12,6 +12,15 @@ installed and does not use an Erlang installation that is already there.
 | Linux, arm64 | `aarch64-unknown-linux-gnu` |
 | macOS, Apple silicon | `aarch64-apple-darwin` |
 
+The macOS build is made on macOS 15; older versions are not tested. The Linux
+builds need glibc 2.39 or later (Ubuntu 24.04, Debian 13). These libraries come
+from the system:
+
+| System | For `crypto` (TLS, Hex) | For the shell |
+|---|---|---|
+| Debian, Ubuntu | OpenSSL 3: `libssl3t64` | `libtinfo6` |
+| macOS | OpenSSL 3: `brew install openssl@3` | part of the system |
+
 ## Builds
 
 Each release has two builds for each platform:
@@ -21,8 +30,9 @@ Each release has two builds for each platform:
 | Server (default) | `29.1.1-1` | the runtime and the OTP libraries, without wx |
 | Desktop | `29.1.1-1-wx` | the same, plus wx and observer |
 
-On Linux the desktop build needs the wxWidgets 3.2 libraries, for example
-`libwxgtk3.2` and `libwxgtk-webview3.2` on Debian and Ubuntu.
+The desktop build needs the wxWidgets 3.2 libraries: `libwxgtk3.2-1t64`,
+`libwxgtk-gl3.2-1t64` and `libwxgtk-webview3.2-1t64`
+on Debian and Ubuntu, `brew install wxwidgets@3.2` on macOS.
 
 See [Versioning](versions.md) for what the version numbers mean.
 
@@ -49,12 +59,14 @@ mise use arinsal@29.1.1-1
 
 ## Release archive
 
-Download `arinsal-<version>-<target>.tar.gz` from the
-[releases page](https://github.com/arinsal-io/arinsal/releases), check it
-against `SHA256SUMS`, unpack it into an empty directory and put its `bin`
-directory first on `PATH`:
+Download `arinsal-<version>-<target>.tar.gz` and the file with the same name
+and `.sha256` at the end from the
+[releases page](https://github.com/arinsal-io/arinsal/releases). Check the
+archive, unpack it into an empty directory and put its `bin` directory first on
+`PATH`:
 
 ```sh
+sha256sum -c arinsal-29.1.1-1-x86_64-unknown-linux-gnu.tar.gz.sha256
 mkdir -p ~/.local/arinsal
 tar -xzf arinsal-29.1.1-1-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/arinsal
 export PATH="$HOME/.local/arinsal/bin:$PATH"
@@ -64,10 +76,20 @@ The archive contains:
 
 | Path | Contents |
 |---|---|
-| `bin/arinsal` | the runtime |
 | `bin/erl`, `bin/erlc`, `bin/escript` | the usual Erlang commands, run on Arinsal |
-| `bin/erl_child_setup` | helper that starts external programs for ports |
-| `lib/arinsal/otp` | the Erlang/OTP libraries |
+| `bin/dialyzer`, `bin/typer`, `bin/ct_run` | the tools of OTP |
+| `bin/epmd`, `bin/erl_call`, `bin/run_erl`, `bin/to_erl` | the programs for distributed and embedded nodes |
+| `bin/arinsal` | another name of `bin/erl`; `arinsal --version` prints the release |
+| `lib/arinsal/otp` | the installation in the layout of Erlang/OTP: `bin`, `erts-17.1`, `lib`, `releases`, `usr` |
+| `SHA256SUMS` | checksums of the files in the archive: `sha256sum -c SHA256SUMS` |
+
+On macOS use `shasum -a 256 -c` in place of `sha256sum -c`. The unpacked
+directory can be moved.
+
+What an Erlang/OTP installation can have and the archive does not: `jinterface`,
+the ODBC driver, the flex scanner of `megaco`, the manual pages, and the headers
+and libraries of the runtime's own C code (`erts-17.1/include/internal`,
+`erts-17.1/lib/internal`).
 
 Each release also has a `.debug.tar.gz` archive with debug symbols for crash
 analysis; it is not needed to run Arinsal.

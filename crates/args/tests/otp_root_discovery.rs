@@ -20,42 +20,16 @@ fn root_discovery_ignores_a_current_executable_named_erl() {
 }
 
 #[test]
-fn bundled_root_is_resolved_relative_to_the_arinsal_executable() {
-    use std::time::{SystemTime, UNIX_EPOCH};
+fn installed_root_is_two_levels_above_the_bin_directory_of_erts() {
+    use std::path::{Path, PathBuf};
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let prefix = std::env::temp_dir().join(format!("arinsal-bundle-root-{nonce}"));
-    let executable = prefix.join("bin/arinsal");
-    let root = prefix.join("lib/arinsal/otp");
-    std::fs::create_dir_all(root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin")))
-        .unwrap();
-    std::fs::create_dir_all(root.join("lib/kernel-11.0.4/ebin")).unwrap();
-    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-
+    let erts = concat!("erts-", env!("ARINSAL_ERTS_VERSION"));
+    let root = |program: String| arinsal_args::installed_otp_root(Path::new(&program));
     assert_eq!(
-        arinsal_args::bundled_otp_root_for_executable(&executable),
-        Some(root.clone())
+        root(format!("/opt/otp/{erts}/bin/arinsal")),
+        Some(PathBuf::from("/opt/otp"))
     );
-
-    let broken_prefix = prefix.join("broken-release");
-    let broken_bin = broken_prefix.join("bin");
-    std::fs::create_dir_all(&broken_bin).unwrap();
-    for launcher in ["erl", "erlc", "escript"] {
-        std::fs::write(broken_bin.join(launcher), "").unwrap();
-    }
-    // Launchers alone (e.g. a system Erlang in the same bin) are not a release.
-    assert_eq!(
-        arinsal_args::bundled_otp_root_for_executable(&broken_bin.join("arinsal")),
-        None
-    );
-    std::fs::create_dir_all(broken_prefix.join("lib/arinsal")).unwrap();
-    assert_eq!(
-        arinsal_args::bundled_otp_root_for_executable(&broken_bin.join("arinsal")),
-        Some(broken_prefix.join("lib/arinsal/otp"))
-    );
-
-    std::fs::remove_dir_all(prefix).unwrap();
+    assert_eq!(root("/repo/target/release/arinsal".into()), None);
+    assert_eq!(root("/usr/bin/arinsal".into()), None);
+    assert_eq!(root(format!("/opt/otp/{erts}/arinsal")), None);
 }

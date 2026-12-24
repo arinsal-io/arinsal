@@ -52,6 +52,10 @@ pub(crate) fn exit(
     reason: Term,
     want_ref: bool,
 ) -> PortOp {
+    // The node cannot start a program without its forker port.
+    if drv.drv_ptr() == crate::drv::io::forker_driver() {
+        return PortOp::Dropped;
+    }
     match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, true, "close") {
         Ok(imm) => {
             let done = deliver_exit(handle, bang, from, reason, false);
@@ -128,6 +132,9 @@ pub(super) fn port_sig_exit(port: Option<Port>, _state: u32, op: SigOp, data: &P
 /// Port of erts/emulator/beam/erl_process.c:14068 (`erts_proc_exit_handle_link`) and
 /// erts/emulator/beam/io.c:2212 (`port_sig_exit`), OTP-29.1.1.
 pub(crate) fn exit_for_process_termination(drv: Port, from: Pid, reason: Term) {
+    if drv.drv_ptr() == crate::drv::io::forker_driver() {
+        return;
+    }
     schedule(
         drv,
         from,

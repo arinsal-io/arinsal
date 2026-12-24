@@ -52,49 +52,34 @@ case "$build_root" in
     *) build_root="$repo/$build_root" ;;
 esac
 
-ARINSAL_RELEASE_VERSION="$version" cargo build --release \
+export ARINSAL_RELEASE_VERSION="$version"
+programs="$build_root/$target/release"
+binary="$programs/arinsal"
+# The programs of the runtime (erts/etc and erts/emulator in OTP).
+cargo build --release --target "$target" \
+    -p arinsal_erl_main --bin arinsal \
     -p arinsal_vm --bin erl_child_setup \
-    -p arinsal_erts_etc --bin arinsal_inet_gethost \
-    --target "$target"
-helper="$build_root/$target/release/erl_child_setup"
-inet_gethost="$build_root/$target/release/arinsal_inet_gethost"
-if [ ! -x "$helper" ]; then
-    echo "package.sh: erl_child_setup is missing: $helper" >&2
-    exit 1
-fi
-if [ ! -x "$inet_gethost" ]; then
-    echo "package.sh: arinsal_inet_gethost is missing: $inet_gethost" >&2
-    exit 1
-fi
+    -p arinsal_erts_etc --bins
 
-binary="$build_root/$target/release/arinsal"
-built_plain_arinsal=0
 if [ -n "${ARINSAL_OTP_ROOT:-}" ]; then
     otp_root=$ARINSAL_OTP_ROOT
 else
     otp_src="$repo/third_party/otp"
-    if [ ! -f "$otp_src/OTP_VERSION" ]; then
-        echo "package.sh: third_party/otp is missing; run ./tools/otp_sources.sh build" >&2
-        exit 1
-    fi
-    ARINSAL_RELEASE_VERSION="$version" cargo build --release \
-        -p arinsal_erl_main --bin arinsal --target "$target"
-    built_plain_arinsal=1
-    if [ ! -x "$binary" ]; then
-        echo "package.sh: release executable is missing: $binary" >&2
+    if [ ! -f "$otp_src/erts/etc/unix/Install.src" ]; then
+        echo "package.sh: third_party/otp has no erts sources; run ./tools/otp_sources.sh dev" >&2
         exit 1
     fi
     otp_root="$build_root/otp-${OTP_VERSION}-${target}${variant}"
     otp_work="$build_root/otp-build-work-${target}${variant}"
     rm -rf "$otp_root" "$otp_work"
+    # bash 3.2 (macOS) takes the expansion of an empty array for an unset variable.
     python3 "$repo/tools/release/build_otp.py" \
         --otp-src "$otp_src" \
         --out "$otp_root" \
         --work "$otp_work" \
         --arinsal "$binary" \
-        --erl-child-setup "$helper" \
-        --inet-gethost "$inet_gethost" \
-        "${wx_args[@]}"
+        --erl-child-setup "$programs/erl_child_setup" \
+        ${wx_args[@]+"${wx_args[@]}"}
     rm -rf "$otp_work"
 fi
 
@@ -111,139 +96,103 @@ if [ "${ARINSAL_WX:-0}" = "1" ]; then
     fi
 fi
 
-if [ "${ARINSAL_PGO:-1}" = "0" ]; then
-    if [ "$built_plain_arinsal" -eq 0 ]; then
-        ARINSAL_RELEASE_VERSION="$version" cargo build --release \
-            -p arinsal_erl_main --bin arinsal --target "$target"
-    fi
-else
-    ARINSAL_RELEASE_VERSION="$version" ARINSAL_OTP_ROOT="$otp_root" \
-        "$repo/tools/release/build_pgo.sh" --target "$target"
-fi
-if [ ! -x "$binary" ]; then
-    echo "package.sh: release executable is missing: $binary" >&2
-    exit 1
+if [ "${ARINSAL_PGO:-1}" != "0" ]; then
+    ARINSAL_OTP_ROOT="$otp_root" "$repo/tools/release/build_pgo.sh" --target "$target"
 fi
 
 dist="$repo/dist"
 mkdir -p "$dist"
-stage=$(mktemp -d "${TMPDIR:-/tmp}/arinsal-package.XXXXXX")
+stage=$(mktemp -d "$build_root/package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
 prefix="$stage/prefix"
-mkdir -p "$prefix/bin"
-cp "$binary" "$prefix/bin/arinsal"
-cp "$helper" "$prefix/bin/erl_child_setup"
+bundle="$prefix/lib/arinsal/otp"
+mkdir -p "$prefix/bin" "$stage/programs"
 
 "$repo/tools/release/bundle_otp.sh" "$otp_root" "$prefix"
-bundle="$prefix/lib/arinsal/otp"
 if [ -z "$variant" ]; then
     # The server variant has no wx driver, as an OTP built without wx.
     rm -rf "$bundle"/lib/wx-*/priv
 fi
-unstripped_binary_bytes=$(wc -c < "$prefix/bin/arinsal" | tr -d '[:space:]')
 
-sed -e "s/@ERTS_VERSION@/${ERTS_VERSION}/g" -e "s/@OTP_MAJOR@/${OTP_MAJOR}/g" <<'EOF' > "$prefix/bin/erl"
-#!/bin/sh
-set -eu
-self=$0
-while [ -L "$self" ]; do
-    dir=$(CDPATH='' cd -P "$(dirname "$self")" && pwd)
-    link=$(readlink "$self")
-    case "$link" in
-        /*) self=$link ;;
-        *) self=$dir/$link ;;
-    esac
+for program in arinsal erl_child_setup; do
+    cp "$programs/$program" "$stage/programs/"
 done
-bin=$(CDPATH='' cd -P "$(dirname "$self")" && pwd)
-root=$(CDPATH='' cd -P "$bin/../lib/arinsal/otp" && pwd)
-ERL_ROOTDIR=$root
-ROOTDIR=$root
-BINDIR=$root/erts-@ERTS_VERSION@/bin
-export ERL_ROOTDIR ROOTDIR BINDIR
-exec "$bin/arinsal" "$@"
-EOF
-
-sed -e "s/@ERTS_VERSION@/${ERTS_VERSION}/g" -e "s/@OTP_MAJOR@/${OTP_MAJOR}/g" <<'EOF' > "$prefix/bin/erlc"
-#!/bin/sh
-set -eu
-self=$0
-while [ -L "$self" ]; do
-    dir=$(CDPATH='' cd -P "$(dirname "$self")" && pwd)
-    link=$(readlink "$self")
-    case "$link" in
-        /*) self=$link ;;
-        *) self=$dir/$link ;;
-    esac
+for source in "$repo"/crates/erts_etc/src/bin/*.rs; do
+    program="arinsal_$(basename "$source" .rs)"
+    cp "$programs/$program" "$stage/programs/"
 done
-bin=$(CDPATH='' cd -P "$(dirname "$self")" && pwd)
-root=$(CDPATH='' cd -P "$bin/../lib/arinsal/otp" && pwd)
-ERL_ROOTDIR=$root
-ROOTDIR=$root
-BINDIR=$root/erts-@ERTS_VERSION@/bin
-export ERL_ROOTDIR ROOTDIR BINDIR
-exec "$bin/arinsal" -noinput -noshell -mode minimal \
-    -boot "$root/releases/@OTP_MAJOR@/no_dot_erlang" \
-    -s erl_compile compile_cmdline -extra "$@"
-EOF
 
-sed -e "s/@ERTS_VERSION@/${ERTS_VERSION}/g" -e "s/@OTP_MAJOR@/${OTP_MAJOR}/g" <<'EOF' > "$prefix/bin/escript"
-#!/bin/sh
-set -eu
-self=$0
-while [ -L "$self" ]; do
-    dir=$(CDPATH='' cd -P "$(dirname "$self")" && pwd)
-    link=$(readlink "$self")
-    case "$link" in
-        /*) self=$link ;;
-        *) self=$dir/$link ;;
-    esac
-done
-bin=$(CDPATH='' cd -P "$(dirname "$self")" && pwd)
-root=$(CDPATH='' cd -P "$bin/../lib/arinsal/otp" && pwd)
-ERL_ROOTDIR=$root
-ROOTDIR=$root
-BINDIR=$root/erts-@ERTS_VERSION@/bin
-export ERL_ROOTDIR ROOTDIR BINDIR
-exec "$bin/arinsal" +B -noshell -boot "$root/releases/@OTP_MAJOR@/no_dot_erlang" \
-    -run escript start -extra "$@"
-EOF
-chmod 755 "$prefix/bin/erl" "$prefix/bin/erlc" "$prefix/bin/escript"
-
-# erlexec puts both bundled directories ahead of the caller's PATH. These
-# relocatable entry points keep nested OTP tools from resolving a system erl.
-bundle="$prefix/lib/arinsal/otp"
-mkdir -p "$bundle/bin" "$bundle/erts-${ERTS_VERSION}/bin"
-for tool in erl erlc escript; do
-    ln -s "../../../../bin/$tool" "$bundle/bin/$tool"
-    ln -s "../../../../../bin/$tool" "$bundle/erts-${ERTS_VERSION}/bin/$tool"
-done
-ln -s "../../../../../bin/erl_child_setup" "$bundle/erts-${ERTS_VERSION}/bin/erl_child_setup"
-
+# strip_debug <file>...: an arm64 Mac kills a program whose signature does not match, and strip
+# changes the file after the linker signed it.
 case "$(uname -s)" in
     Darwin)
-        dsymutil "$prefix/bin/arinsal" -o "$stage/arinsal.dSYM"
+        dsymutil "$stage/programs/arinsal" -o "$stage/arinsal.dSYM"
         debug_item="$stage/arinsal.dSYM"
-        strip -S "$prefix/bin/arinsal"
+        strip_debug() {
+            strip -S "$@"
+        }
+        sign() {
+            codesign --force --sign - "$@"
+        }
         ;;
     Linux)
-        objcopy --only-keep-debug "$prefix/bin/arinsal" "$stage/arinsal.debug"
+        objcopy --only-keep-debug "$stage/programs/arinsal" "$stage/arinsal.debug"
         debug_item="$stage/arinsal.debug"
-        strip --strip-debug "$prefix/bin/arinsal"
+        strip_debug() {
+            strip --strip-debug "$@"
+        }
+        sign() {
+            :
+        }
         ;;
     *)
         echo "package.sh: unsupported packaging host: $(uname -s)" >&2
         exit 1
         ;;
 esac
-stripped_binary_bytes=$(wc -c < "$prefix/bin/arinsal" | tr -d '[:space:]')
+unstripped_binary_bytes=$(wc -c < "$stage/programs/arinsal" | tr -d '[:space:]')
+strip_debug "$stage"/programs/*
+sign "$stage"/programs/*
+stripped_binary_bytes=$(wc -c < "$stage/programs/arinsal" | tr -d '[:space:]')
+# Libraries of the applications, and the port programs of os_mon.
+for file in "$bundle"/lib/*/priv/lib/*.so "$bundle"/lib/wx-*/priv/*.so \
+    "$bundle"/lib/os_mon-*/priv/bin/*; do
+    if [ -f "$file" ]; then
+        strip_debug "$file"
+        sign "$file"
+    fi
+done
+for file in "$bundle"/lib/*/lib/*.a "$bundle"/usr/lib/*.a; do
+    if [ -f "$file" ]; then
+        strip_debug "$file"
+    fi
+done
+
+"$repo/tools/release/install_runtime.sh" "$stage/programs" "$bundle"
+
+# As `make install` does with --bindir: links to the programs of the OTP root.
+for program in "$bundle"/bin/*; do
+    if [ -x "$program" ]; then
+        name=${program##*/}
+        ln -s "../lib/arinsal/otp/bin/$name" "$prefix/bin/$name"
+    fi
+done
+# `arinsal` is a second name of `erl`: `arinsal --version` prints the release.
+ln -s ../lib/arinsal/otp/bin/erl "$prefix/bin/arinsal"
 
 cp "$repo/LICENSE" "$repo/NOTICE" "$prefix/"
-(cd "$prefix" && find bin lib LICENSE NOTICE -type f -print | LC_ALL=C sort | while IFS= read -r file; do
+sha256() {
     case "$(uname -s)" in
-        Darwin) shasum -a 256 "$file" ;;
-        Linux) sha256sum "$file" ;;
+        Darwin) shasum -a 256 "$@" ;;
+        Linux) sha256sum "$@" ;;
     esac
-done > SHA256SUMS)
+}
+(
+    cd "$prefix"
+    find bin lib LICENSE NOTICE -type f -print | LC_ALL=C sort | while IFS= read -r file; do
+        sha256 "$file"
+    done > SHA256SUMS
+)
 
 archive="arinsal-${version}-${target}${variant}.tar.gz"
 debug_archive="arinsal-${version}-${target}${variant}.debug.tar.gz"
@@ -251,14 +200,11 @@ tar -czf "$dist/$archive" -C "$prefix" bin lib LICENSE NOTICE SHA256SUMS
 tar -czf "$dist/$debug_archive" -C "$stage" "${debug_item##*/}"
 (
     cd "$dist"
-    case "$(uname -s)" in
-        Darwin) shasum -a 256 "$archive" > "$archive.sha256" ;;
-        Linux) sha256sum "$archive" > "$archive.sha256" ;;
-    esac
+    sha256 "$archive" > "$archive.sha256"
 )
 
-bin_size=$(du -sh "$prefix/bin" | awk '{print $1}')
-otp_size=$(du -sh "$prefix/lib/arinsal/otp/lib" | awk '{print $1}')
+bin_size=$(du -sh "$bundle/erts-${ERTS_VERSION}/bin" | awk '{print $1}')
+otp_size=$(du -sh "$bundle/lib" | awk '{print $1}')
 tarball_size=$(du -sh "$dist/$archive" | awk '{print $1}')
 debug_size=$(du -sh "$dist/$debug_archive" | awk '{print $1}')
 printf 'Package: %s\n' "$dist/$archive"
@@ -267,5 +213,5 @@ printf 'Debug symbols: %s\n' "$dist/$debug_archive"
 printf 'Binary bytes: unstripped=%s stripped=%s removed=%s\n' \
     "$unstripped_binary_bytes" "$stripped_binary_bytes" \
     "$((unstripped_binary_bytes - stripped_binary_bytes))"
-printf 'Sizes: bin=%s OTP-libraries=%s tarball=%s debug-archive=%s\n' \
+printf 'Sizes: erts-bin=%s OTP-libraries=%s tarball=%s debug-archive=%s\n' \
     "$bin_size" "$otp_size" "$tarball_size" "$debug_size"

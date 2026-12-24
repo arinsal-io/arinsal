@@ -4,7 +4,6 @@
 use crate::Vm;
 use arinsal_term::{AtomEncoding, Term, TermBuilder, VecHeap, global_atoms};
 use arinsal_thr_progress::erl_init::{ExitMode, erts_exit};
-use std::path::Path;
 
 pub use crate::natives::erl_cpu_topology::{
     ErtsPreEarlyCpuTopology, erts_pre_early_init_cpu_topology,
@@ -16,11 +15,11 @@ pub use crate::erl_init::erl_start;
 /// returns: the node ends through `erts_exit`.
 // Port of erts/emulator/sys/unix/erl_main.c (main) and erl_init.c:2617 (erl_start ending in
 // `erts_sys_main_thread()`), OTP-29.1.1.
-pub fn erl_main(argv: Vec<String>, root: &Path, initial_env: &[(String, String)]) -> ! {
+pub fn erl_main(argv: Vec<String>, initial_env: &[(String, String)]) -> ! {
     // "Must be done before we have a chance to spawn any scheduler threads."
     crate::sys_signals::sys_init_signal_stack();
     let pre = erts_pre_early_init_cpu_topology();
-    erl_start(argv, pre, root, initial_env);
+    erl_start(argv, pre, initial_env);
     crate::sys_signals::erts_sys_main_thread()
 }
 
@@ -90,26 +89,18 @@ fn ethr_std_alloc(size: usize) -> *mut std::ffi::c_void {
 // Port of erts/emulator/beam/erl_init.c:508 (load_preloaded) and erl_start's
 // `erts_end_staging_code_ix(); erts_commit_staging_code_ix();`, OTP-29.1.1: modules load in
 // the generated preload.c order, each name interned first.
-pub(crate) fn load_preloaded(erts_ebin: &Path) {
-    let staging = crate::code_ix::erts_start_staging_code_ix(PRELOADED.len());
-    for module in PRELOADED {
-        let path = erts_ebin.join(format!("{module}.beam"));
+pub(crate) fn load_preloaded() {
+    let staging = crate::code_ix::erts_start_staging_code_ix(PRE_LOADED.len());
+    for (module, code) in PRE_LOADED {
         let name = global_atoms()
             .put(module.as_bytes(), AtomEncoding::Latin1, true)
             .expect("a builtin preload module name");
-        let bytes = std::fs::read(&path).unwrap_or_else(|_| {
-            erts_exit(
-                ExitMode::Error,
-                &format!("Failed to find preloaded code for module {module}"),
-            )
-        });
-        let bytes = preload_strip(&bytes);
         // Port of erts/emulator/beam/beam_load.c:103-122 (erts_preload_module), OTP-29.1.1.
         let magic = crate::load::erts_alloc_loader_state();
         let stp = magic
             .downcast_ref::<crate::load::LoaderState>()
             .expect("allocated loader state");
-        if let Err(error) = crate::load::erts_prepare_loading(stp, Term::NIL, name, &bytes) {
+        if let Err(error) = crate::load::erts_prepare_loading(stp, Term::NIL, name, code) {
             drop(magic);
             let reason = crate::erl_printf::printf_t(error.reason(), -1);
             erts_exit(
@@ -126,71 +117,8 @@ pub(crate) fn load_preloaded(erts_ebin: &Path) {
     crate::port::io::drv_sig::keep_preloaded_port_command();
 }
 
-/// The beam a preloaded module is compiled into: only the chunks the loader needs, in chunk-id
-/// order. Line, debug and attribute chunks are dropped, so frames of preloaded modules have no
-/// file or line (`init:start_it/1` is `{init,start_it,1,[]}`), as in erl.
-// Port of erts/emulator/utils/make_preload (beam_strip), OTP-29.1.1.
-fn preload_strip(beam: &[u8]) -> Vec<u8> {
-    const NEEDED: [&[u8; 4]; 8] = [
-        b"Code", b"AtU8", b"ImpT", b"ExpT", b"StrT", b"FunT", b"LitT", b"Type",
-    ];
-    // A compressed module is not an IFF form: make_preload leaves it as it is.
-    if beam.len() < 12 || &beam[..4] != b"FOR1" || &beam[8..12] != b"BEAM" {
-        return beam.to_vec();
-    }
-    let mut chunks = std::collections::BTreeMap::new();
-    let mut rest = &beam[12..];
-    while rest.len() >= 8 {
-        let id: [u8; 4] = rest[..4].try_into().expect("four bytes");
-        let size = u32::from_be_bytes(rest[4..8].try_into().expect("four bytes")) as usize;
-        let padded = size.div_ceil(4) * 4;
-        let end = (8 + padded).min(rest.len());
-        chunks.insert(id, &rest[..end]);
-        rest = &rest[end..];
-    }
-    let body: Vec<u8> = chunks
-        .iter()
-        .filter(|(id, _)| NEEDED.contains(id))
-        .flat_map(|(_, chunk)| chunk.iter().copied())
-        .collect();
-    let mut out = Vec::with_capacity(body.len() + 12);
-    out.extend_from_slice(b"FOR1");
-    out.extend_from_slice(
-        &u32::try_from(body.len() + 4)
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-    out.extend_from_slice(b"BEAM");
-    out.extend_from_slice(&body);
-    out
-}
-
-/// Preloaded modules in the order of `PRELOAD_BEAM`.
-// Port of erts/emulator/Makefile.in:804-828 (ESOCK_PRELOAD_BEAM, PRELOAD_BEAM), OTP-29.1.1.
-const PRELOADED: [&str; 22] = [
-    "erts_code_purger",
-    "erl_init",
-    "init",
-    "prim_buffer",
-    "prim_eval",
-    "prim_inet",
-    "prim_file",
-    "zlib",
-    "socket_registry",
-    "prim_socket",
-    "prim_net",
-    "prim_zip",
-    "erl_prim_loader",
-    "erlang",
-    "erts_internal",
-    "erl_tracer",
-    "erts_literal_area_collector",
-    "erts_trace_cleaner",
-    "erts_dirty_process_signal_handler",
-    "atomics",
-    "counters",
-    "persistent_term",
-];
+// `PRE_LOADED`, the `pre_loaded[]` of preload.c: name and code of each module, written by build.rs.
+include!(concat!(env!("OUT_DIR"), "/preload.rs"));
 
 /// The global literals the owners' inits build.
 ///
@@ -293,7 +221,7 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, crate::eval_carrier:
         let mut argv = vec!["arinsal".to_owned(), "-noshell".into(), "-noinput".into()];
         apply_eval_plus_s_argv(&mut argv);
         let carrier = concat!(env!("CARGO_MANIFEST_DIR"), "/eval_carrier");
-        argv.extend(eval_carrier_args(Path::new(carrier)).expect("eval carrier"));
+        argv.extend(eval_carrier_args(std::path::Path::new(carrier)).expect("eval carrier"));
         let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
         let launch = arinsal_args::parse(&argv, &env)
             .unwrap_or_else(|error| panic!("test node arguments: {error:?}"));
@@ -304,12 +232,7 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, crate::eval_carrier:
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), launch.path.clone()),
         ];
-        let mut vm = TestNode::new(erl_start(
-            launch.emu_argv.clone(),
-            pre,
-            Path::new(&launch.root_dir),
-            &initial_env,
-        ));
+        let mut vm = TestNode::new(erl_start(launch.emu_argv.clone(), pre, &initial_env));
         let init = Term::atom(global_atoms().intern("init").expect("intern init"));
         for _ in 0..12_000 {
             // `init:get_status/0` calls the registered `init`, which `init:boot/1` registers first.

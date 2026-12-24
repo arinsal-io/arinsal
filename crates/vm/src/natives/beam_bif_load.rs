@@ -51,35 +51,12 @@ pub(crate) extern "C" fn pre_loaded_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
+    use crate::boot::PRE_LOADED;
     let mut process = crate::CP::bif_p(c_p);
-    const PRELOADED: [&str; 22] = [
-        "persistent_term",
-        "counters",
-        "atomics",
-        "erts_dirty_process_signal_handler",
-        "erts_trace_cleaner",
-        "erts_literal_area_collector",
-        "erl_tracer",
-        "erts_internal",
-        "erlang",
-        "erl_prim_loader",
-        "prim_zip",
-        "prim_net",
-        "prim_socket",
-        "socket_registry",
-        "zlib",
-        "prim_file",
-        "prim_inet",
-        "prim_eval",
-        "prim_buffer",
-        "init",
-        "erl_init",
-        "erts_code_purger",
-    ];
     let mut heap = crate::ProcessHeapHandle(process.heap_mut());
-    let mut block = HeapReservation::new(&mut heap, PRELOADED.len() * 2);
+    let mut block = HeapReservation::new(&mut heap, PRE_LOADED.len() * 2);
     let mut builder = TermBuilder::new(&mut block);
-    PRELOADED.into_iter().rev().fold(Term::NIL, |list, name| {
+    PRE_LOADED.iter().fold(Term::NIL, |list, (name, _)| {
         builder.cons(crate::atom_cache::put(name), list)
     })
 }

@@ -98,9 +98,6 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
             }
         }
     }
-    if args.iter().any(|arg| arg == "-emu_args") {
-        eprintln!("arinsal: ignoring -emu_args");
-    }
     let launch = match parse(&argv, &LaunchEnv(environment)) {
         Ok(launch) => launch,
         Err(error) => {
@@ -109,6 +106,19 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
             std::process::exit(status);
         }
     };
+    // Port of erts/etc/common/erlexec.c:1170-1191 (print_qouted_cmd_exit, print_args_exit,
+    // verbose), OTP-29.1.1.
+    if let Some(text) = &launch.print_and_exit {
+        drop(std::io::stdout().write_all(text.as_bytes()));
+        std::process::exit(0);
+    }
+    if launch.verbose && !detached_child {
+        let emulator = format!("{}/beam.smp", launch.bin_dir);
+        println!(
+            "Executing: {emulator} {emulator} {}\n",
+            launch.emu_argv[1..].join(" ")
+        );
+    }
     // Port of erts/etc/common/erlexec.c:1131 (start_epmd_daemon), OTP-29.1.1: before the
     // emulator starts or detaches, so a detached child does not start epmd again.
     if let Some(epmd) = launch.epmd_daemon.as_deref().filter(|_| !detached_child) {
@@ -148,7 +158,6 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         ("ROOTDIR".to_owned(), launch.root_dir.clone()),
     ];
     seeded.extend(launch.set_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let root = PathBuf::from(&launch.root_dir);
     // erl_main.c: `erl_start(argc, argv)` on the main thread, which ends in
     // `erts_sys_main_thread` and never returns; the node ends through `erts_exit`. erlexec
     // execs the emulator, whose argv[0] is its own path.
@@ -157,5 +166,5 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         .unwrap_or_else(|_| PathBuf::from("arinsal"))
         .display()
         .to_string();
-    arinsal_vm::boot::erl_main(emu_argv, &root, &seeded)
+    arinsal_vm::boot::erl_main(emu_argv, &seeded)
 }

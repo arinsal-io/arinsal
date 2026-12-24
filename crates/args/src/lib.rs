@@ -154,6 +154,11 @@ pub struct Launch {
     /// `"$BINDIR/epmd" -daemon` or the `-epmd` value, for a node with `-sname` or
     /// `-name` unless `-start_epmd false` or `-no_epmd` turns it off.
     pub epmd_daemon: Option<String>,
+    /// Text that erlexec prints instead of starting the emulator (`-emu_args_exit`,
+    /// `-emu_name_exit`, `-emu_qouted_cmd_exit`).
+    pub print_and_exit: Option<String>,
+    /// `-emu_args`: print the emulator command before it runs.
+    pub verbose: bool,
 }
 
 impl Launch {
@@ -263,15 +268,23 @@ fn plus_m_takes_separate_value(rest: &str) -> bool {
 /// option loop) and `erts/preloaded/src/init.erl` (`parse_boot_args`), OTP-29.1.1.
 pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsError> {
     let argv: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
-    // An installed Arinsal release is self-contained. Only the explicit
-    // Arinsal override may take precedence over its adjacent OTP bundle.
-    let arinsal_override = env.get("ARINSAL_OTP_ROOT").filter(|root| !root.is_empty());
-    let bundled_root = bundled_otp_root().map(|root| root.to_string_lossy().into_owned());
-    let erl_root_override = env.get("ERL_ROOTDIR").filter(|root| !root.is_empty());
-    let root_override = arinsal_override.or(bundled_root).or(erl_root_override);
+    // Port of erts/etc/common/erlexec.c:1680 (get_parameters), OTP-29.1.1: ROOTDIR and BINDIR
+    // from the `erl` script, or else the directory of the program.
+    let root_override = env
+        .get("ARINSAL_OTP_ROOT")
+        .filter(|root| !root.is_empty())
+        .or_else(|| env.get("ERL_ROOTDIR").filter(|root| !root.is_empty()));
     let root_dir = root_override
         .clone()
         .or_else(|| env.get("ROOTDIR").filter(|root| !root.is_empty()))
+        .or_else(|| {
+            let executable = std::env::current_exe().ok()?;
+            Some(
+                installed_otp_root(&executable)?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
         .or_else(|| infer_root(argv.first().copied().unwrap_or("")))
         .or_else(|| discover_otp_root(env))
         .unwrap_or_default();
@@ -345,6 +358,10 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     let mut proto_dist = false;
     let mut start_epmd = true;
     let mut epmd_prog: Option<String> = None;
+    let mut print_args_exit = false;
+    let mut print_name_exit = false;
+    let mut print_quoted_cmd_exit = false;
+    let mut verbose = false;
     while i < args.len() {
         let token = &args[i];
         if extra {
@@ -393,22 +410,53 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
             i += 2;
             continue;
         }
-        if matches!(
-            token.as_str(),
-            "-compile"
-                | "-make"
-                | "-man"
-                | "-version"
-                | "-start_erl"
-                | "-emu_args_exit"
-                | "-emu_name_exit"
-                | "-emu_qouted_cmd_exit"
-        ) {
+        if token == "-man" {
             return Err(ArgsError::UnsupportedOption(token.clone()));
         }
-        if token == "-emu_args" {
-            i += 1;
-            continue;
+        // Port of erts/etc/common/erlexec.c:663 (-compile), :718 (-emu_args*), :757 (-make) and
+        // :857 (-version), OTP-29.1.1.
+        match token.as_str() {
+            "-compile" => {
+                init_tokens
+                    .extend(["-noshell", "-noinput", "-s", "c", "lc_batch"].map(String::from));
+                emu_argv.push("-B".into());
+                i += 1;
+                continue;
+            }
+            "-make" => {
+                init_tokens.extend(
+                    ["-noshell", "-noinput", "-s", "make", "all_or_nothing"].map(String::from),
+                );
+                emu_argv.push("-B".into());
+                // The rest of the command line is skipped, and the node halts afterwards.
+                init_tokens.extend(["-s", "erlang", "halt"].map(String::from));
+                break;
+            }
+            "-version" => {
+                emu_argv.push("-V".into());
+                i += 1;
+                continue;
+            }
+            "-emu_args" => {
+                verbose = true;
+                i += 1;
+                continue;
+            }
+            "-emu_args_exit" => {
+                print_args_exit = true;
+                i += 1;
+                continue;
+            }
+            "-emu_name_exit" => {
+                print_name_exit = true;
+                break;
+            }
+            "-emu_qouted_cmd_exit" => {
+                print_quoted_cmd_exit = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
         if token == "-epmd" {
             // Port of erts/etc/common/erlexec.c:728 (-epmd), OTP-29.1.1: the command replaces
@@ -511,6 +559,23 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     // Port of erts/etc/common/erlexec.c:1131 and :1328 (start_epmd_daemon), OTP-29.1.1.
     let epmd_daemon = (is_distributed && start_epmd)
         .then(|| epmd_prog.unwrap_or_else(|| format!("\"{bin_dir}/epmd\" -daemon")));
+    let emulator = emulator_file(emu_type.as_deref(), emu_flavor.as_deref().unwrap_or("smp"));
+    // Port of erts/etc/common/erlexec.c:720 (-emu_name_exit) and :1170-1184
+    // (print_qouted_cmd_exit, print_args_exit), OTP-29.1.1.
+    let print_and_exit = if print_name_exit {
+        Some(format!("{emulator}\n"))
+    } else if print_quoted_cmd_exit {
+        let mut text = format!("\"{bin_dir}/{emulator}\" ");
+        for arg in &emu_argv[1..] {
+            text.push_str(&format!("\"{arg}\" "));
+        }
+        text.push('\n');
+        Some(text)
+    } else if print_args_exit {
+        Some(emu_argv[1..].iter().map(|arg| format!("{arg}\n")).collect())
+    } else {
+        None
+    };
     Ok(Launch {
         path,
         boot_script: first("boot"),
@@ -526,26 +591,18 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         set_env,
         boot_args,
         epmd_daemon,
+        print_and_exit,
+        verbose,
     })
 }
 
-/// Find the OTP tree bundled beside the running `arinsal` executable.
-pub fn bundled_otp_root() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    bundled_otp_root_for_executable(&executable)
-}
-
-/// Resolve the bundle location for an executable at `<prefix>/bin/arinsal`.
-pub fn bundled_otp_root_for_executable(executable: &Path) -> Option<PathBuf> {
+/// The OTP root of an installed runtime, whose program is `<root>/erts-<vsn>/bin/<name>`.
+pub fn installed_otp_root(executable: &Path) -> Option<PathBuf> {
     let bin = executable.parent()?;
-    if bin.file_name()?.to_str()? != "bin" {
-        return None;
-    }
-    let prefix = bin.parent()?;
-    let root = prefix.join("lib/arinsal/otp");
-    // `lib/arinsal` marks an installed release: a missing bundle inside it
-    // must fail loudly rather than fall back to a system Erlang.
-    prefix.join("lib/arinsal").is_dir().then_some(root)
+    let erts = bin.parent()?;
+    (bin.file_name()? == "bin"
+        && erts.file_name()? == concat!("erts-", env!("ARINSAL_ERTS_VERSION")))
+    .then(|| erts.parent().map(Path::to_path_buf))?
 }
 
 /// Discover the OTP root through an `erl` executable other than this process.
@@ -791,14 +848,20 @@ fn missing_erl_argument(flag: &str) -> ArgsError {
     ArgsError::ErlDiagnostic(format!("Missing argument(s) for '{flag}'.\n{ERL_USAGE}\n"))
 }
 
-// Port of erts/etc/common/erlexec.c:350 (add_extra_suffixes) and
-// :1240 (the ENOENT type/flavor report), OTP-29.1.1.
-fn validate_emulator(bindir: &str, emu_type: Option<&str>, flavor: &str) -> Result<(), ArgsError> {
-    let file = match emu_type {
+// Port of erts/etc/common/erlexec.c:350 (add_extra_suffixes), OTP-29.1.1.
+fn emulator_file(emu_type: Option<&str>, flavor: &str) -> String {
+    match emu_type {
         Some(kind) if kind != "opt" => format!("beam.{kind}.{flavor}"),
         _ => format!("beam.{flavor}"),
-    };
-    if Path::new(bindir).join(file).is_file() {
+    }
+}
+
+// Port of erts/etc/common/erlexec.c:1240 (the ENOENT type/flavor report), OTP-29.1.1.
+fn validate_emulator(bindir: &str, emu_type: Option<&str>, flavor: &str) -> Result<(), ArgsError> {
+    if Path::new(bindir)
+        .join(emulator_file(emu_type, flavor))
+        .is_file()
+    {
         return Ok(());
     }
     let combos = emulator_combinations(bindir);

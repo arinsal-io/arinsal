@@ -177,7 +177,8 @@ train() {
     BINDIR="$otp_root/erts-${ERTS_VERSION}/bin" \
         "$inst_bin" "$@" -noshell -pa "$pgo_work/ebin"
 }
-train +S 8 +sbt db "${train_args[@]}" > "$pgo_work/train.log"
+# +stbt: macOS has no thread affinity, and +sbt ends the node there.
+train +S 8 +stbt db "${train_args[@]}" > "$pgo_work/train.log"
 
 echo "build_pgo.sh: [2/4] training on pgo_net"
 "$erlc_bin" -o "$pgo_work/ebin" "$repo/tools/release/pgo_net.erl"

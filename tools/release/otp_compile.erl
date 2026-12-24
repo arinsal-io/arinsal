@@ -178,7 +178,13 @@ exec_step({make_script, WorkDir, RelBase, Opts}) ->
         end
     after
         _ = file:set_cwd(OldCwd)
-    end.
+    end;
+
+%% The rule RELEASES.src of erts/start_scripts/Makefile.
+exec_step({create_releases, ReleasesDir, RelFile}) ->
+    ok = release_handler:create_RELEASES("%ERL_ROOT%", ReleasesDir, RelFile, []),
+    ok = file:rename(filename:join(ReleasesDir, "RELEASES"),
+                     filename:join(ReleasesDir, "RELEASES.src")).
 
 compile_one({SrcFile, Opts}) ->
     OutDir = proplists:get_value(outdir, Opts, "."),

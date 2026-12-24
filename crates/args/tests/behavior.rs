@@ -185,10 +185,6 @@ fn erlexec_passes_unknown_switches_to_the_emulator() {
         parse(&["erl", "+S"], &env),
         Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("Missing argument(s) for '+S'.")
     ));
-    assert!(matches!(
-        parse(&["erl", "-make"], &env),
-        Err(ArgsError::UnsupportedOption(_))
-    ));
 }
 
 #[test]

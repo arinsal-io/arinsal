@@ -169,6 +169,13 @@ fn flag_families_match_erl_boot_arguments() {
             &with_port,
         ),
         ("-detached", &["-detached"], &env),
+        ("-version", &["-version"], &env),
+        ("-compile", &["-compile", "a", "b", "+A", "1"], &env),
+        (
+            "-make skips the rest",
+            &["-pa", "x", "-make", "+A", "1", "-extra", "y"],
+            &env,
+        ),
         (
             "emulator flags become emulator switches",
             &[
@@ -271,5 +278,34 @@ fn flag_family_rejections_match_erl() {
                 );
             }
         }
+    }
+}
+
+/// The options that print the command erlexec would run, instead of running it.
+#[test]
+fn print_options_match_erl() {
+    if !erl_available() {
+        eprintln!("skipping print_options_match_erl: erl is unavailable");
+        return;
+    }
+    let env = setup_env();
+    for args in [
+        &["-noshell", "+A", "1", "-emu_args_exit"][..],
+        &["-emu_args_exit", "-version", "-extra", "a"],
+        &["-noshell", "-emu_name_exit", "-sname"],
+        &["+A", "1", "-emu_qouted_cmd_exit", "-foo", "bar"],
+    ] {
+        let mut command = reference_erl();
+        command.args(args);
+        apply_env(&mut command, &env);
+        let output = command.output().expect("erl executable");
+        assert!(output.status.success(), "{args:?}");
+        let argv: Vec<&str> = std::iter::once("erl").chain(args.iter().copied()).collect();
+        let launch = parse(&argv, &env).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        assert_eq!(
+            launch.print_and_exit.as_deref(),
+            Some(String::from_utf8(output.stdout).unwrap().as_str()),
+            "{args:?}"
+        );
     }
 }

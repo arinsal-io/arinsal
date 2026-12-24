@@ -7,10 +7,10 @@ No installed Erlang/OTP (`erl`/`erlc`) is required:
      then switches to the freshly built OTP compiler and compiles every OTP
      application's `.erl` modules, generators (yecc, asn1, diameter, snmp, unicode),
      `.app`/`.appup` files, and `erts` preloaded modules.
-  3. Compiles OTP application C NIFs and port programs (`asn1`, `crypto` with OpenSSL,
-     `runtime_tools`, `os_mon`; `wx` only with `--wx`) against OTP's NIF/driver headers.
-  4. Generates OTP release boot scripts (`start.boot`, `start_clean.boot`,
-     `no_dot_erlang.boot`, `start_sasl.boot`) via `systools:make_script`.
+  3. Compiles the C code of the OTP applications (`asn1`, `crypto` with OpenSSL, `erl_interface`,
+     `runtime_tools`, `os_mon`; `wx` only with `--wx`) with the flags OTP's configure finds.
+  4. Generates the OTP release files (boot scripts, `RELEASES.src`) via `systools`.
+  5. Copies the source files OTP installs and the runtime (`install_runtime.sh`).
 
 Never writes into `third_party/otp`; all intermediates and outputs live under `--out`
 and `--work`.
@@ -277,12 +277,22 @@ def write_substituted(src: pathlib.Path, dst: pathlib.Path, subs: dict[str, str]
     dst.write_text(text)
 
 
+# Files of the source tree that OTP's release targets do not install.
+NOT_INSTALLED = shutil.ignore_patterns(
+    ".gitignore", "Makefile", "Makefile.in", "*.mk", "*.license", "vendor.info", "*.bat"
+)
+
+
 def copy_tree_if_exists(src: pathlib.Path, dst: pathlib.Path) -> None:
     if not src.is_dir():
         return
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(src, dst)
+    shutil.copytree(src, dst, ignore=NOT_INSTALLED)
+    # A directory that held only such files is not installed either.
+    for directory, _, _ in os.walk(dst, topdown=False):
+        if not os.listdir(directory):
+            os.rmdir(directory)
 
 
 def copy_matching_files(src_dir: pathlib.Path, dst_dir: pathlib.Path, names: list[str]) -> None:
@@ -301,7 +311,6 @@ class OtpBuilder:
         work_dir: pathlib.Path,
         arinsal_bin: pathlib.Path,
         erl_child_setup: pathlib.Path,
-        inet_gethost: pathlib.Path,
         enable_wx: bool,
         jobs: int,
     ) -> None:
@@ -310,7 +319,6 @@ class OtpBuilder:
         self.work_dir = work_dir.resolve()
         self.arinsal = arinsal_bin.resolve()
         self.erl_child_setup = erl_child_setup.resolve()
-        self.inet_gethost = inet_gethost.resolve()
         self.enable_wx = enable_wx
         self.jobs = jobs
         self.cc = detect_cc()
@@ -320,10 +328,13 @@ class OtpBuilder:
         self.epmd_vars = read_epmd_vars(self.otp_src)
         self.repo_tools = pathlib.Path(__file__).resolve().parent
         self.versions: dict[str, str] = {}
-        for d in sorted((self.otp_src / "lib").iterdir()):
-            if d.is_dir() and (d / "vsn.mk").is_file():
-                self.versions[d.name] = read_app_version(self.otp_src, d.name)
         self.skipped: list[tuple[str, str]] = []
+        for d in sorted((self.otp_src / "lib").iterdir()):
+            if d.name == "jinterface":
+                # OTP's configure leaves it out as well on a host without javac.
+                self.skipped.append((d.name, "Java-only application (requires a JDK)"))
+            elif d.is_dir() and (d / "vsn.mk").is_file():
+                self.versions[d.name] = read_app_version(self.otp_src, d.name)
         self.manifest_idx = 0
 
     def app_out(self, app: str) -> pathlib.Path:
@@ -1135,6 +1146,16 @@ class OtpBuilder:
         self.write_app_files("common_test")
         copy_tree_if_exists(ct_root / "include", self.app_out("common_test") / "include")
         copy_tree_if_exists(ct_root / "priv", self.app_out("common_test") / "priv")
+        ct_ext = self.app_out("common_test") / "proper_ext"
+        steps.append(
+            (
+                A("compile_batch"),
+                [
+                    (str(p), self.std_opts(ct_ext, includes=[ct_root / "include"]))
+                    for p in sorted((ct_root / "proper_ext").glob("*.erl"))
+                ],
+            )
+        )
 
         # --- tools (xref_parser.yrl + modules) ---
         tl_root = self.app_src("tools")
@@ -1445,42 +1466,159 @@ class OtpBuilder:
         ei_root = self.app_src("erl_interface")
         self.write_app_files("erl_interface")
         copy_tree_if_exists(ei_root / "include", self.app_out("erl_interface") / "include")
-        # jinterface is Java-only (requires javac, no BEAM modules)
-        if (self.otp_src / "lib/jinterface").is_dir():
-            self.skipped.append(("jinterface", "Java-only application (no BEAM modules; requires JDK)"))
 
         return steps
 
-    def detect_openssl(self) -> tuple[list[str], list[str]]:
-        """Return (cflags, ldflags) for OpenSSL libcrypto."""
-        for pkg in ("libcrypto", "openssl"):
-            proc = subprocess.run(["pkg-config", "--cflags", pkg], capture_output=True, text=True)
-            if proc.returncode == 0:
-                cflags = shlex.split(proc.stdout)
-                lproc = subprocess.run(["pkg-config", "--libs", pkg], capture_output=True, text=True, check=True)
-                ldflags = shlex.split(lproc.stdout)
-                return cflags, ldflags
-        # Homebrew fallback on macOS
-        if sys.platform == "darwin":
-            proc = subprocess.run(["brew", "--prefix", "openssl@3"], capture_output=True, text=True)
-            if proc.returncode == 0:
-                prefix = proc.stdout.strip()
-                return [f"-I{prefix}/include"], [f"-L{prefix}/lib", "-lcrypto"]
-        return [], ["-lcrypto"]
+    def configure(self, app: str, *args: str) -> dict[str, list[str]]:
+        """Run lib/<app>/configure outside the source tree and return its output variables.
 
-    def shlib_flags(self) -> list[str]:
-        if sys.platform == "darwin":
-            return ["-bundle", "-undefined", "dynamic_lookup"]
-        return ["-shared"]
+        OTP's Makefiles take their compiler, flags and defines from there: it knows what the
+        C sources need with the compiler, the libraries and the platform at hand.
+        """
+        conf_dir = self.work_dir / "configure" / app
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [str(self.app_src(app) / "configure"), *args],
+            cwd=conf_dir,
+            env={**os.environ, "ERL_TOP": str(self.otp_src)},
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"lib/{app}/configure failed:\n{proc.stdout}\n{proc.stderr}")
+        # The end of config.log lists every output variable as NAME='value'.
+        log = (conf_dir / "config.log").read_text()
+        found = re.findall(r"^(\w+)='(.*?)'$", log, re.M | re.S)
+        return {name: shlex.split(value) for name, value in found}
+
+    def shlib_flags(self, ldflags: list[str]) -> list[str]:
+        """Linker flags for a library that the runtime loads.
+
+        On macOS configure names the program that loads it, ERL_TOP/bin/<host>/beam.smp, for the
+        linker to check the NIF symbols against. This build has no such file: the symbols are
+        looked up when the library is loaded.
+        """
+        if "-bundle_loader" not in ldflags:
+            return ldflags
+        at = ldflags.index("-bundle_loader")
+        return [*ldflags[:at], "-undefined", "dynamic_lookup", *ldflags[at + 2 :]]
+
+    def run_cc(self, cmd: list[str], what: str, cwd: pathlib.Path | None = None) -> None:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"C build failed ({what}):\n{shlex.join(cmd)}\n{proc.stderr}")
+
+    def compile_all(self, commands: dict[pathlib.Path, list[str]]) -> None:
+        """Run compiler commands that end with `-c <source>` in parallel, one for each object file.
+
+        As in OTP's Makefiles the compiler runs in the directory of the source: exceptions of
+        crypto hold the file name that the compiler was given.
+        """
+
+        def compile_one(item: tuple[pathlib.Path, list[str]]) -> None:
+            obj, [*cmd, source] = item
+            path = pathlib.Path(source)
+            self.run_cc([*cmd, path.name, "-o", str(obj)], source, cwd=path.parent)
+
+        with ThreadPoolExecutor(max_workers=self.jobs) as pool:
+            for _ in pool.map(compile_one, commands.items()):
+                pass
 
     def build_native_libs(self, usr_include: pathlib.Path) -> None:
         print("  [otp] compiling native NIFs and port programs...")
-        cc = self.cc
-        shflags = self.shlib_flags()
+        # Homebrew's openssl@3 is keg-only: neither the compiler nor configure finds it alone.
+        ssl_args = []
+        if sys.platform == "darwin":
+            brew = subprocess.run(
+                ["brew", "--prefix", "openssl@3"], capture_output=True, text=True, check=True
+            )
+            ssl_args = [f"--with-ssl={brew.stdout.strip()}"]
+        crypto = self.configure("crypto", *ssl_args)
+        # The DED_* flags (dynamic Erlang drivers) are the same in every configure of OTP;
+        # asn1 and runtime_tools have none of their own.
+        ded_cc = [*crypto["DED_CC"], *crypto["DED_CFLAGS"], f"-I{usr_include}"]
+        ded_ld = [*crypto["DED_LD"], *self.shlib_flags(crypto["DED_LDFLAGS"])]
+
+        self.build_asn1_native(ded_cc, ded_ld)
+        self.build_crypto_native(crypto, ded_cc, ded_ld)
+        self.build_runtime_tools_native(ded_cc, ded_ld)
+        ei = self.configure("erl_interface")
+        self.build_erl_interface(ei)
+        self.build_os_mon_native(ei)
+
+        self.skipped.append(("public_key/c_src", "Windows-only NIF (Makefile restricts to TARGET=win32)"))
+        self.skipped.append(("odbc/c_src", "optional port program (odbcserver requires unixODBC)"))
+        if self.enable_wx:
+            self.build_wx_native(usr_include)
+        else:
+            self.skipped.append(("wx/c_src", "desktop -wx variant only (pass --wx / ARINSAL_WX=1)"))
+
+    def build_asn1_native(self, ded_cc: list[str], ded_ld: list[str]) -> None:
+        # The files and rules of lib/asn1/c_src/Makefile.
+        obj = self.work_dir / "obj/asn1_erl_nif.o"
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        lib = self.app_out("asn1") / "priv/lib/asn1rt_nif.so"
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        src = self.app_src("asn1") / "c_src/asn1_erl_nif.c"
+        self.compile_all({obj: [*ded_cc, "-O3", "-c", str(src)]})
+        self.run_cc([*ded_ld, "-o", str(lib), str(obj)], lib.name)
+
+    def build_crypto_native(
+        self, conf: dict[str, list[str]], ded_cc: list[str], ded_ld: list[str]
+    ) -> None:
+        # The files and rules of lib/crypto/c_src/Makefile.in.
+        c_src = self.app_src("crypto") / "c_src"
+        obj_dir = self.work_dir / "obj/crypto"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        lib_dir = self.app_out("crypto") / "priv/lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        if conf["SSL_DYNAMIC_ONLY"] != ["yes"]:
+            raise RuntimeError("lib/crypto/configure found no shared libcrypto")
+        cflags = [
+            *ded_cc,
+            *conf["SSL_FLAGS"],
+            *conf["DEFS"],
+            "-DHAVE_DYNAMIC_CRYPTO_LIB",
+            f"-DDISABLE_EVP_DH={conf['CRYPTO_DISABLE_EVP_DH'][0]}",
+            f"-DDISABLE_EVP_HMAC={conf['CRYPTO_DISABLE_EVP_HMAC'][0]}",
+            *conf["SSL_INCLUDE"],
+        ]
+        link = [
+            *conf["SSL_DED_LD_RUNTIME_LIBRARY_PATH"],
+            f"-L{conf['SSL_LIBDIR'][0]}",
+            f"-l{conf['SSL_CRYPTO_LIBNAME'][0]}",
+            *conf["SSL_EXTRA_LIBS"],
+        ]
+        makefile = (c_src / "Makefile.in").read_text()
+        listed = re.search(r"^CRYPTO_OBJS = (.*?[^\\])\n", makefile, re.M | re.S)
+        assert listed, "CRYPTO_OBJS is missing in lib/crypto/c_src/Makefile.in"
+        libs = {
+            "crypto": (re.findall(r"\$\(OBJDIR\)/(\w+)", listed[1]), link),
+            "crypto_callback": (["crypto_callback"], []),
+        }
+        if conf["DISABLE_OTP_TEST_ENGINE"] == ["yes"]:
+            self.skipped.append(("crypto/otp_test_engine.so", "OpenSSL without the ENGINE API"))
+        else:
+            libs["otp_test_engine"] = (["otp_test_engine"], link)
+        commands = {}
+        for stem in (stem for stems, _ in libs.values() for stem in stems):
+            extra = []
+            if stem in ("engine", "pkey", "otp_test_engine"):
+                extra = conf["CRYPTO_NO_DEPRECATE_WARN"]
+            commands[obj_dir / f"{stem}.o"] = [*cflags, *extra, "-c", str(c_src / f"{stem}.c")]
+        self.compile_all(commands)
+        for name, (stems, libs_flags) in libs.items():
+            objs = [str(obj_dir / f"{stem}.o") for stem in stems]
+            self.run_cc(
+                [*ded_ld, "-o", str(lib_dir / f"{name}.so"), *objs, *libs_flags], f"{name}.so"
+            )
+
+    def build_runtime_tools_native(self, ded_cc: list[str], ded_ld: list[str]) -> None:
+        # The files and rules of lib/runtime_tools/c_src/Makefile.in. It compiles against the
+        # headers of the emulator; these three have what the sources use of them:
+        # erts/emulator/beam/sys.h (SET_NONBLOCKING) and dtrace-wrapper.h without DTrace or LTTng.
         c_cfg_dir = self.work_dir / "c_config"
         c_cfg_dir.mkdir(parents=True, exist_ok=True)
-        # Minimal headers for runtime_tools (port of erts/emulator/beam/sys.h:666 for
-        # WANT_NONBLOCKING, with DTrace/LTTng disabled and POSIX socklen_t enabled).
         (c_cfg_dir / "config.h").write_text("#define HAVE_SOCKLEN_T 1\n")
         (c_cfg_dir / "sys.h").write_text(
             "#include <fcntl.h>\n"
@@ -1492,222 +1630,126 @@ class OtpBuilder:
             "#endif\n"
         )
         (c_cfg_dir / "dtrace-wrapper.h").write_text("/* DTrace disabled */\n")
-
-        def run_cc(cmd: list[str], desc: str) -> None:
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                raise RuntimeError(f"C build failed ({desc}):\n{' '.join(cmd)}\n{proc.stderr}")
-
-        # 1. asn1/priv/lib/asn1rt_nif.so
-        asn1_out = self.app_out("asn1") / "priv/lib/asn1rt_nif.so"
-        asn1_out.parent.mkdir(parents=True, exist_ok=True)
-        run_cc(
-            [
-                cc,
-                "-O2",
-                "-fPIC",
-                *shflags,
-                f"-I{usr_include}",
-                str(self.app_src("asn1") / "c_src/asn1_erl_nif.c"),
-                "-o",
-                str(asn1_out),
-            ],
-            "asn1rt_nif.so",
+        c_src = self.app_src("runtime_tools") / "c_src"
+        obj_dir = self.work_dir / "obj/runtime_tools"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        lib_dir = self.app_out("runtime_tools") / "priv/lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        names = ("dyntrace", "trace_file_drv", "trace_ip_drv")
+        self.compile_all(
+            {
+                obj_dir / f"{name}.o": [
+                    *ded_cc, "-DHAVE_CONFIG_H", f"-I{c_cfg_dir}", f"-I{c_src}", "-c", str(c_src / f"{name}.c"),
+                ]
+                for name in names
+            }
         )
+        for name in names:
+            lib = lib_dir / f"{name}.so"
+            self.run_cc([*ded_ld, "-o", str(lib), str(obj_dir / f"{name}.o")], lib.name)
 
-        # 2. crypto/priv/lib/{crypto,crypto_callback,otp_test_engine}.so
-        ssl_cflags, ssl_ldflags = self.detect_openssl()
-        cr_c_src = self.app_src("crypto") / "c_src"
-        cr_obj_dir = self.work_dir / "obj/crypto"
-        cr_obj_dir.mkdir(parents=True, exist_ok=True)
-        cr_lib_dir = self.app_out("crypto") / "priv/lib"
-        cr_lib_dir.mkdir(parents=True, exist_ok=True)
-        crypto_sources = [
-            "crypto.c", "aead.c", "aes.c", "algorithms.c", "api_ng.c", "atoms.c",
-            "bn.c", "cipher.c", "cmac.c", "common.c", "dh.c", "digest.c", "dss.c",
-            "ec.c", "ecdh.c", "eddsa.c", "engine.c", "evp.c", "fips.c", "hash.c",
-            "hmac.c", "info.c", "mac.c", "math.c", "pkey.c", "rand.c", "rsa.c",
-            "srp.c", "hash_equals.c", "pbkdf2_hmac.c",
+    def build_erl_interface(self, conf: dict[str, list[str]]) -> None:
+        """libei.a and libei_st.a, which port programs, C nodes and NIFs link (`-lei`)."""
+        # The files and rules of lib/erl_interface/src/Makefile.in.
+        src = self.app_src("erl_interface") / "src"
+        mk = read_mk_vars(src / "Makefile.in")
+        sources = [
+            src / name for name in expand_mk_list(mk, mk["EISOURCES"]) if not name.startswith("erts/")
         ]
-        base_cr_flags = [
-            cc,
-            "-O2",
-            "-fPIC",
-            "-DHAVE_DYNAMIC_CRYPTO_LIB",
-            "-DDISABLE_EVP_DH=0",
-            "-DDISABLE_EVP_HMAC=0",
-            "-Wno-deprecated-declarations",
-            f"-I{usr_include}",
-            f"-I{cr_c_src}",
-            *ssl_cflags,
-        ]
-        objs: list[pathlib.Path] = []
-        with ThreadPoolExecutor(max_workers=self.jobs) as pool:
-            futs = {}
-            for src_name in crypto_sources:
-                obj = cr_obj_dir / (src_name[:-2] + ".o")
-                objs.append(obj)
-                cmd = [*base_cr_flags, "-c", str(cr_c_src / src_name), "-o", str(obj)]
-                futs[pool.submit(run_cc, cmd, f"crypto/{src_name}")] = src_name
-            for fut in as_completed(futs):
-                fut.result()
-        run_cc(
-            [cc, *shflags, *[str(o) for o in objs], *ssl_ldflags, "-o", str(cr_lib_dir / "crypto.so")],
-            "crypto.so",
-        )
-        run_cc(
-            [
-                cc,
-                "-O2",
-                "-fPIC",
-                *shflags,
-                "-DHAVE_DYNAMIC_CRYPTO_LIB",
-                f"-I{usr_include}",
-                f"-I{cr_c_src}",
-                str(cr_c_src / "crypto_callback.c"),
-                "-o",
-                str(cr_lib_dir / "crypto_callback.so"),
-            ],
-            "crypto_callback.so",
-        )
-        # otp_test_engine.so: compile if OpenSSL exposes ENGINE API
-        test_engine_cmd = [
-            *base_cr_flags,
-            *shflags,
-            str(cr_c_src / "otp_test_engine.c"),
-            *ssl_ldflags,
-            "-o",
-            str(cr_lib_dir / "otp_test_engine.so"),
-        ]
-        te_proc = subprocess.run(test_engine_cmd, capture_output=True, text=True)
-        if te_proc.returncode != 0:
-            self.skipped.append(("crypto/otp_test_engine.so", "OpenSSL built without legacy ENGINE API"))
+        # The Makefile copies these from the emulator into src/erts.
+        beam = self.otp_src / "erts/emulator/beam"
+        if not (beam / "erl_md5.c").is_file():
+            raise RuntimeError(f"{beam}/erl_md5.c is missing; run ./tools/otp_sources.sh dev")
+        erts = self.work_dir / "obj/erl_interface/erts"
+        erts.mkdir(parents=True, exist_ok=True)
+        for name in ("erl_md5.c", "erl_md5.h"):
+            shutil.copy2(beam / name, erts / name)
+        sources.append(erts / "erl_md5.c")
 
-        # 3. runtime_tools/priv/lib/{dyntrace,trace_file_drv,trace_ip_drv}.so
-        rt_c_src = self.app_src("runtime_tools") / "c_src"
-        rt_lib_dir = self.app_out("runtime_tools") / "priv/lib"
-        rt_lib_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("dyntrace", "trace_file_drv", "trace_ip_drv"):
-            run_cc(
-                [
-                    cc,
-                    "-O2",
-                    "-fPIC",
-                    *shflags,
-                    "-DHAVE_CONFIG_H",
-                    f"-I{c_cfg_dir}",
-                    f"-I{usr_include}",
-                    f"-I{rt_c_src}",
-                    str(rt_c_src / f"{name}.c"),
-                    "-o",
-                    str(rt_lib_dir / f"{name}.so"),
-                ],
-                f"runtime_tools/{name}.so",
-            )
+        target = conf["TARGET"][0]
+        generated = self.work_dir / "configure/erl_interface/src" / target
+        include = [self.app_src("erl_interface") / "include", src, generated, erts]
+        include += [src / sub for sub in ("connect", "encode", "decode", "misc", "epmd")]
+        cflags = [
+            *conf["CC"], *conf["LIB_CFLAGS"], *conf["DEFS"], *conf["WFLAGS"], "-DEI_NO_DEPR_WARN",
+            *(f"-I{path}" for path in include), "-DERL_INTERFACE",
+        ]
+        for name, defines in (("libei.a", conf["THR_DEFS"]), ("libei_st.a", [])):
+            obj_dir = self.work_dir / "obj/erl_interface" / name
+            obj_dir.mkdir(parents=True, exist_ok=True)
+            objs = {obj_dir / f"{s.stem}.o": [*cflags, *defines, "-c", str(s)] for s in sources}
+            self.compile_all(objs)
+            for lib_dir in (self.app_out("erl_interface") / "lib", self.out_root / "usr/lib"):
+                lib_dir.mkdir(parents=True, exist_ok=True)
+                lib = lib_dir / name
+                lib.unlink(missing_ok=True)
+                self.run_cc([*conf["AR"], "rc", str(lib), *map(str, objs)], name)
+                self.run_cc([*conf["RANLIB"], str(lib)], name)
+        for header in (self.app_src("erl_interface") / "include").glob("*.h"):
+            if header.name in ("ei.h", "ei_connect.h", "eicode.h"):
+                shutil.copy2(header, self.out_root / "usr/include" / header.name)
+            else:
+                (self.app_out("erl_interface") / "include" / header.name).unlink(missing_ok=True)
+        eidefs = self.app_out("erl_interface") / "src/eidefs.mk"
+        eidefs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(generated / "eidefs.mk", eidefs)
 
-        # 4. os_mon/priv/bin/{memsup,cpu_sup}
-        om_c_src = self.app_src("os_mon") / "c_src"
-        om_bin_dir = self.app_out("os_mon") / "priv/bin"
-        om_bin_dir.mkdir(parents=True, exist_ok=True)
+    def build_os_mon_native(self, conf: dict[str, list[str]]) -> None:
+        # The files and rules of lib/os_mon/c_src/Makefile.in. Its programs are plain C programs;
+        # on Linux and macOS they need no library beyond libc (CPU_SUP_LIBS).
+        c_src = self.app_src("os_mon") / "c_src"
+        bin_dir = self.app_out("os_mon") / "priv/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
         for prog in ("memsup", "cpu_sup"):
-            run_cc(
-                [cc, "-O2", f"-I{om_c_src}", str(om_c_src / f"{prog}.c"), "-o", str(om_bin_dir / prog)],
-                f"os_mon/{prog}",
-            )
-
-        # 5. public_key/c_src is Windows-only (CryptoAPI)
-        self.skipped.append(("public_key/c_src", "Windows-only NIF (Makefile restricts to TARGET=win32)"))
-
-        # 6. odbc/c_src (optional, only if unixODBC is available)
-        self.skipped.append(("odbc/c_src", "optional port program (odbcserver requires unixODBC)"))
-
-        # 7. wx/c_src (only when --wx is enabled)
-        if self.enable_wx:
-            self.build_wx_native(usr_include)
-        else:
-            self.skipped.append(("wx/c_src", "desktop -wx variant only (pass --wx / ARINSAL_WX=1)"))
+            obj = self.work_dir / f"obj/{prog}.o"
+            self.compile_all({obj: [*conf["CC"], *conf["CFLAGS"], "-c", str(c_src / f"{prog}.c")]})
+            self.run_cc([*conf["LD"], *conf["LDFLAGS"], "-o", str(bin_dir / prog), str(obj)], prog)
 
     def build_wx_native(self, usr_include: pathlib.Path) -> None:
-        wx_config = shutil.which("wx-config")
-        if not wx_config:
-            raise RuntimeError("--wx requested but wx-config is not on PATH")
-        wx_cxxflags = shlex.split(
-            subprocess.run([wx_config, "--cxxflags"], check=True, capture_output=True, text=True).stdout
-        )
-        wx_libs = shlex.split(
-            subprocess.run(
-                [wx_config, "--libs", "std,stc,xrc,html,aui,gl,webview"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-        )
-        cxx = os.environ.get("CXX", "clang++" if sys.platform == "darwin" else "c++")
-        shflags = self.shlib_flags()
+        conf = self.configure("wx", "--with-wx=yes")
         wx_c = self.app_src("wx") / "c_src"
         wx_obj = self.work_dir / "obj/wx"
         wx_obj.mkdir(parents=True, exist_ok=True)
         wx_priv = self.app_out("wx") / "priv"
         wx_priv.mkdir(parents=True, exist_ok=True)
 
-        general = [
+        # The files and rules of lib/wx/c_src/Makefile.in.
+        driver = [
             "wxe_nif", "wxe_ps_init", "wxe_main", "wxe_impl",
             "wxe_helpers", "wxe_callback_impl", "wxe_return", "wxe_gl",
+            *(f"gen/wxe_wrapper_{n}" for n in range(1, 9)),
+            "gen/wxe_events", "gen/wxe_init", "gen/wxe_func_table",
         ]
-        generated = [
-            "wxe_wrapper_1", "wxe_wrapper_2", "wxe_wrapper_3", "wxe_wrapper_4",
-            "wxe_wrapper_5", "wxe_wrapper_6", "wxe_wrapper_7", "wxe_wrapper_8",
-            "wxe_events", "wxe_init", "wxe_func_table",
-        ]
-        gl_files = ["gen/gl_nif", "gen/glu_nif", "egl_impl"]
-        base_flags = [
-            cxx,
-            "-O2",
-            "-fPIC",
-            "-D_GNU_SOURCE",
-            "-D_THREAD_SAFE",
-            "-D_REENTRANT",
-            f"-I{usr_include}",
-            f"-I{wx_c}",
-            f"-I{wx_c / 'gen'}",
-            *wx_cxxflags,
+        opengl = ["gen/gl_nif", "gen/glu_nif", "egl_impl"]
+        common = [*conf["DEFS"], f"-I{usr_include}", f"-I{wx_c}", f"-I{wx_c / 'gen'}"]
+        cc = [*conf["CC"], "-O2", *conf["CFLAGS"], *conf["WX_CFLAGS"], *common]
+        cxx = [*conf["CXX"], "-O2", *conf["CXXFLAGS"], *conf["GLIB_CFLAGS"], *conf["WX_CXXFLAGS"], *common]
+        cxx_gen = [
+            *conf["CXX"], *conf["CXXNOOPTFLAGS"], *conf["GLIB_CFLAGS"], *conf["WX_CXXFLAGS"], *common,
         ]
 
-        def compile_cpp(src: pathlib.Path, obj: pathlib.Path) -> None:
-            proc = subprocess.run([*base_flags, "-c", str(src), "-o", str(obj)], capture_output=True, text=True)
-            if proc.returncode != 0:
-                raise RuntimeError(f"wx C++ build failed ({src.name}):\n{proc.stderr}")
+        def compile_wx(stem: str) -> pathlib.Path:
+            obj = wx_obj / f"{stem.replace('/', '_')}.o"
+            src = wx_c / f"{stem}.c"
+            if src.exists():
+                cmd = [*cc, *(conf["OBJC_CFLAGS"] if stem == "wxe_ps_init" else [])]
+            else:
+                src = wx_c / f"{stem}.cpp"
+                cmd = cxx_gen if stem.startswith("gen/") else cxx
+            self.run_cc([*cmd, "-c", str(src), "-o", str(obj)], src.name)
+            return obj
 
-        wxe_objs: list[pathlib.Path] = []
-        gl_objs: list[pathlib.Path] = []
         with ThreadPoolExecutor(max_workers=self.jobs) as pool:
-            futs = []
-            for name in general:
-                obj = wx_obj / f"{name}.o"
-                wxe_objs.append(obj)
-                futs.append(pool.submit(compile_cpp, wx_c / f"{name}.cpp", obj))
-            for name in generated:
-                obj = wx_obj / f"{name}.o"
-                wxe_objs.append(obj)
-                futs.append(pool.submit(compile_cpp, wx_c / "gen" / f"{name}.cpp", obj))
-            for rel in gl_files:
-                obj = wx_obj / f"{rel.replace('/', '_')}.o"
-                gl_objs.append(obj)
-                futs.append(pool.submit(compile_cpp, wx_c / f"{rel}.cpp", obj))
-            for fut in as_completed(futs):
-                fut.result()
+            driver_objs = pool.map(compile_wx, driver)
+            opengl_objs = pool.map(compile_wx, opengl)
+            link = [*conf["CXX"], *self.shlib_flags(conf["LDFLAGS"])]
+            for name, objs, libs in (
+                ("wxe_driver.so", driver_objs, [*conf["WX_LIBS"], *conf["GLIB_LIBS"], *conf["GL_LIBS"]]),
+                ("erl_gl.so", opengl_objs, conf["GL_LIBS"]),
+            ):
+                self.run_cc([*link, *map(str, objs), *libs, "-o", str(wx_priv / name)], name)
 
-        gl_link = ["-framework", "OpenGL"] if sys.platform == "darwin" else ["-lGL", "-lGLU"]
-        subprocess.run(
-            [cxx, *shflags, *[str(o) for o in wxe_objs], *wx_libs, *gl_link, "-o", str(wx_priv / "wxe_driver.so")],
-            check=True,
-        )
-        subprocess.run(
-            [cxx, *shflags, *[str(o) for o in gl_objs], *gl_link, "-o", str(wx_priv / "erl_gl.so")],
-            check=True,
-        )
-
-    def build_releases_and_wrappers(self, self_boot_root: pathlib.Path, self_boot_base: pathlib.Path) -> None:
+    def build_releases(self, self_boot_root: pathlib.Path, self_boot_base: pathlib.Path) -> None:
         rel_dir = self.out_root / "releases" / self.otp_major
         rel_dir.mkdir(parents=True, exist_ok=True)
         ss = self.otp_src / "erts/start_scripts"
@@ -1737,20 +1779,21 @@ class OtpBuilder:
                 A("make_script"),
                 str(rel_dir),
                 "start_clean",
-                [A("local"), A("no_warn_sasl"), (A("path"), script_path)],
+                [A("no_warn_sasl"), (A("path"), script_path)],
             ),
             (
                 A("make_script"),
                 str(rel_dir),
                 "no_dot_erlang",
-                [A("local"), A("no_dot_erlang"), A("no_warn_sasl"), (A("path"), script_path)],
+                [A("no_dot_erlang"), A("no_warn_sasl"), (A("path"), script_path)],
             ),
             (
                 A("make_script"),
                 str(rel_dir),
                 "start_sasl",
-                [A("local"), (A("path"), script_path)],
+                [(A("path"), script_path)],
             ),
+            (A("create_releases"), str(self.out_root / "releases"), str(rel_dir / "start_sasl.rel")),
         ]
         self.run_manifest(
             root_dir=self_boot_root,
@@ -1759,52 +1802,107 @@ class OtpBuilder:
             steps=steps,
             label="releases",
         )
-        # start.boot and bin/start.boot are copies of start_clean.boot (as OTP's Makefile does).
+        # As release_spec of erts/start_scripts/Makefile and the top Makefile do.
         shutil.copy2(rel_dir / "start_clean.boot", rel_dir / "start.boot")
         shutil.copy2(rel_dir / "start_clean.script", rel_dir / "start.script")
-        (self.out_root / "bin").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(rel_dir / "start_clean.boot", self.out_root / "bin/start.boot")
+        shutil.copy2(self.otp_src / "sys.config", rel_dir / "sys.config")
         (rel_dir / "OTP_VERSION").write_text(f"{self.otp_version}\n")
-        (self.out_root / "releases/start_erl.data").write_text(f"{self.erts_vsn} {self.otp_major}\n")
+        apps = [p.name for p in sorted((self.out_root / "lib").iterdir()) if p.is_dir()]
+        (rel_dir / "installed_application_versions").write_text("".join(f"{a}\n" for a in apps))
 
-        # Install runtime helpers into erts-<vsn>/bin
-        erts_bin = self.out_root / f"erts-{self.erts_vsn}/bin"
-        erts_bin.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(self.erl_child_setup, erts_bin / "erl_child_setup")
-        shutil.copy2(self.inet_gethost, erts_bin / "inet_gethost")
-        os.chmod(erts_bin / "erl_child_setup", 0o755)
-        os.chmod(erts_bin / "inet_gethost", 0o755)
+        self.run_cc(
+            [str(self.repo_tools / "install_runtime.sh"), str(self.arinsal.parent), str(self.out_root)],
+            "install_runtime.sh",
+        )
 
-        # Install self-hosted bin/{erl,erlc,escript} wrappers (used by build_pgo.sh etc.)
-        bin_dir = self.out_root / "bin"
-        arinsal_abs = str(self.arinsal)
-        root_abs = str(self.out_root)
-        erts_vsn = self.erts_vsn
-        otp_major = self.otp_major
-        (bin_dir / "erl").write_text(
-            f"#!/bin/sh\nset -eu\n"
-            f'ERL_ROOTDIR="{root_abs}"\nROOTDIR="{root_abs}"\nBINDIR="{root_abs}/erts-{erts_vsn}/bin"\n'
-            f"export ERL_ROOTDIR ROOTDIR BINDIR\n"
-            f'exec "{arinsal_abs}" "$@"\n'
+    def install_sources(self) -> None:
+        """Copy the files besides ebin, include and priv that OTP installs with its applications.
+
+        Programs include headers from src (`-include_lib("kernel/src/inet_dns.hrl")`), editors
+        and the debugger open the source of a module, and snmpc and asn1ct import MIBs and
+        ASN.1 modules.
+        """
+        suffixes = {".erl", ".hrl", ".yrl", ".xrl", ".asn", ".asn1", ".asn1config", ".dia", ".c", ".h"}
+
+        def copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+        for app in self.versions:
+            out = self.app_out(app)
+            if not out.is_dir():
+                continue
+            for sub in ("src", "asn1"):
+                top = self.app_src(app) / sub
+                for f in top.rglob("*"):
+                    if f.is_file() and f.suffix in suffixes:
+                        copy(f, out / sub / f.relative_to(top))
+        gen = self.work_dir / "gen"
+        for app, src_dir, pattern, sub in (
+            ("asn1", "asn1", "asn1ct_*.erl", "src"),
+            ("compiler", "beam_opcodes", "beam_opcodes.*rl", "src"),
+            ("compiler", "compiler", "*.erl", "src"),
+            ("diameter", "diameter", "*.erl", "src/gen"),
+            ("diameter", "diameter", "*.hrl", "include"),
+            ("edoc", "edoc", "*.erl", "src"),
+            ("eldap", "eldap", "*.hrl", "ebin"),
+            ("kernel", "kernel", "*.hrl", "src"),
+            ("megaco", "megaco/binary", "*.[eh]rl", "src/binary"),
+            ("megaco", "megaco/text", "*.erl", "src/text"),
+            ("public_key", "public_key", "*.erl", "src"),
+            ("stdlib", "stdlib", "*.erl", "src"),
+            ("stdlib", "stdlib_uc/src", "*.erl", "src"),
+            ("tools", "tools", "*.erl", "src"),
+            ("xmerl", "xmerl", "*.erl", "src"),
+        ):
+            files = sorted((gen / src_dir).glob(pattern))
+            if not files:
+                raise RuntimeError(f"no generated {pattern} of {app} in {gen / src_dir}")
+            for f in files:
+                copy(f, self.app_out(app) / sub / f.name)
+
+        for f in (self.otp_src / "erts/preloaded/src").iterdir():
+            if f.suffix in (".erl", ".S"):
+                copy(f, self.out_root / f"lib/erts-{self.erts_vsn}/src" / f.name)
+        # os_mon and snmp install these under other names than in the source tree.
+        os_mon = self.app_src("os_mon")
+        for f in (os_mon / "c_src/cpu_sup.c", os_mon / "c_src/memsup.c", os_mon / "include/memsup.hrl"):
+            copy(f, self.app_out("os_mon") / "src" / f.name)
+        (self.app_out("os_mon") / "include/memsup.hrl").unlink()
+        (self.app_out("snmp") / "src/compile").rename(self.app_out("snmp") / "src/compiler")
+
+        snmp = self.app_src("snmp")
+        mib_makefile = read_mk_vars(snmp / "mibs/Makefile.in")
+        v1 = set(expand_mk_list(mib_makefile, mib_makefile["STD_v1_MIB_FILES"]))
+        for f in (snmp / "mibs").iterdir():
+            if f.suffix in (".mib", ".funcs"):
+                copy(f, self.app_out("snmp") / "mibs" / ("v1" if f.name in v1 else "") / f.name)
+        for f in (self.app_src("tools") / "emacs").iterdir():
+            if f.suffix == ".el" or f.name == "README":
+                copy(f, self.app_out("tools") / "emacs" / f.name)
+        copy(
+            self.app_src("asn1") / "c_src/asn1_erl_nif.c",
+            self.app_out("asn1") / "c_src/asn1_erl_nif.c",
         )
-        (bin_dir / "erlc").write_text(
-            f"#!/bin/sh\nset -eu\n"
-            f'ERL_ROOTDIR="{root_abs}"\nROOTDIR="{root_abs}"\nBINDIR="{root_abs}/erts-{erts_vsn}/bin"\n'
-            f"export ERL_ROOTDIR ROOTDIR BINDIR\n"
-            f'exec "{arinsal_abs}" -noinput -noshell -mode minimal '
-            f'-boot "{root_abs}/releases/{otp_major}/no_dot_erlang" '
-            f'-s erl_compile compile_cmdline -extra "$@"\n'
-        )
-        (bin_dir / "escript").write_text(
-            f"#!/bin/sh\nset -eu\n"
-            f'ERL_ROOTDIR="{root_abs}"\nROOTDIR="{root_abs}"\nBINDIR="{root_abs}/erts-{erts_vsn}/bin"\n'
-            f"export ERL_ROOTDIR ROOTDIR BINDIR\n"
-            f'exec "{arinsal_abs}" +B -noshell '
-            f'-boot "{root_abs}/releases/{otp_major}/no_dot_erlang" '
-            f'-run escript start -extra "$@"\n'
-        )
-        for tool in ("erl", "erlc", "escript"):
-            os.chmod(bin_dir / tool, 0o755)
+        for f in (self.app_src("common_test") / "proper_ext").glob("*.erl"):
+            copy(f, self.app_out("common_test") / "proper_ext" / f.name)
+
+        # User programs written as escripts (snmpc.src: the rule in snmp/src/compile/Makefile).
+        copy(self.app_src("diameter") / "bin/diameterc", self.app_out("diameter") / "bin/diameterc")
+        copy(self.app_src("edoc") / "bin/edoc", self.app_out("edoc") / "bin/edoc")
+        snmpc = self.app_out("snmp") / "bin/snmpc"
+        write_substituted(snmp / "src/compile/snmpc.src", snmpc, {"%VSN%": self.versions["snmp"]})
+        # What the Makefiles install with INSTALL_SCRIPT.
+        for program in (
+            "diameter/bin/diameterc",
+            "edoc/bin/edoc",
+            "edoc/priv/edoc_generate",
+            "observer/priv/bin/cdv",
+            "observer/priv/bin/etop",
+            "snmp/bin/snmpc",
+        ):
+            app, rest = program.split("/", 1)
+            os.chmod(self.app_out(app) / rest, 0o755)
 
     def build_all(self) -> None:
         print(f"build_otp.py: building OTP {self.otp_version} (ERTS {self.erts_vsn}) into {self.out_root}")
@@ -1898,8 +1996,9 @@ class OtpBuilder:
         # Stage 4: native NIFs & port programs
         self.build_native_libs(usr_include)
 
-        # Stage 5: release boot scripts, helpers, wrappers
-        self.build_releases_and_wrappers(broot, bboot)
+        # Stage 5: sources, release files, runtime
+        self.install_sources()
+        self.build_releases(broot, bboot)
 
         beam_count = sum(1 for _ in (self.out_root / "lib").rglob("*.beam"))
         print(f"build_otp.py: complete — {beam_count} .beam files built under {self.out_root}")
@@ -1930,9 +2029,8 @@ def main() -> int:
     parser.add_argument("--otp-src", type=pathlib.Path, required=True, help="Path to third_party/otp")
     parser.add_argument("--out", type=pathlib.Path, required=True, help="Output OTP root directory")
     parser.add_argument("--work", type=pathlib.Path, required=True, help="Temporary build work directory")
-    parser.add_argument("--arinsal", type=pathlib.Path, required=True, help="Path to built arinsal binary")
+    parser.add_argument("--arinsal", type=pathlib.Path, required=True, help="Path to built arinsal binary; the other programs of the runtime are beside it")
     parser.add_argument("--erl-child-setup", type=pathlib.Path, required=True, help="Path to erl_child_setup")
-    parser.add_argument("--inet-gethost", type=pathlib.Path, required=True, help="Path to arinsal_inet_gethost")
     parser.add_argument("--wx", action="store_true", help="Also build wx C++ NIFs (requires wx-config)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel C compile jobs")
     parser.add_argument("--compare", type=pathlib.Path, help="Optional reference OTP root to compare .beam files against")
@@ -1944,7 +2042,6 @@ def main() -> int:
         work_dir=args.work,
         arinsal_bin=args.arinsal,
         erl_child_setup=args.erl_child_setup,
-        inet_gethost=args.inet_gethost,
         enable_wx=args.wx,
         jobs=args.jobs,
     )

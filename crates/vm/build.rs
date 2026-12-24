@@ -23,7 +23,103 @@ fn main() {
     }
     so_bindtodevice_cfg();
     driver_layout();
+    preload();
 }
+
+/// Writes `preload.rs`: the code of the preloaded modules, compiled into the runtime.
+// Port of erts/emulator/utils/make_preload and the rule for preload.c in
+// erts/emulator/Makefile.in, OTP-29.1.1.
+fn preload() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ebin = root.join("third_party/otp/erts/preloaded/ebin");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut table = format!(
+        "pub(crate) static PRE_LOADED: [(&str, &[u8]); {}] = [\n",
+        PRELOAD_BEAM.len()
+    );
+    for module in PRELOAD_BEAM {
+        let file = ebin.join(format!("{module}.beam"));
+        println!("cargo:rerun-if-changed={}", file.display());
+        let beam = fs::read(&file).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}; run ./tools/otp_sources.sh build",
+                file.display()
+            )
+        });
+        fs::write(out.join(format!("{module}.preload")), beam_strip(&beam)).expect("write preload");
+        table.push_str(&format!(
+            "    ({module:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{module}.preload\"))),\n"
+        ));
+    }
+    table.push_str("];\n");
+    fs::write(out.join("preload.rs"), table).expect("write preload table");
+}
+
+/// The beam a preloaded module is compiled into: only the chunks the loader needs, in chunk-id
+/// order. Line, debug and attribute chunks are dropped, so frames of preloaded modules have no
+/// file or line (`init:start_it/1` is `{init,start_it,1,[]}`), as in erl.
+// Port of erts/emulator/utils/make_preload (beam_strip), OTP-29.1.1.
+fn beam_strip(beam: &[u8]) -> Vec<u8> {
+    const NEEDED: [&[u8; 4]; 8] = [
+        b"Code", b"AtU8", b"ImpT", b"ExpT", b"StrT", b"FunT", b"LitT", b"Type",
+    ];
+    // A compressed module is not an IFF form: make_preload leaves it as it is.
+    if beam.len() < 12 || &beam[..4] != b"FOR1" || &beam[8..12] != b"BEAM" {
+        return beam.to_vec();
+    }
+    let mut chunks = std::collections::BTreeMap::new();
+    let mut rest = &beam[12..];
+    while rest.len() >= 8 {
+        let id: [u8; 4] = rest[..4].try_into().expect("four bytes");
+        let size = u32::from_be_bytes(rest[4..8].try_into().expect("four bytes")) as usize;
+        let padded = size.div_ceil(4) * 4;
+        let end = (8 + padded).min(rest.len());
+        chunks.insert(id, &rest[..end]);
+        rest = &rest[end..];
+    }
+    let body: Vec<u8> = chunks
+        .iter()
+        .filter(|(id, _)| NEEDED.contains(id))
+        .flat_map(|(_, chunk)| chunk.iter().copied())
+        .collect();
+    let mut out = Vec::with_capacity(body.len() + 12);
+    out.extend_from_slice(b"FOR1");
+    out.extend_from_slice(
+        &u32::try_from(body.len() + 4)
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(b"BEAM");
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Preloaded modules in the order of `PRELOAD_BEAM`.
+// Port of erts/emulator/Makefile.in:804-828 (ESOCK_PRELOAD_BEAM, PRELOAD_BEAM), OTP-29.1.1.
+const PRELOAD_BEAM: [&str; 22] = [
+    "erts_code_purger",
+    "erl_init",
+    "init",
+    "prim_buffer",
+    "prim_eval",
+    "prim_inet",
+    "prim_file",
+    "zlib",
+    "socket_registry",
+    "prim_socket",
+    "prim_net",
+    "prim_zip",
+    "erl_prim_loader",
+    "erlang",
+    "erts_internal",
+    "erl_tracer",
+    "erts_literal_area_collector",
+    "erts_trace_cleaner",
+    "erts_dirty_process_signal_handler",
+    "atomics",
+    "counters",
+    "persistent_term",
+];
 
 /// Layout constants of `erl_driver.h` from `third_party/otp` for the driver ABI (`drv`).
 fn driver_layout() {

@@ -31,8 +31,9 @@ jobs:
         with:
           submodules: true
 
-      - name: Configure OTP submodule for build mode
-        run: ./tools/otp_sources.sh build
+      # The package has files of erts too (erts/etc/unix), which the build mode leaves out.
+      - name: Check out the OTP sources
+        run: ./tools/otp_sources.sh dev
 
       - name: Validate release tag
         id: tag
@@ -95,8 +96,7 @@ jobs:
         run: |
           mkdir -p smoke
           tar -xzf dist/arinsal-*-${{ matrix.target }}${{ matrix.wx == '1' && '-wx' || '' }}.tar.gz -C smoke
-          ./smoke/bin/erl -noshell -eval 'io:format("~p~n", [lists:sum(lists:seq(1, 100))]), halt().' | grep -qx 5050
-          ./smoke/bin/erl -noshell -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), halt().' 
+          tools/release/smoke_test.sh smoke
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

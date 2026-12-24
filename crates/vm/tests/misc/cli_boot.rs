@@ -112,6 +112,29 @@ fn forker_boot_errors_match_otp() {
     }
 }
 
+/// `init:restart/0` closes every port of `erlang:ports/0`; the forker port stays, and the node
+/// starts programs again after the restart.
+#[test]
+fn forker_port_survives_init_restart() {
+    const RESTART: &str = "case os:getenv(\"SECOND\") of \
+         false -> os:putenv(\"SECOND\", \"1\"), \
+             [Forker] = [P || P <- erlang:ports(), erlang:port_info(P, name) =:= {name, \"forker\"}], \
+             io:format(\"~p ~p~n\", [catch port_close(Forker), exit(Forker, kill)]), \
+             io:format(\"~p~n\", [erlang:port_info(Forker, name)]), \
+             init:restart(); \
+         \"1\" -> io:format(\"~s\", [os:cmd(\"echo again\")]), halt() end.";
+    let args = ["-noinput", "-eval", RESTART];
+    let expected = arinsal_difftest::child::timeout()
+        .args(["60", "erl"])
+        .args(args)
+        .output_polled()
+        .expect("run reference erl");
+    let (actual, stdout, stderr) = run(&args, "");
+    assert_eq!(expected.status.code(), Some(0));
+    assert_eq!(stdout, String::from_utf8_lossy(&expected.stdout));
+    assert_eq!(actual.status, expected.status, "{stderr}");
+}
+
 #[test]
 fn eval_runs() {
     let (output, stdout, stderr) = run(&["-noshell", "-eval", EVAL], "");

@@ -47,12 +47,7 @@ fn boot_with_flags(extra: &[&str]) -> arinsal_vm::Vm {
         ("PROGNAME".into(), "erl".into()),
         ("PATH".into(), launch.path.clone()),
     ];
-    arinsal_vm::boot::erl_start(
-        launch.emu_argv.clone(),
-        pre,
-        Path::new(&launch.root_dir),
-        &initial_env,
-    )
+    arinsal_vm::boot::erl_start(launch.emu_argv.clone(), pre, &initial_env)
 }
 
 /// Asserts that the JIT allocator single-maps code memory: a span's execute and write
