@@ -202,28 +202,29 @@ vector_copy!(
     h
 );
 
-/// [`copy_16`] on a processor with AVX.
+/// [`copy_16`] on a processor with AVX. `vzeroupper` clears the upper half of every AVX register, so
+/// the block names all sixteen as changed: a caller compiled for AVX may keep values in them.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn copy_16_avx((from, to): (*const u64, *mut u64)) {
     // SAFETY: as in `vector_copy`; the caller checked for AVX.
     unsafe {
         std::arch::asm!(
-            "vmovups {a:y}, [{from}]",
-            "vmovups {b:y}, [{from} + 32]",
-            "vmovups {c:y}, [{from} + 64]",
-            "vmovups {d:y}, [{from} + 96]",
-            "vmovups [{to}], {a:y}",
-            "vmovups [{to} + 32], {b:y}",
-            "vmovups [{to} + 64], {c:y}",
-            "vmovups [{to} + 96], {d:y}",
+            "vmovups ymm0, [{from}]",
+            "vmovups ymm1, [{from} + 32]",
+            "vmovups ymm2, [{from} + 64]",
+            "vmovups ymm3, [{from} + 96]",
+            "vmovups [{to}], ymm0",
+            "vmovups [{to} + 32], ymm1",
+            "vmovups [{to} + 64], ymm2",
+            "vmovups [{to} + 96], ymm3",
             "vzeroupper",
             from = in(reg) from,
             to = in(reg) to,
-            a = out(xmm_reg) _,
-            b = out(xmm_reg) _,
-            c = out(xmm_reg) _,
-            d = out(xmm_reg) _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+            out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+            out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
             options(nostack, preserves_flags),
         );
     }
@@ -252,6 +253,33 @@ mod tests {
                 assert_eq!(to[1..=words], from[..]);
                 assert_eq!((to[0], to[words + 1]), (u64::MAX, u64::MAX));
             }
+        }
+    }
+
+    /// Inlined into AVX code the copy leaves the 32-byte registers of that code alone.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_copy_keeps_the_avx_registers_of_its_caller() {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+
+        #[target_feature(enable = "avx")]
+        fn copy_with_live_register(live: &mut [u64; 4], from: &[u64; 32], to: &mut [u64; 32]) {
+            // SAFETY: `live` is 32 bytes.
+            let mut register: __m256i = unsafe { _mm256_loadu_si256(live.as_ptr().cast()) };
+            // SAFETY: the empty block changes nothing; the compiler cannot load the value again
+            // after the copy instead of keeping it.
+            unsafe { std::arch::asm!("/* {0} */", inout(ymm_reg) register) };
+            copy_shared_words(from.as_ptr(), to.as_mut_ptr(), from.len());
+            // SAFETY: as for the load.
+            unsafe { _mm256_storeu_si256(live.as_mut_ptr().cast(), register) };
+        }
+
+        if std::arch::is_x86_feature_detected!("avx") {
+            let from: [u64; 32] = std::array::from_fn(|at| at as u64);
+            let (mut live, mut to) = ([1, 2, 3, 4], [0; 32]);
+            // SAFETY: the processor has AVX.
+            unsafe { copy_with_live_register(&mut live, &from, &mut to) };
+            assert_eq!((live, to), ([1, 2, 3, 4], from));
         }
     }
 }

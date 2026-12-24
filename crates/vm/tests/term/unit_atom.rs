@@ -55,9 +55,9 @@ fn fresh_table_matches_index_and_hash_shape() {
 }
 
 #[test]
-fn grow_and_shrink_follow_load_thresholds() {
+fn growth_follows_the_load_threshold() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mut table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
+    let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
     let start = table.len();
     let need = 6554_usize.saturating_sub(start);
     for n in 0..need {
@@ -73,12 +73,6 @@ fn grow_and_shrink_follow_load_thresholds() {
     }
     assert_eq!(table.hash_info().size, 8192);
     assert_eq!(table.hash_info().objs, 6554);
-    table.erase_latest_from(100);
-    let hash = table.hash_info();
-    assert_eq!(hash.size, 4096);
-    assert_eq!(hash.objs, 100);
-    assert_eq!(table.len(), 100);
-    assert_eq!(table.intern(table.text(Atom(0))).unwrap(), Atom(0));
 }
 
 #[test]

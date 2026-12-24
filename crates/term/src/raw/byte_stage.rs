@@ -372,7 +372,7 @@ impl<'a> ByteStage<'a> {
             if self.out > self.end {
                 self.grow();
             }
-            let n = ((bits / 8) & 127) as usize;
+            let n = usize::try_from(bits / 8).unwrap();
             // SAFETY: a heap bitstring holds at most 64 bytes in whole payload words behind its
             // two-word header, and `out <= end` leaves room for 64.
             unsafe { copy_payload_words(self.out, (leaf.0 + 14) as *const u8, n) };
@@ -642,9 +642,10 @@ impl Output {
         most: usize,
     ) -> (usize, usize) {
         let from = BinRef::from_header(leaf, boxed_word(leaf, 0)).base as *const u8;
+        assert!(first <= bits);
         let rest = bits - first;
         let n = rest.min(most);
-        assert!(first <= bits && n <= self.bits - self.filled);
+        assert!(n <= self.bits - self.filled);
         let start = start + first;
         if (start | n | self.filled).is_multiple_of(8) {
             let from = from.wrapping_add(start / 8);

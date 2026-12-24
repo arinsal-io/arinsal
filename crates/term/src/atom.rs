@@ -246,16 +246,9 @@ impl AtomTable {
                 latin1_chars: i16::try_from(name.len()).unwrap(),
             });
         }
-        Self {
-            lookup: Self::lookup_of(&index),
-            index,
-        }
-    }
-
-    /// The name lookup of every atom in `index`.
-    fn lookup_of(index: &IndexTable<AtomFns>) -> lookup::AtomLookup {
         let atoms = 0..index.num_entries() as usize;
-        lookup::AtomLookup::new(atoms.map(|ix| index.erts_index_lookup(ix)))
+        let lookup = lookup::AtomLookup::new(atoms.map(|ix| index.erts_index_lookup(ix)));
+        Self { lookup, index }
     }
 
     /// Interns the UTF-8 names of an atom chunk in order. The names the table already has are
@@ -553,16 +546,6 @@ impl AtomTable {
     /// Whether the table is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Drop atoms with index `from_ix` and above.
-    ///
-    /// Port of erts/emulator/beam/index.c:119 (`index_erase_latest_from`), OTP-29.1.1.
-    /// The atom free callback is empty, so the records stay allocated; they leave
-    /// the hash and `entries` moves back. The atom table itself never calls this.
-    pub fn erase_latest_from(&mut self, from_ix: usize) {
-        self.index.erase_latest_from(from_ix);
-        self.lookup = Self::lookup_of(&self.index);
     }
 
     /// `index_get(&erts_atom_table, tmpl)` between [`atom_lookup_lock`] and its release.

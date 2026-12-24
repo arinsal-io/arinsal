@@ -1156,10 +1156,6 @@ mod tests {
         line
     }
 
-    // Differential check against erts: the fragment table is emitted in the order of the
-    // `global::` labels of `erl +JDdump true`, and every fragment the constructor emits encodes
-    // the same instructions as erts' (with Arinsal's process and scheduler register layouts and
-    // static addresses), jumps to other fragments compared by form.
     /// `i_loop_rec_shared` of erts with the one intended difference
     /// (docs/runtime/receive-returns.md): erts keeps the address of the wait and jumps there when
     /// the queue is empty, here the fragment returns with ZF set.
@@ -1177,6 +1173,10 @@ mod tests {
         lines[jump] = "ret";
     }
 
+    // Differential check against erts: the fragment table is emitted in the order of the
+    // `global::` labels of `erl +JDdump true`, and every fragment the constructor emits encodes
+    // the same instructions as erts' (with Arinsal's process and scheduler register layouts and
+    // static addresses), jumps to other fragments compared by form.
     #[test]
     fn fragments_match_erts_dump() {
         let Some(dump) = crate::x86::jdump::erts_dump("beam_asm_global") else {

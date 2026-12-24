@@ -2670,8 +2670,10 @@ fn write_big_simple(value: &mut [u64], base: usize, cursor: &mut *mut u8, width:
 
 /// [`write_big_simple`] in base ten.
 // Port of erts/emulator/beam/big.c:2613 (write_big_simple), OTP-29.1.1, with the arithmetic of
-// `decimal`.
+// `decimal`. `value` has no leading zero word: big.c normalizes a bignum, a quotient and a
+// remainder, and a chunk of 19 digits leaves at most one zero word at the top.
 fn write_big_decimal(value: &mut [u64], cursor: &mut *mut u8, width: usize) -> usize {
+    debug_assert!(value.len() == 1 || value.last() != Some(&0));
     let mut active_size = value.len();
     let mut written = 0;
     loop {

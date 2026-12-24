@@ -184,6 +184,36 @@ impl State {
         self.alpha(raw::external_thing_data(term));
     }
 
+    /// The byte loop of the list branch of `make_internal_hash`: the bytes at the front of the
+    /// list `cell`, four at a time. Returns the cell of the first other head with that head, or
+    /// the last cell when every head is a byte.
+    #[inline(always)]
+    fn leading_bytes<'a>(&mut self, mut cell: Cons<'a>) -> (Cons<'a>, Option<Term>) {
+        let mut value = 0;
+        let mut bytes = 0;
+        let head = loop {
+            let head = cell.head();
+            if !raw::is_byte(head) {
+                break Some(head);
+            }
+            value = value << 8 | head.bits() >> 4;
+            bytes += 1;
+            if bytes == 4 {
+                self.string(value, bytes);
+                value = 0;
+                bytes = 0;
+            }
+            match Cons::list_val(cell.tail()) {
+                Some(next) => cell = next,
+                None => break None,
+            }
+        };
+        if bytes > 0 {
+            self.string(value, bytes);
+        }
+        (cell, head)
+    }
+
     /// The bignum branch of `make_internal_hash`.
     #[inline(always)]
     fn big(&mut self, term: Term, header: Header) {
@@ -379,30 +409,8 @@ fn hash_terms<W: Waiting>(mut state: State, waiting: &mut W, mut term: Term) -> 
         let next = if term.is_immed() {
             state.immediate(term);
             None
-        } else if let Some(mut cell) = Cons::list_val(term) {
-            // Bytes are hashed four at a time.
-            let mut value = 0;
-            let mut bytes = 0;
-            let head = loop {
-                let head = cell.head();
-                if !raw::is_byte(head) {
-                    break Some(head);
-                }
-                value = value << 8 | head.bits() >> 4;
-                bytes += 1;
-                if bytes == 4 {
-                    state.string(value, bytes);
-                    value = 0;
-                    bytes = 0;
-                }
-                match Cons::list_val(cell.tail()) {
-                    Some(next) => cell = next,
-                    None => break None,
-                }
-            };
-            if bytes > 0 {
-                state.string(value, bytes);
-            }
+        } else if let Some(cell) = Cons::list_val(term) {
+            let (cell, head) = state.leading_bytes(cell);
             let tail = cell.tail();
             match head {
                 None => Some(tail),

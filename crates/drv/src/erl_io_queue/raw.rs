@@ -1072,6 +1072,89 @@ pub struct SmallIodataVec {
     pub copied: usize,
 }
 
+/// The vector [`erts_ioq_small_iodata_to_vec`] is building.
+struct SmallVecWriter {
+    iov: *mut SysIOVec,
+    binv: *mut *mut ErtsIOQBinary,
+    vmax: usize,
+    vlen: usize,
+    buf: *mut u8,
+    bmax: usize,
+    /// Bytes copied to `buf`.
+    copied: usize,
+    /// The copied bytes before this offset have their entry.
+    run: usize,
+    /// Bytes of the entries that name a binary.
+    referenced: usize,
+}
+
+impl SmallVecWriter {
+    #[inline(always)]
+    fn entry(&mut self, base: *mut u8, len: usize, bin: *mut ErtsIOQBinary) -> Option<()> {
+        if self.vlen == self.vmax {
+            return None;
+        }
+        // SAFETY: `vlen < vmax`, and both arrays have `vmax` entries.
+        unsafe {
+            self.iov.add(self.vlen).write(SysIOVec {
+                iov_base: base.cast(),
+                iov_len: len,
+            });
+            self.binv.add(self.vlen).write(bin);
+        }
+        self.vlen += 1;
+        Some(())
+    }
+
+    /// Give the bytes copied since the last entry an entry of their own.
+    #[inline(always)]
+    fn end_run(&mut self) -> Option<()> {
+        if self.copied != self.run {
+            let base = self.buf.wrapping_add(self.run);
+            self.entry(base, self.copied - self.run, ptr::null_mut())?;
+            self.run = self.copied;
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn byte(&mut self, byte: u8) -> Option<()> {
+        if self.copied == self.bmax {
+            return None;
+        }
+        // SAFETY: `copied < bmax`, and `buf` has `bmax` bytes.
+        unsafe { self.buf.add(self.copied).write(byte) };
+        self.copied += 1;
+        Some(())
+    }
+
+    #[inline(always)]
+    fn bitstring(&mut self, term: Term, driver: bool) -> Option<()> {
+        let pinned = erts_pin_bitstring(term);
+        if pinned.size & 7 != 0 {
+            return None;
+        }
+        let size = pinned.size >> 3;
+        if pinned.is_off_heap() && pinned.offset & 7 == 0 {
+            if size >= MAX_SYSIOVEC_IOVLEN {
+                return None;
+            }
+            self.end_run()?;
+            self.referenced += size;
+            let base = (pinned.base as *mut u8).wrapping_add(pinned.offset >> 3);
+            let bin = header_to_qbin(bitstring_br_val(term)?.as_ptr(), driver);
+            return self.entry(base, size, bin);
+        }
+        if size > self.bmax - self.copied {
+            return None;
+        }
+        // SAFETY: `buf` has `bmax` bytes, of which `copied` are used.
+        unsafe { copy_pinned_bytes(self.buf.add(self.copied), pinned) };
+        self.copied += size;
+        Some(())
+    }
+}
+
 /// Beyond erts (docs/runtime/immediate-port-calls.md): the entries `erts_ioq_iolist_vec_len` and
 /// [`erts_ioq_iolist_to_vec`] give for a short command, made in one walk. What they copy to
 /// `cbin` goes to `buf`, and those entries have no binary. `None` when the command has more than
@@ -1090,118 +1173,50 @@ pub unsafe fn erts_ioq_small_iodata_to_vec(
     driver: bool,
 ) -> Option<SmallIodataVec> {
     let mut estack = EStack::<16>::new();
-    let mut vlen = 0usize;
-    let mut referenced = 0usize;
-    let mut copied = 0usize;
-    // The copied bytes before this offset have their entry.
-    let mut run = 0usize;
-
-    let entry = |vlen: &mut usize, base: *mut u8, len: usize, bin: *mut ErtsIOQBinary| {
-        if *vlen == vmax {
-            return false;
-        }
-        // SAFETY: `vlen < vmax`, and the caller gives both arrays `vmax` entries.
-        unsafe {
-            iov.add(*vlen).write(SysIOVec {
-                iov_base: base.cast(),
-                iov_len: len,
-            });
-            binv.add(*vlen).write(bin);
-        }
-        *vlen += 1;
-        true
+    let mut vec = SmallVecWriter {
+        iov,
+        binv,
+        vmax,
+        vlen: 0,
+        buf,
+        bmax,
+        copied: 0,
+        run: 0,
+        referenced: 0,
     };
-    let mut binary = |term: Term, copied: &mut usize| -> Option<()> {
-        let pinned = erts_pin_bitstring(term);
-        if pinned.size & 7 != 0 {
-            return None;
-        }
-        let size = pinned.size >> 3;
-        if pinned.is_off_heap() && pinned.offset & 7 == 0 {
-            if size >= MAX_SYSIOVEC_IOVLEN {
-                return None;
-            }
-            if *copied != run {
-                let len = *copied - run;
-                if !entry(&mut vlen, buf.wrapping_add(run), len, ptr::null_mut()) {
-                    return None;
-                }
-                run = *copied;
-            }
-            let qbin = header_to_qbin(bitstring_br_val(term)?.as_ptr(), driver);
-            let base = (pinned.base as *mut u8).wrapping_add(pinned.offset >> 3);
-            referenced += size;
-            return entry(&mut vlen, base, size, qbin).then_some(());
-        }
-        if size > bmax - *copied {
-            return None;
-        }
-        if size > 0 {
-            // SAFETY: `buf` has `bmax` bytes, of which `copied` are used.
-            unsafe { copy_pinned_bytes(buf.add(*copied), pinned) };
-            *copied += size;
-        }
-        Some(())
-    };
-
     loop {
-        if let Ok(mut cons) = Cons::try_from(obj) {
-            loop {
-                let (head, tail) = cons.pair();
-                if let Some(byte) = head.as_small() {
-                    if !(0..=255).contains(&byte) || copied == bmax {
-                        return None;
-                    }
-                    // SAFETY: `copied < bmax`.
-                    unsafe { *buf.add(copied) = byte as u8 };
-                    copied += 1;
-                } else if head.classify() == TermKind::Bitstring {
-                    binary(head, &mut copied)?;
-                } else if let Ok(head_cons) = Cons::try_from(head) {
-                    if tail != Term::NIL {
-                        estack.push(tail);
-                    }
-                    cons = head_cons;
-                    continue;
-                } else if head != Term::NIL {
-                    return None;
+        while let Ok(cons) = Cons::try_from(obj) {
+            let (head, tail) = cons.pair();
+            obj = tail;
+            if arinsal_term::raw::is_byte(head) {
+                vec.byte((head.tagged_word() >> 4) as u8)?;
+            } else if head.is_list() {
+                if tail != Term::NIL {
+                    estack.push(tail);
                 }
-
-                if let Ok(tail_cons) = Cons::try_from(tail) {
-                    cons = tail_cons;
-                    continue;
-                } else if tail == Term::NIL {
-                    break;
-                } else if tail.classify() == TermKind::Bitstring {
-                    binary(tail, &mut copied)?;
-                    break;
-                }
+                obj = head;
+            } else if head.is_bitstring() {
+                vec.bitstring(head, driver)?;
+            } else if head != Term::NIL {
                 return None;
             }
-        } else if obj.classify() == TermKind::Bitstring {
-            binary(obj, &mut copied)?;
-        } else if obj != Term::NIL {
-            return None;
+        }
+        if obj != Term::NIL {
+            if !obj.is_bitstring() {
+                return None;
+            }
+            vec.bitstring(obj, driver)?;
         }
         match estack.pop() {
             Some(next) => obj = next,
             None => break,
         }
     }
-    if copied != run
-        && !entry(
-            &mut vlen,
-            buf.wrapping_add(run),
-            copied - run,
-            ptr::null_mut(),
-        )
-    {
-        return None;
-    }
+    vec.end_run()?;
     Some(SmallIodataVec {
-        vlen,
-        total_size: referenced + copied,
-        copied,
+        vlen: vec.vlen,
+        total_size: vec.referenced + vec.copied,
+        copied: vec.copied,
     })
 }
 

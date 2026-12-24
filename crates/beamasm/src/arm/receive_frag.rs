@@ -27,7 +27,6 @@ const TMP1: Gpr = Gpr::x(8);
 const PROCESS_I: u32 = crate::common::process::I as u32;
 const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
 const PROCESS_CURRENT: u32 = core::mem::offset_of!(crate::ProcessHeader, current) as u32;
-/// `await_addr` (TMP_MEM1q): the waiting path's continuation.
 /// `message_ptr` (TMP_MEM2q): where the receive helper leaves the message it made available.
 const MESSAGE_PTR: u32 = tmp_mem_ref(1);
 /// `get_out` (TMP_MEM3q): nonzero when the process must schedule out.

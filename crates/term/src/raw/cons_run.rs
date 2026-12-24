@@ -5,7 +5,7 @@
 //! costs one dependent load per cell. Here the link of the cell seven places ahead is read at
 //! its predicted address first; when it is as predicted, the eight cells are read together and
 //! every link verified. Otherwise, and for cells outside the process's own heaps (fragments,
-//! literals), the next eight cells are followed one at a time as erts does.
+//! literals), the next sixteen cells are followed one at a time as erts does.
 //!
 //! Speed deviation from erts (docs/runtime/byte-list-building.md): erl_iolist.c and
 //! erl_bif_lists.c follow every `CDR`.
@@ -53,6 +53,15 @@ impl CellAreas {
             young: (abi.heap as u64, abi.htop as u64),
             old: (abi.old_heap as u64, abi.old_htop as u64),
             fragment: heap.newest_fragment(),
+        }
+    }
+
+    /// The part `young` of the collected young heap and the old heap `old` of a full sweep.
+    pub(crate) fn from_space(young: (u64, u64), old: (u64, u64)) -> Self {
+        Self {
+            young,
+            old,
+            fragment: (0, 0),
         }
     }
 }
@@ -512,6 +521,26 @@ unsafe fn blocks_portable<const KIND: u8, const ASC: bool>(
     unsafe { blocks::<KIND, ASC, Portable>(list, area, out, most) }
 }
 
+/// [`blocks`] with the implementation of this CPU, chosen as the JIT chooses its instructions.
+///
+/// # Safety
+/// That of [`blocks`].
+#[inline(always)]
+unsafe fn blocks_of_this_cpu<const KIND: u8, const ASC: bool>(
+    list: u64,
+    area: (u64, u64),
+    out: *mut u8,
+    most: usize,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present, and the caller's contract.
+        return unsafe { blocks_avx2::<KIND, ASC>(list, area, out, most) };
+    }
+    // SAFETY: the caller's contract.
+    unsafe { blocks_portable::<KIND, ASC>(list, area, out, most) }
+}
+
 /// The area to read blocks in from the cell `list` on when it holds two of them and the second
 /// passes the probe: a run of two blocks repays the call that reads them.
 #[inline(always)]
@@ -536,8 +565,7 @@ fn blocks_ahead<const KIND: u8>(areas: impl BlockAreas, list: u64, room: usize) 
         }
 }
 
-/// Consume blocks from the cell `run.list` when there are [`two_ahead`], with the implementation
-/// of this CPU, chosen as the JIT chooses its instructions.
+/// Consume blocks from the cell `run.list` when there are [`two_ahead`].
 ///
 /// # Safety
 /// As [`drive`]; `run.list` is a cell, `run.room >= 2 * BLOCK` and `run.ticks != 0`.
@@ -547,22 +575,8 @@ unsafe fn try_blocks<const KIND: u8, const ASC: bool>(areas: impl BlockAreas, ru
         return;
     };
     let most = (run.room / BLOCK).min(run.ticks);
-    #[cfg(target_arch = "x86_64")]
-    let avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let avx2 = false;
-    let done = if avx2 {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: AVX2 is present, the block is inside `area` and the output holds `room` cells.
-        unsafe {
-            blocks_avx2::<KIND, ASC>(run.list, area, run.out, most)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        unreachable!()
-    } else {
-        // SAFETY: as above.
-        unsafe { blocks_portable::<KIND, ASC>(run.list, area, run.out, most) }
-    };
+    // SAFETY: the block is inside `area` and the output holds `room` cells.
+    let done = unsafe { blocks_of_this_cpu::<KIND, ASC>(run.list, area, run.out, most) };
     let bytes = done as u64 * BLOCK_BYTES;
     run.list = if ASC {
         run.list.wrapping_add(bytes)
@@ -835,18 +849,6 @@ pub fn reverse_rest(
     let run = unsafe { rest::<REVERSE>(areas, run) };
     let top = run.out.cast::<u64>();
     (top, Term(run.list), Term(top as u64 - 15))
-}
-
-impl CellAreas {
-    /// The part `young` of the collected young heap, the old heap `old` of a full sweep, and the
-    /// newest heap fragment.
-    pub(crate) fn from_space(young: (u64, u64), old: (u64, u64), fragment: (u64, u64)) -> Self {
-        Self {
-            young,
-            old,
-            fragment,
-        }
-    }
 }
 
 /// Move whole blocks of the list `list`, the tail of the source cell `prev`, to `top` when the
