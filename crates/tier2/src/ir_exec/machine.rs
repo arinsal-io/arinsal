@@ -3,11 +3,15 @@
 
 use super::region::Region;
 use super::value::{V, atom_text, boolean, cmp, from_term, immed, int, is_small, list, member};
-use crate::codegen::homes::{HomePlan, has_fail_edge, is_covered_terminator};
+use crate::codegen::homes::{
+    HomePlan, has_fail_edge, is_covered_terminator, is_opaque_op, stops_block,
+};
 use crate::image::{ModuleImage, ReplayedModule};
+use arinsal_beamops::beam_opcodes::op_i_bs_create_bin_jItd;
 use arinsal_opt_ir::{
-    ArithOp, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED, BlockId, BsSize, Const, FunctionIr, IrOp,
-    PureBifOp, ReexecId, SwitchDefault, SwitchKind, Terminator, TestOp, UnaryArithOp, ValueId,
+    ArithOp, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED, BlockId, BsCreateSegment, BsSize, Const,
+    FunctionIr, IrOp, PureBifOp, ReexecId, SwitchDefault, SwitchKind, Terminator, TestOp,
+    UnaryArithOp, ValueId,
 };
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
@@ -55,6 +59,8 @@ struct Ctx {
 /// The module: its functions as built, before any pass.
 pub(super) struct Program<'a> {
     pub replayed: &'a ReplayedModule,
+    /// The module's string table.
+    pub strings: &'a [u8],
     pub reference: HashMap<u32, Rc<FunctionIr>>,
 }
 
@@ -113,6 +119,9 @@ pub(super) struct Machine<'a> {
     may_exit: usize,
     /// Executions per operation of optimized IR.
     pub covered: &'a mut BTreeMap<String, u64>,
+    /// Per operation in detail, how often the region ran it and how often it left for the
+    /// baseline to run it. Counted for the region of a function that is installed.
+    pub region_ops: Option<&'a mut BTreeMap<String, [u64; 2]>>,
     pub exits: usize,
 }
 
@@ -159,6 +168,7 @@ impl<'a> Machine<'a> {
             region: None,
             may_exit: 0,
             covered,
+            region_ops: None,
             exits: 0,
         }
     }
@@ -354,6 +364,10 @@ impl<'a> Machine<'a> {
                     let Some(r) = plan.stop_reexec[b] else {
                         return broken(format!("bb{b}.{i} stops without a point"));
                     };
+                    // The region leaves at the last point before what it does not cover.
+                    let mut rest = blk.insts[i..].iter().map(|inst| &inst.op);
+                    let uncovered = rest.find(|op| stops_block(ir, blk.id, op));
+                    self.count(uncovered.unwrap_or(op), 1);
                     exit = Some((r, i));
                     break;
                 }
@@ -382,7 +396,10 @@ impl<'a> Machine<'a> {
                 if optimized.is_some() {
                     *self.covered.entry(name_of(op)).or_default() += 1;
                 }
-                if let (Some(plan), IrOp::CallLightBif { .. }, Some(r)) = (plan, op, target) {
+                if plan.is_some() {
+                    self.count(op, 0);
+                }
+                if let (Some(plan), true, Some(r)) = (plan, is_opaque_op(op), target) {
                     self.write_back(&frame, plan, (b, i), r)?;
                 }
                 if let IrOp::ConsCell { head } = op {
@@ -403,7 +420,11 @@ impl<'a> Machine<'a> {
                         End::Leaves(what, depth) => break 'run End::Leaves(what, depth + 1),
                     }
                 }
-                match self.step(&mut frame, op, (optimized.is_some(), plan.is_some()))? {
+                match self.step(
+                    &mut frame,
+                    (op, inst.baseline_pc),
+                    (optimized.is_some(), plan.is_some()),
+                )? {
                     Done::Dst(v) => self.define(&mut frame, inst.dst, v)?,
                     Done::Leaves(what) => break 'run End::Leaves(what, 0),
                     Done::Failed => {
@@ -462,6 +483,9 @@ impl<'a> Machine<'a> {
                 }
                 if optimized.is_some() {
                     *self.covered.entry(name_of(&blk.term)).or_default() += 1;
+                }
+                if let (Some(_), Terminator::Branch { test, .. }) = (plan, &blk.term) {
+                    self.count_as(name_of(test), 0);
                 }
                 match &blk.term {
                     Terminator::Jump(to) => {
@@ -608,18 +632,51 @@ impl<'a> Machine<'a> {
         let Some(facts) = region.facts[b].get(i) else {
             return broken(format!("bb{b}.{i} runs, but no code is emitted for it"));
         };
-        for &(v, fact) in facts.entries() {
+        let mut wrong = Ok(());
+        facts.for_each_entry(|v, fact| {
             if let Some(value) = &frame.env[v.index()]
                 && !member(value, fact)
             {
-                return broken(format!(
+                wrong = broken(format!(
                     "bb{b}.{i} is emitted for v{} of {fact:?}: {}",
                     v.0,
                     self.show(value)
                 ));
             }
+        });
+        wrong
+    }
+
+    /// Counts `op` as run by the region (`by` 0) or left to the baseline (1).
+    fn count(&mut self, op: &IrOp, by: usize) {
+        if self.region_ops.is_none() {
+            return;
         }
-        Ok(())
+        match op {
+            IrOp::Guard { test, .. } => self.count_as(name_of(test), by),
+            IrOp::Arith { op, .. } => self.count_as(format!("{op:?}"), by),
+            IrOp::PureBif { op, .. } => self.count_as(format!("value {op:?}"), by),
+            IrOp::GuardBif { bif_fn, .. } => {
+                self.count_as(format!("bif {}", guard_bif_name(*bif_fn)), by);
+            }
+            IrOp::CallLightBif { export, .. } => {
+                let (module, function) = self.program.image().import_names[*export as usize];
+                let name = format!("{}:{}", atom_text(module), atom_text(function));
+                self.count_as(name, by);
+            }
+            IrOp::BsCreateBin { segments, .. } => {
+                for segment in segments {
+                    self.count_as(format!("construct {}", atom_text(segment.kind_atom)), by);
+                }
+            }
+            op => self.count_as(name_of(op), by),
+        }
+    }
+
+    fn count_as(&mut self, name: String, by: usize) {
+        if let Some(counts) = &mut self.region_ops {
+            counts.entry(name).or_default()[by] += 1;
+        }
     }
 
     fn define(&mut self, frame: &mut Frame<'_>, dst: Option<ValueId>, v: Option<V>) -> Step<()> {
@@ -698,7 +755,7 @@ impl<'a> Machine<'a> {
     fn step(
         &mut self,
         frame: &mut Frame<'_>,
-        op: &IrOp,
+        (op, pc): (&IrOp, u32),
         (optimized, region): (bool, bool),
     ) -> Step<Done> {
         let value = |v: V| Ok(Done::Dst(Some(v)));
@@ -809,11 +866,47 @@ impl<'a> Machine<'a> {
                 }
                 _ => Ok(Done::Failed),
             },
-            IrOp::BsCreateBin { .. } | IrOp::BsInitWritable { .. } => {
-                Err(Stop::Skipped("binary construction"))
+            IrOp::BsCreateBin { segments, .. } => {
+                let mut strings = self.strings_of(pc).into_iter();
+                let mut bits = Vec::new();
+                for segment in segments {
+                    let Some(part) = construct(frame, segment, &mut strings)? else {
+                        return Ok(Done::Failed);
+                    };
+                    bits.extend(part);
+                }
+                value(V::Bits(Rc::new(bits)))
+            }
+            IrOp::BsInitWritable { size } => {
+                frame.get(*size)?;
+                value(V::Bits(Rc::new(Vec::new())))
             }
             _ => self.binary_op(frame, op),
         }
+    }
+
+    /// The bits of the string segments of the binary construction at `pc`: the IR leaves them to
+    /// the baseline's operands.
+    fn strings_of(&self, pc: u32) -> Vec<Vec<bool>> {
+        let ops = &self.program.image().ops;
+        let at = ops.partition_point(|op| op.code.start < pc);
+        let op = ops[at..]
+            .iter()
+            .find(|op| op.specific as usize == op_i_bs_create_bin_jItd as usize)
+            .expect("the construction's instruction");
+        let string = arinsal_term::Term::atom(arinsal_term::atoms::STRING).tagged_word();
+        let segments = op.args[4..].chunks(6);
+        segments
+            .filter(|segment| segment[0].val == string)
+            .map(|segment| {
+                // The offset is a word, the size a term.
+                let V::Int(bytes) = immed(segment[5].val) else {
+                    panic!("the size of a string segment");
+                };
+                let (from, bytes) = (segment[4].val as usize, bytes.to_usize().expect("a size"));
+                bits_of(&self.program.strings[from..from + bytes])
+            })
+            .collect()
     }
 
     /// The operations on a match context, from its cursor when they name one.
@@ -875,14 +968,7 @@ impl<'a> Machine<'a> {
                 unchecked = !checked;
                 size_of(size)?.filter(|&n| n <= left).map(|n| {
                     advance = n;
-                    let field = &bits[pos..pos + n];
-                    let little = flags & (BSF_LITTLE | BSF_NATIVE) != 0;
-                    // Little endian: whole bytes from the least significant, the rest on top.
-                    let ordered: Vec<bool> = if little {
-                        field.chunks(8).rev().flatten().copied().collect()
-                    } else {
-                        field.to_vec()
-                    };
+                    let ordered = in_order(&bits[pos..pos + n], flags);
                     let v = number(&ordered);
                     Some(V::Int(
                         if flags & BSF_SIGNED != 0 && ordered.first() == Some(&true) {
@@ -929,6 +1015,51 @@ impl<'a> Machine<'a> {
                 self.move_to(frame, c, cursor, to);
                 return Ok(Done::Dst(None));
             }
+            IrOp::BsMatchString {
+                bits: n,
+                str_offset,
+                ..
+            } => {
+                let n = n as usize;
+                let from = str_offset as usize;
+                let string = bits_of(&self.program.strings[from..from + n.div_ceil(8)]);
+                (n <= left && bits[pos..pos + n] == string[..n]).then(|| {
+                    advance = n;
+                    None
+                })
+            }
+            IrOp::BsGetFloat { size, flags, .. } => size_of(size)?
+                .filter(|&n| n <= left && matches!(n, 16 | 32 | 64))
+                .and_then(|n| {
+                    advance = n;
+                    let ordered = in_order(&bits[pos..pos + n], flags);
+                    let word = number(&ordered).to_u64().expect("at most 64 bits");
+                    let float = match n {
+                        16 => half_to_f64(word as u16),
+                        32 => f32::from_bits(word as u32).into(),
+                        _ => f64::from_bits(word),
+                    };
+                    float.is_finite().then_some(Some(V::Float(float)))
+                }),
+            IrOp::BsGetUtf8 { .. } | IrOp::BsSkipUtf8 { .. } => {
+                utf8_char(&bits[pos..]).map(|(char, n)| {
+                    advance = n;
+                    matches!(op, IrOp::BsGetUtf8 { .. }).then(|| int(char.into()))
+                })
+            }
+            IrOp::BsGetUtf16 { flags, .. } | IrOp::BsSkipUtf16 { flags, .. } => {
+                utf16_char(&bits[pos..], flags).map(|(char, n)| {
+                    advance = n;
+                    matches!(op, IrOp::BsGetUtf16 { .. }).then(|| int(char.into()))
+                })
+            }
+            IrOp::BsValidateUnicodeRetract { val, .. } => {
+                if scalar(&frame.get(val)?).is_some() {
+                    return Ok(Done::Dst(None));
+                }
+                self.move_to(frame, c, cursor, pos - 32);
+                return Ok(Done::Failed);
+            }
             _ => return Err(Stop::Skipped("bit syntax operation")),
         };
         match result {
@@ -952,8 +1083,7 @@ impl<'a> Machine<'a> {
 
     /// A guard BIF.
     fn guard_bif(&self, bif_fn: u64, args: &[V]) -> Step<Option<V>> {
-        let name = crate::facts::ubif2mfa(bif_fn)
-            .map(|(_, name, _)| arinsal_term::global_atoms().text(name).to_owned());
+        let name = guard_bif_name(bif_fn);
         let truth = |v: &V| match v {
             V::Atom(w) if atom_text(*w) == "true" => Some(true),
             V::Atom(w) if atom_text(*w) == "false" => Some(false),
@@ -961,61 +1091,243 @@ impl<'a> Machine<'a> {
         };
         let both = |f: fn(bool, bool) -> bool| Some(boolean(f(truth(&args[0])?, truth(&args[1])?)));
         let test = |op| holds(op, args).map(|b| Some(boolean(b)));
-        let known = match (name.as_deref(), args) {
-            (Some("hd"), [a]) => pure_bif(PureBifOp::Hd, std::slice::from_ref(a))?,
-            (Some("tl"), [a]) => pure_bif(PureBifOp::Tl, std::slice::from_ref(a))?,
-            (Some("byte_size"), [a]) => pure_bif(PureBifOp::ByteSize, std::slice::from_ref(a))?,
-            (Some("bit_size"), [a]) => pure_bif(PureBifOp::BitSize, std::slice::from_ref(a))?,
-            (Some("tuple_size"), [a]) => pure_bif(PureBifOp::TupleSize, std::slice::from_ref(a))?,
-            (Some("element"), [_, _]) => pure_bif(PureBifOp::Element, args)?,
-            (Some("length"), [a]) => {
+        let known = match (name.as_str(), args) {
+            ("hd", [a]) => pure_bif(PureBifOp::Hd, std::slice::from_ref(a))?,
+            ("tl", [a]) => pure_bif(PureBifOp::Tl, std::slice::from_ref(a))?,
+            ("byte_size", [a]) => pure_bif(PureBifOp::ByteSize, std::slice::from_ref(a))?,
+            ("bit_size", [a]) => pure_bif(PureBifOp::BitSize, std::slice::from_ref(a))?,
+            ("tuple_size", [a]) => pure_bif(PureBifOp::TupleSize, std::slice::from_ref(a))?,
+            ("element", [_, _]) => pure_bif(PureBifOp::Element, args)?,
+            ("length", [a]) => {
                 let (mut rest, mut n) = (a, 0);
                 while let V::Cons(c) = rest {
                     (rest, n) = (&c.1, n + 1);
                 }
                 matches!(rest, V::Nil).then(|| int(n))
             }
-            (Some("abs"), [V::Int(i)]) => Some(V::Int(i.abs())),
-            (Some("abs"), [V::Float(f)]) => Some(V::Float(f.abs())),
-            (Some("abs"), _) => None,
-            (Some("round"), [V::Float(f)]) => BigInt::from_f64(f.round()).map(V::Int),
-            (Some("trunc"), [V::Float(f)]) => BigInt::from_f64(f.trunc()).map(V::Int),
-            (Some("ceil"), [V::Float(f)]) => BigInt::from_f64(f.ceil()).map(V::Int),
-            (Some("floor"), [V::Float(f)]) => BigInt::from_f64(f.floor()).map(V::Int),
-            (Some("round" | "trunc" | "ceil" | "floor"), [a]) => {
+            ("abs", [V::Int(i)]) => Some(V::Int(i.abs())),
+            ("abs", [V::Float(f)]) => Some(V::Float(f.abs())),
+            ("abs", _) => None,
+            ("round", [V::Float(f)]) => BigInt::from_f64(f.round()).map(V::Int),
+            ("trunc", [V::Float(f)]) => BigInt::from_f64(f.trunc()).map(V::Int),
+            ("ceil", [V::Float(f)]) => BigInt::from_f64(f.ceil()).map(V::Int),
+            ("floor", [V::Float(f)]) => BigInt::from_f64(f.floor()).map(V::Int),
+            ("round" | "trunc" | "ceil" | "floor", [a]) => {
                 matches!(a, V::Int(_)).then(|| a.clone())
             }
-            (Some("float"), [a]) => to_float(a).map(V::Float),
-            (Some("map_size" | "map_get" | "is_map_key"), _) => {
+            ("float", [a]) => to_float(a).map(V::Float),
+            ("map_size" | "map_get" | "is_map_key", _) => {
                 return Err(Stop::Skipped("map"));
             }
-            (Some("not"), [a]) => truth(a).map(|a| boolean(!a)),
-            (Some("and"), _) => both(|a, b| a && b),
-            (Some("or"), _) => both(|a, b| a || b),
-            (Some("xor"), _) => both(|a, b| a != b),
-            (Some("is_integer"), [a, V::Int(low), V::Int(high)]) => {
+            ("not", [a]) => truth(a).map(|a| boolean(!a)),
+            ("and", _) => both(|a, b| a && b),
+            ("or", _) => both(|a, b| a || b),
+            ("xor", _) => both(|a, b| a != b),
+            ("is_integer", [a, V::Int(low), V::Int(high)]) => {
                 Some(boolean(matches!(a, V::Int(i) if low <= i && i <= high)))
             }
-            (Some("is_integer"), [_]) => test(TestOp::IsInteger)?,
-            (Some("is_float"), [_]) => test(TestOp::IsFloat)?,
-            (Some("is_number"), [_]) => test(TestOp::IsNumber)?,
-            (Some("is_atom"), [_]) => test(TestOp::IsAtom)?,
-            (Some("is_list"), [_]) => test(TestOp::IsList)?,
-            (Some("is_tuple"), [_]) => test(TestOp::IsTuple)?,
-            (Some("is_binary"), [_]) => test(TestOp::IsBinary)?,
-            (Some("==" | "/=" | "=<" | ">"), [a, b]) => {
+            ("is_integer", [_]) => test(TestOp::IsInteger)?,
+            ("is_float", [_]) => test(TestOp::IsFloat)?,
+            ("is_number", [_]) => test(TestOp::IsNumber)?,
+            ("is_atom", [_]) => test(TestOp::IsAtom)?,
+            ("is_list", [_]) => test(TestOp::IsList)?,
+            ("is_tuple", [_]) => test(TestOp::IsTuple)?,
+            ("is_binary", [_]) => test(TestOp::IsBinary)?,
+            ("==" | "/=" | "=<" | ">", [a, b]) => {
                 let order = cmp(a, b, false);
-                Some(boolean(match name.as_deref() {
-                    Some("==") => order.is_eq(),
-                    Some("/=") => order.is_ne(),
-                    Some("=<") => order.is_le(),
+                Some(boolean(match name.as_str() {
+                    "==" => order.is_eq(),
+                    "/=" => order.is_ne(),
+                    "=<" => order.is_le(),
                     _ => order.is_gt(),
                 }))
             }
+            ("=:=", [_, _]) => test(TestOp::IsEqExact)?,
+            ("=/=", [_, _]) => test(TestOp::IsNeExact)?,
+            ("<", [_, _]) => test(TestOp::IsLt)?,
+            (">=", [_, _]) => test(TestOp::IsGe)?,
+            ("is_bitstring", [_]) => test(TestOp::IsBitstr)?,
+            ("is_boolean", [_]) => test(TestOp::IsBoolean)?,
+            ("is_pid", [_]) => test(TestOp::IsPid)?,
+            ("is_port", [_]) => test(TestOp::IsPort)?,
+            ("is_reference", [_]) => test(TestOp::IsReference)?,
+            ("is_map", [_]) => test(TestOp::IsMap)?,
+            ("is_function", [_]) => test(TestOp::IsFunction)?,
+            ("min", [_, _]) => pure_bif(PureBifOp::Min, args)?,
+            ("max", [_, _]) => pure_bif(PureBifOp::Max, args)?,
+            ("self", []) => Some(V::Pid),
+            ("+", [a, b]) => binary(ArithOp::Add, a, b)?,
+            ("-", [a, b]) => binary(ArithOp::Sub, a, b)?,
+            ("*", [a, b]) => binary(ArithOp::Mul, a, b)?,
+            ("/", [a, b]) => binary(ArithOp::Div, a, b)?,
+            ("div", [a, b]) => binary(ArithOp::IntDiv, a, b)?,
+            ("rem", [a, b]) => binary(ArithOp::Rem, a, b)?,
+            ("binary_part", [V::Bits(bits), V::Int(from), V::Int(len)])
+                if bits.len().is_multiple_of(8) =>
+            {
+                // A negative length takes the bytes before the position.
+                let (first, last) = (
+                    from.min(&(from + len)).clone(),
+                    from.max(&(from + len)).clone(),
+                );
+                match (first.to_usize(), last.to_usize()) {
+                    (Some(first), Some(last)) if last * 8 <= bits.len() => {
+                        Some(V::Bits(Rc::new(bits[first * 8..last * 8].to_vec())))
+                    }
+                    _ => None,
+                }
+            }
+            ("binary_part", [_, _, _]) => None,
             _ => return Err(Stop::Skipped("guard BIF")),
         };
         Ok(known)
     }
+}
+
+/// The function name of a guard BIF.
+fn guard_bif_name(bif_fn: u64) -> String {
+    crate::facts::ubif2mfa(bif_fn).map_or_else(
+        || "unknown".to_owned(),
+        |(_, name, _)| arinsal_term::global_atoms().text(name).to_owned(),
+    )
+}
+
+/// The bits of `bytes`, most significant first.
+fn bits_of(bytes: &[u8]) -> Vec<bool> {
+    bytes
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |k| byte >> k & 1 == 1))
+        .collect()
+}
+
+/// The low `n` bits of `v`, most significant first.
+fn low_bits(v: &BigInt, n: usize) -> Vec<bool> {
+    let v: BigInt = v & ((BigInt::from(1) << n) - 1u8);
+    (0..n as u64).rev().map(|k| v.bit(k)).collect()
+}
+
+/// A field with its most significant bit first, or such bits as the field: little endian takes
+/// whole bytes from the least significant, the rest on top.
+fn in_order(field: &[bool], flags: u8) -> Vec<bool> {
+    if flags & (BSF_LITTLE | BSF_NATIVE) != 0 {
+        field.chunks(8).rev().flatten().copied().collect()
+    } else {
+        field.to_vec()
+    }
+}
+
+/// The number as the field of a little endian segment: the bits left over from whole bytes are
+/// the top ones and come last.
+fn field_of(v: &BigInt, n: usize, flags: u8) -> Vec<bool> {
+    let bits = low_bits(v, n);
+    if flags & (BSF_LITTLE | BSF_NATIVE) != 0 {
+        bits.rchunks(8).flatten().copied().collect()
+    } else {
+        bits
+    }
+}
+
+fn half_to_f64(half: u16) -> f64 {
+    let (sign, exponent, fraction) = (half >> 15, half >> 10 & 31, f64::from(half & 1023));
+    let magnitude = match exponent {
+        0 => fraction * 2f64.powi(-24),
+        31 => return f64::INFINITY,
+        e => (1.0 + fraction / 1024.0) * 2f64.powi(i32::from(e) - 15),
+    };
+    if sign == 1 { -magnitude } else { magnitude }
+}
+
+/// A Unicode scalar value.
+fn scalar(v: &V) -> Option<char> {
+    match v {
+        V::Int(i) => i.to_u32().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+fn bytes_at(bits: &[bool], n: usize) -> Option<Vec<u8>> {
+    let byte = |b: &[bool]| b.iter().fold(0u8, |acc, &bit| acc << 1 | u8::from(bit));
+    Some(bits.get(..n * 8)?.chunks(8).map(byte).collect())
+}
+
+/// The first character of UTF-8 text and its length in bits.
+fn utf8_char(bits: &[bool]) -> Option<(u32, usize)> {
+    (1..=4).find_map(|n| {
+        let bytes = bytes_at(bits, n)?;
+        let char = std::str::from_utf8(&bytes).ok()?.chars().next()?;
+        Some((char.into(), n * 8))
+    })
+}
+
+/// The first character of UTF-16 text and its length in bits.
+fn utf16_char(bits: &[bool], flags: u8) -> Option<(u32, usize)> {
+    [2, 4].into_iter().find_map(|n| {
+        let units = bytes_at(bits, n)?;
+        let units = units.as_chunks::<2>().0.iter().map(|&unit| {
+            if flags & (BSF_LITTLE | BSF_NATIVE) != 0 {
+                u16::from_le_bytes(unit)
+            } else {
+                u16::from_be_bytes(unit)
+            }
+        });
+        let char = char::decode_utf16(units).next()?.ok()?;
+        (char.len_utf16() * 2 == n).then(|| (char.into(), n * 8))
+    })
+}
+
+/// The bits of one segment of a binary under construction, none where its value or size is wrong.
+fn construct(
+    frame: &Frame<'_>,
+    segment: &BsCreateSegment,
+    strings: &mut impl Iterator<Item = Vec<bool>>,
+) -> Step<Option<Vec<bool>>> {
+    let kind = atom_text(segment.kind_atom);
+    if kind == "string" {
+        return Ok(strings.next());
+    }
+    let src = frame.get(segment.src.expect("a segment's value"))?;
+    let size = segment.size.map(|size| frame.get(size)).transpose()?;
+    let bits = match &size {
+        Some(V::Int(n)) => match n.to_usize() {
+            Some(n) if n < 1 << 20 => Some(n * usize::from(segment.unit)),
+            Some(_) => return Err(Stop::Skipped("large segment")),
+            None => return Ok(None),
+        },
+        // `all`, or no size at all.
+        Some(V::Atom(_)) | None => None,
+        Some(_) => return Ok(None),
+    };
+    let flags = segment.flags;
+    Ok(match (kind, &src, bits) {
+        ("integer", V::Int(v), Some(n)) => Some(field_of(v, n, flags)),
+        ("float", _, Some(n)) => to_float(&src).and_then(|f| {
+            let word = match n {
+                64 => f.to_bits(),
+                32 if (f as f32).is_finite() => u64::from((f as f32).to_bits()),
+                // Any field of that size that depends on the number alone will do.
+                16 if f.abs() < 65504.0 => (f as f32).to_bits() as u64 >> 13 & 0x3fff,
+                _ => return None,
+            };
+            Some(field_of(&BigInt::from(word), n, flags))
+        }),
+        ("binary" | "append" | "private_append", V::Bits(b), Some(n)) => {
+            b.get(..n).map(<[bool]>::to_vec)
+        }
+        ("binary" | "append" | "private_append", V::Bits(b), None) => b
+            .len()
+            .is_multiple_of(usize::from(segment.unit.max(1)))
+            .then(|| b.to_vec()),
+        ("utf8", v, _) => scalar(v).map(|c| bits_of(c.encode_utf8(&mut [0; 4]).as_bytes())),
+        ("utf16", v, _) => scalar(v).map(|c| {
+            let mut out = Vec::new();
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.extend(field_of(&BigInt::from(*unit), 16, flags));
+            }
+            out
+        }),
+        ("utf32", v, _) => scalar(v).map(|c| field_of(&BigInt::from(u32::from(c)), 32, flags)),
+        _ => None,
+    })
 }
 
 fn to_float(v: &V) -> Option<f64> {

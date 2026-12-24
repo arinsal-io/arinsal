@@ -27,6 +27,7 @@ mod bif_types;
 mod eval;
 mod fixpoint;
 mod fold;
+mod id_map;
 
 #[cfg(test)]
 pub(crate) use bif_types::ubif2mfa;
@@ -38,6 +39,8 @@ pub use fold::{
     apply_op_operand_facts, eval_op_result, narrow_switch_default, switch_case_fact,
     try_fold_arith, try_fold_mul_add, try_fold_pure_bif, try_fold_switch, try_fold_unary_arith,
 };
+use id_map::IdMap;
+pub(crate) use id_map::IdSet;
 /// Statistics collected by type-fact propagation, guard elimination, and constant folding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FactStats {
@@ -67,14 +70,14 @@ pub enum TestOutcome {
     Unknown,
 }
 
-/// Per-block narrowed facts (`ValueId -> TypeFact`) strictly more specific than `values[v].ty`,
-/// plus flow-sensitive binary match-context state (`ValueId -> BsCtxInfo`). Stored sorted by
-/// `ValueId` for deterministic O(n + m) lattice joins.
+/// What is known at one point of the function: the facts (`ValueId -> TypeFact`) strictly more
+/// specific than `values[v].ty`, and the state of the binary match contexts
+/// (`ValueId -> BsCtxInfo`). The points of a function share what they have in common ([`IdMap`]).
 // Anchor: V8 `maglev-known-node-aspects.h` (KnownNodeAspects).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockFacts {
-    entries: Vec<(ValueId, TypeFact)>,
-    bs_ctx: Vec<(ValueId, BsCtxInfo)>,
+    entries: IdMap<TypeFact>,
+    bs_ctx: IdMap<BsCtxInfo>,
 }
 
 impl BlockFacts {
@@ -83,45 +86,35 @@ impl BlockFacts {
         self.entries.is_empty() && self.bs_ctx.is_empty()
     }
 
-    #[inline]
-    pub fn entries(&self) -> &[(ValueId, TypeFact)] {
-        &self.entries
+    /// Visits the facts in the order of their values.
+    pub fn for_each_entry(&self, mut f: impl FnMut(ValueId, TypeFact)) {
+        self.entries.for_each(|v, &tf| f(v, tf));
     }
 
     /// Returns the flow-sensitive [`BsCtxInfo`] for match context `v` (`BsCtxInfo::ANY` if unknown).
     #[inline]
     pub fn bs_ctx(&self, v: ValueId) -> BsCtxInfo {
-        match self.bs_ctx.binary_search_by_key(&v, |&(id, _)| id) {
-            Ok(idx) => self.bs_ctx[idx].1,
-            Err(_) => BsCtxInfo::ANY,
-        }
+        self.bs_ctx.get(v).copied().unwrap_or(BsCtxInfo::ANY)
     }
 
     /// Sets the flow-sensitive [`BsCtxInfo`] for match context `v` (replacing any prior state).
     pub fn set_bs_ctx(&mut self, v: ValueId, info: BsCtxInfo) {
-        match self.bs_ctx.binary_search_by_key(&v, |&(id, _)| id) {
-            Ok(idx) => {
-                if info.is_any() {
-                    self.bs_ctx.remove(idx);
-                } else {
-                    self.bs_ctx[idx].1 = info;
-                }
-            }
-            Err(idx) => {
-                if !info.is_any() {
-                    self.bs_ctx.insert(idx, (v, info));
-                }
-            }
+        if info.is_any() {
+            self.bs_ctx.remove(v);
+        } else {
+            self.bs_ctx.insert(v, info);
         }
+    }
+
+    /// The fact of `v` here, if it says more than the type of `v` everywhere.
+    pub fn entry(&self, v: ValueId) -> Option<TypeFact> {
+        self.entries.get(v).copied()
     }
 
     /// Returns the active [`TypeFact`] for `v` in this block, falling back to `base_ty(v)`.
     #[inline]
     pub fn get(&self, v: ValueId, base_ty: impl Fn(ValueId) -> TypeFact) -> TypeFact {
-        match self.entries.binary_search_by_key(&v, |&(id, _)| id) {
-            Ok(idx) => self.entries[idx].1,
-            Err(_) => base_ty(v),
-        }
+        self.entry(v).unwrap_or_else(|| base_ty(v))
     }
 
     /// Narrows `v` in this block by meeting with `fact`. Returns `true` if `v`'s fact changed.
@@ -132,29 +125,17 @@ impl BlockFacts {
         base_ty: impl Fn(ValueId) -> TypeFact,
     ) -> bool {
         let base = base_ty(v);
-        match self.entries.binary_search_by_key(&v, |&(id, _)| id) {
-            Ok(idx) => {
-                let old = self.entries[idx].1;
-                let met = old.meet(fact);
-                if met == old {
-                    return false;
-                }
-                if met == base {
-                    self.entries.remove(idx);
-                } else {
-                    self.entries[idx].1 = met;
-                }
-                true
-            }
-            Err(idx) => {
-                let met = base.meet(fact);
-                if met == base {
-                    return false;
-                }
-                self.entries.insert(idx, (v, met));
-                true
-            }
+        let old = self.entry(v);
+        let met = old.unwrap_or(base).meet(fact);
+        if met == old.unwrap_or(base) {
+            return false;
         }
+        if met == base {
+            self.entries.remove(v);
+        } else {
+            self.entries.insert(v, met);
+        }
+        true
     }
 
     /// Lattice join of two predecessor block-exit fact maps.
@@ -162,97 +143,40 @@ impl BlockFacts {
     /// A value absent from one predecessor defaults to `base_ty(v)`, so joining with it yields
     /// `base_ty(v)` (not narrowed). Hence only values present in BOTH maps can remain narrowed.
     pub fn join(&self, other: &Self, base_ty: impl Fn(ValueId) -> TypeFact) -> Self {
-        let mut out = Vec::new();
-        let (mut i, mut j) = (0, 0);
-        let a = &self.entries;
-        let b = &other.entries;
-        while i < a.len() && j < b.len() {
-            match a[i].0.cmp(&b[j].0) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    let v = a[i].0;
-                    let joined = a[i].1.join(b[j].1);
-                    if joined != base_ty(v) {
-                        out.push((v, joined));
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        let mut bs_out = Vec::new();
-        let (mut bi, mut bj) = (0, 0);
-        let ba = &self.bs_ctx;
-        let bb = &other.bs_ctx;
-        while bi < ba.len() && bj < bb.len() {
-            match ba[bi].0.cmp(&bb[bj].0) {
-                std::cmp::Ordering::Less => bi += 1,
-                std::cmp::Ordering::Greater => bj += 1,
-                std::cmp::Ordering::Equal => {
-                    let joined = ba[bi].1.join(bb[bj].1);
-                    if !joined.is_any() {
-                        bs_out.push((ba[bi].0, joined));
-                    }
-                    bi += 1;
-                    bj += 1;
-                }
-            }
-        }
         Self {
-            entries: out,
-            bs_ctx: bs_out,
+            entries: self.entries.intersect(&other.entries, |v, a, b| {
+                Some(a.join(*b)).filter(|joined| *joined != base_ty(v))
+            }),
+            bs_ctx: self.bs_ctx.intersect(&other.bs_ctx, |_, a, b| {
+                Some(a.join(*b)).filter(|j| !j.is_any())
+            }),
         }
     }
 
     /// Loop-header widening of `self` (previous iteration) with `next`.
     pub fn widen(&self, next: &Self, base_ty: impl Fn(ValueId) -> TypeFact) -> Self {
-        let mut out = Vec::new();
-        let (mut i, mut j) = (0, 0);
-        let a = &self.entries;
-        let b = &next.entries;
-        while i < a.len() && j < b.len() {
-            match a[i].0.cmp(&b[j].0) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    let v = a[i].0;
-                    let widened = a[i].1.widen(b[j].1);
-                    if widened != base_ty(v) {
-                        out.push((v, widened));
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        let mut bs_out = Vec::new();
-        let (mut bi, mut bj) = (0, 0);
-        let ba = &self.bs_ctx;
-        let bb = &next.bs_ctx;
-        while bi < ba.len() && bj < bb.len() {
-            match ba[bi].0.cmp(&bb[bj].0) {
-                std::cmp::Ordering::Less => bi += 1,
-                std::cmp::Ordering::Greater => bj += 1,
-                std::cmp::Ordering::Equal => {
-                    let widened = ba[bi].1.widen(bb[bj].1);
-                    if !widened.is_any() {
-                        bs_out.push((ba[bi].0, widened));
-                    }
-                    bi += 1;
-                    bj += 1;
-                }
-            }
-        }
         Self {
-            entries: out,
-            bs_ctx: bs_out,
+            entries: self.entries.intersect(&next.entries, |v, a, b| {
+                Some(a.widen(*b)).filter(|widened| *widened != base_ty(v))
+            }),
+            bs_ctx: self.bs_ctx.intersect(&next.bs_ctx, |_, a, b| {
+                Some(a.widen(*b)).filter(|w| !w.is_any())
+            }),
         }
     }
 
-    /// Converts to the compact `Block::facts` representation.
-    pub fn to_block_facts(&self) -> SmallVec<[(ValueId, TypeFact); 4]> {
-        self.entries.iter().copied().collect()
+    /// The facts of `values`, in the compact `Block::facts` representation.
+    pub fn of_values(
+        &self,
+        values: impl IntoIterator<Item = ValueId>,
+    ) -> SmallVec<[(ValueId, TypeFact); 4]> {
+        let mut facts: SmallVec<[(ValueId, TypeFact); 4]> = values
+            .into_iter()
+            .filter_map(|v| Some((v, self.entry(v)?)))
+            .collect();
+        facts.sort_unstable_by_key(|&(v, _)| v);
+        facts.dedup_by_key(|&mut (v, _)| v);
+        facts
     }
 }
 

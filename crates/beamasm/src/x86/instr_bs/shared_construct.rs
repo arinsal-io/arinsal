@@ -12,7 +12,7 @@ use crate::common::bs::{
 use crate::x86::beam_asm::register::{
     ARG1, ARG2, ARG2D, ARG3, ARG4, ARG5, ARG6, C_P, RET, RETB, RETD, TMP1,
 };
-use crate::x86::beam_asm::{Disp, Distance, Update, get_scheduler_reg_ref, process};
+use crate::x86::beam_asm::{Disp, Distance, Update, get_scheduler_reg_ref, process, tmp_mem_q};
 use crate::x86::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use crate::x86::rt::{
     addr, beam_jit_bs_construct_fail_info, beam_jit_bs_init_bits, erts_bs_private_append_checked,
@@ -140,14 +140,18 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.ret());
 
         a.bind(runtime);
+        // Off the Erlang stack with the return address: the error path of `i_bs_create_bin`
+        // takes the stack pointer from `c_p->stop`, which must be that of the caller, as in
+        // erts, where the caller itself has entered the runtime.
+        let return_address = tmp_mem_q(1);
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
-        a.emit_enter_frame();
+        a.emit(|e| e.pop_m(return_address));
         a.emit_enter_runtime(update);
         a.emit(|e| e.mov_rr(ARG2, C_P));
         a.load_erl_bits_state(ARG1);
         a.runtime_call(addr(erts_bs_private_append_checked as *const ()));
         a.emit_leave_runtime(update);
-        a.emit_leave_frame();
+        a.emit(|e| e.push_m(return_address));
         a.emit(|e| e.ret());
     }
 

@@ -23,8 +23,9 @@
 // (ErlSubBits.start), OTP-29.1.1.
 
 use super::bs_cursor::{is_bs_guard_block, moves_cursor};
-use arinsal_opt_ir::{Dominators, FunctionIr, IrInst, IrOp, Terminator, ValueId, ValueKind};
-use std::collections::HashMap;
+use arinsal_opt_ir::{FunctionIr, IrInst, IrOp, Terminator, ValueId, ValueKind};
+use smallvec::SmallVec;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Whether `op` keeps the position of every match context: it reads none, or reads one only
 /// to test its size, to read its position, or as a collection root.
@@ -54,6 +55,19 @@ struct Read {
 }
 
 impl Read {
+    /// The read defining `pos` in block `def`.
+    fn of(ir: &FunctionIr, pos: ValueId, def: usize) -> Self {
+        let insts = &ir.blocks[def].insts;
+        let at = insts
+            .iter()
+            .position(|inst| inst.dst == Some(pos))
+            .expect("a read is dropped by its own sinking alone");
+        let IrOp::BsGetPosition { ctx, .. } = insts[at].op else {
+            unreachable!("a position is defined by its read");
+        };
+        Self { pos, ctx, def, at }
+    }
+
     /// Whether `op` leaves `ctx` at the position `pos` holds.
     fn keeps(&self, ir: &FunctionIr, op: &IrOp) -> bool {
         match *op {
@@ -62,40 +76,45 @@ impl Read {
         }
     }
 
-    /// Per block, whether `ctx` is at `pos` on entry, on every path from the read: a forward
-    /// "all paths" problem from the read, solved optimistically to its greatest fixpoint.
-    fn unmoved_on_entry(&self, ir: &FunctionIr, dom: &Dominators) -> Vec<bool> {
-        let nb = ir.blocks.len();
-        let dominated: Vec<bool> = (0..nb).map(|b| dom.dominates(self.def, b)).collect();
-        let mut entry = dominated.clone();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in 0..nb {
-                if !dominated[b] {
-                    continue;
-                }
-                let (out, fail) = self.run(ir, b, entry[b]);
-                let blk = &ir.blocks[b];
-                let fail_bb = match blk.term {
-                    Terminator::GuardFailBranch { fail_bb, .. } => Some(fail_bb),
-                    _ => None,
-                };
-                blk.term.for_each_succ(|s| {
-                    let s = s.index();
-                    let state = match fail_bb {
-                        Some(f) if f.index() == s && is_ok_target(blk, s) => fail && out,
-                        Some(f) if f.index() == s => fail,
-                        _ => out,
-                    };
-                    if s != self.def && entry[s] && !state {
-                        entry[s] = false;
-                        changed = true;
+    /// Whether `ctx` is at `pos` on entry to `block`, on every path from the read. `unmoved` holds
+    /// the blocks known to be entered so.
+    ///
+    /// Walks back from the block to the read, which dominates it, and stops at the first edge
+    /// behind which the position has moved: the work is that of the paths between a read and its
+    /// uses, not of the function.
+    fn is_unmoved_on_entry(
+        &self,
+        ir: &FunctionIr,
+        preds: &[SmallVec<[usize; 2]>],
+        block: usize,
+        unmoved: &mut HashSet<usize>,
+    ) -> bool {
+        if block == self.def || unmoved.contains(&block) {
+            return true;
+        }
+        let mut seen = HashSet::from([block]);
+        let mut work = vec![block];
+        while let Some(s) = work.pop() {
+            for &p in &preds[s] {
+                let (out, fail) = self.run(ir, p, true);
+                let blk = &ir.blocks[p];
+                let state = match blk.term {
+                    Terminator::GuardFailBranch { ok_bb, fail_bb } if fail_bb.index() == s => {
+                        // Both edges of the guard may lead to the block.
+                        fail && (out || ok_bb != fail_bb)
                     }
-                });
+                    _ => out,
+                };
+                if !state {
+                    return false;
+                }
+                if p != self.def && !unmoved.contains(&p) && seen.insert(p) {
+                    work.push(p);
+                }
             }
         }
-        entry
+        unmoved.extend(seen);
+        true
     }
 
     /// Runs block `b` from `on_entry`; returns whether `ctx` is at `pos` at its end, and on its
@@ -123,54 +142,68 @@ impl Read {
     }
 }
 
-/// Whether `s` is also the success edge of `blk` (both edges of a guard branch to one block).
-fn is_ok_target(blk: &arinsal_opt_ir::Block, s: usize) -> bool {
-    matches!(blk.term, Terminator::GuardFailBranch { ok_bb, .. } if ok_bb.index() == s)
-}
-
 /// Returns `ir` with its position reads computed where they are read (see the module
 /// documentation), and the number of position instructions dropped.
 pub(crate) fn sink_positions(ir: &FunctionIr) -> (FunctionIr, usize) {
-    let positions: Vec<ValueId> = ir
-        .blocks
-        .iter()
-        .flat_map(|blk| blk.insts.iter())
-        .filter(|inst| matches!(inst.op, IrOp::BsGetPosition { .. }))
-        .filter_map(|inst| inst.dst)
-        .collect();
-    if positions.is_empty() {
-        return (ir.clone(), 0);
+    let mut out = ir.clone();
+    // The reads by block, and the blocks that read each term. The edits keep the blocks, the
+    // edges and the blocks a term is read in.
+    let mut reads: Vec<(ValueId, usize)> = Vec::new();
+    for (b, blk) in ir.blocks.iter().enumerate() {
+        let positions = blk.insts.iter().filter_map(|inst| match inst.op {
+            IrOp::BsGetPosition { .. } => inst.dst,
+            _ => None,
+        });
+        reads.extend(positions.map(|pos| (pos, b)));
     }
-    // Instruction edits keep the blocks and edges, so the dominator tree holds throughout.
-    let dom = ir.dominators();
-    let mut cur = ir.clone();
+    if reads.is_empty() {
+        return (out, 0);
+    }
+    let mut users: HashMap<ValueId, Vec<usize>> =
+        reads.iter().map(|&(pos, _)| (pos, Vec::new())).collect();
+    for b in 0..ir.blocks.len() {
+        for_each_read_in(ir, b, |v| {
+            if let Some(blocks) = users.get_mut(&v)
+                && blocks.last() != Some(&b)
+            {
+                blocks.push(b);
+            }
+        });
+    }
+    let mut preds: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); ir.blocks.len()];
+    for (b, blk) in ir.blocks.iter().enumerate() {
+        blk.term.for_each_succ(|s| preds[s.index()].push(b));
+    }
+    let mut sunk: HashSet<ValueId> = HashSet::new();
     let mut dropped = 0;
-    for pos in positions {
-        if let Some(read) = find_read(&cur, pos) {
-            let (next, n) = sink_read(&cur, &dom, &read);
-            cur = next;
-            dropped += n;
+    for (pos, def) in reads {
+        let read = Read::of(&out, pos, def);
+        let (n, gone) = sink_read(&mut out, &preds, &read, &users[&pos]);
+        dropped += n;
+        if gone {
+            sunk.insert(pos);
         }
     }
-    (cur, dropped)
+    for blk in &mut out.blocks {
+        blk.facts.retain(|(v, _)| !sunk.contains(v));
+    }
+    (out, dropped)
 }
 
-/// The read defining `pos` in `ir`, if it is still there.
-fn find_read(ir: &FunctionIr, pos: ValueId) -> Option<Read> {
-    ir.blocks.iter().enumerate().find_map(|(b, blk)| {
-        blk.insts
-            .iter()
-            .enumerate()
-            .find_map(|(i, inst)| match inst.op {
-                IrOp::BsGetPosition { ctx, .. } if inst.dst == Some(pos) => Some(Read {
-                    pos,
-                    ctx,
-                    def: b,
-                    at: i,
-                }),
-                _ => None,
-            })
-    })
+/// Visits the values block `b` reads: phi inputs, operands, the registers of its
+/// re-execution points and the terminator's operands.
+fn for_each_read_in(ir: &FunctionIr, b: usize, mut f: impl FnMut(ValueId)) {
+    let blk = &ir.blocks[b];
+    for phi in &blk.phis {
+        phi.inputs.iter().for_each(|&(_, v)| f(v));
+    }
+    for inst in &blk.insts {
+        inst.op.for_each_use(&mut f);
+        if let IrOp::Reexec(r) = inst.op {
+            ir.reexec(r).regs.iter().for_each(|&(_, v)| f(v));
+        }
+    }
+    blk.term.for_each_use(&mut f);
 }
 
 /// What happens to one instruction of the read's IR.
@@ -182,18 +215,24 @@ enum Edit {
     Reread,
 }
 
-/// Returns `ir` with `read` sunk (see the module documentation), and the number of
-/// instructions dropped.
-fn sink_read(ir: &FunctionIr, dom: &Dominators, read: &Read) -> (FunctionIr, usize) {
-    let unmoved = read.unmoved_on_entry(ir, dom);
-    let mut edits: HashMap<(usize, usize), Edit> = HashMap::new();
+/// Sinks `read`, whose term the blocks `users` read (see the module documentation). Returns the
+/// number of instructions dropped, and whether the read itself is one of them.
+fn sink_read(
+    ir: &mut FunctionIr,
+    preds: &[SmallVec<[usize; 2]>],
+    read: &Read,
+    users: &[usize],
+) -> (usize, bool) {
+    let mut unmoved = HashSet::new();
+    let mut edits: BTreeMap<(usize, usize), Edit> = BTreeMap::new();
     let mut pinned = false;
-    for (b, blk) in ir.blocks.iter().enumerate() {
+    for &b in users {
+        let blk = &ir.blocks[b];
         for phi in &blk.phis {
             pinned |= phi.inputs.iter().any(|&(_, v)| v == read.pos);
         }
         blk.term.for_each_use(|v| pinned |= v == read.pos);
-        let mut state = unmoved[b];
+        let mut state = read.is_unmoved_on_entry(ir, preds, b, &mut unmoved);
         for (i, inst) in blk.insts.iter().enumerate() {
             if b == read.def && i == read.at {
                 state = true;
@@ -224,14 +263,13 @@ fn sink_read(ir: &FunctionIr, dom: &Dominators, read: &Read) -> (FunctionIr, usi
     } else {
         edits.insert((read.def, read.at), Edit::Drop);
     }
-    if edits.is_empty() {
-        return (ir.clone(), 0);
-    }
     let dropped = edits.values().filter(|&&e| e == Edit::Drop).count();
     let info = ir.values[read.pos.index()];
     let def_pc = ir.blocks[read.def].insts[read.at].baseline_pc;
-    let mut out = ir.clone();
-    for (b, blk) in out.blocks.iter_mut().enumerate() {
+    let mut blocks: Vec<usize> = edits.keys().map(|&(b, _)| b).collect();
+    blocks.dedup();
+    for b in blocks {
+        let blk = &mut ir.blocks[b];
         let mut insts = Vec::with_capacity(blk.insts.len() + 1);
         for (i, mut inst) in std::mem::take(&mut blk.insts).into_iter().enumerate() {
             match edits.get(&(b, i)) {
@@ -239,8 +277,8 @@ fn sink_read(ir: &FunctionIr, dom: &Dominators, read: &Read) -> (FunctionIr, usi
                 // runs (install rule).
                 Some(Edit::Drop) => blk.removed_checks += 1,
                 Some(Edit::Reread) => {
-                    let fresh = ValueId(u32::try_from(out.values.len()).expect("value count"));
-                    out.values.push(info);
+                    let fresh = ValueId(u32::try_from(ir.values.len()).expect("value count"));
+                    ir.values.push(info);
                     if let IrOp::TestHeap { regs, .. } = &mut inst.op {
                         regs.iter_mut()
                             .filter(|(_, v)| *v == read.pos)
@@ -261,10 +299,5 @@ fn sink_read(ir: &FunctionIr, dom: &Dominators, read: &Read) -> (FunctionIr, usi
         }
         blk.insts = insts;
     }
-    if !pinned {
-        for blk in &mut out.blocks {
-            blk.facts.retain(|&mut (v, _)| v != read.pos);
-        }
-    }
-    (out, dropped)
+    (dropped, !pinned)
 }

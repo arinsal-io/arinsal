@@ -17,5 +17,6 @@ pub mod image;
 pub mod install_rule;
 #[cfg(test)]
 mod ir_exec;
+pub(crate) mod liveness;
 pub mod regalloc;
 pub mod self_loop;

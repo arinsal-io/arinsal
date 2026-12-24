@@ -24,7 +24,7 @@ const GATE_SEEDS: &str = "0..399";
 const MIN_INSTALLED: u64 = if cfg!(target_arch = "aarch64") {
     267
 } else {
-    270
+    301
 };
 
 #[test]

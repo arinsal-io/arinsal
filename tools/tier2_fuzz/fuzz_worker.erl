@@ -10,6 +10,8 @@
 main() ->
     ok = logger:set_primary_config(level, emergency),
     process_flag(trap_exit, true),
+    %% The generator's map keys (`MAP_KEYS`): created here, they have the same order on both nodes.
+    put(map_keys, [k0, k1, k2, k3, k4, k5, tag0, tag1]),
     _ = erts_debug:set_internal_state(available_internal_state, true),
     %% Which runtime this is: erl has no `tier2` internal state.
     put(runtime, try erts_debug:get_internal_state(tier2) of
@@ -235,10 +237,12 @@ old_runner_results({Pid, Ref}, N, TimeoutMs, Pretty) ->
         no_end("timed out", old_runner, 0)
     end.
 
-%% The heap holds everything the call builds, or collections happen all along it.
+%% The heap holds everything the call builds (32 MB, and as much in binaries: a loop over some
+%% hundred bytes whose sum doubles each time fills two), or collections happen all along it.
 proc_opts(H) ->
     [{max_heap_size, heap_limit()},
-     {min_heap_size, element(H rem 4 + 1, {1, 233, 610, 200000})},
+     {min_heap_size, element(H rem 4 + 1, {1, 233, 610, 4000000})},
+     {min_bin_vheap_size, element(H rem 4 + 1, {1, 233, 46422, 4000000})},
      {fullsweep_after, element(H div 4 rem 3 + 1, {0, 1, 65535})}].
 
 run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty) ->
@@ -297,8 +301,10 @@ run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty) ->
         no_end("timed out", Func, length(Args))
     end.
 
-%% The outcome of a call and the messages it sent to its own process, in order.
-outcome(Mod, Func, Args) ->
+%% The outcome of a call and the messages it sent to its own process, in order. The argument
+%% `fuzz_self` stands for that process, which the cases do not know.
+outcome(Mod, Func, Args0) ->
+    Args = [case A of fuzz_self -> self(); _ -> A end || A <- Args0],
     Res = try
         {ok, apply(Mod, Func, Args)}
     catch

@@ -5,6 +5,7 @@
 use super::CodegenError;
 use super::bs_cursor::{self, CursorExit, CursorExits};
 use crate::build::extracted_bitstring_size;
+use crate::liveness::{LiveSet, Liveness, Reads};
 use arinsal_beamasm::tier2_bs::{TIER2_BS_MAX_IMM_BITS, tier2_bs_integer_is_small};
 use arinsal_beamasm::tier2_core::{Tier2Home, Tier2Operand};
 use arinsal_opt_ir::{
@@ -358,11 +359,11 @@ pub(crate) struct HomePlan {
     /// Pending heap bytes added to `HTOP` on a covered edge into a block that starts with a
     /// re-execution point.
     pub edge_commit: HashMap<(usize, usize), i32>,
-    /// Values live on entry to each reachable block, after its phis (the register allocator reads
-    /// it to build register states at joins).
-    pub live_in: Vec<HashSet<ValueId>>,
+    /// Values live on entry to each reachable block, after its phis, in ascending order (the
+    /// register allocator reads it to build register states at joins).
+    pub live_in: Vec<Vec<ValueId>>,
     /// Values live at the end of each reachable block, phi inputs of its edges included.
-    pub live_out: Vec<HashSet<ValueId>>,
+    pub live_out: Vec<Vec<ValueId>>,
     /// Whether every reachable block was covered without any uncovered-op exit.
     pub all_native: bool,
     /// Number of reachable blocks that ended early on an uncovered op or terminator.
@@ -402,36 +403,15 @@ impl HomePlan {
     /// no baseline register of the re-execution point following the op: the op may move it
     /// (a collection) or the baseline does not keep it, so the op must stay opaque.
     fn opaque_sites_left_stale(&self, ir: &FunctionIr) -> Vec<(usize, usize)> {
-        let is_const = |v: ValueId| matches!(self.locs[v.index()], Some(ValueLoc::Const(_)));
-        let add_uses = |b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>| {
-            for &(_, v) in &ir.reexec(r).regs {
-                if !is_const(v) {
-                    set.insert(v);
-                }
-            }
-            self.cursor_exits.add_uses(b, i, r, set);
-        };
         let mut stale = Vec::new();
+        let mut cur = LiveSet::new(ir.values.len());
         for (b, blk) in ir.blocks.iter().enumerate() {
             let limit = self.block_stop[b].unwrap_or(blk.insts.len());
             if !self.reachable[b] || !blk.insts[..limit].iter().any(|i| is_opaque_op(&i.op)) {
                 continue;
             }
-            let mut cur = self.live_out[b].clone();
-            if self.block_stop[b].is_some() || !is_covered_terminator(blk) {
-                if let Some(r) = self.stop_reexec[b] {
-                    add_uses(b, limit, r, &mut cur);
-                }
-            } else {
-                blk.term.for_each_use(|v| {
-                    if !is_const(v) {
-                        cur.insert(v);
-                    }
-                });
-                if let Some(r) = blk.term.reexec_ref() {
-                    add_uses(b, limit, r, &mut cur);
-                }
-            }
+            cur.assign(&self.live_out[b]);
+            self.for_each_end_read(ir, b, |v| cur.insert(v));
             for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
                 if is_opaque_op(&inst.op) {
                     let point = |k: usize| match blk.insts.get(k).map(|n| &n.op) {
@@ -442,7 +422,7 @@ impl HomePlan {
                     let reloadable = i.checked_sub(1).and_then(point).is_some()
                         && opaque_after_point(ir, b, i).is_some_and(|r| {
                             let regs = &ir.reexec(r).regs;
-                            cur.iter().all(|v| {
+                            cur.values().iter().all(|v| {
                                 regs.iter().any(|&(_, u)| u == *v)
                                     || cursors.iter().any(|e| e.cursor == *v)
                             })
@@ -452,19 +432,157 @@ impl HomePlan {
                     }
                 }
                 if let Some(d) = inst.dst {
-                    cur.remove(&d);
+                    cur.remove(d);
                 }
-                inst.op.for_each_use(|v| {
-                    if !is_const(v) {
-                        cur.insert(v);
-                    }
-                });
-                if let Some(r) = self.inst_exit[b][i] {
-                    add_uses(b, i, r, &mut cur);
-                }
+                self.for_each_read(ir, b, i, |v| cur.insert(v));
             }
         }
         stale
+    }
+
+    fn is_const(&self, v: ValueId) -> bool {
+        matches!(self.locs[v.index()], Some(ValueLoc::Const(_)))
+    }
+
+    /// The values an exit to `r` at instruction `i` of block `b` reads: the point's live
+    /// registers, and the contexts and cursors whose positions it writes back.
+    fn for_each_exit_read(
+        &self,
+        ir: &FunctionIr,
+        (b, i): (usize, usize),
+        r: ReexecId,
+        mut f: impl FnMut(ValueId),
+    ) {
+        for &(_, v) in &ir.reexec(r).regs {
+            if !self.is_const(v) {
+                f(v);
+            }
+        }
+        self.cursor_exits.for_each_use(b, i, r, f);
+    }
+
+    /// The values the covered instruction `i` of block `b` and its exit read.
+    pub(crate) fn for_each_read(
+        &self,
+        ir: &FunctionIr,
+        b: usize,
+        i: usize,
+        mut f: impl FnMut(ValueId),
+    ) {
+        ir.blocks[b].insts[i].op.for_each_use(|v| {
+            if !self.is_const(v) {
+                f(v);
+            }
+        });
+        if let Some(r) = self.inst_exit[b][i] {
+            self.for_each_exit_read(ir, (b, i), r, f);
+        }
+    }
+
+    /// The values the end of block `b` reads: its terminator and the terminator's exit, or the
+    /// exit before the first uncovered operation.
+    pub(crate) fn for_each_end_read(&self, ir: &FunctionIr, b: usize, mut f: impl FnMut(ValueId)) {
+        let blk = &ir.blocks[b];
+        let limit = self.block_stop[b].unwrap_or(blk.insts.len());
+        let exit = if self.block_stop[b].is_some() || !is_covered_terminator(blk) {
+            self.stop_reexec[b]
+        } else {
+            blk.term.for_each_use(|v| {
+                if !self.is_const(v) {
+                    f(v);
+                }
+            });
+            blk.term.reexec_ref()
+        };
+        if let Some(r) = exit {
+            self.for_each_exit_read(ir, (b, limit), r, f);
+        }
+    }
+
+    /// Liveness of the values that are no constants in the reachable covered code.
+    fn liveness(&self, ir: &FunctionIr) -> Liveness {
+        let mut reads = Reads::new(ir.values.len());
+        for (b, blk) in ir.blocks.iter().enumerate() {
+            if !self.reachable[b] {
+                continue;
+            }
+            for phi in &blk.phis {
+                reads.define_phi(phi.dst, b);
+                for &(p, v) in &phi.inputs {
+                    // Only the edges the region takes read.
+                    if self.preds[b].contains(&p) && !self.is_const(v) {
+                        reads.read_on_edge(v, p.index());
+                    }
+                }
+            }
+            let limit = self.block_stop[b].unwrap_or(blk.insts.len());
+            for (i, inst) in blk.insts[..limit].iter().enumerate() {
+                self.for_each_read(ir, b, i, |v| reads.read(v, b));
+                if let Some(d) = inst.dst {
+                    reads.define(d, b);
+                }
+            }
+            self.for_each_end_read(ir, b, |v| reads.read(v, b));
+        }
+        reads.solve(|b| self.preds[b].iter().map(|p| p.index()), ir.blocks.len())
+    }
+
+    /// The pairs of values that are live together, each a definition of the covered code with a
+    /// value it must not share a home with.
+    fn interferences(&self, ir: &FunctionIr) -> Interferences {
+        let mut pairs = Vec::new();
+        // Entry params are simultaneously live at entry.
+        for (i, &(_, a)) in ir.params.iter().enumerate() {
+            pairs.extend(ir.params[i + 1..].iter().map(|&(_, b)| (a, b)));
+        }
+        let mut cur = LiveSet::new(ir.values.len());
+        for (b, blk) in ir.blocks.iter().enumerate() {
+            if !self.reachable[b] {
+                continue;
+            }
+            // At a block's phi header, all phis are defined simultaneously and interfere with each
+            // other and with every value live-in to the block (after phis).
+            for (i, phi) in blk.phis.iter().enumerate() {
+                pairs.extend(blk.phis[i + 1..].iter().map(|other| (phi.dst, other.dst)));
+                pairs.extend(self.live_in[b].iter().map(|&w| (phi.dst, w)));
+            }
+            // A value defined by a covered op interferes with every value live after its
+            // definition (the op writes its home only after its last exit check, so values the
+            // op reads, or its exit state, may share the home).
+            cur.assign(&self.live_out[b]);
+            self.for_each_end_read(ir, b, |v| cur.insert(v));
+            let limit = self.block_stop[b].unwrap_or(blk.insts.len());
+            for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
+                if let Some(d) = inst.dst {
+                    cur.remove(d);
+                    pairs.extend(cur.values().iter().map(|&w| (d, w)));
+                }
+                self.for_each_read(ir, b, i, |v| cur.insert(v));
+            }
+        }
+        Interferences::new(ir.values.len(), &pairs)
+    }
+
+    /// The home of `v`: `preferred` when no value it interferes with has it, else the first X
+    /// home that is free among them.
+    fn free_home(
+        &self,
+        v: ValueId,
+        interferes: &Interferences,
+        preferred: Option<u32>,
+    ) -> Result<ValueLoc, CodegenError> {
+        let mut taken = [0u64; (MAX_X_HOME as usize + 1).div_ceil(64)];
+        for u in interferes.of(v) {
+            if let Some(ValueLoc::Home(Tier2Home::X(x))) = self.locs[u.index()] {
+                taken[x as usize / 64] |= 1 << (x % 64);
+            }
+        }
+        let free = |x: &u32| taken[*x as usize / 64] >> (x % 64) & 1 == 0;
+        preferred
+            .filter(free)
+            .or_else(|| (0..=MAX_X_HOME).find(free))
+            .map(|x| ValueLoc::Home(Tier2Home::X(x)))
+            .ok_or(CodegenError::TooManyHomes)
     }
 
     /// The cursors the region reads back from their contexts after the opaque op at
@@ -633,222 +751,50 @@ impl HomePlan {
         }
         let all_native = uncovered_exits == 0;
 
-        // 4. Backward liveness over non-const SSA values in the reachable native subgraph.
-        let mut is_const = vec![false; ir.values.len()];
         let mut locs: Vec<Option<ValueLoc>> = vec![None; ir.values.len()];
         for &(v, c) in &ir.consts {
-            is_const[v.index()] = true;
             locs[v.index()] = Some(ValueLoc::Const(c));
         }
-
-        // The values an exit to `r` at instruction `i` of block `b` reads: the point's live
-        // registers, and the contexts and cursors whose positions it writes back.
-        let add_reexec_uses = |b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>| {
-            for &(_, v) in &ir.reexec(r).regs {
-                if !is_const[v.index()] {
-                    set.insert(v);
-                }
-            }
-            cursor_exits.add_uses(b, i, r, set);
+        let mut plan = Self {
+            reachable,
+            block_stop,
+            stop_reexec,
+            external_labels,
+            locs,
+            entry: ir.entry.index(),
+            preds: pred_of,
+            inst_exit,
+            entry_pending,
+            edge_commit,
+            live_in: Vec::new(),
+            live_out: Vec::new(),
+            all_native,
+            uncovered_exits,
+            cursor_exits,
         };
+        // 4. Backward liveness over the values of the reachable native subgraph.
+        let live = plan.liveness(ir);
+        plan.live_in = live.live_in;
+        plan.live_out = live.live_out;
 
-        // Precompute per-block phi defs and per-edge phi uses (only for active edges!).
-        let mut phi_defs: Vec<HashSet<ValueId>> = vec![HashSet::new(); nb];
-        let mut edge_phi_uses: HashMap<(usize, usize), Vec<ValueId>> = HashMap::new();
-        for b in 0..nb {
-            if !reachable[b] {
-                continue;
-            }
-            for phi in &ir.blocks[b].phis {
-                phi_defs[b].insert(phi.dst);
-                for &(pred, val) in &phi.inputs {
-                    if pred_of[b].contains(&pred) && !is_const[val.index()] {
-                        edge_phi_uses
-                            .entry((pred.index(), b))
-                            .or_default()
-                            .push(val);
-                    }
-                }
-            }
-        }
-
-        // `live_in[b]` = values live immediately AFTER block `b`'s phis.
-        let mut live_in: Vec<HashSet<ValueId>> = vec![HashSet::new(); nb];
-        let mut live_out: Vec<HashSet<ValueId>> = vec![HashSet::new(); nb];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in (0..nb).rev() {
-                if !reachable[b] {
-                    continue;
-                }
-                let blk = &ir.blocks[b];
-                let mut out_set = HashSet::new();
-                let term_covered = block_stop[b].is_none() && is_covered_terminator(blk);
-                if term_covered {
-                    for_each_covered_succ(blk, |succ| {
-                        let s = succ.index();
-                        if reachable[s] {
-                            for &v in &live_in[s] {
-                                if !phi_defs[s].contains(&v) {
-                                    out_set.insert(v);
-                                }
-                            }
-                            if let Some(puses) = edge_phi_uses.get(&(b, s)) {
-                                for &v in puses {
-                                    out_set.insert(v);
-                                }
-                            }
-                        }
-                    });
-                }
-
-                let mut cur = out_set.clone();
-                let limit = block_stop[b].unwrap_or(blk.insts.len());
-                if !term_covered {
-                    if let Some(r) = stop_reexec[b] {
-                        add_reexec_uses(b, limit, r, &mut cur);
-                    }
-                } else {
-                    blk.term.for_each_use(|v| {
-                        if !is_const[v.index()] {
-                            cur.insert(v);
-                        }
-                    });
-                    if let Some(r) = blk.term.reexec_ref() {
-                        add_reexec_uses(b, limit, r, &mut cur);
-                    }
-                }
-                for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
-                    if let Some(d) = inst.dst {
-                        cur.remove(&d);
-                    }
-                    inst.op.for_each_use(|v| {
-                        if !is_const[v.index()] {
-                            cur.insert(v);
-                        }
-                    });
-                    if let Some(r) = inst_exit[b][i] {
-                        add_reexec_uses(b, i, r, &mut cur);
-                    }
-                }
-
-                if out_set != live_out[b] || cur != live_in[b] {
-                    live_out[b] = out_set;
-                    live_in[b] = cur;
-                    changed = true;
-                }
-            }
-        }
-
-        // 5. Build interference graph among non-const SSA values.
-        let mut interferes: Vec<HashSet<ValueId>> = vec![HashSet::new(); ir.values.len()];
-        let mut add_interf = |a: ValueId, b: ValueId| {
-            if a != b {
-                interferes[a.index()].insert(b);
-                interferes[b.index()].insert(a);
-            }
-        };
-
-        // Entry params are simultaneously live at entry.
-        for i in 0..ir.params.len() {
-            for j in (i + 1)..ir.params.len() {
-                add_interf(ir.params[i].1, ir.params[j].1);
-            }
-        }
-        // At each reachable block's phi header, all phis are defined simultaneously and interfere
-        // with each other and with every value live-in to the block (after phis).
-        for b in 0..nb {
-            if !reachable[b] {
-                continue;
-            }
-            let phis = &ir.blocks[b].phis;
-            for (i, phi_i) in phis.iter().enumerate() {
-                let d = phi_i.dst;
-                for phi_j in &phis[(i + 1)..] {
-                    add_interf(d, phi_j.dst);
-                }
-                for &w in &live_in[b] {
-                    add_interf(d, w);
-                }
-            }
-        }
-
-        // A value defined by a covered op interferes with every value live after its
-        // definition (the op writes its home only after its last exit check, so values the
-        // op reads, or its exit state, may share the home).
-        for b in 0..nb {
-            if !reachable[b] {
-                continue;
-            }
-            let blk = &ir.blocks[b];
-            let limit = block_stop[b].unwrap_or(blk.insts.len());
-            let mut cur = live_out[b].clone();
-            if block_stop[b].is_some() || !is_covered_terminator(blk) {
-                if let Some(r) = stop_reexec[b] {
-                    add_reexec_uses(b, limit, r, &mut cur);
-                }
-            } else {
-                blk.term.for_each_use(|v| {
-                    if !is_const[v.index()] {
-                        cur.insert(v);
-                    }
-                });
-                if let Some(r) = blk.term.reexec_ref() {
-                    add_reexec_uses(b, limit, r, &mut cur);
-                }
-            }
-            for (i, inst) in blk.insts[..limit].iter().enumerate().rev() {
-                if let Some(d) = inst.dst {
-                    cur.remove(&d);
-                    for &w in &cur {
-                        add_interf(d, w);
-                    }
-                }
-                inst.op.for_each_use(|v| {
-                    if !is_const[v.index()] {
-                        cur.insert(v);
-                    }
-                });
-                if let Some(r) = inst_exit[b][i] {
-                    add_reexec_uses(b, i, r, &mut cur);
-                }
-            }
-        }
+        // 5. The values that are live together.
+        let interferes = plan.interferences(ir);
 
         // 6. Assign fixed X homes to entry params, then preferred (or first conflict-free) X homes
         //    to all reachable phis.
         for &(reg, v) in &ir.params {
-            locs[v.index()] = Some(ValueLoc::Home(reg_to_home(reg)));
+            plan.locs[v.index()] = Some(ValueLoc::Home(reg_to_home(reg)));
         }
-
-        for (b, &is_reach) in reachable.iter().enumerate() {
-            if !is_reach {
+        for (b, blk) in ir.blocks.iter().enumerate() {
+            if !plan.reachable[b] {
                 continue;
             }
-            for phi in &ir.blocks[b].phis {
-                let v = phi.dst;
-                if locs[v.index()].is_some() {
-                    continue;
+            for phi in &blk.phis {
+                if plan.locs[phi.dst.index()].is_none() {
+                    let preferred = phi.reg.filter(|&r| r < Y0).map(u32::from);
+                    plan.locs[phi.dst.index()] =
+                        Some(plan.free_home(phi.dst, &interferes, preferred)?);
                 }
-                let forbidden: HashSet<u32> = interferes[v.index()]
-                    .iter()
-                    .filter_map(|u| match locs[u.index()] {
-                        Some(ValueLoc::Home(Tier2Home::X(x))) => Some(x),
-                        _ => None,
-                    })
-                    .collect();
-                let preferred = phi
-                    .reg
-                    .and_then(|r| (r < Y0).then_some(u32::from(r)))
-                    .filter(|x| !forbidden.contains(x));
-                let chosen = match preferred {
-                    Some(x) => x,
-                    None => (0..=MAX_X_HOME)
-                        .find(|x| !forbidden.contains(x))
-                        .ok_or(CodegenError::TooManyHomes)?,
-                };
-                locs[v.index()] = Some(ValueLoc::Home(Tier2Home::X(chosen)));
             }
         }
 
@@ -856,11 +802,10 @@ impl HomePlan {
         //    phi it feeds, the return register, a tail-call argument, its BEAM register at a
         //    re-execution point), else the first conflict-free X home.
         let mut preferred: HashMap<ValueId, u32> = HashMap::new();
-        for (b, &is_reach) in reachable.iter().enumerate() {
-            if !is_reach {
+        for (b, blk) in ir.blocks.iter().enumerate() {
+            if !plan.reachable[b] {
                 continue;
             }
-            let blk = &ir.blocks[b];
             match &blk.term {
                 Terminator::Return(v) => {
                     preferred.entry(*v).or_insert(0);
@@ -873,7 +818,7 @@ impl HomePlan {
                 _ => {}
             }
             for phi in &blk.phis {
-                if let Some(Tier2Home::X(x)) = locs[phi.dst.index()].and_then(|l| match l {
+                if let Some(Tier2Home::X(x)) = plan.locs[phi.dst.index()].and_then(|l| match l {
                     ValueLoc::Home(h) => Some(h),
                     ValueLoc::Const(_) => None,
                 }) {
@@ -890,51 +835,19 @@ impl HomePlan {
                 }
             }
         }
-        for (b, &is_reach) in reachable.iter().enumerate() {
-            if !is_reach {
+        for (b, blk) in ir.blocks.iter().enumerate() {
+            if !plan.reachable[b] {
                 continue;
             }
-            let blk = &ir.blocks[b];
-            let limit = block_stop[b].unwrap_or(blk.insts.len());
-            for inst in &blk.insts[..limit] {
-                let Some(v) = inst.dst else { continue };
-                if locs[v.index()].is_some() {
-                    continue;
+            let limit = plan.block_stop[b].unwrap_or(blk.insts.len());
+            for v in blk.insts[..limit].iter().filter_map(|inst| inst.dst) {
+                if plan.locs[v.index()].is_none() {
+                    let preferred = preferred.get(&v).copied();
+                    plan.locs[v.index()] = Some(plan.free_home(v, &interferes, preferred)?);
                 }
-                let forbidden: HashSet<u32> = interferes[v.index()]
-                    .iter()
-                    .filter_map(|u| match locs[u.index()] {
-                        Some(ValueLoc::Home(Tier2Home::X(x))) => Some(x),
-                        _ => None,
-                    })
-                    .collect();
-                let chosen = match preferred.get(&v).filter(|x| !forbidden.contains(x)) {
-                    Some(&x) => x,
-                    None => (0..=MAX_X_HOME)
-                        .find(|x| !forbidden.contains(x))
-                        .ok_or(CodegenError::TooManyHomes)?,
-                };
-                locs[v.index()] = Some(ValueLoc::Home(Tier2Home::X(chosen)));
             }
         }
-
-        Ok(Self {
-            reachable,
-            block_stop,
-            stop_reexec,
-            external_labels,
-            locs,
-            entry: ir.entry.index(),
-            preds: pred_of,
-            inst_exit,
-            entry_pending,
-            edge_commit,
-            live_in,
-            live_out,
-            all_native,
-            uncovered_exits,
-            cursor_exits,
-        })
+        Ok(plan)
     }
 
     pub(crate) fn loc(&self, v: ValueId) -> Result<ValueLoc, CodegenError> {
@@ -943,5 +856,37 @@ impl HomePlan {
             .copied()
             .flatten()
             .ok_or(CodegenError::UnassignedValue(v))
+    }
+}
+
+/// The values each value is live together with.
+struct Interferences {
+    /// Where the neighbours of each value start in `with`, and the end.
+    first: Vec<u32>,
+    with: Vec<ValueId>,
+}
+
+impl Interferences {
+    fn new(values: usize, pairs: &[(ValueId, ValueId)]) -> Self {
+        let both = || {
+            let turned = pairs.iter().map(|&(a, b)| (b, a));
+            pairs.iter().copied().chain(turned).filter(|(a, b)| a != b)
+        };
+        let mut first = vec![0u32; values + 1];
+        both().for_each(|(a, _)| first[a.index() + 1] += 1);
+        for v in 0..values {
+            first[v + 1] += first[v];
+        }
+        let mut next = first.clone();
+        let mut with = vec![ValueId(0); first[values] as usize];
+        for (a, b) in both() {
+            with[next[a.index()] as usize] = b;
+            next[a.index()] += 1;
+        }
+        Self { first, with }
+    }
+
+    fn of(&self, v: ValueId) -> &[ValueId] {
+        &self.with[self.first[v.index()] as usize..self.first[v.index() + 1] as usize]
     }
 }

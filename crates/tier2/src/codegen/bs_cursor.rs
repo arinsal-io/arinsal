@@ -188,11 +188,11 @@ impl CursorExits {
             .filter(move |e| e.reexec == r)
     }
 
-    /// Adds the values an exit to `r` at instruction `i` of block `b` reads.
-    pub(crate) fn add_uses(&self, b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>) {
+    /// Visits the values an exit to `r` at instruction `i` of block `b` reads.
+    pub(crate) fn for_each_use(&self, b: usize, i: usize, r: ReexecId, mut f: impl FnMut(ValueId)) {
         for e in self.of(b, i, r) {
-            set.insert(e.ctx);
-            set.insert(e.cursor);
+            f(e.ctx);
+            f(e.cursor);
         }
     }
 }

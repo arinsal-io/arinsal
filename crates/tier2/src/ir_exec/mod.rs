@@ -24,7 +24,7 @@ use crate::codegen::bs_cursor::insert_cursors;
 use crate::codegen::bs_peel::peel_loop_start_match;
 use crate::codegen::bs_position::sink_positions;
 use crate::codegen::homes::HomePlan;
-use crate::codegen::{arith_operand_type_hints, with_cons_loop};
+use crate::codegen::{arith_operand_type_hints, region_candidate, with_cons_loop};
 use crate::image::ReplayedModule;
 use arinsal_beamops::{CoverageMode, LoaderState};
 use arinsal_opt_ir::{BsSize, Const, FunctionIr, IrOp};
@@ -34,8 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The replay of `beam` with its literals bound.
-fn replay(beam: &[u8]) -> (ReplayedModule, arinsal_term::LiteralAreaOwner) {
+/// The replay of `beam` with its literals bound, and its string table.
+fn replay(beam: &[u8]) -> (ReplayedModule, arinsal_term::LiteralAreaOwner, Vec<u8>) {
     arinsal_vm::nif_test_support::erl_init_test_runtime();
     let jit = arinsal_vm::erts_bga();
     let mut stp = Box::new(LoaderState::new());
@@ -47,9 +47,10 @@ fn replay(beam: &[u8]) -> (ReplayedModule, arinsal_term::LiteralAreaOwner) {
     let source = arinsal_beamops::capture_tier2_source(&stp.beam, &chunks, area.range());
     arinsal_beamjit::beamasm_delete_assembler(&mut stp);
     let checksum = stp.beam.checksum;
+    let strings = stp.strings(beam).to_vec();
     let mut replayed = ReplayedModule::new(jit, &source, checksum, false, CoverageMode::None, None);
     replayed.bind_literals(area.range().0);
-    (replayed, area)
+    (replayed, area, strings)
 }
 
 /// SplitMix64.
@@ -200,6 +201,8 @@ fn argument(rng: &mut Rng, shapes: &Shapes, used: &mut Leaves, depth: usize) -> 
 struct Stages {
     irs: Vec<(&'static str, FunctionIr)>,
     plan: Option<Region>,
+    /// Whether the install rule admits the region.
+    installed: bool,
     /// Passes of the type propagation until it settled.
     rounds: usize,
 }
@@ -242,6 +245,7 @@ fn stages(index: &ModuleIndex, replayed: &ReplayedModule, function: usize) -> Op
     }
     Some(Stages {
         irs,
+        installed: plan.is_some() && region_candidate(replayed, function, index, true).is_ok(),
         plan,
         rounds: stats.loop_fixpoint_iters,
     })
@@ -256,13 +260,15 @@ struct Coverage {
     exits: usize,
     skipped: BTreeMap<&'static str, usize>,
     ops: BTreeMap<String, u64>,
+    /// What installed regions ran, and what they left to the baseline.
+    region_ops: BTreeMap<String, [u64; 2]>,
     rounds: usize,
 }
 
 /// Runs every exported function of `beam` on `tries` argument lists through every stage; returns
 /// the first difference.
 fn compare_module(beam: &[u8], tries: usize, seed: u64, seen: &mut Coverage) -> Result<(), String> {
-    let (replayed, _area) = replay(beam);
+    let (replayed, _area, strings) = replay(beam);
     let index = ModuleIndex::new(&replayed.image);
     let functions = replayed.image.functions.len();
     let program = Program {
@@ -273,6 +279,7 @@ fn compare_module(beam: &[u8], tries: usize, seed: u64, seen: &mut Coverage) -> 
             })
             .collect(),
         replayed: &replayed,
+        strings: &strings,
     };
     let exported: Vec<u32> = replayed
         .stp
@@ -412,6 +419,9 @@ fn compare(
                 exit_at,
             };
             let mut machine = Machine::new(program, &mut seen.ops);
+            if plan.is_some() && stages.installed {
+                machine.region_ops = Some(&mut seen.region_ops);
+            }
             let got = machine.call(ir, args, Some(how));
             match got {
                 Ok(got) if got == expected && machine.events == events => {
@@ -487,13 +497,14 @@ fn compare_all(beams: &[(String, Vec<u8>)], tries: usize) -> Coverage {
         })
         .collect();
     println!(
-        "{} modules: at most {} rounds of types, runs {:?}, exits {}, skipped {:?}, operations {:?}",
+        "{} modules: at most {} rounds of types, runs {:?}, exits {}, skipped {:?}, operations {:?}, installed regions (run, left) {:?}",
         beams.len(),
         seen.rounds,
         seen.runs,
         seen.exits,
         seen.skipped,
-        seen.ops
+        seen.ops,
+        seen.region_ops
     );
     assert!(differences.is_empty(), "{}", differences.join("\n"));
     seen
@@ -536,6 +547,43 @@ fn passes_keep_what_generated_functions_compute() {
             "UnaryArith",
         ] {
             assert!(seen.ops.contains_key(op), "{op} is not covered");
+        }
+        // What installed regions run themselves or through the baseline's code, and what they
+        // reach and leave to the baseline.
+        for op in [
+            "BsGetBinary",
+            "BsInitWritable",
+            "IsTaggedTuple",
+            "bif abs",
+            "bif binary_part",
+            "construct append",
+            "construct float",
+            "construct integer",
+            "construct string",
+            "construct utf16",
+            "construct utf32",
+            "construct utf8",
+        ] {
+            let ran = seen.region_ops.get(op).map_or(0, |by| by[0]);
+            assert!(ran > 0, "no installed region runs {op}");
+        }
+        for op in [
+            "Apply",
+            "BsGetFloat",
+            "BsGetTail",
+            "BsGetUtf16",
+            "BsGetUtf8",
+            "BsMatchString",
+            "BsSkipUtf16",
+            "BsSkipUtf8",
+            "BsValidateUnicodeRetract",
+            "CallFun",
+            "Div",
+            "Send",
+            "value IsNeExact",
+        ] {
+            let left = seen.region_ops.get(op).map_or(0, |by| by[1]);
+            assert!(left > 0, "no installed region reaches {op}");
         }
     });
 }

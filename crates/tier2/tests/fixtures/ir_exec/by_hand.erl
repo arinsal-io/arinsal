@@ -1,5 +1,5 @@
 -module(by_hand).
--export([same_body/2, skips/2, two_ways/3, cells/5, skipping/5, picked/4, bounded/3, joined/3, joined2/4, scan/3, tagged/2, sized/2, handed/2, pairs/3, sum/2,
+-export([same_body/2, skips/2, two_ways/3, cells/5, skipping/5, picked/4, bounded/3, joined/3, joined2/4, scan/3, framed/2, tagged/2, sized/2, handed/2, pairs/3, sum/2,
          positions/2, fused/3, deep/3, words/1, in_order/3, rem_first/3, div_first/3,
          product_first/3]).
 
@@ -47,6 +47,11 @@ scan(<<$,, R/binary>>, N, Acc) -> scan(R, N + 1, Acc);
 scan(<<C, R/binary>>, N, Acc) when C < 100 -> scan(R, N, Acc + C);
 scan(<<_, R/binary>>, N, Acc) -> scan(R, Acc, N);
 scan(<<>>, N, Acc) -> {N, Acc}.
+
+%% A literal too long for one register, on a path beside the hot one.
+framed(<<1, "a longer mark", R/binary>>, N) -> framed(R, N - 1);
+framed(<<C, R/binary>>, N) when C < 200 -> framed(R, N + C);
+framed(_, N) -> N.
 
 tagged(<<1, X:16, R/binary>>, Acc) -> tagged(R, X + Acc);
 tagged(<<2, X:16/little-signed, R/binary>>, Acc) -> tagged(R, X - Acc);

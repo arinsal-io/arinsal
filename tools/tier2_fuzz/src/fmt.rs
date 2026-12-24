@@ -114,6 +114,7 @@ fn fmt_binop(op: BinOp) -> &'static str {
         BinOp::Xor => "xor",
         BinOp::ListAppend => "++",
         BinOp::ListSub => "--",
+        BinOp::Send => "!",
     }
 }
 
@@ -130,7 +131,14 @@ fn fmt_seg_type(ty: BinSegType, out: &mut String) {
         }
         BinSegType::Binary => out.push_str("/binary"),
         BinSegType::Bitstring => out.push_str("/bitstring"),
+        BinSegType::Unit(unit) => {
+            let _ = write!(out, "/binary-unit:{unit}");
+        }
         BinSegType::Utf8 => out.push_str("/utf8"),
+        BinSegType::Utf16 { little } => {
+            out.push_str(if little { "/utf16-little" } else { "/utf16" });
+        }
+        BinSegType::Utf32 => out.push_str("/utf32"),
     }
 }
 

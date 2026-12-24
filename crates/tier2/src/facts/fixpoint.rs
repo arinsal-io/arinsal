@@ -6,6 +6,7 @@ use super::{
     eval_test, narrow_switch_default, narrow_test, switch_case_fact, try_fold_arith,
     try_fold_mul_add, try_fold_pure_bif, try_fold_switch, try_fold_unary_arith,
 };
+use crate::liveness::Reads;
 use arinsal_opt_ir::{
     BlockId, BsSize, Const, ExitReason, FunctionIr, IrOp, ReexecId, SwitchDefault, Terminator,
     TypeFact, ValueId, ValueInfo, ValueKind,
@@ -603,15 +604,12 @@ pub(crate) fn run_fixpoint_and_simplify(
     for (vi, &ty) in val_ty.iter().enumerate() {
         func.values[vi].ty = ty;
     }
-    for (bi, b) in func.blocks.iter_mut().enumerate() {
-        let mut kept = SmallVec::new();
-        for &(v, tf) in block_in[bi].entries() {
-            let rv = resolve_subst(&subst, v);
-            if rv == v && tf != func.values[v.index()].ty {
-                kept.push((v, tf));
-            }
-        }
-        b.facts = kept;
+    // A block keeps the facts of the values read from there on, and what it knows ahead of the
+    // values it computes (the hints of its infallible prefix).
+    let live = facts_live_in(func, &preds, &block_in);
+    for ((b, facts), live) in func.blocks.iter_mut().zip(&block_in).zip(live) {
+        b.facts = facts.of_values(live.into_iter().chain(b.insts.iter().filter_map(|i| i.dst)));
+        b.facts.retain(|(v, tf)| *tf != val_ty[v.index()]);
     }
 
     cleanup_cfg(func);
@@ -623,6 +621,40 @@ pub(crate) fn run_fixpoint_and_simplify(
         .flat_map(|b| &b.insts)
         .filter(|i| matches!(i.op, IrOp::Guard { .. }))
         .count();
+}
+
+/// The values live into each block for an operation, a terminator or a phi that reads them where
+/// a fact of them arrives: an exit passes its values on without looking at their types.
+fn facts_live_in(
+    func: &FunctionIr,
+    preds: &[SmallVec<[usize; 2]>],
+    block_in: &[BlockFacts],
+) -> Vec<Vec<ValueId>> {
+    let mut reads = Reads::new(func.values.len());
+    let known = |v: ValueId, b: usize| block_in[b].entry(v).is_some();
+    for (b, blk) in func.blocks.iter().enumerate() {
+        for phi in &blk.phis {
+            reads.define_phi(phi.dst, b);
+            for &(p, v) in &phi.inputs {
+                if known(v, p.index()) {
+                    reads.read_on_edge(v, p.index());
+                }
+            }
+        }
+        let mut read = |v: ValueId| {
+            if known(v, b) {
+                reads.read(v, b);
+            }
+        };
+        blk.insts.iter().for_each(|i| i.op.for_each_use(&mut read));
+        blk.term.for_each_use(&mut read);
+        for dst in blk.insts.iter().filter_map(|i| i.dst) {
+            reads.define(dst, b);
+        }
+    }
+    reads
+        .solve(|b| preds[b].iter().copied(), func.blocks.len())
+        .live_in
 }
 
 fn update_edge(

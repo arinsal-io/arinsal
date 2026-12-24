@@ -191,7 +191,7 @@ pub(crate) use plan::{LoopPlan, Rotation};
 mod plan {
     use crate::codegen::homes::{HomePlan, for_each_covered_succ, is_covered_terminator};
     use crate::codegen::lower::{block_out_facts, emission_order};
-    use crate::facts::BlockFacts;
+    use crate::facts::{BlockFacts, IdSet};
     use arinsal_opt_ir::{
         BlockId, FunctionIr, IrOp, ReexecId, Terminator, TestOp, TypeFact, ValueId, type_bits,
     };
@@ -372,7 +372,7 @@ mod plan {
 
         /// The typed phis that are small integers (their tag tests are gone because of the
         /// loop's entry test, counted as speculation).
-        pub(crate) fn typed_small(&self) -> HashSet<ValueId> {
+        pub(crate) fn typed_small(&self) -> IdSet {
             self.typed
                 .iter()
                 .filter(|tp| tp.fact.always_small())
@@ -455,7 +455,7 @@ mod plan {
         head: usize,
         assumed: &BlockFacts,
     ) -> (HashMap<usize, BlockFacts>, HashSet<(usize, usize)>) {
-        let mut edges: HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)> = HashMap::new();
+        let mut edges: HashMap<(usize, usize), (BlockFacts, IdSet)> = HashMap::new();
         let mut back = HashMap::new();
         let mut done = vec![false; ir.blocks.len()];
         for &b in order {
@@ -468,7 +468,7 @@ mod plan {
                 if to == head && b != plan.entry {
                     back.insert(b, facts.clone());
                 }
-                edges.insert((b, to), (facts, HashSet::new()));
+                edges.insert((b, to), (facts, IdSet::default()));
             }
         }
         let taken = edges.into_keys().collect();

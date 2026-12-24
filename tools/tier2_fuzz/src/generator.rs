@@ -32,7 +32,11 @@ const ATOMS: &[&str] = &[
     "boom",
 ];
 
-const MAP_KEYS: &[&str] = &["k0", "k1", "k2", "k3", "a", "b", "tag0", "tag1"];
+/// Small maps are ordered by the index of their atoms, and `M#{a := _, b := _}` names the first
+/// key that is missing. The index of an atom that modules loaded at boot mention (`a`, `b`)
+/// differs from one boot of erl to the next, since they load in parallel: the keys are atoms
+/// that `fuzz_worker` creates, in this order, on both nodes.
+const MAP_KEYS: &[&str] = &["k0", "k1", "k2", "k3", "k4", "k5", "tag0", "tag1"];
 
 /// Edge-case integers around 60-bit small-int bounds, 32/64-bit bounds, and bignums.
 const EDGE_INTS: &[&str] = &[

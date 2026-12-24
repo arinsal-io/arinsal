@@ -41,6 +41,10 @@ enum Rec {
 enum Kind {
     Num,
     Acc,
+    /// A fun, a module name and a process, the same in every iteration.
+    Fun,
+    Module,
+    Process,
 }
 
 struct Loop {
@@ -52,6 +56,8 @@ struct Loop {
     kinds: Vec<Kind>,
     /// Recursion shapes its clauses draw from.
     recs: Vec<Rec>,
+    /// A binary taken byte by byte to its end, most arguments passed on as they are.
+    bytes: bool,
 }
 
 /// The values a clause body may read.
@@ -59,6 +65,22 @@ struct Loop {
 struct Scope {
     nums: Vec<String>,
     accs: Vec<String>,
+    funs: Vec<String>,
+    modules: Vec<String>,
+    processes: Vec<String>,
+}
+
+impl Scope {
+    fn add(&mut self, kind: Kind, v: String) {
+        match kind {
+            Kind::Num => &mut self.nums,
+            Kind::Acc => &mut self.accs,
+            Kind::Fun => &mut self.funs,
+            Kind::Module => &mut self.modules,
+            Kind::Process => &mut self.processes,
+        }
+        .push(v);
+    }
 }
 
 struct Gen {
@@ -86,6 +108,8 @@ const BORDER_INTS: &[&str] = &[
 ];
 const FLOATS: &[&str] = &["0.0", "-0.0", "1.0", "2.5", "-3.0", "576460752303423488.0"];
 const ATOMS: &[&str] = &["a", "b", "ok", "true", "false", "undefined"];
+/// First elements of tuples.
+const TAGS: &[&str] = &["a", "ok"];
 
 fn int(s: impl ToString) -> Expr {
     Expr::Lit(Lit::Int(s.to_string()))
@@ -151,7 +175,7 @@ impl Gen {
         if depth == 0 {
             return self.pick_num(s);
         }
-        match self.rng.range(34) {
+        match self.rng.range(44) {
             0..=4 => self.pick_num(s),
             // A step that leaves the small range from an argument at its border.
             30..=33 => {
@@ -258,6 +282,49 @@ impl Gen {
                     vec![Expr::Tuple(vec![l, r]), int(1000)],
                 )
             }
+            34 => {
+                let quotient = bin(BinOp::FDiv, self.pick_num(s), self.pick_num(s));
+                if self.rng.chance(1, 2) {
+                    Expr::LocalCall("trunc".into(), vec![quotient])
+                } else {
+                    quotient
+                }
+            }
+            35 => {
+                let op = *self.rng.pick(&[
+                    BinOp::ExactNeq,
+                    BinOp::ExactNeq,
+                    BinOp::ExactEq,
+                    BinOp::Neq,
+                    BinOp::Ge,
+                    BinOp::Lt,
+                ]);
+                bin(op, self.pick_num(s), self.pick_num(s))
+            }
+            36 => {
+                let fun = match s.funs.first() {
+                    Some(f) => var(f),
+                    None => Expr::LocalCall("pick".into(), vec![self.pick_num(s)]),
+                };
+                Expr::FunCall(Box::new(fun), vec![self.pick_num(s), self.pick_num(s)])
+            }
+            37 => {
+                // `apply`: the module is known at run time only.
+                if let Some(m) = s.modules.first() {
+                    let f = *self.rng.pick(&["max", "min"]);
+                    let args = vec![self.pick_num(s), self.pick_num(s)];
+                    return Expr::RemoteCall(m.clone(), f.into(), args);
+                }
+                let m = self.var("M");
+                let module = Expr::LocalCall("module".into(), vec![self.pick_num(s)]);
+                let f = *self.rng.pick(&["max", "min"]);
+                Expr::Block(vec![
+                    Expr::Match(Pattern::Var(m.clone()), Box::new(module)),
+                    Expr::RemoteCall(m, f.into(), vec![self.pick_num(s), self.pick_num(s)]),
+                ])
+            }
+            38 | 39 => self.join_tagged(s, depth - 1),
+            40..=43 => self.join_binary(s, depth - 1),
             _ => {
                 // A comparison as a value.
                 let op = *self.rng.pick(&[
@@ -449,6 +516,220 @@ impl Gen {
         Expr::Case(Box::new(scrut), clauses)
     }
 
+    /// A `case` of an accumulator between tuples that begin with an atom.
+    fn join_tagged(&mut self, s: &Scope, depth: usize) -> Expr {
+        let scrut = match s.accs.len() {
+            0 => self.pick_num(s),
+            n => var(&s.accs[self.rng.range(n)]),
+        };
+        let n = self.rng.range(2) + 1;
+        let mut clauses: Vec<CaseClause> = (0..n)
+            .map(|_| {
+                let mut inner = s.clone();
+                let mut elems = vec![Pattern::Lit(Lit::Atom(self.rng.pick(TAGS).to_string()))];
+                for _ in 0..self.rng.range(2) + 1 {
+                    let v = self.var("E");
+                    inner.nums.push(v.clone());
+                    elems.push(Pattern::Var(v));
+                }
+                CaseClause {
+                    pattern: Pattern::Tuple(elems),
+                    guard: None,
+                    body: vec![self.num(&inner, depth)],
+                }
+            })
+            .collect();
+        clauses.push(CaseClause {
+            pattern: Pattern::Wild,
+            guard: None,
+            body: vec![self.num(s, depth)],
+        });
+        Expr::Case(Box::new(scrut), clauses)
+    }
+
+    /// A `case` that matches a binary in the middle of a function: an accumulator or one built
+    /// for it.
+    fn join_binary(&mut self, s: &Scope, depth: usize) -> Expr {
+        let scrut = if s.accs.is_empty() || self.rng.chance(1, 3) {
+            self.binary(s, None)
+        } else {
+            var(&self.rng.pick(&s.accs).clone())
+        };
+        let n = self.rng.range(2) + 1;
+        let mut clauses: Vec<CaseClause> = (0..n)
+            .map(|_| {
+                let mut inner = s.clone();
+                let n = self.rng.range(3);
+                let mut segs: Vec<BinPatSeg> = (0..n).map(|_| self.segment(&mut inner)).collect();
+                if self.rng.chance(7, 8) {
+                    let v = self.var("Sub");
+                    let pat = if self.rng.chance(1, 3) {
+                        Pattern::Wild
+                    } else {
+                        inner.accs.push(v.clone());
+                        Pattern::Var(v)
+                    };
+                    let ty = self.tail_type();
+                    segs.push(BinPatSeg {
+                        pat,
+                        size: None,
+                        ty,
+                    });
+                }
+                let guard = self.rng.chance(1, 4).then(|| self.guard(&inner));
+                CaseClause {
+                    pattern: Pattern::Binary(segs),
+                    guard,
+                    body: vec![self.num(&inner, depth)],
+                }
+            })
+            .collect();
+        clauses.push(CaseClause {
+            pattern: Pattern::Wild,
+            guard: None,
+            body: vec![self.num(s, depth)],
+        });
+        Expr::Case(Box::new(scrut), clauses)
+    }
+
+    fn tail_type(&mut self) -> BinSegType {
+        match self.rng.range(6) {
+            0 | 1 => BinSegType::Binary,
+            2 | 3 => BinSegType::Bitstring,
+            4 => BinSegType::Unit(*self.rng.pick(&[2, 3, 16, 24])),
+            _ => BinSegType::Unit(16),
+        }
+    }
+
+    /// A binary of `old` and one to three segments of any type.
+    fn binary(&mut self, s: &Scope, old: Option<Expr>) -> Expr {
+        let mut segs: Vec<BinExprSeg> = old
+            .map(|expr| BinExprSeg {
+                expr,
+                size: None,
+                ty: if self.rng.chance(1, 2) {
+                    BinSegType::Binary
+                } else {
+                    BinSegType::Bitstring
+                },
+            })
+            .into_iter()
+            .collect();
+        let integer = |little| BinSegType::Integer {
+            signed: false,
+            little,
+        };
+        for _ in 0..self.rng.range(3) + 1 {
+            let little = self.rng.chance(1, 3);
+            let low = |e| bin(BinOp::Band, e, int(127));
+            match self.rng.range(10) {
+                0..=3 => segs.push(BinExprSeg {
+                    expr: self.num(s, 1),
+                    size: Some(int(self.rng.pick(&["3", "8", "8", "16", "32"]))),
+                    ty: integer(little),
+                }),
+                4 | 5 => segs.push(BinExprSeg {
+                    expr: self.pick_num(s),
+                    size: Some(int(self.rng.pick(&["16", "32", "64", "64"]))),
+                    ty: BinSegType::Float { little },
+                }),
+                // Constant bytes in a row are one string segment.
+                6 | 7 => {
+                    let n = self.rng.range(12) + 2;
+                    segs.extend((0..n).map(|i| BinExprSeg {
+                        expr: int(97 + i),
+                        size: Some(int(8)),
+                        ty: integer(false),
+                    }));
+                }
+                8 => {
+                    let ty = *self.rng.pick(&[
+                        BinSegType::Utf8,
+                        BinSegType::Utf8,
+                        BinSegType::Utf16 { little },
+                        BinSegType::Utf32,
+                    ]);
+                    let e = self.pick_num(s);
+                    segs.push(BinExprSeg {
+                        expr: if self.rng.chance(3, 4) { low(e) } else { e },
+                        size: None,
+                        ty,
+                    });
+                }
+                _ => segs.push(BinExprSeg {
+                    expr: self.pick_num(s),
+                    size: Some(bin(BinOp::Band, self.pick_num(s), int(31))),
+                    ty: integer(little),
+                }),
+            }
+        }
+        Expr::BinConstruct(segs)
+    }
+
+    /// The end of a loop as programs often write it: a pair joined from a list's parts and from
+    /// one last sum, compared and mostly returned without an allocation. Nothing after the sum can
+    /// leave the region then, so what an exit of the sum still needs dies in it.
+    fn last_sum(&mut self, s: &Scope) -> Vec<Expr> {
+        let scrut = var(&self.rng.pick(&s.accs).clone());
+        let (h, t) = (self.var("H"), self.var("T"));
+        let (p, q) = (self.var("J"), self.var("J"));
+        let op = *self.rng.pick(&[BinOp::Add, BinOp::Sub]);
+        let mut sum = vec![
+            bin(
+                op,
+                var(&self.rng.pick(&s.nums).clone()),
+                int(self.rng.range(3) + 1),
+            ),
+            scrut.clone(),
+        ];
+        let mut parts = vec![var(&t), var(&h)];
+        if self.rng.chance(1, 2) {
+            sum.swap(0, 1);
+        }
+        if self.rng.chance(1, 2) {
+            parts.swap(0, 1);
+        }
+        let join = Expr::Case(
+            Box::new(scrut),
+            vec![
+                CaseClause {
+                    pattern: Pattern::Cons(Box::new(Pattern::Var(h)), Box::new(Pattern::Var(t))),
+                    guard: None,
+                    body: vec![Expr::Tuple(parts)],
+                },
+                CaseClause {
+                    pattern: Pattern::Wild,
+                    guard: None,
+                    body: vec![Expr::Tuple(sum)],
+                },
+            ],
+        );
+        vec![
+            Expr::Match(
+                Pattern::Tuple(vec![Pattern::Var(p.clone()), Pattern::Var(q.clone())]),
+                Box::new(join),
+            ),
+            Expr::If(vec![
+                IfClause {
+                    guard: guard1(GuardExpr::Binary(
+                        BinOp::ExactEq,
+                        Box::new(gvar(&p)),
+                        Box::new(gvar(&q)),
+                    )),
+                    body: vec![Expr::Lit(Lit::Atom("eq".into()))],
+                },
+                IfClause {
+                    guard: guard_true(),
+                    body: vec![match self.rng.range(4) {
+                        0 => Expr::Tuple(vec![var(&p), var(&q)]),
+                        1 => var(&p),
+                        _ => var(&q),
+                    }],
+                },
+            ]),
+        ]
+    }
+
     /// `{A, B, ..} = if .. end` or `case .. end`: several values joined at one merge, some of
     /// them computed in one branch and only passed on in the other.
     fn join_many(&mut self, s: &mut Scope) -> Expr {
@@ -526,27 +807,19 @@ impl Gen {
         } else {
             var(&self.rng.pick(&s.accs).clone())
         };
-        match self.rng.range(14) {
+        match self.rng.range(18) {
             0..=3 => old,
-            12 | 13 => Expr::BinConstruct(vec![
-                BinExprSeg {
-                    expr: old,
-                    size: None,
-                    ty: if self.rng.chance(1, 2) {
-                        BinSegType::Binary
-                    } else {
-                        BinSegType::Bitstring
-                    },
-                },
-                BinExprSeg {
-                    expr: self.num(s, 1),
-                    size: Some(int(self.rng.pick(&["3", "8", "8", "16", "32"]))),
-                    ty: BinSegType::Integer {
-                        signed: false,
-                        little: self.rng.chance(1, 3),
-                    },
-                },
+            12 | 13 => self.binary(s, Some(old)),
+            14 => Expr::Tuple(vec![
+                Expr::Lit(Lit::Atom(self.rng.pick(TAGS).to_string())),
+                self.pick_num(s),
             ]),
+            15..=17 => Expr::BinComp {
+                elem: Box::new(self.pick_num(s)),
+                var: self.var("C"),
+                bits: *self.rng.pick(&[4, 8, 8, 16]),
+                src: Box::new(self.binary(s, None)),
+            },
             4 | 5 => Expr::Cons(Box::new(self.num(s, 1)), Box::new(old)),
             6 => Expr::Tuple(vec![self.pick_num(s), old]),
             7 => Expr::Tuple(vec![self.pick_num(s), self.pick_num(s)]),
@@ -590,7 +863,9 @@ impl Gen {
         for (i, &kind) in f.kinds.iter().enumerate() {
             args.push(if i == f.at {
                 next.clone()
-            } else if self.rng.chance(1, 3) {
+            } else if !matches!(kind, Kind::Num | Kind::Acc)
+                || self.rng.chance(if f.bytes { 5 } else { 2 }, 6)
+            {
                 var(&params[i])
             } else if kind == Kind::Num {
                 match self.rng.range(4) {
@@ -626,14 +901,16 @@ impl Gen {
                 0 => {
                     // An effect, whose order the mailbox shows.
                     let v = self.pick_num(s);
-                    body.push(Expr::RemoteCall(
-                        "erlang".into(),
-                        "send".into(),
-                        vec![
-                            Expr::LocalCall("self".into(), vec![]),
-                            Expr::Tuple(vec![Expr::Lit(Lit::Atom("eff".into())), v]),
-                        ],
-                    ));
+                    let to = match s.processes.first() {
+                        Some(p) => var(p),
+                        None => Expr::LocalCall("self".into(), vec![]),
+                    };
+                    let message = Expr::Tuple(vec![Expr::Lit(Lit::Atom("eff".into())), v]);
+                    body.push(if self.rng.chance(1, 2) {
+                        bin(BinOp::Send, to, message)
+                    } else {
+                        Expr::RemoteCall("erlang".into(), "send".into(), vec![to, message])
+                    });
                 }
                 1 => {
                     let v = self.pick_num(s);
@@ -734,31 +1011,7 @@ impl Gen {
             };
         }
         if self.rng.chance(1, 8) {
-            let (ty, size) = match self.rng.range(8) {
-                5..=7 => (BinSegType::Utf8, None),
-                0 => {
-                    let little = self.rng.chance(1, 3);
-                    (BinSegType::Float { little }, Some(BinSize::Lit(64)))
-                }
-                1 => (BinSegType::Utf8, None),
-                // A size matched just before.
-                k => match s.nums.iter().rev().find(|v| v.starts_with('B')) {
-                    Some(n) if k == 2 => (BinSegType::Binary, Some(BinSize::Var(n.clone()))),
-                    Some(n) => (ty, Some(BinSize::Var(n.clone()))),
-                    None => (ty, Some(BinSize::Lit(8))),
-                },
-            };
-            let v = self.var("B");
-            if ty == BinSegType::Binary {
-                s.accs.push(v.clone());
-            } else {
-                s.nums.push(v.clone());
-            }
-            return BinPatSeg {
-                pat: Pattern::Var(v),
-                size,
-                ty,
-            };
+            return self.special_segment(s);
         }
         let pat = match self.rng.range(8) {
             0 => Pattern::Lit(Lit::Int(self.rng.range(4).to_string())),
@@ -776,8 +1029,50 @@ impl Gen {
         }
     }
 
+    /// A segment that is no integer of a constant size.
+    fn special_segment(&mut self, s: &mut Scope) -> BinPatSeg {
+        let integer = BinSegType::Integer {
+            signed: self.rng.chance(1, 3),
+            little: self.rng.chance(1, 3),
+        };
+        let little = self.rng.chance(1, 3);
+        let (ty, size) = match self.rng.range(10) {
+            5..=7 => (BinSegType::Utf8, None),
+            8 => (BinSegType::Utf16 { little }, None),
+            9 => (BinSegType::Utf32, None),
+            0 => {
+                let bits = *self.rng.pick(&[16, 32, 64]);
+                (BinSegType::Float { little }, Some(BinSize::Lit(bits)))
+            }
+            1 => (BinSegType::Utf8, None),
+            // A size matched just before.
+            k => match s.nums.iter().rev().find(|v| v.starts_with('B')) {
+                Some(n) if k == 2 => (BinSegType::Binary, Some(BinSize::Var(n.clone()))),
+                Some(n) => (integer, Some(BinSize::Var(n.clone()))),
+                None => (integer, Some(BinSize::Lit(8))),
+            },
+        };
+        if size.is_none() && self.rng.chance(1, 3) {
+            return BinPatSeg {
+                pat: Pattern::Wild,
+                size,
+                ty,
+            };
+        }
+        let v = self.var("B");
+        if ty == BinSegType::Binary {
+            s.accs.push(v.clone());
+        } else {
+            s.nums.push(v.clone());
+        }
+        BinPatSeg {
+            pat: Pattern::Var(v),
+            size,
+            ty,
+        }
+    }
+
     fn function(&mut self, f: &Loop) -> Function {
-        let mut clauses = Vec::new();
         let n_rec = self.rng.range(3) + 1;
         let mut rec_clauses = Vec::new();
         let small = self.rng.chance(1, 3);
@@ -787,10 +1082,7 @@ impl Gen {
             for (i, &k) in f.kinds.iter().enumerate() {
                 let v = self.var("P");
                 if i != f.at {
-                    match k {
-                        Kind::Num => scope.nums.push(v.clone()),
-                        Kind::Acc => scope.accs.push(v.clone()),
-                    }
+                    scope.add(k, v.clone());
                 }
                 params.push(v);
             }
@@ -856,16 +1148,47 @@ impl Gen {
                 }
                 Driver::Binary => {
                     let n = self.rng.range(4) + 1;
-                    let mut segs: Vec<BinPatSeg> =
-                        (0..n).map(|_| self.segment(&mut scope)).collect();
+                    let mut segs: Vec<BinPatSeg> = Vec::new();
+                    // Now and then the first clause takes few elements, those that begin with
+                    // some byte, and has what a region leaves to the baseline: the loop is
+                    // installed for the other clauses.
+                    let rare = c == 0 && n_rec > 1 && !f.bytes && self.rng.chance(2, 3);
+                    if rare {
+                        segs.push(BinPatSeg {
+                            pat: Pattern::Lit(Lit::Int(self.rng.range(4).to_string())),
+                            size: Some(BinSize::Lit(8)),
+                            ty: BinSegType::Integer {
+                                signed: false,
+                                little: false,
+                            },
+                        });
+                        let special = self.special_segment(&mut scope);
+                        segs.push(special);
+                    } else if f.bytes {
+                        let v = self.var("B");
+                        scope.nums.push(v.clone());
+                        segs.push(BinPatSeg {
+                            pat: Pattern::Var(v),
+                            size: Some(BinSize::Lit(8)),
+                            ty: BinSegType::Integer {
+                                signed: self.rng.chance(1, 3),
+                                little: false,
+                            },
+                        });
+                    } else {
+                        segs.extend((0..n).map(|_| self.segment(&mut scope)));
+                    }
                     let t = self.var("T");
+                    if rare && self.rng.chance(1, 2) {
+                        scope.accs.push(t.clone());
+                    }
                     segs.push(BinPatSeg {
                         pat: Pattern::Var(t.clone()),
                         size: None,
-                        ty: if self.rng.chance(1, 3) {
-                            BinSegType::Binary
-                        } else {
+                        ty: if self.rng.chance(1, 2) {
                             BinSegType::Bitstring
+                        } else {
+                            self.tail_type()
                         },
                     });
                     patterns[f.at] = Pattern::Binary(segs);
@@ -906,24 +1229,30 @@ impl Gen {
                     Pattern::Lit(Lit::Int("0".into()))
                 }
                 // The leftovers of a match end the loop with an exception.
-                Driver::Binary if i == f.at && self.rng.chance(1, 2) => Pattern::Binary(vec![]),
+                Driver::Binary if i == f.at && (f.bytes || self.rng.chance(1, 2)) => {
+                    Pattern::Binary(vec![])
+                }
                 _ => {
-                    if i != f.at && k == Kind::Num {
-                        scope.nums.push(v.clone());
-                    } else {
-                        scope.accs.push(v.clone());
-                    }
+                    scope.add(if i == f.at { Kind::Acc } else { k }, v.clone());
                     Pattern::Var(v)
                 }
             });
         }
         // The code after the loop is in the loop's region too.
-        let mut body = if self.rng.chance(1, 2) {
+        let mut body = if !f.bytes && self.rng.chance(1, 2) {
             let small = self.rng.chance(1, 2);
             self.statements(&mut scope, small)
         } else {
             Vec::new()
         };
+        if f.driver != Driver::Counter
+            && !scope.accs.is_empty()
+            && !scope.nums.is_empty()
+            && self.rng.chance(if f.bytes { 3 } else { 1 }, 4)
+        {
+            body.extend(self.last_sum(&scope));
+            return self.whole(f, rec_clauses, patterns, body);
+        }
         let builds_list = f.recs.iter().all(|r| matches!(r, Rec::Cons | Rec::Cons2));
         let end = if builds_list && self.rng.chance(1, 2) {
             Expr::Lit(Lit::Nil)
@@ -944,6 +1273,18 @@ impl Gen {
             }
         };
         body.push(end);
+        self.whole(f, rec_clauses, patterns, body)
+    }
+
+    /// The function of `f`: its recursive clauses and the end of the recursion, in some order.
+    fn whole(
+        &mut self,
+        f: &Loop,
+        rec_clauses: Vec<Clause>,
+        patterns: Vec<Pattern>,
+        body: Vec<Expr>,
+    ) -> Function {
+        let mut clauses = Vec::new();
         let end = Clause {
             patterns,
             guard: None,
@@ -983,7 +1324,8 @@ impl Gen {
                 int(self.rng.range_i64(-3, 12))
             };
         }
-        match self.rng.range(17) {
+        match self.rng.range(18) {
+            17 => Expr::Tuple(vec![Expr::Lit(Lit::Atom("a".into())), int(3)]),
             12 | 13 => Expr::Lit(Lit::Bytes(
                 (0..self.rng.range(4)).map(|b| b as u8).collect(),
             )),
@@ -1085,6 +1427,13 @@ impl Gen {
                 } else if f.kinds[i] == Kind::Num {
                     let w = wild && self.rng.chance(1, 2);
                     self.arg_num(w)
+                } else if f.kinds[i] == Kind::Fun {
+                    Expr::LocalCall("pick".into(), vec![int(self.rng.range(6))])
+                } else if f.kinds[i] == Kind::Module {
+                    Expr::LocalCall("module".into(), vec![int(self.rng.range(8))])
+                } else if f.kinds[i] == Kind::Process {
+                    // The process that makes the call (`fuzz_worker:outcome/3`).
+                    Expr::Lit(Lit::Atom("fuzz_self".into()))
                 } else if self.rng.chance(1, 2) {
                     Expr::Lit(Lit::Nil)
                 } else if self.rng.chance(1, 2) {
@@ -1131,12 +1480,12 @@ pub fn generate_loops(seed: u64) -> Module {
         };
         let at = g.rng.range(arity);
         let kinds = (0..arity)
-            .map(|_| {
-                if g.rng.chance(3, 4) {
-                    Kind::Num
-                } else {
-                    Kind::Acc
-                }
+            .map(|_| match g.rng.range(24) {
+                0..=14 => Kind::Num,
+                15..=20 => Kind::Acc,
+                21 => Kind::Fun,
+                22 => Kind::Module,
+                _ => Kind::Process,
             })
             .collect();
         loops.push(Loop {
@@ -1145,12 +1494,13 @@ pub fn generate_loops(seed: u64) -> Module {
             at,
             kinds,
             recs,
+            bytes: driver == Driver::Binary && g.rng.chance(1, 3),
         });
     }
     let mut functions: Vec<Function> = loops.iter().map(|f| g.function(f)).collect();
     let s = Scope {
         nums: vec!["X".into(), "Y".into()],
-        accs: Vec::new(),
+        ..Scope::default()
     };
     // The body of the function called from inside the loops; it calls nothing itself.
     let body = loop {
@@ -1169,6 +1519,8 @@ pub fn generate_loops(seed: u64) -> Module {
             body: vec![body],
         }],
     });
+    functions.push(module_of());
+    functions.push(fun_of());
     let mut cases = Vec::new();
     for f in &loops {
         for (wild, border) in [
@@ -1190,6 +1542,58 @@ pub fn generate_loops(seed: u64) -> Module {
     }
 }
 
+/// `name(X)` returns one of `values` for the numbers from 1, and `other` for every other term.
+fn chosen(name: &str, values: Vec<Expr>, other: Expr) -> Function {
+    let clause = |pattern, value| Clause {
+        patterns: vec![pattern],
+        guard: None,
+        body: vec![value],
+    };
+    let mut clauses: Vec<Clause> = values
+        .into_iter()
+        .zip(1..)
+        .map(|(value, i)| clause(Pattern::Lit(Lit::Int(i.to_string())), value))
+        .collect();
+    clauses.push(clause(Pattern::Wild, other));
+    Function {
+        name: name.into(),
+        arity: 1,
+        exported: true,
+        clauses,
+    }
+}
+
+/// The module an `apply` calls: now and then one that does not exist.
+fn module_of() -> Function {
+    let atom = |a: &str| Expr::Lit(Lit::Atom(a.into()));
+    chosen("module", vec![atom("no_module")], atom("erlang"))
+}
+
+/// The fun a call calls: local, external, with free variables or none, of a wrong arity.
+fn fun_of() -> Function {
+    let swap = Expr::AnonFun(
+        None,
+        vec![Clause {
+            patterns: vec![Pattern::Var("A".into()), Pattern::Var("B".into())],
+            guard: None,
+            body: vec![bin(BinOp::Sub, var("B"), var("A"))],
+        }],
+    );
+    chosen(
+        "pick",
+        vec![
+            Expr::FunRefLocal("aux".into(), 2),
+            swap,
+            Expr::FunRefRemote("erlang".into(), "abs".into(), 1),
+        ],
+        Expr::FunRefRemote("erlang".into(), "max".into(), 2),
+    )
+}
+
+/// Whether `e` calls the module's own functions, which may call `aux`.
 fn calls_aux(e: &Expr) -> bool {
-    format!("{e:?}").contains("LocalCall(\"aux\"")
+    let text = format!("{e:?}");
+    ["aux", "pick", "module"]
+        .iter()
+        .any(|f| text.contains(&format!("LocalCall(\"{f}\"")))
 }

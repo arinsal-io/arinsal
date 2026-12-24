@@ -81,6 +81,13 @@ impl RegState {
         bank[index] = Some(value);
     }
 
+    /// The facts of the values in `live`, the registers read from here on: the ones a block that
+    /// starts here keeps.
+    fn live_facts(&self, live: &Regs) -> SmallVec<[(ValueId, TypeFact); 4]> {
+        self.facts
+            .of_values(live.iter().filter_map(|r| self.get_reg(r)))
+    }
+
     pub fn clear_x(&mut self) {
         self.x.clear();
         self.pending_cons = None;
@@ -590,7 +597,7 @@ pub(super) fn build_ssa(
             let mut preds = std::mem::take(&mut ctx.incoming[cfg_k]);
             if preds.len() == 1 {
                 let (_, st) = preds.pop().expect("single incoming edge");
-                ctx.b.func.blocks[ir_b.index()].facts = st.facts.to_block_facts();
+                ctx.b.func.blocks[ir_b.index()].facts = st.live_facts(&cfg.live[start]);
                 st
             } else {
                 let merged_facts = {
@@ -603,7 +610,6 @@ pub(super) fn build_ssa(
                 };
                 let first = &preds[0].1;
                 let mut st = RegState::new(first.frame_size, first.reexec, merged_facts);
-                ctx.b.func.blocks[ir_b.index()].facts = st.facts.to_block_facts();
                 for r in cfg.live[start].iter() {
                     let first_v = preds[0].1.defined_reg(r)?;
                     let all_same = preds[1..]
@@ -632,6 +638,7 @@ pub(super) fn build_ssa(
                         st.set_reg(r, phi_val);
                     }
                 }
+                ctx.b.func.blocks[ir_b.index()].facts = st.live_facts(&cfg.live[start]);
                 // Check whether all predecessors share the same dominating ReexecId.
                 let first_r = preds[0].1.reexec;
                 let first_heap = preds[0].1.heap_words_since_reexec();

@@ -103,6 +103,7 @@ pub enum BinOp {
     Xor,
     ListAppend,
     ListSub,
+    Send,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,11 +114,22 @@ pub enum MapOp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinSegType {
-    Integer { signed: bool, little: bool },
-    Float { little: bool },
+    Integer {
+        signed: bool,
+        little: bool,
+    },
+    Float {
+        little: bool,
+    },
     Binary,
     Bitstring,
+    /// The rest of the bits, whose number is a multiple of the unit.
+    Unit(u16),
     Utf8,
+    Utf16 {
+        little: bool,
+    },
+    Utf32,
 }
 
 #[derive(Clone, Debug)]

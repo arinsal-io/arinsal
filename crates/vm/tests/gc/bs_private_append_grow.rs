@@ -1,11 +1,13 @@
 //! `bs_create_bin` private append when the source lives on the stack and the buffer must grow.
 
 use arinsal_difftest::{CallResult, RefErl};
+use std::fmt::Write;
 
 const MODULE: &str = "bs_private_append_grow";
 const SOURCE: &str = r#"
 -module(bs_private_append_grow).
 -export([run/0, x_source/0, wide/0, y_all/0, across_gc/0, bits/0, reductions/0, traced/0]).
+-export([bad_element/0]).
 -export([tr/2]).
 run() -> [pct(S) || S <- [<<"/%2f">>, <<"%2f">>, <<"/a%2f%41b">>, <<"abc%7e%7E">>]].
 %% The accumulator stays in an X register: no call between the loads and the append.
@@ -73,11 +75,46 @@ tr([N | T], Acc) -> tr(T, <<Acc/binary, N, (N + 1):16>>);
 tr([], Acc) -> Acc.
 id(X) when X > 0 -> X;
 id(X) -> throw(X).
+%% A segment that fails right after an append that called the runtime (the trace message holds
+%% the accumulator): the stack trace of every comprehension of `layouts/0`.
+bad_element() -> [stack(F) || F <- tuple_to_list(layouts())].
+drained() -> receive {trace, _, call, _} -> drained() after 0 -> ok end.
+stack(F) ->
+    Self = self(),
+    {P, M} = spawn_monitor(fun() ->
+        receive go -> ok end,
+        exit(try F([1, 2, 3, a]) catch error:badarg:St -> [{Mod, N, A} || {Mod, N, A, _} <- St] end)
+    end),
+    erlang:trace_pattern({bs_private_append_grow, '_', '_'}, true, [local]),
+    erlang:trace(P, true, [call, {tracer, Self}]),
+    P ! go,
+    R = receive {'DOWN', M, process, P, Stack} -> Stack end,
+    erlang:trace_pattern({bs_private_append_grow, '_', '_'}, false, [local]),
+    drained(),
+    R.
 "#;
+
+/// 64 comprehensions that differ in the length of the code before the append, so that its
+/// return address takes every alignment: a stale word of the stack is a frame or a catch only
+/// when its low bits say so.
+fn layouts() -> String {
+    let mut source = String::new();
+    for index in 0..64 {
+        let (short, long, segment) = (index % 8, index / 8 % 4, index / 32);
+        let first = if segment == 1 { "1:9, " } else { "" };
+        write!(source, "l{index}(L) -> << <<{first}X:13>> || X <- L").unwrap();
+        (1..=short).for_each(|n| write!(source, ", X =/= -{n}").unwrap());
+        (0..long).for_each(|n| write!(source, ", X =/= {}", 1000 + n).unwrap());
+        source.push_str(" >>.\n");
+    }
+    let names: Vec<String> = (0..64).map(|index| format!("fun l{index}/1")).collect();
+    writeln!(source, "layouts() -> {{{}}}.", names.join(", ")).unwrap();
+    source
+}
 
 #[test]
 fn private_append_grow_reads_the_stack_source_again() {
-    const FUNCTIONS: [&str; 8] = [
+    const FUNCTIONS: [&str; 9] = [
         "run",
         "x_source",
         "wide",
@@ -86,10 +123,13 @@ fn private_append_grow_reads_the_stack_source_again() {
         "bits",
         "reductions",
         "traced",
+        "bad_element",
     ];
     // Every reference result comes from one `erl`.
     let reference = RefErl::start().expect("OTP 29.1.1");
-    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    let beam = reference
+        .compile_named(MODULE, &format!("{SOURCE}{}", layouts()), &[])
+        .unwrap();
     reference.load(MODULE, &beam).unwrap();
     let expected = FUNCTIONS.map(|function| reference.call(MODULE, function, &[]));
     drop(reference);

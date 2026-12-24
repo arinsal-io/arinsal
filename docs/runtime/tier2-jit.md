@@ -8,7 +8,7 @@ Arinsal loads modules with BeamAsm as well. Functions that run long enough are c
 
 ## Finding hot functions
 
-There is no counter in the code. When a process has used up its time slice, the scheduler knows the function it stopped in and notes it in a ring of 64 entries. The notes are counted in batches, next to the loaded module. A note stands for about 40 microseconds of running time.
+There is no counter in the code. When a process has used up its time slice, its scheduler knows the function it stopped in and notes it in a ring of 64 entries. The notes are counted in batches, next to the loaded module. A note stands for about 40 microseconds of running time.
 
 A function with 256 notes goes to the compiler thread. By then it has run for about 10 ms, ten times as long as a request costs. Most hot functions of a large program do not get a region, because they mostly call others and have no work that a region could remove. The limit keeps the cost of trying them below a tenth of their running time.
 
@@ -32,6 +32,8 @@ They never come from observing the program, so a fact is always true and needs n
 
 A loop needs more care, since its values depend on themselves. The compiler starts from what enters the loop and repeats the pass over the body. Integer ranges that keep growing are widened after a few rounds, so that this ends, and one more pass makes them as narrow as the body allows (abstract interpretation with widening and narrowing). For what remains open, the region *assumes* that an argument has the type that every way back to the head gives it, and tests that once, before the loop.
 
+The facts at a block are those of the block before it and what the branch between them adds, so the blocks share them in a persistent map. The memory of a compilation grows with the length of the function and not with its square: a function of 3,000 statements takes 40 MB, for a tenth of a second.
+
 With facts, a test whose answer is known is removed, a branch that is always taken becomes a jump, and an addition that cannot overflow loses its overflow check.
 
 ## Loops
@@ -48,14 +50,14 @@ Small integers keep their tag in registers. Addition and subtraction work on tag
 
 ## Heap and binaries
 
-- **One heap check for a stretch of code.** All terms built between two re-execution points are paid for by the first check. If it fails, the first compiler's code does the checks and the collection where OTP does them.
-- **The position in a binary** stays in a register while a loop reads it, instead of being loaded from and stored to the match context at each field. It is written back only when the region is left. The match is started once, before the loop.
+- **One heap check for a stretch of code.** All terms built between two re-execution points are paid for by the first check. If it fails, the region collects only when OTP's own check at that place would fail too. Otherwise it leaves, and the first compiler's code does its checks one by one, so a collection happens where OTP does it.
+- **The position in a binary** stays in a register while a loop reads it, instead of being loaded from and stored to the match context at each field. It is written back when the region is left, when the match context is handed on, and after a step whose length is not known before. The match is started once, before the loop.
 - **Neighbouring fields** of up to 64 bits together are read with one load and taken apart with shifts.
 - **A saved position** that is only needed when a clause fails is not computed on the way that succeeds.
 
 ## Leaving a region
 
-A region holds the operations that it can do faster. It leaves at an operation it does not know, at a value of an unexpected type, at an overflow into a large integer, at a full heap, and when the reductions are used up. The way out puts every live value into the BEAM register that the nearest re-execution point names, corrects the count of reductions, and jumps to the first compiler's code of that point. That code then raises the exception, collects, or yields. So there is one implementation of everything unusual, and a stack trace, the reductions, the size of the stack and the moment of a collection are those of OTP.
+A region holds the operations that it can do faster. It leaves at an operation it does not know, at a value of an unexpected type, at an overflow into a large integer, and when the reductions are used up. The way out puts every live value into the BEAM register that the nearest re-execution point names, corrects the count of reductions, and jumps to the first compiler's code of that point. That code then goes on, raises the exception, or yields. The two things a region does itself, a collection and the `badarith` of an addition, call the same runtime functions with the address of the first compiler's instruction. So there is one implementation of everything unusual, and a stack trace, the reductions, the size of the stack and the moment of a collection are those of OTP.
 
 A loop that yields can go on in its region when the process runs again. The process is suspended at an instruction of the first compiler's code that has a counterpart in the region.
 
@@ -78,7 +80,7 @@ Installing waits until every scheduler has passed a point where it cannot be rea
 
 After every pass that moves, renames or adds code the compiler checks the graph: each value is defined on every path that reads it, a loop does not read what only its first turn may see, the inputs of a phi match the edges, every edge into a block brings the same re-execution point, and every register that a collection looks at holds a term. The checks are part of every compilation, not only of debug builds. A function that fails one keeps the first compiler's code.
 
-Two tests look for wrong results. An interpreter of the graph runs each function before and after every pass and compares the results. A generator writes random programs and runs each on OTP 29.1.1 and on Arinsal: before a region exists, as it is installed, long after, while it is traced, and after a reload. It compares results, exceptions with stack traces, the order of effects, and reductions.
+Two tests look for wrong results. An interpreter of the graph runs functions of a test set, hand-written and generated, before and after every pass and compares the results. A generator writes random programs and runs each on OTP 29.1.1 and on Arinsal: before a region exists, as it is installed, long after, while it is traced, and after a reload. It compares results, exceptions with stack traces, the order of effects, and reductions.
 
 ## What stays the same
 
@@ -96,6 +98,19 @@ Ryzen 7 9700X (Zen 5), `lists:seq(1, 1000)` on x86-64:
 |---|---:|---:|
 | instructions | 20,084 | 10,593 |
 | time, ns | 1,057 | 365 |
+
+Four loops over 1,000 elements, for one element. The time is the fastest of up to 18 runs on a busy machine, so read it as a rough size; the instructions repeat within 0.2.
+
+| | OTP 29.1.1 | First compiler | With a region |
+|---|---:|---:|---:|
+| sum of integers: instructions | 36.1 | 36.2 | 12.2 |
+| time, ns | 2.2 | 1.9 | 0.7 |
+| count a byte in a binary: instructions | 44.4 | 44.5 | 32.9 |
+| time, ns | 2.2 | 2.2 | 1.1 |
+| `[X * 2 \|\| X <- L]`: instructions | 45.6 | 46.6 | 25.0 |
+| time, ns | 4.3 | 3.0 | 1.1 |
+| a row of an edit distance from the row before: instructions | 91.2 | 93.3 | 69.3 |
+| time, ns | 4.8 | 5.4 | 3.0 |
 
 What a function gains depends on what its loop does. Loops over lists, small integers and binary fields gain most. A loop that calls another function for each element, handles messages, or works in built-in functions gains nothing, and floats and large integers are computed by the same code as before.
 

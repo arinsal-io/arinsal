@@ -6,10 +6,10 @@ use crate::codegen::homes::HomePlan;
 use crate::codegen::lower::{
     emission_order, facts_after, incoming_facts, narrow_by_op_hints, term_edge_facts,
 };
-use crate::facts::BlockFacts;
+use crate::facts::{BlockFacts, IdSet};
 use crate::self_loop::LoopPlan;
 use arinsal_opt_ir::{FunctionIr, TypeFact, ValueId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) struct Region {
     pub homes: HomePlan,
@@ -31,7 +31,7 @@ impl Region {
         let nb = ir.blocks.len();
         let loop_plan = LoopPlan::build(ir, &homes, true);
         let mut facts = vec![Vec::new(); nb];
-        let mut edges: HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)> = HashMap::new();
+        let mut edges: HashMap<(usize, usize), (BlockFacts, IdSet)> = HashMap::new();
         let mut done = vec![false; nb];
         for b in emission_order(ir, &homes) {
             let blk = &ir.blocks[b];

@@ -15,8 +15,8 @@ use super::homes::{
 use super::lower_bs;
 use super::{CodegenError, CodegenStats};
 use crate::facts::{
-    BlockFacts, FactStats, TestOutcome, eval_op_result, eval_test, narrow_test, switch_case_fact,
-    try_fold_switch,
+    BlockFacts, FactStats, IdSet, TestOutcome, eval_op_result, eval_test, narrow_test,
+    switch_case_fact, try_fold_switch,
 };
 use crate::image::ImageOp;
 use crate::install_rule::{PathEnd, PathRecords, PathVerdict};
@@ -40,7 +40,7 @@ use arinsal_opt_ir::{
 };
 use arinsal_tier2_rt::{PcMapEntry, TrapCounters};
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Whether `op` is lowered by [`lower_bs`]: a binary-matching op or a cursor op.
 fn is_bs_lowered(op: &IrOp) -> bool {
@@ -178,6 +178,8 @@ fn unary_arith_always_badarith(op: UnaryArithOp, sf: TypeFact) -> bool {
 /// snapshot, trap): exits that leave with the same values in the same places share a stub.
 pub(super) struct ExitStubs {
     stubs: Vec<ExitStub>,
+    /// The stubs of each re-execution point.
+    of_point: HashMap<ReexecId, SmallVec<[usize; 2]>>,
     /// The `(block, instruction index)` whose exits are being emitted: the match positions an exit
     /// writes back depend on it.
     site: (usize, usize),
@@ -229,6 +231,7 @@ impl ExitStubs {
     fn new() -> Self {
         Self {
             stubs: Vec::new(),
+            of_point: HashMap::new(),
             site: (0, 0),
             reads: SmallVec::new(),
         }
@@ -281,14 +284,16 @@ impl ExitStubs {
                     _ => None,
                 }),
         );
-        if let Some(&(_, _, _, l, _)) = self
-            .stubs
+        let of_point = self.of_point.entry(r).or_default();
+        if let Some(&(_, _, _, l, _)) = of_point
             .iter()
-            .find(|(sr, ss, sc, _, sk)| *sr == r && *ss == slots && *sc == cursors && *sk == kind)
+            .map(|&k| &self.stubs[k])
+            .find(|(_, ss, sc, _, sk)| *ss == slots && *sc == cursors && *sk == kind)
         {
             return l;
         }
         let l = ba.tier2_new_label();
+        of_point.push(self.stubs.len());
         self.stubs.push((r, slots, cursors, l, kind));
         l
     }
@@ -344,29 +349,26 @@ fn to_tier2_int_op(op: ArithOp) -> Tier2IntOp {
 pub(crate) fn incoming_facts(
     plan: &HomePlan,
     b: usize,
-    edge_facts: &HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)>,
+    edge_facts: &HashMap<(usize, usize), (BlockFacts, IdSet)>,
     done: &[bool],
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
-) -> (BlockFacts, HashSet<ValueId>) {
+) -> (BlockFacts, IdSet) {
     // The function entry is an implicit predecessor of the entry block.
     if plan.entry == b {
-        return (BlockFacts::default(), HashSet::new());
+        return (BlockFacts::default(), IdSet::default());
     }
     let preds = &plan.preds[b];
-    let mut acc: Option<(BlockFacts, HashSet<ValueId>)> = None;
+    let mut acc: Option<(BlockFacts, IdSet)> = None;
     for p in preds {
         let Some((f, spec)) = edge_facts.get(&(p.index(), b)) else {
             if done[p.index()] {
                 continue;
             }
-            return (BlockFacts::default(), HashSet::new());
+            return (BlockFacts::default(), IdSet::default());
         };
         acc = Some(match acc {
             None => (f.clone(), spec.clone()),
-            Some((af, aspec)) => (
-                af.join(f, base_ty),
-                aspec.intersection(spec).copied().collect(),
-            ),
+            Some((af, aspec)) => (af.join(f, base_ty), aspec.intersect(spec)),
         });
     }
     acc.unwrap_or_default()
@@ -467,7 +469,7 @@ pub(crate) fn block_out_facts(
     ir: &FunctionIr,
     plan: &HomePlan,
     b: usize,
-    edges: &HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)>,
+    edges: &HashMap<(usize, usize), (BlockFacts, IdSet)>,
     done: &[bool],
     entry: Option<&BlockFacts>,
 ) -> Option<SmallVec<[(usize, BlockFacts); 2]>> {
@@ -483,7 +485,7 @@ pub(crate) fn block_out_facts(
     if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
         return None;
     }
-    let mut spec = HashSet::new();
+    let mut spec = IdSet::default();
     for inst in &blk.insts {
         if !facts_after(inst, &mut cur, &mut spec, base_ty) {
             return None;
@@ -648,9 +650,9 @@ pub fn emit_ir_into_assembler(
     let body_start = ba.tier2_offset();
     // Facts on each emitted CFG edge, with the values proved small only by a region tag test or
     // overflow check on the way (typed speculation).
-    let mut edge_facts: HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)> = HashMap::new();
+    let mut edge_facts: HashMap<(usize, usize), (BlockFacts, IdSet)> = HashMap::new();
     // Speculated values of the call prediction (not counted).
-    let mut pred_spec: HashSet<ValueId> = HashSet::new();
+    let mut pred_spec: IdSet = IdSet::default();
 
     // Blocks already emitted (or found dead), whose edges are all recorded.
     let mut done = vec![false; nb];
@@ -1246,9 +1248,11 @@ pub fn emit_ir_into_assembler(
                     debug_assert_eq!(pending, 0, "the point before an opaque op commits HTOP");
                     // The instruction whose code is at the offset (a `line` before it has
                     // none and starts there too).
-                    let image_op = image_ops
+                    let first = image_ops.partition_point(|op| op.code.start < inst.baseline_pc);
+                    let image_op = image_ops[first..]
                         .iter()
-                        .find(|op| op.code.start == inst.baseline_pc && !op.code.is_empty())
+                        .take_while(|op| op.code.start == inst.baseline_pc)
+                        .find(|op| !op.code.is_empty())
                         .ok_or(CodegenError::MissingImageOp {
                             pc: inst.baseline_pc,
                         })?;
@@ -1846,11 +1850,11 @@ fn mark_calls(
     limit: usize,
     facts: &BlockFacts,
     op_hints: &HashMap<u32, [TypeFact; 2]>,
-    pred_spec: &mut HashSet<ValueId>,
+    pred_spec: &mut IdSet,
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
 ) {
     let mut pred_facts = facts.clone();
-    pred_spec.clear();
+    *pred_spec = IdSet::default();
     for p in 0..=limit {
         if p < limit {
             narrow_by_op_hints(&blk.insts[p], &mut pred_facts, op_hints, base_ty);
@@ -1909,7 +1913,7 @@ fn emit_rotated_head(
     block_labels: &[Label],
     trampolines: &mut Vec<EdgeTrampoline>,
     op_hints: &HashMap<u32, [TypeFact; 2]>,
-    pred_spec: &mut HashSet<ValueId>,
+    pred_spec: &mut IdSet,
     stats: &mut CodegenStats,
     emit_stats: &mut Tier2EmitStats,
     next_emitted: Option<usize>,
@@ -2357,7 +2361,7 @@ pub(crate) fn narrow_by_op_hints(
 pub(crate) fn facts_after(
     inst: &arinsal_opt_ir::IrInst,
     facts: &mut BlockFacts,
-    spec_small: &mut HashSet<ValueId>,
+    spec_small: &mut IdSet,
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
 ) -> bool {
     match &inst.op {
@@ -2428,7 +2432,7 @@ fn speculate_result(
     inst: &arinsal_opt_ir::IrInst,
     res: IntRange,
     facts: &mut BlockFacts,
-    spec_small: &mut HashSet<ValueId>,
+    spec_small: &mut IdSet,
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
 ) {
     let dst = inst.dst.expect("arithmetic defines a value");
@@ -2440,7 +2444,7 @@ fn speculate_small(
     v: ValueId,
     range: IntRange,
     facts: &mut BlockFacts,
-    spec_small: &mut HashSet<ValueId>,
+    spec_small: &mut IdSet,
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
 ) {
     if !to_tier2_fact(facts.get(v, base_ty)).always_small() {
@@ -2451,8 +2455,8 @@ fn speculate_small(
 
 /// Counts an operand whose tag test is gone only because a dominating region check proved it small
 /// (the static facts alone would have kept the test).
-fn count_speculated(v: ValueId, spec_small: &HashSet<ValueId>, stats: &mut CodegenStats) {
-    if spec_small.contains(&v) {
+fn count_speculated(v: ValueId, spec_small: &IdSet, stats: &mut CodegenStats) {
+    if spec_small.contains(v) {
         stats.tag_tests_removed_by_speculation += 1;
     }
 }

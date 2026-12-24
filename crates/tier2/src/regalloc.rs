@@ -30,13 +30,14 @@
 
 use crate::codegen::bs_cursor::CursorExit;
 use crate::codegen::homes::{HomePlan, ValueLoc, reg_to_home};
+use crate::liveness::is_live;
 use arinsal_beamasm::tier2_core::{
     TIER2_VALUE_REGS, Tier2Clobber, Tier2Held, Tier2Home, Tier2Loc, Tier2Operand,
 };
 use arinsal_beamasm::tier2_exit::Tier2CursorCommit;
 use arinsal_opt_ir::{BlockId, FunctionIr, ReexecId, Terminator, ValueId};
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Number of value registers.
 const NREGS: usize = TIER2_VALUE_REGS.len();
@@ -93,6 +94,20 @@ pub struct RegAllocStats {
     pub reloads: usize,
 }
 
+/// Where a block reads a value.
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockReads {
+    /// [`RegAlloc::entered`] of the block.
+    block: u32,
+    /// The first and last operand use of the value: positions of instructions, the terminator's
+    /// is `limit`. None when only exits read it.
+    first: Option<u32>,
+    last: Option<u32>,
+    /// The first position after which the value is not live: the last one that reads it, exits
+    /// included; past the terminator for a value live at the end of the block.
+    live_to: u32,
+}
+
 /// The allocator, driven by the lowering in emission order: [`Self::begin_block`] at each
 /// block and [`Self::mark_call`], then per instruction [`Self::clobber`] (if the operation writes value registers),
 /// [`Self::use_value`] for its operands, [`Self::exit_state`] for its exit,
@@ -105,14 +120,18 @@ pub(crate) struct RegAlloc<'a> {
     cur: RegState,
     /// Register state on entry to each block, fixed by its first emitted incoming edge.
     entry: Vec<Option<RegState>>,
-    /// Values live after each covered instruction of the current block.
-    live_after: Vec<HashSet<ValueId>>,
-    /// Last direct operand use of each value in the current block.
+    /// Where the current block reads each value it reads or passes on, by [`Self::entered`].
     // OTP 29.1.1 lib/compiler/src/beam_ssa_pre_codegen.erl (live_interval_blk_is, update_used).
-    last_read: HashMap<ValueId, usize>,
+    reads: Vec<BlockReads>,
+    /// Counts the blocks entered: what `reads` holds of another block does not count.
+    entered: u32,
+    /// The values that may be live where the block is being emitted: those live on entry, and
+    /// the results of its instructions before `defined`.
+    maybe_live: Vec<ValueId>,
+    defined: usize,
     /// Positions of the current block (terminator at `limit`) whose operation is predicted to
-    /// write every value register (a runtime or fragment call).
-    calls: Vec<bool>,
+    /// write every value register (a runtime or fragment call), in ascending order.
+    calls: Vec<usize>,
     /// The current block and its `limit`.
     block: usize,
     limit: usize,
@@ -138,7 +157,11 @@ impl<'a> RegAlloc<'a> {
             }
             for (i, phi) in blk.phis.iter().enumerate() {
                 for &(_, v) in &phi.inputs {
-                    phi_users.entry(v).or_default().push((b, i));
+                    let users = phi_users.entry(v).or_default();
+                    // A phi may read a value on many edges.
+                    if users.last() != Some(&(b, i)) {
+                        users.push((b, i));
+                    }
                 }
             }
         }
@@ -147,8 +170,10 @@ impl<'a> RegAlloc<'a> {
             plan,
             cur: RegState::default(),
             entry,
-            live_after: Vec::new(),
-            last_read: HashMap::new(),
+            reads: vec![BlockReads::default(); ir.values.len()],
+            entered: 0,
+            maybe_live: Vec::new(),
+            defined: 0,
             calls: Vec::new(),
             block: 0,
             limit: 0,
@@ -175,20 +200,37 @@ impl<'a> RegAlloc<'a> {
         }
     }
 
-    /// The values an exit to `r` at position `i` of block `b` reads (as
-    /// [`HomePlan`]'s liveness).
-    fn add_reexec_uses(&self, b: usize, i: usize, r: ReexecId, set: &mut HashSet<ValueId>) {
-        for &(_, v) in &self.ir.reexec(r).regs {
-            if !self.is_const(v) {
-                set.insert(v);
-            }
+    /// What the current block reads of `v`.
+    fn reads_of(&self, v: ValueId) -> BlockReads {
+        let reads = self.reads[v.index()];
+        if reads.block == self.entered {
+            reads
+        } else {
+            BlockReads::default()
         }
-        self.plan.cursor_exits.add_uses(b, i, r, set);
     }
 
-    /// Enters block `b`: takes the state its first incoming edge fixed and computes the values
-    /// live after each of its covered instructions (the terminator is position `limit`, the
-    /// index of the first uncovered instruction or the instruction count).
+    /// Whether `v`, defined at or before position `i` of the current block, is read after it.
+    fn live_after(&self, v: ValueId, i: usize) -> bool {
+        self.reads_of(v).live_to as usize > i
+    }
+
+    /// The values live after position `i` of the current block, in ascending order. The
+    /// positions asked for only grow.
+    fn all_live_after(&mut self, i: usize) -> Vec<ValueId> {
+        let insts = &self.ir.blocks[self.block].insts[self.defined..=i];
+        self.maybe_live.extend(insts.iter().filter_map(|n| n.dst));
+        self.defined = i + 1;
+        let mut live = std::mem::take(&mut self.maybe_live);
+        live.retain(|&v| self.live_after(v, i));
+        live.sort_unstable();
+        self.maybe_live.clone_from(&live);
+        live
+    }
+
+    /// Enters block `b`: takes the state its first incoming edge fixed and notes where the block
+    /// reads each value (the terminator is position `limit`, the index of the first uncovered
+    /// instruction or the instruction count).
     ///
     /// Returns `false` when no edge into `b` was emitted: every path to it was folded away by
     /// the facts at emission (a decided branch, guard or switch), so `b` is dead code.
@@ -197,58 +239,48 @@ impl<'a> RegAlloc<'a> {
             return false;
         };
         self.cur = entry;
-        let blk = &self.ir.blocks[b];
-        let limit = self.plan.block_stop[b].unwrap_or(blk.insts.len());
-        let mut live: HashSet<ValueId> = self.plan.live_out[b].clone();
-        if self.plan.block_stop[b].is_some() || !crate::codegen::homes::is_covered_terminator(blk) {
-            if let Some(r) = self.plan.stop_reexec[b] {
-                self.add_reexec_uses(b, limit, r, &mut live);
+        let (ir, plan) = (self.ir, self.plan);
+        let blk = &ir.blocks[b];
+        let limit = plan.block_stop[b].unwrap_or(blk.insts.len());
+        self.entered += 1;
+        let entered = self.entered;
+        let reads = &mut self.reads;
+        let mut at = |v: ValueId, p: usize, operand: bool| {
+            let p = u32::try_from(p).expect("block length");
+            let of = &mut reads[v.index()];
+            if of.block != entered {
+                *of = BlockReads {
+                    block: entered,
+                    ..BlockReads::default()
+                };
             }
-        } else {
-            blk.term.for_each_use(|v| {
-                if !self.is_const(v) {
-                    live.insert(v);
-                }
-            });
-            if let Some(r) = blk.term.reexec_ref() {
-                self.add_reexec_uses(b, limit, r, &mut live);
+            if operand {
+                of.first.get_or_insert(p);
+                of.last = Some(p);
             }
+            of.live_to = p;
+        };
+        for (i, inst) in blk.insts[..limit].iter().enumerate() {
+            plan.for_each_read(ir, b, i, |v| at(v, i, false));
+            inst.op.for_each_use(|v| at(v, i, true));
         }
-        // Index `limit` is the terminator: after it, what its successors read.
-        let mut after = vec![HashSet::new(); limit + 1];
-        after[limit] = self.plan.live_out[b].clone();
-        self.last_read.clear();
-        if self.plan.block_stop[b].is_none()
+        plan.for_each_end_read(ir, b, |v| at(v, limit, false));
+        if plan.block_stop[b].is_none()
             && matches!(
                 blk.term,
                 Terminator::Branch { .. } | Terminator::Switch { .. }
             )
         {
-            blk.term.for_each_use(|v| {
-                self.last_read.insert(v, limit);
-            });
+            blk.term.for_each_use(|v| at(v, limit, true));
         }
-        for i in (0..limit).rev() {
-            after[i] = live.clone();
-            let inst = &blk.insts[i];
-            if let Some(d) = inst.dst {
-                live.remove(&d);
-            }
-            inst.op.for_each_use(|v| {
-                self.last_read.entry(v).or_insert(i);
-                if !self.is_const(v) {
-                    live.insert(v);
-                }
-            });
-            if let Some(r) = self.plan.inst_exit[b][i] {
-                self.add_reexec_uses(b, i, r, &mut live);
-            }
-        }
-        self.live_after = after;
+        plan.live_out[b]
+            .iter()
+            .for_each(|&v| at(v, limit + 1, false));
+        self.maybe_live.clone_from(&plan.live_in[b]);
+        self.defined = 0;
         self.block = b;
         self.limit = limit;
         self.calls.clear();
-        self.calls.resize(limit + 1, false);
         true
     }
 
@@ -256,38 +288,23 @@ impl<'a> RegAlloc<'a> {
     /// every value register ([`Tier2Clobber::ALL`]). The prediction only places values:
     /// [`Self::clobber`] still frees the registers each operation really writes.
     pub(crate) fn mark_call(&mut self, p: usize) {
-        self.calls[p] = true;
-    }
-
-    /// Whether position `p` of the current block reads `v` as an operand.
-    fn reads_at(&self, p: usize, v: ValueId) -> bool {
-        let blk = &self.ir.blocks[self.block];
-        let mut found = false;
-        if p < self.limit {
-            blk.insts[p].op.for_each_use(|u| found |= u == v);
-        } else if self.plan.block_stop[self.block].is_none()
-            && matches!(
-                blk.term,
-                Terminator::Branch { .. } | Terminator::Switch { .. }
-            )
-        {
-            blk.term.for_each_use(|u| found |= u == v);
-        }
-        found
+        debug_assert!(self.calls.last().is_none_or(|&last| last < p));
+        self.calls.push(p);
     }
 
     /// Whether `v`, defined at position `i` of the current block, is stored to its home before
     /// anything reads it: a call comes first, or the block's end only writes it to its home.
     fn stored_before_read(&self, v: ValueId, i: usize) -> bool {
-        for p in i + 1..=self.limit {
-            if self.calls[p] {
-                return true;
-            }
-            if self.reads_at(p, v) {
-                return false;
-            }
+        let read = self.reads_of(v).first.map(|p| p as usize);
+        debug_assert!(read.is_none_or(|p| p > i), "read before its definition");
+        let call = self.calls.get(self.calls.partition_point(|&p| p <= i));
+        match (call, read) {
+            // The operands of a call are stored for it.
+            (Some(&call), Some(read)) => call <= read,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => self.end_writes_home(v),
         }
-        self.end_writes_home(v)
     }
 
     /// Whether the end of the current block (an exit, a return or a tail call) writes `v` to the
@@ -341,7 +358,7 @@ impl<'a> RegAlloc<'a> {
         if self.is_const(v) || self.cur.reg_of(v).is_some() || avoid.is_all() {
             return self.operand(v);
         }
-        if self.last_read.get(&v).is_some_and(|&last| last > i)
+        if self.reads_of(v).last.is_some_and(|last| last as usize > i)
             && let Some(k) = self.cur.free_reg(avoid)
         {
             self.moves.push((
@@ -439,18 +456,13 @@ impl<'a> RegAlloc<'a> {
     /// home when that is current. `None` when a value read after `i` is not among the roots, or
     /// lives in a Y home: the collection would leave it stale.
     pub(crate) fn gc_reload(
-        &self,
+        &mut self,
         i: usize,
         roots: &[(Tier2Home, ValueId)],
     ) -> Option<Vec<(Tier2Loc, Tier2Operand)>> {
         let mut moves = Vec::new();
-        // Sorted: the order of the moves is the order of the emitted reloads.
-        let mut live: Vec<ValueId> = self.live_after[i].iter().copied().collect();
-        live.sort_unstable();
-        for v in live {
-            if self.is_const(v) {
-                continue;
-            }
+        // Ascending: the order of the moves is the order of the emitted reloads.
+        for v in self.all_live_after(i) {
             let &(slot, _) = roots.iter().find(|&&(_, r)| r == v)?;
             let home = self.home(v);
             if matches!(home, Tier2Home::Y(_)) {
@@ -472,20 +484,16 @@ impl<'a> RegAlloc<'a> {
     /// register, so no other value is in one. The `cursors` the caller reads back from their
     /// contexts are not among them ([`HomePlan::opaque_cursor_reloads`]).
     pub(crate) fn opaque_reload(
-        &self,
+        &mut self,
         i: usize,
         after: ReexecId,
         dst: Option<(ValueId, Tier2Loc)>,
         cursors: &[CursorExit],
     ) -> Vec<(Tier2Loc, Tier2Operand)> {
         let regs = &self.ir.reexec(after).regs;
-        let mut live: Vec<ValueId> = self.live_after[i]
-            .iter()
-            .copied()
-            .filter(|&v| !self.is_const(v) && !cursors.iter().any(|e| e.cursor == v))
-            .collect();
-        live.sort_unstable();
-        live.into_iter()
+        self.all_live_after(i)
+            .into_iter()
+            .filter(|&v| !cursors.iter().any(|e| e.cursor == v))
             .filter_map(|v| {
                 let &(reg, _) = regs.iter().find(|&&(_, u)| u == v).unwrap_or_else(|| {
                     unreachable!(
@@ -513,7 +521,7 @@ impl<'a> RegAlloc<'a> {
     ) -> Vec<(Tier2Loc, Tier2Operand, i64)> {
         cursors
             .iter()
-            .filter(|e| self.live_after[i].contains(&e.cursor))
+            .filter(|e| self.live_after(e.cursor, i))
             .map(|e| {
                 (
                     Tier2Loc::Home(self.home(e.cursor)),
@@ -543,7 +551,7 @@ impl<'a> RegAlloc<'a> {
     pub(crate) fn end_inst(&mut self, i: usize) {
         for k in 0..NREGS {
             if let Some(h) = self.cur.held[k]
-                && !self.live_after[i].contains(&h.value)
+                && !self.live_after(h.value, i)
             {
                 self.cur.held[k] = None;
             }
@@ -562,7 +570,7 @@ impl<'a> RegAlloc<'a> {
     /// operands): the register its loop phi wants if free, else the first free register, else
     /// its home. A value nobody reads, or stored before any read, stays in its home.
     pub(crate) fn define(&mut self, v: ValueId, i: usize) -> Tier2Loc {
-        if !self.live_after[i].contains(&v) {
+        if !self.live_after(v, i) {
             return Tier2Loc::Home(self.home(v));
         }
         if self.stored_before_read(v, i) {
@@ -620,14 +628,14 @@ impl<'a> RegAlloc<'a> {
         let mut st = RegState::default();
         for k in 0..NREGS {
             if let Some(h) = self.cur.held[k]
-                && live_in.contains(&h.value)
+                && is_live(live_in, h.value)
                 && !phi_dsts.contains(&h.value)
             {
                 st.held[k] = Some(h);
             }
         }
         for phi in &blk.phis {
-            if !live_in.contains(&phi.dst) {
+            if !is_live(live_in, phi.dst) {
                 continue;
             }
             let input = phi
@@ -662,7 +670,7 @@ impl<'a> RegAlloc<'a> {
             let st = if single && self.ir.blocks[t].phis.is_empty() {
                 let mut st = self.cur.clone();
                 for k in 0..NREGS {
-                    if st.held[k].is_some_and(|h| !self.plan.live_in[t].contains(&h.value)) {
+                    if st.held[k].is_some_and(|h| !is_live(&self.plan.live_in[t], h.value)) {
                         st.held[k] = None;
                     }
                 }
@@ -679,7 +687,7 @@ impl<'a> RegAlloc<'a> {
         // Values the target expects current in memory.
         for (held, &gp) in self.cur.held.iter().zip(&TIER2_VALUE_REGS) {
             let Some(h) = *held else { continue };
-            if !h.dirty || !self.plan.live_in[t].contains(&h.value) || is_phi(h.value) {
+            if !h.dirty || !is_live(&self.plan.live_in[t], h.value) || is_phi(h.value) {
                 continue;
             }
             if target.home_current(h.value) {
