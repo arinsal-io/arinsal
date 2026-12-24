@@ -1,10 +1,11 @@
-# Flat copy-out for immediate-only ETS rows
+# Short ETS rows: flat copies and the search around them
 
 Uncompressed ETS rows whose tuple fields are all immediates (small integers, atoms, `[]`, local
 pids, local ports) carry a one-bit flag (`FLAT_IMMED_BIT`, bit 62 of `StoredTerm.meta`) set when
-the row is stored or resized. On lookup and copy-out, Arinsal copies such a row with a single
-contiguous word copy (`copy_nonoverlapping`) instead of calling the generic `copy_shallow_x`
-relocation walker.
+the row is stored or resized. On lookup and copy-out, Arinsal copies such a row as one block of
+words instead of walking it with the generic `copy_shallow_x`. A lookup that reads the table
+[without its lock](ets-lock-free-reads.md) does the same with atomic loads and stores, in vector registers from
+three words on.
 
 OTP 29.1.1 does not maintain this flag and calls `copy_shallow_x` for every uncompressed
 `DbTerm` row on `ets:lookup/2` and other row copy-out paths.
@@ -30,7 +31,7 @@ can be copied into the `DbTerm` block with a single word copy.
    exclusive: compressed rows never set `FLAT_IMMED_BIT`.
 2. **Insert and replace (`store_term`).** During the element sizing loop, Arinsal tracks whether
    every tuple field is an immediate (`element.is_immed()`). When all fields are immediates, the
-   row is copied with one `copy_nonoverlapping`, `first_oh` is set to `0`, and `FLAT_IMMED_BIT`
+   row is copied as one block of words, `first_oh` is set to `0`, and `FLAT_IMMED_BIT`
    is set in `meta`. Otherwise `FLAT_IMMED_BIT` is clear and the standard `copy_ets_element_into`
    path runs.
 3. **In-place updates (`update_element` / `update_counter` / `finalize_resize`).**
@@ -47,6 +48,16 @@ can be copied into the `DbTerm` block with a single word copy.
    - Otherwise, decode compressed rows with `copy_from_comp` or copy uncompressed rows with
      `copy_shallow_x`, exactly as OTP 29.1.1.
 
+## The search around the copy
+
+For rows this short the search weighs as much as the copy.
+
+An `ordered_set` is a balanced tree. OTP compares the key with the key of each node on the way down
+through a function that finds out the types of both each time. Arinsal looks at the type of the searched key once.
+For a small integer it goes down in a loop that compares words and calls the general function only at nodes
+whose key is no small integer. The tree also has a stack that remembers the path of the last traversal, guarded by an
+atomic exchange. A lookup reads first whether there is such a path, and does without the exchange when there is none.
+
 ## Observable differences
 
 None at the Erlang semantic level. Every returned tuple, `ets:info/2` memory count, heap
@@ -57,9 +68,8 @@ all-immediate ETS rows decrease.
 ## Measured effect
 
 x86-64 (AMD Ryzen 7 9700X), library benchmark (`docs/benchmarks/results.md`, one scheduler, 1000-row tables,
-random keys), instructions per call. The flat copy ships together with two other ETS changes from the same
-release: the ordered_set key class is decided once per lookup, and hash lookups build their result from the
-matched row range in one allocation.
+random keys), instructions per call. Both changes
+on this page together.
 
 | Call | OTP 29.1.1 | Arinsal before | Arinsal now |
 |---|---:|---:|---:|

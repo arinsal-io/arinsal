@@ -236,39 +236,20 @@ fn peel_guard_start(
             }
         }
     }
-    let mut points: Vec<ReexecId> = Vec::new();
+    // The head's point holds the head's phis: the fail path exits to its copy instead.
+    let retarget = |r: Option<&mut ReexecId>| {
+        if let Some(r) = r.filter(|r| **r == *head_reexec) {
+            *r = point_id;
+        }
+    };
     for &b in &closed {
         let blk = &mut out.blocks[b];
-        for p in &mut blk.phis {
-            for (_, v) in &mut p.inputs {
-                rename(v);
-            }
-        }
-        // The head's point holds the head's phis: the fail path exits to its copy instead.
-        let retarget = |r: Option<&mut ReexecId>| {
-            if let Some(r) = r.filter(|r| **r == *head_reexec) {
-                *r = point_id;
-            }
-        };
         for inst in &mut blk.insts {
-            inst.op.for_each_use_mut(|v| rename(v));
             retarget(inst.op.reexec_mut());
-            if let IrOp::Reexec(r) = inst.op {
-                points.push(r);
-            }
         }
-        blk.term.for_each_use_mut(|v| rename(v));
         retarget(blk.term.reexec_mut());
-        for (v, _) in &mut blk.facts {
-            rename(v);
-        }
-        blk.facts.sort_by_key(|&(v, _)| v);
-        blk.facts.dedup_by_key(|&mut (v, _)| v);
     }
-    for r in points {
-        let point = &mut out.reexecs[r.0 as usize];
-        point.regs.iter_mut().for_each(|(_, v)| rename(v));
-    }
+    out.for_each_read_in_mut(&closed, rename);
     true
 }
 
@@ -395,32 +376,10 @@ pub(crate) fn peel_loop_start_match(ir: &FunctionIr) -> FunctionIr {
             true
         });
     }
-    let resolve = |mut v: ValueId| {
-        while let Some(&w) = subst.get(&v) {
-            v = w;
+    out.for_each_read_mut(|v| {
+        while let Some(&w) = subst.get(v) {
+            *v = w;
         }
-        v
-    };
-    for blk in &mut out.blocks {
-        for phi in &mut blk.phis {
-            for (_, v) in &mut phi.inputs {
-                *v = resolve(*v);
-            }
-        }
-        for inst in &mut blk.insts {
-            inst.op.for_each_use_mut(|v| *v = resolve(*v));
-        }
-        blk.term.for_each_use_mut(|v| *v = resolve(*v));
-        for (v, _) in &mut blk.facts {
-            *v = resolve(*v);
-        }
-        blk.facts.sort_by_key(|&(v, _)| v);
-        blk.facts.dedup_by_key(|&mut (v, _)| v);
-    }
-    for r in &mut out.reexecs {
-        for (_, v) in &mut r.regs {
-            *v = resolve(*v);
-        }
-    }
+    });
     out
 }

@@ -17,4 +17,4 @@ Linux x86-64, Linux arm64 and macOS on Apple silicon are supported; see
 
 ## Performance
 
-See [Performance](performance.md).
+See the [library function benchmarks](benchmarks/results.md).

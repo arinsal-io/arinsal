@@ -3,6 +3,7 @@
 mod ast;
 mod fmt;
 mod generator;
+mod loops;
 mod minimize;
 mod rng;
 mod runner;
@@ -13,7 +14,7 @@ use crate::generator::generate_module;
 use crate::minimize::minimize;
 use crate::runner::{
     DiffPair, EvalResponse, Mismatch, MismatchKind, WorkerNode, arinsal_env, compile_batch_erlc,
-    discover_otp_root, format_response,
+    discover_otp_root, format_response, stage_of,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -234,10 +235,11 @@ fn save_failure(
         None => "minimized: no (cap reached)\n".to_string(),
     };
     let diff = format!(
-        "seed: {seed}\nmodule: {}\nkind: {}\ncase_index: {:?}\nsummary: {}\n{min_note}",
+        "seed: {seed}\nmodule: {}\nkind: {}\noutcome: {}\nsummary: {}\n{min_note}",
         orig.name,
         mm.kind.label(),
-        mm.case_index,
+        mm.case_index
+            .map_or_else(|| "none".into(), |i| stage_of(i, final_mod.cases.len())),
         mm.summary
     );
     let _ = std::fs::write(dir.join("diff.txt"), diff);
@@ -373,10 +375,12 @@ fn run_fuzz(cfg: RunConfig) -> i32 {
                     if *seen_for_sig < sig_cap {
                         *seen_for_sig += 1;
                         eprintln!(
-                            "MISMATCH #{mismatches} seed={} kind={} [{}] {}",
+                            "MISMATCH #{mismatches} seed={} kind={} [{}] {}: {}",
                             item.seed,
                             mm.kind.label(),
                             sig_key,
+                            mm.case_index
+                                .map_or_else(String::new, |i| stage_of(i, item.module.cases.len())),
                             mm.summary
                         );
                         let res =

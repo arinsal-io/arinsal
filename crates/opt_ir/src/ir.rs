@@ -1292,48 +1292,60 @@ pub struct FunctionIr {
     pub blocks: Vec<Block>,
 }
 
-/// Verification failure found by [`FunctionIr::verify`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VerifyError {
-    EmptyBlocks,
-    BlockIdMismatch {
-        index: usize,
-        id: BlockId,
-    },
-    InvalidBlock {
-        from: BlockId,
-        target: BlockId,
-    },
-    InvalidValue {
-        at: BlockId,
-        value: ValueId,
-    },
-    InvalidReexec {
-        at: BlockId,
-        reexec: ReexecId,
-    },
-    PhiPredecessorMismatch {
-        block: BlockId,
-        phi: ValueId,
-    },
-    ValueDoesNotDominate {
-        value: ValueId,
-        def_block: BlockId,
-        use_block: BlockId,
-    },
-    ReexecDoesNotDominate {
-        reexec: ReexecId,
-        reexec_block: BlockId,
-        use_block: BlockId,
-    },
-    ImpureBetweenReexecAndGuard {
-        reexec: ReexecId,
-        guard_block: BlockId,
-        guard_inst: usize,
-    },
+impl Block {
+    /// Mutably visits every read of a value this block makes: the inputs of its phis (read at
+    /// the end of their predecessors), the operands of its instructions and terminator, and
+    /// its entry facts, which stay sorted with one fact per value. The states its
+    /// re-execution points hold belong to the function ([`FunctionIr::for_each_read_mut`]).
+    fn for_each_read_mut(&mut self, f: &mut impl FnMut(&mut ValueId)) {
+        for phi in &mut self.phis {
+            phi.inputs.iter_mut().for_each(|(_, v)| f(v));
+        }
+        for inst in &mut self.insts {
+            inst.op.for_each_use_mut(&mut *f);
+        }
+        self.term.for_each_use_mut(&mut *f);
+        self.facts.iter_mut().for_each(|(v, _)| f(v));
+        self.facts.sort_by_key(|&(v, _)| v);
+        // Two values that became one have both facts.
+        self.facts.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 = kept.1.meet(next.1);
+            }
+            same
+        });
+    }
 }
 
 impl FunctionIr {
+    /// Mutably visits every read of a value in the function: phi inputs, instruction operands,
+    /// terminators, block facts and the states of the re-execution points. A pass that replaces
+    /// a value renames it here, so no kind of read can be forgotten.
+    pub fn for_each_read_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        for blk in &mut self.blocks {
+            blk.for_each_read_mut(&mut f);
+        }
+        for point in &mut self.reexecs {
+            point.regs.iter_mut().for_each(|(_, v)| f(v));
+        }
+    }
+
+    /// [`Self::for_each_read_mut`] over `blocks` only, with the states of the re-execution
+    /// points established in them.
+    pub fn for_each_read_in_mut(&mut self, blocks: &[usize], mut f: impl FnMut(&mut ValueId)) {
+        for &b in blocks {
+            let blk = &mut self.blocks[b];
+            blk.for_each_read_mut(&mut f);
+            for inst in &blk.insts {
+                if let IrOp::Reexec(r) = inst.op {
+                    let regs = &mut self.reexecs[r.index()].regs;
+                    regs.iter_mut().for_each(|(_, v)| f(v));
+                }
+            }
+        }
+    }
+
     /// Looks up a [`ReexecPoint`] by its [`ReexecId`].
     #[inline]
     pub fn reexec(&self, id: ReexecId) -> &ReexecPoint {
@@ -1477,273 +1489,6 @@ impl FunctionIr {
             }
         }
         a == 0
-    }
-
-    /// Verifies structural integrity, SSA dominance, re-execution point dominance, and that no
-    /// impure instruction intervenes between a re-execution point and any guard referring to it.
-    pub fn verify(&self) -> Result<(), VerifyError> {
-        let n = self.blocks.len();
-        if n == 0 {
-            return Err(VerifyError::EmptyBlocks);
-        }
-        for (i, b) in self.blocks.iter().enumerate() {
-            if b.id.index() != i {
-                return Err(VerifyError::BlockIdMismatch { index: i, id: b.id });
-            }
-        }
-        // Predecessors and successor validity.
-        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
-        for b in &self.blocks {
-            let mut bad = None;
-            b.term.for_each_succ(|s| {
-                if s.index() >= n {
-                    bad = Some(s);
-                } else {
-                    preds[s.index()].push(b.id);
-                }
-            });
-            if let Some(target) = bad {
-                return Err(VerifyError::InvalidBlock { from: b.id, target });
-            }
-        }
-
-        // Value definition sites: `(block_idx, inst_order)` where entry params/consts have
-        // `(0, 0)`, phis have `(b, 0)`, inst `k` has `(b, k + 1)`.
-        let mut val_def: Vec<Option<(usize, usize)>> = vec![None; self.values.len()];
-        for &(_, v) in &self.params {
-            if v.index() < val_def.len() {
-                val_def[v.index()] = Some((0, 0));
-            }
-        }
-        for &(v, _) in &self.consts {
-            if v.index() < val_def.len() {
-                val_def[v.index()] = Some((0, 0));
-            }
-        }
-        // Reexec establishment sites: `(block_idx, inst_idx)`.
-        let mut reexec_pos: Vec<Option<(usize, usize)>> = vec![None; self.reexecs.len()];
-        for b in &self.blocks {
-            let bi = b.id.index();
-            for phi in &b.phis {
-                if phi.dst.index() >= val_def.len() {
-                    return Err(VerifyError::InvalidValue {
-                        at: b.id,
-                        value: phi.dst,
-                    });
-                }
-                val_def[phi.dst.index()] = Some((bi, 0));
-            }
-            for (k, inst) in b.insts.iter().enumerate() {
-                if let Some(dst) = inst.dst {
-                    if dst.index() >= val_def.len() {
-                        return Err(VerifyError::InvalidValue {
-                            at: b.id,
-                            value: dst,
-                        });
-                    }
-                    val_def[dst.index()] = Some((bi, k + 1));
-                }
-                if let IrOp::Reexec(rid) = inst.op {
-                    if rid.index() >= reexec_pos.len() {
-                        return Err(VerifyError::InvalidReexec {
-                            at: b.id,
-                            reexec: rid,
-                        });
-                    }
-                    reexec_pos[rid.index()] = Some((bi, k));
-                }
-            }
-        }
-
-        let idom = self.dominators();
-        let check_val_dom = |v: ValueId, use_b: usize, use_ord: usize| -> Result<(), VerifyError> {
-            let Some(&(def_b, def_ord)) = val_def.get(v.index()).and_then(Option::as_ref) else {
-                return Err(VerifyError::InvalidValue {
-                    at: BlockId(use_b as u32),
-                    value: v,
-                });
-            };
-            let ok = if def_b == use_b {
-                def_ord <= use_ord
-            } else {
-                Self::dominates(&idom, def_b, use_b)
-            };
-            if !ok {
-                return Err(VerifyError::ValueDoesNotDominate {
-                    value: v,
-                    def_block: BlockId(def_b as u32),
-                    use_block: BlockId(use_b as u32),
-                });
-            }
-            Ok(())
-        };
-
-        let check_reexec_dom =
-            |rid: ReexecId, use_b: usize, use_k: usize| -> Result<(), VerifyError> {
-                let Some(&(rb, rk)) = reexec_pos.get(rid.index()).and_then(Option::as_ref) else {
-                    return Err(VerifyError::InvalidReexec {
-                        at: BlockId(use_b as u32),
-                        reexec: rid,
-                    });
-                };
-                let ok = if rb == use_b {
-                    rk <= use_k
-                } else {
-                    Self::dominates(&idom, rb, use_b)
-                };
-                if !ok {
-                    return Err(VerifyError::ReexecDoesNotDominate {
-                        reexec: rid,
-                        reexec_block: BlockId(rb as u32),
-                        use_block: BlockId(use_b as u32),
-                    });
-                }
-                Ok(())
-            };
-
-        // Verify phis, inst uses, terminator uses, and reexec dominance.
-        for b in &self.blocks {
-            let bi = b.id.index();
-            let mut expected_preds = preds[bi].clone();
-            expected_preds.sort_unstable();
-            expected_preds.dedup();
-            for phi in &b.phis {
-                let mut got_preds: Vec<BlockId> = phi.inputs.iter().map(|&(p, _)| p).collect();
-                got_preds.sort_unstable();
-                got_preds.dedup();
-                if got_preds != expected_preds {
-                    return Err(VerifyError::PhiPredecessorMismatch {
-                        block: b.id,
-                        phi: phi.dst,
-                    });
-                }
-                for &(p, v) in &phi.inputs {
-                    let p_end = self.blocks[p.index()].insts.len() + 1;
-                    check_val_dom(v, p.index(), p_end)?;
-                }
-            }
-            for (k, inst) in b.insts.iter().enumerate() {
-                let mut err = None;
-                inst.op.for_each_use(|v| {
-                    if err.is_none() {
-                        err = check_val_dom(v, bi, k).err();
-                    }
-                });
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                if let Some(rid) = inst.op.reexec_ref() {
-                    check_reexec_dom(rid, bi, k)?;
-                }
-                if let IrOp::Reexec(rid) = inst.op {
-                    let rp = &self.reexecs[rid.index()];
-                    for &(_, v) in &rp.regs {
-                        check_val_dom(v, bi, k)?;
-                    }
-                }
-            }
-            let end_ord = b.insts.len() + 1;
-            let mut err = None;
-            b.term.for_each_use(|v| {
-                if err.is_none() {
-                    err = check_val_dom(v, bi, end_ord).err();
-                }
-            });
-            if let Some(e) = err {
-                return Err(e);
-            }
-            if let Some(rid) = b.term.reexec_ref() {
-                check_reexec_dom(rid, bi, b.insts.len())?;
-            }
-        }
-
-        // Verify the StateSplit invariant: tracking the active ReexecId along every CFG path,
-        // no impure instruction intervenes between a ReexecPoint and a guard referring to it.
-        // At every block entry, all predecessors must agree unless the block starts with a new
-        // Reexec marker.
-        let mut out_reexec: Vec<Option<ReexecId>> = vec![None; n];
-        // The fail edge of a block ending in a guard BIF: a failing BIF has built nothing, so
-        // that edge leaves with the state from before it.
-        let mut fail_out: Vec<Option<ReexecId>> = vec![None; n];
-        let mut in_reexec: Vec<Option<ReexecId>> = vec![None; n];
-        for b in &self.blocks {
-            let bi = b.id.index();
-            let mut cur = if bi == 0 {
-                None
-            } else {
-                let mut agreed: Option<ReexecId> = None;
-                let mut conflict = false;
-                for &p in &preds[bi] {
-                    let out = match self.blocks[p.index()].term {
-                        Terminator::GuardFailBranch { ok_bb, fail_bb }
-                            if fail_bb == b.id && ok_bb != b.id =>
-                        {
-                            fail_out[p.index()]
-                        }
-                        _ => out_reexec[p.index()],
-                    };
-                    if let Some(r) = out {
-                        match agreed {
-                            None => agreed = Some(r),
-                            Some(prev) if prev != r => conflict = true,
-                            _ => {}
-                        }
-                    }
-                }
-                if conflict { None } else { agreed }
-            };
-            in_reexec[bi] = cur;
-            let mut dirty = false;
-            let last = b.insts.len().wrapping_sub(1);
-            for (k, inst) in b.insts.iter().enumerate() {
-                if k == last && matches!(b.term, Terminator::GuardFailBranch { .. }) {
-                    fail_out[bi] = if dirty { None } else { cur };
-                }
-                match &inst.op {
-                    IrOp::Reexec(rid) => {
-                        cur = Some(*rid);
-                        dirty = false;
-                    }
-                    op if op.is_impure() => {
-                        // A guard on the impure op itself (e.g. GuardBif) executes before the
-                        // impure op completes, so check before setting dirty.
-                        if let Some(rid) = op.reexec_ref()
-                            && (dirty || cur != Some(rid))
-                        {
-                            return Err(VerifyError::ImpureBetweenReexecAndGuard {
-                                reexec: rid,
-                                guard_block: b.id,
-                                guard_inst: k,
-                            });
-                        }
-                        dirty = true;
-                    }
-                    op => {
-                        if let Some(rid) = op.reexec_ref()
-                            && (dirty || cur != Some(rid))
-                        {
-                            return Err(VerifyError::ImpureBetweenReexecAndGuard {
-                                reexec: rid,
-                                guard_block: b.id,
-                                guard_inst: k,
-                            });
-                        }
-                    }
-                }
-            }
-            if let Some(rid) = b.term.reexec_ref()
-                && (dirty || cur != Some(rid))
-            {
-                return Err(VerifyError::ImpureBetweenReexecAndGuard {
-                    reexec: rid,
-                    guard_block: b.id,
-                    guard_inst: b.insts.len(),
-                });
-            }
-            out_reexec[bi] = if dirty { None } else { cur };
-        }
-
-        Ok(())
     }
 
     /// Formats the IR with human-readable atom names via `atom_name(atom_word)`.
@@ -2499,6 +2244,7 @@ fn fmt_term(out: &mut String, term: &Terminator, atom_name: &impl Fn(u64) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::VerifyError;
     use smallvec::smallvec;
 
     #[test]

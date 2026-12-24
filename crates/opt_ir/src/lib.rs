@@ -13,6 +13,7 @@
 pub mod facts;
 pub mod ir;
 mod reg;
+mod verify;
 
 pub use facts::{
     AtomInfo, BsCtxInfo, ConsTail, FALSE_WORD, IntRange, MAX_TUPLE_ARITY, NIL_WORD, TRUE_WORD,
@@ -22,6 +23,7 @@ pub use ir::{
     ArithOp, BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED, Block, BlockId,
     BsCreateSegment, BsSize, ConsLoopFrames, Const, ExitReason, FunctionIr, IrInst, IrOp, Phi,
     PureBifOp, ReexecId, ReexecKind, ReexecPoint, SwitchDefault, SwitchKind, Terminator, TestOp,
-    UnaryArithOp, ValueId, ValueInfo, ValueKind, VerifyError,
+    UnaryArithOp, ValueId, ValueInfo, ValueKind,
 };
 pub use reg::{REGS, Reg, Regs, Y0};
+pub use verify::VerifyError;

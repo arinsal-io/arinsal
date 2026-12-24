@@ -58,6 +58,25 @@ pub struct Mismatch {
     pub arinsal_resp: EvalResponse,
 }
 
+/// The stages of a function's life in which `fuzz_worker` runs every case, in the order of the
+/// outcomes (`run_phases`).
+const STAGES: [&str; 8] = [
+    "cold",
+    "installing",
+    "installed",
+    "worn",
+    "traced",
+    "untraced",
+    "old",
+    "reloaded",
+];
+
+/// The stage and the case of outcome `i` of a module with `n_cases` cases.
+pub fn stage_of(i: usize, n_cases: usize) -> String {
+    let stage = STAGES.get(i / n_cases.max(1)).unwrap_or(&"?");
+    format!("{stage} case {}", i % n_cases.max(1))
+}
+
 pub struct WorkerNode {
     label: String,
     program: PathBuf,

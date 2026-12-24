@@ -105,7 +105,7 @@ impl SsaCtx<'_> {
             } => {
                 let lv = self.b.read_src(state, *lhs, *cur_b)?;
                 let rv = self.b.read_src(state, *rhs, *cur_b)?;
-                let av = self.b.read_src(state, *addend, *cur_b)?;
+                let av = self.b.read_addend(state, *addend, [lv, rv], *cur_b)?;
                 let folded = {
                     let values = &self.b.func.values;
                     try_fold_mul_add(lv, rv, av, &state.facts, |id| values[id.index()].ty)

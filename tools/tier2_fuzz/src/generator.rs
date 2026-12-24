@@ -2142,7 +2142,17 @@ impl GenCtx {
     }
 }
 
+/// The module of `seed`: two seeds of three generate the random recursive functions of
+/// [`crate::loops`], the third the archetypes of this file.
 pub fn generate_module(seed: u64) -> Module {
+    if seed.is_multiple_of(3) {
+        generate_archetypes(seed)
+    } else {
+        crate::loops::generate_loops(seed)
+    }
+}
+
+fn generate_archetypes(seed: u64) -> Module {
     let mut rng = Rng::from_seed(seed);
     let mod_name = format!("fuzz_{seed}");
     let n_exported = rng.range(3) + 3; // 3..5 exported functions

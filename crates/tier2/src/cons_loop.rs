@@ -253,30 +253,11 @@ fn enter_through_preheader(func: &mut FunctionIr) -> BlockId {
             inputs: smallvec![(func.entry, v)],
         });
     }
-    let rename = |v: &mut ValueId| {
+    func.for_each_read_mut(|v| {
         if let Some(&(_, q)) = renamed.iter().find(|(p, _)| p == v) {
             *v = q;
         }
-    };
-    for blk in &mut func.blocks {
-        for phi in &mut blk.phis {
-            for (_, v) in &mut phi.inputs {
-                rename(v);
-            }
-        }
-        for inst in &mut blk.insts {
-            inst.op.for_each_use_mut(rename);
-        }
-        blk.term.for_each_use_mut(rename);
-        for (v, _) in &mut blk.facts {
-            rename(v);
-        }
-    }
-    for r in &mut func.reexecs {
-        for (_, v) in &mut r.regs {
-            rename(v);
-        }
-    }
+    });
     let point = &mut func.reexecs[entry_reexec.index()];
     point.kind = ReexecKind::LoopHead;
     let pre = ReexecId(u32::try_from(func.reexecs.len()).expect("reexec count"));

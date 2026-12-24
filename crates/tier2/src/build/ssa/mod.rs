@@ -239,6 +239,27 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
+    /// The addend of a fused multiply and add. The loader joins the two `gc_bif`s into one
+    /// `i_mul_add`, but the type erlc annotates the addend with holds at the addition: when the
+    /// addend is also a factor, the annotation says what the multiplication proved by not
+    /// raising. The fused operation has yet to prove it, so it is no fact before it.
+    // Anchors: lib/compiler/src/beam_ssa_type.erl (infer_success_type),
+    // erts/emulator/beam/jit/x86/ops.tab (i_mul_add), OTP-29.1.1.
+    pub fn read_addend(
+        &mut self,
+        state: &mut RegState,
+        src: Src,
+        factors: [ValueId; 2],
+        cur_b: BlockId,
+    ) -> Result<ValueId, BuildError> {
+        match src {
+            Src::Reg(reg, _) if factors.contains(&state.defined_reg(reg)?) => {
+                state.defined_reg(reg)
+            }
+            src => self.read_src(state, src, cur_b),
+        }
+    }
+
     pub fn read_typed_reg(
         &mut self,
         state: &mut RegState,

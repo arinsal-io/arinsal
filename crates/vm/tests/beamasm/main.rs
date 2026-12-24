@@ -63,6 +63,7 @@ mod tier2_lists;
 mod tier2_loop;
 mod tier2_operands;
 mod tier2_pc_resolve;
+mod tier2_proof;
 mod tier2_regfile;
 mod tier2_region;
 mod tier2_report_reload;

@@ -34,7 +34,7 @@ the wxWidgets libraries on Linux.
 
 ## Performance
 
-Arinsal gives the same results as ERTS with less CPU and memory. Supavisor, a PostgreSQL connection pooler written in Elixir, handles 28 to 43 % more transactions per second and needs about 28 % less memory. [Performance](docs/performance.md) has the numbers, how they were made, and where Arinsal is not faster.
+Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library functions](docs/benchmarks/results.md) 120 are faster, and the geometric mean of their time is 28 % lower. [The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
 
 ## Platforms
 

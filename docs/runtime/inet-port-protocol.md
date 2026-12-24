@@ -1,40 +1,39 @@
 # Inet port protocol
 
-Arinsal runs OTP's shipped `prim_inet`, `inet`, and `gen_tcp` BEAM modules. Four runtime changes reduce the cost of the same inet port protocol. The driver accepts the same iodata and caller tag bytes. It returns the same terms, preserves mailbox order, and reports the same port trace events.
+`gen_tcp`, `gen_udp` and `inet` are Erlang modules that talk to the socket driver of the runtime through a port. Arinsal runs these modules as OTP ships them, so the protocol between the two is fixed: a command goes out with a reference of the caller in front of the data, and the answer comes back as the message `{inet_reply, Port, Result, Ref}`.
 
-## Immediate driver replies
+OTP 29.1.1 treats both like any other traffic. The command is encoded, copied and decoded again, the answer passes the signal queue of the process that is waiting inside the very call that causes it, and most steps allocate a block that is freed a moment later. Arinsal keeps the protocol and does four of these steps without a queue or an allocation.
 
-OTP 29.1.1 validates and sizes the driver's term specification in `io.c:driver_deliver_term`. It builds the term on the receiver's young heap under MAIN when possible, or in a heap fragment. `erl_message.c:erts_queue_message` publishes the message to the outer signal queue. A later `erl_proc_sig_queue.c:erts_proc_sig_fetch__` moves messages into the private queue when no intervening signal or receive trace requires the middle queue.
+A plain TCP send no longer uses the protocol at all, see [A TCP send as one operation](inet-send.md). What is described here serves every other operation of a socket, and the sends that cannot take that way.
 
-Arinsal validates the specification once in `port/io/drv_term.rs:deliver_term`. The current inet port can use the private queue when its recipient is the executing process. `erl_message/raw.rs:deliver_immediate_inet` takes MAIN and MSGQ, verifies that no older signals can be overtaken, and builds through the existing on-heap factory. It appends the same message node and fields to the private queue. An off-heap receiver, pending signals, buffered senders, receive or port send tracing, a long-queue monitor, heap pressure, or another executor uses ordinary driver delivery. The port BIF still processes signals before it returns.
+## The answer goes straight into the mailbox
 
-`inet_caller_tags_traces_and_mailbox_order_match_erts` checks both process mailbox modes, existing messages, linked exits, monitor DOWNs, selective receive, heap pressure, and process and port tracing. `inet_stack_io_and_scheduled_reply_match_erts` uses an asynchronous command on a parallel port. `inet_delayed_replies_keep_the_caller_tag` also exercises output and timer callbacks.
+A driver describes its message as a list of small instructions. OTP checks the list, builds the term, puts the message into the outer signal queue of the receiver under its lock, and the receiver moves it into its private queue when it looks for messages.
 
-## Caller references
+The receiver of an answer is nearly always the process that is executing the port call. It is known to run, and its private queue belongs to it. Arinsal builds the term on its heap and appends the message to the private queue directly. This keeps the order only if nothing older is waiting, so the ordinary way is taken when
 
-OTP's `external.c:term_to_binary_2` encodes the caller tag. `inet_drv.c:init_caller_iov` copies it into storage owned by the driver descriptor. `inet_reply_finish` passes the bytes to the driver's `ERL_DRV_EXT2TERM` operation, which validates the external term and decodes it into a reply.
+- the process has signals that it has not handled, or keeps its messages off its heap,
+- the process or the port is traced, or long message queues are monitored,
+- there is no room on the heap,
+- another thread executes the port.
 
-Arinsal's `natives/external.rs:term_to_binary_2` specializes the canonical `[local]` encoding of an ordinary reference. `inet_drv.rs:init_caller_iov` validates the complete header, local hash, and reference form before keeping its three numbers inline. The descriptor owns the numbers for the lifetime of a queued send. `send_inet_reply` builds an ordinary reference from them in the same reply factory used for message delivery. Generic tags use the driver's owned ETF and regular decoder. Async receive, accept, and connect retain their distinct inet operation IDs.
+## The reference stays three numbers
 
-`inet_delayed_replies_keep_the_caller_tag` stops fd selection to keep a command queued, changes a socket option, resumes output, and matches the reply against the original monitor reference. It checks timeout and close notifications. `inet_caller_tags_traces_and_mailbox_order_match_erts` checks generic terms, creator PID words in aliases, magic-reference ownership, and the original encoded command visible to tracing.
+The caller's reference is encoded with `term_to_binary(Ref, [local])`. OTP stores the encoded bytes with the socket and decodes them for the answer. Their form is always the same, so Arinsal checks the header, the hash and the form once and keeps only the three numbers of the reference. The answer builds a reference from them. Anything else in this place, which only a changed `prim_inet` could send, is kept as bytes and decoded as in OTP.
 
-## Port monitors
+## Monitors of a port come from a pool
 
-OTP's `erl_monitor_link.c:erts_monitor_create` allocates the paired monitor halves as one reference-counted object. The process owns the origin tree under MAIN and the port owns the target list under its lock. `io.c:port_demonitor` removes the target under the port lock and releases both ownership counts together when both halves are present.
+Each operation monitors the port and removes the monitor at the end. Both halves of a monitor lie in one block with a count of its owners. Arinsal takes the block from a pool of 64 per scheduler. A block that is released on another scheduler goes back to the pool it came from. When the pool is empty, the block is allocated as in OTP.
 
-Arinsal uses the same ownership and list/tree updates. `monitor_link/raw.rs:create_monitor` uses a 64-block scheduler-preferred pool for short untagged port monitors, then the monitor allocator when the pool has no block. `destroy_monitor` returns a pooled block to its owning scheduler through the existing cross-scheduler free list. `port/io/drv_sig/exit.rs:port_demonitor` performs the paired release during immediate and scheduled execution.
+## Short data stays on the stack
 
-`inet_port_monitor_pool_survives_cross_scheduler_release` keeps more monitors live on one scheduler than fit in the pool, removes monitors from a second scheduler, and checks the port DOWNs when their owner exits. `inet_caller_tags_traces_and_mailbox_order_match_erts` also checks an explicit port close while monitored.
+Data that has to be copied, up to 128 bytes for a command and 64 for a control, is gathered in a buffer on the stack of the call. The driver has used it when the call returns. If the data must outlive the call, because the port is busy, a trace wants to see it, or the kernel did not take all of it, it is copied into a binary at that moment.
 
-## Call buffers
+## What stays the same
 
-OTP's `io.c:erts_port_output` scans iodata and makes a driver binary for copied bytes. `erts_port_control` pins aligned bitstrings and uses temporary storage for immediate iodata. `try_imm_drv_call` acquires the port lock and releases caller MAIN before the callback. `finalize_imm_drv_call` runs the epilogue and reacquires MAIN.
+The bytes that the driver accepts and the terms it returns, the order of all messages in the mailbox, trace events of processes and ports, timeouts, and the behaviour when the port or its owner ends during an operation.
 
-Arinsal preserves that call sequence. `drv/port_task/raw.rs:OutputvBuf` can store one completely copied TCP segment of up to 128 bytes on the call stack. Tracing or scheduling materializes an owned driver binary before the vector escapes. A driver queue copies an unowned segment before retaining it. `port/io/drv_sig/control/raw.rs:ControlData::get` uses 64 stack bytes for short immediate iodata. Larger and scheduled controls take the existing owned-storage path, and aligned binaries keep their existing pinning behavior.
-
-`inet_stack_io_and_scheduled_reply_match_erts` sends control and command iodata over the stack limits and verifies queued bytes after the sending process exits. `inet_delayed_replies_keep_the_caller_tag` checks a small copied segment that the driver retains in its output queue. `inet_caller_tags_traces_and_mailbox_order_match_erts` checks `erlang:trace(Port, true, [send, 'receive', ports])` and the traced command bytes.
-
-## Measured gains
+## Measured effect
 
 A loopback `gen_tcp:send/2` + `gen_tcp:recv/2` pair of 64 bytes costs 9,369 user instructions, down from 20,023 before these changes and 18,805 on OTP 29.1.1. Its median time dropped from 5,484 ns to 4,488 ns.
 
@@ -51,3 +50,5 @@ delivery), 2,300 (inline caller references), 1,500 (call buffers) and 200 (poole
 
 On Supavisor (PostgreSQL pooler, 64 clients, transaction mode) total instructions per transaction fell from
 249.7k to 241.0k (OTP 29.1.1: 248.3k).
+
+Tests: `inet_caller_tags_traces_and_mailbox_order_match_erts`, `inet_stack_io_and_scheduled_reply_match_erts`, `inet_delayed_replies_keep_the_caller_tag` and `inet_port_monitor_pool_survives_cross_scheduler_release` in `crates/vm/tests/inet` compare each mechanism and the conditions above with OTP 29.1.1.

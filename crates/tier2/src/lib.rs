@@ -15,5 +15,7 @@ pub mod emit;
 pub mod facts;
 pub mod image;
 pub mod install_rule;
+#[cfg(test)]
+mod ir_exec;
 pub mod regalloc;
 pub mod self_loop;

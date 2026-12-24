@@ -1,6 +1,7 @@
 %% Differential fuzzing worker for tier2_fuzz.
-%% Runs identically on reference `erl` 29.1.1 and on Arinsal, where the compiler thread installs
-%% the regions of each module before its cases run.
+%% Runs identically on reference `erl` 29.1.1 and on Arinsal: every case of a module runs in each
+%% stage of its functions' life there (`run_phases`), cold, while the compiler thread installs the
+%% regions, after it, and after tracing and a reload took them away.
 %% Speaks a 4-byte length-prefixed binary protocol on stdin/stdout ({fd, 0, 1}) and halts
 %% immediately on stdin EOF so no beam.smp / arinsal node can ever leak.
 -module(fuzz_worker).
@@ -85,7 +86,7 @@ run_module(ModBin, Beam, TimeoutMs, Pretty) ->
     case code:load_binary(Mod, FileName, Beam) of
         {module, Mod} ->
             try
-                eval_cases(Mod, TimeoutMs, Pretty, install_tier2(Mod))
+                run_phases(Mod, FileName, Beam, TimeoutMs, Pretty)
             after
                 _ = code:delete(Mod),
                 _ = code:purge(Mod)
@@ -95,25 +96,73 @@ run_module(ModBin, Beam, TimeoutMs, Pretty) ->
             <<1, Msg/binary>>
     end.
 
+%% Every case runs in each stage of a function's life, on both runtimes, in a process of its own
+%% whose heap, major-collection frequency and place in its time slice differ per stage
+%% (`proc_opts`, `burn`), so that yields and collections fall on other iterations each time:
+%%   cold        baseline code only;
+%%   installing  the compiler thread is compiling and publishing the regions meanwhile;
+%%   installed   every region the install rule admits is there;
+%%   worn        after 40 more calls of the case: past the exits that make the runtime
+%%               compile the function again without speculation;
+%%   traced      every local call traced, which unlinks the regions: the trace messages of the
+%%               calls are part of the outcome;
+%%   untraced    the regions are installed again;
+%%   reloaded    a process still runs the old instance while the module is loaded again; its
+%%               outcomes are checked, then the cases run in the new instance.
+run_phases(Mod, FileName, Beam, TimeoutMs, Pretty) ->
+    Cases = Mod:fuzz_cases(),
+    Run = fun(Stage) -> run_stage(Stage, Mod, Cases, TimeoutMs, Pretty) end,
+    Cold = Run(cold),
+    request_tier2(Mod),
+    Installing = Run(installing),
+    Installed = await_tier2(Mod),
+    Hot = Run(installed),
+    Worn = Run(worn),
+    Traced = Run(traced),
+    request_tier2(Mod),
+    _ = await_tier2(Mod),
+    Untraced = Run(untraced),
+    Old = start_old_runner(Mod, Cases),
+    {module, Mod} = code:load_binary(Mod, FileName, Beam),
+    OldResults = old_runner_results(Old, length(Cases), TimeoutMs, Pretty),
+    _ = code:purge(Mod),
+    request_tier2(Mod),
+    _ = await_tier2(Mod),
+    Reloaded = Run(reloaded),
+    encode_results(Mod, TimeoutMs, Installed,
+                   lists:append([Cold, Installing, Hot, Worn, Traced, Untraced, OldResults,
+                                 Reloaded])).
+
 %% On Arinsal every function of `Mod` becomes hot (`{tier2_install, M, F, A}`), as when its
-%% samples reach the threshold: the compiler thread installs the regions the install rule
-%% admits, and the worker waits until it has served them all (`tier2_idle`). Returns how many
-%% functions have a region then; 0 on erl.
-install_tier2(Mod) ->
+%% samples reach the threshold.
+request_tier2(Mod) ->
     case get(runtime) of
-        erts ->
-            0;
+        erts -> ok;
         tier2 ->
-            Funs = [FA || {F, _} = FA <- Mod:module_info(functions), F =/= module_info],
-            _ = [erts_debug:get_internal_state({tier2_install, Mod, F, A}) || {F, A} <- Funs],
-            ok = erts_debug:get_internal_state(tier2_idle),
-            length([FA || {F, A} = FA <- Funs,
-                          erts_debug:get_internal_state({tier2_installed, Mod, F, A})])
+            _ = [erts_debug:get_internal_state({tier2_install, Mod, F, A})
+                 || {F, A} <- functions(Mod)],
+            ok
     end.
 
-eval_cases(Mod, TimeoutMs, Pretty, Installed) ->
-    Cases = Mod:fuzz_cases(),
-    Results = [run_one_case(Mod, Func, Args, TimeoutMs, Pretty) || {Func, Args} <- Cases],
+%% Waits until the compiler thread has served every request. Returns how many functions have a
+%% region then; 0 on erl.
+await_tier2(Mod) ->
+    case get(runtime) of
+        erts -> 0;
+        tier2 ->
+            ok = erts_debug:get_internal_state(tier2_idle),
+            length([FA || {F, A} = FA <- functions(Mod),
+                          true =:= erts_debug:get_internal_state({tier2_installed, Mod, F, A})])
+    end.
+
+functions(Mod) ->
+    [FA || {F, _} = FA <- Mod:module_info(functions), F =/= module_info, F =/= fuzz_cases].
+
+run_stage(Stage, Mod, Cases, TimeoutMs, Pretty) ->
+    [run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty)
+     || {I, {Func, Args}} <- lists:enumerate(Cases)].
+
+encode_results(Mod, TimeoutMs, Installed, Results) ->
     case lists:keyfind(timeout, 1, Results) of
         {timeout, Func, Arity} ->
             Msg = iolist_to_binary(
@@ -129,42 +178,126 @@ eval_cases(Mod, TimeoutMs, Pretty, Installed) ->
             <<0, Installed:32/unsigned, Num:16/unsigned, Payload/binary>>
     end.
 
-run_one_case(Mod, Func, Args, TimeoutMs, Pretty) ->
+%% One process that calls every case through the module, each call entering the current
+%% instance, and stays in the old one for the calls already begun.
+start_old_runner(Mod, Cases) ->
     Self = self(),
-    {Pid, Ref} = spawn_opt(fun() ->
-        {reductions, R0} = process_info(self(), reductions),
-        Res = try
-            {ok, apply(Mod, Func, Args)}
-        catch
-            Class:Reason:Stack ->
-                {exc, Class, Reason, trim_stack(Stack)}
-        end,
-        {reductions, R1} = process_info(self(), reductions),
-        Canon = canonical(Res),
-        CanonBin = term_to_binary(Canon, [{minor_version, 2}]),
-        TextBin = case Pretty of
-            true -> iolist_to_binary(io_lib:format("~0p", [Canon]));
-            false -> <<>>
-        end,
-        Self ! {case_res, self(), R1 - R0, CanonBin, TextBin}
-    end, [monitor]),
+    spawn_monitor(fun() ->
+        Self ! {old_case, self(), [outcome(Mod, F, A) || {F, A} <- Cases]}
+    end).
+
+old_runner_results({Pid, Ref}, N, TimeoutMs, Pretty) ->
     receive
-        {case_res, Pid, Reds, CanonBin, TextBin} ->
+        {old_case, Pid, Outcomes} ->
             receive {'DOWN', Ref, process, Pid, _} -> ok end,
-            {ok, Reds, CanonBin, TextBin};
+            [pack(0, O, Pretty) || O <- Outcomes];
         {'DOWN', Ref, process, Pid, Reason} ->
-            Canon = canonical({down, Reason}),
-            CanonBin = term_to_binary(Canon, [{minor_version, 2}]),
-            TextBin = case Pretty of
-                true -> iolist_to_binary(io_lib:format("~0p", [Canon]));
-                false -> <<>>
-            end,
-            {ok, 0, CanonBin, TextBin}
+            [pack(0, {down, Reason}, Pretty) || _ <- lists:seq(1, N)]
+    after TimeoutMs ->
+        exit(Pid, kill),
+        [{timeout, old_runner, 0}]
+    end.
+
+%% The heap holds everything the call builds, or collections happen all along it.
+proc_opts(H) ->
+    [{min_heap_size, element(H rem 4 + 1, {1, 233, 610, 200000})},
+     {fullsweep_after, element(H div 4 rem 3 + 1, {0, 1, 65535})}].
+
+run_one_case(Stage, I, Mod, Func, Args, TimeoutMs, Pretty) ->
+    Self = self(),
+    H = erlang:phash2({Stage, I, Mod}),
+    %% The slice (4000 reductions) ends within the first iterations.
+    Burn = 4000 - H div 16 rem 64,
+    Again = case Stage =:= worn andalso is_short(Args) of
+        true -> 40;
+        false -> 0
+    end,
+    Trace = Stage =:= traced andalso is_short(Args),
+    {Pid, Ref} = spawn_opt(fun() ->
+        receive go -> ok end,
+        _ = [outcome(Mod, Func, Args) || _ <- lists:seq(1, Again)],
+        erlang:bump_reductions(Burn),
+        {reductions, R0} = process_info(self(), reductions),
+        Res = outcome(Mod, Func, Args),
+        {reductions, R1} = process_info(self(), reductions),
+        Self ! {case_res, self(), R1 - R0, Res}
+    end, [monitor | proc_opts(H)]),
+    _ = Trace andalso begin
+        _ = erlang:trace_pattern({Mod, '_', '_'}, true, [local]),
+        erlang:trace(Pid, true, [call])
+    end,
+    Pid ! go,
+    receive
+        {case_res, Pid, Reds, Res} ->
+            receive {'DOWN', Ref, process, Pid, _} -> ok end,
+            case Trace of
+                true ->
+                    _ = erlang:trace_pattern({Mod, '_', '_'}, false, [local]),
+                    %% Tracing is charged to the process: its reductions are not the region's.
+                    pack(0, {traced, Res, trace_messages(Pid)}, Pretty);
+                false when H rem 4 =:= 3, Again =:= 0, element(1, Res) =/= effects ->
+                    pack(Reds, Res, Pretty);
+                false ->
+                    %% A collection is charged by what it moves (erts_garbage_collect), and a
+                    %% region tests the heap at fewer places, with a smaller stack, than the
+                    %% baseline: only a call without collections has comparable reductions.
+                    %% Fetching self-sent messages is charged by the receive, not the region.
+                    pack(0, Res, Pretty)
+            end;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            pack(0, {down, Reason}, Pretty)
     after TimeoutMs ->
         exit(Pid, kill),
         receive {'DOWN', Ref, process, Pid, _} -> ok after 1000 -> ok end,
         {timeout, Func, length(Args)}
     end.
+
+%% The outcome of a call and the messages it sent to its own process, in order.
+outcome(Mod, Func, Args) ->
+    Res = try
+        {ok, apply(Mod, Func, Args)}
+    catch
+        Class:Reason:Stack ->
+            {exc, Class, Reason, trim_stack(Stack)}
+    end,
+    case effects() of
+        [] -> Res;
+        Effects -> {effects, Res, Effects}
+    end.
+
+effects() ->
+    receive
+        {eff, V} -> [V | effects()]
+    after 0 ->
+        []
+    end.
+
+trace_messages(Pid) ->
+    D = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, D} -> ok end,
+    trace_messages_1(Pid).
+
+trace_messages_1(Pid) ->
+    receive
+        {trace, Pid, call, {_, F, A}} -> [{F, A} | trace_messages_1(Pid)]
+    after 0 ->
+        []
+    end.
+
+%% Whether a call is short enough to repeat and to trace: no long list or counter.
+is_short(Args) ->
+    lists:all(fun(A) when is_integer(A) -> A < 100 orelse A > 10000;
+                 (A) when is_binary(A) -> byte_size(A) < 100;
+                 (A) -> erts_debug:flat_size(A) < 400
+              end, Args).
+
+pack(Reds, Res, Pretty) ->
+    Canon = canonical(Res),
+    Text = case Pretty of
+        true -> iolist_to_binary(io_lib:format("~0p", [Canon]));
+        false -> <<>>
+    end,
+    {ok, Reds, term_to_binary(Canon, [{minor_version, 2}]), Text}.
 
 trim_stack(Stack) ->
     lists:takewhile(fun(Frame) ->

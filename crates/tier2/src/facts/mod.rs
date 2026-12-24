@@ -28,6 +28,8 @@ mod eval;
 mod fixpoint;
 mod fold;
 
+#[cfg(test)]
+pub(crate) use bif_types::ubif2mfa;
 pub use eval::{eval_test, narrow_test};
 pub use fixpoint::optimize_ir;
 pub(crate) use fixpoint::{cleanup_cfg, run_fixpoint_and_simplify};

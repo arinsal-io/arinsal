@@ -118,6 +118,17 @@ impl ModuleIndex {
         let ops = image.function_ops(func_index);
         build_ops(ops, self, image)
     }
+
+    /// The IR of function `func_index` before the passes: what the IR interpreter compares the
+    /// output of every pass with.
+    #[cfg(test)]
+    pub(crate) fn build_unoptimized(
+        &self,
+        image: &ModuleImage,
+        func_index: usize,
+    ) -> Result<FunctionIr, BuildError> {
+        build_unoptimized(image.function_ops(func_index), self, image).map(|(ir, ..)| ir)
+    }
 }
 
 /// Builds the SSA IR with re-execution points for function `func_index` of `image`.
@@ -138,6 +149,16 @@ fn build_ops(
     index: &ModuleIndex,
     image: &ModuleImage,
 ) -> Result<(FunctionIr, FactStats), BuildError> {
+    let (func, stats, hints) = build_unoptimized(ops, index, image)?;
+    Ok(ssa::finish_ssa(func, stats, &hints, image))
+}
+
+/// The SSA IR as the baseline code reads, before any pass runs over it.
+fn build_unoptimized(
+    ops: &[ImageOp],
+    index: &ModuleIndex,
+    image: &ModuleImage,
+) -> Result<(FunctionIr, FactStats, Vec<crate::facts::OperandHint>), BuildError> {
     let mut hdr = parse_header(ops)?;
     hdr.recursive_tail_targets = index.recursive_tail_targets(image, hdr.entry_label);
     // `call_ext_only`/`call_ext_last` naming this function: a self tail call through its export.
@@ -148,15 +169,12 @@ fn build_ops(
         })
         .map(|k| k as u32);
     let body_ops = &ops[hdr.body_start..hdr.body_end];
-    let (func, stats, hints) = {
-        let decoded = decode::decode_body(body_ops, &index.local_arities, image)?;
-        if decoded.is_empty() {
-            return Err(BuildError::MalformedHeader);
-        }
-        let cfg = cfg::build_cfg(&decoded, &hdr)?;
-        ssa::build_ssa(&hdr, &decoded, &cfg, image)?
-    };
-    Ok(ssa::finish_ssa(func, stats, &hints, image))
+    let decoded = decode::decode_body(body_ops, &index.local_arities, image)?;
+    if decoded.is_empty() {
+        return Err(BuildError::MalformedHeader);
+    }
+    let cfg = cfg::build_cfg(&decoded, &hdr)?;
+    ssa::build_ssa(&hdr, &decoded, &cfg, image)
 }
 
 struct FuncHeader {

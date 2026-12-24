@@ -1,108 +1,96 @@
 # Tier-2 JIT
 
-Arinsal first compiles loaded BEAM code with BeamAsm. A second JIT can replace part of a hot
-function with an optimized region. Regions use the same BEAM registers, term representation,
-process heap, and calling conventions as the original code. They run unmodified `.beam` files
-on x86-64 and arm64.
+OTP 29.1.1 has one compiler in the runtime, BeamAsm. It turns each BEAM instruction of a module into machine code when the module is loaded. That is quick, and the code of every instruction can be entered and left with the same rules: values are in the BEAM registers, which on x86-64 are slots in memory, and each instruction tests the types it needs.
 
-## When a function tiers up
+A loop pays for these rules at every turn. Summing a list of small integers loads the cell, tests that it is a cell, tests that the element and the sum are small integers, adds, tests for overflow, stores the sum, counts a reduction and jumps, although nothing about the types has changed since the turn before.
 
-When a normal scheduler finishes a reduction slice and the process is still runnable, it can
-sample the function at which the process yielded. The scheduler records the sample in a
-64-entry buffer and counts the samples in batches. The count belongs to a function in a
-particular loaded version of a module. At 256 samples, about 10 ms of running time, the
-function enters the compiler queue. A request costs just under 1 ms of CPU whether or not it
-leads to a region, and most hot functions of a large program lead to none, so the runtime asks
-only for functions that have already run much longer than that.
-This measures where slices end. A function can run many times without tiering up if the
-scheduler usually runs out of reductions elsewhere. Calls in baseline code have no profiling
-counter.
+Arinsal loads modules with BeamAsm as well. Functions that run long enough are compiled a second time, by an optimizing compiler on a thread of its own. Its code, a *region*, replaces a part of the function. It runs unmodified `.beam` files, on x86-64 and arm64.
 
-The compiler thread reconstructs the function's instructions and their locations from the
-loader input saved with the module. It looks for a region that removes work on a hot path
-without adding work to any of the hot paths it evaluates. For example, a recursive loop can
-keep values in machine registers, combine heap checks, or omit a type test when a previous
-test or the loaded code's type information establishes the type.
+## Finding hot functions
 
-Functions of one module that are waiting in the queue are compiled from one reading of the
-module. The compiler thread looks up everything it needs about the loaded module itself. It
-holds back thread progress and takes the lock that protects old code for the length of each
-lookup, so a function that turns out not to need a region costs the schedulers no work. A
-scheduler takes part only to install a finished region, and checks again at that point that the
-module version is still loaded and that the function has no breakpoint or NIF.
+There is no counter in the code. When a process has used up its time slice, the scheduler knows the function it stopped in and notes it in a ring of 64 entries. The notes are counted in batches, next to the loaded module. A note stands for about 40 microseconds of running time.
 
-## Entering and leaving a region
+A function with 256 notes goes to the compiler thread. By then it has run for about 10 ms, ten times as long as a request costs. Most hot functions of a large program do not get a region, because they mostly call others and have no work that a region could remove. The limit keeps the cost of trying them below a tenth of their running time.
 
-A region starts at a function entry and covers the parts of the function the compiler can
-optimize. Installation waits for a code barrier so each scheduler can execute the new code.
-The function's breakpoint word then directs calls to the region. An existing reference to the
-function, such as a local call or a fun, still uses the original entry address.
+The compiler thread loads the module once more, up to the point where the loader has chosen its instructions, from a [compressed copy of the loader's input](resident-memory.md). All waiting functions of a module are served from one such pass.
 
-A region can return directly or transfer control to a baseline instruction. At that transfer
-it puts the live values back in the X registers and stack slots that the baseline instruction
-expects. This happens, for example, on a failed speculative test or at an instruction whose
-behavior the region leaves to BeamAsm. A recursive loop can also yield at a region resume point.
-The resume point has a specific baseline continuation, so the process can resume even if the
-region was unlinked while it was off the scheduler.
+## From instructions to a graph
 
-If an instruction raises, the error handler receives the original instruction's program
-counter. Ordinary calls out of a region leave baseline return addresses, and existing BEAM
-catch handlers receive exceptions as usual. Stack traces, current locations, and long-schedule
-reports resolve region addresses to their locations in the original module.
+The function becomes a graph of blocks in SSA form: each value has one definition, and where paths meet, a *phi* chooses between the values they bring. Reading and writing BEAM registers disappears in this form. What is left are the values and the operations on them.
 
-## Garbage collection
+Some places in the graph are marked as *re-execution points*: the entry, the head of a loop, and the place after each operation that has an effect. A point records which value every live BEAM register has there, the frame, and the count of reductions. Between two points all operations are pure, so the first compiler's code can always start again at the last point. Graal and V8 use the same idea to leave optimized code.
 
-At a collection point the region puts every live term back where the baseline collector
-expects it, including the baseline live prefix of the X registers. The collector can move
-those terms, so execution reloads them from those locations afterwards. A light built-in
-function that traps, yields, or collects after the call uses the baseline continuation.
+## What is known about types
 
-Some body-recursive list builders can use a loop that puts the cell where the recursive
-frame would have been. Before leaving such a loop at a point that needs a BEAM stack, the
-region reconstructs the frames that would have been present there.
+Each value has a fact: any term, a small integer in some range, a cons cell, a tuple of some size, and so on. Facts come from
 
-## Reload, purge, and tracing
+- a test that was passed, on the paths behind it;
+- an operation that did not raise, for the terms it needs;
+- the types that the Erlang compiler wrote into the file.
 
-Each region belongs to the module version from which it was compiled. Calls through exports
-use the ordinary active code index, so loading a new version redirects those calls at the
-usual points. Before publishing a region the runtime verifies that its original version is
-still loaded and eligible. Purge accounts for suspended processes at region resume points
-when it checks for references to old code.
+They never come from observing the program, so a fact is always true and needs no check of its own.
 
-A local trace breakpoint or a NIF replacement unlinks the affected region before changing
-the function's entry. A global trace can still intercept calls through an export, and
-`save_calls` uses the ordinary dispatch paths. After unlinking, new calls enter the
-baseline. The runtime keeps the region's code and address map until schedulers and suspended
-processes can no longer use them.
+A loop needs more care, since its values depend on themselves. The compiler starts from what enters the loop and repeats the pass over the body. Integer ranges that keep growing are widened after a few rounds, so that this ends, and one more pass makes them as narrow as the body allows (abstract interpretation with widening and narrowing). For what remains open, the region *assumes* that an argument has the type that every way back to the head gives it, and tests that once, before the loop.
 
-## Cost and limits
+With facts, a test whose answer is known is removed, a branch that is always taken becomes a jump, and an addition that cannot overflow loses its overflow check.
 
-Loaded modules retain a copy of the input needed for replay: selected BEAM chunks, which are
-[kept compressed](resident-memory.md), atom indices, and literal words. Each function has a small tiering record and each normal
-scheduler has a sample buffer. Installed regions add executable code, a program-counter map,
-and exit counters. Their executable memory is included in `erlang:memory(code)`.
+## Loops
 
-On the x86-64 parity benchmark, building a 1,000-element list with `lists:seq(1, 1000)` used
-10,593.0 instructions with tier-2 and 20,084.2 with the baseline, or 52.74% of the baseline
-instruction count. The corresponding medians were 365.38 ns and 1,056.77 ns per operation.
-The benefit depends on the function and which paths execute.
+- **A self tail call is a jump** to the head of the loop. The test at the head is repeated at the end of the body, so a turn has one jump and not two (loop rotation).
+- **Recursion that builds a list is a loop as well.** `f([H | T]) -> [g(H) | f(T)]` pushes a frame for each element and builds the list on the way back. The region allocates the cell of an element as soon as its head is known and fills in the tail with the next cell (tail recursion modulo cons, as in OCaml). A cell takes the same two words that the frame took from the stack, so garbage collections happen at the same element. When the region has to be left in the middle, the frames are rebuilt from the cells.
+- **A value that replaces an argument** is computed at the end of the body, so it can take the register of the old one and the jump back moves nothing.
 
-The compiler leaves debugger- and coverage-instrumented modules, NIF functions, and functions
-with active breakpoints in baseline code. A region can include ordinary calls and operations
-that use baseline code, but it does not inline functions across module versions. Code
-dominated by message handling or calls to runtime helpers has less work for the optimizer
-to remove. Repeated exits can cause a speculative region to be unlinked and recompiled
-once without speculation. If exits still dominate, the function continues in the baseline.
+## Registers
 
-## Binary kernels
+One pass over the blocks assigns registers, in the order in which the code is written. A value that is not in a register is in a BEAM register that no other live value uses at that time. Where paths meet, the first one decides which values are in registers, and the others follow with a parallel move. An operation that may call the runtime saves only what is still needed, and one that calls it only in a rare case saves nothing on the usual path.
 
-A region can keep the bit position of an `ErlSubBits` match context in a register. In eligible
-loops, it moves match initialization to the incoming edges and carries the position across
-iterations. Consecutive integer fields can share a read of up to 64 bits. The region writes
-the position required by the baseline before exiting. If a call moves a live context during
-collection, the region reads the position back from the relocated context.
+Small integers keep their tag in registers. Addition and subtraction work on tagged words with at most one more instruction, and nothing has to be converted when the region is left.
 
-Binary construction uses the baseline emitter with the installed module's literal and string
-references. It uses the baseline heap check and continues at the original failure label or
-raises at the original instruction. Matching operations outside the region's supported shapes
-continue in BeamAsm with their match state restored.
+## Heap and binaries
+
+- **One heap check for a stretch of code.** All terms built between two re-execution points are paid for by the first check. If it fails, the first compiler's code does the checks and the collection where OTP does them.
+- **The position in a binary** stays in a register while a loop reads it, instead of being loaded from and stored to the match context at each field. It is written back only when the region is left. The match is started once, before the loop.
+- **Neighbouring fields** of up to 64 bits together are read with one load and taken apart with shifts.
+- **A saved position** that is only needed when a clause fails is not computed on the way that succeeds.
+
+## Leaving a region
+
+A region holds the operations that it can do faster. It leaves at an operation it does not know, at a value of an unexpected type, at an overflow into a large integer, at a full heap, and when the reductions are used up. The way out puts every live value into the BEAM register that the nearest re-execution point names, corrects the count of reductions, and jumps to the first compiler's code of that point. That code then raises the exception, collects, or yields. So there is one implementation of everything unusual, and a stack trace, the reductions, the size of the stack and the moment of a collection are those of OTP.
+
+A loop that yields can go on in its region when the process runs again. The process is suspended at an instruction of the first compiler's code that has a counterpart in the region.
+
+If a region is left more often than it helps, because the types it tested for at the start do not arrive, it is removed, and the function is compiled once more without assumptions. If that is left too often as well, the function stays with the first compiler's code.
+
+## When a region is worth it
+
+Before it is installed, the compiler compares both versions of the function along each path that the hot code repeats: what the region removes, and what it adds with its entry and its exits. It is installed only if it removes work on one of these paths and adds none on any of them.
+
+Installing waits until every scheduler has passed a point where it cannot be reading old code. Then the entry of the function leads to the region.
+
+## Code loading, tracing and debugging
+
+- A region belongs to one loaded version of a module. New code is entered through exports as usual. Purging looks for processes at the resume points of regions too.
+- A breakpoint, `erlang:trace_pattern/3` or a NIF that replaces the function removes the region first. The call of `trace_pattern` returns when no process is in it any more, so every call after that is traced.
+- Addresses inside a region resolve to the function and line of the original code, in stack traces, `current_function`, long schedule reports and crash dumps.
+- Modules compiled for the debugger or for coverage, NIF functions and functions with breakpoints are not compiled a second time. Functions of different modules are not merged into each other, since each can be replaced alone.
+
+## What stays the same
+
+Results, exceptions with their stack traces, the order of effects, trace events, and garbage collection at the same points. A region charges at most the reductions that OTP charges.
+
+## Cost
+
+A module keeps the parts of its file that the second compiler needs, compressed. Each function has a small record and each scheduler its ring of notes. Regions and their tables count as code in `erlang:memory(code)`. An idle or short program does not compile anything twice.
+
+## Measured effect
+
+Ryzen 7 9700X (Zen 5), `lists:seq(1, 1000)` on x86-64:
+
+| | First compiler | With a region |
+|---|---:|---:|
+| instructions | 20,084 | 10,593 |
+| time, ns | 1,057 | 365 |
+
+What a function gains depends on what its loop does. Loops over lists, small integers and binary fields gain most. A loop that calls another function for each element, handles messages, or works in built-in functions gains nothing, and floats and large integers are computed by the same code as before.
+
+Tests: `crates/vm/tests/beamasm/tier2_*.rs` compare regions with OTP 29.1.1, among them results, exceptions, reductions and the state of a process at every point where it yields, reload, purge and tracing while a region runs. `tools/tier2_fuzz` does the same for random programs. `crates/tier2` tests the graph, the facts, the registers and each transformation alone.

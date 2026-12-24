@@ -440,6 +440,8 @@ dependencies = [
  "arinsal_tier2_rt",
  "arinsal_vm",
  "arinsal_x64",
+ "num-bigint",
+ "num-traits",
  "similar-asserts",
  "smallvec",
 ]

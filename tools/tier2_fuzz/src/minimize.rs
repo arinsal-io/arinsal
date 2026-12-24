@@ -76,9 +76,9 @@ pub fn minimize(
 
     // Phase 1: Isolate a single failing test case in fuzz_cases/0.
     if cur.cases.len() > 1 {
-        if let Some(idx) = ctx.best_mismatch.case_index
-            && idx < cur.cases.len()
-        {
+        // Outcomes come stage by stage, each stage running every case.
+        if let Some(idx) = ctx.best_mismatch.case_index {
+            let idx = idx % cur.cases.len();
             let mut cand = cur.clone();
             cand.cases = vec![cur.cases[idx].clone()];
             if ctx.test(&cand) {

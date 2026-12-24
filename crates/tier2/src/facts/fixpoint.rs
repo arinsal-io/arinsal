@@ -271,8 +271,14 @@ pub(crate) fn run_fixpoint_and_simplify(
                 }
                 Terminator::GuardFailBranch { ok_bb, fail_bb } => {
                     let ff = fail_facts.unwrap_or_else(|| cur_facts.clone());
-                    update_edge(edge_facts, bi, ok_bb.index(), cur_facts, &mut changed);
-                    update_edge(edge_facts, bi, fail_bb.index(), ff, &mut changed);
+                    // Both ways on to one block are one edge, as for a branch.
+                    if ok_bb == fail_bb {
+                        let joined = cur_facts.join(&ff, |id| val_ty[id.index()]);
+                        update_edge(edge_facts, bi, ok_bb.index(), joined, &mut changed);
+                    } else {
+                        update_edge(edge_facts, bi, ok_bb.index(), cur_facts, &mut changed);
+                        update_edge(edge_facts, bi, fail_bb.index(), ff, &mut changed);
+                    }
                 }
                 Terminator::Switch {
                     src,
@@ -588,24 +594,9 @@ pub(crate) fn run_fixpoint_and_simplify(
         }
     }
 
-    // Apply constant-fold substitutions across phis, insts, terminators, and reexec points.
+    // Every read of a folded value reads the constant.
     if !subst.is_empty() {
-        for b in &mut func.blocks {
-            for phi in &mut b.phis {
-                for (_, pv) in &mut phi.inputs {
-                    *pv = resolve_subst(&subst, *pv);
-                }
-            }
-            for inst in &mut b.insts {
-                inst.op.for_each_use_mut(|v| *v = resolve_subst(&subst, *v));
-            }
-            b.term.for_each_use_mut(|v| *v = resolve_subst(&subst, *v));
-        }
-        for rp in &mut func.reexecs {
-            for (_, v) in &mut rp.regs {
-                *v = resolve_subst(&subst, *v);
-            }
-        }
+        func.for_each_read_mut(|v| *v = resolve_subst(&subst, *v));
     }
 
     // Persist converged per-value and per-block facts onto `FunctionIr`.

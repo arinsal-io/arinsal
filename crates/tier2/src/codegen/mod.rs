@@ -364,7 +364,11 @@ pub fn region_candidate(
     speculate: bool,
 ) -> Result<RegionCandidate, CodegenError> {
     let (ir, build_stats) = index.build_function_with_stats(&replayed.image, func_index)?;
+    ir.verify().map_err(CodegenError::BrokenIr)?;
     let ir = with_cons_loop(ir, speculate);
+    if ir.cons_loop.is_some() {
+        ir.verify().map_err(CodegenError::BrokenIr)?;
+    }
     if !crate::install_rule::may_remove_work(&ir, REGION_ENTRY_ADDED) {
         return Err(CodegenError::RemovesNoWork);
     }
@@ -506,7 +510,7 @@ pub fn emit_compiled_ir(
 /// arithmetic ops keyed by `op.code.start`, matching baseline `instr_arith.cpp`'s
 /// `exact_type` operand checks (e.g. `always_one_of(NUMBER)` single-bit tag tests).
 #[allow(non_upper_case_globals)]
-fn arith_operand_type_hints(
+pub(crate) fn arith_operand_type_hints(
     image: &crate::image::ModuleImage,
     func_index: usize,
 ) -> HashMap<u32, [TypeFact; 2]> {

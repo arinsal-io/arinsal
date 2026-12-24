@@ -324,7 +324,7 @@ fn to_tier2_int_op(op: ArithOp) -> Tier2IntOp {
 /// stays small), or nothing when a predecessor is not emitted yet (a loop back edge). An
 /// emitted predecessor that recorded no edge into the block never takes it (its branch was
 /// decided the other way, or its path exits first), so it adds nothing to the join.
-fn incoming_facts(
+pub(crate) fn incoming_facts(
     plan: &HomePlan,
     b: usize,
     edge_facts: &HashMap<(usize, usize), (BlockFacts, HashSet<ValueId>)>,
@@ -2315,7 +2315,7 @@ fn count_type_test(
 /// instruction (`arith_operand_type_hints`: the Type chunk entries BeamAsm's `instr_arith.cpp`
 /// reads as `exact_type`). Applied before both the call prediction and the emission, so the two
 /// see the same facts.
-fn narrow_by_op_hints(
+pub(crate) fn narrow_by_op_hints(
     inst: &arinsal_opt_ir::IrInst,
     facts: &mut BlockFacts,
     op_hints: &HashMap<u32, [TypeFact; 2]>,
@@ -2341,7 +2341,7 @@ fn narrow_by_op_hints(
 /// operand small within its own range and its result small within the result range. Returns
 /// `false` when `inst` always leaves the region (a test that always fails, an operand that is
 /// never a small integer).
-fn facts_after(
+pub(crate) fn facts_after(
     inst: &arinsal_opt_ir::IrInst,
     facts: &mut BlockFacts,
     spec_small: &mut HashSet<ValueId>,
