@@ -12,8 +12,11 @@ use std::os::fd::{BorrowedFd, RawFd};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use super::descriptor::{InetDescriptor, TcpDescriptor};
+use super::socket::last_errno;
+use super::spec::Spec;
+use super::timers::MultiTimerData;
 use crate::drv::{ErlDrvBinary, ErlIOVec, SysIOVec, binary, mem};
-use crate::inet_drv::{InetDescriptor, MultiTimerData, Spec, TcpDescriptor, last_errno};
 use crate::inet_udp::UdpDescriptor;
 
 impl<const N: usize> Spec<'_, N> {

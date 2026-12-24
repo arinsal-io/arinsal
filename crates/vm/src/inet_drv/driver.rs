@@ -2,23 +2,36 @@
 //!
 //! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_driver_entry, inet_init), OTP-29.1.1.
 
-use super::*;
+use super::close::{inet_emergency_close, inet_stop_select, tcp_inet_flush, tcp_inet_stop};
+use super::codes::{INET_HIGH_MSGQ_WATERMARK, INET_LOW_MSGQ_WATERMARK, MAGIC};
+use super::connect::tcp_inet_process_exit;
+use super::ctl::tcp_inet_ctl;
+use super::descriptor::{TcpDescriptor, prep_tcp_inet_start};
+use super::raw::{self, BUFFER_STACK_KEY};
+use super::recv::tcp_inet_input;
+use super::send::{IOV_MAX, tcp_inet_command, tcp_inet_commandv, tcp_inet_drv_output};
+use super::timers::tcp_inet_timeout;
+use crate::Pid;
+use crate::drv::{DrvData, DrvPortPtr, ErlDrvEntry, Port};
+use arinsal_term::Term;
+use arinsal_thr_progress::InitOnceStatic;
+use std::sync::atomic::Ordering;
 
 /// The atoms the inet driver sends, put into the atom table once.
 // Port of erts/emulator/drivers/common/inet_drv.c (the static `am_*` driver terms that
 // `inet_init` sets with INIT_ATOM), OTP-29.1.1.
 pub(crate) struct InetAtoms {
-    pub(crate) inet_reply: Term,
-    pub(crate) udp_passive: Term,
+    pub(super) inet_reply: Term,
+    pub(super) udp_passive: Term,
     pub(crate) udp_error: Term,
     pub(crate) inet_async: Term,
     pub(crate) udp: Term,
-    pub(crate) tcp: Term,
-    pub(crate) tcp_closed: Term,
-    pub(crate) tcp_error: Term,
-    pub(crate) tcp_passive: Term,
-    pub(crate) empty_out_q: Term,
-    pub(crate) sendfile: Term,
+    pub(super) tcp: Term,
+    pub(super) tcp_closed: Term,
+    pub(super) tcp_error: Term,
+    pub(super) tcp_passive: Term,
+    pub(super) empty_out_q: Term,
+    pub(super) sendfile: Term,
 }
 
 /// The inet driver's atoms ([`InetAtoms`]), written by `inet_init`.
@@ -85,7 +98,7 @@ pub(crate) static INET_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
 };
 
 // Port of erts/emulator/drivers/common/inet_drv.c:4597-4689 (inet_init), OTP-29.1.1.
-pub(super) fn inet_init() -> i32 {
+fn inet_init() -> i32 {
     let n = raw::sysconf_iov_max();
     IOV_MAX.init(if n > 0 { n as usize } else { 16 });
     let mut key = -1;

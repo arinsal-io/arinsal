@@ -1,9 +1,11 @@
 //! The numeric codes of the inet driver protocol: `INET_REQ_*`, `INET_OPT_*`, address
-//! families, descriptor states, flag bits and the other constants of `inet_int.hrl` and `inet_drv.c`.
+//! families, descriptor states, flag bits and the other constants of `inet_int.hrl` and
+//! `inet_drv.c`.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (INET_REQ_*, INET_OPT_*, INET_STATE_*), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (INET_REQ_*, INET_OPT_*, INET_STATE_*),
+//! OTP-29.1.1.
 
-use super::*;
+use arinsal_term::Term;
 
 // Port of inet_drv.c ERTS_INET_DRV_CONTROL_MAGIC_NUMBER, OTP-29.1.1.
 // g_inet_udp
@@ -177,7 +179,7 @@ pub(super) const MAX_OPT_BUFFER: usize = 64 * 1024;
 
 // Port of erts/emulator/drivers/common/inet_drv.c:792-800 (INET_F_*) and :1026-1044
 // (INET_STATE_*, IS_OPEN, IS_CONNECTED, IS_CONNECTING, IS_BUSY), OTP-29.1.1.
-pub(crate) const INET_F_OPEN: u32 = 0x0001;
+pub(super) const INET_F_OPEN: u32 = 0x0001;
 pub(crate) const INET_F_ACTIVE: u32 = 0x0004;
 const INET_F_LISTEN: u32 = 0x0008;
 pub(super) const INET_F_CON: u32 = 0x0010;
@@ -186,9 +188,9 @@ pub(super) const INET_F_BUSY: u32 = 0x0080;
 /// Multiple clients for one descriptor, i.e. multi-accept.
 pub(super) const INET_F_MULTI_CLIENT: u32 = 0x0100;
 
-pub(crate) const INET_STATE_CLOSED: u32 = 0;
-pub(crate) const INET_STATE_OPEN: u32 = INET_F_OPEN;
-pub(crate) const INET_STATE_CONNECTED: u32 = INET_STATE_OPEN | INET_F_ACTIVE;
+pub(super) const INET_STATE_CLOSED: u32 = 0;
+pub(super) const INET_STATE_OPEN: u32 = INET_F_OPEN;
+pub(super) const INET_STATE_CONNECTED: u32 = INET_STATE_OPEN | INET_F_ACTIVE;
 pub(super) const INET_STATE_LISTENING: u32 = INET_STATE_OPEN | INET_F_LISTEN;
 pub(super) const INET_STATE_CONNECTING: u32 = INET_STATE_OPEN | INET_F_CON;
 pub(super) const INET_STATE_ACCEPTING: u32 = INET_STATE_LISTENING | INET_F_ACC;
@@ -196,7 +198,7 @@ pub(super) const INET_STATE_MULTI_ACCEPTING: u32 = INET_STATE_ACCEPTING | INET_F
 
 /// `desc->mode`.
 // Port of erts/emulator/drivers/common/inet_drv.c:778-779 (INET_MODE_*), OTP-29.1.1.
-pub(crate) const INET_MODE_LIST: i32 = 0;
+pub(super) const INET_MODE_LIST: i32 = 0;
 pub(crate) const INET_MODE_BINARY: i32 = 1;
 /// `desc->active`.
 // Port of erts/emulator/drivers/common/inet_drv.c:786-789 (INET_PASSIVE ..), OTP-29.1.1.
@@ -204,26 +206,26 @@ pub(crate) const INET_PASSIVE: i32 = 0;
 pub(crate) const INET_ONCE: i32 = 2;
 pub(crate) const INET_MULTI: i32 = 3;
 /// `desc->deliver`.
-pub(crate) const INET_DELIVER_TERM: i32 = 1;
+pub(super) const INET_DELIVER_TERM: i32 = 1;
 /// `desc->recv_cmsgflags`.
 // Port of erts/emulator/drivers/common/inet_drv.c:1008-1010 (INET_CMSG_*), OTP-29.1.1.
-pub(crate) const INET_CMSG_RECVTOS: i32 = 1 << 0;
-pub(crate) const INET_CMSG_RECVTCLASS: i32 = 1 << 1;
-pub(crate) const INET_CMSG_RECVTTL: i32 = 1 << 2;
+pub(super) const INET_CMSG_RECVTOS: i32 = 1 << 0;
+pub(super) const INET_CMSG_RECVTCLASS: i32 = 1 << 1;
+pub(super) const INET_CMSG_RECVTTL: i32 = 1 << 2;
 /// `desc->flags`.
 // Port of erts/emulator/drivers/common/inet_drv.c:1013 (INET_FLG_BUFFER_SET), OTP-29.1.1.
-pub(crate) const INET_FLG_BUFFER_SET: i32 = 1 << 0;
+pub(super) const INET_FLG_BUFFER_SET: i32 = 1 << 0;
 // Port of erts/emulator/drivers/common/inet_drv.c:1014-1019 (INET_FLG_IS_IGNORED*) and
 // :1078-1082 (INET_IGNORE_*), OTP-29.1.1.
 /// The fd is ignored by the inet driver (`INET_REQ_IGNOREFD`): another user selects on it.
-pub(crate) const INET_FLG_IS_IGNORED: i32 = 1 << 1;
-pub(crate) const INET_FLG_IS_IGNORED_RD: i32 = 1 << 2;
-pub(crate) const INET_FLG_IS_IGNORED_WR: i32 = 1 << 3;
-pub(crate) const INET_FLG_IS_IGNORED_PASS: i32 = 1 << 4;
-pub(crate) const INET_IGNORE_READ: i32 = INET_FLG_IS_IGNORED | INET_FLG_IS_IGNORED_RD;
-pub(crate) const INET_IGNORE_WRITE: i32 = INET_FLG_IS_IGNORED | INET_FLG_IS_IGNORED_WR;
-pub(crate) const INET_IGNORE_PASSIVE: i32 = INET_FLG_IS_IGNORED | INET_FLG_IS_IGNORED_PASS;
+pub(super) const INET_FLG_IS_IGNORED: i32 = 1 << 1;
+pub(super) const INET_FLG_IS_IGNORED_RD: i32 = 1 << 2;
+pub(super) const INET_FLG_IS_IGNORED_WR: i32 = 1 << 3;
+pub(super) const INET_FLG_IS_IGNORED_PASS: i32 = 1 << 4;
+pub(super) const INET_IGNORE_READ: i32 = INET_FLG_IS_IGNORED | INET_FLG_IS_IGNORED_RD;
+pub(super) const INET_IGNORE_WRITE: i32 = INET_FLG_IS_IGNORED | INET_FLG_IS_IGNORED_WR;
+pub(super) const INET_IGNORE_PASSIVE: i32 = INET_FLG_IS_IGNORED | INET_FLG_IS_IGNORED_PASS;
 
 /// `INET_BUFFER_TCP_DEFAULT` / `INET_BUFFER_UDP_DEFAULT` and `INET_BUFFER_MIN`.
-pub(crate) const INET_BUFFER_DEFAULT: i32 = 9216;
-pub(crate) const INET_BUFFER_MIN: i32 = 1;
+pub(super) const INET_BUFFER_DEFAULT: i32 = 9216;
+pub(super) const INET_BUFFER_MIN: i32 = 1;

@@ -1,8 +1,16 @@
 //! The `INET_REQ_SUBSCRIBE` list: subscribers of the output queue's empty events.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (save_subscriber, send_to_subscribers), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (save_subscriber, send_to_subscribers),
+//! OTP-29.1.1.
 
-use super::*;
+use super::descriptor::TcpDescriptor;
+use super::driver::am;
+use super::spec::{Spec, erl_drv_send_term};
+use crate::Pid;
+use crate::drv::Port;
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::Term;
+use std::ptr;
 
 /// A subscriber list starts in `inet_descriptor`; only later subscribers need a node.
 // Port of erts/emulator/drivers/common/inet_drv.c (subs_list), OTP-29.1.1.

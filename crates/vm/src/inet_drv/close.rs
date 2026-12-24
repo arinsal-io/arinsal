@@ -1,9 +1,26 @@
 //! Closing a descriptor: `tcp_inet_stop`, the socket's select registration, the fd close and the
 //! closed messages.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_stop, tcp_desc_close, erl_inet_close, sock_select), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_stop, tcp_desc_close, erl_inet_close,
+//! sock_select), OTP-29.1.1.
 
-use super::*;
+use super::async_ops::{
+    async_error_am, async_error_am_all, demonitor_op, deq_multi_op, send_async_error,
+};
+use super::buffer::tcp_clear_input;
+use super::codes::{
+    INET_F_OPEN, INET_STATE_ACCEPTING, INET_STATE_CLOSED, INET_STATE_CONNECTED,
+    INET_STATE_CONNECTING, INET_STATE_LISTENING, INET_STATE_MULTI_ACCEPTING, TCP_ADDF_CLOSE_SENT,
+    TCP_ADDF_LINGER_ZERO, TCP_ADDF_SENDFILE,
+};
+use super::descriptor::{InetDescriptor, SockFd, TcpDescriptor, inet_ignored};
+use super::driver::am;
+use super::raw;
+use super::spec::{Spec, erl_drv_output_term};
+use super::subscribe::{free_subscribers, send_empty_out_q_msgs};
+use super::timers::clean_multi_timers;
+use crate::drv::Port;
+use std::os::fd::{AsRawFd, RawFd};
 
 /// The port terminates: waiting operations fail with `closed`, input is dropped, a sendfile's
 /// dup'ed descriptor closes and the socket closes. The output queue is already empty or
@@ -147,7 +164,7 @@ pub(crate) fn sock_select(port: Port, desc: &mut InetDescriptor, flags: i32, on:
 /// or for an ignored fd (no longer selected by this driver) `inet_stop_select` at once, and
 /// mark the descriptor disconnected.
 // Port of erts/emulator/drivers/common/inet_drv.c:5053 (desc_close), OTP-29.1.1.
-pub(crate) fn desc_close(port: Port, desc: &mut InetDescriptor) {
+pub(super) fn desc_close(port: Port, desc: &mut InetDescriptor) {
     if desc.s.as_raw_fd() != -1 {
         // We should close the fd here, but the other driver might still be selecting on it.
         if !inet_ignored(desc) {

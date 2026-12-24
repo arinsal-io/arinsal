@@ -1,9 +1,30 @@
 //! The descriptors: `inet_descriptor` shared with `udp_inet`, `tcp_descriptor`, the queued async
 //! operations, the socket fd, the state predicates, the byte counters and the layout tests.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (inet_descriptor, tcp_descriptor, prep_tcp_inet_start), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (inet_descriptor, tcp_descriptor,
+//! prep_tcp_inet_start), OTP-29.1.1.
 
-use super::*;
+use super::async_ops::CallerRef;
+use super::codes::{
+    AM_UNDEFINED, INET_BUFFER_DEFAULT, INET_DELIVER_TERM, INET_F_BUSY, INET_F_CON, INET_F_OPEN,
+    INET_FLG_IS_IGNORED, INET_HIGH_WATERMARK, INET_IGNORE_PASSIVE, INET_IGNORE_READ,
+    INET_IGNORE_WRITE, INET_INFINITY, INET_LOW_WATERMARK, INET_MODE_LIST, INET_PASSIVE,
+    INET_STATE_CLOSED, INET_STATE_CONNECTED,
+};
+use super::inet_ctl::InetAddress;
+use super::raw::{self, DrvBinary, InetAsyncTmo, write_control};
+use super::reply::INET_REP_OK;
+use super::sendfile::Sendfile;
+use super::subscribe::SubsList;
+use super::timers::MultiTimerData;
+use crate::Pid;
+use crate::drv::{DrvData, DrvPortPtr, ErlDrvMonitor, Port};
+use arinsal_packet::PacketState;
+use arinsal_term::Term;
+use std::ffi::c_char;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use std::ptr;
 
 pub(crate) fn is_open(desc: &InetDescriptor) -> bool {
     desc.state & INET_F_OPEN == INET_F_OPEN
@@ -111,7 +132,7 @@ pub(crate) struct SockFd {
 impl SockFd {
     /// `desc->s = s`: the descriptor takes the socket over; from here only
     /// `inet_stop_select` closes it.
-    pub(crate) fn new(fd: OwnedFd) -> Self {
+    pub(super) fn new(fd: OwnedFd) -> Self {
         Self {
             fd: fd.into_raw_fd(),
         }
@@ -131,12 +152,12 @@ impl AsFd for SockFd {
 }
 
 /// `INET_IGNORED(desc)`.
-pub(crate) fn inet_ignored(desc: &InetDescriptor) -> bool {
+pub(super) fn inet_ignored(desc: &InetDescriptor) -> bool {
     desc.flags & INET_FLG_IS_IGNORED != 0
 }
 
 /// `INET_IGNORE_CLEAR(desc)`.
-pub(crate) fn inet_ignore_clear(desc: &InetDescriptor) -> i32 {
+pub(super) fn inet_ignore_clear(desc: &InetDescriptor) -> i32 {
     desc.flags & !(INET_IGNORE_READ | INET_IGNORE_WRITE | INET_IGNORE_PASSIVE)
 }
 
@@ -150,18 +171,18 @@ pub(crate) struct InetDescriptor {
     /// Unix uses the socket itself as the poll event.
     pub(super) event: libc::c_long,
     /// `event_mask`: the events `sock_select` turned on.
-    pub(crate) event_mask: libc::c_long,
+    pub(super) event_mask: libc::c_long,
     /// Driver port and its term representation from `driver_mk_port`.
     pub(super) port: DrvPortPtr,
     pub(crate) dport: Term,
     /// `state`: `INET_STATE_*` with `INET_F_BUSY` on top.
     pub(crate) state: u32,
     /// `prebound`: opened by `inet_ctl_fdopen`; the port never closes the socket.
-    pub(crate) prebound: i32,
+    pub(super) prebound: i32,
     /// `mode`: `INET_MODE_LIST` / `INET_MODE_BINARY`.
     pub(crate) mode: i32,
     /// `exitf`: exit the port when an active socket closes.
-    pub(crate) exitf: i32,
+    pub(super) exitf: i32,
     /// `deliver`: `INET_DELIVER_TERM` / `INET_DELIVER_PORT`.
     pub(crate) deliver: i32,
     /// Sender and tag of a reply waiting on the busy port.
@@ -178,60 +199,60 @@ pub(crate) struct InetDescriptor {
     /// `active_count`: the counter of `{active, N}`.
     pub(crate) active_count: i16,
     /// `stype`: `SOCK_STREAM` / `SOCK_DGRAM`, -1 before open.
-    pub(crate) stype: i32,
+    pub(super) stype: i32,
     /// `sprotocol`: `IPPROTO_TCP` / `IPPROTO_UDP`, the driver's protocol from `inet_start`;
     /// written only there, it tags the enclosing driver descriptor (`InetDescPtr` casts).
     pub(super) sprotocol: i32,
     /// `sfamily`: the address family, -1 before open.
     pub(crate) sfamily: i32,
     /// `htype`: the packet type (`enum PacketParseType`).
-    pub(crate) htype: i32,
+    pub(super) htype: i32,
     /// `psize`: the maximum packet size, 0 for no check.
-    pub(crate) psize: u32,
+    pub(super) psize: u32,
     /// `remote`: the remote address of a connected socket.
     pub(crate) remote: InetAddress,
     /// `peer_addr` / `name_addr`: the fake peer and local addresses of
     /// `INET_REQ_SETPEER` / `INET_REQ_SETNAME`.
-    pub(crate) peer_addr: InetAddress,
-    pub(crate) name_addr: InetAddress,
+    pub(super) peer_addr: InetAddress,
+    pub(super) name_addr: InetAddress,
     /// Points to the corresponding inline address while the override is in use.
     pub(super) peer_ptr: *const InetAddress,
     pub(super) name_ptr: *const InetAddress,
     /// `peer_addr_len` / `name_addr_len`: the fake addresses' sizes.
-    pub(crate) peer_addr_len: u32,
-    pub(crate) name_addr_len: u32,
+    pub(super) peer_addr_len: u32,
+    pub(super) name_addr_len: u32,
     /// `bufsz`: the minimum buffer constraint.
     pub(crate) bufsz: i32,
     /// `hsz`: the list header size.
     pub(crate) hsz: u32,
     /// Statistics: `recv_oct` .. `send_avg`.
-    pub(crate) recv_oct: u64,
-    pub(crate) recv_cnt: u64,
-    pub(crate) recv_max: u64,
-    pub(crate) recv_avg: f64,
-    pub(crate) recv_dvi: f64,
-    pub(crate) send_oct: u64,
+    pub(super) recv_oct: u64,
+    pub(super) recv_cnt: u64,
+    pub(super) recv_max: u64,
+    pub(super) recv_avg: f64,
+    pub(super) recv_dvi: f64,
+    pub(super) send_oct: u64,
     /// `delimiter`: the line delimiter of `{packet, line}`.
-    pub(crate) delimiter: u8,
-    pub(crate) send_cnt: u64,
-    pub(crate) send_max: u64,
-    pub(crate) send_avg: f64,
+    pub(super) delimiter: u8,
+    pub(super) send_cnt: u64,
+    pub(super) send_max: u64,
+    pub(super) send_avg: f64,
     /// Inline head of the `empty_out_q` subscriber list.
     pub(super) empty_out_q_subs: SubsList,
     /// `flags`: `INET_FLG_*`.
-    pub(crate) flags: i32,
+    pub(super) flags: i32,
     /// `netns` (`HAVE_SETNS`): the path stored by `INET_LOPT_NETNS`.
     #[cfg(target_os = "linux")]
     pub(super) netns: *mut std::ffi::c_char,
     /// `recv_cmsgflags`: `INET_CMSG_*`, the ancillary data to expect.
     pub(crate) recv_cmsgflags: i32,
     /// `debug`.
-    pub(crate) debug: i32,
+    pub(super) debug: i32,
 }
 
 impl InetDescriptor {
     /// `desc->sprotocol`.
-    pub(crate) fn sprotocol(&self) -> i32 {
+    pub(super) fn sprotocol(&self) -> i32 {
         self.sprotocol
     }
 

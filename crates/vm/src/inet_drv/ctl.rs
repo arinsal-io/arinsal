@@ -1,9 +1,31 @@
 //! `tcp_inet_ctl`: the control requests of `tcp_inet` that open the socket or answer from the
 //! descriptor, and the service-name lookups.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_ctl, inet_ctl_open, inet_ctl_fdopen), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_ctl, inet_ctl_open, inet_ctl_fdopen),
+//! OTP-29.1.1.
 
-use super::*;
+use super::close::{tcp_close_check, tcp_desc_close};
+#[cfg(target_os = "linux")]
+use super::codes::INET_PROTO_MPTCP;
+use super::codes::{
+    AF_INET_CODE, AF_INET6_CODE, AF_LOCAL_CODE, INET_PROTO_DEFAULT, INET_PROTO_TCP,
+    INET_STATE_CLOSED, INET_STATE_CONNECTED, INET_STATE_OPEN, INET_TYPE_DGRAM, INET_TYPE_STREAM,
+    REQ_ACCEPT, REQ_CLOSE, REQ_CONNECT, REQ_FDOPEN, REQ_LISTEN, REQ_OPEN, TCP_REQ_RECV,
+    TCP_REQ_SENDFILE, TCP_REQ_SHUTDOWN, TCP_REQ_UNRECV,
+};
+use super::connect::{accept_socket, connect_socket, listen_socket};
+use super::descriptor::{InetDescriptor, SockFd, TcpDescriptor, is_open};
+use super::inet_ctl::inet_ctl;
+use super::raw::{self, InetDescPtr, set_nonblock};
+use super::recv::{recv_req, unrecv_req};
+use super::reply::{INET_REP_OK, ctl_error, ctl_reply, ctl_reply_ok, ctl_xerror};
+use super::send::shutdown_sock;
+use super::sendfile::sendfile_req;
+use super::socket::{last_errno, open_inet_socket};
+use crate::Pid;
+use crate::drv::Port;
+use std::ffi::c_char;
+use std::os::fd::{AsRawFd, RawFd};
 
 // Port of erts/emulator/drivers/common/inet_drv.c:11956 (tcp_inet_ctl), OTP-29.1.1.
 pub(super) fn tcp_inet_ctl(

@@ -4,7 +4,53 @@
 //! Port of erts/emulator/drivers/common/inet_drv.c (inet_ctl, inet_set_opts, inet_fill_opts),
 //! OTP-29.1.1.
 
-use super::*;
+use super::close::{FD_CLOSE, FD_READ, FD_WRITE, desc_close_read, sock_select, tcp_closed_message};
+#[cfg(have_so_bindtodevice)]
+use super::codes::OPT_BIND_TO_DEVICE;
+use super::codes::{
+    AF_ANY, AF_INET_CODE, AF_INET6_CODE, AF_LOCAL_CODE, AF_LOOPBACK, INET_BUFFER_MIN,
+    INET_CMSG_RECVTCLASS, INET_CMSG_RECVTOS, INET_CMSG_RECVTTL, INET_F_ACTIVE, INET_FLG_BUFFER_SET,
+    INET_IFF_BROADCAST, INET_IFF_DOWN, INET_IFF_NBROADCAST, INET_IFF_NPOINTTOPOINT,
+    INET_IFF_POINTTOPOINT, INET_IFF_UP, INET_IFOPT_ADDR, INET_IFOPT_BROADADDR, INET_IFOPT_DSTADDR,
+    INET_IFOPT_FLAGS, INET_IFOPT_HWADDR, INET_IFOPT_MTU, INET_IFOPT_NETMASK, INET_IGNORE_PASSIVE,
+    INET_IGNORE_READ, INET_IGNORE_WRITE, INET_MULTI, INET_ONCE, INET_PASSIVE, INET_STATE_CLOSED,
+    INET_STATE_OPEN, MAX_OPT_BUFFER, OPT_ACTIVE, OPT_ADD_MEMBERSHIP, OPT_BROADCAST, OPT_BUFFER,
+    OPT_DEBUG, OPT_DELAY_SEND, OPT_DELIVER, OPT_DONTROUTE, OPT_DROP_MEMBERSHIP,
+    OPT_EXCLUSIVEADDRUSE, OPT_EXIT, OPT_HEADER, OPT_HIGH, OPT_KEEPALIVE, OPT_LINE, OPT_LINGER,
+    OPT_LOW, OPT_MODE, OPT_MSGQ_HIGH, OPT_MSGQ_LOW, OPT_MULTICAST_IF, OPT_MULTICAST_LOOP,
+    OPT_MULTICAST_TTL, OPT_NODELAY, OPT_NON_BLOCK_SEND, OPT_NOPUSH, OPT_OOBINLINE, OPT_PACKET,
+    OPT_PACKET_SIZE, OPT_PKTOPTIONS, OPT_PRIORITY, OPT_RAW, OPT_RCVBUF, OPT_READ_AHEAD,
+    OPT_READ_PACKETS, OPT_RECVTCLASS, OPT_RECVTOS, OPT_RECVTTL, OPT_REUSEADDR, OPT_REUSEPORT,
+    OPT_REUSEPORT_LB, OPT_SEND_TIMEOUT, OPT_SEND_TIMEOUT_CLOSE, OPT_SHOW_ECONNRESET, OPT_SNDBUF,
+    OPT_TCLASS, OPT_TOS, OPT_TTL, OPT_V6ONLY, REQ_BIND, REQ_GETFD, REQ_GETIFADDRS, REQ_GETIFLIST,
+    REQ_GETOPTS, REQ_GETSERVBYNAME, REQ_GETSERVBYPORT, REQ_GETSTAT, REQ_GETSTATUS, REQ_GETTYPE,
+    REQ_IFGET, REQ_NAME, REQ_PEER, REQ_SETOPTS, REQ_SUBSCRIBE, TCP_ADDF_DELAY_SEND,
+    TCP_ADDF_DELAYED_ECONNRESET, TCP_ADDF_LINGER_ZERO, TCP_ADDF_NO_READ_AHEAD,
+    TCP_ADDF_SHOW_ECONNRESET,
+};
+#[cfg(target_os = "linux")]
+use super::codes::{OPT_KEEPCNT, OPT_KEEPIDLE, OPT_KEEPINTVL, OPT_NETNS, OPT_USER_TIMEOUT};
+use super::ctl::{get_int32, inet_getfd, inet_gettype, servbyname_req, servbyport_req};
+use super::deliver::{packet_passive_message, tcp_deliver, tcp_error_message};
+use super::descriptor::{
+    InetDescriptor, inet_fill_stat, inet_ignore_clear, inet_ignored, is_connected, is_open,
+};
+use super::ifaces::{ifget_flags, inet_ctl_getiflist};
+use super::raw::{self, InetDescPtr, write_control};
+use super::recv::tcp_recv;
+use super::reply::{INET_REP_OK, ctl_error, ctl_reply, ctl_reply_ok, ctl_xerror};
+#[cfg(have_so_bindtodevice)]
+use super::socket::SO_BINDTODEVICE;
+use super::socket::{inet_setopt, inet_setopt_int, last_errno, sock_getopt_int};
+use super::subscribe::save_subscriber;
+use crate::Pid;
+use crate::drv::Port;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem};
+use std::ffi::c_char;
+#[cfg(target_os = "linux")]
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, RawFd};
+use std::ptr;
 
 // Port of erts/emulator/drivers/common/inet_drv.c:803-834 (INET_REQ_*), OTP-29.1.1.
 const REQ_GETHOSTNAME: i64 = 12;

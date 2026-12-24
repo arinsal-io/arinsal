@@ -1,9 +1,35 @@
 //! Listen, connect and accept on a `tcp_inet` socket, the ownership copy of an accepted socket
 //! and the pending-connect poll.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_ctl listen/connect/accept, tcp_inet_copy, tcp_inet_process_exit), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_ctl listen/connect/accept,
+//! tcp_inet_copy, tcp_inet_process_exit), OTP-29.1.1.
 
-use super::*;
+use super::async_ops::{
+    async_error, async_ok, async_ok_port, deq_async, enq_async, enq_async_w_tmo, enq_multi_op,
+    enq_old_multi_op, remove_multi_op,
+};
+use super::close::{FD_ACCEPT, FD_CLOSE, FD_CONNECT, FD_READ, sock_select};
+use super::codes::{
+    INET_MULTI, INET_ONCE, INET_PASSIVE, INET_STATE_ACCEPTING, INET_STATE_CLOSED,
+    INET_STATE_CONNECTED, INET_STATE_CONNECTING, INET_STATE_LISTENING, INET_STATE_MULTI_ACCEPTING,
+    INET_STATE_OPEN, INFINITY, REQ_ACCEPT, REQ_CONNECT, TCP_ADDF_LINGER_ZERO,
+    TCP_ADDF_NO_READ_AHEAD, TCP_ADDF_SHOW_ECONNRESET,
+};
+use super::deliver::packet_passive_message;
+use super::descriptor::{
+    SockFd, TcpDescriptor, is_connected, is_connecting, is_open, prep_tcp_inet_start,
+};
+use super::driver::sock_of;
+use super::inet_ctl::{InetAddress, inet_set_faddress};
+use super::raw::{self, InetAsyncTmo, set_nonblock};
+use super::reply::{INET_REP_OK, ctl_error, ctl_reply, ctl_reply_ok, ctl_xerror};
+use super::socket::{INET_ERRNO_SYSTEM_LIMIT, last_errno};
+use super::timers::{add_multi_timer, remove_multi_timer, tcp_inet_multi_timeout};
+use crate::Pid;
+use crate::drv::{DrvData, ErlDrvMonitor, Port};
+use std::ffi::c_char;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::ptr;
 
 pub(super) fn listen_socket(
     inner: &mut TcpDescriptor,

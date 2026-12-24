@@ -1,9 +1,39 @@
 //! Sending on a `tcp_inet` socket: `tcp_inet_command`, `tcp_send`, the busy and delayed-send
 //! handling, the output callback and the shutdown requests.
 //!
-//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_command, tcp_send, tcp_sendv, tcp_inet_output, tcp_shutdown_error), OTP-29.1.1.
+//! Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_command, tcp_send, tcp_sendv,
+//! tcp_inet_output, tcp_shutdown_error), OTP-29.1.1.
 
-use super::*;
+use super::async_ops::{CallerRef, init_caller, init_caller_iov};
+use super::close::{
+    FD_CLOSE, FD_CONNECT, FD_WRITE, sock_select, tcp_close_check, tcp_closed_message,
+    tcp_desc_close,
+};
+use super::codes::{
+    INET_F_BUSY, INET_IGNORE_WRITE, INET_PASSIVE, INET_STATE_CONNECTING, INFINITY,
+    TCP_ADDF_DELAY_SEND, TCP_ADDF_DELAYED_CLOSE_RECV, TCP_ADDF_DELAYED_CLOSE_SEND,
+    TCP_ADDF_DELAYED_ECONNRESET, TCP_ADDF_PENDING_SHUT_RDWR, TCP_ADDF_PENDING_SHUT_WR,
+    TCP_ADDF_PENDING_SHUTDOWN, TCP_ADDF_SENDFILE, TCP_ADDF_SHOW_ECONNRESET,
+    TCP_ADDF_SHUTDOWN_WR_DONE,
+};
+use super::connect::poll_connect;
+use super::deliver::tcp_error_message;
+use super::descriptor::{TcpDescriptor, inet_ignored, inet_output_count, is_busy, is_connected};
+use super::driver::sock_of;
+use super::raw::{self, sock_sendv};
+use super::reply::{ctl_error, ctl_reply_ok, inet_reply_error, inet_reply_error_am, inet_reply_ok};
+use super::sendfile::tcp_inet_sendfile;
+use super::socket::last_errno;
+use super::subscribe::send_empty_out_q_msgs;
+use super::timers::{
+    add_multi_timer, cancel_multi_timer, tcp_inet_delay_send, tcp_inet_send_timeout,
+};
+use crate::Pid;
+use crate::drv::{ErlIOVec, Port};
+use arinsal_term::Term;
+use arinsal_thr_progress::InitOnceStatic;
+use std::ffi::c_char;
+use std::os::fd::{AsFd, AsRawFd};
 
 /// The `output` entry: the caller tag prefix, then one packet sent with `tcp_send`.
 /// Normal sockets use `tcp_inet_commandv`; distribution still uses this one.
@@ -154,7 +184,7 @@ fn tcp_check_high(handle: Port, inner: &mut TcpDescriptor, queued: usize) -> i32
 /// (the reply waits in `desc->caller`) or `{error, timeout}` was sent, -1 when the send
 /// failed and `tcp_send_error` ran.
 // Port of erts/emulator/drivers/common/inet_drv.c:13736 (tcp_sendv), OTP-29.1.1.
-pub(super) fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 {
+fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 {
     let len = ev.size;
     let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     inet_output_count(&mut inner.inet, len + h_len);
