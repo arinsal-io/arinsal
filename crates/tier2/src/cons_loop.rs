@@ -259,6 +259,11 @@ fn enter_through_preheader(func: &mut FunctionIr) -> BlockId {
         }
     };
     for blk in &mut func.blocks {
+        for phi in &mut blk.phis {
+            for (_, v) in &mut phi.inputs {
+                rename(v);
+            }
+        }
         for inst in &mut blk.insts {
             inst.op.for_each_use_mut(rename);
         }

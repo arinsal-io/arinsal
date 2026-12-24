@@ -14,7 +14,7 @@
 
 const CONS_SOURCE: &str = r#"
 -module(tier2_cons).
--export([run/0, call/2, fin/2, lc/1, two/2, cat/2, filt/1, row_body/5, map/1,
+-export([run/0, call/2, fin/2, lc/1, two/2, cat/2, filt/1, row_body/5, cells/5, map/1,
          tail/1,
          heap_kill/3, counted/1, traced_mid/1, run_yields/0, yields/2, raising/1]).
 
@@ -56,6 +56,13 @@ row_body(Ca, [Cb | Bs], [Up | Prev], Diag, Left) ->
     Cost = if Ca =:= Cb -> 0; true -> 1 end,
     V = min(min(Up + 1, Left + 1), Diag + Cost),
     [V | row_body(Ca, Bs, Prev, Up, V)].
+
+%% An argument (`Diag`) that one branch hands to the join as it is and the other changes.
+cells(_, [], _, _, _) -> [];
+cells(C, [X | Xs], Diag, [U | Up], Left) ->
+    S = if C =:= X -> Diag; true -> Diag + 1 end,
+    V = min(S, min(U, Left) + 1),
+    [V | cells(C, Xs, U, Up, V)].
 
 %% `lists:map/2` calls the fun on the descent: not a loop, the baseline as before.
 map(L) -> lists:map(fun(X) -> X * 2 end, L).
@@ -141,6 +148,8 @@ run() ->
              {row_body, [$c, "abc", [1, 2 | 3], 0, 1]},
              {row_body, [$c, "ab" ++ [1 bsl 70], [1, 2, 3], 0, 1]},
              {row_body, [$c, "ab", [1, 2], 1 bsl 64, 1]},
+             {cells, [$c, Bs, 0, tl(Prev), 1]}, {cells, [$c, "cccc", 9, [1, 2, 3, 4], 9]},
+             {cells, [$c, "acca", a, [Max, 2.5, b, 1], Max]},
              {map, [Big]}, {map, [[1, a]]},
              {tail, [Big ++ [{local, x} | Big]]}, {tail, [Big ++ [{remote, y}, 1]]},
              {tail, [[{local, x}]]}, {tail, [Big]}, {tail, [[1, 2 | z]]},
@@ -203,14 +212,16 @@ collect(W, Acc) ->
 
 /// The loops `tier2_sync` makes hot; the compiler thread installs a region for each.
 const LOOPS: &str = "[{tier2_cons, F, A} || {F, A} <- [{'-lc/1-lc$^0/1-0-', 1}, {two, 2}, \
-                     {cat, 2}, {filt, 1}, {row_body, 5}, {tail, 1}, {raising, 1}]]";
+                     {cat, 2}, {filt, 1}, {row_body, 5}, {cells, 5}, {tail, 1}, \
+                     {raising, 1}]]";
 
-const INSTALLED: [&str; 7] = [
+const INSTALLED: [&str; 8] = [
     "tier2_cons:-lc/1-lc$^0/1-0-/1",
     "tier2_cons:two/2",
     "tier2_cons:cat/2",
     "tier2_cons:filt/1",
     "tier2_cons:row_body/5",
+    "tier2_cons:cells/5",
     "tier2_cons:tail/1",
     "tier2_cons:raising/1",
 ];

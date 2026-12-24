@@ -2,7 +2,7 @@
 //! functions: which match, which do not and why.
 
 mod common;
-use arinsal_opt_ir::{FunctionIr, IrOp};
+use arinsal_opt_ir::{BlockId, FunctionIr, IrOp, ValueId};
 use arinsal_term::{Term, global_atoms};
 use arinsal_test_child::CommandExt as _;
 use arinsal_tier2::build::ModuleIndex;
@@ -103,7 +103,7 @@ fn compile_erl(module: &str, src: &str) -> Option<Vec<u8>> {
 /// Shapes the compiler emits, besides the stdlib and `lev`.
 const SHAPES: &str = r#"
 -module(cons_shapes).
--export([lc/1, two/2, cat/2, filt/1, zip/2, umap/2, tree/1, ext/1, acc/2, tup/1]).
+-export([lc/1, two/2, cat/2, filt/1, zip/2, umap/2, tree/1, ext/1, acc/2, tup/1, cells/5]).
 lc(L) -> [X * 2 || X <- L].
 two([], _) -> [];
 two(_, []) -> [];
@@ -125,6 +125,11 @@ acc([H | T], A) -> acc(T, [H | A]);
 acc([], A) -> A.
 tup([H | T]) -> [{H} | tup(T)];
 tup([]) -> [].
+cells(_, [], _, _, _) -> [];
+cells(C, [X | Xs], Diag, [U | Up], Left) ->
+    S = if C =:= X -> Diag; true -> Diag + 1 end,
+    V = min(S, min(U, Left) + 1),
+    [V | cells(C, Xs, U, Up, V)].
 "#;
 
 fn detect(ir: &FunctionIr) -> Result<ConsLoop, NotConsLoop> {
@@ -140,6 +145,34 @@ fn detect(ir: &FunctionIr) -> Result<ConsLoop, NotConsLoop> {
     found
 }
 
+/// Inside a loop an argument is the phi of the loop head: what still reads the argument itself
+/// reads the value of the first element in every element.
+fn assert_only_head_reads_arguments(looped: &FunctionIr, head: BlockId) {
+    let check = |v: ValueId, place: &str| {
+        assert!(
+            looped.params.iter().all(|&(_, p)| p != v),
+            "{place} reads argument v{}\n{}",
+            v.0,
+            looped.dump(atom_name)
+        );
+    };
+    for blk in &looped.blocks {
+        if blk.id != head {
+            for phi in &blk.phis {
+                phi.inputs.iter().for_each(|&(_, v)| check(v, "a phi"));
+            }
+        }
+        for inst in &blk.insts {
+            inst.op.for_each_use(|v| check(v, "an instruction"));
+        }
+        blk.term.for_each_use(|v| check(v, "a terminator"));
+        blk.facts.iter().for_each(|&(v, _)| check(v, "a fact"));
+    }
+    for point in looped.reexecs.iter().filter(|r| r.block != looped.entry) {
+        point.regs.iter().for_each(|&(_, v)| check(v, "an exit"));
+    }
+}
+
 /// The loop form verifies: one back edge more into the self loop head, no call, and the
 /// frames named.
 fn into_loop(ir: &FunctionIr, found: &ConsLoop) -> FunctionIr {
@@ -153,6 +186,9 @@ fn into_loop(ir: &FunctionIr, found: &ConsLoop) -> FunctionIr {
         )
     });
     let head = looped.self_loop_head.expect("loop head");
+    if ir.self_loop_head.is_none() {
+        assert_only_head_reads_arguments(&looped, head);
+    }
     assert!(looped.block(head).phis.len() >= usize::from(looped.arity));
     let count = |f: &FunctionIr, pred: fn(&IrOp) -> bool| {
         f.blocks
@@ -191,6 +227,9 @@ fn compiler_shapes() {
     );
     let ir = build_named(&bytes, "two", 2);
     assert_eq!(ir.reexec(two.cont).regs.len(), 2);
+    // One branch hands an argument to the join as it is.
+    let cells = build_named(&bytes, "cells", 5);
+    into_loop(&cells, &detect(&cells).expect("cells/5"));
 
     // The continuation builds a tuple after the call too.
     assert_eq!(
