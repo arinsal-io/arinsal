@@ -76,6 +76,10 @@ impl RecordRef<'_> {
     pub fn value(&self, index: usize) -> Option<Term> {
         self.words.get(2 + index).copied().map(Term)
     }
+    /// All field values in sorted storage order.
+    pub(crate) fn values(&self) -> &[u64] {
+        &self.words[2..]
+    }
     /// Original declaration offset of a field in sorted storage order.
     pub fn original_index(&self, index: usize) -> Option<usize> {
         let index = i64::try_from(index).ok()?;

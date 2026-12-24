@@ -1,9 +1,9 @@
 //! OTP's unsalted 64-bit HAMT hash. External node and export pointers are VM-local.
 //! Port of erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-use crate::raw::estack::ErtsEStack;
-use crate::raw::{self, BinRef, Cons, HashMapNode, MapRef, Tuple};
+use crate::raw::estack::{DEF_ESTACK_SIZE, ErtsEStack};
+use crate::raw::{self, BinRef, Cons, HashMapNode, MapRef};
 use crate::{
-    ARITY, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Header, MAP,
+    ARITY, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, FunRef, HEAP_BITS, Header, MAP,
     MAP_HEADER_TAG_FLATMAP_HEAD, MAP_HEADER_TAG_HAMT_HEAD_ARRAY, NEG_BIG, POS_BIG, RECORD, REF,
     SUB_BITS, Term,
 };
@@ -25,15 +25,42 @@ fn mix64(mut h: u64) -> u64 {
     h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     h ^ (h >> 33)
 }
-// Port of IHASH_CAR_MARKER / IHASH_CDR_MARKER in
-// erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1. These tagged header words are not terms.
-const IHASH_CAR_MARKER: u64 = (1 << 6) | 0x10;
-const IHASH_CDR_MARKER: u64 = (2 << 6) | 0x10;
+/// Waits above a tail that is not a list. The word is a header, which no term is.
+// Port of erts/emulator/beam/erl_term_hashing.c (IHASH_CDR_MARKER), OTP-29.1.1.
+const CDR_MARKER: u64 = 2 << 6 | REF;
+
+/// What a part of the hash stands for, so that terms of different types with the same words differ.
+// Port of erts/emulator/beam/erl_term_hashing.c (IHASH_TYPE_IMMEDIATE and following), OTP-29.1.1.
+#[derive(Clone, Copy)]
+enum Kind {
+    Immediate = 1,
+    ArrayElement,
+    Car,
+    Cdr,
+    String,
+    Tuple,
+    Record,
+    Flatmap,
+    HashmapHeadArray,
+    HashmapHeadBitmap,
+    HashmapNode,
+    Binary,
+    LocalFun,
+    ExternalFun,
+    NegBignum,
+    PosBignum,
+    LocalRef,
+    ExternalRef,
+    ExternalPid,
+    ExternalPort,
+    Float,
+}
+
 /// OTP `erts_internal_hash` for terms on this VM's heap.
 /// Port of `erts/emulator/beam/erl_term_hashing.c:2301` (`erts_internal_hash`), OTP-29.1.1.
 #[inline(always)]
 pub fn internal_hash(term: Term) -> u64 {
-    if term.bits() & 3 == 3 {
+    if term.is_immed() {
         mix64(term.bits())
     } else {
         make_internal_hash(term, 0)
@@ -49,7 +76,7 @@ pub fn immediate_internal_hash(word: u64) -> u64 {
 /// OTP internal hash with an explicit salt. OTP's ordinary internal hash uses zero.
 // Port of erts/emulator/beam/erl_term_hashing.c:2292 (erts_internal_salted_hash), OTP-29.1.1.
 pub fn internal_salted_hash(term: Term, salt: u64) -> u64 {
-    if term.bits() & 3 == 3 {
+    if term.is_immed() {
         mix64(term.bits().wrapping_add(salt))
     } else {
         make_internal_hash(term, salt)
@@ -101,6 +128,18 @@ impl State {
         self.ticks += 1;
     }
 
+    /// Mixes in the kind of what follows.
+    #[inline(always)]
+    fn kind(&mut self, kind: Kind) {
+        self.alpha(kind as u64);
+    }
+
+    /// `IHASH_MIX_ALPHA_2F32` of a kind and a 32-bit value.
+    #[inline(always)]
+    fn kind_with(&mut self, kind: Kind, value: u64) {
+        self.alpha(kind as u64 | value << 32);
+    }
+
     /// `IHASH_FINAL_MIX`.
     #[inline(always)]
     fn finish(self) -> u64 {
@@ -118,7 +157,7 @@ impl State {
     /// `IHASH_PUSH_TERM` of an immediate, and an immediate at the head of the loop.
     #[inline(always)]
     fn immediate(&mut self, term: Term) {
-        self.alpha(1);
+        self.kind(Kind::Immediate);
         self.beta(term.bits());
     }
 
@@ -126,7 +165,7 @@ impl State {
     #[inline(always)]
     fn external_ref(&mut self, term: Term) {
         let (node, ids, len) = raw::external_ref_from_header(term);
-        self.alpha(18 | ((len as u64) << 32));
+        self.kind_with(Kind::ExternalRef, len as u64);
         for pair in ids[..len].chunks(2) {
             self.beta(u64::from(pair[0]) | (u64::from(pair.get(1).copied().unwrap_or(0)) << 32));
         }
@@ -136,10 +175,10 @@ impl State {
     /// The external pid and external port branches of `make_internal_hash`.
     #[inline(always)]
     fn external_pid_port(&mut self, term: Term, header: Header) {
-        self.alpha(if header.thing_subtag() == EXTERNAL_PID {
-            19
+        self.kind(if header.thing_subtag() == EXTERNAL_PID {
+            Kind::ExternalPid
         } else {
-            20
+            Kind::ExternalPort
         });
         self.beta(raw::boxed_word(term, 1));
         self.alpha(raw::external_thing_data(term));
@@ -150,7 +189,12 @@ impl State {
     fn big(&mut self, term: Term, header: Header) {
         let big = raw::bignum_from_header(term, header);
         let digits = big.digits();
-        self.alpha((if big.is_negative() { 15 } else { 16 }) | ((digits.len() as u64) << 32));
+        let kind = if big.is_negative() {
+            Kind::NegBignum
+        } else {
+            Kind::PosBignum
+        };
+        self.kind_with(kind, digits.len() as u64);
         let chunks = digits.as_chunks::<2>();
         for &[low, high] in chunks.0 {
             self.alpha(low);
@@ -165,7 +209,7 @@ impl State {
     #[inline(always)]
     fn reference(&mut self, term: Term, header: u64) {
         let [first, second, third] = term.internal_ref_numbers_from_header(header);
-        self.alpha(17 | (u64::from(first) << 32));
+        self.kind_with(Kind::LocalRef, u64::from(first));
         self.beta(u64::from(second) | (u64::from(third) << 32));
         if header == crate::PID_REF_THING_HEADER {
             self.alpha(raw::boxed_word(term, 3));
@@ -177,7 +221,7 @@ impl State {
     fn bits(&mut self, term: Term, header: u64) {
         let view = BinRef::from_header(term, header);
         let bit_len = view.bit_len();
-        self.alpha(12);
+        self.kind(Kind::Binary);
         self.beta(bit_len as u64);
         if header & 63 == HEAP_BITS && bit_len.is_multiple_of(8) {
             // The bytes of a heap bitstring fill whole words, so the last one is cut to size.
@@ -234,27 +278,278 @@ impl State {
         }
         self
     }
+
+    /// Up to four bytes of a list, or characters of a string.
+    #[inline(always)]
+    fn string(&mut self, value: u64, bytes: u64) {
+        self.alpha(Kind::String as u64 | bytes << 8 | value << 32);
+    }
 }
 
-/// How many terms can wait in the array of [`compound`].
+/// The terms that wait while another one is hashed, last in, first out.
+trait Waiting {
+    /// Whether there is always room. A stack without this is also spared the kinds of terms that
+    /// are rarely keys: their code would push the state out of the registers.
+    const GROWS: bool;
+    /// Whether `words` more can wait.
+    fn has_room(&self, words: usize) -> bool;
+    fn push(&mut self, word: u64);
+    fn pop(&mut self) -> Option<u64>;
+}
+
+/// How many words can wait in the array of [`compound`].
 const WAITING: usize = 64;
 
-/// The hash of a compound term.
+impl Waiting for ArrayVec<u64, WAITING> {
+    const GROWS: bool = false;
+    #[inline(always)]
+    fn has_room(&self, words: usize) -> bool {
+        words <= self.remaining_capacity()
+    }
+    #[inline(always)]
+    fn push(&mut self, word: u64) {
+        self.push(word);
+    }
+    #[inline(always)]
+    fn pop(&mut self) -> Option<u64> {
+        self.pop()
+    }
+}
+
+impl<const N: usize> Waiting for ErtsEStack<'_, u64, N> {
+    const GROWS: bool = true;
+    #[inline(always)]
+    fn has_room(&self, _words: usize) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn push(&mut self, word: u64) {
+        self.push(word);
+    }
+    #[inline(always)]
+    fn pop(&mut self) -> Option<u64> {
+        (!self.is_empty()).then(|| self.pop())
+    }
+}
+
+/// An immediate is hashed at once, another term has to wait.
+// Port of erts/emulator/beam/erl_term_hashing.c (IHASH_PUSH_TERM), OTP-29.1.1.
+#[inline(always)]
+fn push_term(state: &mut State, waiting: &mut impl Waiting, term: Term) {
+    if term.is_immed() {
+        state.immediate(term);
+    } else {
+        state.kind(Kind::ArrayElement);
+        waiting.push(term.bits());
+    }
+}
+
+/// Pushes all `terms` but the last, which is the next one to hash.
+#[inline(always)]
+fn push_terms(state: &mut State, waiting: &mut impl Waiting, terms: &[u64]) -> Option<Term> {
+    let (&last, terms) = terms.split_last()?;
+    for &term in terms {
+        push_term(state, waiting, Term(term));
+    }
+    Some(Term(last))
+}
+
+#[inline(always)]
+fn pop_term(state: &mut State, waiting: &mut impl Waiting) -> Option<Term> {
+    let mut word = waiting.pop()?;
+    if word == CDR_MARKER {
+        state.beta(Kind::Cdr as u64);
+        word = waiting.pop().expect("a tail below its marker");
+    }
+    Some(Term(word))
+}
+
+/// How [`hash_terms`] ends.
+enum End {
+    Hash(u64),
+    /// This term, which is not in the state yet, needs a stack that grows.
+    Full(State, Term),
+}
+
+/// Hashes `term` and all that waits.
+// Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
+#[inline(always)]
+fn hash_terms<W: Waiting>(mut state: State, waiting: &mut W, mut term: Term) -> End {
+    loop {
+        let next = if term.is_immed() {
+            state.immediate(term);
+            None
+        } else if let Some(mut cell) = Cons::list_val(term) {
+            // Bytes are hashed four at a time.
+            let mut value = 0;
+            let mut bytes = 0;
+            let head = loop {
+                let head = cell.head();
+                if !raw::is_byte(head) {
+                    break Some(head);
+                }
+                value = value << 8 | head.bits() >> 4;
+                bytes += 1;
+                if bytes == 4 {
+                    state.string(value, bytes);
+                    value = 0;
+                    bytes = 0;
+                }
+                match Cons::list_val(cell.tail()) {
+                    Some(next) => cell = next,
+                    None => break None,
+                }
+            };
+            if bytes > 0 {
+                state.string(value, bytes);
+            }
+            let tail = cell.tail();
+            match head {
+                None => Some(tail),
+                Some(head) if head.is_immed() => {
+                    state.kind_with(Kind::Immediate, Kind::Car as u64);
+                    state.beta(head.bits());
+                    if Cons::list_val(tail).is_none() {
+                        state.kind(Kind::Cdr);
+                    }
+                    Some(tail)
+                }
+                Some(_) if !waiting.has_room(2) => return End::Full(state, cell.term()),
+                Some(head) => {
+                    waiting.push(tail.bits());
+                    if Cons::list_val(tail).is_none() {
+                        waiting.push(CDR_MARKER);
+                    }
+                    state.kind(Kind::Car);
+                    Some(head)
+                }
+            }
+        } else if let header = Header::from_bits(raw::boxed_word(term, 0))
+            && matches!(header.thing_subtag(), HEAP_BITS | SUB_BITS)
+        {
+            // The usual part of a key comes before the jump table of the others.
+            state.bits(term, header.bits());
+            None
+        } else {
+            let header = Header::from_bits(raw::boxed_word(term, 0));
+            match header.thing_subtag() {
+                ARITY => {
+                    let arity = header.arityval();
+                    if !waiting.has_room(arity) {
+                        return End::Full(state, term);
+                    }
+                    state.kind(Kind::Tuple);
+                    state.beta(arity as u64);
+                    push_terms(&mut state, waiting, raw::boxed_words_at(term, 1, arity))
+                }
+                RECORD | EXTERNAL_REF if !W::GROWS => return End::Full(state, term),
+                RECORD => {
+                    let record = crate::record::record_from_header(term, header.bits());
+                    state.kind(Kind::Record);
+                    state.beta(record.len() as u64 + 1);
+                    let definition = i64::from(record.definition_hash());
+                    state.immediate(Term::small(definition).expect("a 32-bit hash is a small"));
+                    push_terms(&mut state, waiting, record.values())
+                }
+                MAP if header.map_kind() == MAP_HEADER_TAG_FLATMAP_HEAD => {
+                    let (keys, values) = MapRef::from_flatmap(term).arrays();
+                    if !waiting.has_room(2 * keys.len()) {
+                        return End::Full(state, term);
+                    }
+                    state.kind(Kind::Flatmap);
+                    state.beta(keys.len() as u64);
+                    keys.split_last().map(|(&last, keys)| {
+                        for (&key, &value) in keys.iter().zip(values) {
+                            push_term(&mut state, waiting, Term(value));
+                            push_term(&mut state, waiting, Term(key));
+                        }
+                        push_term(&mut state, waiting, Term(values[keys.len()]));
+                        Term(last)
+                    })
+                }
+                MAP if !W::GROWS => return End::Full(state, term),
+                MAP => {
+                    let node = HashMapNode::from_header(term, header);
+                    if let Some(size) = node.map_size() {
+                        state.kind(if header.map_kind() == MAP_HEADER_TAG_HAMT_HEAD_ARRAY {
+                            Kind::HashmapHeadArray
+                        } else {
+                            Kind::HashmapHeadBitmap
+                        });
+                        state.beta(size as u64);
+                    } else {
+                        state.kind(Kind::HashmapNode);
+                    }
+                    for child in node.children() {
+                        if let Some(leaf) = HashMapNode::leaf(child) {
+                            let (key, value) = leaf.pair();
+                            push_term(&mut state, waiting, value);
+                            push_term(&mut state, waiting, key);
+                        } else {
+                            waiting.push(child.bits());
+                        }
+                    }
+                    None
+                }
+                FUN => match crate::fun::fun_from_header(term, header.bits()) {
+                    FunRef::Local { .. } if !W::GROWS => return End::Full(state, term),
+                    FunRef::Local { entry, free_vars } => {
+                        state.kind_with(Kind::LocalFun, free_vars.len() as u64);
+                        state.beta(entry.index as u64 | (entry.old_uniq as u64) << 32);
+                        state.immediate(Term::atom(entry.module));
+                        push_terms(&mut state, waiting, free_vars)
+                    }
+                    FunRef::Export { entry } => {
+                        state.kind(Kind::ExternalFun);
+                        state.beta(std::ptr::from_ref(entry) as u64);
+                        None
+                    }
+                },
+                FLOAT => {
+                    state.kind(Kind::Float);
+                    state.beta(raw::boxed_word(term, 1));
+                    None
+                }
+                POS_BIG | NEG_BIG => {
+                    state.big(term, header);
+                    None
+                }
+                REF => {
+                    state.reference(term, header.bits());
+                    None
+                }
+                EXTERNAL_REF => {
+                    state.external_ref(term);
+                    None
+                }
+                EXTERNAL_PID | EXTERNAL_PORT => {
+                    state.external_pid_port(term, header);
+                    None
+                }
+                other => unreachable!("a term with the header subtag {other:#x}"),
+            }
+        };
+        match next.or_else(|| pop_term(&mut state, waiting)) {
+            Some(next) => term = next,
+            None => return End::Hash(state.finish()),
+        }
+    }
+}
+
+/// The hash of a term that is not an immediate.
 // Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
 #[inline(always)]
 fn make_internal_hash(term: Term, salt: u64) -> u64 {
-    match raw::boxed_header(term) {
-        Some(header) if header & 63 == ARITY => tuple(term, header, salt),
+    match raw::boxed_header(term).map(Header::from_bits) {
+        Some(header) if header.thing_subtag() == ARITY => tuple(term, header.arityval(), salt),
         _ => compound(salt, salt, 0, term, 0),
     }
 }
 
 /// The hash of a tuple. One of immediates, the usual key of a table, has nothing that waits: it is
 /// hashed here, and its first other element hands the state over to [`compound`].
-// Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
 #[inline(never)]
-fn tuple(term: Term, header: u64, salt: u64) -> u64 {
-    let arity = Header::from_bits(header).arityval();
+fn tuple(term: Term, arity: usize, salt: u64) -> u64 {
     if arity > WAITING {
         return compound(salt, salt, 0, term, 0);
     }
@@ -263,13 +558,11 @@ fn tuple(term: Term, header: u64, salt: u64) -> u64 {
         beta: salt,
         ticks: 0,
     };
-    state.alpha(6);
+    state.kind(Kind::Tuple);
     state.beta(arity as u64);
-    let mut i = 0;
-    while i < arity {
-        i += 1;
+    for i in 1..=arity {
         let element = Term(raw::boxed_word(term, i));
-        if element.bits() & 3 != 3 {
+        if !element.is_immed() {
             return compound(state.alpha, state.beta, state.ticks, term, i);
         }
         state.immediate(element);
@@ -277,359 +570,38 @@ fn tuple(term: Term, header: u64, salt: u64) -> u64 {
     state.finish()
 }
 
-/// The hash of `term`, or of the elements of the tuple `term` from `first` on, whose header and
-/// earlier elements are in the state. The state stays in registers, and the terms that wait lie in
-/// an array that does not grow, so that neither the state nor the end of the stack passes through
-/// memory between two steps. The walk with an ESTACK takes over when the array is too short, and
-/// at the kinds of terms that are rarely keys.
-// Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
+/// The hash of `term`; with `first` above 0, of the elements of the tuple `term` from `first` on,
+/// after its header and the earlier elements, which are in the state.
+///
+/// What waits lies in an array that does not grow, so that the state stays in registers and the end
+/// of the array does not pass through memory between two steps. The arguments are the fields of
+/// [`State`], which would be passed in memory.
 #[inline(never)]
 fn compound(alpha: u64, beta: u64, ticks: u64, mut term: Term, first: usize) -> u64 {
     let mut state = State { alpha, beta, ticks };
     let mut waiting = ArrayVec::<u64, WAITING>::new();
-    // IHASH_PUSH_TERM.
-    macro_rules! push_term {
-        ($word:expr) => {{
-            let value = Term($word);
-            if value.bits() & 3 == 3 {
-                state.immediate(value);
-            } else {
-                state.alpha(2);
-                waiting.push(value.bits());
-            }
-        }};
-    }
-    if first != 0 {
+    if first > 0 {
         let arity = Header::from_bits(raw::boxed_word(term, 0)).arityval();
-        for i in first..arity {
-            push_term!(raw::boxed_word(term, i));
-        }
-        term = Term(raw::boxed_word(term, arity));
+        let elements = raw::boxed_words_at(term, first, arity - first + 1);
+        term = push_terms(&mut state, &mut waiting, elements).expect("an element at `first`");
     }
-    loop {
-        match term.bits() & 3 {
-            3 => state.immediate(term),
-            2 => {
-                let header = raw::boxed_word(term, 0);
-                if matches!(header & 63, HEAP_BITS | SUB_BITS) {
-                    state.bits(term, header);
-                } else if header & 63 == ARITY {
-                    let arity = Header::from_bits(header).arityval();
-                    if arity > waiting.remaining_capacity() {
-                        return walk(state.alpha, state.beta, state.ticks, &waiting, term);
-                    }
-                    state.alpha(6);
-                    state.beta(arity as u64);
-                    if arity != 0 {
-                        for i in 1..arity {
-                            push_term!(raw::boxed_word(term, i));
-                        }
-                        term = Term(raw::boxed_word(term, arity));
-                        continue;
-                    }
-                } else if header == crate::MAP_HEADER_FLATMAP {
-                    let (keys, values) = MapRef::from_flatmap(term).arrays();
-                    if 2 * keys.len() > waiting.remaining_capacity() {
-                        return walk(state.alpha, state.beta, state.ticks, &waiting, term);
-                    }
-                    state.alpha(8);
-                    state.beta(keys.len() as u64);
-                    if let (Some((&last_key, keys)), Some((&last_value, values))) =
-                        (keys.split_last(), values.split_last())
-                    {
-                        for (&key, &value) in keys.iter().zip(values) {
-                            push_term!(value);
-                            push_term!(key);
-                        }
-                        push_term!(last_value);
-                        term = Term(last_key);
-                        continue;
-                    }
-                } else if header & 63 == REF {
-                    state.reference(term, header);
-                } else if header & 63 == FLOAT {
-                    state.alpha(21);
-                    state.beta(raw::boxed_word(term, 1));
-                } else if matches!(header & 63, POS_BIG | NEG_BIG) {
-                    state.big(term, Header::from_bits(header));
-                } else if matches!(header & 63, EXTERNAL_PID | EXTERNAL_PORT) {
-                    state.external_pid_port(term, Header::from_bits(header));
-                } else if header & 63 == FUN
-                    && let crate::FunRef::Export { entry } =
-                        crate::fun::fun_from_header(term, header)
-                {
-                    state.alpha(14);
-                    state.beta(std::ptr::from_ref(entry) as u64);
-                } else {
-                    return walk(state.alpha, state.beta, state.ticks, &waiting, term);
-                }
-            }
-            _ => {
-                let mut cell = Cons::list_val(term).expect("list term");
-                let mut value = 0_u64;
-                let mut bytes = 0_u64;
-                let head = loop {
-                    let head = cell.head();
-                    if !raw::is_byte(head) {
-                        break Some(head);
-                    }
-                    value = (value << 8) | (head.bits() >> 4);
-                    bytes += 1;
-                    if bytes == 4 {
-                        state.alpha((value << 32) | (5 | (bytes << 8)));
-                        value = 0;
-                        bytes = 0;
-                    }
-                    term = cell.tail();
-                    let Some(next) = Cons::list_val(term) else {
-                        break None;
-                    };
-                    cell = next;
-                };
-                if bytes > 0 {
-                    state.alpha((value << 32) | (5 | (bytes << 8)));
-                }
-                if let Some(head) = head {
-                    let tail = cell.tail();
-                    if head.bits() & 3 == 3 {
-                        state.alpha(1 | (3 << 32));
-                        state.beta(head.bits());
-                        if tail.bits() & 2 != 0 {
-                            state.alpha(4);
-                        }
-                        term = tail;
-                    } else {
-                        if waiting.remaining_capacity() < 2 {
-                            return walk(
-                                state.alpha,
-                                state.beta,
-                                state.ticks,
-                                &waiting,
-                                cell.term(),
-                            );
-                        }
-                        waiting.push(tail.bits());
-                        if tail.bits() & 2 != 0 {
-                            waiting.push(IHASH_CDR_MARKER);
-                        }
-                        state.alpha(3);
-                        term = head;
-                    }
-                }
-                continue;
-            }
-        }
-        // pop_next
-        let Some(mut word) = waiting.pop() else {
-            return state.finish();
-        };
-        if word == IHASH_CDR_MARKER {
-            state.beta(4);
-            word = waiting.pop().expect("tail below its marker");
-        }
-        term = Term(word);
+    match hash_terms(state, &mut waiting, term) {
+        End::Hash(hash) => hash,
+        End::Full(state, term) => compound_deep(state, &waiting, term),
     }
 }
 
-/// The rest of `make_internal_hash` with its stack: `term`, then the terms that `waiting` ends
-/// with.
-// Port of erts/emulator/beam/erl_term_hashing.c:1770 (make_internal_hash), OTP-29.1.1.
+/// What [`compound`] has no room for: goes on with `term` and then with what `waiting` ends with,
+/// on a stack that grows.
 #[inline(never)]
-fn walk(alpha: u64, beta: u64, ticks: u64, waiting: &[u64], mut term: Term) -> u64 {
-    let mut state = State { alpha, beta, ticks };
-    let mut default = [MaybeUninit::uninit(); 16];
+fn compound_deep(state: State, waiting: &[u64], term: Term) -> u64 {
+    let mut default = [MaybeUninit::uninit(); DEF_ESTACK_SIZE];
     let mut stack = ErtsEStack::new(&mut default);
     for &word in waiting {
         stack.push(word);
     }
-
-    // IHASH_PUSH_TERM.
-    macro_rules! push_term {
-        ($value:expr) => {{
-            let value: Term = $value;
-            if value.bits() & 3 == 3 {
-                state.alpha(1);
-                state.beta(value.bits());
-            } else {
-                state.alpha(2);
-                stack.push(value.bits());
-            }
-        }};
-    }
-
-    loop {
-        let primary_tag = term.bits() & 3;
-        if primary_tag == 3 {
-            state.alpha(1);
-            state.beta(term.bits());
-        } else if primary_tag == 1 {
-            let mut cell = Cons::list_val(term).expect("list term");
-            let mut value = 0_u64;
-            let mut bytes = 0_u64;
-            let non_byte = loop {
-                let head = cell.head();
-                if raw::is_byte(head) {
-                    value = (value << 8) | (head.bits() >> 4);
-                    bytes += 1;
-                    if bytes == 4 {
-                        state.alpha((value << 32) | (5 | (bytes << 8)));
-                        value = 0;
-                        bytes = 0;
-                    }
-                    term = cell.tail();
-                    let Some(next) = Cons::list_val(term) else {
-                        break None;
-                    };
-                    cell = next;
-                } else {
-                    break Some(head);
-                }
-            };
-            if bytes > 0 {
-                state.alpha((value << 32) | (5 | (bytes << 8)));
-            }
-            if let Some(head) = non_byte {
-                let tail = cell.tail();
-                if head.bits() & 3 == 3 {
-                    state.alpha(1 | (3 << 32));
-                    state.beta(head.bits());
-                    if tail.bits() & 2 != 0 {
-                        state.alpha(4);
-                    }
-                    term = tail;
-                } else {
-                    stack.push(tail.bits());
-                    if tail.bits() & 2 != 0 {
-                        stack.push(IHASH_CDR_MARKER);
-                    }
-                    state.alpha(3);
-                    term = head;
-                }
-            }
-            continue;
-        } else if primary_tag == 2 {
-            let header = Header::from_bits(raw::boxed_word(term, 0));
-            match header.thing_subtag() {
-                ARITY => {
-                    let tuple = Tuple::from_header(term, header);
-                    state.alpha(6);
-                    state.beta(tuple.arity() as u64);
-                    if tuple.arity() != 0 {
-                        for i in 0..tuple.arity() - 1 {
-                            push_term!(tuple.element(i));
-                        }
-                        term = tuple.element(tuple.arity() - 1);
-                        continue;
-                    }
-                }
-                RECORD => {
-                    let record = crate::record::record_from_header(term, header.bits());
-                    state.alpha(7);
-                    state.beta((record.len() + 1) as u64);
-                    push_term!(Term::small(record.definition_hash() as i64).unwrap());
-                    if !record.is_empty() {
-                        for i in 0..record.len() - 1 {
-                            push_term!(record.value(i).unwrap());
-                        }
-                        term = record.value(record.len() - 1).unwrap();
-                        continue;
-                    }
-                }
-                MAP if header.map_kind() == MAP_HEADER_TAG_FLATMAP_HEAD => {
-                    let map = MapRef::from_flatmap(term);
-                    state.alpha(8);
-                    state.beta(map.len() as u64);
-                    if !map.is_empty() {
-                        let mut entries = map.iter();
-                        for _ in 0..map.len() - 1 {
-                            let (key, value) = entries.next().unwrap();
-                            push_term!(value);
-                            push_term!(key);
-                        }
-                        let (key, value) = entries.next().unwrap();
-                        push_term!(value);
-                        term = key;
-                        continue;
-                    }
-                }
-                MAP => 'map: {
-                    // Port of the map branch in make_internal_hash,
-                    // erts/emulator/beam/erl_term_hashing.c:1899-1979, OTP-29.1.1.
-                    let node = HashMapNode::from_header(term, header);
-                    if let Some(size) = node.map_size() {
-                        state.alpha(if header.map_kind() == MAP_HEADER_TAG_HAMT_HEAD_ARRAY {
-                            9
-                        } else {
-                            10
-                        });
-                        state.beta(size as u64);
-                        if size == 0 {
-                            break 'map;
-                        }
-                    } else {
-                        state.alpha(11);
-                    }
-                    for child in node.children() {
-                        if let Some(leaf) = HashMapNode::leaf(child) {
-                            let (key, value) = leaf.pair();
-                            push_term!(value);
-                            push_term!(key);
-                        } else {
-                            stack.push(child.bits());
-                        }
-                    }
-                }
-                FUN => match crate::fun::fun_from_header(term, header.bits()) {
-                    crate::FunRef::Local { entry, free_vars } => {
-                        state.alpha(13 | ((free_vars.len() as u64) << 32));
-                        state.beta(entry.index as u64 | ((entry.old_uniq as u64) << 32));
-                        state.alpha(1);
-                        state.beta(Term::atom(entry.module).bits());
-                        if !free_vars.is_empty() {
-                            for value in &free_vars[..free_vars.len() - 1] {
-                                push_term!(Term(*value));
-                            }
-                            term = Term(free_vars[free_vars.len() - 1]);
-                            continue;
-                        }
-                    }
-                    crate::FunRef::Export { entry } => {
-                        state.alpha(14);
-                        state.beta(std::ptr::from_ref(entry) as u64);
-                    }
-                },
-                HEAP_BITS | SUB_BITS => {
-                    state.bits(term, header.bits());
-                }
-                FLOAT => {
-                    state.alpha(21);
-                    state.beta(raw::boxed_word(term, 1));
-                }
-                POS_BIG | NEG_BIG => state.big(term, header),
-                REF => state.reference(term, header.bits()),
-                EXTERNAL_REF => state.external_ref(term),
-                EXTERNAL_PID | EXTERNAL_PORT => state.external_pid_port(term, header),
-                other => panic!("unsupported term header in internal_hash: {other:#x}"),
-            }
-        } else {
-            unreachable!("invalid primary tag in make_internal_hash");
-        }
-
-        // pop_next: only saved words can carry the CAR or CDR marker.
-        if stack.is_empty() {
-            drop(stack);
-            return state.finish();
-        }
-        term = Term(match stack.pop() {
-            IHASH_CAR_MARKER => {
-                state.beta(3);
-                stack.pop()
-            }
-            IHASH_CDR_MARKER => {
-                state.beta(4);
-                stack.pop()
-            }
-            word => word,
-        });
+    match hash_terms(state, &mut stack, term) {
+        End::Hash(hash) => hash,
+        End::Full(..) => unreachable!("the stack grows"),
     }
 }
