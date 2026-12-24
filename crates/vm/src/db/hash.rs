@@ -906,8 +906,8 @@ impl HashStorage {
     }
 
     #[inline]
-    pub(super) fn size(&self, counters: &FlxCtr) -> usize {
-        counters.read_approx(NITEMS_COUNTER_ID).max(0) as usize
+    pub(super) fn size(&self, counters: &FlxCtr) -> isize {
+        counters.read_approx(NITEMS_COUNTER_ID)
     }
 
     // Port of erts/emulator/beam/erl_db_hash.c (get_nitems_from_locks_or_counter), OTP-29.1.1.
@@ -1145,8 +1145,9 @@ impl HashStorage {
         if count != 0 {
             self.add_items(&counters, hash, -count);
             // Port of erts/emulator/beam/erl_db_hash.c (try_shrink/shrink), OTP-29.1.1.
-            let nitems = self.estimated_items(&counters, hash);
-            if !fixed && nitems < self.shrink_limit() as isize {
+            // A count below zero is large here, see `shrink_after_delete_shared`.
+            let nitems = self.estimated_items(&counters, hash) as usize;
+            if !fixed && nitems < self.shrink_limit() {
                 for _ in 0..5 {
                     if nitems >= self.shrink_limit() || self.nactive() <= FIRST_SEGMENT {
                         break;
@@ -1319,9 +1320,6 @@ impl HashStorage {
         if nitems >= self.shrink_limit() || fixed.load(Ordering::Acquire) != 0 {
             return;
         }
-        // `shrink` of erts takes a `UWord`: a count that went below zero (`ets:take/2` counts the
-        // pseudo-deleted objects between live ones again) never shrinks the table.
-        let nitems = nitems as usize;
         for _ in 0..5 {
             let Some(resize) = self.begin_resizing() else {
                 break;
@@ -2039,7 +2037,7 @@ impl HashStorage {
     /// Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
     #[inline]
     pub(super) fn maybe_grow(&mut self, counters: HashWriter<'_>, fixed: bool, _keypos: usize) {
-        self.grow_exclusive(counters, self.size(&counters) as isize, || fixed);
+        self.grow_exclusive(counters, self.size(&counters), || fixed);
     }
 
     // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash, grow), OTP-29.1.1.
@@ -2142,7 +2140,10 @@ impl HashStorage {
         fixed: bool,
     ) {
         for _ in 0..5 {
-            if self.size(&counters) >= self.shrink_limit() || self.nactive() <= FIRST_SEGMENT {
+            // A count below zero is large here, see `shrink_after_delete_shared`.
+            if self.size(&counters) as usize >= self.shrink_limit()
+                || self.nactive() <= FIRST_SEGMENT
+            {
                 break;
             }
             self.shrink(counters, fixed);

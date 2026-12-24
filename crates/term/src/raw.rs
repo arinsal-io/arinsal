@@ -918,9 +918,9 @@ pub(crate) mod copy;
 pub(crate) mod dist_ext;
 pub mod node_table;
 pub use copy::{
-    BlockHeap, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
-    copy_struct_litopt_at, copy_struct_one_pass, for_each_off_heap_binary,
-    for_each_off_heap_binary_comp, header_is_thing,
+    BlockHeap, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into,
+    copy_ets_element_shared, copy_struct_at, copy_struct_litopt_at, copy_struct_one_pass,
+    for_each_off_heap_binary, for_each_off_heap_binary_comp, header_is_thing,
 };
 pub mod byte_stage;
 pub mod cons_run;
@@ -934,6 +934,7 @@ pub mod magic_bin;
 pub mod process_create;
 pub mod pstack;
 pub(crate) mod rwmtx_data;
+pub mod shared_words;
 
 /// Copy one self-contained table block word by word, offsetting its pointers and linking its
 /// off-heap things into `dst`. The caller reserves one destination word per source word.
@@ -943,31 +944,35 @@ pub fn copy_shallow_x(
     hpp: &mut *mut u64,
     off_heap: &mut crate::ErlOffHeap,
 ) -> *mut u64 {
-    copy_shallow_from(block.as_ptr(), block.len(), block.as_ptr(), hpp, off_heap)
+    let offset = (*hpp as u64).wrapping_sub(block.as_ptr() as u64);
+    copy_shallow_from::<false>(block.as_ptr(), block.len(), offset, hpp, off_heap)
 }
 
-/// Finish a word-for-word copy of a table block, made at `copy` from `base`: offset its pointers.
-/// The block has no off-heap things.
+/// Finish a word-for-word copy of `words` words of a table block, made at `copy`: move its pointers
+/// by `offset` and link its off-heap things, which the table block keeps alive, into `off_heap`.
 // Port of erts/emulator/beam/copy.c:1936 (`copy_shallow_x`), OTP-29.1.1.
-pub fn offset_shallow_copy(copy: *mut u64, words: usize, base: *const u64) {
-    let mut off_heap = crate::ErlOffHeap::default();
-    copy_shallow_from(copy, words, base, &mut { copy }, &mut off_heap);
-    debug_assert_eq!(off_heap.first, 0);
+pub fn finish_shallow_copy(
+    copy: *mut u64,
+    words: usize,
+    offset: u64,
+    off_heap: &mut crate::ErlOffHeap,
+) {
+    copy_shallow_from::<true>(copy, words, offset, &mut { copy }, off_heap);
 }
 
-/// `copy_shallow_x` of `words` words at `tp`, whose pointers are into the block at `base`.
+/// `copy_shallow_x` of `words` words at `tp`, whose pointers move by `offset`. `IN_PLACE` when the
+/// words are already at `*hpp`, so that only what changes is stored.
 #[inline(always)]
-fn copy_shallow_from(
+fn copy_shallow_from<const IN_PLACE: bool>(
     mut tp: *const u64,
     words: usize,
-    base: *const u64,
+    offset: u64,
     hpp: &mut *mut u64,
     off_heap: &mut crate::ErlOffHeap,
 ) -> *mut u64 {
     let mut remaining = words;
     let start = *hpp;
     let mut hp = start;
-    let offset = (hp as u64).wrapping_sub(base as u64);
     let empty = crate::global_empty_tuple().0;
     while remaining != 0 {
         remaining -= 1;
@@ -977,7 +982,9 @@ fn copy_shallow_from(
         hp = hp.wrapping_add(1);
         let tag = value & 3;
         if tag == 3 {
-            store_at(target, value);
+            if !IN_PLACE {
+                store_at(target, value);
+            }
         } else if tag != 0 {
             let relocated = if value == empty {
                 empty
@@ -987,8 +994,15 @@ fn copy_shallow_from(
             store_at(target, relocated);
         } else {
             let source = tp.wrapping_sub(1);
-            store_at(target, value);
+            if !IN_PLACE {
+                store_at(target, value);
+            }
             let copy_tail = |tp: &mut *const u64, hp: &mut *mut u64, words| {
+                if IN_PLACE {
+                    *tp = tp.wrapping_add(words);
+                    *hp = hp.wrapping_add(words);
+                    return;
+                }
                 for _ in 0..words {
                     store_at(*hp, load_at(*tp));
                     *tp = tp.wrapping_add(1);

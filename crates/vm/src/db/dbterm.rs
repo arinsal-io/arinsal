@@ -14,7 +14,7 @@ use crate::db::match_spec::cmp_partly_bound;
 use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::raw::BlockHeap;
 use arinsal_term::{HeapAlloc, Term, cmp, size_object};
-use std::marker::PhantomData;
+use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
@@ -25,7 +25,7 @@ pub(in crate::db) use raw::{
     DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, get_term_list, getkey, store_term, store_term_comp,
 };
 pub(in crate::db) mod raw_lockless;
-use raw_lockless::RowWord;
+use raw_lockless::{ChainLink, RowWord};
 pub(in crate::db) mod raw_select;
 
 /// The `dbterm`, `new_size`, `flags` and `old_tpl` fields of `DbUpdateHandle`, from
@@ -317,7 +317,7 @@ impl<P> std::ops::DerefMut for Node<P> {
 // Port of erts/emulator/beam/erl_db_hash.h:41-49 (HashDbTerm), OTP-29.1.1.
 #[repr(C)]
 pub(in crate::db) struct HashPrefix {
-    pub(in crate::db) next: Option<HashDbTerm>,
+    pub(in crate::db) next: ChainLink,
     hvalue_and_flg: RowWord,
 }
 
@@ -384,7 +384,7 @@ impl Prefix for () {
 impl Prefix for HashPrefix {
     fn empty() -> Self {
         Self {
-            next: None,
+            next: ChainLink::new(),
             hvalue_and_flg: RowWord::new(0),
         }
     }
@@ -403,9 +403,24 @@ impl Prefix for TreePrefix {
 /// The owner of a stored block, as erts' `DbTerm *` / `HashDbTerm *` / `TreeDbTerm *`: one thin
 /// non-null pointer to an `ERTS_ALC_T_DB_TERM` allocation holding the prefix, the `DbTerm` header
 /// and the words of the term.
+///
+/// Lookups without a lock use a row and the link to it while a writer has them borrowed mutably.
+/// `PhantomPinned` here and in the row says so: Rust makes no aliasing assumption for `&mut` to a
+/// type that is not `Unpin`.
 #[repr(transparent)]
 pub(in crate::db) struct DbTerm<P> {
     ptr: NonNull<Node<P>>,
+    shared: PhantomPinned,
+}
+
+impl<P> DbTerm<P> {
+    /// The owner of the block at `ptr`, which had none.
+    const fn owning(ptr: NonNull<Node<P>>) -> Self {
+        Self {
+            ptr,
+            shared: PhantomPinned,
+        }
+    }
 }
 
 pub(in crate::db) type HashDbTerm = DbTerm<HashPrefix>;
@@ -481,9 +496,7 @@ impl<P: Prefix> DbTerm<P> {
     };
 
     fn from_user(user: *mut u64) -> Self {
-        Self {
-            ptr: NonNull::new(user.cast::<Node<P>>()).expect("ets_alloc returned null"),
-        }
+        Self::owning(NonNull::new(user.cast::<Node<P>>()).expect("ets_alloc returned null"))
     }
 
     /// The inline `DbTerm.tpl` in the allocation that owns this record.

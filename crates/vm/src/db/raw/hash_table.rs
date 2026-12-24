@@ -207,8 +207,8 @@ impl Segtab {
             if segment.is_null() {
                 return None;
             }
-            let bucket = &*segment.add(slot & (EXT_SEGSZ - 1)).cast::<HashBucket>();
-            Some(RowCursor::first(&bucket.head))
+            let bucket = (*segment.add(slot & (EXT_SEGSZ - 1))).get();
+            Some(RowCursor::first(&raw const (*bucket).head))
         }
     }
 

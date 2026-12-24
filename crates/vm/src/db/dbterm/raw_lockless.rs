@@ -21,11 +21,12 @@ use crate::db::flxctr::FlxCtr;
 use crate::db::hash::HashBucket;
 use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use crate::erl_process::sched_data_key::erts_get_scheduler_data_ref;
-use arinsal_term::raw::{BlockHeap, copy_ets_element_into};
+use arinsal_term::raw::shared_words::{copy_shared_words, load_shared_word, store_shared_word};
+use arinsal_term::raw::{copy_ets_element_shared, finish_shallow_copy};
 use arinsal_term::{HeapAlloc, HeapWithOffHeap, ProcessHeapHandle, Term, TermBuilder};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::cell::{Cell, UnsafeCell};
-use std::mem::MaybeUninit;
+use std::marker::PhantomPinned;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
 
@@ -158,24 +159,56 @@ impl std::ops::Deref for HashWriter<'_> {
     }
 }
 
+/// `HashDbTerm.next` of a row. A caller that holds the lock of the bucket, or whose row is not in a
+/// table, uses it as the `Option` it is; lookups load it with [`RowCursor`] alone.
+#[repr(transparent)]
+pub(in crate::db) struct ChainLink(UnsafeCell<Option<HashDbTerm>>);
+
+// SAFETY: threads share the link through `link_word`; `deref` reads beside other loads only.
+unsafe impl Sync for ChainLink {}
+
+impl ChainLink {
+    pub(in crate::db) const fn new() -> Self {
+        Self(UnsafeCell::new(None))
+    }
+}
+
+impl std::ops::Deref for ChainLink {
+    type Target = Option<HashDbTerm>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: all stores are made under the write lock of the bucket.
+        unsafe { &*self.0.get() }
+    }
+}
+
+impl std::ops::DerefMut for ChainLink {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.get_mut()
+    }
+}
+
 /// A chain link as readers load it and writers store it.
 #[inline(always)]
-fn link_word(link: &Option<HashDbTerm>) -> &AtomicPtr<HashNode> {
-    // SAFETY: `Option<HashDbTerm>` is a nullable aligned pointer. While readers can run, every
-    // store to a link in a table goes through this word, under the bucket's write lock.
-    unsafe { &*ptr::from_ref(link).cast() }
+fn link_word<'a>(link: *const Option<HashDbTerm>) -> &'a AtomicPtr<HashNode> {
+    // SAFETY: `Option<HashDbTerm>` is a nullable aligned pointer, in a table or a row that stays
+    // allocated. While readers can run, every store to a link in a table goes through this word,
+    // under the bucket's write lock.
+    unsafe { AtomicPtr::from_ptr(link.cast_mut().cast()) }
 }
 
 /// A header word of a row that writers change while lookups without a lock load it.
 #[repr(transparent)]
-pub(in crate::db) struct RowWord(UnsafeCell<u64>);
+pub(in crate::db) struct RowWord(UnsafeCell<u64>, PhantomPinned);
 
 // SAFETY: threads share the word through `atomic`; `get` is a load beside other loads only.
 unsafe impl Sync for RowWord {}
 
 impl RowWord {
     pub(in crate::db) const fn new(word: u64) -> Self {
-        Self(UnsafeCell::new(word))
+        Self(UnsafeCell::new(word), PhantomPinned)
     }
 
     /// The word for a caller that holds the lock of the row, for reading or writing, or whose
@@ -203,23 +236,23 @@ impl RowWord {
 /// `*link = node`, visible to readers with all that was written to the node before.
 #[inline(always)]
 fn publish(link: &mut Option<HashDbTerm>, node: *mut HashNode) {
-    link_word(link).store(node, Ordering::Release);
+    link_word(ptr::from_mut(link)).store(node, Ordering::Release);
 }
 
 /// `*link = rest` inside a [`Sections`] section, whose opening orders all that was written to the
 /// rows before. The caller owns what `link` named.
 #[inline(always)]
 pub(in crate::db) fn relink(link: &mut Option<HashDbTerm>, rest: Option<HashDbTerm>) {
-    link_word(link).store(node_ptr(&rest), Ordering::Relaxed);
+    link_word(ptr::from_mut(link)).store(node_ptr(&rest), Ordering::Relaxed);
     std::mem::forget(rest);
 }
 
 /// `*link = NULL` as [`relink`]; the chain that was there belongs to the caller.
 #[inline(always)]
 pub(in crate::db) fn take_chain(link: &mut Option<HashDbTerm>) -> Option<HashDbTerm> {
-    let head = link_word(link).load(Ordering::Relaxed);
+    let head = link_word(ptr::from_mut(link)).load(Ordering::Relaxed);
     relink(link, None);
-    NonNull::new(head).map(|ptr| HashDbTerm { ptr })
+    NonNull::new(head).map(HashDbTerm::owning)
 }
 
 #[inline(always)]
@@ -234,7 +267,7 @@ fn node_ptr(link: &Option<HashDbTerm>) -> *mut HashNode {
 fn adopt_chain(object: &mut HashDbTerm, link: &Option<HashDbTerm>) {
     // SAFETY: a second copy of the owner that `publish` replaces, or a retired row forgets,
     // without dropping it.
-    unsafe { (&raw mut object.prefix.next).write(ptr::read(link)) };
+    unsafe { object.prefix.next.0.get().write(ptr::read(link)) };
 }
 
 impl<'a> HashWriter<'a> {
@@ -296,7 +329,7 @@ impl<'a> HashWriter<'a> {
         }
         let mut node = link.take().expect("current hash link");
         *link = node.prefix.next.take();
-        node.prefix.next = free_us.take();
+        *node.prefix.next = free_us.take();
         *free_us = Some(node);
     }
 
@@ -324,7 +357,7 @@ impl<'a> HashWriter<'a> {
             return;
         }
         let mut node = link.take().expect("current hash link");
-        object.prefix.next = node.prefix.next.take();
+        *object.prefix.next = node.prefix.next.take();
         super::db_free_term(self.counters, node);
         *link = Some(object);
     }
@@ -423,13 +456,10 @@ impl<'a> HashWriter<'a> {
     }
 }
 
-/// A tuple with more fields is always stored in a new block.
-const IN_PLACE_FIELDS: usize = 16;
-
 /// `db_store_term(tb, old, ..)` of an object that fits the block exactly, seen by readers as one
 /// change. The words of the key stay as they are, since a reader compares the key before it
-/// looks at the version. A row with off-heap things is never rewritten: a reader may take
-/// references to them.
+/// looks at the version. No row with off-heap things is rewritten and none becomes one: a reader
+/// may take references to them.
 // Port of erts/emulator/beam/erl_db_util.c (db_store_term), OTP-29.1.1.
 fn store_in_place(row: &mut HashDbTerm, term: Term, keypos: usize) -> bool {
     let source = (term.tagged_word() & !7) as *const u64;
@@ -446,29 +476,70 @@ fn store_in_place(row: &mut HashDbTerm, term: Term, keypos: usize) -> bool {
             Term::from_raw_bits(tpl.add(keypos).read()),
         )
     };
-    if fields.len() > IN_PLACE_FIELDS
-        || row.prefix.pseudo_deleted()
+    if row.prefix.pseudo_deleted()
         || row.data.first_oh != 0
         || row.data.meta.get() & VERSION_MASK == VERSION_MASK - VERSION_ONE
     {
         return false;
     }
+    let immed = |fields: &[Term]| fields.iter().all(|field| field.is_immed());
+    if !immed(&fields[..keypos - 1]) || !immed(&fields[keypos..]) {
+        return store_boxed_in_place(row, fields, old_key, keypos);
+    }
+    if size != fields.len() + 1 + term_words(old_key) {
+        return false;
+    }
+    // The write lock excludes other writers, and the odd version makes readers discard what they
+    // copy meanwhile.
+    HashWriter::hold(row);
+    for (start, end) in [(1, keypos), (keypos + 1, fields.len() + 1)] {
+        copy_shared_words(
+            source.wrapping_add(start),
+            tpl.wrapping_add(start),
+            end - start,
+        );
+    }
+    HashWriter::end_update(&mut row.data);
+    true
+}
+
+#[inline(always)]
+fn term_words(key: Term) -> usize {
+    if key.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(key)
+    }
+}
+
+/// A tuple with a boxed or list field and more fields than this always gets a new block.
+const IN_PLACE_FIELDS: usize = 16;
+
+/// `store_in_place` with a boxed or list field beside the key. When an off-heap thing is found
+/// among the fields, the row stays held and only waits for its replacement.
+#[inline(never)]
+fn store_boxed_in_place(
+    row: &mut HashDbTerm,
+    fields: &[Term],
+    old_key: Term,
+    keypos: usize,
+) -> bool {
+    if fields.len() > IN_PLACE_FIELDS {
+        return false;
+    }
+    let tpl = row.tpl_ptr();
     let mut sizes = [0; IN_PLACE_FIELDS];
-    let mut all_immed = true;
     let mut end = fields.len() + 1;
     let mut key_start = 0;
-    for (index, (element, words)) in fields.iter().zip(&mut sizes).enumerate() {
+    for (index, (&element, words)) in fields.iter().zip(&mut sizes).enumerate() {
         if index + 1 == keypos {
             key_start = end;
         }
-        if !element.is_immed() {
-            all_immed = false;
-            *words = arinsal_term::size_object(*element);
-            end += *words;
-        }
+        *words = term_words(element);
+        end += *words;
     }
     let key_size = sizes[keypos - 1];
-    if end != size
+    if end != row.term_size_words()
         || key_size != 0
             && (old_key.tagged_word() & !7 != tpl.wrapping_add(key_start) as u64
                 || arinsal_term::size_object(old_key) != key_size)
@@ -476,35 +547,20 @@ fn store_in_place(row: &mut HashDbTerm, term: Term, keypos: usize) -> bool {
         return false;
     }
     HashWriter::hold(row);
-    // SAFETY: the block has `size` words after its header, the write lock excludes other
-    // writers, and the odd version makes readers discard what they copy meanwhile.
-    let first_oh = unsafe {
-        if all_immed && row.is_flat_immed() {
-            ptr::copy_nonoverlapping(source.add(1), tpl.add(1), keypos - 1);
-            ptr::copy_nonoverlapping(
-                source.add(keypos + 1),
-                tpl.add(keypos + 1),
-                size - keypos - 1,
-            );
-            HashWriter::end_update(&mut row.data);
-            return true;
+    let mut hpp = tpl.wrapping_add(fields.len() + 1);
+    for (index, (&element, &words)) in fields.iter().zip(&sizes).enumerate() {
+        if index + 1 == keypos {
+            hpp = hpp.wrapping_add(words);
+            continue;
         }
-        let words = std::slice::from_raw_parts_mut(tpl.cast::<MaybeUninit<u64>>(), size);
-        let mut off_heap = BlockHeap::over_uninit(words);
-        let mut hpp = tpl.add(fields.len() + 1);
-        for (index, (&element, &words)) in fields.iter().zip(&sizes).enumerate() {
-            if index + 1 == keypos {
-                hpp = hpp.add(words);
-                continue;
-            }
-            let copied = copy_ets_element_into(element, words, &mut hpp, &mut off_heap);
-            tpl.add(index + 1).write(copied.tagged_word());
+        // SAFETY: the block has the words of all fields after its header, as measured above.
+        let copied = unsafe { copy_ets_element_shared(element, words, &mut hpp) };
+        if copied.is_non_value() {
+            return false;
         }
-        off_heap.into_off_heap()
-    };
-    row.data.first_oh = first_oh;
-    let flat = if all_immed { FLAT_IMMED_BIT } else { 0 };
-    let version = ((row.data.meta.get() & !FLAT_IMMED_BIT) | flat) + VERSION_ONE;
+        store_shared_word(tpl.wrapping_add(index + 1), copied.tagged_word());
+    }
+    let version = (row.data.meta.get() & !FLAT_IMMED_BIT) + VERSION_ONE;
     row.data.meta.atomic().store(version, Ordering::Release);
     true
 }
@@ -517,7 +573,7 @@ pub(in crate::db) struct RowCursor(*const HashNode);
 impl RowCursor {
     /// The first row of a bucket, whose segment was in the table at some time during this read.
     #[inline(always)]
-    pub(in crate::db) fn first(bucket: &Option<HashDbTerm>) -> Self {
+    pub(in crate::db) fn first(bucket: *const Option<HashDbTerm>) -> Self {
         Self(link_word(bucket).load(Ordering::Acquire))
     }
 
@@ -533,7 +589,8 @@ impl RowCursor {
     /// The row after the current one.
     #[inline(always)]
     pub(in crate::db) fn next(self) -> Self {
-        self.row().map_or(self, |row| Self::first(&row.prefix.next))
+        self.row()
+            .map_or(self, |row| Self::first(row.prefix.next.0.get()))
     }
 }
 
@@ -575,33 +632,19 @@ fn copy_part(
     (hp, hend): (*mut u64, *mut u64),
     dst: &mut ProcessHeapHandle<'_>,
 ) -> bool {
-    // SAFETY: the header word of a row that stays allocated.
-    let first_oh = unsafe { (&raw const row.data.first_oh).read_volatile() };
-    if first_oh == 0 {
-        // A writer can change any word under this copy, so it is checked before a word of it
-        // is used.
-        // SAFETY: the part is in the allocated block and `hp` has room for it.
-        unsafe { ptr::copy_nonoverlapping(part.cast(), hp, part.len()) };
-        if !unchanged(row, version) {
-            dst.hrelease(hend, hp);
-            return false;
-        }
-        if version & FLAT_IMMED_BIT == 0 {
-            arinsal_term::raw::offset_shallow_copy(hp, part.len(), part.cast());
-        }
-        return true;
-    }
-    // From here on the row is known to have off-heap things, and then only its immediate fields
-    // and the content of its numbers can change under the copy.
+    // A writer can change any word under this copy, so it is checked before a word of it is used.
+    copy_shared_words(part.cast(), hp, part.len());
     if !unchanged(row, version) {
         dst.hrelease(hend, hp);
         return false;
     }
-    // SAFETY: as above.
-    let part = unsafe { &*part };
-    arinsal_term::raw::copy_shallow_x(part, &mut { hp }, dst.off_heap());
-    // A copy that is not used stays allocated, since the off-heap list goes through it.
-    unchanged(row, version)
+    if version & FLAT_IMMED_BIT == 0 {
+        // The off-heap things of the copy are those of the row, which stays allocated and is not
+        // rewritten while it has any.
+        let offset = (hp as u64).wrapping_sub(part.cast::<u64>() as u64);
+        finish_shallow_copy(hp, part.len(), offset, dst.off_heap());
+    }
+    true
 }
 
 /// `[Object]` of a set row; `None` when a writer changed it meanwhile.
@@ -645,6 +688,14 @@ pub(in crate::db) fn copy_bag_rows(
     list
 }
 
+/// Field `index` (from 0) of the row whose tuple starts at `words`. A writer may be replacing it, so
+/// it is only used after the version of the row was compared.
+#[inline(always)]
+fn shared_field(words: *const u64, index: usize) -> Term {
+    // SAFETY: the word is a term, now or before.
+    unsafe { Term::from_raw_bits(load_shared_word(words.wrapping_add(index + 1))) }
+}
+
 /// Element `index` (from 0) of a row; `None` when a writer changed the row meanwhile.
 // Port of erts/emulator/beam/erl_db_util.c (db_copy_element_from_ets), OTP-29.1.1.
 #[inline(always)]
@@ -656,22 +707,34 @@ pub(in crate::db) fn copy_row_element(
     let version = version(row)?;
     let block = row_words(row, version);
     let words = block.cast::<u64>();
-    // SAFETY: the arity word, which is never written again, or a field of the row, which is a term;
-    // one that a writer is replacing is only used after the version check below.
-    let word = |at: usize| unsafe { Term::from_raw_bits(words.add(at).read_volatile()) };
-    let arity = (word(0).tagged_word() >> 6) as usize;
+    // The arity word is never written again.
+    let arity = (load_shared_word(words) >> 6) as usize;
     if index >= arity {
         return Some(Err(EtsError::BadArg));
     }
-    let field = |at: usize| word(at + 1);
-    let element = field(index);
+    let element = shared_field(words, index);
     if !element.is_pointer() || element.is_literal() {
         return unchanged(row, version).then_some(Ok(element));
     }
+    copy_row_part(row, version, (element, index, arity), dst).map(Ok)
+}
+
+/// The element `index` of a row, which is a pointer into its words: these are contiguous, up to
+/// those of the next field that has any.
+// Port of erts/emulator/beam/erl_db_util.c (db_copy_element_from_ets), OTP-29.1.1.
+#[inline(never)]
+fn copy_row_part(
+    row: &HashNode,
+    version: u64,
+    (element, index, arity): (Term, usize, usize),
+    dst: &mut ProcessHeapHandle<'_>,
+) -> Option<Term> {
+    let block = row_words(row, version);
+    let words = block.cast::<u64>();
     let word_index =
         |term: Term| ((term.tagged_word() & !7) as usize).wrapping_sub(words as usize) / 8;
     let end = (index + 1..arity)
-        .map(field)
+        .map(|at| shared_field(words, at))
         .find(|next| next.is_pointer() && !next.is_literal())
         .map_or(block.len(), word_index);
     if !unchanged(row, version) {
@@ -682,11 +745,11 @@ pub(in crate::db) fn copy_row_element(
     let hp = dst.alloc_halloc(part.len());
     let block = (hp, hp.wrapping_add(part.len()));
     copy_part(row, version, part, block, dst).then(|| {
-        Ok(if element.is_list() {
+        if element.is_list() {
             arinsal_term::raw::make_list(hp)
         } else {
             arinsal_term::raw::make_boxed(hp)
-        })
+        }
     })
 }
 
@@ -808,8 +871,8 @@ impl RetireList {
         // SAFETY: the row was given up by its chain. The successor it still names belongs to
         // the chain, so it is forgotten first.
         unsafe {
-            (&raw mut row.as_mut().prefix.next).write(None);
-            drop(HashDbTerm { ptr: row });
+            (&raw mut row.as_mut().prefix.next).write(ChainLink::new());
+            drop(HashDbTerm::owning(row));
         }
     }
 
@@ -877,5 +940,134 @@ impl RetireList {
             list.free_ready(FREE_PER_CALLBACK);
         }
         list.schedule();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::raw::overwrite_self_contained;
+    use super::*;
+    use arinsal_term::raw::{Cons, Tuple};
+    use arinsal_term::{ProcessHeap, VecHeap, exact_eq};
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fields {
+        Immediates,
+        Numbers,
+        Nested,
+    }
+
+    /// An object of which every field but the key tells `n`.
+    fn object(heap: &mut VecHeap, n: i64, kind: Fields) -> Term {
+        let small = Term::small(n).unwrap();
+        let mut fields = [small; 12];
+        fields[0] = Term::small(777).unwrap();
+        let mut build = TermBuilder::new(heap);
+        if kind != Fields::Immediates {
+            fields[2] = build.float(n as f64);
+            fields[7] = build.float(n as f64);
+        }
+        if kind == Fields::Nested {
+            fields[5] = build.list_from_slice(&[fields[2], small, small]);
+            fields[9] = build.tuple(&[fields[5], small]);
+        }
+        build.tuple(&fields)
+    }
+
+    /// `ets:update_element/3` of all fields of the row but the key.
+    fn update_fields(row: &mut HashDbTerm, object: Term) {
+        HashWriter::hold(row);
+        let object = Tuple::try_from(object).unwrap();
+        for (position, new) in (1..).zip(object.elements()).skip(1) {
+            let old = row.data.update_field(position);
+            if new.is_immed() {
+                row.data.write_field(position, new);
+            } else {
+                overwrite_self_contained(old, new, 2);
+            }
+        }
+        HashWriter::end_update(&mut row.data);
+    }
+
+    /// Lookups beside a writer of the same row on plain threads, so that a sanitizer can watch the
+    /// words of the row.
+    fn copies_beside_a_writer(kind: Fields) {
+        crate::nif_test_support::start_nif_test_scheduler();
+        let mut source = VecHeap::new();
+        let first = object(&mut source, 1, kind);
+        let mut row: HashDbTerm = StoredTerm::copy_for_table(None, first, false, 1);
+        let node = row.ptr.as_ptr() as usize;
+        let done = AtomicBool::new(false);
+        let read = || {
+            let row = RowCursor(node as *const HashNode).row().unwrap();
+            let mut copies = 0;
+            while copies == 0 || !done.load(Ordering::Relaxed) {
+                let mut heap = ProcessHeap::new();
+                let mut heap = ProcessHeapHandle(&mut heap);
+                if let Some(list) = copy_set_row(row, &mut heap) {
+                    let copy = Cons::try_from(list).unwrap().head();
+                    let n = Tuple::try_from(copy).unwrap().get(1).unwrap();
+                    let mut expected = VecHeap::new();
+                    let expected = object(&mut expected, n.as_small().unwrap(), kind);
+                    assert!(exact_eq(copy, expected), "a torn row for {n:?}");
+                    copies += 1;
+                }
+                // The last field with words of its own, and one without.
+                for index in [9, 11] {
+                    if let Some(element) = copy_row_element(row, index, &mut heap) {
+                        assert!(arinsal_term::to_owned(element.unwrap()).is_ok());
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(read);
+            }
+            for n in 2..30_000 {
+                let mut source = VecHeap::new();
+                let next = object(&mut source, n, kind);
+                if n % 2 == 0 && kind != Fields::Nested {
+                    update_fields(&mut row, next);
+                } else {
+                    assert!(store_in_place(&mut row, next, 1));
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_copy_of_immediates_beside_a_writer_is_one_state_of_the_row() {
+        copies_beside_a_writer(Fields::Immediates);
+    }
+
+    #[test]
+    fn a_copy_of_numbers_beside_a_writer_is_one_state_of_the_row() {
+        copies_beside_a_writer(Fields::Numbers);
+    }
+
+    #[test]
+    fn a_copy_of_nested_terms_beside_a_writer_is_one_state_of_the_row() {
+        copies_beside_a_writer(Fields::Nested);
+    }
+
+    /// An object with an off-heap thing never gets into a row that a lookup may be copying.
+    #[test]
+    fn off_heap_things_are_not_stored_in_place() {
+        crate::nif_test_support::start_nif_test_scheduler();
+        let mut source = VecHeap::new();
+        let key = Term::small(1).unwrap();
+        let mut build = TermBuilder::new(&mut source);
+        let binary = build.binary(&[7; 200]);
+        let words = arinsal_term::size_object(binary);
+        let plain = build.tuple(&vec![key; words - 1]);
+        let [old, new] = [plain, binary].map(|field| build.tuple(&[key, field]));
+        let mut row: HashDbTerm = StoredTerm::copy_for_table(None, old, false, 1);
+        assert_eq!(row.term_size_words(), arinsal_term::size_object(new));
+        assert!(!store_in_place(&mut row, new, 1));
+        assert!(held(&row), "no lookup copies what is left of the row");
+        assert_eq!(row.data.first_oh(), 0);
     }
 }

@@ -12,6 +12,7 @@ use crate::db::tree::TreeRoot;
 use crate::db::{DB_BAG, DB_DUPLICATE_BAG, HASH_DBTERM_OFFSET};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{erts_encode_ext_ets, erts_encode_ext_size_ets};
+use arinsal_term::raw::shared_words::{copy_shared_words, store_shared_word};
 use arinsal_term::raw::{
     Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
 };
@@ -422,15 +423,12 @@ impl StoredTerm {
         unsafe { Term::from_raw_bits(tpl.add(position).read()) }
     }
 
-    /// Replace the word at a validated one-based tuple position.
+    /// Replace the word at a validated one-based tuple position. A lookup without a lock may load
+    /// it at the same time.
     #[inline(always)]
     pub(in crate::db) fn write_field(&mut self, position: usize, value: Term) {
-        // SAFETY: the verified field belongs to the exclusively held tuple.
-        unsafe {
-            self.words_mut_ptr()
-                .add(position)
-                .write(value.tagged_word())
-        };
+        let field = self.words_mut_ptr().wrapping_add(position);
+        store_shared_word(field, value.tagged_word());
     }
 
     /// Snapshot the original tuple before writing pointers into an uncompressed row.
@@ -518,11 +516,12 @@ pub(in crate::db) fn self_contained_words(term: Term) -> Option<usize> {
     matches!(header & 63, 0x08 | 0x0c | 0x18 | 0x20).then_some((header >> 6) as usize + 1)
 }
 
-/// Copy a self-contained value into a same-sized boxed field of an uncompressed row.
+/// Copy a self-contained value into a same-sized boxed field of an uncompressed row, which a lookup
+/// without a lock may copy at the same time.
 pub(in crate::db) fn overwrite_self_contained(old: Term, new: Term, words: usize) {
-    // SAFETY: the old field is exclusively held, both objects are live for words words,
-    // and neither owns references or points into the other allocation.
-    unsafe { std::ptr::copy_nonoverlapping(new.raw_ptr(), old.raw_ptr().cast_mut(), words) };
+    // SAFETY: the old field is exclusively held but for such lookups, both objects are live for
+    // `words` words, and neither owns references or points into the other allocation.
+    unsafe { copy_shared_words(new.raw_ptr(), old.raw_ptr().cast_mut(), words) };
 }
 
 const STACK_ARRAY_BYTES: usize = STACK_NEED * size_of::<NonNull<TreeNode>>();
@@ -587,7 +586,7 @@ impl DbTreeStack {
         }
         while let Some(ptr) = self.pop() {
             // SAFETY: during deletion the static stack owns each node pushed by push_owned.
-            let mut node = super::TreeDbTerm { ptr };
+            let mut node = super::TreeDbTerm::owning(ptr);
             loop {
                 if let Some(child) = node.prefix.left.take().or_else(|| node.prefix.right.take()) {
                     self.push_owned(node);

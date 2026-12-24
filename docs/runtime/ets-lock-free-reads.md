@@ -19,8 +19,8 @@ therefore follow any pointer that it finds.
 **A row has a version.** The size word of a row also holds a 22-bit version. A writer that changes a row in
 place, for example `ets:update_counter/3`, makes the version odd first and even again afterwards. A lookup
 copies the row and then compares the version. A row whose version is used up is moved to a new block, so
-that a version never repeats while a lookup runs. Rows with data outside the row, such as large binaries,
-are always replaced and never rewritten.
+that a version never repeats while a lookup runs. In a row with data outside the row, such as a large binary,
+only small integers, atoms and numbers change in place; any other change replaces the row.
 
 **A chain changes with one store.** Inserting, replacing and removing a row each change one link. Splitting
 or joining buckets, removing several rows of one key from a bag, and the changes that `ets:select_delete/2`,
@@ -53,7 +53,13 @@ be impossible, and possible in the same test with one barrier less.
 - **A copy belongs to one version** (`row_update`). The writer stores the odd version, then a release fence,
   then the words, then the even version with release. The lookup loads the version with acquire, copies, and
   loads the version again after an acquire fence. A copy with one newer word finds a newer version. A version
-  that is used up moves the row to a new block (`row_version_reused`).
+  that is used up moves the row to a new block (`row_version_reused`). Both sides access every word of the row
+  with relaxed atomic loads and stores, so that this also holds in the memory model of Rust and C
+  (`c11_row_update`): with plain words it would be a data race (`c11_row_update-plain_words`).
+- **Nothing in a copy is used before the check.** The words go to the heap of the caller first. Only when the
+  version is still the same are the pointers in them adjusted and references to large binaries, processes of other
+  nodes and the like taken, all from the private copy. The row itself keeps these alive: it is not freed before
+  the lookup ends, and a change in place never touches them.
 - **A link leads to a complete row** (`row_publish`), a directory entry to a complete segment
   (`segment_reuse`), and a name to a complete table (`name_slot_reuse`): a store with release, a load with
   acquire. This also holds when the place was used before and the lookup came with an old size.
@@ -75,10 +81,11 @@ be impossible, and possible in the same test with one barrier less.
 
 `persistent_term` publishes terms and tables the same way (`persistent_term_put`, `persistent_term_table`).
 
-The copy of a row reads plain words that a writer can change. The version check discards such a copy, and the
-machine instructions are ordered as above, but in the memory model of Rust and C this is a data race
-(`c11_row_update-plain_words`), as in every sequence lock without atomic data. The compiler is not known to
-break it; there is no proof that it never will.
+The compiler does not join atomic loads into wide ones, so three words and more are copied with vector registers in
+inline assembly: 32 bytes per instruction on arm64, 16 on x86-64, and 32 there for more than 16 words when
+the processor has AVX. In the memory model such a block is a set of relaxed atomic loads of the words. It may
+load a word more than once and take a part from each load, which covers a processor that splits a vector
+access. The version check discards such a word like any other.
 
 ## What stays the same
 

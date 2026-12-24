@@ -1,5 +1,5 @@
 //! Lookups without the table lock beside writers: every case runs on `erl` too, with 4 schedulers.
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl, timeout_scale};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
 use similar_asserts::assert_eq;
@@ -64,8 +64,13 @@ fn compare_module(module: &str, source: &str, function: &str, calls: &[Vec<Owned
     let beam = erl.compile_named(module, source, &[]).unwrap();
     erl.load(module, &beam).unwrap();
     crate::common::load_fixture(&mut crate::common::node(), &beam).unwrap();
+    // Many processes on few cores: a loaded machine needs longer than the usual limit.
+    let limit = CallOptions {
+        timeout_ms: Some(120_000 * timeout_scale()),
+        ..CallOptions::default()
+    };
     for args in calls {
-        let expected = erl.call(module, function, args);
+        let expected = erl.call_opts(module, function, args, &limit).result;
         let mut heap = VecHeap::new();
         let terms: Vec<_> = args
             .iter()
@@ -236,4 +241,9 @@ fn rows_of_a_private_time_are_never_seen() {
 #[test]
 fn a_part_of_a_list_for_one_key_is_never_seen() {
     scene("whole");
+}
+
+#[test]
+fn a_value_of_any_kind_replaces_one_of_any_other_beside_lookups() {
+    compare("values", &sets());
 }

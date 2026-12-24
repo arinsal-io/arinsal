@@ -1,0 +1,21 @@
+C c11_row_update-no_writer_fence
+(* expect: Sometimes
+The fence around the copy is needed on the side of the writer too. *)
+{}
+P0(atomic_int* v, atomic_int* a, atomic_int* b) {
+  atomic_store_explicit(v, 1, memory_order_relaxed);
+  atomic_store_explicit(a, 1, memory_order_relaxed);
+  atomic_store_explicit(b, 1, memory_order_relaxed);
+  atomic_store_explicit(v, 2, memory_order_release);
+}
+P1(atomic_int* v, atomic_int* a, atomic_int* b) {
+  int r1 = atomic_load_explicit(v, memory_order_acquire);
+  int r2 = atomic_load_explicit(a, memory_order_relaxed);
+  int r3 = atomic_load_explicit(b, memory_order_relaxed);
+  int r5 = atomic_load_explicit(a, memory_order_relaxed);
+  atomic_thread_fence(memory_order_acquire);
+  int r4 = atomic_load_explicit(v, memory_order_relaxed);
+}
+exists
+((1:r1=0 /\ 1:r4=0 /\ (1:r2=1 \/ 1:r3=1 \/ 1:r5=1)) \/
+ (1:r1=2 /\ 1:r4=2 /\ (1:r2=0 \/ 1:r3=0 \/ 1:r5=0)))

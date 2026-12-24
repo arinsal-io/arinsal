@@ -1,4 +1,5 @@
 //! Port of erts/emulator/beam/copy.c, OTP-29.1.1.
+use super::shared_words::{copy_shared_words, store_shared_word};
 use super::{OffHeapHeader, load_at as load, store_at as store};
 use crate::heap::{
     OffHeapKind, OffHeapThing, link_magic_thing, link_node_thing, off_heap_node_kind,
@@ -322,7 +323,7 @@ pub fn copy_object_x<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H, extra: usiz
         return root;
     }
     let mut hp = dst.alloc_halloc_with_extra(size, extra);
-    copy_struct_x(root, &mut hp, size, dst, None)
+    copy_struct_x::<_, false>(root, &mut hp, size, dst, None)
 }
 
 /// `NC_HEAP_SIZE(nc)`: heap words `store_nc` needs for a node container (pid, port or reference);
@@ -409,7 +410,7 @@ pub unsafe fn copy_struct_at<H: HeapAlloc + ?Sized>(
     hpp: &mut *mut u64,
     off_heap: &mut H,
 ) -> Term {
-    copy_struct_x(root, hpp, size, off_heap, None)
+    copy_struct_x::<_, false>(root, hpp, size, off_heap, None)
 }
 
 /// `copy_struct_litopt(obj, sz, &hp, off_heap, litopt)` at a reserved destination.
@@ -426,7 +427,7 @@ pub unsafe fn copy_struct_litopt_at<H: HeapAlloc + ?Sized>(
     off_heap: &mut H,
     literals: &LiteralAreas,
 ) -> Term {
-    copy_struct_x(root, hpp, size, off_heap, Some(literals))
+    copy_struct_x::<_, false>(root, hpp, size, off_heap, Some(literals))
 }
 
 /// Copy a sized ETS field at the destination cursor, keeping its root at the front.
@@ -442,21 +443,68 @@ pub unsafe fn copy_ets_element_into<H: HeapAlloc + ?Sized>(
     hpp: &mut *mut u64,
     off_heap: &mut H,
 ) -> Term {
+    copy_ets_element_x::<H, false>(root, size, hpp, off_heap)
+}
+
+/// [`copy_ets_element_into`] a table row that lookups without a lock may copy meanwhile
+/// (docs/runtime/ets-lock-free-reads.md). Non-value for a term with off-heap things, which does
+/// not go into such a row; some of its words may then be written.
+///
+/// # Safety
+/// As for [`copy_ets_element_into`].
+#[inline]
+pub unsafe fn copy_ets_element_shared(root: Term, size: usize, hpp: &mut *mut u64) -> Term {
+    copy_ets_element_x::<_, true>(root, size, hpp, &mut BlockHeap::over_uninit(&mut []))
+}
+
+#[inline(always)]
+fn copy_ets_element_x<H: HeapAlloc + ?Sized, const SHARED: bool>(
+    root: Term,
+    size: usize,
+    hpp: &mut *mut u64,
+    off_heap: &mut H,
+) -> Term {
     if size == 0 {
         return root;
     }
     let start = *hpp;
     let copy = if let Some((head, tail)) = immediate_head(root) {
-        store(start, head.0);
+        put::<SHARED>(start, head.0);
         *hpp = start.wrapping_add(2);
-        let tail = copy_struct_x(tail, hpp, size - 2, off_heap, None);
-        store(start.wrapping_add(1), tail.0);
+        let tail = copy_struct_x::<H, SHARED>(tail, hpp, size - 2, off_heap, None);
+        if SHARED && tail.is_non_value() {
+            return tail;
+        }
+        put::<SHARED>(start.wrapping_add(1), tail.0);
         Term::from_ptr(start, 1)
     } else {
-        copy_struct_x(root, hpp, size, off_heap, None)
+        copy_struct_x::<H, SHARED>(root, hpp, size, off_heap, None)
     };
-    debug_assert_eq!(copy.0 & !7, start as u64);
+    debug_assert!(copy.0 & !7 == start as u64 || SHARED && copy.is_non_value());
     copy
+}
+
+/// Write a word of a copy; `SHARED` as in [`copy_ets_element_shared`].
+#[inline(always)]
+fn put<const SHARED: bool>(to: *mut u64, word: u64) {
+    if SHARED {
+        store_shared_word(to, word);
+    } else {
+        store(to, word);
+    }
+}
+
+/// Write `words` words of a copy.
+///
+/// Contract: the words at `from` are live, and those at `to` are reserved for the copy.
+#[inline(always)]
+fn put_words<const SHARED: bool>(from: *const u64, to: *mut u64, words: usize) {
+    if SHARED {
+        copy_shared_words(from, to, words);
+    } else {
+        // SAFETY: a live source and its reserved destination are disjoint.
+        unsafe { std::ptr::copy_nonoverlapping(from, to, words) };
+    }
 }
 
 /// Whether `block` is a self-contained heap block that [`copy_shallow`] can copy word by word:
@@ -654,13 +702,13 @@ fn copy_struct_alloc<H: HeapAlloc + ?Sized>(
         return root;
     }
     let mut hpp = dst.alloc_halloc(size);
-    copy_struct_x(root, &mut hpp, size, dst, litopt)
+    copy_struct_x::<_, false>(root, &mut hpp, size, dst, litopt)
 }
 
 /// Cheney copy into one pre-sized heap block. Constant cons cells and leaf
 /// objects grow down from the end; objects with children grow up from the start.
 /// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
-fn copy_struct_x<H: HeapAlloc + ?Sized>(
+fn copy_struct_x<H: HeapAlloc + ?Sized, const SHARED: bool>(
     root: Term,
     hpp: &mut *mut u64,
     size: usize,
@@ -670,7 +718,7 @@ fn copy_struct_x<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return root;
     }
-    let layout = copy_struct_into_layout::<H, true>(root, *hpp, size, dst, litopt);
+    let layout = copy_struct_into_layout::<H, true, SHARED>(root, *hpp, size, dst, litopt);
     *hpp = hpp.wrapping_add(size);
     layout.root
 }
@@ -800,6 +848,15 @@ struct CopyLayout {
     back_words: usize,
 }
 
+impl CopyLayout {
+    /// A shared copy met an off-heap thing.
+    const REFUSED: Self = Self {
+        root: Term::NON_VALUE,
+        front_words: 0,
+        back_words: 0,
+    };
+}
+
 fn copy_struct_into_partial<H: HeapAlloc + ?Sized>(
     root: Term,
     base: *mut u64,
@@ -807,7 +864,7 @@ fn copy_struct_into_partial<H: HeapAlloc + ?Sized>(
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
 ) -> CopyLayout {
-    copy_struct_into_layout::<H, false>(root, base, available, dst, litopt)
+    copy_struct_into_layout::<H, false, false>(root, base, available, dst, litopt)
 }
 
 #[inline(always)]
@@ -827,7 +884,7 @@ fn is_kept_literal(
     !areas.in_purge_area(address)
 }
 
-fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
+fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool, const SHARED: bool>(
     root: Term,
     base: *mut u64,
     size: usize,
@@ -862,41 +919,41 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
             // L_copy_list.
             let mut objp = (obj.0 - 1) as *const u64;
             if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
-                store(argp, obj.0);
+                put::<SHARED>(argp, obj.0);
             } else {
                 'list: loop {
                     let tp = argp;
                     let elem = Term(load(objp));
                     let tailp = if elem.is_immed() {
                         hbot = hbot.wrapping_sub(2);
-                        store(hbot, elem.0);
+                        put::<SHARED>(hbot, elem.0);
                         hbot.wrapping_add(1)
                     } else {
-                        store(htop, elem.0);
+                        put::<SHARED>(htop, elem.0);
                         let tailp = htop.wrapping_add(1);
                         htop = htop.wrapping_add(2);
                         tailp
                     };
-                    store(tp, Term::from_ptr(tailp.wrapping_sub(1), 1).0);
+                    put::<SHARED>(tp, Term::from_ptr(tailp.wrapping_sub(1), 1).0);
                     argp = tailp;
                     obj = Term(load(objp.wrapping_add(1)));
                     if obj.0 & 3 != 1 {
                         match obj.0 & 3 {
                             2 => continue 'copy,
                             3 => {
-                                store(argp, obj.0);
+                                put::<SHARED>(argp, obj.0);
                                 break 'list;
                             }
                             _ => {
                                 debug_assert!(false, "copy_struct bad list tail {:#x}", obj.0);
-                                store(argp, obj.0);
+                                put::<SHARED>(argp, obj.0);
                                 break 'list;
                             }
                         }
                     }
                     objp = (obj.0 - 1) as *const u64;
                     if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
-                        store(argp, obj.0);
+                        put::<SHARED>(argp, obj.0);
                         break 'list;
                     }
                 }
@@ -905,7 +962,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
             // L_copy_boxed.
             let mut objp = (obj.0 - 2) as *const u64;
             if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
-                store(argp, obj.0);
+                put::<SHARED>(argp, obj.0);
             } else {
                 let hdr = load(objp);
                 // Debug-only: the sized block must hold this object (erts copy_struct
@@ -918,14 +975,22 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                     (hbot as usize).wrapping_sub(htop as usize) / 8
                 );
                 match hdr & 63 {
+                    SUB_BITS | EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF if SHARED => {
+                        return CopyLayout::REFUSED;
+                    }
+                    REF if SHARED
+                        && crate::is_magic_ref_thing_with_hdr(hdr, load(objp.wrapping_add(1))) =>
+                    {
+                        return CopyLayout::REFUSED;
+                    }
                     ARITY => {
                         let n = (hdr >> 6) as usize;
                         if n == 0 {
-                            store(argp, crate::global_empty_tuple().0);
+                            put::<SHARED>(argp, crate::global_empty_tuple().0);
                         } else {
-                            store(argp, Term::from_ptr(htop, 2).0);
+                            put::<SHARED>(argp, Term::from_ptr(htop, 2).0);
                             let tp = htop;
-                            store(htop, load(objp));
+                            put::<SHARED>(htop, load(objp));
                             htop = htop.wrapping_add(1);
                             objp = objp.wrapping_add(1);
                             let mut const_flag = true;
@@ -935,7 +1000,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                                 if !elem.is_immed() {
                                     const_flag = false;
                                 }
-                                store(htop, elem.0);
+                                put::<SHARED>(htop, elem.0);
                                 htop = htop.wrapping_add(1);
                             }
                             if const_flag {
@@ -945,10 +1010,9 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                     }
                     RECORD => {
                         let n = (hdr >> 6) as usize;
-                        store(argp, Term::from_ptr(htop, 2).0);
+                        put::<SHARED>(argp, Term::from_ptr(htop, 2).0);
                         let words = n + 1;
-                        // SAFETY: the live record and its reserved destination are disjoint.
-                        unsafe { std::ptr::copy_nonoverlapping(objp, htop, words) };
+                        put_words::<SHARED>(objp, htop, words);
                         htop = htop.wrapping_add(words);
                     }
                     SUB_BITS => {
@@ -958,16 +1022,15 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                         let nfree = ((hdr >> 16) & 255) as usize;
                         let words = 2 + nfree;
                         let dst_fun = htop;
-                        // SAFETY: the live fun and its reserved destination are disjoint.
-                        unsafe { std::ptr::copy_nonoverlapping(objp, dst_fun, words) };
+                        put_words::<SHARED>(objp, dst_fun, words);
                         htop = htop.wrapping_add(words);
-                        store(argp, Term::from_ptr(dst_fun, 2).0);
+                        put::<SHARED>(argp, Term::from_ptr(dst_fun, 2).0);
                     }
                     EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
                         htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, false);
                     }
                     MAP => {
-                        htop = copy_map(objp, hdr, argp, htop);
+                        htop = copy_map::<SHARED>(objp, hdr, argp, htop);
                     }
                     REF if crate::is_magic_ref_thing_with_hdr(hdr, load(objp.wrapping_add(1))) => {
                         let owner = crate::MagicBin::thing_owner(load(objp.wrapping_add(1)), true);
@@ -978,9 +1041,8 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                     _ => {
                         let words = ((hdr >> 6) as usize) + 1;
                         hbot = hbot.wrapping_sub(words);
-                        // SAFETY: the sized destination reserves disjoint words for this leaf.
-                        unsafe { std::ptr::copy_nonoverlapping(objp, hbot, words) };
-                        store(argp, Term::from_ptr(hbot, 2).0);
+                        put_words::<SHARED>(objp, hbot, words);
+                        put::<SHARED>(argp, Term::from_ptr(hbot, 2).0);
                     }
                 }
             }
@@ -1027,7 +1089,12 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
     }
 }
 
-fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: *mut u64) -> *mut u64 {
+fn copy_map<const SHARED: bool>(
+    objp: *const u64,
+    hdr: u64,
+    argp: *mut u64,
+    htop: *mut u64,
+) -> *mut u64 {
     // Port of copy.c:910-932. Flatmap words are header, size, keys, values.
     // HAMT heads copy the header then fall through to the node payload.
     let tp = htop;
@@ -1035,25 +1102,22 @@ fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: *mut u64) -> *mut 
     match map_type {
         0 => {
             let words = usize::from_ne_bytes(load(objp.wrapping_add(1)).to_ne_bytes()) + 3;
-            store(argp, Term::from_ptr(tp, 2).0);
-            // SAFETY: size_object_x reserved these words separately from the live flatmap.
-            unsafe { std::ptr::copy_nonoverlapping(objp, tp, words) };
+            put::<SHARED>(argp, Term::from_ptr(tp, 2).0);
+            put_words::<SHARED>(objp, tp, words);
             tp.wrapping_add(words)
         }
         2 | 3 => {
-            store(tp, load(objp));
+            put::<SHARED>(tp, load(objp));
             // Port of erts/emulator/beam/erl_term.h (MAP_HEADER_VAL), OTP-29.1.1.
             let n = 1 + ((hdr >> 16) & 0xffff).count_ones() as usize;
-            // SAFETY: the source head and its reserved destination each cover the payload.
-            unsafe { std::ptr::copy_nonoverlapping(objp.wrapping_add(1), tp.wrapping_add(1), n) };
-            store(argp, Term::from_ptr(tp, 2).0);
+            put_words::<SHARED>(objp.wrapping_add(1), tp.wrapping_add(1), n);
+            put::<SHARED>(argp, Term::from_ptr(tp, 2).0);
             tp.wrapping_add(1 + n)
         }
         1 => {
             let n = 1 + ((hdr >> 16) & 0xffff).count_ones() as usize;
-            // SAFETY: size_object_x reserved space for this live HAMT node's header and slots.
-            unsafe { std::ptr::copy_nonoverlapping(objp, tp, n) };
-            store(argp, Term::from_ptr(tp, 2).0);
+            put_words::<SHARED>(objp, tp, n);
+            put::<SHARED>(argp, Term::from_ptr(tp, 2).0);
             tp.wrapping_add(n)
         }
         _ => {

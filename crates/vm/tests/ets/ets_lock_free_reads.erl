@@ -3,7 +3,7 @@
 -module(ets_lock_free_reads).
 -export([model/2, rows/1, counters/1, resize/1, bag/1, long_bag/0, batch/1, delete_table/0,
          named/0, protection/0, owners/0, fixed/1, traversal_writers/1, traversal_steps/1, compressed/0,
-         errors/0, versions/1, reclaim/0]).
+         errors/0, versions/1, reclaim/0, values/1]).
 
 %% Run `Read(State)` in a loop on several schedulers while `Write()` runs once.
 beside(Read, Write) ->
@@ -526,3 +526,52 @@ freed(Limit, N) ->
         true -> true;
         false -> receive after 50 -> freed(Limit, N - 1) end
     end.
+
+%% An object with a value of every kind replaces one with a value of every other kind, for keys of
+%% every kind, beside lookups that must see one of the two.
+values(Options) ->
+    T = share(ets:new(t, [public | Options])),
+    N = list_to_integer("1"),
+    Values = [N, 1.5 * N, 2.5 * N, (1 bsl 70) + N, -(1 bsl 70) - N, <<N>>, <<N, N:40>>, <<N:7>>,
+              binary:copy(<<N>>, 100), binary:copy(<<2>>, 100 * N),
+              binary:part(binary:copy(<<N>>, 200), 3, 90), [N, N], [N | 2.0], [[N], [2]], [2.0 * N, N],
+              {}, {N}, {N, {2.0, [N]}}, [{}], #{}, #{N => [N]}, maps:from_keys(lists:seq(N, 50), N),
+              fun() -> N + 0.5 end, fun erlang:length/1, make_ref(), self(),
+              lists:seq(N, 70), lists:duplicate(20, <<N:16>>), atomics:new(1, [])],
+    Keys = [key(I) || I <- lists:seq(0, 4)],
+    Now = ets:new(now, [public]),
+    ets:insert(Now, {pair, none, none}),
+    Read = fun(undefined) -> 0;
+              (I) ->
+                   [{_, A, B}] = ets:lookup(Now, pair),
+                   Key = lists:nth(1 + I rem 5, Keys),
+                   Found = ets:lookup(T, Key),
+                   Element = ets:lookup_element(T, Key, 3, none),
+                   case ets:lookup(Now, pair) of
+                       [{_, A, B}] when A =/= none ->
+                           Rows = [[{Key, V, V, a, V}] || V <- [A, B]],
+                           case lists:member(Found, Rows) andalso lists:member(Element, [A, B]) of
+                               true -> I + 1;
+                               false -> {bad, {Key, A, B, Found, Element}}
+                           end;
+                       _ -> I + 1
+                   end
+           end,
+    Write = fun() ->
+                    [begin
+                         ets:insert(Now, {pair, none, none}),
+                         [ets:insert(T, {K, A, A, a, A}) || K <- Keys],
+                         ets:insert(Now, {pair, A, B}),
+                         [begin
+                              true = ets:insert(T, {K, B, B, a, B}),
+                              [{K, B, B, a, B}] = ets:lookup(T, K),
+                              B = ets:lookup_element(T, K, 2),
+                              B = ets:lookup_element(T, K, 5)
+                          end || K <- Keys]
+                     end || A <- Values, B <- Values],
+                    ok
+            end,
+    Result = beside(Read, Write),
+    erlang:garbage_collect(),
+    ets:delete(T),
+    Result.

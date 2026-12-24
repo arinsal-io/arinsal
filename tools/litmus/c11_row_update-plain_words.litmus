@@ -1,7 +1,6 @@
 C c11_row_update-plain_words
 (* expect: Undef
-The same with plain words, as the row is really copied: a data race in the language model,
-which no version check can undo. See docs/runtime/ets-lock-free-reads.md. *)
+The same with plain words: a data race in the language model, which no version check can undo. *)
 {}
 P0(atomic_int* v, int* a, int* b) {
   atomic_store_explicit(v, 1, memory_order_relaxed);
