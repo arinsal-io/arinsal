@@ -10,9 +10,20 @@
 //! erts/emulator/beam/erl_ao_firstfit_alloc.c (`aoff_add_pooled_mbc`, `aoff_remove_pooled_mbc`,
 //! `aoff_lookup_pooled_mbc`), OTP-29.1.1.
 
-use super::*;
+use super::blockscan::BlockscanCursor;
+use super::layout::{
+    CARRIER_ALLCTR_WORD, CRR_ALCTR_FLG_HOMECOMING, CRR_ALCTR_FLG_IN_POOL, CRR_ALCTR_FLG_MASK,
+    CarrierLayout, CarrierPoolLayout, FREE, LAST, MBC_FBLK_SZ_MASK, SACRR_UNIT_SZ, crr_allctr_word,
+    get_used_allctr, is_sbc_blk_hdr,
+};
+use super::stats::inc_cc;
+use super::strategy::aoff_crr_order;
+use super::{
+    ALLOCATOR_COUNT, AllctrState, Allocation, BLOCK_HEADER, CarrierList, WORD, percent_limit,
+};
 use crate::ddq::{DdStatus, set_node_info};
-use crate::raw::CpoolRef;
+use crate::raw::{CarrierRef, CpoolRef, WordView};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `offsetof(Carrier_t, cpool)`: a pool node is the `cpool` field of its carrier.
 pub(super) const CPOOL_BYTE: usize = std::mem::offset_of!(CarrierLayout, cpool);

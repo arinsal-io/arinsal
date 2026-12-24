@@ -1,12 +1,13 @@
 //! The block free path.
 //! Port of erts/emulator/beam/erl_alloc_util.c (mbc_free, sbc_free, alcu_free), OTP-29.1.1.
 
+use super::discard::MemDiscardRegion;
 use super::layout::{
     CRR_ALCTR_FLG_IN_POOL, FREE, LAST, MBC_ABLK_SZ_MASK, MBC_FBLK_SZ_MASK, PREV_FREE,
     SBC_BLK_SZ_MASK, SBC_HEADER, ablk_to_mbc, blk_to_sbc, is_sbc_blk_hdr,
 };
 use super::stats::{dec_cc, inc_cc};
-use super::{AllctrState, Allocation, MemDiscardRegion, WORD, cpool};
+use super::{AllctrState, Allocation, WORD, cpool};
 use crate::raw::{CarrierRef, WordView};
 use crate::typed::allocator_abort;
 use std::sync::atomic::Ordering;

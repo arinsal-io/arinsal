@@ -6,7 +6,9 @@
 // Beyond erts, which discards free pages only in carriers it abandons
 // (docs/runtime/resident-memory.md).
 
-use super::*;
+use super::layout::{AOFF_BLK_ORDER_WORD, FOOTER, MBC_FBLK_SZ_MASK};
+use super::{AllctrState, FF_BF, FreePages, WORD};
+use crate::raw::{CarrierRef, page_size};
 use arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout;
 
 /// `ERTS_SSI_AUX_WORK_FREE_PAGES`: the periodic look at the free blocks of a scheduler's
