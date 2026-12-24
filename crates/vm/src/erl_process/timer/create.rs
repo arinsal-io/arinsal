@@ -5,7 +5,7 @@
 //! Port of erts/emulator/beam/erl_hl_timer.c (ErtsTmrType, ErtsCreateTimerFunc, create_tw_timer,
 //! create_hl_timer, init_btm_specifics), OTP-29.1.1.
 
-use super::TimerCallback;
+use super::callback_timer::TimerCallback;
 use super::expiry::{tw_bif_timer_timeout, tw_callback_timeout, tw_port_timeout, tw_proc_timeout};
 use super::raw::{
     ERTS_TMR_ROFLG_BIF_TMR, ERTS_TMR_ROFLG_CALLBACK, ERTS_TMR_ROFLG_HLT, ERTS_TMR_ROFLG_PORT,

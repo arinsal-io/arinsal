@@ -466,11 +466,6 @@ impl TimerTree {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct SameTimeListYieldState {
-    dummy: i32,
-}
-
 // Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_insert), OTP-29.1.1.
 pub(super) fn same_time_list_insert(root: TimerPtr, timer: TimerPtr) {
     let Some(first) = root.time_same_time() else {
@@ -524,11 +519,9 @@ pub(super) fn same_time_list_new_root(root: TimerPtr) {
 // OTP-29.1.1.
 pub(super) fn same_time_list_foreach_destroy_yielding(
     root: TimerPtr,
-    state: &SameTimeListYieldState,
     limit: usize,
     mut op: impl FnMut(TimerPtr),
 ) -> bool {
-    debug_assert_eq!(state.dummy, 0);
     let Some(mut timer) = root.time_same_time() else {
         return false;
     };

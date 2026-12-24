@@ -5,11 +5,12 @@
 //! proc_timeout_common, hlt_port_timeout, hlt_timeout, hlt_service_timeout, tw_bif_timer_timeout,
 //! tw_proc_timeout, tw_port_timeout, tw_callback_timeout), OTP-29.1.1.
 
+use super::port_timer::port_timeout_common;
 use super::raw::TimerPtr;
 use super::service::TimerService;
 use super::time_tree::{NOT_IN_TABLE, same_time_list_foreach_destroy_yielding};
 use super::timeout_pos::get_timeout_pos;
-use super::{PTMR_FIRING, PTMR_NONE, PTMR_PARKED, PTMR_TIMEDOUT, port_timeout_common};
+use super::{PTMR_FIRING, PTMR_NONE, PTMR_PARKED, PTMR_TIMEDOUT};
 use crate::erl_time_sup::erts_get_monotonic_time;
 use arinsal_term::message::MessageData;
 use arinsal_term::{Term, atoms};
@@ -104,7 +105,7 @@ pub(super) fn hlt_service_timeout(esdp: &crate::ErtsSchedulerData) {
         .next_timeout
         .get()
         .expect("service timer's next timeout");
-    let yield_root = service.yielding.root.get();
+    let yield_root = service.yield_root.get();
     debug_assert!(yield_root.is_none_or(|root| root == timer));
     debug_assert!(timer.hl_timeout() <= esdp.last_monotonic_time.get() / 1_000_000);
     if yield_root.is_none() {
@@ -113,17 +114,14 @@ pub(super) fn hlt_service_timeout(esdp: &crate::ErtsSchedulerData) {
     }
 
     let yielding = (timer.time_same_time().is_some() || yield_root.is_some())
-        && same_time_list_foreach_destroy_yielding(
-            timer,
-            &service.yielding.state,
-            TIMEOUT_YIELD_LIMIT,
-            |index| hlt_timeout(service, index),
-        );
+        && same_time_list_foreach_destroy_yielding(timer, TIMEOUT_YIELD_LIMIT, |index| {
+            hlt_timeout(service, index)
+        });
     let next = if yielding {
-        service.yielding.root.set(Some(timer));
+        service.yield_root.set(Some(timer));
         Some(timer)
     } else {
-        service.yielding.root.set(None);
+        service.yield_root.set(None);
         hlt_timeout(service, timer);
         let next = service.time_tree.smallest();
         service.next_timeout.set(next);

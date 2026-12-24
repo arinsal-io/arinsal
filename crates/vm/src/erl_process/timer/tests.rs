@@ -1,12 +1,12 @@
 //! Unit tests of the timer service: the time tree, the wheel, BIF timers, pause and resume of
 //! BIF timers, and cancellation across schedulers.
 
+use super::bif_timer::{access_btm, cancel_bif_timer};
 use super::create::{ErtsCreateTimerFunc, ErtsTmrType, create_hl_timer, create_tw_timer};
+use super::paused_bif_timer::erts_pause_bif_timers;
 use super::raw::{self, TimerPtr, UnreadDeadlines, handle_canceled_queue};
 use super::timeout_pos::{BIF_TIMER_SHORT_TIME, get_timeout_pos};
-use super::{
-    TimerService, access_btm, cancel_bif_timer, erts_create_timer_service, erts_pause_bif_timers,
-};
+use super::{TimerService, erts_create_timer_service};
 use crate::erl_time_sup::erts_get_monotonic_time;
 use crate::twheel::{TIMER_WHEEL_MSEC, TimerWheel};
 use crate::unique::ordinary_ref_words;
@@ -39,8 +39,7 @@ impl Drop for ObservedMessage {
         let root = crate::erts_get_scheduler_data(|esdp| {
             esdp.timer_service()
                 .unwrap()
-                .yielding
-                .root
+                .yield_root
                 .get()
                 .map(|t| t.refn_value())
         })
@@ -738,7 +737,7 @@ fn same_time_time_tree_yields_after_one_hundred_before_the_representative() {
         deliveries.contains(&(refn(102), Some(refn(1)))),
         "next service callback sees the yielded representative"
     );
-    assert!(wheel.yielding.root.get().is_none());
+    assert!(wheel.yield_root.get().is_none());
     assert!(wheel.next_timeout.get().is_none());
     assert!(!wheel.service_timer.is_active());
     similar_asserts::assert_eq!(thread_progress(), 205);

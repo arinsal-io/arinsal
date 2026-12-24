@@ -6,6 +6,7 @@
 //! erts_handle_canceled_timers, ERTS_TMR_CANCELED_TIMER_LIMIT), OTP-29.1.1.
 
 use super::raw::{self, TimerPtr, cq_enqueue, handle_canceled_queue};
+use crate::erl_process::erts_notify_canceled_timer;
 
 // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_TMR_CANCELED_TIMER_LIMIT), OTP-29.1.1.
 const ERTS_TMR_CANCELED_TIMER_LIMIT: usize = 100;
@@ -44,7 +45,7 @@ pub(super) fn queue_canceled_timer(
         .canceled_queue;
     // A dirty scheduler has `esdp->no == 0`.
     if cq_enqueue(cq, tmr, rsched_id as isize - esdp.no() as isize) {
-        super::erts_notify_canceled_timer(esdp, rsched_id);
+        erts_notify_canceled_timer(esdp, rsched_id);
     }
 }
 

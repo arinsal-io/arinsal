@@ -12,8 +12,7 @@ use super::expiry::tw_callback_timeout;
 use super::expiry::{tw_bif_timer_timeout, tw_port_timeout, tw_proc_timeout};
 use super::raw::{self, BtmTreeRoot, TimerPtr};
 use super::time_tree::{
-    NOT_IN_TABLE, SAME_TIME, SameTimeListYieldState, TimerTree, same_time_list_delete,
-    same_time_list_new_root,
+    NOT_IN_TABLE, SAME_TIME, TimerTree, same_time_list_delete, same_time_list_new_root,
 };
 use crate::twheel::TWheelTimer;
 #[cfg(test)]
@@ -22,12 +21,6 @@ use arinsal_term::Term;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::pin::Pin;
-
-#[repr(C)]
-pub(super) struct ErtsYieldingTimeoutState {
-    pub(super) root: Cell<Option<TimerPtr>>,
-    pub(super) state: SameTimeListYieldState,
-}
 
 /// The high-level timer service of one normal scheduler.
 // Port of erts/emulator/beam/erl_hl_timer.c (ErtsHLTimerService), OTP-29.1.1.
@@ -40,7 +33,8 @@ pub(crate) struct TimerService {
     /// `srv->btm_tree`: the BIF timers started with a reference, by `refn`.
     pub(super) btm_tree: BtmTreeRoot,
     pub(super) next_timeout: Cell<Option<TimerPtr>>,
-    pub(super) yielding: ErtsYieldingTimeoutState,
+    /// `srv->yield.root`: the timer whose ring of same-time timers did not finish in one slice.
+    pub(super) yield_root: Cell<Option<TimerPtr>>,
     /// Wheel node set at the earliest time-tree timeout.
     pub(super) service_timer: TWheelTimer,
 }
@@ -53,10 +47,7 @@ pub(crate) fn erts_create_timer_service(current: u64) -> &'static TimerService {
         time_tree: TimerTree::new(),
         btm_tree: BtmTreeRoot::default(),
         next_timeout: Cell::new(None),
-        yielding: ErtsYieldingTimeoutState {
-            root: Cell::new(None),
-            state: SameTimeListYieldState::default(),
-        },
+        yield_root: Cell::new(None),
         service_timer: TWheelTimer::new(),
     }));
     service.canceled_queue.init(current);
@@ -258,7 +249,7 @@ impl TimerService {
                 func(timeout_pos as u64, arg);
             }
         });
-        if let Some(root) = self.yielding.root.get() {
+        if let Some(root) = self.yield_root.get() {
             hl_timer(root, func);
         }
         self.time_tree.foreach(|timer| hl_timer(timer, func));
@@ -275,7 +266,7 @@ impl TimerService {
         ] {
             wheel.debug_foreach(callback, |_, _| wheel_timer = true);
         }
-        wheel_timer || self.time_tree.root.get().is_some() || self.yielding.root.get().is_some()
+        wheel_timer || self.time_tree.root.get().is_some() || self.yield_root.get().is_some()
     }
 }
 
