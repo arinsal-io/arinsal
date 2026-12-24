@@ -64,14 +64,12 @@ pub(super) const LIST_NEXT_WORD: usize = 3;
 /// Free-block / homecoming `Block_t` prefix (`bhdr` + `u.carrier` when free; allocated blocks
 /// overlap `u.udata__` with `carrier` so `ABLK_HDR_SZ == WORD`).
 /// Port of `Block_t`, erts/emulator/beam/erl_alloc_util.h:373-383, OTP-29.1.1.
-#[allow(dead_code)]
 #[repr(C)]
 pub(super) struct BlockLayout {
     header: usize,
     carrier: usize,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
 pub(super) struct AoffNodeLayout {
     block: BlockLayout,
@@ -83,7 +81,6 @@ pub(super) struct AoffNodeLayout {
     next_or_birth: usize,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
 pub(super) struct CarrierPoolLayout {
     pub(super) homecoming: BlockLayout,
@@ -101,7 +98,6 @@ pub(super) struct CarrierPoolLayout {
     pub(super) pooled_tree_node: AoffNodeLayout,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
 pub(crate) struct CarrierLayout {
     header: usize,
