@@ -8,13 +8,15 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// No runtime uses it, and its default is to be ignored.
 const SIGNAL: libc::c_int = libc::SIGURG;
 
 static THREADS: Mutex<Vec<libc::pthread_t>> = Mutex::new(Vec::new());
 static STOPS: AtomicUsize = AtomicUsize::new(0);
+/// Stops that are over.
+static OVER: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn stand_still(_: libc::c_int) {
     let stop = STOPS.fetch_add(1, Ordering::Relaxed);
@@ -30,6 +32,7 @@ extern "C" fn stand_still(_: libc::c_int) {
     // SAFETY: nanosleep may be called from a signal handler. It sets errno only when another
     // signal ends the sleep, and this one, the only one sent here, is blocked meanwhile.
     unsafe { libc::nanosleep(&raw const time, std::ptr::null_mut()) };
+    OVER.fetch_add(1, Ordering::Relaxed);
 }
 
 /// While it lives the thread that made it is stopped at random.
@@ -52,8 +55,9 @@ impl Drop for Interrupted {
     }
 }
 
-/// Runs `test` with a thread out of those that made an [`Interrupted`] stopped about `every` so
-/// often. Returns its result and the number of stops.
+/// Runs `test` with one thread at a time out of those that made an [`Interrupted`] stopped, and
+/// about `every` between the end of a stop and the next one: however long a signal takes to
+/// arrive, the threads get on. Returns its result and the number of stops.
 pub fn with_interruptions<R>(every: Duration, test: impl FnOnce() -> R) -> (R, usize) {
     // SAFETY: the handler makes one system call that is allowed in it.
     unsafe {
@@ -81,13 +85,23 @@ pub fn with_interruptions<R>(every: Duration, test: impl FnOnce() -> R) -> (R, u
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                {
+                let over = OVER.load(Ordering::Relaxed);
+                let sent = {
                     let threads = THREADS.lock().unwrap();
                     if !threads.is_empty() {
                         let thread = threads[(state >> 20) as usize % threads.len()];
                         // SAFETY: the thread leaves the list, which is locked, before it ends.
                         unsafe { libc::pthread_kill(thread, SIGNAL) };
                     }
+                    !threads.is_empty()
+                };
+                // A thread that ends meanwhile may take its signal along.
+                let start = Instant::now();
+                while sent
+                    && OVER.load(Ordering::Relaxed) == over
+                    && start.elapsed() < Duration::from_millis(50)
+                {
+                    std::thread::sleep(Duration::from_micros(20));
                 }
                 let part = (state >> 40) % 256;
                 std::thread::sleep(every.mul_f64(0.5 + part as f64 / 256.0));
