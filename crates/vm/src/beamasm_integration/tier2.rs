@@ -762,6 +762,7 @@ fn tier2_install_finisher(_: *mut ()) {
             .region_table
             .get(&tier2_function(&instance, ci))
             .expect("staged region");
+        crate::beam_jit_metadata::tier2_register_metadata(ci, region_entry);
         instance.erts_asm_bp_link_region(ci, region_entry);
     }
     instance.erts_seal_module();

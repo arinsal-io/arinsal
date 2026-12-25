@@ -75,6 +75,27 @@ fn map_memory(
     }
 }
 
+/// Maps the first `size` bytes of `file` readable and executable and leaves them mapped: the
+/// executable file mapping `perf record` stores, by which `perf inject --jit` finds a dump file.
+/// `Err` is the `errno`.
+// Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:343-363 (JitPerfDump::init), OTP-29.1.1.
+pub fn map_file_executable(file: &std::fs::File, size: usize) -> Result<(), i32> {
+    use std::os::fd::AsRawFd;
+    let protection = libc::PROT_READ | libc::PROT_EXEC;
+    let fd = file.as_raw_fd();
+    match map_memory(
+        std::ptr::null_mut(),
+        size,
+        protection,
+        libc::MAP_PRIVATE,
+        fd,
+    ) {
+        Ok(_) => Ok(()),
+        Err(ExecError::MappingFailed(error)) => Err(error.raw_os_error().unwrap_or_default()),
+        Err(_) => unreachable!("map_memory fails with an errno"),
+    }
+}
+
 fn unmap_memory(address: *mut u8, size: usize) {
     // SAFETY: the caller owns this live mapping and passes its original length.
     unsafe { libc::munmap(address.cast(), size) };

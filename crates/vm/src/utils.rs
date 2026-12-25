@@ -15,6 +15,31 @@ use std::sync::atomic::{AtomicU8, Ordering};
 mod raw;
 pub(crate) use raw::erts_save_emu_args;
 
+/// `erts_unicode_list_to_buf`: the characters of a list as text, at most `max_chars` of them.
+/// `Err(())` for an improper list or an invalid codepoint (`-1`); a longer list is cut (`-2`).
+// Port of erts/emulator/beam/utils.c:2862 (erts_unicode_list_to_buf), OTP-29.1.1.
+pub(crate) fn erts_unicode_list_to_buf(mut list: Term, max_chars: usize) -> Result<String, ()> {
+    let mut text = String::new();
+    let mut remaining = max_chars;
+    loop {
+        if list == Term::NIL {
+            return Ok(text);
+        }
+        let cell = arinsal_term::raw::Cons::list_val(list).ok_or(())?;
+        if remaining == 0 {
+            return Ok(text);
+        }
+        remaining -= 1;
+        let codepoint = cell.head().as_small().ok_or(())?;
+        let ch = u32::try_from(codepoint)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or(())?;
+        text.push(ch);
+        list = cell.tail();
+    }
+}
+
 /// `erts_get_emu_args`: build the saved emulator argv as a list of byte lists.
 // Port of erts/emulator/beam/utils.c (erts_get_emu_args), OTP-29.1.1.
 pub(crate) fn erts_get_emu_args(p: &mut crate::CP<'_>) -> Term {

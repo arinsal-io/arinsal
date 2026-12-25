@@ -42,10 +42,14 @@ pub struct BeamAsm {
     pub stub_code: CodeMemory,
     /// The code pointers of the `erts_beamasm` module.
     pub stubs: BeamAsmStubs,
+    /// `AM_erts_beamasm`.
+    pub stub_module: arinsal_term::Atom,
     /// Executable address of the `erts_beamasm` `BeamCodeHeader` (`code_hdr_ro`).
     pub stub_hdr: usize,
     /// `bma->getCode(op_int_code_end)`: exclusive end of the `erts_beamasm` module image.
     pub stub_end: usize,
+    /// `bma->getCodeSize()`.
+    pub stub_size: usize,
 }
 
 /// The `ErtsCodePtr` globals `beamasm_init` takes from the `erts_beamasm` module
@@ -162,8 +166,10 @@ pub fn beamasm_init(offsets: ProcessOffsets, dump: bool, frame_layout: FrameLayo
         global_code,
         stub_code,
         stubs,
+        stub_module: mod_name,
         stub_hdr,
         stub_end,
+        stub_size: bma.get_code_size().expect("erts_beamasm code size"),
     }
 }
 
@@ -277,6 +283,13 @@ pub fn beamasm_get_header(ba: &BeamModuleAssembler) -> (usize, usize) {
         ba.get_code_header().expect("a module header after codegen"),
         ba.get_code_size().expect("a placed module after codegen"),
     )
+}
+
+/// `getCode(code_end)` of the module after codegen: the end of its last function.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:417 (register_metadata), OTP-29.1.1.
+pub fn beamasm_get_code_end(ba: &BeamModuleAssembler) -> usize {
+    ba.get_code_end()
+        .expect("a module's code_end after codegen")
 }
 
 /// `beamasm_get_rodata(instance, label)`.

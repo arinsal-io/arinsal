@@ -27,7 +27,7 @@ pub(crate) fn beamasm_init() {
     .expect("beamasm_init: the arm fragments");
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:85
     // (beamasm_metadata_insert("global", ...)), OTP-29.1.1.
-    crate::native_bridge::beamasm_metadata_insert_global(&ga.metadata_ranges());
+    crate::beam_jit_metadata::beamasm_metadata_insert_global(&ga.metadata_ranges());
     BGA.init(ga);
     let fragments = bga();
     let stubs = erts_beamasm_module(fragments);
@@ -138,6 +138,13 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
         memory.as_ptr(),
         memory.as_rw_ptr().cast_mut(),
         bma.get_code_size(),
+    );
+    // Port of beam_jit_main.cpp:374 (bma->register_metadata(code_hdr_ro)), OTP-29.1.1.
+    crate::beam_jit_metadata::beamasm_register_metadata(
+        mod_name,
+        bma.get_code_header(),
+        bma.get_code_size(),
+        || arinsal_beamjit::beamasm_get_code_end(&bma),
     );
     // erts never frees `bma` nor its code.
     let bma = Box::leak(Box::new(bma));

@@ -277,6 +277,13 @@ pub fn beamasm_linear_sites(ba: &BeamModuleAssembler) -> Vec<(usize, u16)> {
     ba.linear_sites()
 }
 
+/// `getCode(code_end)` of the module after codegen: the end of its last function.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:417 (register_metadata), OTP-29.1.1.
+pub fn beamasm_get_code_end(ba: &BeamModuleAssembler) -> usize {
+    ba.get_code_end()
+        .expect("a module's code_end after codegen")
+}
+
 /// `beamasm_get_rodata(instance, label)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:598-601 (beamasm_get_rodata), OTP-29.1.1.
 pub fn beamasm_get_rodata(ba: &BeamModuleAssembler, label: &str) -> usize {

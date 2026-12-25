@@ -49,7 +49,13 @@ impl BeamGlobalAssembler {
             dispatch_bif: self.label(GlobalLabels::DispatchBif),
         };
         self.bind(GlobalLabels::ExportTrampoline);
-        emit_export_fragment(&mut self.code, nif.call_bif_shared, raise_exception);
+        let generic_bp_global = self.label(GlobalLabels::GenericBpGlobal);
+        emit_export_fragment(
+            &mut self.code,
+            nif.call_bif_shared,
+            raise_exception,
+            generic_bp_global,
+        );
         self.bind(GlobalLabels::CallLightBifShared);
         let paths = new_call_light_bif_labels(&mut self.code);
         emit_call_light_bif_head(&mut self.code, paths);
@@ -64,7 +70,15 @@ impl BeamGlobalAssembler {
         // fragment; it passes (c_p, identity, site) and a trap return to the helper. That is the
         // helper ABI, not ARG3/ARG4 of call_light_bif_shared.
         self.bind(GlobalLabels::IBreakpointTrampolineShared);
-        emit_breakpoint_shared(&mut self.code, raise_exception_shared, nif.call_nif_early);
+        let generic_bp_local = self.label(GlobalLabels::GenericBpLocal);
+        let debug_bp = self.label(GlobalLabels::DebugBp);
+        emit_breakpoint_shared(
+            &mut self.code,
+            raise_exception_shared,
+            nif.call_nif_early,
+            generic_bp_local,
+            debug_bp,
+        );
         self.bind(GlobalLabels::ILineBreakpointTrampolineShared);
         let line_breakpoint_cleanup = self.label(GlobalLabels::ILineBreakpointCleanup);
         emit_line_breakpoint_shared(&mut self.code, garbage_collect, line_breakpoint_cleanup);
@@ -616,12 +630,12 @@ fn emit_export_fragment(
     code: &mut CodeBuffer,
     call_bif_shared: arinsal_a64::buf::Label,
     raise_exception: arinsal_a64::buf::Label,
+    generic_bp_global: Label,
 ) {
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:166-173 (emit_export_trampoline),
     // OTP-29.1.1: the generic breakpoint is tested first, as it is the one most likely hit in
     // a loop; a traced export (a traced BIF included, via call_light_bif_shared's `trace`
     // label) enters `generic_bp_global`.
-    let generic_bp_global = code.new_label();
     code.emit(|encoder| {
         encoder.ldr_uoff(
             Gpr::x(9),
@@ -1001,6 +1015,8 @@ fn emit_breakpoint_shared(
     code: &mut CodeBuffer,
     raise_exception_shared: Label,
     call_nif_early: arinsal_a64::buf::Label,
+    generic_bp_local: Label,
+    debug_bp: Label,
 ) {
     const UPDATE: Update = Update::HEAP_ALLOC
         .union(Update::REDUCTIONS)
@@ -1017,8 +1033,6 @@ fn emit_breakpoint_shared(
     let bp_and_nif = code.new_label();
     let nif_only = code.new_label();
     let bp_only = code.new_label();
-    let generic_bp_local = code.new_label();
-    let debug_bp = code.new_label();
     let enter_runtime_frame = |code: &mut CodeBuffer| {
         code.emit(|encoder| {
             encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;

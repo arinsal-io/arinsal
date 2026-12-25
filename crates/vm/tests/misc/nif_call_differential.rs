@@ -144,7 +144,7 @@ fn a_nif_leaves_the_heap_at_the_same_word_as_in_erts() {
 fn a_nif_leaves_the_heap_at_the_same_word_with_frame_pointers() {
     let lines = same_in(
         "nif_attack",
-        "+S2:2 +JPperf true",
+        "+S2:2 +JPperf fp",
         "nif_attack:edges(180, 220)",
     );
     assert_eq!(lines.len(), 29);
@@ -154,7 +154,7 @@ fn a_nif_leaves_the_heap_at_the_same_word_with_frame_pointers() {
 /// compares it with what generated code put in `env->hp_end`.
 #[test]
 fn a_nif_whose_return_address_is_in_the_red_zone_matches_erts() {
-    for flags in ["+S2:2", "+S2:2 +JPperf true"] {
+    for flags in ["+S2:2", "+S2:2 +JPperf fp"] {
         let lines = same_in("nif_attack", flags, "nif_attack:red_zone(150, 250)");
         assert_eq!(lines.len(), 101);
     }
@@ -180,7 +180,7 @@ fn destructors_that_raise_leave_the_caller_alone() {
 
 #[test]
 fn scheduled_nifs_with_garbage_and_messages_match_erts() {
-    for flags in ["+S1:1", "+S4:4", "+S2:2 +JPperf true"] {
+    for flags in ["+S1:1", "+S4:4", "+S2:2 +JPperf fp"] {
         assert_eq!(
             same_in("nif_attack", flags, "nif_attack:chains()").len(),
             60
@@ -210,7 +210,7 @@ fn heap_limits_and_new_code_match_erts() {
 #[test]
 fn nifs_survive_what_other_processes_do_to_their_caller() {
     let dir = build("nif_attack");
-    for flags in ["+S1:1", "+S8:8", "+S4:4 +hms 34", "+S2:2 +JPperf true"] {
+    for flags in ["+S1:1", "+S8:8", "+S4:4 +hms 34", "+S2:2 +JPperf fp"] {
         let lines = eval(
             &arinsal(),
             &dir,

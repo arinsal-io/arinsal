@@ -37,6 +37,8 @@ mod native_abi;
 mod native_coverage_differential;
 mod native_regress;
 mod native_sig_fetch;
+#[cfg(target_os = "linux")]
+mod perf_dump;
 mod perf_map;
 mod records_jit;
 mod region_stacktrace;

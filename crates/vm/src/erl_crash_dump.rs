@@ -7,6 +7,7 @@
 // build option the reference release does not enable; it is not ported.
 
 mod raw;
+pub(crate) use raw::erts_thr_self;
 
 use std::io::Write;
 

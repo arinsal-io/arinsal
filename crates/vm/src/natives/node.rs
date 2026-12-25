@@ -425,7 +425,9 @@ fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
     } else if code == Term::atom(atoms::ABORT) {
         std::process::abort()
     } else if code == Term::NIL || arinsal_term::raw::Cons::list_val(code).is_some() {
-        let Ok(text) = halt_slogan(code) else {
+        // `HALT_MSG_SIZE` (bif.c:4377).
+        const HALT_MSG_SIZE: usize = 1023;
+        let Ok(text) = crate::utils::erts_unicode_list_to_buf(code, HALT_MSG_SIZE) else {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         };
         erts_exit_dump(&text);
@@ -513,33 +515,6 @@ fn term_to_uint_mask(term: Term) -> Option<u64> {
     arinsal_term::raw::with_bignum_digits(term, |digits, negative| {
         (!negative).then(|| digits.first().copied().unwrap_or(0))
     })?
-}
-
-/// Decode up to `HALT_MSG_SIZE` Unicode codepoints for `halt/2` crash dump slogans.
-/// Returns `Err(())` for invalid lists or codepoints (`-1` in `erts_unicode_list_to_buf`), and
-/// truncates at `HALT_MSG_SIZE` codepoints (`-2`), matching `bif.c:4377`.
-// Port of erts/emulator/beam/utils.c:2862 (erts_unicode_list_to_buf), OTP-29.1.1.
-fn halt_slogan(mut list: Term) -> Result<String, ()> {
-    const HALT_MSG_SIZE: usize = 1023;
-    let mut text = String::new();
-    let mut remaining = HALT_MSG_SIZE;
-    loop {
-        if list == Term::NIL {
-            return Ok(text);
-        }
-        let cell = arinsal_term::raw::Cons::list_val(list).ok_or(())?;
-        if remaining == 0 {
-            return Ok(text);
-        }
-        remaining -= 1;
-        let codepoint = cell.head().as_small().ok_or(())?;
-        let ch = u32::try_from(codepoint)
-            .ok()
-            .and_then(char::from_u32)
-            .ok_or(())?;
-        text.push(ch);
-        list = cell.tail();
-    }
 }
 
 fn combined_flush_timeout(option: Option<u32>) -> Option<u64> {

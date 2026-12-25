@@ -216,7 +216,7 @@ pub(crate) fn beam_call_trace_return() -> ErtsCodePtr {
 // Port of erts/emulator/beam/erl_init.c:292-296 (erl_init: beamasm_init before
 // init_emulator) and jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
 pub(crate) fn beamasm_init() {
-    crate::native_bridge::beamasm_metadata_early_init();
+    crate::beam_jit_metadata::beamasm_metadata_early_init();
     #[cfg(target_arch = "aarch64")]
     arinsal_a64::exec::init_cache_info();
     arinsal_asmjit::init_allocator(pick_allocator());
@@ -393,8 +393,13 @@ mod x86 {
             // (beamasm_metadata_insert("global", ...)) and beam_jit_main.cpp:374
             // (bma->register_metadata(code_hdr_ro)), OTP-29.1.1.
             let global_ranges = jit.bga.metadata_ranges();
-            crate::native_bridge::beamasm_metadata_insert_global(&global_ranges);
-            crate::native_bridge::update_perf_map(jit.stub_hdr, jit.stub_end);
+            crate::beam_jit_metadata::beamasm_metadata_insert_global(&global_ranges);
+            crate::beam_jit_metadata::beamasm_register_metadata(
+                jit.stub_module,
+                jit.stub_hdr,
+                jit.stub_size,
+                || jit.stub_end,
+            );
             BGA.init(jit);
             BGA.get()
         };

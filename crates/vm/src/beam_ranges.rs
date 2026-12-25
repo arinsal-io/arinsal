@@ -192,6 +192,16 @@ pub(crate) fn erts_tier2_resolve_pc(pc: usize) -> Option<usize> {
         .map(|range| range.span().lookup(pc))
 }
 
+/// Beyond erts: the PC map of the published tier-2 region that contains `pc`. The caller holds
+/// the code modification permission, which keeps the region published.
+pub(crate) fn erts_tier2_region_span(pc: usize) -> Option<&'static arinsal_tier2_rt::RegionPcSpan> {
+    hdr::RANGES
+        .regions
+        .active()
+        .find_region(pc)
+        .map(|range| range.span())
+}
+
 /// `c_p->i` as erts has it, always module code: a process scheduled out at a region's resume
 /// point has there the baseline continuation the point stands for (erts' `dispatch_return`
 /// pops it into `c_p->i`), and a region position stored by a fragment the region calls (the

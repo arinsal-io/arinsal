@@ -3,4 +3,4 @@
 #[allow(unsafe_code)]
 mod raw;
 pub(crate) use raw::{DualMapping, alloc, alloc_dual_mapping, release};
-pub use raw::{discard_writable_alias, protect_jit_memory};
+pub use raw::{discard_writable_alias, map_file_executable, protect_jit_memory};
