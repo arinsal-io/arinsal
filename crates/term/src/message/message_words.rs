@@ -2,7 +2,9 @@
 //!
 //! Port of erts/emulator/beam/erl_message.h (`ErtsMessage`, `ErtsMessageRef`), OTP-29.1.1.
 
-use super::{MessageData, MessageHeapBlock, NodeFragment};
+use super::heap_block::MessageHeapBlock;
+use super::message_data::MessageData;
+use super::node_fragment::NodeFragment;
 use crate::Term;
 use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
 use std::marker::PhantomData;
