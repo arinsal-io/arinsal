@@ -61,7 +61,7 @@ The version `29.1.1-2-wx` also has wx and observer for desktop use.
 
 ## Performance
 
-Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library functions](docs/benchmarks/results.md) 121 are faster, and the geometric mean of their time is 28 % lower. [The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
+Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library functions](docs/benchmarks/results.md) 126 are faster, and the geometric mean of their time is 33 % lower. [The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
 
 ## Platforms
 
