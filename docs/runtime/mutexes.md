@@ -2,9 +2,9 @@
 
 The run queues, the port locks, the allocator instances and many tables of the runtime are protected by mutexes. A message between two processes takes the lock of a run queue twice, a transaction of a TCP proxy takes mutexes 26 times. Most of the time the mutex is free.
 
-OTP 29.1.1 uses the mutex of the C library on Linux and macOS. Each operation is a call that checks the kind of the mutex, counts its users and records its owner. When the mutex is held, the thread goes to sleep in the kernel at once, although the holder is usually done after some tens of nanoseconds.
+OTP 29.1.1 uses the mutex of the C library on Linux and macOS. It serves every kind of mutex a program can ask for, so each operation is a call that checks the kind, counts the users and records the owner. When the mutex is held, the thread goes to sleep in the kernel at once, although the holder is usually done after some tens of nanoseconds.
 
-Arinsal on Linux has its own mutex on one futex word:
+The runtime needs only the plain kind. Arinsal on Linux has a mutex for it on one futex word:
 
 - Taking or releasing a free mutex is one locked instruction in the code of the caller.
 - A thread that finds the mutex held looks at it up to 100 times before it sleeps. It does not do this if others sleep already.
@@ -17,6 +17,8 @@ Condition variables use a futex word as well, and signal without entering the ke
 What each mutex protects, the order in which they are taken, and the functions that native code uses (`enif_mutex_lock`, `erl_drv_cond_wait`, and the rest). A mutex takes as much memory as that of the C library, so the sizes of processes, ports and resources do not change.
 
 Neither mutex is fair: a thread that comes later may take it first.
+
+A tool that watches the mutex functions of the C library does not see these mutexes. A tool that watches the `futex` system call sees the threads that sleep.
 
 ## Measured effect
 

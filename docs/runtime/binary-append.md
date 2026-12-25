@@ -1,10 +1,14 @@
 # Appending to a binary in the JIT
 
-A loop such as `f(<<H, T/binary>>, Acc) -> f(T, <<Acc/binary, (g(H))>>)` builds its result by appending. When the compiler can prove that nobody else sees the accumulator, it emits a *private append*: the accumulator is extended in place, without a new sub-binary for every turn. `base64:encode/1` and `base64:decode/1` are loops of this kind, and so is much code that produces text.
+A loop such as `f(<<H, T/binary>>, Acc) -> f(T, <<Acc/binary, (g(H))>>)` builds its result by appending. A binary never changes for the program, so each turn makes a new one. When the compiler can prove that nobody else sees the accumulator, it emits a *private append*: the accumulator is extended in place. `base64:encode/1` and `base64:decode/1` are loops of this kind, and so is much code that produces text.
 
 OTP 29.1.1 calls the C function `erts_bs_private_append_checked` for every private append. The call switches from the Erlang stack to the runtime's stack, stores the heap and reduction registers, and loads them again afterwards. The function itself has little to do when the binary still has room, which is nearly always, because it doubles when it grows.
 
-Arinsal does that common case in a code fragment that the JIT shares between all appends. It is entered with a plain call and uses scratch registers only, so nothing has to be stored.
+Arinsal does the same steps for this common case in a code fragment that the JIT shares between all appends. It is entered with a plain call and uses scratch registers only, so nothing has to be stored. When there is more to do than extend the binary, it calls the function of the runtime.
+
+## Observable differences
+
+None. Results, exceptions, reductions, the growth of the binary, the count of binary memory and so the moments of garbage collection are the same. The machine code of an append is shorter, so offsets that a crash dump prints after a function name differ.
 
 ## What the fragment does
 
@@ -18,10 +22,6 @@ In every other case the fragment calls the same runtime function as OTP:
 - the binary is full and has to be moved to a larger block,
 - it is the first append after a garbage collection, which may have shrunk the binary and ended the appending,
 - a tracer has received the binary, so it must no longer change in place.
-
-## Observable differences
-
-None. Results, exceptions, reductions, the growth of the binary, the count of binary memory and so the moments of garbage collection are the same. The machine code of an append is shorter, so offsets that a crash dump prints after a function name differ.
 
 ## Measured effect
 

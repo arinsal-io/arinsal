@@ -1,10 +1,16 @@
 # Timers of `receive ... after`
 
-A `receive` with a timeout sets a timer when it has to wait. When a message arrives first, the timer is cancelled. In a `gen_server:call/2` or in `gen_tcp:send/2` this happens for each call, and the timer practically never fires.
+A `receive` with a timeout never gives up before its time. OTP 29.1.1 sets a timer when the process begins to wait and cancels it when a message arrives that the `receive` wants. For each such `receive` a timer is allocated, linked into the timer wheel, unlinked and freed. `gen_server:call/2` waits like this in every call, with a timeout of five seconds, and the message practically always comes first.
 
-OTP 29.1.1 allocates the timer, links it into the timer wheel, unlinks it and frees it for each such `receive`.
+The process will soon need a timer again. So Arinsal keeps the timer in the wheel when the message arrives and marks it as parked. A parked timer wakes nobody. The next `receive` with a timeout of the same process gives it a new deadline.
 
-Arinsal leaves the timer in the wheel when the message arrives and marks it as parked. The next `receive` with a timeout of the same process uses it again:
+## What stays the same
+
+A timeout never fires early. It fires in the same tick of the wheel as in OTP, or in the next one when the deadline was set at a later look at the clock. `process_info/2`, suspending and resuming, hibernation and crash dumps see a parked timer as no timer.
+
+A process that has waited with a timeout keeps the memory of one timer, 88 bytes, until the old deadline passes, the process waits again, or it exits.
+
+## Using a timer again
 
 - If the new deadline is not before the slot of the wheel the timer is in, only the deadline is written. The timer is moved to its proper slot when the old one comes up.
 - Otherwise the timer is taken out of the wheel and set anew.
@@ -13,9 +19,9 @@ Processes move between schedulers, and a timer stays in the wheel of the schedul
 
 ## The clock
 
-To know its deadline, OTP 29.1.1 reads the clock when a `receive` begins to wait. When the timeout is not shorter than the one the timer was put into the wheel for, the deadline cannot be before its slot. Nothing needs the exact deadline then until the slot comes up, and mostly the message arrives before that.
+To know its deadline, OTP 29.1.1 reads the clock when a `receive` begins to wait. When the timeout is not shorter than the one the timer was put into the wheel for, the deadline cannot be before its slot. The exact deadline is needed only when the slot comes up, and mostly the message arrives before that.
 
-In this case Arinsal stores the timeout and leaves the deadline open. The scheduler reads the clock once for all timers left open, at its next round of [periodic duties](scheduler-duties.md), before it goes to sleep, and when it has left 16 timers open. A timer that was parked in the meantime needs no deadline any more. When the slot of a timer with an open deadline comes up on another scheduler, that one sets the deadline from its own clock.
+In this case Arinsal stores the timeout and computes the deadline a little later. The scheduler reads the clock once for all timers left open, at its next round of [periodic duties](scheduler-duties.md), before it goes to sleep, and when it has left 16 timers open. A timer that was parked in the meantime needs no deadline any more. When the slot of a timer with an open deadline comes up on another scheduler, that one sets the deadline from its own clock.
 
 A deadline set this way is later than the one OTP would compute by the time to the next round, at most 2,000 reductions or the rest of the time slice of the process that runs then. It is never earlier.
 
@@ -24,12 +30,6 @@ With a timeout that is shorter, or longer than the timer wheel spans, the clock 
 ## Expiry and exit
 
 A parked timer whose slot comes up is freed. The process is not told. When a process exits, its timer is cancelled whether it is parked or not.
-
-## What stays the same
-
-A timeout never fires early. It fires in the same tick of the wheel as in OTP, or in the next one when the deadline was set at a later look at the clock. `process_info/2`, suspending and resuming, hibernation and crash dumps see a parked timer as no timer.
-
-A process that has waited with a timeout keeps the memory of one timer, 88 bytes, until the old deadline passes, the process waits again, or it exits.
 
 ## Measured effect
 

@@ -1,13 +1,37 @@
-# ETS lookups without the table lock
+# ETS lookups that do not wait for each other
 
-`ets:lookup/2`, `ets:lookup_element/3,4` and `ets:member/2` on `set`, `bag` and `duplicate_bag` tables
-read the table without taking its lock. Any number of schedulers can look up in one table at the same
-time, also while another one writes to it, and none of them waits.
+An ETS lookup returns whole rows: each one was in the table at some moment during the call, and is never
+a mixture of two versions. A process finds what it wrote before. OTP 29.1.1 ensures this with locks: the
+read lock of the table for every lookup, and a second lock, that of the bucket, in tables with
+`write_concurrency`. That works for every operation in the same way. But taking a read lock writes to memory
+that all readers share, so readers on different schedulers slow each other down. `read_concurrency` spreads
+those writes over several cache lines, which helps until the first write to the table: a writer has to stop
+all readers.
 
-OTP 29.1.1 takes the read lock of the table for every lookup, and a second lock, that of the bucket, in
-tables with `write_concurrency`. Taking a read lock writes to memory that all readers share, so readers on
-different schedulers slow each other down. `read_concurrency` spreads those writes over several cache
-lines, which helps until the first write to the table: a writer has to stop all readers.
+In Arinsal a lookup checks instead of locking. It copies the row and then looks at a version in the row,
+which tells whether a writer changed the row meanwhile. Reading writes nothing that schedulers share, so any
+number of them can look up in one table at the same time, also while another one writes to it. If a writer
+did change the row, the lookup takes the lock as in OTP and reads again.
+
+This covers `ets:lookup/2`, `ets:lookup_element/3,4` and `ets:member/2` on `set`, `bag` and `duplicate_bag`
+tables. Writers take the same locks as in OTP.
+
+## What stays the same
+
+Results, exceptions, `error_info`, reductions, traversal order, fixation, access rules, tracing, match
+specifications and `ets:info/1,2` with `memory` are those of OTP 29.1.1. Memory of removed rows leaves
+`ets:info(T, memory)` at once; `erlang:memory(ets)` follows when the rows are freed, which normally takes
+less than a few milliseconds.
+
+## When a lookup takes the lock
+
+- The table is `compressed` or an `ordered_set`.
+- A writer changed the row during the lookup, or is making several changes that are one for other processes.
+- A list of objects is being inserted, or all objects are being deleted: to other processes these are one
+  change, and a lookup that began before it does not return a part of it either.
+- An update with a default is putting a new object into the table, until it is clear that the update succeeds.
+- A key of a bag has more than 16 objects.
+- The protection or the name of the table changed during the lookup.
 
 ## How it works
 
@@ -28,18 +52,8 @@ or joining buckets, removing several rows of one key from a bag, and the changes
 counted in the table before it begins and when it ends. A lookup does not start while such a change is open,
 and one that found nothing, or that read a bag, checks that none was open or began in the meantime.
 
-**The lock is still there.** Writers take the same locks as in OTP. A lookup takes the lock, as in OTP, when
-
-- the table is `compressed` or an `ordered_set`;
-- a writer changed the row during the lookup, or is making several changes that are one for other processes;
-- a list of objects is being inserted, or all objects are being deleted: to other processes these are one
-  change, and a lookup that began before it does not return a part of it either;
-- an update with a default is putting a new object into the table, until it is clear that the update succeeds;
-- a key of a bag has more than 16 objects;
-- the protection or the name of the table changed during the lookup.
-
-**Writers pay only when there are readers.** A table remembers which scheduler looked up in it: none, one, or
-several. As long as no lookup can run on another scheduler, a write changes and frees rows as before.
+**Writers expect readers only when there are some.** A table remembers which scheduler looked up in it: none, one, or
+several. As long as no lookup can run on another scheduler, a write changes and frees rows as in OTP.
 The first lookup from a second scheduler takes the write lock once to change this. A private table never
 leaves the first state while it stays private.
 
@@ -86,13 +100,6 @@ inline assembly: 32 bytes per instruction on arm64, 16 on x86-64, and 32 there f
 the processor has AVX. In the memory model such a block is a set of relaxed atomic loads of the words. It may
 load a word more than once and take a part from each load, which covers a processor that splits a vector
 access. The version check discards such a word like any other.
-
-## What stays the same
-
-Results, exceptions, `error_info`, reductions, traversal order, fixation, access rules, tracing, match
-specifications and `ets:info/1,2` with `memory` are those of OTP 29.1.1. Memory of removed rows leaves
-`ets:info(T, memory)` at once; `erlang:memory(ets)` follows when the rows are freed, which normally takes
-less than a few milliseconds.
 
 ## Measured
 

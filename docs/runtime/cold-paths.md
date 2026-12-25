@@ -1,10 +1,10 @@
 # Rare branches out of the way
 
-A message through a socket runs about 40,000 instructions of the runtime and touches some 1,500 cache lines of its code, three times what the first level instruction cache holds. Half of the bytes in those lines are never executed: they belong to branches for tracing, profiling, closing ports, full queues or lost races, which sit between the instructions that do run.
+A message through a socket runs about 40,000 instructions of the runtime and touches some 1,500 cache lines of its code, three times what the first level instruction cache holds. Half of the bytes in those lines are not executed: they belong to branches for tracing, profiling, closing ports, full queues or lost races, which sit between the instructions that do run.
 
-OTP 29.1.1 marks a few such branches with `ERTS_UNLIKELY`. Arinsal marks more of them, with `std::hint::cold_path()`, on the paths of messages, monitors, port commands, socket input and memory allocation. The compiler places a marked branch at the end of the function and lets the usual case fall through.
+All of these branches are needed, and none of them changes. What changes is where their code lies. OTP 29.1.1 marks a few such branches with `ERTS_UNLIKELY`. Arinsal marks more of them, with `std::hint::cold_path()`, on the paths of messages, monitors, port commands, socket input and memory allocation. The compiler places a marked branch at the end of the function and lets the usual case fall through.
 
-Only the placement of code changes. Every branch does what it did, results, signal order, reductions and trace events are the same.
+Every test is made as before, and results, signal order, reductions and trace events are the same.
 
 ## Which branches are marked
 

@@ -1,8 +1,8 @@
 # Leaving a `receive` with an empty queue
 
-A `receive` first looks for a message. The JIT does this in a shared piece of code that every `receive` calls. With a message it returns to the clause that follows. With an empty queue OTP 29.1.1 drops the return address and jumps straight to the instruction that makes the process wait.
+A `receive` first looks for a message. The JIT does this in a shared piece of code that every `receive` calls. With a message it returns to the clause that follows. With an empty queue OTP 29.1.1 takes the return address off the stack and jumps straight to the instruction that makes the process wait.
 
-Arinsal returns in both cases, and a branch after the call goes to the wait.
+Arinsal returns in both cases, and a branch after the call goes to the wait. The process does the same steps, and the processor sees a return for every call.
 
 ## Why
 

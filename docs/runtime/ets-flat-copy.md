@@ -1,27 +1,26 @@
-# Short ETS rows: flat copies and the search around them
+# Short ETS rows
 
-Uncompressed ETS rows whose tuple fields are all immediates (small integers, atoms, `[]`, local
-pids, local ports) carry a one-bit flag (`FLAT_IMMED_BIT`, bit 62 of `StoredTerm.meta`) set when
-the row is stored or resized. On lookup and copy-out, Arinsal copies such a row as one block of
-words instead of walking it with the generic `copy_shallow_x`. A lookup that reads the table
-[without its lock](ets-lock-free-reads.md) does the same with atomic loads and stores, in vector registers from
-three words on.
+A row is copied into the table when it is stored and copied out when it is looked up, so that tables and
+processes share nothing that can change or be collected. A copy usually has to walk the row: pointers must lead to the new
+place, and references to large binaries must be counted. OTP 29.1.1 does this walk (`copy_shallow_x`) for every row that is not
+compressed.
 
-OTP 29.1.1 does not maintain this flag and calls `copy_shallow_x` for every uncompressed
-`DbTerm` row on `ets:lookup/2` and other row copy-out paths.
+Many rows consist of values that fit in a word: small integers, atoms, `[]`, local pids and local ports.
+Such a row has no pointers, and its words are the complete copy. Arinsal notes this in one bit of the row
+when the row is stored, and copies the row as one block of words. Every other row is copied as in OTP. A lookup that
+[does not take the table lock](ets-lock-free-reads.md) does the same with atomic loads and stores, in vector
+registers from three words on.
+
+## What stays the same
+
+Results, the memory in `ets:info/2`, the size of the copy on the heap, garbage collection, compressed tables
+and the order of an `ordered_set` are those of OTP 29.1.1.
 
 ## Why
 
-In `ets:lookup/2` on a `set` table holding small flat tuples such as `{Key, Val}` (3 words),
-profiling on x86-64 shows that `copy_shallow_x` accounts for roughly 20% of total instructions
-(`~78` instructions per lookup). Because a flat-immediate tuple contains no boxed pointers, cons
-cells, or off-heap binary references, every word in `DbTerm.tpl[0..arity]` is already
-self-contained and needs no pointer relocation or off-heap list linking on either insert or
-copy-out.
-
-Similarly, during `ets:insert/2` (`store_term`), testing `element.is_immed()` before calling
-`size_object` avoids generic term-sizing calls for immediate fields, and an all-immediate tuple
-can be copied into the `DbTerm` block with a single word copy.
+In `ets:lookup/2` on a `set` table with rows such as `{Key, Val}` (3 words), the walk takes about 78
+instructions per lookup on x86-64, roughly 20 % of the total. When a row is stored, the test that a field
+fits in a word also saves the call that would determine its size.
 
 ## How it works
 
@@ -56,14 +55,7 @@ An `ordered_set` is a balanced tree. OTP compares the key with the key of each n
 through a function that finds out the types of both each time. Arinsal looks at the type of the searched key once.
 For a small integer it goes down in a loop that compares words and calls the general function only at nodes
 whose key is no small integer. The tree also has a stack that remembers the path of the last traversal, guarded by an
-atomic exchange. A lookup reads first whether there is such a path, and does without the exchange when there is none.
-
-## Observable differences
-
-None at the Erlang semantic level. Every returned tuple, `ets:info/2` memory count, heap
-allocation size, `copy_shallow_x` output for non-flat rows, compressed table behavior, and GC
-behavior matches OTP 29.1.1. Only the CPU instruction count and latency of storing and copying
-all-immediate ETS rows decrease.
+atomic exchange. A lookup reads first whether there is such a path. When there is none, the exchange has nothing to protect and is not made.
 
 ## Measured effect
 

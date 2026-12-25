@@ -1,14 +1,16 @@
 # The hash and the comparison of a table key
 
-Maps with more than 32 keys, `persistent_term` and ETS find an entry by a 64-bit hash of the key. A number or an atom is hashed in place. Any other key goes through a function that walks over the term and mixes two 64-bit halves, `alpha` and `beta`, once for each tag and each word it meets. Parts that are terms themselves wait on a stack.
+Maps with more than 32 keys, `persistent_term` and ETS find an entry by a 64-bit hash of the key and then compare the key with the one in the table. A number or an atom is hashed in place. Any other key goes through a function that walks over the term and mixes two 64-bit halves, `alpha` and `beta`, once for each tag and each word it meets. Parts that are terms themselves wait on a stack.
 
-The order of the keys in a large map follows from this hash, so its value cannot change. What can change is where the state is kept on the way.
+The order of the keys in a large map follows from this hash, so its value is the same in Arinsal as in OTP, for every term. What differs is where the state is kept on the way. The comparison that follows is described here as well: the terms are then almost always equal.
 
-A lookup of a key that is not a number or an atom also compares it once with the key in the table, and the terms are then almost always equal. Both walks are described here.
+## What stays the same
+
+The hash of every term, and with it the order of `maps:keys/1`, `maps:to_list/1` and of iterators. `=:=` gives the same answer for every pair of terms: `1` and `1.0`, and `0.0` and `-0.0`, stay different keys. `ordered_set` tables compare with `==`, which is a different function that has not changed. Exceptions and reductions are not affected. All parts work in the same way on x86-64 and arm64.
 
 ## One loop, the state in registers
 
-The hash is a chain: each step needs the result of the one before. The function in OTP 29.1.1, and in Arinsal before, knows every kind of term, prepares a growing stack first and runs out of registers. The state is then stored to memory and read back between two steps.
+The hash is a chain: each step needs the result of the one before. The function in OTP 29.1.1 serves terms of every kind and any depth, with a stack that grows. This leaves too few registers for the state, so it is stored to memory and read back between two steps.
 
 Arinsal hashes a key in a loop that keeps the whole state in registers. It handles bitstrings, tuples, lists, maps of up to 32 keys, references, floats, large integers, external pids and ports, and external funs. A tuple of numbers and atoms, the most usual key, has nothing that waits and is hashed in a small function of its own, which hands its state over at the first other element. Parts that must wait lie in an array of 64 words that does not grow. If a key needs more, or contains a large map, a local fun, an external reference or a record, the state and the waiting parts go to a second copy of the same loop, compiled for a stack that grows, which goes on from there. No part is hashed twice.
 
@@ -26,13 +28,9 @@ Two binaries on the heap are compared by words in place, without a call. A binar
 
 The table resolves collisions by going to the next bucket. OTP reads the tuple of each bucket on the way and compares its key. A user space address needs 48 bits, so Arinsal keeps 16 bits of the key's hash in the bucket's word. A bucket with other bits is passed over without reading its tuple. ETS keeps the whole hash with each object and has always checked it first.
 
-## What stays the same
-
-The hash of every term, and with it the order of `maps:keys/1`, `maps:to_list/1` and of iterators. `=:=` gives the same answer for every pair of terms: `1` and `1.0`, and `0.0` and `-0.0`, stay different keys. `ordered_set` tables compare with `==`, which is a different function that has not changed. Exceptions and reductions are not affected. All parts work in the same way on x86-64 and arm64.
-
 ## Measured effect
 
-Ryzen 7 9700X (Zen 5), one core, release build with a profile, user-space cycles (instructions) per call including the calling loop, medians of five rotated runs (three for `ets:member/2` and `map_get/2`). "Before" is the build with [ETS lookups without the table lock](ets-lock-free-reads.md). Every lookup finds its key.
+Ryzen 7 9700X (Zen 5), one core, release build with a profile, user-space cycles (instructions) per call including the calling loop, medians of five rotated runs (three for `ets:member/2` and `map_get/2`). "Before" is the build with [ETS lookups that do not take the table lock](ets-lock-free-reads.md). Every lookup finds its key.
 
 | Key | `persistent_term:get/2`: erts 29.1.1 | Before | After | `ets:member/2`: erts 29.1.1 | Before | After |
 |---|---:|---:|---:|---:|---:|---:|

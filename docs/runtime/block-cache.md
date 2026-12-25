@@ -1,32 +1,8 @@
 # Freed blocks kept for the next allocation
 
-The allocators of OTP 29.1.1 keep the free blocks of a carrier in a search tree. Freeing a block looks at both neighbours, takes the free ones out of the tree, merges them with the block and puts the result back. The next allocation searches the tree, takes a block out, splits it and puts the rest back.
+The allocators of OTP 29.1.1 merge a freed block with its free neighbours at once, so that memory does not break up into small pieces. The free blocks of a carrier are kept in a search tree. Freeing a block looks at both neighbours, takes the free ones out of the tree, merges them with the block and puts the result back. The next allocation searches the tree, takes a block out, splits it and puts the rest back.
 
-A process that receives a packet, passes it on and forgets it does this for the same few sizes again and again. Arinsal keeps such blocks as they are: a scheduler that frees a block puts it on a list for its exact size, and an allocation of that size takes the last one back.
-
-## When it applies
-
-- The allocator instance belongs to one scheduler. Instances shared under a lock work as in OTP.
-- The block has at most 2,040 bytes with its header, and lies in a multiblock carrier that is not in the carrier pool.
-- The cached blocks of the instance do not exceed 16 KB in total.
-
-A request takes a block of its own size, or one up to 56 bytes larger with the default strategy, which OTP would not split either because the rest is too small for a free block.
-
-Everything else takes the ordinary path through the tree. Blocks freed by another scheduler travel through the queue to their owner as in OTP, and are cached when the owner takes them out.
-
-## How it works
-
-Each instance has 256 lists, one per 8 bytes of size, and a map of 256 bits that tells which are not empty. The list runs through the first word of the blocks themselves. No other memory is needed, and no lock, since only the owner touches it.
-
-A cached block keeps the header of an allocated block, so its neighbours do not merge with it. All cached blocks go back to the tree, merged as usual, when
-
-- the last live block of a carrier is freed. The carrier is then released as in OTP;
-- a carrier is moved to the carrier pool;
-- the tree has no block for a request. Only then is a pooled or a new carrier taken;
-- `instrument` scans the carriers;
-- a freed block finds the cache full. It is cached after that, so sizes that are no longer in use do not stay in the way. A full cache that no allocation used since it was last emptied is in a long run of frees, as at the end of a garbage collection: 127 blocks go past it before it is emptied.
-
-A block that grows in place first takes a cached neighbour out of its list, so `realloc` moves a block no more often than before.
+A process that receives a packet, passes it on and forgets it does this for the same few sizes again and again. Arinsal merges such small blocks a little later: a scheduler that frees a block puts it on a list for its exact size, and an allocation of that size takes the last one back. At most 16 KB per allocator and scheduler wait like this, and they are merged before more memory is taken from the system.
 
 ## What stays the same
 
@@ -47,6 +23,30 @@ A freed block is used again where it lies, while OTP prefers the lowest address.
 |---|---:|---:|---|
 | blocks of varying size and lifetime, 2 schedulers, 5 minutes, 6 pairs of runs side by side | 185.8 | 186.4 | 183 to 189 |
 | Supavisor, mean of four client setups, 5 runs | 149.3 | 151.3 | 144 to 158 |
+
+## When it applies
+
+- The allocator instance belongs to one scheduler. Instances shared under a lock work as in OTP.
+- The block has at most 2,040 bytes with its header, and lies in a multiblock carrier that is not in the carrier pool.
+- The cached blocks of the instance do not exceed 16 KB in total.
+
+A request takes a block of its own size, or one up to 56 bytes larger with the default strategy, which OTP would not split either because the rest is too small for a free block.
+
+Everything else goes through the tree. Blocks freed by another scheduler travel through the queue to their owner as in OTP, and are cached when the owner takes them out.
+
+## How it works
+
+Each instance has 256 lists, one per 8 bytes of size, and a map of 256 bits that tells which are not empty. The list runs through the first word of the blocks themselves. No other memory is needed, and no lock, since only the owner touches it.
+
+A cached block keeps the header of an allocated block, so its neighbours do not merge with it. All cached blocks go back to the tree, merged as usual, when
+
+- the last live block of a carrier is freed. The carrier is then released as in OTP;
+- a carrier is moved to the carrier pool;
+- the tree has no block for a request. Only then is a pooled or a new carrier taken;
+- `instrument` scans the carriers;
+- a freed block finds the cache full. It is cached after that, so sizes that are no longer in use do not stay in the way. A full cache that no allocation used since it was last emptied is in a long run of frees, as at the end of a garbage collection: 127 blocks go past it before it is emptied.
+
+A block that grows in place first takes a cached neighbour out of its list, so `realloc` moves a block no more often than before.
 
 ## Measured effect
 

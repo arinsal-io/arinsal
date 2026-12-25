@@ -1,10 +1,44 @@
 # Tier-2 JIT
 
-OTP 29.1.1 has one compiler in the runtime, BeamAsm. It turns each BEAM instruction of a module into machine code when the module is loaded. That is quick, and the code of every instruction can be entered and left with the same rules: values are in the BEAM registers, which on x86-64 are slots in memory, and each instruction tests the types it needs.
+OTP 29.1.1 has one compiler in the runtime, BeamAsm. It turns each BEAM instruction of a module into machine code when the module is loaded. That is quick, and execution can stop, be traced, fail or go on at every instruction, because all of them follow the same rules: values are in the BEAM registers, which on x86-64 are slots in memory, and each instruction tests the types it needs.
 
 A loop pays for these rules at every turn. Summing a list of small integers loads the cell, tests that it is a cell, tests that the element and the sum are small integers, adds, tests for overflow, stores the sum, counts a reduction and jumps, although nothing about the types has changed since the turn before.
 
-Arinsal loads modules with BeamAsm as well. Functions that run long enough are compiled a second time, by an optimizing compiler on a thread of its own. Its code, a *region*, replaces a part of the function. It runs unmodified `.beam` files, on x86-64 and arm64.
+Arinsal loads modules with BeamAsm as well. Functions that run long enough are compiled a second time, by an optimizing compiler on a thread of its own. Its code, a *region*, stands in for a part of the function. The first compiler's code stays in place, and a region hands over to it wherever something unusual happens, such as an unexpected type or the end of a time slice. When somebody traces a function, its region is removed. This works for unmodified `.beam` files, on x86-64 and arm64.
+
+## What stays the same
+
+Results, exceptions with their stack traces, the order of effects, trace events, and garbage collection at the same points. `process_info/2`, crash dumps and `system_monitor/2` name the function and line as on OTP.
+
+## Code loading, tracing and debugging
+
+- A region belongs to one loaded version of a module. New code is entered through exports as usual. Purging looks for processes at the resume points of regions too.
+- A breakpoint of any kind (local call trace, `call_count`, `call_time`, `call_memory`, meta trace) and a NIF that replaces the function remove the region first. `erlang:trace_pattern/3` returns when no process runs in it any more, so every call after that is traced. Global call trace needs nothing removed: a region calls exported functions through the same entry as other code, and the trace is there.
+- Addresses inside a region resolve to the function and line of the original code, in stack traces, `current_function`, long schedule reports and crash dumps.
+- Modules compiled for the debugger or for coverage, NIF functions and functions with breakpoints are not compiled a second time. Functions of different modules are not merged into each other, since each can be replaced alone.
+
+## What is different
+
+- A region charges at most the reductions that OTP charges, so `reductions` can be lower.
+- The profilers of OTP (`tprof`, `eprof`, `cprof`, `fprof`) are based on tracing, which removes the regions of the traced functions first. Their results are complete, and show the traced functions without a region.
+- `perf` with `+JPperf` shows a region under a name of its own, see below.
+
+## Regions in `perf`
+
+`+JPperf` works as on OTP, on Linux: `map` writes `perf-<pid>.map`, `dump` writes `jit-<pid>.dump` with the code and its source lines, `true` writes both and turns frame pointers on. The names are those of OTP. A region is one more entry, `lists:foldl/3-Optimized` next to `lists:foldl/3`, written before a process can enter it:
+
+```sh
+perf record -k mono -- erl +JPperf true
+perf inject --jit -i perf.data -o perf.jitted.data
+perf report -i perf.jitted.data
+perf annotate -i perf.jitted.data 'lists:foldl/3-Optimized'
+```
+
+- To add a region to its function in a flame graph, strip the suffix: `sed 's/-Optimized//'`.
+- The source lines are those of the original instructions that the code of the region stands for.
+- The memory of a removed region or an unloaded module is used again. The records of the dump have a time, so `perf inject` gives each sample the code that was there when it was taken. The map has no time: for an address that is in it twice, `perf` shows the first entry. Use the dump when code is reloaded during the measurement.
+- Frame pointers go through regions as through other code. The functions of the runtime system itself are built without them, unlike those of OTP, so a sample taken inside such a function has no Erlang callers.
+- Without `+JPperf` nothing is written, and loading a module and installing a region cost what they cost before.
 
 ## Finding hot functions
 
@@ -69,22 +103,11 @@ Before it is installed, the compiler compares both versions of the function alon
 
 Installing waits until every scheduler has passed a point where it cannot be reading old code. Then the entry of the function leads to the region.
 
-## Code loading, tracing and debugging
-
-- A region belongs to one loaded version of a module. New code is entered through exports as usual. Purging looks for processes at the resume points of regions too.
-- A breakpoint, `erlang:trace_pattern/3` or a NIF that replaces the function removes the region first. The call of `trace_pattern` returns when no process is in it any more, so every call after that is traced.
-- Addresses inside a region resolve to the function and line of the original code, in stack traces, `current_function`, long schedule reports and crash dumps.
-- Modules compiled for the debugger or for coverage, NIF functions and functions with breakpoints are not compiled a second time. Functions of different modules are not merged into each other, since each can be replaced alone.
-
 ## Checks on the compiler
 
 After every pass that moves, renames or adds code the compiler checks the graph: each value is defined on every path that reads it, a loop does not read what only its first turn may see, the inputs of a phi match the edges, every edge into a block brings the same re-execution point, and every register that a collection looks at holds a term. The checks are part of every compilation, not only of debug builds. A function that fails one keeps the first compiler's code.
 
 Two tests look for wrong results. An interpreter of the graph runs functions of a test set, hand-written and generated, before and after every pass and compares the results. A generator writes random programs and runs each on OTP 29.1.1 and on Arinsal: before a region exists, as it is installed, long after, while it is traced, and after a reload. It compares results, exceptions with stack traces, the order of effects, and reductions.
-
-## What stays the same
-
-Results, exceptions with their stack traces, the order of effects, trace events, and garbage collection at the same points. A region charges at most the reductions that OTP charges.
 
 ## Cost
 

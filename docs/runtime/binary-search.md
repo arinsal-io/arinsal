@@ -15,14 +15,18 @@ than 8 single positions. After a match the search goes on behind it in the same 
 
 The search is chosen when the call starts, next to those for longer patterns (Boyer-Moore), one
 byte (`memchr`) and several patterns (Aho-Corasick), which are as in OTP. The compiled pattern has
-the size it has in OTP, but its shift tables are not computed.
+the size it has in OTP. The place for its shift tables stays empty, since this search does not use them.
 
 The code is portable: it compares eight bytes in a 64-bit word, and the compiler makes SSE2 or NEON
 instructions of the loop over the words of a block.
 
+## What stays identical
+
+Results, errors, `error_info` and the size of a compiled pattern. A search can be charged fewer reductions, see [Reductions](#reductions).
+
 ## Several patterns
 
-For a list of patterns both runtimes build a tree: one node for each byte that patterns do not share, with a table of 256 edges. After that every node gets the node to continue from when the next byte does not fit. OTP finds the children of a node by reading its 256 edges, although nearly all nodes have one child or none. The eleven patterns of the table below make 15 nodes and 3,840 such reads.
+For a list of patterns both runtimes build a tree: one node for each byte that patterns do not share, with a table of 256 edges. After that every node gets the node to continue from when the next byte does not fit. OTP finds the children of a node by reading its 256 edges. Nearly all nodes have one child or none. The eleven patterns of the table below make 15 nodes and 3,840 such reads.
 
 Arinsal notes the children of a node in a list while it adds the patterns, and follows the lists. The finished tree, its size and the search are the same. A pattern list that is not compiled in advance is compiled in every call, so this counts most for short subjects. `string:trim/1,2,3`, `string:lexemes/2`, `string:take/3` and others compile their characters in every call as well.
 
@@ -44,10 +48,6 @@ every step of at most the length of the pattern, so a call needs fewer reduction
 at most as often. In both runtimes `process_info(Pid, reductions)` counts only the first and
 last slice of a search that yields several times, so for such a call it can show a higher number
 than OTP although less was used.
-
-## What stays identical
-
-Results, errors, `error_info` and the size of a compiled pattern.
 
 ## Measured effect
 

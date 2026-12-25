@@ -1,20 +1,20 @@
 # The empty map literal
 
-Arinsal builds one empty flatmap during node initialization. Runtime constructors for zero-entry maps reuse it. Examples include `maps:from_list([])`, removing the last key, and decoding an empty map from the external term format.
+All empty maps are the same value, and a term never changes. So one empty map in memory can serve everybody. Arinsal builds it when the node starts, and functions that return an empty map return this one, for example `maps:from_list([])`, removing the last key, and decoding an empty map from the external term format.
 
-OTP 29.1.1 shares the empty key tuple and builds a three-word flatmap for each of those operations. Arinsal follows the global empty tuple's initialization sequence for the map. It reserves three words, writes the flatmap header, zero entries, and the empty key tuple, then registers the boxed term in the global literal area. This adds 24 bytes of literal data per node. Constructors read the published term without taking a lock or allocating heap space.
+OTP 29.1.1 does this for the empty tuple. An empty map it builds anew each time: three words on the heap, of which the key tuple is shared. In Arinsal the shared map lies in the global literal area, where OTP keeps the empty tuple. This adds 24 bytes of literal data per node. It is read without a lock and takes no space on the heap of a process.
 
-The map uses the ordinary flatmap layout, so `erts_debug:flat_size(#{})` stays 3 and `term_to_binary/1` emits the same bytes. Message copying can keep the literal pointer. ETS and `persistent_term` use the ordinary three-word copy. The external term decoder also supplies the global reference when it reads a module's literals, so that reference stays valid after the module is purged.
+The map uses the ordinary flatmap layout, so `erts_debug:flat_size(#{})` stays 3 and `term_to_binary/1` emits the same bytes. Message copying can keep the literal pointer. ETS and `persistent_term` store a copy of the three words. An empty map among the literals of a module is this one too, and it stays when the module is purged.
 
-The literal lives outside every process heap and holds no value slot, so an [in-place map update](maps-in-place-update.md) never writes it. Inserting the first entry into an empty map allocates a new flatmap on the process heap.
+The shared map can never be written: it lies outside every process heap and has no place for a value, so an [in-place map update](maps-in-place-update.md) leaves it alone. Inserting the first entry into an empty map allocates a new flatmap on the process heap.
 
 ## Observable differences
 
-- **Send and copy reductions.** Literal-aware copies reuse the empty map pointer. Local sends charge for the words they copy, so sends containing empty maps can take fewer reductions and show fewer schedule-ins in running traces. The ETF trap fixture copies 9,000 fewer words on the ordinary reply with 3,000 empty maps. Its ordinary, local and safe decode cases show 1, 2 and 1 schedule-ins on Arinsal and 2, 2 and 2 on OTP. Decode reductions agree for each case.
-- **Physical identity and size.** `erts_debug:same/2` sees one empty map across independent ETF decodes. `erts_debug:size/1` counts the map once when it measures a term containing both results. For example, the fixture with empty maps, flatmaps and HAMTs reports 1,292 words on Arinsal and 1,295 on OTP for two independently decoded groups. Both report a flat size of 5,951 words.
-- **Memory.** The node reserves three words once. Each runtime constructor can reuse those words and each literal-aware copy leaves them in place. Storage paths that copy literal contents, including ETS and `persistent_term`, retain their ordinary copy behavior.
+- **Send and copy reductions.** A message with an empty map holds a pointer to the shared one. A send is charged for the words it copies, so a message with many empty maps can take fewer reductions, and a process that sends it may be scheduled out less often. A message with 3,000 empty maps copies 9,000 words less. The reductions of `binary_to_term/1` are the same.
+- **Physical identity and size.** `erts_debug:same/2` finds that two empty maps are one term, also when they come from different calls. `erts_debug:size/1` counts the map once when it measures a term containing both results. For example, a term with small, large and empty maps that was decoded twice has 1,292 words on Arinsal and 1,295 on OTP. Its flat size is 5,951 words on both.
+- **Memory.** An empty map takes no words on the heap of a process, so `process_info/2` can show less memory.
 
-Map values and ordinary BIF results follow OTP, including equality, term order, `phash2`, ETF encoding and decoding, and `erts_debug:flat_size/1`.
+Everything else is as in OTP: equality, term order, `phash2`, ETF encoding and decoding, and `erts_debug:flat_size/1`.
 
 ## Measured effect
 

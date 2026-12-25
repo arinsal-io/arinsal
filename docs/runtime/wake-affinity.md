@@ -1,12 +1,28 @@
 # Waking a process next to its waker
 
-Every process has a home scheduler. When a message wakes a process, OTP 29.1.1 puts it in the run queue of its home, and only load balancing and work stealing change the home. Arinsal may put it in the run queue of the scheduler that sends the message instead. The same holds for ports.
+Every process has a home scheduler. When a message wakes a process, OTP 29.1.1 puts it in the run queue of its home, whose core may still have its heap in the cache. Load balancing and work stealing change the home when the load is uneven.
+
+The message and the process that sent it are in the cache of another core, though. Arinsal therefore chooses at each wake between two queues: that of the home, and that of the scheduler that sends the message. Everything after this choice is done as in OTP. The same holds for ports.
 
 ## Why
 
 Two processes that talk to each other often end up on different schedulers: one of them was stolen once, and nothing brings it back. From then on every message crosses cores. The message, the process structure, the heap and the run queue lock move from cache to cache, and the target scheduler often has to be woken from sleep. In a ping between two such processes this is more than half of the CPU time.
 
 Go puts a goroutine that becomes ready on the processor that made it ready, so such a chain gathers on one core. Always doing this has a price as well: a process that wakes many others collects all of them on its own core while the other cores run dry. The rules below keep the first effect and avoid the second.
+
+## What stays the same
+
+- Run queues, their order and priorities, and the locks that protect them.
+- Migration, evacuation, compaction of load, stealing and the wakeup of further schedulers. They apply to the chosen queue as they apply to the home queue in OTP.
+- Bound schedulers (`+sbt`), processes bound to a scheduler, schedulers taken offline, and blocked multi-scheduling.
+- Wakes that do not come from a normal scheduler: poll threads, dirty schedulers, and other threads use the home queue.
+- Message and signal order, reductions, time slices and trace events.
+
+## Observable differences
+
+A process that waits in the queue of its waker can be overtaken by processes on other schedulers, see [On an overloaded machine](#on-an-overloaded-machine).
+
+The scheduler ids that `erlang:system_info(scheduler_id)` returns and that trace messages with the `scheduler_id` flag carry, the length of each run queue, and `scheduler_wall_time` differ from OTP, which does not specify them.
 
 ## The rules
 
@@ -33,21 +49,9 @@ Ports follow the process that drives them:
 - When a process calls the driver directly, as `gen_tcp:send/2` normally does, the port takes over the scheduler of that process, unless the port is queued or running. Socket input then runs, and sends its messages, where the process runs.
 - When a process schedules a signal to a port, the port goes to the scheduler of the process unless the port's scheduler has no work or the process keeps running.
 
-## What stays the same
-
-- Run queues, their order and priorities, and the locks that protect them.
-- Migration, evacuation, compaction of load, stealing and the wakeup of further schedulers. They apply to the chosen queue as they apply to the home queue in OTP.
-- Bound schedulers (`+sbt`), processes bound to a scheduler, schedulers taken offline, and blocked multi-scheduling.
-- Wakes that do not come from a normal scheduler: poll threads, dirty schedulers, and other threads use the home queue.
-- Message and signal order, reductions, time slices and trace events.
-
 A choice may rest on values that are a moment old, because the length of another scheduler's queue is read without its lock. This can only pick the less good queue. The process is queued under the lock of the queue it goes to, so a wakeup cannot be lost.
 
 There is no slot that lets a woken process run before the queue, as Go has. It was tried and brought nothing for pairs and proxies, and it made a busy server slower, because the server then handles fewer messages each time it runs.
-
-## Observable differences
-
-The scheduler ids that `erlang:system_info(scheduler_id)` returns and that trace messages with the `scheduler_id` flag carry, the length of each run queue, and `scheduler_wall_time` differ from OTP, which does not specify them.
 
 ## Measured effect
 

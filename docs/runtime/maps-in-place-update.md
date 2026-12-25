@@ -1,30 +1,55 @@
 # In-place map updates
 
-Arinsal can update a small map in place instead of copying it, when it knows at run time that
-nothing else can see the old map. OTP's own runtime has no such optimisation for maps. Every
-result, message, error and value-level trace is the same as in OTP 29.1.1. The work done and the
-garbage made are smaller, and that is observable through the runtime's own accounting (see
+A term never changes in Erlang. `M#{k := V}` makes a new map, and whoever still holds the old one goes
+on seeing the old values. OTP 29.1.1 ensures this by building the new map as a copy, whoever holds the old one.
+
+Often nobody does: a loop that updates its state map holds only the newest version. Then no code can
+tell a copy from the old map with one value replaced. Arinsal updates a small map in place when it has proved
+that the reference being updated is the only one that will ever be read again. The proof has two parts: an
+analysis of the code when a module is loaded, and one word per process that names the map it holds for. Without
+the proof the update copies, as in OTP.
+
+Every result, message, error and value-level trace is the same as in OTP. The work done and the garbage made
+are smaller, and that shows in the runtime's own accounting (see
 [Observable differences](#observable-differences)).
 
 ## Why
 
-A map update `M#{k := V}` or `maps:put(k, V, M)` builds a new map. For a flatmap (up to 32 keys)
-OTP copies the header and the whole value array, then writes the changed value. In a loop that
-updates a state map on every iteration, almost all of that work and all of the garbage it makes
-are thrown away by the next iteration. The most common such loops are folds:
+For a flatmap (up to 32 keys) an update copies the header and the whole value array, then writes the
+changed value. In a loop that updates a state map on every iteration, the next iteration makes almost all
+of that garbage. The most common such loops are folds:
 `lists:foldl(fun(X, Acc) -> Acc#{K := V} end, Acc0, L)`, `maps:fold/3`, and self-recursive
 functions that thread a map.
 
-OTP already avoids this for tuples: the compiler pass `beam_ssa_destructive_update` marks a
-`setelement` or record update whose old tuple is dead as `inplace`, the loader's transformation
-rules turn such an update into its own in-place instruction, and the runtime then writes the
-tuple without copying it. It does not do this for maps, and it cannot do it across a fun call:
-the compiler sees `lists:foldl/3` and the fun in different modules. Arinsal has to run
-unmodified `.beam` files, so the compiler output cannot carry a hint either. The decision is made
-by the loader and by one word of run-time state per process.
+OTP updates tuples and records in place for the same reason: the compiler pass
+`beam_ssa_destructive_update` proves inside one function that an old tuple is dead and marks the update as
+`inplace`. It does not do this for maps, and a compiler cannot do it across a fun call: it sees `lists:foldl/3`
+and the fun in different modules. Arinsal runs unmodified `.beam` files, so the decision is made by the loader
+and at run time.
 
-The same technique (reuse a value in place when its only reference is the one being updated) is
-used by functional language runtimes such as Lean 4 and Koka ("functional but in place") and Roc.
+Functional languages such as Lean 4, Koka ("functional but in place") and Roc use the same technique: a value
+is reused when its only reference is the one being updated.
+
+## Observable differences
+
+Terms are immutable for the program: what it can still read never changes, and no reference to an old map version is ever read again
+as a value. Results, messages, errors, `erts_debug:flat_size/1` and the `process_info/2` memory
+of the map itself are those of OTP. What can be observed:
+
+- **Fewer collections and reductions.** An in-place update allocates nothing, so a loop runs
+  fewer garbage collections, and the reductions a collection charges are not charged. This shows in
+  `process_info/2` (`heap_size`, `total_heap_size`, `garbage_collection`, `reductions`), in
+  `erlang:trace/3` with `garbage_collection`, in `erlang:statistics/1`, and in scheduling: a
+  process runs more iterations per time slice, so the interleaving with other processes and
+  `running` trace events differ.
+- **Process size.** Each process structure holds the token word and the two caller records,
+  56 bytes on 64-bit targets, so `process_info(Pid, memory)` and the `Memory` line of a crash
+  dump are 56 bytes larger than OTP's.
+- **Dead stack slots.** A Y register that held the map before an update, and is dead (never read
+  again by the program), still points to the same block, so it shows the updated map. Tools that
+  print the whole stack frame, including dead slots, show the new values where OTP shows the old
+  ones: `process_info(Pid, backtrace)`, `erlang:process_display/2`, crash dumps, and the stack
+  inspection of `erl_debugger` on nodes started with `+D`.
 
 ## How it works
 
@@ -247,27 +272,6 @@ holder could appear is closed:
 - **A call to a fun of unloaded code** goes through the error handler, which receives the
   arguments; the runtime clears the token on that path.
 
-## Observable differences
-
-Terms are immutable for the program, and no reference to an old map version is ever read again
-as a value. Results, messages, errors, `erts_debug:flat_size/1` and the `process_info/2` memory
-of the map itself are those of OTP. These differences are observable and accepted:
-
-- **Fewer collections and reductions.** An in-place update allocates nothing, so a loop runs
-  fewer garbage collections, and the reductions a collection charges are not charged. This shows in
-  `process_info/2` (`heap_size`, `total_heap_size`, `garbage_collection`, `reductions`), in
-  `erlang:trace/3` with `garbage_collection`, in `erlang:statistics/1`, and in scheduling: a
-  process runs more iterations per time slice, so the interleaving with other processes and
-  `running` trace events differ.
-- **Process size.** Each process structure holds the token word and the two caller records,
-  56 bytes on 64-bit targets, so `process_info(Pid, memory)` and the `Memory` line of a crash
-  dump are 56 bytes larger than OTP's.
-- **Dead stack slots.** A Y register that held the map before an update, and is dead (never read
-  again by the program), still points to the same block, so it shows the updated map. Tools that
-  print the whole stack frame, including dead slots, show the new values where OTP shows the old
-  ones: `process_info(Pid, backtrace)`, `erlang:process_display/2`, crash dumps, and the stack
-  inspection of `erl_debugger` on nodes started with `+D`.
-
 ## Coverage
 
 Covered:
@@ -353,14 +357,6 @@ iteration updating one existing key:
 | | 32 | 1,024.73 | 972.41 | 403.24 |
 
 Updates the analysis does not mark run the stock instructions, whose code is unchanged.
-
-## What OTP does instead
-
-OTP copies the map on every update. For tuples and records it relies on the compiler, which
-proves an old tuple dead inside one function and marks the update `inplace`; it has no run-time
-ownership state and no proof across a fun call. Its loader reads one operation at a time, and it
-keeps address-keyed metadata about loaded code (the function and line tables of each module,
-reached from a code address through the code range arrays), which the site table follows.
 
 ## Tests
 

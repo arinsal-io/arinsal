@@ -2,9 +2,13 @@
 
 Each scheduler has housekeeping to do besides running processes. A block that was allocated on scheduler A and freed on scheduler B is put on a list for A, and A returns it to its allocator. Other tasks of this kind are memory that may only be freed once all threads have made progress, and timers that another scheduler cancelled.
 
-OTP 29.1.1 looks at this work every time a scheduler picks the next process. Where processes exchange short messages that is every few hundred nanoseconds, and nearly every time there is something small to do: one block to free, one step to ask for progress. In a TCP proxy it happened at 7 of 7 switches per transaction.
+OTP 29.1.1 looks at this work every time a scheduler picks the next process, so memory goes back as early as possible. Where processes exchange short messages that is every few hundred nanoseconds, and nearly every time there is something small to do: one block to free, one step to ask for progress. In a TCP proxy it happened at 7 of 7 switches per transaction.
 
-Arinsal lets such work wait until the scheduler has executed 4,000 reductions, one time slice, since it last did it. It then handles what has collected in one go.
+Nobody waits for this work, and it costs less when more of it is done at once. Arinsal does it once per time slice, after 4,000 reductions, and as soon as the scheduler has no process to run. Work that somebody waits for is done earlier.
+
+## What stays the same
+
+The order in which processes run, priorities, time slices, migration and stealing of work, reductions, and all trace and profile messages.
 
 ## What waits, and what does not
 
@@ -17,18 +21,14 @@ Arinsal lets such work wait until the scheduler has executed 4,000 reductions, o
 - If a pass leaves work that could continue at once, the next switch goes on with it.
 - A scheduler that runs out of processes handles everything before it goes to sleep, so an idle node holds back nothing.
 
-Nothing in the node waits for work of the first kind. A busy scheduler holds the memory up to one time slice longer, which is below a millisecond.
+A busy scheduler holds the memory up to one time slice longer, which is below a millisecond.
 
-## Switches that need no lock
+## Waking and looking for work
 
-Two more steps of a switch are left out when they cannot have an effect:
+Two more steps of a switch depend on what the scheduler knows already:
 
 - A process that makes another one runnable in its own scheduler's run queue does not signal that scheduler. It is running, and looks at its queue when the process stops. Other schedulers are still woken as in OTP when the queue grows.
-- A scheduler that looks for work to take over from another one releases its own run queue only once it has found that there is some.
-
-## What stays the same
-
-The order in which processes run, priorities, time slices, migration and stealing of work, reductions, and all trace and profile messages.
+- A scheduler that looks for work to take over from another one keeps its own run queue locked until it has found that there is some.
 
 ## Measured effect
 

@@ -12,29 +12,56 @@ replacement for ERTS; see [compatibility status](docs/status.md). Security
 reports: [SECURITY.md](SECURITY.md). More: [documentation](docs/README.md),
 [versioning](docs/versions.md), [installation](docs/install.md).
 
-## Install
+## Try it
 
-Install Arinsal with [asdf](https://asdf-vm.com):
+One archive holds everything; nothing else has to be installed, and an Erlang
+that is already there is not touched:
+
+```sh
+VERSION=29.1.1-2
+TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+mkdir arinsal-$VERSION
+curl -fL https://github.com/arinsal-io/arinsal/releases/download/v$VERSION/arinsal-$VERSION-$TARGET.tar.gz | tar -xz -C arinsal-$VERSION
+./arinsal-$VERSION/bin/erl
+```
+
+```text
+Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-2] [64-bit] ...
+```
+
+### In your project
+
+With [asdf](https://asdf-vm.com) (or [mise](docs/install.md#mise)), add the plugin:
 
 ```sh
 asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
-asdf install arinsal latest
-asdf set arinsal latest
 ```
 
-This puts an `arinsal` line in `.tool-versions` in place of `erlang`; keep your
-`elixir` line built for the same OTP major release.
+Put Arinsal into `.tool-versions` in place of `erlang`, next to an Elixir built
+for the same OTP release:
+
+```text
+arinsal 29.1.1-2
+elixir 1.20.4-otp-29
+```
+
+Then work as before:
+
+```sh
+asdf install
+mix test
+```
 
 Arinsal provides `erl`, `erlc` and `escript`, so Erlang and Elixir tools use it
-as is. To go back to ERTS, replace the `arinsal` line with the matching `erlang` version.
+as is, and `mix release` packs it into your release. To go back to ERTS, put the
+`erlang 29.1.1` line back; both read the same `.beam` files.
 
-Each release has two builds. The default build is for servers. The `-wx` build
-(version suffix `-wx`) also includes wx and observer for desktop use; it needs
-the wxWidgets libraries on Linux.
+The version `29.1.1-2-wx` also has wx and observer for desktop use.
+[Installation](docs/install.md) lists the system libraries each platform needs.
 
 ## Performance
 
-Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library functions](docs/benchmarks/results.md) 120 are faster, and the geometric mean of their time is 28 % lower. [The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
+Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library functions](docs/benchmarks/results.md) 121 are faster, and the geometric mean of their time is 28 % lower. [The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
 
 ## Platforms
 

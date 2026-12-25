@@ -2,9 +2,9 @@
 
 Some memory may only be freed when no other thread can still be reading it. The schedulers prove that with a shared counter: each one confirms the current value now and then, and one of them, the leader, moves the counter on when all have confirmed. A thread that wants to free such memory waits until the counter has advanced twice.
 
-In OTP 29.1.1 the counter always moves. The leader checks all other schedulers at each switch of processes, and each step makes every scheduler confirm again. The cache lines of the counter and of the confirmations travel between the cores all the time, even if nobody waits for progress.
+In OTP 29.1.1 the counter moves all the time, whether a thread waits for it or not. The leader checks all other schedulers at each switch of processes, and each step makes every scheduler confirm again. The cache lines of the counter and of the confirmations travel between the cores for that.
 
-Arinsal keeps next to the counter the highest value anyone has asked for. The leader moves the counter only until it reaches that value. A thread that asks for progress raises it, and the leader sees this at its next switch.
+The proof is only needed when somebody asks for it. Arinsal keeps next to the counter the highest value anyone has asked for, and the leader moves the counter until it reaches that value. A thread that asks for progress raises it, and the leader sees this at its next round of [periodic duties](scheduler-duties.md). Memory is freed under the same rule as in OTP: two steps of the counter, each confirmed by all.
 
 The leader also acts when a thread wants to stop all others, and when it goes to sleep and hands the role on. Both are as in OTP.
 

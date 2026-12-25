@@ -1,9 +1,17 @@
 # Finding an atom by its name
 
 `binary_to_existing_atom/1,2`, `binary_to_atom/1,2`, `list_to_atom/1`, `binary_to_term/1` and the
-loader look up atoms by name. OTP takes the read lock of the atom table, hashes the name with the
-table's hash function and walks a chain of table entries. Arinsal finds an existing atom in a
-second, smaller index and needs no lock for it.
+loader look up atoms by name. OTP takes the read lock of the atom table, because the table may grow
+meanwhile, hashes the name with the table's hash function and walks a chain of table entries. Arinsal
+finds an existing atom in a second, smaller index. The index is replaced as a whole when it grows, so
+reading it is safe without the lock.
+
+## What stays identical
+
+Results, errors, atom indices and their order, term order, `atom_count`, the atom limit and
+reductions. The vector takes 256 KiB up to 16,384 atoms and is allocated as atom table memory;
+`erlang:memory(atom)` and `system_info(allocated_areas)` do not include it, as they are computed
+from the table.
 
 ## The index
 
@@ -29,13 +37,6 @@ reader that still has the old vector can only miss atoms created at the same tim
 A thread without thread progress takes the read lock instead, which keeps a writer from replacing
 the vector. If the name is not found and the atom is to be created, the ordinary path takes the
 write lock and looks again in the atom table.
-
-## What stays identical
-
-Results, errors, atom indices and their order, term order, `atom_count`, the atom limit and
-reductions. The vector takes 256 KiB up to 16,384 atoms and is allocated as atom table memory;
-`erlang:memory(atom)` and `system_info(allocated_areas)` do not include it, as they are computed
-from the table.
 
 ## Measured effect
 

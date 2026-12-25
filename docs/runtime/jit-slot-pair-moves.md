@@ -1,6 +1,6 @@
 # Slot pair moves in the x86 JIT
 
-On x86-64 the JIT keeps X and Y registers in memory slots. Many instructions move two of them at once: `[H | T]` reads two slots, matching a cell or a tuple writes two, and argument shuffles before a call move neighbours together. Arinsal moves each word with its own 8-byte load and store. OTP 29.1.1 moves two adjacent words with one 16-byte load (`vmovups`, or `vpermilpd` when they swap places) and one 16-byte store.
+On x86-64 the JIT keeps X and Y registers in memory slots. Many instructions move two of them at once: `[H | T]` reads two slots, matching a cell or a tuple writes two, and argument shuffles before a call move neighbours together. OTP 29.1.1 moves two adjacent words with one 16-byte load (`vmovups`, or `vpermilpd` when they swap places) and one 16-byte store, which is half the instructions. Arinsal moves each word with its own 8-byte load and store, which is quicker when the words were written a moment ago.
 
 ## Why
 
@@ -10,7 +10,11 @@ BEAM code meets this case all the time, because a value is usually written to it
 
 The wait also occurs when a term is matched right after it was built, as in `{A, B} = f(X)` or an accumulator `{Sum, Count}`, and when a fun is called right after it was created. Its fields were written one at a time.
 
-## What changed
+## Observable differences
+
+None in results, exceptions, reductions, heap use or trace events. Native code grows by about 1.5 %, so the machine-code offsets that a crash dump prints after a function name (`erl_eval:do_apply/7 + 604`) are not the ones OTP prints.
+
+## Which moves
 
 | Instructions | OTP 29.1.1 | Arinsal |
 |---|---|---|
@@ -20,15 +24,11 @@ The wait also occurs when a term is matched right after it was built, as in `{A,
 | Entering a fun with captured values | 16- to 64-byte copies | one word at a time |
 | Copying a tuple for a record update | 16- to 64-byte copies | unchanged |
 
-Word moves also work with the JIT's register cache, which remembers the slots whose values are still in a machine register. A 16-byte move bypasses it. After a word move both values stay available to the next instruction, and a slot that is already in a register is stored from it without a load or a copy. The [tier-2 JIT](tier2-jit.md) uses word moves for the values it leaves in slots.
+Word moves also work with the JIT's register cache, which remembers the slots whose values are still in a machine register. A 16-byte move cannot use it. After a word move both values stay available to the next instruction, and a slot that is already in a register is stored from it without a load or a copy. The [tier-2 JIT](tier2-jit.md) uses word moves for the values it leaves in slots.
 
 Record updates keep the wide copy. Word copies of 6 and 12 element tuples made no measurable difference there and added instructions.
 
-arm64 is unchanged. It keeps X0 to X5 in machine registers and loads neighbouring slots with `ldp`, which reads two 8-byte words.
-
-## Observable differences
-
-None in results, exceptions, reductions, heap use or trace events. Native code grows by about 1.5 %, so the machine-code offsets that a crash dump prints after a function name (`erl_eval:do_apply/7 + 604`) are not the ones OTP prints.
+On arm64 the moves are those of OTP. It keeps X0 to X5 in machine registers and loads neighbouring slots with `ldp`, which reads two 8-byte words.
 
 ## Measured effect
 

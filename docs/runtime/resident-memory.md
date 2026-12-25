@@ -1,6 +1,12 @@
 # Memory a node does not use
 
-A node reserves some tables at their full size when it starts, and maps generated code twice. In OTP 29.1.1 all of this counts as resident memory from the first second, whether it is used or not. Arinsal lets a page take memory when something is stored in it.
+A node can hold a million processes from its first second. OTP 29.1.1 sets up the tables for them at their full size when it starts, so that no table has to grow while schedulers use it. It also maps generated code twice, once to run it and once to write it. All of this counts as resident memory, whether it is used or not.
+
+In Arinsal the tables have the same size and the same limits, and the address space for them is reserved at start. A page takes memory when something is stored in it, and pages that hold nothing any more are given back.
+
+## What stays the same
+
+Process and port identifiers and their order, limits, the order of `processes/0` and `ports/0`, timers, breakpoints and tracing, `erlang:memory/0,1`, `erlang:system_info/1` and the allocator statistics. A crash dump names one more kind of scheduler work, `FREE_PAGES`. A table is still one block of its full size to the allocators.
 
 ## Tables
 
@@ -20,7 +26,7 @@ One in 8,192 returned identifiers asks for a release pass, which starts a second
 
 ### The ring of free identifiers
 
-The free identifiers of the process table lie in a ring: a new process takes the identifier at one end, an exiting one puts its next identifier at the other. Almost all of the ring only waits, but every word of it means something, so its pages cannot simply go.
+The free identifiers of the process table lie in a ring: a new process takes the identifier at one end, an exiting one puts its next identifier at the other. Every word of it means something, also in the large part that only waits, so its pages cannot be given back as they are.
 
 The ring is divided into blocks of 8,192 positions (64 KiB), each in one of three forms:
 
@@ -55,15 +61,11 @@ The memory with generated code is mapped twice on Linux: one view can be execute
 
 Loading a module writes all of its code. When the load is finished, Arinsal removes the pages of the writable view from the process. The code itself stays where it is. A later change, such as setting a breakpoint, writes a few words: it maps the pages it needs again, and they stay.
 
-This lowers the resident size (RSS) and not the memory the machine has to provide: the proportional size (PSS) counts such pages once in either case. Where code is mapped once, as on Apple silicon, there is nothing to remove.
+This lowers the resident size (RSS). It does not change the memory the machine has to provide: the proportional size (PSS) counts such pages once in either case. Where code is mapped once, as on Apple silicon, there is nothing to remove.
 
 ## Loader input kept for the second JIT tier
 
 The [tier-2 JIT](tier2-jit.md) needs parts of the BEAM file of a module when one of its functions becomes hot. They are kept compressed with Zstandard at its fastest regular level, at about 0.6 of their size, and unpacked by the compiler thread when they are needed.
-
-## What stays the same
-
-Process and port identifiers and their order, limits, the order of `processes/0` and `ports/0`, timers, breakpoints and tracing, `erlang:memory/0,1`, `erlang:system_info/1` and the allocator statistics. A crash dump names one more kind of scheduler work, `FREE_PAGES`. A table is still one block of its full size to the allocators.
 
 ## Measured effect
 

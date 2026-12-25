@@ -1,8 +1,17 @@
 # The input event of an idle port
 
-When the poller finds a socket readable, OTP 29.1.1 allocates a port task, links it from the descriptor's select state, puts it in the port's task queue, and puts the port in a run queue. The scheduler that runs the port moves the queue to a private list, executes the task, and gives its memory back after a thread progress period, because another thread may still be trying to cancel it.
+A port handles its events and signals in the order they were scheduled, and an event can be cancelled until it is handled. OTP 29.1.1 makes each event a port task for this. When the poller finds a socket readable, it allocates the task, links it from the descriptor's select state, puts it in the port's task queue, and puts the port in a run queue. The scheduler that runs the port moves the queue to a private list, executes the task, and gives its memory back after a thread progress period, because another thread may still be trying to cancel it.
 
-A port that serves a socket usually has nothing else to do at that moment. Arinsal then keeps the event in the port itself: one word that names the descriptor's select state. No task is allocated, queued or freed.
+A port that serves a socket usually has nothing else to do at that moment, and then there is nothing to put in order. Arinsal keeps the event in the port itself: one word that names the descriptor's select state. It can be cancelled in the same way, and no memory has to be allocated or given back.
+
+## What stays the same
+
+- **Order.** An event is kept in the port only when no task is ahead of it, and everything scheduled later is executed later.
+- **Trace events.** `running_ports` reports `in` and `out` with the same values. With `runnable_ports` profiled, the ordinary path sends its messages.
+- **Reductions**, `port_info/2`, `statistics/1` run queue lengths, and the limit on the number of events a scheduler takes from the poll set.
+- **Close and cancel.** No message arrives from a port after `gen_tcp:close/1` returned, and data of a cancelled event stays in the socket.
+
+A crash dump shows a port with such an event as having tasks.
 
 ## When it applies
 
@@ -16,15 +25,6 @@ The word is used when the port is not in a run queue, not executing, not exiting
 - A port that closes with an event in the word reports it as stale, as OTP does with the tasks left in its queue.
 
 Output and timer events are always ordinary tasks.
-
-## What stays the same
-
-- **Order.** An event is kept in the port only when no task is ahead of it, and everything scheduled later is executed later.
-- **Trace events.** `running_ports` reports `in` and `out` with the same values. With `runnable_ports` profiled, the ordinary path sends its messages.
-- **Reductions**, `port_info/2`, `statistics/1` run queue lengths, and the limit on the number of events a scheduler takes from the poll set.
-- **Close and cancel.** No message arrives from a port after `gen_tcp:close/1` returned, and data of a cancelled event stays in the socket.
-
-A crash dump shows a port with such an event as having tasks.
 
 ## Measured effect
 

@@ -4,7 +4,7 @@
 
 Arinsal reads such a value with two loads that overlap in the middle. For seven bytes these are bytes 1 to 4 and bytes 4 to 7: the first load is shifted to its place, and the overlapping byte is the same in both. Two loads of four bytes cover the sizes 4 to 8, two loads of two bytes the sizes 2 and 3. Nothing outside the binary is read.
 
-A binary that does not start at a byte boundary, as in `<<_:3, Bin:7/binary, _/bits>>`, still goes byte by byte, and so do values longer than eight bytes.
+A binary that does not start at a byte boundary, as in `<<_:3, Bin:7/binary, _/bits>>`, goes byte by byte as in OTP, and so do values longer than eight bytes.
 
 Results, exceptions and reductions are the same. The function works in the same way on x86-64 and arm64.
 

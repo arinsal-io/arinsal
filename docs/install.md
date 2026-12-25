@@ -27,8 +27,8 @@ Each release has two builds for each platform:
 
 | Build | Version | Contents |
 |---|---|---|
-| Server (default) | `29.1.1-1` | the runtime and the OTP libraries, without wx |
-| Desktop | `29.1.1-1-wx` | the same, plus wx and observer |
+| Server (default) | `29.1.1-2` | the runtime and the OTP libraries, without wx |
+| Desktop | `29.1.1-2-wx` | the same, plus wx and observer |
 
 The desktop build needs the wxWidgets 3.2 libraries: `libwxgtk3.2-1t64`,
 `libwxgtk-gl3.2-1t64` and `libwxgtk-webview3.2-1t64`
@@ -40,13 +40,13 @@ See [Versioning](versions.md) for what the version numbers mean.
 
 ```sh
 asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
-asdf install arinsal 29.1.1-1
+asdf install arinsal 29.1.1-2
 ```
 
 In a project, put Arinsal in `.tool-versions` in place of Erlang:
 
 ```text
-arinsal 29.1.1-1
+arinsal 29.1.1-2
 elixir 1.20.4-otp-29
 ```
 
@@ -54,7 +54,7 @@ elixir 1.20.4-otp-29
 
 ```sh
 mise plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
-mise use arinsal@29.1.1-1
+mise use arinsal@29.1.1-2
 ```
 
 ## Release archive
@@ -66,9 +66,9 @@ archive, unpack it into an empty directory and put its `bin` directory first on
 `PATH`:
 
 ```sh
-sha256sum -c arinsal-29.1.1-1-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c arinsal-29.1.1-2-x86_64-unknown-linux-gnu.tar.gz.sha256
 mkdir -p ~/.local/arinsal
-tar -xzf arinsal-29.1.1-1-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/arinsal
+tar -xzf arinsal-29.1.1-2-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/arinsal
 export PATH="$HOME/.local/arinsal/bin:$PATH"
 ```
 
@@ -103,19 +103,19 @@ erl -noshell -eval 'io:format("~s~n", [erlang:system_info(system_version)]), hal
 The output names both OTP and Arinsal:
 
 ```text
-Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-1] [64-bit] ...
+Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-2] [64-bit] ...
 ```
 
 ## Elixir and Mix
 
 Elixir runs on Arinsal without changes. With asdf or mise, install Elixir for
 the same OTP major version as the Arinsal release next to it (for
-`arinsal 29.1.1-1`, an `elixir <version>-otp-29` build); `mix`,
+`arinsal 29.1.1-2`, an `elixir <version>-otp-29` build); `mix`,
 `iex` and `elixir` then use Arinsal's `erl`.
 
 ## Go back to ERTS
 
 Replace the `arinsal` line in `.tool-versions` with the Erlang/OTP version of
-the Arinsal release (`arinsal 29.1.1-1` → `erlang 29.1.1`), or remove
+the Arinsal release (`arinsal 29.1.1-2` → `erlang 29.1.1`), or remove
 Arinsal's `bin` directory from `PATH`. Arinsal and that Erlang/OTP release read the
 same `.beam` files, so compiled code does not need to be rebuilt.

@@ -1,8 +1,8 @@
 # UTF-8 binaries to lists
 
 `unicode:characters_to_list/1,2` of a UTF-8 binary goes over the bytes twice in OTP: the first walk
-checks them and counts the characters, then the list is built from the last character to the
-first in a second walk.
+checks them and counts the characters, so that the list gets exactly the memory it needs, and the second
+builds the list from the last character to the first.
 
 Arinsal does both in one forward walk when the reductions left suffice for both of OTP's (up to
 about 20,000 characters with a full slice). It first counts the bytes that start a character, eight
@@ -10,7 +10,8 @@ at a time and without looking at validity. No valid prefix has more characters t
 reserves this many list cells, writes cell after cell while it checks the bytes, and gives back the
 cells it did not use. ASCII is taken eight bytes at a time.
 
-A longer binary, and a call that continues after a yield, uses OTP's two walks.
+A longer binary may have to yield on the way. It is converted in two walks as in OTP, and so is the rest
+after a yield.
 
 ## What stays identical
 

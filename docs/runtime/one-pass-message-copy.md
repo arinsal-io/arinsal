@@ -1,8 +1,12 @@
 # Copying a message in one pass
 
-A message is copied from the sender's heap to the receiver's. OTP 29.1.1 walks the term twice: first to find its size, then to copy it into a block of that size.
+A message is copied from the sender's heap to the receiver's, so that the two share nothing that can change or be collected. OTP 29.1.1 walks the term twice: first to find its size, because the block for the copy has to be allocated, then to copy it.
 
-When the receiver is not running, the sender can use the free part of the receiver's heap. Then the size need not be known beforehand. Arinsal copies the term there directly and moves the heap top past what it wrote.
+When the receiver is not running, the sender may use the free part of the receiver's heap. OTP does this as well. That memory is there already, so the size need not be known beforehand: Arinsal copies the term to the heap top and counts the words on the way. Then it moves the heap top past the copy.
+
+## What stays the same
+
+The received term, the literals that are shared instead of copied, the order of messages, the reductions a send costs (they depend on the size, which the copy counts), garbage collection, and trace messages. The parts of a message may lie in a different order on the heap, which no function shows.
 
 ## When it applies
 
@@ -11,13 +15,9 @@ When the receiver is not running, the sender can use the free part of the receiv
 - It fits in the free words of the heap, takes no more than 256 words, and no more than 64 of its parts wait to be copied at one time.
 - The message carries no sequential trace token.
 
-Otherwise the message is sized and then copied, to the heap or to a separate fragment. This is the usual case for messages to a running process and for messages with binaries, funs or large maps. The words a given up first pass has written lie above the heap top and mean nothing.
+Otherwise the message is sized and then copied, to the heap or to a separate fragment. This is the usual case for messages to a running process and for messages with binaries, funs or large maps.
 
-The limit of 256 words bounds what a pass that is given up can cost.
-
-## What stays the same
-
-The received term, the literals that are shared instead of copied, the order of messages, the reductions a send costs (they depend on the size, which the copy counts), garbage collection, and trace messages. The parts of a message may lie in a different order on the heap, which no function shows.
+If a pass finds out on the way that the message is not of this kind, it stops. The heap top has not moved, so what it wrote lies in free memory, and nothing else has changed. The limit of 256 words bounds what such a pass can cost.
 
 ## Measured effect
 

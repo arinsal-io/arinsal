@@ -1,10 +1,22 @@
-# Receiving and switching with fewer process locks
+# Receiving and switching on one state word
 
-A process has a few small locks: one for its heap and private data, one for the queue where others put signals, one for its status and one for trace messages. They are bits of one word, and to take or release some of them costs one atomic instruction. On a current x86 core such an instruction takes 15 to 20 cycles even when nobody else wants the lock, because the core waits for all earlier stores and starts nothing that follows.
+Other processes may send to a process, look at it or suspend it at any time, also at the moment it begins to wait, and no signal may get lost. A process has a few small locks for this: one for its heap and private data, one for the queue where others put signals, one for its status and one for trace messages. OTP 29.1.1 takes the lock of the data that a step touches.
 
-In OTP 29.1.1 a process that receives one message, answers it and waits for the next uses about 32 of them. Most guard against something that another word already tells. Arinsal leaves those out.
+The locks are bits of one word, and to take or release some of them costs one atomic instruction. On a current x86 core such an instruction takes 15 to 20 cycles even when nobody else wants the lock, because the core waits for all earlier stores and starts nothing that follows. A process that receives one message, answers it and waits for the next uses about 32 of them in OTP.
 
-## What is different
+Many of these steps only ask a question: is there a new signal, is the process waiting, does it run? The state word of the process holds the answer. All changes of one word happen in one order, so reading it, or changing it with a compare-and-swap, decides the question as reliably as the lock does. Arinsal asks the state word in these steps and takes the queue lock when there is something in the queue to fetch.
+
+## What stays the same
+
+The order of signals between each pair of processes, results and timeouts of `receive`, exits, reductions, `process_info/2`, trace events, the messages of `erlang:system_profile/2` and `erlang:system_monitor/2`, and their order.
+
+## Why no signal is missed
+
+The bit of a new signal and the mark of a waiting process are in the same word, and all changes of one word happen in one order. If the sender's change comes first, the compare-and-swap of the process sees the bit. If the process comes first, the sender sees a waiting process and makes it runnable.
+
+A signal in a parallel buffer has a second mark, that its buffer is in use. The sender sets that mark and then looks at the state word. The process clears the bit in the state word and then looks at the marks of the buffers. A full barrier stands between the two steps on both sides, so either the sender finds the bit cleared and sets it, or the process finds the buffer and sets the bit again. `tools/litmus/buffered_signal.litmus` checks this for arm64, and that it fails without one of the barriers.
+
+## The steps
 
 | Step | OTP 29.1.1 | Arinsal |
 |---|---|---|
@@ -24,16 +36,6 @@ In OTP 29.1.1 a process that receives one message, answers it and waits for the 
 The look at the queue takes the lock when the state word shows a signal, and always when the process has parallel signal buffers. Those exist for an off-heap message queue that many processes send to at once, and how much is found in them decides when they are removed.
 
 Senders work as before. They take the queue lock to add a signal, so signals of different senders are put in order there.
-
-## Why no signal is missed
-
-The bit of a new signal and the mark of a waiting process are in the same word, and all changes of one word happen in one order. If the sender's change comes first, the compare-and-swap of the process sees the bit. If the process comes first, the sender sees a waiting process and makes it runnable.
-
-A signal in a parallel buffer has a second mark, that its buffer is in use. The sender sets that mark and then looks at the state word. The process clears the bit in the state word and then looks at the marks of the buffers. A full barrier stands between the two steps on both sides, so either the sender finds the bit cleared and sets it, or the process finds the buffer and sets the bit again. `tools/litmus/buffered_signal.litmus` checks this for arm64, and that it fails without one of the barriers.
-
-## What stays the same
-
-The order of signals between each pair of processes, results and timeouts of `receive`, exits, reductions, `process_info/2`, trace events, the messages of `erlang:system_profile/2` and `erlang:system_monitor/2`, and their order.
 
 ## Measured effect
 
