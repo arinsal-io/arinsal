@@ -17,7 +17,7 @@ pub(crate) use requests::{erts_proc_sig_check_wait_dirty_handle_signals, wake_ha
 mod types;
 
 pub(crate) use direct::{
-    give_back_unfetched, try_apply_held_monitor, try_push_private, try_unlink,
+    collect_after_reply, give_back_unfetched, try_apply_held_monitor, try_push_private, try_unlink,
 };
 pub(crate) use enqueue::{PendingSlot, init_dirty_signal_handlers};
 pub use enqueue::{

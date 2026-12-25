@@ -530,6 +530,7 @@ pub type LoweredRegion = (
 /// the arithmetic instructions by baseline offset; `image_ops` are the function's replayed
 /// instructions, which opaque instructions are emitted from ([`super::homes::is_opaque_op`]).
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn emit_ir_into_assembler(
     ba: &mut BeamModuleAssembler,
     ir: &FunctionIr,

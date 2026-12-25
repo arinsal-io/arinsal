@@ -24,22 +24,6 @@ const TAG_PTR_MASK: i64 = 0x7;
 
 const TAG_HEADER_FLOAT_MASKED: i64 = TAG_HEADER_FLOAT & TAG_HEADER_MASK;
 
-fn emit_vmovsd(m: &mut BeamAssembler, dst: arinsal_x64::enc::Xmm, src: arinsal_x64::enc::Mem) {
-    if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-        m.emit(|e| e.vmovsd_xm(dst, src))
-    } else {
-        m.emit(|e| e.movsd_xm(dst, src))
-    }
-}
-
-fn emit_vucomisd_xx(m: &mut BeamAssembler, lhs: arinsal_x64::enc::Xmm, rhs: arinsal_x64::enc::Xmm) {
-    if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
-        m.emit(|e| e.vucomisd_xx(lhs, rhs))
-    } else {
-        m.emit(|e| e.ucomisd_xx(lhs, rhs))
-    }
-}
-
 impl BeamGlobalAssembler {
     /// Compares the literal cons chain element by element.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1728-1767
@@ -142,10 +126,10 @@ impl BeamGlobalAssembler {
         self.asm.short_jcc(CondCode::NE, generic);
 
         let boxed = self.asm.emit_ptr_val(ARG1, ARG1);
-        emit_vmovsd(&mut self.asm, Xmm(0), emit_boxed_val(boxed, 8, 8));
+        self.asm.vmovsd_load(Xmm(0), emit_boxed_val(boxed, 8, 8));
         let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
-        emit_vmovsd(&mut self.asm, Xmm(1), emit_boxed_val(boxed, 8, 8));
-        emit_vucomisd_xx(&mut self.asm, Xmm(0), Xmm(1));
+        self.asm.vmovsd_load(Xmm(1), emit_boxed_val(boxed, 8, 8));
+        self.asm.vucomisd(Xmm(0), Xmm(1));
         self.asm.emit(|e| e.ret());
 
         self.asm.bind(generic);
@@ -183,10 +167,10 @@ impl BeamGlobalAssembler {
         self.asm.emit(|e| e.or_rr(ARG3D, ARG5D));
         self.asm.jcc(CondCode::NE, generic_compare);
         let boxed = self.asm.emit_ptr_val(ARG1, ARG1);
-        emit_vmovsd(&mut self.asm, Xmm(0), emit_boxed_val(boxed, 8, 8));
+        self.asm.vmovsd_load(Xmm(0), emit_boxed_val(boxed, 8, 8));
         let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
-        emit_vmovsd(&mut self.asm, Xmm(1), emit_boxed_val(boxed, 8, 8));
-        emit_vucomisd_xx(&mut self.asm, Xmm(0), Xmm(1));
+        self.asm.vmovsd_load(Xmm(1), emit_boxed_val(boxed, 8, 8));
+        self.asm.vucomisd(Xmm(0), Xmm(1));
         self.asm.emit(|e| e.setcc_r(CondCode::A, enc::AL));
         self.asm.emit(|e| e.setcc_r(CondCode::B, enc::AH));
         self.asm.emit(|e| e.sub_rr(enc::AL, enc::AH));
@@ -232,7 +216,7 @@ impl BeamGlobalAssembler {
         self.asm
             .emit(|e| e.cmp_mi(emit_boxed_val(boxed, 0, 8), TAG_HEADER_FLONUM));
         self.asm.short_jcc(CondCode::NE, generic_compare);
-        emit_vmovsd(&mut self.asm, Xmm(0), emit_boxed_val(boxed, 8, 8));
+        self.asm.vmovsd_load(Xmm(0), emit_boxed_val(boxed, 8, 8));
         self.asm.emit(|e| e.sar_ri(ARG2, TAG_IMMED1_SIZE));
         self.asm.emit(|e| e.sar_ri(ARG3, TAG_IMMED1_SIZE));
         if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
@@ -244,9 +228,9 @@ impl BeamGlobalAssembler {
         }
         self.asm.mov_imm(RET, u64::MAX);
         self.asm.mov_imm(enc::RCX, 0);
-        emit_vucomisd_xx(&mut self.asm, Xmm(0), Xmm(2));
+        self.asm.vucomisd(Xmm(0), Xmm(2));
         self.asm.emit(|e| e.setcc_r(CondCode::A, enc::CL));
-        emit_vucomisd_xx(&mut self.asm, Xmm(1), Xmm(0));
+        self.asm.vucomisd(Xmm(1), Xmm(0));
         self.asm.emit(|e| e.cmovcc_rr(CondCode::BE, RET, enc::RCX));
         self.asm.emit(|e| e.cmp_ri(RET, 0));
         self.asm.emit(|e| e.ret());

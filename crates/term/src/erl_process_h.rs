@@ -511,6 +511,9 @@ pub mod pflags {
     pub const F_DIRTY_CHECK_CLA: PFlags = PFlags::from_bits(1 << 25);
     /// Truly asynchronous distribution.
     pub const F_ASYNC_DIST: PFlags = PFlags::from_bits(1 << 26);
+    /// Beyond erts (docs/runtime/direct-signals.md): in this slice the process ended a monitor
+    /// of itself with its reply, for which erts would still get a demonitor signal.
+    pub const F_DEMONITORED: PFlags = PFlags::from_bits(1 << 27);
 }
 
 flag_set! {

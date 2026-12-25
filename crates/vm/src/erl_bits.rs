@@ -61,12 +61,11 @@ pub extern "C" fn erts_bs_get_float_2(
     let Ok(num_bits) = usize::try_from(num_bits) else {
         return Term::NON_VALUE;
     };
+    // The flags of `i_bs_get_float2` are `Unit << 3 | Flags`: only the endianness is for this
+    // function, and the loader has resolved `native` into it.
+    let flags = segment_flags(flags & BSF_LITTLE);
     let mut heap = crate::ProcessHeapHandle(p.heap_mut());
-    let Some(term) = context
-        .get_float(num_bits, segment_flags(flags), &mut heap)
-        .ok()
-        .flatten()
-    else {
+    let Some(term) = context.get_float(num_bits, flags, &mut heap).ok().flatten() else {
         return Term::NON_VALUE;
     };
     term
@@ -110,9 +109,12 @@ fn get_integer_inner(p: &mut crate::CP<'_>, context: Term, num_bits: u64, flags:
     }
 }
 
+/// `BSF_LITTLE` (erl_bits.h).
+const BSF_LITTLE: u32 = 2;
+
 fn segment_flags(flags: u32) -> SegFlags {
     SegFlags {
-        little: flags & 2 != 0,
+        little: flags & BSF_LITTLE != 0,
         signed: flags & 4 != 0,
         native: flags & 16 != 0,
     }

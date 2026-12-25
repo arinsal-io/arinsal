@@ -240,6 +240,7 @@ pub fn verdict(ir: &FunctionIr, rec: &PathRecords) -> PathVerdict {
 /// the best path from above.
 // Anchor: HotSpot `share/opto/compile.cpp` (Compile::Compile bails out before code generation
 // once the method is known not to pay off).
+#[inline(never)]
 pub fn may_remove_work(ir: &FunctionIr, entry_added: u32) -> bool {
     use arinsal_opt_ir::IrOp as Op;
     let mut most: i64 = 0;

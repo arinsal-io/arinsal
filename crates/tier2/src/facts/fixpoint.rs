@@ -33,6 +33,7 @@ pub fn optimize_ir(func: &mut FunctionIr) -> FactStats {
 /// Converges per-value and per-block type facts across all blocks (including loop-header phis
 /// via widening + one Tarski narrowing pass), then eliminates decided guards/branches/switches,
 /// folds constants, writes final facts onto `FunctionIr`, and cleans up dead blocks/edges.
+#[inline(never)]
 pub(crate) fn run_fixpoint_and_simplify(
     func: &mut FunctionIr,
     hints: &[OperandHint],

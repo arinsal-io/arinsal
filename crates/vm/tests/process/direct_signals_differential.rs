@@ -716,6 +716,94 @@ hub(N) ->
         {count, From} -> From ! {self(), N, links_of(self())}
     end.
 
+%% A server whose reply leaves more in heap fragments than its heap has free is collected when
+%% the client's demonitor, or its next monitor, wakes it: before the next request is in its heap.
+%% `Pad` moves the point where that happens over every position in the heap.
+collection_due() ->
+    [begin
+         P = waiting(fun() -> counter(#{n => 0, pad => lists:seq(1, Pad)}) end,
+                     [{fullsweep_after, Full}]),
+         Heaps = [begin counted(How, P, N), heap_shape(P) end || N <- lists:seq(1, 40)],
+         exit(P, kill),
+         {Pad, Full, How, Heaps}
+     end || Pad <- lists:seq(1, 24), Full <- [0, 65535], How <- [demonitor, reply_demonitor, mixed]].
+
+%% The old map is read after the update, so that it is copied here as in OTP
+%% (docs/runtime/maps-in-place-update.md).
+counter(S = #{n := N}) ->
+    receive
+        {From, Ref, K} -> S1 = S#{n := N + K}, From ! {Ref, map_size(S)}, counter(S1);
+        {add, K} -> S1 = S#{n := N + K}, 2 = map_size(S), counter(S1)
+    end.
+
+%% A message without an answer wakes the server by itself: what it leaves stays for the next one.
+counted(mixed, P, K) when K rem 4 =/= 0 -> P ! {add, K}, true;
+counted(mixed, P, K) -> counted(reply_demonitor, P, K);
+counted(demonitor, P, K) ->
+    Ref = monitor(process, P),
+    P ! {self(), Ref, K},
+    receive {Ref, 2} -> true = demonitor(Ref, [flush]); {'DOWN', Ref, _, _, _} -> false end;
+counted(reply_demonitor, P, K) ->
+    Ref = monitor(process, P, [{alias, reply_demonitor}]),
+    P ! {Ref, Ref, K},
+    receive {Ref, 2} -> true; {'DOWN', Ref, _, _, _} -> false end.
+
+%% The collection of a server at rest finds the heap over the limit: the client has its answer,
+%% and the server dies before the next request.
+limit_at_rest() ->
+    [begin
+         {P, M} = spawn_opt(fun() -> keeper([]) end,
+                            [monitor, {fullsweep_after, Full},
+                             {max_heap_size, #{size => Size, kill => true, error_logger => false}}]),
+         Kept = kept_until_down(How, P, lists:seq(1, Len), 0),
+         {Size, Len, Full, How, Kept, receive {'DOWN', M, _, _, Why} -> Why end}
+     end || Size <- [1000, 5000, 20000], Len <- [10, 100, 1000], Full <- [0, 65535],
+            How <- [demonitor, reply_demonitor]].
+
+keeper(L) -> receive {From, Ref, V} -> From ! {Ref, 2}, keeper([V | L]) end.
+
+kept_until_down(How, P, V, N) ->
+    case until_waiting_or_dead(P) andalso counted(How, P, V) of
+        true -> kept_until_down(How, P, V, N + 1);
+        false -> N
+    end.
+
+until_waiting_or_dead(P) ->
+    case process_info(P, status) of
+        {status, waiting} -> true;
+        undefined -> false;
+        _ -> erlang:yield(), until_waiting_or_dead(P)
+    end.
+
+%% A server that keeps its requests pays for each collection in the turn that made it due, though
+%% it handles no demonitor. The bound is far above a turn without one, and no cost lies near it.
+cost_at_rest() ->
+    [begin
+         P = waiting(fun() -> keeper([]) end, [{fullsweep_after, Full}]),
+         Collected = costly_turns(How, P, 3000, reductions(P)),
+         exit(P, kill),
+         {Full, How, Collected}
+     end || Full <- [0, 65535], How <- [demonitor, reply_demonitor]].
+
+costly_turns(_, _, 0, _) -> [];
+costly_turns(How, P, N, Before) ->
+    true = counted(How, P, N),
+    case reductions(P) of
+        After when After - Before > 240 -> [N | costly_turns(How, P, N - 1, After)];
+        After -> costly_turns(How, P, N - 1, After)
+    end.
+
+reductions(P) ->
+    until_waiting(P),
+    {reductions, R} = process_info(P, reductions),
+    R.
+
+heap_shape(P) ->
+    until_waiting(P),
+    {_, Info} = process_info(P, garbage_collection_info),
+    [proplists:get_value(K, Info)
+     || K <- [heap_size, heap_block_size, old_heap_size, old_heap_block_size, mbuf_size]].
+
 link_client(C, Hubs, 0) ->
     link(lists:nth(1 + C rem 4, Hubs)),
     exit(last);
@@ -756,6 +844,9 @@ macro_rules! cases {
 
 cases! {
     monitors: 1;
+    collection_due: 1;
+    limit_at_rest: 1;
+    cost_at_rest: 1;
     order: 1;
     mixed_order: 1;
     running: 2;

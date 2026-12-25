@@ -506,6 +506,12 @@ fn sched_out_proc(
     let (proc_ptr, held) = previous;
     let p = &*proc_ptr;
     let mut cell = p.resume_main(held);
+    let mut calls = calls;
+    if proc_ref::raw::p_flags(p.ptr()).intersects(arinsal_term::pflags::F_DEMONITORED) {
+        // Beyond erts (docs/runtime/direct-signals.md).
+        let mut c_p = CP::new(p, &mut cell);
+        calls += crate::erl_proc_sig_queue::collect_after_reply(&mut c_p, context_reds());
+    }
     let (reds, actual) = sched_out_reductions(esdp, calls);
     let p_flags = {
         let mut c_p = CP::new(p, &mut cell);

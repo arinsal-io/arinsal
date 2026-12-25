@@ -32,20 +32,23 @@ impl BeamGlobalAssembler {
         let float_max = self.asm.new_label();
         let float_sign_mask = self.asm.new_label();
 
-        self.asm
-            .a
-            .emit_rip_label(float_max, |e| e.vmovsd_xm(Xmm(1), Mem::rip(0, 8)));
         if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
+            self.asm
+                .a
+                .emit_rip_label(float_max, |e| e.vmovsd_xm(Xmm(1), Mem::rip(0, 8)));
             self.asm.a.emit_rip_label(float_sign_mask, |e| {
                 e.vandpd_xxm(Xmm(2), Xmm(0), Mem::rip(0, 16))
             });
         } else {
+            self.asm
+                .a
+                .emit_rip_label(float_max, |e| e.movsd_xm(Xmm(1), Mem::rip(0, 8)));
             self.asm.emit(|e| e.movq_xx(Xmm(2), Xmm(0)));
             self.asm
                 .a
                 .emit_rip_label(float_sign_mask, |e| e.andpd_xm(Xmm(2), Mem::rip(0, 16)));
         }
-        self.asm.emit(|e| e.vucomisd_xx(Xmm(1), Xmm(2)));
+        self.asm.vucomisd(Xmm(1), Xmm(2));
         self.asm.short_jcc(CondCode::B, error);
         self.asm.emit(|e| e.ret());
 
@@ -79,15 +82,15 @@ impl BeamModuleAssembler {
             super::beam_asm::register::ARG1,
         );
         self.asm
-            .emit(|e| e.vmovsd_xm(Xmm(0), emit_boxed_val(boxed_ptr, 8, 8)));
-        self.asm.emit(|e| e.vmovsd_mx(dst, Xmm(0)));
+            .vmovsd_load(Xmm(0), emit_boxed_val(boxed_ptr, 8, 8));
+        self.asm.vmovsd_store(dst, Xmm(0));
     }
 
     /// Allocates a boxed float from a BEAM float register and stores its term in Dst.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:94-111 (emit_fstore), OTP-29.1.1.
     pub fn emit_fstore(&mut self, src: ArgFRegister, dst: ArgRegister) {
         let src = get_arg_ref(src.into(), 8);
-        self.asm.emit(|e| e.vmovsd_xm(Xmm(0), src));
+        self.asm.vmovsd_load(Xmm(0), src);
 
         self.asm.emit(|e| {
             e.mov_mi(
@@ -96,7 +99,7 @@ impl BeamModuleAssembler {
             )
         });
         self.asm
-            .emit(|e| e.vmovsd_mx(enc::qword_ptr(super::beam_asm::register::HTOP, 8), Xmm(0)));
+            .vmovsd_store(enc::qword_ptr(super::beam_asm::register::HTOP, 8), Xmm(0));
         self.asm.emit(|e| {
             e.lea(
                 super::beam_asm::register::ARG1,
@@ -133,8 +136,8 @@ impl BeamModuleAssembler {
         let rhs = get_arg_ref(rhs.into(), 8);
         let dst = get_arg_ref(dst.into(), 8);
         let (xmm0, xmm1) = (Xmm(0), Xmm(1));
-        self.asm.emit(|e| e.vmovsd_xm(xmm0, lhs));
-        self.asm.emit(|e| e.vmovsd_xm(xmm1, rhs));
+        self.asm.vmovsd_load(xmm0, lhs);
+        self.asm.vmovsd_load(xmm1, rhs);
         if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
             self.asm.emit(|e| avx(e, xmm0, xmm0, xmm1));
         } else {
@@ -142,7 +145,7 @@ impl BeamModuleAssembler {
         }
         let check = self.ga_get(GlobalLabels::CheckFloatError);
         self.safe_fragment_call(check);
-        self.asm.emit(|e| e.vmovsd_mx(dst, xmm0));
+        self.asm.vmovsd_store(dst, xmm0);
     }
 
     /// Converts a BEAM integer or float term into a float register.
@@ -161,7 +164,7 @@ impl BeamModuleAssembler {
                 self.asm
                     .emit(|e| e.cvtsi2sd_xr(Xmm(0), super::beam_asm::register::ARG2));
             }
-            self.asm.emit(|e| e.vmovsd_mx(dst, Xmm(0)));
+            self.asm.vmovsd_store(dst, Xmm(0));
             return;
         }
 
@@ -188,7 +191,7 @@ impl BeamModuleAssembler {
             }
             let boxed_ptr = self.asm.emit_ptr_val(super::beam_asm::register::ARG1, arg2);
             self.asm
-                .emit(|e| e.vmovsd_xm(Xmm(0), emit_boxed_val(boxed_ptr, 8, 8)));
+                .vmovsd_load(Xmm(0), emit_boxed_val(boxed_ptr, 8, 8));
             self.asm
                 .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 8), HEADER_FLONUM));
             self.asm.short_jcc(CondCode::E, next);
@@ -199,7 +202,7 @@ impl BeamModuleAssembler {
         self.safe_fragment_call(fragment);
 
         self.asm.bind(next);
-        self.asm.emit(|e| e.vmovsd_mx(dst, Xmm(0)));
+        self.asm.vmovsd_store(dst, Xmm(0));
     }
 
     /// Adds two float registers.
@@ -290,7 +293,7 @@ impl BeamGlobalAssembler {
         self.asm.emit_leave_frame();
         self.asm.emit(|e| e.test_rr(ret.r32(), ret.r32()));
         self.asm.short_jcc(CondCode::S, error);
-        self.asm.emit(|e| e.vmovsd_xm(Xmm(0), tmp_mem_q(0)));
+        self.asm.vmovsd_load(Xmm(0), tmp_mem_q(0));
         self.asm.emit(|e| e.ret());
 
         self.asm.bind(error);

@@ -652,6 +652,36 @@ impl BeamAssembler {
         self.a.align(alignment as usize);
     }
 
+    /// Loads a double, with the SSE2 encoding on processors without AVX.
+    // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1011-1018 (vmovsd), OTP-29.1.1.
+    pub fn vmovsd_load(&mut self, dst: enc::Xmm, src: enc::Mem) {
+        if Self::has_cpu_feature(CpuFeature::Avx) {
+            self.emit(|e| e.vmovsd_xm(dst, src));
+        } else {
+            self.emit(|e| e.movsd_xm(dst, src));
+        }
+    }
+
+    /// Stores a double, with the SSE2 encoding on processors without AVX.
+    // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1011-1018 (vmovsd), OTP-29.1.1.
+    pub fn vmovsd_store(&mut self, dst: enc::Mem, src: enc::Xmm) {
+        if Self::has_cpu_feature(CpuFeature::Avx) {
+            self.emit(|e| e.vmovsd_mx(dst, src));
+        } else {
+            self.emit(|e| e.movsd_mx(dst, src));
+        }
+    }
+
+    /// Compares two doubles, with the SSE2 encoding on processors without AVX.
+    // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1020-1027 (vucomisd), OTP-29.1.1.
+    pub fn vucomisd(&mut self, lhs: enc::Xmm, rhs: enc::Xmm) {
+        if Self::has_cpu_feature(CpuFeature::Avx) {
+            self.emit(|e| e.vucomisd_xx(lhs, rhs));
+        } else {
+            self.emit(|e| e.ucomisd_xx(lhs, rhs));
+        }
+    }
+
     /// `align_erlang_cp()`: aligns so that the current address forms a valid CP.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:280-285 (align_erlang_cp), OTP-29.1.1.
     pub fn align_erlang_cp(&mut self) {

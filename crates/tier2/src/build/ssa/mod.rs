@@ -410,6 +410,7 @@ impl SsaCtx<'_> {
     }
 }
 
+#[inline(never)]
 pub(super) fn build_ssa(
     hdr: &FuncHeader,
     decoded: &[Decoded],
@@ -713,6 +714,7 @@ pub(super) fn build_ssa(
 
 // OTP 29.1.1 lib/compiler/src/beam_ssa_type.erl (opt_bs) operates on the SSA blocks.
 // The decoded BEAM operations and register states used to construct them are now dead.
+#[inline(never)]
 pub(super) fn finish_ssa(
     mut func: FunctionIr,
     mut stats: FactStats,

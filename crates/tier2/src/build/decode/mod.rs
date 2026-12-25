@@ -533,6 +533,7 @@ pub(super) fn decode_import_arity(
     Ok(arity)
 }
 
+#[inline(never)]
 pub(super) fn decode_body(
     ops: &[ImageOp],
     local_arities: &HashMap<u32, u16>,

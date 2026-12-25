@@ -272,6 +272,7 @@ impl ReplayPin {
     }
 }
 
+#[inline(never)]
 fn replay(request: &CompileRequest) -> arinsal_tier2::image::ReplayedModule {
     let emitted = arinsal_tier2::image::Emitted {
         installed: &request.functions,
@@ -392,6 +393,7 @@ fn installed_module(
 /// The caller keeps the module's literal area alive meanwhile. Up to an admitted region the
 /// compile runs on the compiler thread alone: the rule rejects most functions that become hot,
 /// and those cost the schedulers nothing.
+#[inline(never)]
 fn compile_regions(
     request: &CompileRequest,
     mut replayed: arinsal_tier2::image::ReplayedModule,
@@ -556,6 +558,7 @@ fn is_nif_function(code_info: usize, nif_funcs: &std::collections::HashSet<(Stri
 /// permission.
 // Anchor: erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_unmanaged_delay),
 // OTP-29.1.1.
+#[inline(never)]
 fn build_module_snapshot(
     req: arinsal_tier2_rt::SnapshotRequest,
 ) -> Option<arinsal_tier2_rt::ModuleSnapshot> {
@@ -668,6 +671,7 @@ struct Tier2Publication {
 /// in the table). The entry, with the function's erts prologue word, is data no core executes;
 /// [`tier2_install_finisher`] commits the region staging, which publishes the range, and then
 /// links the prologue to it.
+#[inline(never)]
 fn tier2_stage_region(
     instance: &ModuleInstance,
     pending: arinsal_tier2_rt::PendingInstall,

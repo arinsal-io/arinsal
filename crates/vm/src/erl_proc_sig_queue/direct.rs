@@ -9,7 +9,7 @@
 use super::queues::MessageQueueList as MessageQueue;
 use crate::erl_process::erl_trace;
 use crate::monitor_link::{Link, LinkMut, node_flag, node_type};
-use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
+use crate::proc_create::{ProcessMonitor, ProcessMonitorData, raw};
 use crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on;
 use crate::receive::FS_NON_FETCH_CNT_MASK;
 use crate::sig_queue::OwnedSignal;
@@ -18,6 +18,7 @@ use crate::{
 };
 use arinsal_term::erl_proc_sig_queue::ErtsSignalRun;
 use arinsal_term::message::sigtag;
+use arinsal_term::pflags::{F_DELAY_GC, F_DEMONITORED, F_DISABLE_GC};
 use arinsal_term::{PsFlg, Term};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::Ordering;
@@ -41,6 +42,14 @@ const MESSAGE_QUEUE_STATE: PsFlg = QUEUE_STATE
     .union(psflg::OFF_HEAP_MSGQ)
     .union(psflg::SUSPENDED);
 
+/// States of a process that leaves its scheduler and is to be scheduled in again, or exits.
+const WAKING_STATE: PsFlg = psflg::ACTIVE
+    .union(psflg::ACTIVE_SYS)
+    .union(psflg::SYS_TASKS)
+    .union(psflg::DIRTY_WORK)
+    .union(psflg::EXITING)
+    .union(psflg::FREE);
+
 /// Whether the sender may act for `rp`, whose main lock it holds. A signal the sender queued
 /// earlier shows in the state: it was set by this thread, or before the process moved here. A
 /// parallel sender buffer may hold one whose bit a fetch just cleared, and a traced or
@@ -49,8 +58,38 @@ const MESSAGE_QUEUE_STATE: PsFlg = QUEUE_STATE
 fn is_sig_free(rp: &Process) -> bool {
     !rp.proc_state().read_nob().intersects(QUEUE_STATE)
         && !rp.has_buffers()
-        && rp.erts_trace_flags() & !crate::trace::F_SENSITIVE == 0
+        && !is_traced(rp)
         && !crate::natives::misc::profile_runnable_procs()
+}
+
+/// Whether the wake-up by a queued signal would do nothing for `rp` but handle the signal. A
+/// receiver with a collection due is collected when it is scheduled in (`ERTS_IS_GC_DESIRED` in
+/// `erts_schedule`), so its signals wake it through the queue.
+#[inline(always)]
+fn may_stay_asleep(rp: &CP<'_>) -> bool {
+    !raw::is_gc_desired(rp)
+}
+
+/// The collection that the demonitor of a client would have started when it woke the running
+/// process `c_p`, which ended the monitor itself with its reply (`F_DEMONITORED`), and its cost
+/// in reductions, at most `reds`. `c_p` leaves its scheduler; unless it now waits, the next schedule-in looks.
+#[inline]
+pub(crate) fn collect_after_reply(c_p: &mut CP<'_>, reds: u32) -> u32 {
+    raw::set_process_flag(c_p.as_ptr(), F_DEMONITORED, false);
+    let state = c_p.process().proc_state().read_nob();
+    if state.intersects(WAKING_STATE)
+        || !raw::is_gc_desired(c_p)
+        || raw::process_flags(c_p).intersects(F_DELAY_GC | F_DISABLE_GC)
+    {
+        return 0;
+    }
+    let cost = raw::scheduler_gc_proc(c_p.as_ptr(), reds as i32);
+    u32::try_from(cost).expect("reductions of a collection")
+}
+
+#[inline(always)]
+fn is_traced(process: &Process) -> bool {
+    process.erts_trace_flags() & !crate::trace::F_SENSITIVE != 0
 }
 
 /// Whether the running process `me` may have a signal other than a message left to handle. Read
@@ -70,13 +109,13 @@ pub(super) fn try_lock_sig_free(rp: &ProcRef) -> Option<MainLock<'_>> {
     if rp.proc_state().read_nob().intersects(QUEUE_STATE) {
         return None;
     }
-    let main = rp.try_lock_main()?;
-    is_sig_free(rp).then_some(main)
+    let mut main = rp.try_lock_main()?;
+    (is_sig_free(rp) && may_stay_asleep(&CP::new(rp, &mut main))).then_some(main)
 }
 
 /// Apply the process monitor held for the receiver of a message about to be queued, or give it
 /// back to go ahead of that message in the queue. `rp_locks` has the main lock when the message
-/// was built on the receiver's heap.
+/// was built on the receiver's heap. That message wakes the receiver in any case.
 #[inline]
 pub(crate) fn try_apply_held_monitor(
     rp: &ProcRef,
@@ -84,9 +123,12 @@ pub(crate) fn try_apply_held_monitor(
     held: OwnedSignal<Event>,
 ) -> Option<OwnedSignal<Event>> {
     if rp_locks & ERTS_PROC_LOCK_MAIN == 0 {
-        let Some(mut main) = try_lock_sig_free(rp) else {
+        let Some(mut main) = rp.try_lock_main() else {
             return Some(held);
         };
+        if !is_sig_free(rp) {
+            return Some(held);
+        }
         CP::new(rp, &mut main).insert_target_monitor(held);
         return None;
     }
@@ -289,9 +331,11 @@ impl CP<'_> {
         let of_sender = match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_ALIAS => false,
             // The demonitor is a signal to `sender`, ordered behind those the receiver sent
-            // before, the monitor itself among them.
+            // before, the monitor itself among them. A traced one shows when it handles it.
             node_type::MONITOR_PROC
-                if monitor.other() == sender.process().id() && !has_signals(sender.process()) =>
+                if monitor.other() == sender.process().id()
+                    && !has_signals(sender.process())
+                    && !is_traced(sender.process()) =>
             {
                 true
             }
@@ -305,6 +349,7 @@ impl CP<'_> {
             .update_flags(0, node_flag::STATE_ALIAS_MASK);
         if of_sender {
             sender.remove_origin(origin);
+            raw::set_process_flag(sender.as_ptr(), F_DEMONITORED, true);
         }
         Some(true)
     }

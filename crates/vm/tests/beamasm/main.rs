@@ -17,6 +17,7 @@ mod beamasm_kernels;
 #[cfg(target_arch = "aarch64")]
 mod beamjit_native;
 mod boxed_compare;
+mod float_segments;
 mod jit_apply;
 mod jit_bs_match_heap;
 mod jit_catch;

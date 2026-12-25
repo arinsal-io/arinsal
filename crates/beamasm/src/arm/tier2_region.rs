@@ -37,6 +37,7 @@ impl BeamModuleAssembler {
     /// erts' 16 bytes of slack), patched for `installed`, and returns the region with the
     /// code's size. The region is left unsealed; [`Self::tier2_label_offset`] resolves labels
     /// against it afterwards.
+    #[inline(never)]
     pub fn tier2_codegen(
         &mut self,
         placement: Option<(&'static RegionArea, core::ops::Range<usize>)>,

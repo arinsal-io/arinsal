@@ -32,6 +32,7 @@ impl CfgInfo {
     }
 }
 
+#[inline(never)]
 pub(super) fn build_cfg(decoded: &[Decoded], hdr: &FuncHeader) -> Result<CfgInfo, BuildError> {
     // Map BEAM labels defined in this function to their decoded op index.
     let mut label_to_idx: HashMap<u32, usize> = HashMap::new();

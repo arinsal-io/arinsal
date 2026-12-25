@@ -353,10 +353,15 @@ pub struct RegionCandidate {
     speculate: bool,
 }
 
+// The phases of a compilation are `inline(never)`. Each has one caller, so the inliner would join
+// them, and the replay before them, into one function of more than a megabyte. No call is saved
+// that matters, and LLVM's SSA construction takes hours for it with some recorded profiles.
+
 /// Builds the IR of `func_index` with the module's prebuilt [`ModuleIndex`] and takes the part of
 /// the install rule that needs no code: a function whose region could not remove work is
 /// rejected here, from the replay alone. `speculate` is false for the recompile after an exit
 /// storm.
+#[inline(never)]
 pub fn region_candidate(
     replayed: &ReplayedModule,
     func_index: usize,
@@ -406,6 +411,7 @@ pub fn emit_candidate(
 /// words, and their test would no longer decide as the cells'). The elided frames are a
 /// speculation that the loop ends inside the region: the recompile after an exit storm keeps the
 /// frames.
+#[inline(never)]
 pub fn with_cons_loop(mut ir: FunctionIr, speculate: bool) -> FunctionIr {
     if speculate
         && erts_frame_layout() == ErtsFrameLayout::Ra
@@ -419,6 +425,7 @@ pub fn with_cons_loop(mut ir: FunctionIr, speculate: bool) -> FunctionIr {
 /// Emits the IR into sealed executable memory; with `require_gain`, only a region the install
 /// rule admits. A recompile after an exit storm leaves loop phis untyped.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn emit_compiled_ir(
     jit: &arinsal_beamjit::BeamJit,
     replayed: &ReplayedModule,

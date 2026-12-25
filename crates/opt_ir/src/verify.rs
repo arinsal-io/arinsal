@@ -84,6 +84,7 @@ impl FunctionIr {
     /// reads what only its entry may read, and that no impure instruction intervenes between a
     /// re-execution point and any guard referring to it. Every pass is followed by it, in every
     /// build: a broken function keeps its baseline code.
+    #[inline(never)]
     pub fn verify(&self) -> Result<(), VerifyError> {
         let n = self.blocks.len();
         if n == 0 {

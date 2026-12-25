@@ -448,28 +448,94 @@ pub fn create_bin_reductions(segments: &[Segment<'_>]) -> Result<usize, BitsErro
     Ok(reductions)
 }
 
+/// The `count` (at most 64) bits of `bytes` from bit `position`, as an unsigned big-endian
+/// number: the bytes that hold the field are read with one load and shifted into place.
+// Port of erts/emulator/beam/erl_bits.c:170-347 (erts_bs_get_integer_2, the byte loads and the
+// shift of an unaligned field), OTP-29.1.1.
 #[inline]
-fn bit(bytes: &[u8], position: usize) -> u8 {
-    (bytes[position / 8] >> (7 - position % 8)) & 1
-}
-#[inline]
-fn put_bit(bytes: &mut [u8], position: usize, value: u8) {
-    // Port of erts/emulator/beam/erl_bits.c:63 (`MASK_BITS`), OTP-29.1.1.
-    let mask = 1 << (7 - position % 8);
-    let byte = &mut bytes[position / 8];
-    *byte = (*byte & !mask) | (value << (7 - position % 8));
+fn read_bits(bytes: &[u8], position: usize, count: usize) -> u64 {
+    debug_assert!(count <= 64);
+    if count == 0 {
+        return 0;
+    }
+    let start = position / 8;
+    let shift = position % 8;
+    let word = if let Some(window) = bytes.get(start..start + 16) {
+        u128::from_be_bytes(window.try_into().unwrap())
+    } else {
+        let mut window = [0_u8; 16];
+        let field = &bytes[start..(position + count).div_ceil(8)];
+        window[..field.len()].copy_from_slice(field);
+        u128::from_be_bytes(window)
+    };
+    ((word << shift) >> (128 - count)) as u64
 }
 
-fn copy_bits(dst: &mut [u8], dst_pos: usize, src: &[u8], src_pos: usize, count: usize) {
-    // Port of erts/emulator/beam/erl_bits.c:2389 (erts_copy_bits_fwd), OTP-29.1.1.
-    if dst_pos.is_multiple_of(8) && src_pos.is_multiple_of(8) && count.is_multiple_of(8) {
+/// The number a little-endian field of `count` bits holds, from the same bits read by
+/// [`read_bits`]: whole bytes in reverse order, then the last partial byte on top.
+// Port of erts/emulator/beam/erl_bits.c:170-347 (erts_bs_get_integer_2, BSF_LITTLE), OTP-29.1.1.
+#[inline]
+fn little_endian(field: u64, count: usize) -> u64 {
+    let partial = count % 8;
+    let whole = count - partial;
+    if whole == 0 {
+        return field;
+    }
+    let low = ((field >> partial) << (64 - whole)).swap_bytes();
+    if partial == 0 {
+        return low;
+    }
+    low | (field & ((1 << partial) - 1)) << whole
+}
+
+/// Copies `count` bits between any two bit positions, 64 at a time once the destination is at a
+/// byte boundary. Bits of `dst` outside the range keep their value.
+// Port of erts/emulator/beam/erl_bits.c:2389 (erts_copy_bits_fwd), OTP-29.1.1.
+fn copy_bits(dst: &mut [u8], mut dst_pos: usize, src: &[u8], mut src_pos: usize, count: usize) {
+    if (dst_pos | src_pos | count).is_multiple_of(8) {
         dst[dst_pos / 8..(dst_pos + count) / 8]
             .copy_from_slice(&src[src_pos / 8..(src_pos + count) / 8]);
-    } else {
-        for i in 0..count {
-            put_bit(dst, dst_pos + i, bit(src, src_pos + i));
-        }
+        return;
     }
+    let mut left = count;
+    let head = (dst_pos.next_multiple_of(8) - dst_pos).min(left);
+    if head != 0 {
+        put_bits(
+            &mut dst[dst_pos / 8],
+            dst_pos % 8,
+            read_bits(src, src_pos, head) as u8,
+            head,
+        );
+        dst_pos += head;
+        src_pos += head;
+        left -= head;
+    }
+    let at = dst_pos / 8;
+    let mut words = dst[at..at + left / 8].chunks_mut(8);
+    for word in &mut words {
+        let bits = 8 * word.len();
+        let field = read_bits(src, src_pos, bits) << (64 - bits);
+        word.copy_from_slice(&field.to_be_bytes()[..bits / 8]);
+        src_pos += bits;
+    }
+    let tail = left % 8;
+    if tail != 0 {
+        put_bits(
+            &mut dst[at + left / 8],
+            0,
+            read_bits(src, src_pos, tail) as u8,
+            tail,
+        );
+    }
+}
+
+/// Writes the `count` low bits of `value` at bit `offset` of `byte`, keeping the other bits.
+// Port of erts/emulator/beam/erl_bits.c:63 (`MASK_BITS`), OTP-29.1.1.
+#[inline]
+fn put_bits(byte: &mut u8, offset: usize, value: u8, count: usize) {
+    let shift = 8 - offset - count;
+    let mask = ((0xff_u16 >> (8 - count)) << shift) as u8;
+    *byte = (*byte & !mask) | (value << shift);
 }
 
 /// Compare two bit ranges using erts' aligned-byte and unaligned-bit paths.
@@ -615,28 +681,33 @@ fn write_integer_digits(
     if bits == 0 {
         return;
     }
-    let first_one = negative.then(|| {
-        digits.iter().enumerate().find_map(|(index, digit)| {
-            (*digit != 0).then_some(index * 64 + digit.trailing_zeros() as usize)
-        })
-    });
-    let first_one = first_one.flatten();
-    for output_bit in 0..bits {
-        let number_bit = if little {
-            let group_start = output_bit / 8 * 8;
-            let group_width = (bits - group_start).min(8);
-            group_start + group_width - 1 - output_bit % 8
+    // The two's complement of a negative number, digit by digit.
+    let mut carry = u64::from(negative);
+    for low in (0..bits).step_by(64) {
+        let magnitude = digits.get(low / 64).copied().unwrap_or(0);
+        let digit = if negative {
+            let (digit, overflow) = (!magnitude).overflowing_add(carry);
+            carry = u64::from(overflow);
+            digit
         } else {
-            bits - 1 - output_bit
+            magnitude
         };
-        let digit = digits.get(number_bit / 64).copied().unwrap_or(0);
-        let magnitude_bit = digit >> (number_bit % 64) & 1 != 0;
-        let value_bit = if first_one.is_some_and(|lowest| number_bit > lowest) {
-            !magnitude_bit
+        let width = (bits - low).min(64);
+        // The field as it lies in memory, in the most significant bits of a word.
+        let (at, field) = if little {
+            let partial = width % 8;
+            let bytes = digit.to_le_bytes();
+            let mut field = u64::from_be_bytes(bytes);
+            if partial != 0 {
+                let whole = width - partial;
+                let last = 0xff_u64 << 56 >> whole;
+                field = field & !last | (field & last) << (8 - partial) & last;
+            }
+            (pos + low, field)
         } else {
-            magnitude_bit
+            (pos + bits - low - width, digit << (64 - width))
         };
-        put_bit(dst, pos + output_bit, u8::from(value_bit));
+        copy_bits(dst, at, &field.to_be_bytes(), 0, width);
     }
 }
 
@@ -1364,12 +1435,6 @@ impl Cursor<'_> {
     pub fn remaining(&self) -> usize {
         self.end - self.position
     }
-    /// Significant bits from the cursor, MSB first. Used for unaligned fields.
-    fn bit_iter(&self, count: usize) -> impl Iterator<Item = u8> + '_ {
-        let bytes = self.bytes;
-        let origin = self.position;
-        (0..count).map(move |i| bit(bytes, origin + i))
-    }
     /// `ensure_at_least`: enough bits and remaining tail divisible by `unit`.
     #[inline]
     pub fn ensure_at_least(&self, bits: usize, unit: usize) -> bool {
@@ -1405,9 +1470,9 @@ impl Cursor<'_> {
 
         let remaining_bits = bits % 8;
         let tail_start = whole_bytes * 8;
-        for index in 0..remaining_bits {
-            let wanted = (expected[whole_bytes] >> (7 - index)) & 1;
-            if bit(self.bytes, self.position + tail_start + index) != wanted {
+        if remaining_bits != 0 {
+            let wanted = u64::from(expected[whole_bytes] >> (8 - remaining_bits));
+            if read_bits(self.bytes, self.position + tail_start, remaining_bits) != wanted {
                 return false;
             }
         }
@@ -1441,27 +1506,10 @@ impl Cursor<'_> {
         self.position += bits;
         true
     }
+    /// The next `bits` (at most 64) bits, most significant first, without advancing.
+    #[inline]
     fn read_u64(&self, bits: usize) -> u64 {
-        if bits == 0 {
-            return 0;
-        }
-        if self.position.is_multiple_of(8) && bits.is_multiple_of(8) && bits <= 64 {
-            let bytes = self.bytes;
-            if bits == 8 {
-                return u64::from(bytes[self.position / 8]);
-            }
-            if bits == 32 {
-                let start = self.position / 8;
-                return u64::from(u32::from_be_bytes(
-                    bytes[start..start + 4].try_into().unwrap(),
-                ));
-            }
-            return bytes[self.position / 8..(self.position + bits) / 8]
-                .iter()
-                .fold(0u64, |v, &b| (v << 8) | u64::from(b));
-        }
-        self.bit_iter(bits)
-            .fold(0u64, |value, bit| (value << 1) | u64::from(bit))
+        read_bits(self.bytes, self.position, bits)
     }
     /// Extract a signed or unsigned integer field. A short field returns `Ok(None)`.
     pub fn get_integer<H: HeapAlloc>(
@@ -1478,17 +1526,14 @@ impl Cursor<'_> {
             return Ok(self.get_small_integer(bits, flags));
         }
         let mut digits = vec![0_u64; bits.div_ceil(64)];
-        for number_bit in 0..bits {
-            let source_bit = if flags.little() {
-                let group_start = number_bit / 8 * 8;
-                let group_width = (bits - group_start).min(8);
-                group_start + group_width - 1 - number_bit % 8
+        for (index, digit) in digits.iter_mut().enumerate() {
+            let low = 64 * index;
+            let width = (bits - low).min(64);
+            *digit = if flags.little() {
+                little_endian(read_bits(self.bytes, self.position + low, width), width)
             } else {
-                bits - 1 - number_bit
+                read_bits(self.bytes, self.position + bits - low - width, width)
             };
-            if bit(self.bytes, self.position + source_bit) != 0 {
-                digits[number_bit / 64] |= 1_u64 << (number_bit % 64);
-            }
         }
         let negative = flags.signed && digits[(bits - 1) / 64] >> ((bits - 1) % 64) & 1 != 0;
         if negative {
@@ -1537,29 +1582,15 @@ impl Cursor<'_> {
         self.position += bits;
         Some(Term::small(signed).unwrap())
     }
+    // Port of erts/emulator/beam/erl_bits.c:204 (aligned/unaligned small integer paths),
+    // OTP-29.1.1.
     fn read_small_integer(&self, bits: usize, little: bool) -> u64 {
-        // Port of erts/emulator/beam/erl_bits.c:204 (aligned/unaligned small integer paths), OTP-29.1.1.
-        if !little {
-            if bits == 32 && !self.position.is_multiple_of(8) {
-                // Port of erts/emulator/beam/erl_bits.c:250-286 (unaligned small big-endian extraction), OTP-29.1.1.
-                let offset = self.position % 8;
-                let start = self.position / 8;
-                let value = (u64::from(self.bytes[start]) << 32)
-                    | (u64::from(self.bytes[start + 1]) << 24)
-                    | (u64::from(self.bytes[start + 2]) << 16)
-                    | (u64::from(self.bytes[start + 3]) << 8)
-                    | u64::from(self.bytes[start + 4]);
-                return (value >> (8 - offset)) & u64::from(u32::MAX);
-            }
-            return self.read_u64(bits);
+        let field = self.read_u64(bits);
+        if little {
+            little_endian(field, bits)
+        } else {
+            field
         }
-        let mut value = 0u64;
-        for i in 0..bits {
-            let width = (bits - (i / 8) * 8).min(8);
-            let shift = (i / 8) * 8 + width - 1 - i % 8;
-            value |= u64::from(bit(self.bytes, self.position + i)) << shift;
-        }
-        value
     }
     /// Extract a bitstring slice. Term allocation uses `HAlloc` and can use a heap fragment.
     pub fn get_binary<H: HeapAlloc>(
@@ -1611,18 +1642,9 @@ impl Cursor<'_> {
         if !matches!(bits, 16 | 32 | 64) || bits > self.remaining() {
             return Ok(None);
         }
-        let mut raw = [0u8; 8];
-        copy_bits(&mut raw, 0, self.bytes, self.position, bits);
-        let field = &raw[..bits / 8];
-        let mut value = 0u64;
+        let mut value = self.read_u64(bits);
         if flags.little() {
-            for (i, &b) in field.iter().enumerate() {
-                value |= u64::from(b) << (i * 8);
-            }
-        } else {
-            for &b in field {
-                value = (value << 8) | u64::from(b);
-            }
+            value = little_endian(value, bits);
         }
         let f = match bits {
             16 => f16_to_f64(value as u16),
@@ -1655,9 +1677,7 @@ impl Cursor<'_> {
         }
         let mut bytes = [0u8; 4];
         for (i, byte) in bytes.iter_mut().enumerate().take(count) {
-            for j in 0..8 {
-                *byte = (*byte << 1) | bit(self.bytes, self.position + i * 8 + j);
-            }
+            *byte = read_bits(self.bytes, self.position + i * 8, 8) as u8;
         }
         let s = std::str::from_utf8(&bytes[..count]).ok()?;
         let ch = s.chars().next().unwrap();
@@ -1680,10 +1700,7 @@ impl Cursor<'_> {
             if self.remaining() < 32 {
                 return None;
             }
-            let mut second = 0u16;
-            for i in 0..16 {
-                second = (second << 1) | u16::from(bit(self.bytes, self.position + 16 + i));
-            }
+            let mut second = read_bits(self.bytes, self.position + 16, 16) as u16;
             if flags.little() {
                 second = second.swap_bytes();
             }
@@ -1891,5 +1908,91 @@ impl UpdateContext for Term {
             assert!(set_match_position(*self, cursor.position));
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod bit_copy_tests {
+    use super::{copy_bits, little_endian, read_bits, write_integer_digits};
+
+    fn bit(bytes: &[u8], position: usize) -> u8 {
+        bytes[position / 8] >> (7 - position % 8) & 1
+    }
+
+    /// Bytes that differ from each other, so a shifted or lost byte shows.
+    fn noise(length: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        };
+        (0..length).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn copy_moves_exactly_the_bits_of_the_range() {
+        let src = noise(40);
+        for dst_pos in 0..17 {
+            for src_pos in 0..17 {
+                for count in 0..180 {
+                    for fill in [0x00, 0xff] {
+                        let mut dst = vec![fill; 40];
+                        copy_bits(&mut dst, dst_pos, &src, src_pos, count);
+                        for position in 0..320 {
+                            let wanted = if (dst_pos..dst_pos + count).contains(&position) {
+                                bit(&src, src_pos + position - dst_pos)
+                            } else {
+                                fill & 1
+                            };
+                            assert_eq!(bit(&dst, position), wanted, "{dst_pos} {src_pos} {count}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_reads_the_same_in_the_middle_and_at_the_end_of_the_bytes() {
+        let long = noise(40);
+        for position in 0..24 {
+            for count in 0..=64 {
+                let wanted = (0..count).fold(0_u64, |value, index| {
+                    value << 1 | u64::from(bit(&long, position + index))
+                });
+                let end = (position + count).div_ceil(8);
+                assert_eq!(read_bits(&long, position, count), wanted);
+                assert_eq!(read_bits(&long[..end], position, count), wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_field_reads_back_as_written() {
+        let digits = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x1122_3344];
+        for little in [false, true] {
+            for negative in [false, true] {
+                for position in 0..9 {
+                    for bits in 1..=64 {
+                        let mut bytes = vec![0; 32];
+                        write_integer_digits(&mut bytes, position, bits, &digits, negative, little);
+                        let field = read_bits(&bytes, position, bits);
+                        let number = if little {
+                            little_endian(field, bits)
+                        } else {
+                            field
+                        };
+                        let value = if negative {
+                            digits[0].wrapping_neg()
+                        } else {
+                            digits[0]
+                        };
+                        assert_eq!(number, value & u64::MAX >> (64 - bits), "{bits} {position}");
+                    }
+                }
+            }
+        }
     }
 }
