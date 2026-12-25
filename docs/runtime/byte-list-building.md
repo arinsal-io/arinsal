@@ -1,4 +1,4 @@
-# Lists to binaries, `lists:reverse` and moving lists
+# Lists to binaries, binaries to lists, `lists:reverse` and moving lists
 
 `iolist_to_binary/1`, `list_to_binary/1`, `binary:list_to_bin/1`, `list_to_bitstring/1`,
 `iolist_to_iovec/1`, `iolist_size/1`, `lists:reverse/1,2` and the garbage collector's move of
@@ -47,7 +47,29 @@ the common binary.
 The stack of pending tails has 256 entries inline instead of 16, and an empty tail is not pushed,
 so left-nested iodata does not allocate for it.
 
+## Binaries to lists
+
+`binary_to_list/1,3`, `binary:bin_to_list/1,2,3`, `bitstring_to_list/1`, `atom_to_list/1`,
+`integer_to_list/1,2` and `float_to_list/1,2` make a list whose length is known, in one piece of
+memory. OTP writes one cell a turn, and so does Arinsal for fewer than 16 bytes. From there on it
+makes eight cells at a time: both words of a cell follow from its byte and its address, so one load
+of eight bytes gives four stores of two cells each. This takes AVX2, which is looked up once; other
+processors, arm64 and bytes that do not start at a byte boundary keep the single cells.
+
 ## The collector
+
+A result that does not fit on the heap is put in a heap fragment, and a collection follows when
+the function returns. The result is alive then: a loop over `binary_to_list/1` of 1 KB collects in
+every third turn and moves 1,024 cells each time, in OTP as well. When a fragment is completely
+alive, OTP copies it word by word and then sweeps the copy to correct each reference in it.
+
+Such a result mostly refers to nothing but itself. The collector therefore corrects the references
+within the fragment while it copies, as the new address of everything in it is known: the fragment
+moves as a whole. A list cell or a tuple is checked, copied and corrected in one pass. This goes on
+from the start of the fragment up to the first object that refers to something else or is of
+another kind than a list cell, tuple, float, large integer or binary on the heap. The sweep begins
+there. The order of the objects is that of OTP. In a debug build the collector then checks that
+nothing in front of the sweep refers to a place outside the moved fragments.
 
 When a cell has been moved right behind the reference to it and its head needs no scan, the sweep
 would find the reference to the next cell there and move that one behind it, and so on. The
@@ -95,6 +117,7 @@ runtime with OTP's two walks and cell-by-cell loops.
 | `lists:reverse/1`, 10,000 cells | 9.90 | 8.65 | 2.34 | 27.6 | 25.4 | 12.4 |
 | `lists:reverse/1`, 100 cells | 7.85 | 7.13 | 4.85 | 26.9 | 25.4 | 21.9 |
 | build and collect a live list of 1,000 bytes | 41.35 | 20.55 | 10.05 | 84.9 | 74.9 | 45.2 |
+| `binary_to_list/1`, 1,024 bytes | 4.51 | 4.77 | 3.41 | 26.5 | 24.2 | 17.8 |
 
 Lists of up to 40 cells cost what they did before, within a few percent either way. Leaves of 300
 to 400 bytes, which are referenced and not staged, cost 1 to 6% more per byte than before; from
@@ -104,4 +127,8 @@ Tests: `crates/term/src/raw/cons_run/tests.rs` checks every block implementation
 cell-by-cell walk, with a break at each position. `crates/vm/tests/bifs/iolist_byte_stage.rs`,
 `lists_reverse_interval.rs` and `crates/vm/tests/gc/list_move_differential.rs` compare with OTP
 29.1.1: stage, chunk and leaf edges, bit offsets, late errors, traps with collection and kill,
-lists that ascend, descend, mix and cross heap areas.
+lists that ascend, descend, mix and cross heap areas. `closed_fragments_differential.rs` there puts
+random results into fragments, with references to the heap, literals and other fragments, collects,
+and compares contents, sharing and heap sizes; `live_fragment_copy.rs` compares every word of the
+new heap with a model of OTP's copy and sweep, for random graphs in fragments;
+`crates/term/src/raw/byte_cells.rs` checks every size and alignment of the cells.

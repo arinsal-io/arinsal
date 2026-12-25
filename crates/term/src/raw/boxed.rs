@@ -185,7 +185,8 @@ pub fn make_pos_bignum_header(arity: usize) -> u64 {
 /// the other accessors of this section: the term's heap stays live.
 #[inline(always)]
 pub fn float_value(term: Term) -> Option<f64> {
-    (boxed_header(term)? == (1 << 6) | crate::FLOAT).then(|| f64::from_bits(boxed_word(term, 1)))
+    (term.is_boxed() && boxed_word(term, 0) == (1 << 6) | crate::FLOAT)
+        .then(|| f64::from_bits(boxed_word(term, 1)))
 }
 
 /// `BIG_SIGN` and `BIG_DIGIT` of an already-dispatched bignum.

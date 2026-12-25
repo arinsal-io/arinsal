@@ -1623,11 +1623,23 @@ pub fn exact_eq(a: Term, b: Term) -> bool {
     a == b || (!both_immed(a, b) && crate::raw::eq(a, b) != 0)
 }
 
-/// Run `eq` after a caller's raw-word check, as `lists_member_2` does.
+/// Run `eq` after a caller's raw-word check, as `lists_member_2` does. Two bitstrings, the most
+/// usual terms on the heap to be searched for, are compared here without the frame of `eq`.
 // Port of `erl_bif_lists.c:1132`, OTP-29.1.1.
-#[inline(always)]
+#[inline]
 pub fn exact_eq_after_word_mismatch(a: Term, b: Term) -> bool {
-    crate::raw::eq(a, b) != 0
+    both_bitstrings_eq(a, b).unwrap_or_else(|| crate::raw::eq(a, b) != 0)
+}
+
+/// Whether two bitstrings are equal; `None` if one of the terms is something else.
+// Port of erts/emulator/beam/utils.c (eq: HEAP_BITS_SUBTAG / SUB_BITS_SUBTAG), OTP-29.1.1.
+#[inline(always)]
+fn both_bitstrings_eq(a: Term, b: Term) -> Option<bool> {
+    let bits_header = |term: Term| {
+        term.header()
+            .filter(|header| matches!(header & 63, HEAP_BITS | SUB_BITS))
+    };
+    Some(bits_eq(a, bits_header(a)?, b, bits_header(b)?))
 }
 
 // Port of `is_both_immed` in erts/emulator/beam/erl_term.h:184, OTP-29.1.1.
@@ -1959,7 +1971,21 @@ pub(crate) fn eq_walk(a: Term, b: Term) -> bool {
         }
     }
 }
-/// Erlang `==` for implemented types.
+/// Erlang `==`.
+///
+/// Two bitstrings are equal under `==` when they are under `=:=`; `eq`'s comparison of them needs no
+/// order.
+// Port of erts/emulator/beam/erl_utils.h (CMP_EQ, erts_cmp with eq_only), OTP-29.1.1.
+#[inline(always)]
 pub fn loose_eq(a: Term, b: Term) -> bool {
-    a == b || cmp_compound(a, b, false, true) == 0
+    a == b || (!both_immed(a, b) && loose_eq_unlike(a, b))
+}
+
+/// [`loose_eq`] of two terms that are not the same word and not both immediate.
+#[inline]
+fn loose_eq_unlike(a: Term, b: Term) -> bool {
+    if let (Some(a), Some(b)) = (a.float_value(), b.float_value()) {
+        return a == b;
+    }
+    both_bitstrings_eq(a, b).unwrap_or_else(|| cmp_compound(a, b, false, true) == 0)
 }

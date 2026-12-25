@@ -236,27 +236,14 @@ fn erts_bin_bytes_to_list_unaligned(
 /// `hp` is the address of `2 * size` heap words.
 #[inline(never)]
 pub fn erts_bin_bytes_to_list(
-    mut previous: Term,
+    previous: Term,
     hp: usize,
     bytes: usize,
-    mut size: usize,
+    size: usize,
     bitoffs: usize,
 ) -> Term {
     if bitoffs != 0 {
         return erts_bin_bytes_to_list_unaligned(previous, hp, bytes, size, bitoffs);
     }
-    let mut hp = hp as *mut [u64; 2];
-    let bytes = bytes as *const u8;
-    while size != 0 {
-        size -= 1;
-        // SAFETY: `size` indexes the remaining readable bytes.
-        let byte = unsafe { *bytes.wrapping_add(size) };
-        let car = u64::from((u32::from(byte) << 4) | 0x0f);
-        // SAFETY: the caller reserved one writable cons per byte.
-        unsafe { hp.write([car, previous.bits()]) };
-        // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
-        previous = Term((hp as u64).wrapping_add(1));
-        hp = hp.wrapping_add(1);
-    }
-    previous
+    super::byte_cells::byte_cells(previous, hp, bytes, size)
 }

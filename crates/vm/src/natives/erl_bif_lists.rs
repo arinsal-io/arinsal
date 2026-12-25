@@ -10,7 +10,8 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::cons_run::{
     CellAreas, FEW_REVERSED, count_cells, reverse_ahead, reverse_rest, reverse_singly,
 };
-use arinsal_term::raw::{Cons, SubtractUnion, Tuple};
+use arinsal_term::raw::cons_walk::{Walked, walk_cells};
+use arinsal_term::raw::{Cons, SubtractUnion, Tuple, TuplePosition};
 use arinsal_term::{
     ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch,
     loose_eq,
@@ -31,7 +32,7 @@ const APPEND_EMPTY_PER_RED: usize = 32;
 const APPEND_ONHEAP_PER_RED: usize = 60;
 const APPEND_ALLOC_PER_RED: usize = 40;
 const MEMBER_PER_RED: i32 = 16;
-const KEYFIND_MAX_ITER: i32 = 10 * crate::process::CONTEXT_REDS;
+const KEYFIND_MAX_ITER: usize = 10 * crate::process::CONTEXT_REDS as usize;
 const REVERSE_ONHEAP_PER_RED: usize = 60;
 const REVERSE_ALLOC_PER_RED: usize = 40;
 
@@ -457,14 +458,7 @@ fn subtract_get_length(
 ) -> i32 {
     const ELEMENTS_PER_RED: usize = 32;
     let budget = ELEMENTS_PER_RED * bif_reds_left(p);
-    let mut iterator = iterator_p.get();
-    let mut count = 0;
-    while count < budget
-        && let Some(cell) = Cons::list_val(iterator)
-    {
-        iterator = cell.tail();
-        count += 1;
-    }
+    let (count, iterator) = count_cells(p.heap(), iterator_p.get(), budget);
     if !is_list(iterator) && iterator != Term::NIL {
         return -1;
     }
@@ -485,6 +479,41 @@ fn subtract_fill_elements(context: &SubtractContext, mut list: Term) {
     }
 }
 
+/// Words that may be among a few elements, to tell without a search that a term is not.
+///
+/// A bit out of 256 for every element: with at most 16 of them at most one absent term in 16 is
+/// searched in vain. The bit of an element that has been removed stays.
+// Speed deviation from erts (docs/runtime/list-walks.md): erts searches for every term.
+struct FewWords([u64; 4]);
+
+impl FewWords {
+    /// The word and the bit of `term`, from the top of a product as in Fibonacci hashing.
+    #[inline(always)]
+    fn place(term: Term) -> (usize, u64) {
+        let hash = term.tagged_word().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((hash >> 62) as usize, 1 << (hash >> 56 & 63))
+    }
+
+    /// The first `count` elements of `context`.
+    #[inline(always)]
+    fn of_elements(context: &SubtractContext, count: usize) -> Self {
+        let mut words = [0; 4];
+        for i in 0..count {
+            let (word, bit) = Self::place(context.u.element(i));
+            words[word] |= bit;
+        }
+        Self(words)
+    }
+
+    /// Whether no element is `EQ` to `term`. Only the same word is `EQ` to an immediate; nothing
+    /// is said about other terms.
+    #[inline(always)]
+    fn exclude(&self, term: Term) -> bool {
+        let (word, bit) = Self::place(term);
+        term.is_immed() && self.0[word] & bit == 0
+    }
+}
+
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_naive_lhs), OTP-29.1.1.
 #[inline(always)]
 fn subtract_enter_naive_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
@@ -501,47 +530,72 @@ fn subtract_enter_naive_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) ->
 fn subtract_naive_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const CHECKS_PER_RED: usize = 16;
     let budget = CHECKS_PER_RED * bif_reds_left(p);
+    let mut iterator = context.iterator.get();
+    let mut lhs_remaining = context.lhs_remaining.get();
     let mut checks = 0;
-    while checks < budget
-        && let Some(cell) = Cons::list_val(context.iterator.get())
+    while lhs_remaining != 0
+        && let Some(cell) = Cons::list_val(iterator).filter(|_| checks < budget)
     {
-        let value = cell.head();
-        let next = cell.tail();
-        let mut found_at = 0;
-        while found_at < context.lhs_remaining.get() {
-            if subtract_term_eq(value, context.u.element(found_at)) {
-                // Shift the array one step down to preserve order. There is no early exit: it
-                // would suppress errors in the right-hand side.
-                let remaining = context.lhs_remaining.get() - 1;
-                context.lhs_remaining.set(remaining);
-                context
-                    .u
-                    .shift_elements_down(found_at, remaining - found_at);
-                break;
-            }
-            found_at += 1;
+        iterator = cell.tail();
+        if let Some(found_at) = subtract_find(context, cell.head(), 0..lhs_remaining) {
+            // Shift the array one step down to preserve order. There is no early exit: it would
+            // suppress errors in the right-hand side.
+            lhs_remaining -= 1;
+            context
+                .u
+                .shift_elements_down(found_at, lhs_remaining - found_at);
         }
-        checks += context.lhs_remaining.get().max(1);
-        context.iterator.set(next);
+        checks += lhs_remaining.max(1);
     }
+    if lhs_remaining == 0 {
+        // Only the end of the RHS is still of interest; one check per cell.
+        let cells;
+        (cells, iterator) = count_cells(p.heap(), iterator, budget.saturating_sub(checks));
+        checks += cells;
+    }
+    context.iterator.set(iterator);
+    context.lhs_remaining.set(lhs_remaining);
     bump_reds(p, (checks.min(budget) / CHECKS_PER_RED) as i32);
-    let iterator = context.iterator.get();
     if is_list(iterator) {
         return 0;
     } else if iterator != Term::NIL {
         return -1;
     }
-    let remaining = context.lhs_remaining.get();
-    if remaining > 0 {
-        let mut hp = p.heap_mut().alloc_halloc(remaining * 2);
+    if lhs_remaining > 0 {
+        let mut hp = p.heap_mut().alloc_halloc(lhs_remaining * 2);
         let mut result = context.result.get();
-        for i in (0..remaining).rev() {
+        for i in (0..lhs_remaining).rev() {
             result = cons(hp, context.u.element(i), result);
             hp = hp.wrapping_add(2);
         }
         context.result.set(result);
     }
     1
+}
+
+/// The first of the elements at `places` that is `EQ` to `value`. Only the same word is `EQ` to an
+/// immediate.
+#[inline(always)]
+fn subtract_find(
+    context: &SubtractContext,
+    value: Term,
+    mut places: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    if value.is_immed() {
+        return places.find(|&place| context.u.element(place) == value);
+    }
+    subtract_find_compound(context, value, places)
+}
+
+/// [`subtract_find`] for a term on the heap, apart so that a loop over immediates needs not save
+/// registers for the comparison's calls.
+#[inline(never)]
+fn subtract_find_compound(
+    context: &SubtractContext,
+    value: Term,
+    mut places: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    places.find(|&place| subtract_term_eq(value, context.u.element(place)))
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_naive_rhs), OTP-29.1.1.
@@ -557,56 +611,98 @@ fn subtract_enter_naive_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) ->
 
 /// `subtract_naive_rhs`: scan LHS and consume the last matching RHS occurrence.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_naive_rhs), OTP-29.1.1.
+#[inline(never)]
 fn subtract_naive_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const CHECKS_PER_RED: usize = 16;
     let budget = CHECKS_PER_RED * bif_reds_left(p);
     let mut checks = 0;
-    while checks < budget
-        && let Some(cell) = Cons::list_val(context.iterator.get())
-    {
+    let mut iterator = context.iterator.get();
+    let mut lhs_remaining = context.lhs_remaining.get();
+    let mut rhs_remaining = context.rhs_remaining.get();
+    let words = FewWords::of_elements(context, rhs_remaining);
+    let mut result = SubtractResult::of(p, context);
+    let res = loop {
+        let Some(cell) = Cons::list_val(iterator).filter(|_| checks < budget) else {
+            // Terminated when trapping too, as erts does.
+            result.end(Term::NIL);
+            break i32::from(!is_list(iterator));
+        };
         let value = cell.head();
-        let next = cell.tail();
-        let mut found_at = context.rhs_remaining.get();
-        while found_at > 0 && !subtract_term_eq(value, context.u.element(found_at - 1)) {
-            found_at -= 1;
-        }
-        if found_at == 0 {
-            // Destructively add the value to the result: GC is disabled while trapped and the
-            // unfinished term never leaks.
-            subtract_add_to_result(p, context, value);
+        iterator = cell.tail();
+        let found_at = if words.exclude(value) {
+            None
         } else {
-            let remaining = context.rhs_remaining.get() - 1;
-            context.rhs_remaining.set(remaining);
-            if remaining == 0 {
+            subtract_find(context, value, (0..rhs_remaining).rev())
+        };
+        if let Some(found_at) = found_at {
+            rhs_remaining -= 1;
+            if rhs_remaining == 0 {
                 // No items left to remove: the rest of the result is the rest of the input,
                 // already known to be well-formed.
-                set_result_cdr(context.result_cdr.get(), next);
-                bump_reds(p, (budget.min(checks) / CHECKS_PER_RED) as i32);
-                return 1;
+                result.end(iterator);
+                break 1;
             }
-            let swap = context.u.element(remaining);
-            context.u.set_element(found_at - 1, swap);
+            let swap = context.u.element(rhs_remaining);
+            context.u.set_element(found_at, swap);
+        } else {
+            // Destructively add the value to the result: GC is disabled while trapped and the
+            // unfinished term never leaks.
+            result.add(p, value, lhs_remaining);
         }
-        checks += context.rhs_remaining.get();
-        context.iterator.set(next);
-        context.lhs_remaining.set(context.lhs_remaining.get() - 1);
-    }
-    // Terminated when trapping too, as erts does.
-    set_result_cdr(context.result_cdr.get(), Term::NIL);
+        checks += rhs_remaining;
+        lhs_remaining -= 1;
+    };
+    result.store(p, context);
+    context.iterator.set(iterator);
+    context.lhs_remaining.set(lhs_remaining);
+    context.rhs_remaining.set(rhs_remaining);
     bump_reds(p, (budget.min(checks) / CHECKS_PER_RED) as i32);
-    i32::from(!is_list(context.iterator.get()))
+    res
 }
 
-/// `HAllocX(p, 2, lhs_remaining * 2)` and the cell at `result_cdr`.
-// Port of erts/emulator/beam/erl_bif_lists.c (subtract_naive_rhs, subtract_set_finish), OTP-29.1.1.
-#[inline(always)]
-fn subtract_add_to_result(p: &mut crate::CP<'_>, context: &SubtractContext, value: Term) {
-    let hp = p
-        .heap_mut()
-        .alloc_halloc_with_extra(2, context.lhs_remaining.get() * 2);
-    context
-        .result_cdr
-        .set(link_cell(context.result_cdr.get(), hp, value));
+/// The end of the result and the free part of the heap, in registers while a loop adds to it.
+struct SubtractResult {
+    result_cdr: usize,
+    htop: *mut u64,
+    heap_limit: usize,
+}
+
+impl SubtractResult {
+    #[inline(always)]
+    fn of(p: &crate::CP<'_>, context: &SubtractContext) -> Self {
+        Self {
+            result_cdr: context.result_cdr.get(),
+            htop: p.heap().abi.htop,
+            heap_limit: p.heap().heap_limit_addr(),
+        }
+    }
+
+    /// `HAllocX(p, 2, lhs_remaining * 2)` and the cell at `result_cdr`.
+    // Port of erts/emulator/beam/erl_bif_lists.c (subtract_naive_rhs, subtract_set_finish), OTP-29.1.1.
+    #[inline(always)]
+    fn add(&mut self, p: &mut crate::CP<'_>, value: Term, lhs_remaining: usize) {
+        let hp = if self.htop as usize + size_of::<[Term; 2]>() <= self.heap_limit {
+            let hp = self.htop;
+            self.htop = hp.wrapping_add(2);
+            hp
+        } else {
+            p.heap_mut().abi.htop = self.htop;
+            p.heap_mut().alloc_halloc_with_extra(2, lhs_remaining * 2)
+        };
+        self.result_cdr = link_cell(self.result_cdr, hp, value);
+    }
+
+    /// `*result_cdr = tail`.
+    #[inline(always)]
+    fn end(&self, tail: Term) {
+        set_result_cdr(self.result_cdr, tail);
+    }
+
+    #[inline(always)]
+    fn store(self, p: &mut crate::CP<'_>, context: &SubtractContext) {
+        p.heap_mut().abi.htop = self.htop;
+        context.result_cdr.set(self.result_cdr);
+    }
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_set_build), OTP-29.1.1.
@@ -628,7 +724,8 @@ fn subtract_enter_set_finish(p: &mut crate::CP<'_>, context: &SubtractContext) -
     subtract_continue(p, context)
 }
 
-/// `subtract_continue`: run the current stage; -1 is badarg, 0 traps and 1 is done.
+/// `subtract_continue`: run the current stage; -1 is badarg, 0 traps and 1 is done. The stages of a
+/// long LHS are functions of their own: they need all registers, which a short one would save.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_continue), OTP-29.1.1.
 fn subtract_continue(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     match context.stage.get() {
@@ -791,12 +888,14 @@ pub(crate) extern "C" fn lists_member_2(
         return bif_badarg(c_p);
     }
     let reds_left = p.heap().abi.fcalls;
-    let non_immed_key = !term.is_immed();
-    let mut max_iter = MEMBER_PER_RED * reds_left;
-    let mut list = list;
-    while let Some(cell) = Cons::list_val(list) {
-        max_iter -= 1;
-        if max_iter < 0 {
+    let max_iter = usize::try_from(MEMBER_PER_RED * reds_left).unwrap_or(0);
+    let (walked, left) = if term.is_immed() {
+        walk_cells(list, max_iter, |item| (item == term).then_some(()))
+    } else {
+        member_compound(list, max_iter, term)
+    };
+    let result = match walked {
+        Walked::Paused(list) => {
             bump_all_reds(p);
             return bif_trap_export(
                 p,
@@ -804,18 +903,22 @@ pub(crate) extern "C" fn lists_member_2(
                 &[term, list],
             );
         }
-        let item = cell.head();
-        if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
-            bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
-            return Term::atom(atoms::TRUE);
-        }
-        list = cell.tail();
-    }
-    bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
-    if list != Term::NIL {
-        return bif_badarg(c_p);
-    }
-    Term::atom(atoms::FALSE)
+        Walked::Found(()) => Term::atom(atoms::TRUE),
+        Walked::Tail(Term::NIL) => Term::atom(atoms::FALSE),
+        Walked::Tail(_) => bif_badarg(c_p),
+    };
+    bump_reds(p, reds_left - (left / MEMBER_PER_RED as usize) as i32);
+    result
+}
+
+/// The loop of `lists:member/2` for a term on the heap, apart so that the other one needs not save
+/// registers for the calls.
+// Port of erts/emulator/beam/erl_bif_lists.c (lists_member_2), OTP-29.1.1.
+#[inline(never)]
+fn member_compound(list: Term, max_iter: usize, term: Term) -> (Walked<()>, usize) {
+    walk_cells(list, max_iter, |item| {
+        (item == term || exact_eq_after_word_mismatch(item, term)).then_some(())
+    })
 }
 
 /// `lists:reverse/2`.
@@ -1030,65 +1133,60 @@ fn keyfind(
     bif_number: usize,
     key: Term,
     pos_term: Term,
-    mut list: Term,
+    list: Term,
 ) -> Term {
-    let Some(pos) = pos_term.as_small().filter(|pos| *pos >= 1) else {
+    let Some(position) = pos_term.as_small().and_then(TuplePosition::new) else {
         return bif_badarg(c_p);
     };
-    let index = pos as usize - 1;
-    let mut remaining = KEYFIND_MAX_ITER;
-
-    if let Some(small) = key.as_small() {
+    let walked = if let Some(small) = key.as_small() {
         let float_key = small as f64;
-        while let Some(cell) = Cons::list_val(list) {
-            remaining -= 1;
-            if remaining < 0 {
-                return keyfind_trap(c_p, bif_number, key, pos_term, list);
-            }
-            let term = cell.head();
-            list = cell.tail();
-            if let Ok(tuple) = Tuple::try_from(term)
-                && let Some(element) = tuple.get(index)
-                && (key == element || element.float_value() == Some(float_key))
-            {
-                return term;
-            }
-        }
+        keyfind_walk(list, position, |element| {
+            key == element
+                || (element.is_boxed() && {
+                    // Integer keys and float keys are seldom in one list.
+                    std::hint::cold_path();
+                    element.float_value() == Some(float_key)
+                })
+        })
     } else if key.is_immed() {
-        while let Some(cell) = Cons::list_val(list) {
-            remaining -= 1;
-            if remaining < 0 {
-                return keyfind_trap(c_p, bif_number, key, pos_term, list);
-            }
-            let term = cell.head();
-            list = cell.tail();
-            if let Ok(tuple) = Tuple::try_from(term)
-                && let Some(element) = tuple.get(index)
-                && key == element
-            {
-                return term;
-            }
-        }
+        keyfind_walk(list, position, |element| key == element)
     } else {
-        while let Some(cell) = Cons::list_val(list) {
-            remaining -= 1;
-            if remaining < 0 {
-                return keyfind_trap(c_p, bif_number, key, pos_term, list);
-            }
-            let term = cell.head();
-            list = cell.tail();
-            if let Ok(tuple) = Tuple::try_from(term)
-                && let Some(element) = tuple.get(index)
-                && loose_eq(key, element)
-            {
-                return term;
-            }
-        }
+        keyfind_compound(list, position, key)
+    };
+    match walked {
+        Walked::Found(tuple) => tuple,
+        Walked::Paused(list) => keyfind_trap(c_p, bif_number, key, pos_term, list),
+        Walked::Tail(Term::NIL) => Term::atom(atoms::FALSE),
+        Walked::Tail(_) => bif_badarg(c_p),
     }
-    if list != Term::NIL {
-        return bif_badarg(c_p);
+}
+
+/// [`keyfind_walk`] for a key on the heap, apart so that the others need not save registers for the
+/// comparison's calls.
+// Port of erts/emulator/beam/erl_bif_lists.c (keyfind), OTP-29.1.1.
+#[inline(never)]
+fn keyfind_compound(list: Term, position: TuplePosition, key: Term) -> Walked<Term> {
+    if let Some(float_key) = key.float_value() {
+        return keyfind_walk(list, position, |element| match element.float_value() {
+            Some(float) => float == float_key,
+            None => loose_eq(key, element),
+        });
     }
-    Term::atom(atoms::FALSE)
+    keyfind_walk(list, position, |element| loose_eq(key, element))
+}
+
+/// The loop of `keyfind`: the first tuple of `list` with a key at `position`.
+// Port of erts/emulator/beam/erl_bif_lists.c (keyfind), OTP-29.1.1.
+#[inline(always)]
+fn keyfind_walk(
+    list: Term,
+    position: TuplePosition,
+    is_key: impl Fn(Term) -> bool,
+) -> Walked<Term> {
+    walk_cells(list, KEYFIND_MAX_ITER, |term| {
+        position.element(term).is_some_and(&is_key).then_some(term)
+    })
+    .0
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c:1315-1380 (keyfind's BIF_TRAP3), OTP-29.1.1.
@@ -1113,3 +1211,43 @@ arinsal_term::magic_payload!(
     TrapContext<SubtractContext> => subtract_ctx_bin_dtor,
     finalize_subtract_context
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys_signals::words_before_unreadable_page;
+
+    /// The last cell ends where the mapping does, and the guessed cells beyond it cannot be read.
+    #[test]
+    fn a_walk_reads_no_cell_behind_the_last_one() {
+        for distance in [2, 5] {
+            for cells in [1, 7, 8, 9, 10, 25, 200] {
+                let words = vec![0; (cells - 1) * distance + 2];
+                let first = words_before_unreadable_page(&words) as *mut u64;
+                for end in [Term::NIL, Term::atom(atoms::TRUE)] {
+                    let list = (0..cells).rev().fold(end, |list, i| {
+                        let head = Term::small(i as i64).unwrap();
+                        crate::natives::raw::cons(first.wrapping_add(i * distance), head, list)
+                    });
+                    for budget in 0..cells + 2 {
+                        let mut visited = 0;
+                        let (walked, left) = walk_cells(list, budget, |_| {
+                            visited += 1;
+                            None::<()>
+                        });
+                        assert_eq!((visited, left), (budget.min(cells), budget - visited));
+                        match walked {
+                            Walked::Found(()) => unreachable!(),
+                            Walked::Tail(tail) => assert!(visited == cells && tail == end),
+                            Walked::Paused(cell) => {
+                                assert!(visited < cells);
+                                let cell = Cons::list_val(cell).unwrap();
+                                assert_eq!(cell.head().as_small(), Some(visited as i64));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

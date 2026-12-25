@@ -50,7 +50,8 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 
 ### Binaries, lists and text
 
-- [Lists to binaries, `lists:reverse` and moving lists](runtime/byte-list-building.md): adjacent cells in blocks of eight, one walk over iodata
+- [Lists to binaries, binaries to lists, `lists:reverse` and moving lists](runtime/byte-list-building.md): adjacent cells in blocks of eight, one walk over iodata
+- [Searching and subtracting lists](runtime/list-walks.md): the next cell is guessed, a filter before the scan
 - [Searching a binary for a short pattern](runtime/binary-search.md): 32 positions at once
 - [UTF-8 binaries to lists](runtime/utf8-to-list.md): check and build in one walk
 - [Large integers to decimal text](runtime/integer-to-text.md): multiplication by a reciprocal, eight digits at once

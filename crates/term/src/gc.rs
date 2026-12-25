@@ -13,8 +13,9 @@ use crate::raw::heap_frag::{ErlHeapFragment, HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{OffHeapHeader, OffHeapSlot, copy_words};
 use crate::{
-    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, HEAP_BITS, Header, HeapAlloc, MagicBin, Node,
-    ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
+    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, FLOAT, HEAP_BITS, Header, HeapAlloc, MagicBin,
+    NEG_BIG, Node, POS_BIG, ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout,
+    s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -360,12 +361,69 @@ impl Copier<'_> {
         true
     }
 
-    /// Move every object of the area `start..start + words` (a heap fragment) to `n_htop` in
-    /// address order and leave move markers behind.
+    /// Move the objects of `area` (a heap fragment) in address order to `n_htop`, up to the first
+    /// one that refers to something outside of the area. The whole area is going to be moved as it
+    /// lies, so references within it are set to the new place at once, and the sweep has nothing
+    /// to do with these objects. Move markers are left behind. Returns the first object not moved.
+    // Speed deviation from erts/emulator/beam/erl_gc.c (move_one_area), which leaves all
+    // references to the sweep.
+    fn move_closed_objects(n_htop: &mut HeapTop, area: Area) -> HeapAddr {
+        let mut at = HeapAddr::from_addr(area.start);
+        let distance = n_htop.at.addr().wrapping_sub(area.start) as u64;
+        // The word in the new place, or `None` for a reference to something outside.
+        let moved = |word: u64| {
+            if word & 3 == 3 {
+                Some(word)
+            } else {
+                area.contains(usize::try_from(word).unwrap())
+                    .then(|| word.wrapping_add(distance))
+            }
+        };
+        let mut dummy_ref = 0;
+        let orig = HeapAddr::from_ptr(&mut dummy_ref);
+        while at.addr() != area.end {
+            debug_assert!(at.addr() < area.end);
+            let val = at.read();
+            if val & 3 != 0 {
+                let (Some(car), Some(cdr)) = (moved(val), moved(at.add(1).read())) else {
+                    break;
+                };
+                let to = n_htop.at;
+                move_cons(at, car, n_htop, orig);
+                to.add(1).write(cdr);
+                at = at.add(2);
+                continue;
+            }
+            let header = Header::from_bits(val);
+            match val & 63 {
+                ARITY => {
+                    // Nothing is taken back when an element refers to something outside: the tuple
+                    // has not moved then, and its place is written again.
+                    let to = n_htop.at;
+                    let words = 1 + header.header_arity();
+                    debug_assert!(to.add(words).addr() <= n_htop.end.addr());
+                    for i in 1..words {
+                        let Some(element) = moved(at.add(i).read()) else {
+                            return at;
+                        };
+                        to.add(i).write(element);
+                    }
+                    to.write(val);
+                    at.write(to.addr() as u64 + 2);
+                    n_htop.at = to.add(words);
+                    at = at.add(words);
+                }
+                FLOAT | HEAP_BITS | POS_BIG | NEG_BIG => at = move_boxed(at, header, n_htop, orig),
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// Move every object of the area `at..end` (a heap fragment) to `n_htop` in address order and
+    /// leave move markers behind.
     // Port of erts/emulator/beam/erl_gc.c:2459 (`move_one_area`), OTP-29.1.1.
-    fn move_one_area(mut n_htop: HeapTop, start: HeapAddr, words: usize) -> HeapTop {
-        let mut at = start;
-        let end = start.add(words).addr();
+    fn move_one_area(mut n_htop: HeapTop, mut at: HeapAddr, end: usize) -> HeapTop {
         let mut dummy_ref = 0;
         let orig = HeapAddr::from_ptr(&mut dummy_ref);
         // The area is a live fragment holding complete objects (`used_size`); the destination
@@ -384,20 +442,59 @@ impl Copier<'_> {
     }
 
     /// Move the fragments of `mbuf` in front of `live_hf_end`, which are completely live, to
-    /// `n_htop` by a linear walk, garbage included.
+    /// `n_htop` by a linear walk, garbage included. Also returns the first moved object the sweep
+    /// has to look at.
     // Port of erts/emulator/beam/erl_gc.c:2489 (`collect_live_heap_frags`), OTP-29.1.1.
     fn collect_live_heap_frags(
         mbuf: &MbufList,
         live_hf_end: *mut ErlHeapFragment,
         mut n_htop: HeapTop,
-    ) -> HeapTop {
+    ) -> (HeapTop, HeapAddr) {
+        let mut unswept = n_htop.at;
         let mut qb = mbuf.as_ptr();
         while qb != live_hf_end {
             let frag = HeapFrag::from_ptr(qb).expect("live_hf_end is on the mbuf list");
-            n_htop = Self::move_one_area(n_htop, HeapAddr::from_ptr(frag.mem()), frag.used_size());
+            let mut start = HeapAddr::from_ptr(frag.mem());
+            let end = start.add(frag.used_size()).addr();
+            if unswept.addr() == n_htop.at.addr() {
+                let area = Area {
+                    start: start.addr(),
+                    end,
+                };
+                start = Self::move_closed_objects(&mut n_htop, area);
+                unswept = n_htop.at;
+            }
+            n_htop = Self::move_one_area(n_htop, start, end);
             qb = frag.next();
         }
-        n_htop
+        (n_htop, unswept)
+    }
+
+    /// The objects in front of `unswept`, which the sweep leaves out, refer to nothing but the
+    /// fragments moved to `start..top`.
+    #[cfg(debug_assertions)]
+    fn check_closed(start: HeapAddr, unswept: HeapAddr, top: HeapAddr) {
+        let moved = Area {
+            start: start.addr(),
+            end: top.addr(),
+        };
+        let mut at = start;
+        while at.addr() < unswept.addr() {
+            let word = at.read();
+            match word & 3 {
+                0 if word & 63 != ARITY => at = at.add(Header::from_bits(word).header_arity()),
+                1 | 2 => assert!(
+                    moved.contains(usize::try_from(word).unwrap()),
+                    "unswept reference {word:#x} at {:#x}, moved to {:#x}..{:#x}",
+                    at.addr(),
+                    moved.start,
+                    moved.end,
+                ),
+                _ => {}
+            }
+            at = at.add(1);
+        }
+        assert_eq!(at.addr(), unswept.addr());
     }
 
     /// Sweep the objects copied to `n_htop` (or, with `INTO_OLD`, to `old_htop`) from
@@ -1582,6 +1679,7 @@ impl ProcessHeap {
         };
         #[cfg(debug_assertions)]
         let fragment_ranges = self.fragment_ranges(&from.mbuf);
+        #[cfg(debug_assertions)]
         let n_heap = to.at.addr();
         let (tenured_from, old_end) = if MAJOR {
             (0, 0)
@@ -1631,9 +1729,13 @@ impl ProcessHeap {
         let mut n_htop = copier.n_htop;
         let mut old_htop = copier.old_htop;
         let mut rootset = setup_rootset(&mut self.abi, objv);
+        let mut unswept = n_htop.at;
         if let Some(live_hf_end) = live_hf_end {
             // Port of erl_gc.c:1672-1675, before any root is looked at.
-            n_htop = Copier::collect_live_heap_frags(&copier.from.mbuf, live_hf_end, n_htop);
+            (n_htop, unswept) =
+                Copier::collect_live_heap_frags(&copier.from.mbuf, live_hf_end, n_htop);
+            #[cfg(debug_assertions)]
+            Copier::check_closed(copier.n_htop.at, unswept, n_htop.at);
         }
         // Port of erts/emulator/beam/erl_gc.c:1661-1720 (do_minor: `setup_rootset` and the
         // root loop), OTP-29.1.1.
@@ -1651,9 +1753,9 @@ impl ProcessHeap {
         // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
         // new heap, then the tenured objects, whose young referents are tenured as well.
         if mature.is_empty() {
-            copier.sweep::<false, false>(n_heap);
+            copier.sweep::<false, false>(unswept.addr());
         } else {
-            copier.sweep::<true, false>(n_heap);
+            copier.sweep::<true, false>(unswept.addr());
         }
         if tenured_from < copier.old_htop.at.addr() {
             copier.sweep::<false, true>(tenured_from);

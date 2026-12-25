@@ -686,11 +686,13 @@ impl Term {
     /// Read the value of a boxed float without materializing an owned term.
     #[inline]
     pub fn float_value(self) -> Option<f64> {
-        let header = self.header()?;
-        if header & 63 != FLOAT {
-            return None;
-        }
-        Some(f64::from_bits(raw::boxed_word(self, 1)))
+        raw::float_value(self)
+    }
+    /// `is_boxed(x)`: of the tags a term can have only this one is even.
+    // Port of erts/emulator/beam/erl_term.h (is_boxed), OTP-29.1.1.
+    #[inline(always)]
+    pub fn is_boxed(self) -> bool {
+        self.0 & 1 == 0
     }
     /// `is_internal_ref(x)`: a boxed ref thing (ordinary, pid or magic) of this node.
     // Port of erts/emulator/beam/erl_term.h (is_internal_ref), OTP-29.1.1.

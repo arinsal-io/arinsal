@@ -175,6 +175,36 @@ pub struct Tuple2<'h> {
     heap: PhantomData<&'h ()>,
 }
 
+/// One position to be read in many tuples.
+#[derive(Clone, Copy)]
+pub struct TuplePosition(u64);
+
+impl TuplePosition {
+    /// The most a header has room for, far above `MAX_ARITYVAL`.
+    const LAST: u64 = u64::MAX >> 6;
+
+    /// `position` counts from one; `None` if it is less.
+    #[inline(always)]
+    pub fn new(position: i64) -> Option<Self> {
+        (position >= 1).then(|| Self(position.cast_unsigned().min(Self::LAST)))
+    }
+
+    /// `tuple_val(term)[pos]` if `is_tuple(term) && pos <= arityval(*tuple_val(term))`.
+    // Port of the test in erts/emulator/beam/erl_bif_lists.c (keyfind), OTP-29.1.1.
+    #[inline(always)]
+    pub fn element(self, term: Term) -> Option<Term> {
+        if !term.is_boxed() {
+            return None;
+        }
+        // The arity, below the subtag: a header that is no tuple's gives more than any arity.
+        const { assert!(ARITY == 0) };
+        let arity = read_tagged(term.0, -2).rotate_right(6);
+        let above = arity.wrapping_sub(self.0);
+        (above <= Self::LAST - self.0)
+            .then(|| Term(read_tagged(term.0, self.0.cast_signed() * 8 - 2)))
+    }
+}
+
 impl TryFrom<Term> for Tuple2<'_> {
     type Error = WrongShape;
 

@@ -1,7 +1,6 @@
 // Port of erts/emulator/beam/erl_bif_lists.c and erl_rbtree.h, OTP-29.1.1.
 
-use super::{Cons, SubtractContext, Term, bif_reds_left, is_list};
-use super::{set_result_cdr, subtract_add_to_result};
+use super::{Cons, SubtractContext, SubtractResult, Term, bif_reds_left, is_list};
 use crate::natives::bif::bump_reds;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{cmp_compound, global_atoms};
@@ -449,6 +448,7 @@ fn subtract_term_cmp(a: Term, b: Term) -> i64 {
 
 /// Insert the RHS prefix that fits the remaining reductions.
 // Port of erl_bif_lists.c:813 (subtract_set_build), OTP-29.1.1.
+#[inline(never)]
 pub(super) fn subtract_set_build(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const INSERTIONS_PER_RED: usize = 16;
     let budget = INSERTIONS_PER_RED * bif_reds_left(p);
@@ -470,38 +470,45 @@ pub(super) fn subtract_set_build(p: &mut crate::CP<'_>, context: &SubtractContex
 
 /// Retain unmatched LHS elements and splice the rest once the RHS is exhausted.
 // Port of erl_bif_lists.c:869 (subtract_set_finish), OTP-29.1.1.
+#[inline(never)]
 pub(super) fn subtract_set_finish(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const CHECKS_PER_RED: usize = 8;
     let budget = CHECKS_PER_RED * bif_reds_left(p);
     let mut checks = 0;
-    context.u.with_set(|tree| {
-        while checks < budget
-            && let Some(cell) = Cons::list_val(context.iterator.get())
-        {
+    let mut iterator = context.iterator.get();
+    let lhs_remaining = context.lhs_remaining.get();
+    let mut rhs_remaining = context.rhs_remaining.get();
+    let mut result = SubtractResult::of(p, context);
+    let res = context.u.with_set(|tree| {
+        loop {
+            let Some(cell) = Cons::list_val(iterator).filter(|_| checks < budget) else {
+                result.end(Term::NIL);
+                break i32::from(!is_list(iterator));
+            };
             let value = cell.head();
-            let next = cell.tail();
+            iterator = cell.tail();
             let node = tree.lookup(value);
             if node.is_null() {
-                subtract_add_to_result(p, context, value);
+                // `context->lhs_remaining`, which goes down with every check.
+                result.add(p, value, lhs_remaining - checks);
             } else {
-                let remaining = context.rhs_remaining.get() - 1;
-                context.rhs_remaining.set(remaining);
-                if remaining == 0 {
-                    set_result_cdr(context.result_cdr.get(), next);
-                    bump_reds(p, (checks / CHECKS_PER_RED) as i32);
-                    return 1;
+                rhs_remaining -= 1;
+                if rhs_remaining == 0 {
+                    result.end(iterator);
+                    break 1;
                 }
                 // SAFETY: lookup found a live node and the set is borrowed exclusively.
                 unsafe { tree.consume(node) };
             }
-            context.iterator.set(next);
-            context.lhs_remaining.set(context.lhs_remaining.get() - 1);
             checks += 1;
         }
-        set_result_cdr(context.result_cdr.get(), Term::NIL);
-        bump_reds(p, (checks / CHECKS_PER_RED) as i32);
-        i32::from(!is_list(context.iterator.get()))
-    })
+    });
+    result.store(p, context);
+    context.iterator.set(iterator);
+    context.lhs_remaining.set(lhs_remaining - checks);
+    context.rhs_remaining.set(rhs_remaining);
+    bump_reds(p, (checks / CHECKS_PER_RED) as i32);
+    res
 }
 
 #[cfg(test)]
