@@ -34,10 +34,10 @@
     "spec": 0,
     "term": 1143,
     "test_child": 3,
-    "thr_progress": 144,
+    "thr_progress": 147,
     "tier2": 0,
     "tier2_rt": 0,
-    "vm": 2296,
+    "vm": 2311,
     "x64": 7,
     "zlib-sys": 3
   }
