@@ -65,6 +65,7 @@ impl CP<'_> {
             min_free,
             fcalls,
             0,
+            0,
         )
     }
 
@@ -83,6 +84,7 @@ impl CP<'_> {
             need,
             fcalls,
             0,
+            0,
         );
         stats.reductions.min(fcalls)
     }
@@ -97,6 +99,26 @@ impl CP<'_> {
         if stats.reductions != 0 {
             self.bump_gc_reds(stats.reductions);
         }
+    }
+
+    /// Collect for a BIF that is going to copy `words` words to the heap and has found no room
+    /// for them, instead of after it (docs/runtime/ets-collect-first.md): the block becomes as
+    /// large, and the `max_heap_size` limit is reached, as if the words had gone to a heap
+    /// fragment.
+    // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect), OTP-29.1.1, as
+    // erl_process_dict.c (pd_hash_put: `HeapWordsLeft(p) < needed`) calls it.
+    pub(crate) fn erts_garbage_collect_for_copy(&mut self, words: usize, objv: &mut [Term]) {
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self.as_ptr());
+        let fcalls = self.heap().abi.fcalls;
+        let stats = self.garbage_collect(
+            arinsal_term::raw::INVALID_HFRAG_PTR,
+            arinsal_term::GcRootRange::from_slice(objv),
+            words,
+            fcalls,
+            0,
+            words,
+        );
+        self.bump_gc_reds(stats.reductions);
     }
 
     /// Satisfy `need` words in a fresh heap fragment without collecting, keeping the call_memory
@@ -119,4 +141,22 @@ impl CP<'_> {
             crate::trace_bp::adjust_memory_break(self.psd_mut(), used);
         }
     }
+}
+
+/// Whether a BIF that copies a term with `binaries` words of large binaries to a full heap collects
+/// before it (docs/runtime/ets-collect-first.md). Otherwise `erts_gc_after_bif_call_lhf` does it
+/// after the BIF, if at all: when the collection is disabled or already waits, and when it looks at
+/// the binaries, which then have to be there.
+// Conditions of erts/emulator/beam/erl_gc.c (garbage_collect, has_reached_max_heap_size) and
+// erl_gc.h (ERTS_IS_GC_DESIRED), OTP-29.1.1.
+pub(crate) fn collects_for_copy(heap: &ProcessHeap, binaries: u64) -> bool {
+    use arinsal_term::pflags::{
+        F_DELAY_GC, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC, F_FORCE_GC,
+    };
+    let limit = MaxHeap::from_word(heap.abi.max_heap_size);
+    // The collection does not know the binaries, and can shrink the virtual heap to its minimum.
+    let bin_vheap_sz = heap.abi.bin_vheap_sz.min(heap.abi.min_vheap_size);
+    !heap.has_flag(F_DISABLE_GC | F_DELAY_GC | F_FORCE_GC | F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
+        && heap.abi.off_heap.overhead + binaries <= bin_vheap_sz
+        && !(binaries != 0 && limit.include_shared_binaries)
 }

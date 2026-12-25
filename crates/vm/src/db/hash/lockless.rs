@@ -5,7 +5,7 @@ use super::{HashNode, HashStorage, ets_hash};
 use crate::db::dbterm::raw_lockless::{
     RowCursor, copy_bag_elements, copy_bag_rows, copy_row_element, copy_set_row, held,
 };
-use crate::db::{DbTable, EtsError};
+use crate::db::{DbTable, EtsError, LookupHeap};
 use arinsal_term::Term;
 use arinsal_term::{ProcessHeapHandle, exact_eq};
 
@@ -88,7 +88,7 @@ impl HashStorage {
 pub(in crate::db) fn db_get_hash_lockless(
     tb: &DbTable,
     key: Term,
-    mut ret: ProcessHeapHandle<'_>,
+    ret: LookupHeap<'_>,
 ) -> Option<Term> {
     let keypos = tb.keypos();
     let hash = ets_hash(key);
@@ -96,10 +96,10 @@ pub(in crate::db) fn db_get_hash_lockless(
     let state = storage.sections.begin_read()?;
     match storage.find_lockless(state, keypos, key, hash)? {
         Found::Absent => Some(Term::NIL),
-        Found::Row(row, _) if !tb.common().is_bag() => copy_set_row(row, &mut ret),
+        Found::Row(row, _) if !tb.common().is_bag() => copy_set_row(row, ret),
         Found::Row(row, cursor) => {
             let run = storage.bag_run(state, (row, cursor), keypos, key, hash)?;
-            Some(copy_bag_rows(&run.rows[..run.count], keypos, &mut ret))
+            Some(copy_bag_rows(&run.rows[..run.count], keypos, ret))
         }
     }
 }

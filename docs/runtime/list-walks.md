@@ -1,25 +1,30 @@
 # Searching and subtracting lists
 
-`lists:keyfind/3`, `lists:keymember/3`, `lists:keysearch/3` and `lists:member/2` follow a list
-until something is found, and `--/2` compares every term of one list with the terms of another.
+`lists:keyfind/3`, `lists:keymember/3`, `lists:keysearch/3` and `lists:member/2` look at the terms of a
+list in order and answer with the first that fits. `--/2` removes the first occurrence of each term of one list
+from the other. OTP 29.1.1 follows the links of the list, since a list can lie anywhere in memory, and each
+link names the place of the next cell.
 
-## Walking without waiting for every link
+A processor needs four to five cycles to load a link, and it cannot load the next one before. This is what a
+walk costs, however little it does with a cell. But most lists were built in one go or moved by the
+collector, so their cells are at an even distance. Arinsal computes the place of the next cell from this
+distance and checks it against the link. The check is made before the cell is used, so the walk reads the cells
+that the links name, in their order, and nothing else. The processor can work on several cells at a time.
 
-A walk that loads the next cell from the address the last cell named takes at least the latency of
-one load per cell: four to five cycles, however little it does with the cell. OTP's searches sit on
-this floor, and no shorter loop gets below it.
+## What stays the same
 
-But the cells of most lists are at an even distance: 16 bytes when a list was made in one go or
-moved by the collector, 40 when each cell is followed by its pair. So the walk follows eight cells
-singly and then takes the distance to the next one as a guess. It goes on at the address one
-distance further, and compares this address with the link of the cell when the link has arrived. The
-processor predicts the comparison, so several cells are under way at a time and the latencies
-overlap.
+Results, including which of several equal tuples is found, and numbers that are equal but not
+identical (`1` and `1.0`); exceptions with their `error_info`, reductions, and where a long call yields.
 
-The guess is only ever a value to go on with. A cell is read after its address was compared with the
-link that leads to it, so the walk reads the cells the list consists of and nothing else, wherever
-they lie. When a comparison fails, the walk goes on from the link itself, follows sixteen cells
-singly and guesses anew. A list of up to eight cells never gets as far as a guess.
+## Walking a list
+
+The cells of a list are 16 bytes apart when it was made in one go or moved by the collector, and 40
+when each cell is followed by its pair. The walk follows eight cells singly and takes the distance to the next
+one. It goes on at the address one distance further, and compares this address with the link of the cell
+when the link has arrived. The processor predicts the comparison, so the latencies overlap.
+
+When a comparison fails, the walk goes on from the link itself, follows sixteen cells singly and takes the
+distance anew. A list of up to eight cells is followed singly all the way.
 
 The code is `walk_cells` in `term/raw/cons_walk.rs`, for x86-64 and arm64 alike. It counts the cells
 against the budget of the call in both of its loops.
@@ -37,8 +42,8 @@ against the budget of the call in both of its loops.
 ## Subtraction
 
 OTP copies the shorter list to an array when it has at most 16 terms, and scans the array for
-every term of the longer one. Most scans find nothing, and each ends in a branch that is
-guessed wrongly.
+every term of the longer one. Most scans find nothing, and the processor predicts the end of such a scan
+wrongly.
 
 Arinsal does the same. When the array holds the right list, the terms to remove, a filter of 256
 bits stands in front of the scan. It has one bit for the hash of each term of the array. An
@@ -56,11 +61,6 @@ Once nothing is left of the left list, the rest of the right one can only be fou
 walked to its end like any list whose length is wanted, and costs the reductions it costs in OTP.
 
 Longer lists use OTP's red-black tree.
-
-## What stays identical
-
-Results, including which of several equal tuples is found and the numbers that are equal but not
-identical, exceptions with their `error_info`, reductions, and where a long call yields.
 
 ## Measured effect
 

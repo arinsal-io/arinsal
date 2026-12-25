@@ -1238,6 +1238,7 @@ pub(crate) fn garbage_collect_arg_reg(
             need,
             fcalls,
             max_young_gen_usage,
+            0,
         )
     }
 }

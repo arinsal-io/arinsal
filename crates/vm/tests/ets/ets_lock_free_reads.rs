@@ -6,7 +6,7 @@ use similar_asserts::assert_eq;
 
 const SCHEDULERS: usize = 4;
 
-fn options(entries: &[&str]) -> OwnedTerm {
+pub(super) fn options(entries: &[&str]) -> OwnedTerm {
     OwnedTerm::list(
         entries
             .iter()
@@ -58,7 +58,7 @@ fn scene(name: &str) {
     soak("short", &[vec![OwnedTerm::atom(name)]]);
 }
 
-fn compare_module(module: &str, source: &str, function: &str, calls: &[Vec<OwnedTerm>]) {
+pub(super) fn compare_module(module: &str, source: &str, function: &str, calls: &[Vec<OwnedTerm>]) {
     crate::common::Vm::request_eval_plus_s(SCHEDULERS);
     let erl = RefErl::start_with_erl_args(&["+S", "4"]).expect("OTP 29 reference runtime");
     let beam = erl.compile_named(module, source, &[]).unwrap();

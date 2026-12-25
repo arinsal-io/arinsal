@@ -1,9 +1,23 @@
 # Lists to binaries, binaries to lists, `lists:reverse` and moving lists
 
 `iolist_to_binary/1`, `list_to_binary/1`, `binary:list_to_bin/1`, `list_to_bitstring/1`,
-`iolist_to_iovec/1`, `iolist_size/1`, `lists:reverse/1,2` and the garbage collector's move of
-list cells share two mechanisms that OTP does not have: they read cells in blocks, and the
-conversions gather their output in one walk.
+`iolist_to_iovec/1`, `iolist_size/1` and `lists:reverse/1,2` go through a list cell by cell, and so does the
+garbage collector when it moves one. OTP 29.1.1 follows the link of every cell, which is right for any list. The
+conversions walk twice: the first walk checks everything and finds the size, so that an error leaves nothing behind
+and the result is allocated once, and the second one copies.
+
+Most lists lie in one piece, because a loop built them or the collector moved them. Where the links confirm this,
+Arinsal takes eight cells at once. The conversions collect their output during the walk that checks and
+sizes it; the result is still allocated once, when everything is known to be valid.
+
+## What stays the same
+
+Results and their representation, which term is returned unchanged, the segments of
+`iolist_to_iovec/1`, the first error and its class, reason, stack trace and `error_info`, and the
+order of `badarg` and `system_limit`.
+
+A call can cost fewer reductions than in OTP and yield less often, see
+[Reductions, yields and memory](#reductions-yields-and-memory).
 
 ## Blocks of cells
 
@@ -94,12 +108,6 @@ A call that runs out of reductions parks its cursor, references and stage in a m
 collection disabled as in OTP. The bytes on the stack move to a chunk first. The destructor of the
 state frees all of it, so nothing is left after an error, the result or the exit of the process.
 While a result is filled, its staged part exists twice, less the chunks already read.
-
-## What stays identical
-
-Results and their representation, which term is returned unchanged, the segments of
-`iolist_to_iovec/1`, the first error and its class, reason, stack trace and `error_info`, and the
-order of `badarg` and `system_limit`. Reductions are lower and yields fewer.
 
 ## Measured effect
 

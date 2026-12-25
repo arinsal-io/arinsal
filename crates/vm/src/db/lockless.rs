@@ -1,7 +1,10 @@
 //! The table side of lookups without the table lock (docs/runtime/ets-lock-free-reads.md): when a lookup may skip the lock and how a table is hidden from it.
 
 use super::hash;
-use super::{DB_PRIVATE, DB_PROTECTED, DB_PROTECTION, DB_PUBLIC, DbTable, DbTableCommon, EtsError};
+use super::{
+    DB_PRIVATE, DB_PROTECTED, DB_PROTECTION, DB_PUBLIC, DbTable, DbTableCommon, EtsError,
+    LookupHeap,
+};
 use arinsal_term::{Atom, ProcessHeapHandle, Term};
 use std::sync::atomic::Ordering as AtomicOrdering;
 
@@ -20,17 +23,13 @@ pub(super) const LOOKUPS_OWNER: u16 = u16::MAX - 1;
 pub(in crate::db) const LOOKUPS_NONE: u16 = u16::MAX;
 
 impl DbTable {
-    /// `lookup` made without the table lock, if the process `pid` can do that: the checks of
-    /// `db_get_table_aux` hold, and still held when `lookup` returned.
+    /// Begin a lookup without the table lock, if the process `pid` can do that: the checks of
+    /// `db_get_table_aux` hold. What it finds is only valid if [`Self::end_lockless`] is true for
+    /// the returned value.
     // Port of erts/emulator/beam/erl_db.c (db_get_table_aux: the access and name checks),
     // OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn lockless<R>(
-        &self,
-        pid: Term,
-        name: Option<Atom>,
-        lookup: impl FnOnce(&Self) -> Option<R>,
-    ) -> Option<R> {
+    pub(crate) fn begin_lockless(&self, pid: Term, name: Option<Atom>) -> Option<u32> {
         let common = self.common();
         if common.lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_LOCKED {
             return None;
@@ -39,12 +38,17 @@ impl DbTable {
         if !self.permits_lockless(pid) || name.is_some_and(|name| self.name() != name) {
             return None;
         }
-        let result = lookup(self)?;
-        std::sync::atomic::fence(AtomicOrdering::Acquire);
-        (common.access_changes.load(AtomicOrdering::Relaxed) == changes).then_some(result)
+        Some(changes)
     }
 
-    /// The access check of [`Self::lockless`], and whether this scheduler can look up.
+    /// Whether the checks of [`Self::begin_lockless`] still held when the lookup was over.
+    #[inline(always)]
+    pub(crate) fn end_lockless(&self, changes: u32) -> bool {
+        std::sync::atomic::fence(AtomicOrdering::Acquire);
+        self.common().access_changes.load(AtomicOrdering::Relaxed) == changes
+    }
+
+    /// The access check of [`Self::begin_lockless`], and whether this scheduler can look up.
     #[inline(always)]
     fn permits_lockless(&self, pid: Term) -> bool {
         let common = self.common();
@@ -86,7 +90,7 @@ impl DbTable {
 
     /// `db_get` of a hash table without a lock; `None` sends the caller to the locked lookup.
     #[inline(always)]
-    pub(crate) fn lookup_lockless(&self, key: Term, ret: ProcessHeapHandle<'_>) -> Option<Term> {
+    pub(crate) fn lookup_lockless(&self, key: Term, ret: LookupHeap<'_>) -> Option<Term> {
         hash::db_get_hash_lockless(self, key, ret)
     }
 

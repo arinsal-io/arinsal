@@ -7,6 +7,7 @@ mod db_match_spec_errors;
 mod db_matchspec_port;
 mod ets;
 mod ets_bifs;
+mod ets_collect_first;
 mod ets_continuation_reuse;
 mod ets_direct;
 mod ets_error_info;

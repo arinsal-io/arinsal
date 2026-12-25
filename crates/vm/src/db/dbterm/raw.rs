@@ -9,16 +9,14 @@ use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_free};
 use crate::db::flxctr::FlxCtr;
 use crate::db::hash::HashNode;
 use crate::db::tree::TreeRoot;
-use crate::db::{DB_BAG, DB_DUPLICATE_BAG, HASH_DBTERM_OFFSET};
+use crate::db::{DB_BAG, DB_DUPLICATE_BAG, HASH_DBTERM_OFFSET, LookupHeap};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{erts_encode_ext_ets, erts_encode_ext_size_ets};
 use arinsal_term::raw::shared_words::{copy_shared_words, store_shared_word};
 use arinsal_term::raw::{
     Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
 };
-use arinsal_term::{
-    HeapAlloc, HeapFactory, HeapWithOffHeap, ProcessHeapHandle, copy_term, exact_eq, size_object,
-};
+use arinsal_term::{HeapAlloc, HeapFactory, HeapWithOffHeap, copy_term, exact_eq, size_object};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
@@ -269,7 +267,7 @@ pub(in crate::db) fn get_term_list(
     keypos: usize,
     key: Term,
     hash: u64,
-    dst: &mut ProcessHeapHandle<'_>,
+    dst: LookupHeap<'_>,
 ) -> Term {
     let next = first.prefix.next.as_deref();
     let mut end = next;
@@ -296,12 +294,19 @@ fn build_term_list(
     end: Option<&HashNode>,
     size: usize,
     keypos: usize,
-    dst: &mut ProcessHeapHandle<'_>,
+    mut dst: LookupHeap<'_>,
 ) -> Term {
+    let objects = std::iter::successors(Some(first), |node| node.prefix.next.as_deref())
+        .take_while(|node| !end.is_some_and(|end| std::ptr::eq(*node, end)))
+        .filter(|node| !node.prefix.pseudo_deleted())
+        .map(|node| &**node);
+    let Some(mut hp) = dst.halloc(size, objects) else {
+        return Term::NON_VALUE;
+    };
     let mut node = first;
     let mut next = next.map_or(std::ptr::null(), std::ptr::from_ref);
     let end = end.map_or(std::ptr::null(), std::ptr::from_ref);
-    let mut hp = dst.alloc_halloc(size);
+    let dst = &mut dst.heap;
     // SAFETY: HAlloc reserved exactly `size` words starting at hp.
     let hend = unsafe { hp.add(size) };
     let mut list = Term::NIL;
@@ -386,10 +391,37 @@ impl StoredTerm {
     ) -> Term {
         let size = self.alloc_words() + 2;
         let hp = dst.alloc_halloc(size);
-        let end = hp.wrapping_add(size);
+        self.copy_cons_to(keypos, offset, (hp, size), dst)
+    }
+
+    /// The singleton list of the row in the block of `size` words that was just allocated.
+    #[inline(always)]
+    fn copy_cons_to<H: HeapWithOffHeap>(
+        &self,
+        keypos: usize,
+        offset: usize,
+        (hp, size): (*mut u64, usize),
+        dst: &mut H,
+    ) -> Term {
         let (list, next) = self.copy_cons_at(keypos, offset, hp, dst, Term::NIL);
-        dst.hrelease(end, next);
+        dst.hrelease(hp.wrapping_add(size), next);
         list.unwrap_or(Term::NON_VALUE)
+    }
+
+    /// [`Self::copy_cons`] for a lookup, which may have no room.
+    // Port of erts/emulator/beam/erl_db_tree.c:1019 (db_get_tree_common), OTP-29.1.1.
+    #[inline(always)]
+    pub(in crate::db) fn look_up(
+        &self,
+        keypos: usize,
+        offset: usize,
+        mut dst: LookupHeap<'_>,
+    ) -> Term {
+        let size = self.alloc_words() + 2;
+        let Some(hp) = dst.halloc(size, std::iter::once(self)) else {
+            return Term::NON_VALUE;
+        };
+        self.copy_cons_to(keypos, offset, (hp, size), &mut dst.heap)
     }
 
     /// Copy the row and cons it onto `tail` in the caller's reserved heap block.

@@ -44,6 +44,8 @@ impl CP<'_> {
     /// `garbage_collect(p, live_hf_end, need, objv, nobj, fcalls, max_young_gen_usage)`:
     /// `objv` is the root array the caller holds (the register array `reg[..live]`, or
     /// `c_p->arg_reg` of a process that is not running), never read back from the process.
+    /// `incoming` words are about to be copied to the heap: they are a part of `need`, and the
+    /// heap is sized and limited as if they were on it already (docs/runtime/ets-collect-first.md).
     // Port of erts/emulator/beam/erl_gc.c:758-964 (garbage_collect), OTP-29.1.1.
     pub(crate) fn garbage_collect(
         &mut self,
@@ -52,6 +54,7 @@ impl CP<'_> {
         need: usize,
         fcalls: i32,
         max_young_gen_usage: usize,
+        incoming: usize,
     ) -> arinsal_term::GcStats {
         let delayed = |reductions| arinsal_term::GcStats {
             reductions,
@@ -70,7 +73,7 @@ impl CP<'_> {
             Process::young_gen_usage(self.heap_mut(), &mut ext_msg_usage)
         } else {
             max_young_gen_usage
-        };
+        } + incoming;
         // erl_gc.c:789-793: a potentially long collection goes to a dirty CPU scheduler.
         let dirty = crate::current_scheduler_type().is_dirty();
         if !dirty {
@@ -135,7 +138,7 @@ impl CP<'_> {
                 }
             }
         }
-        let (stats, end_tag) = match collected {
+        let (mut stats, end_tag) = match collected {
             Some(collected) => collected,
             None => {
                 // erl_gc.c:857-870 (do_major_collection).
@@ -156,6 +159,8 @@ impl CP<'_> {
                 (stats, arinsal_term::atoms::GC_MAJOR_END)
             }
         };
+        // They were counted as used before the collection, and are not on the heap yet.
+        stats.words_reclaimed -= incoming as u64;
         crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), false);
         if traced {
             self.trace_gc(end_tag, stats.words_reclaimed as usize);

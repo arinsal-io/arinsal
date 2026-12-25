@@ -1,6 +1,14 @@
 # Finding a key in a map
 
-A map of up to 32 keys is a sorted tuple of keys beside a tuple of values. A larger map is a tree: each node has up to 16 children, the next four bits of the key's hash choose one, and a bitmap in the node's header tells which of the 16 are there. The leaves are `[Key | Value]` cells. Arinsal uses the layout, the hash and the order of OTP 29.1.1 for both, and searches them in another way.
+A map of up to 32 keys is a sorted tuple of keys beside a tuple of values. A larger map is a tree: each node has up to 16 children, the next four bits of the key's hash choose one, and a bitmap in the node's header tells which of the 16 are there. The leaves are `[Key | Value]` cells. In Arinsal both have the layout, the hash and the order of OTP 29.1.1.
+
+A search through either asks many small questions: is this the key, is there a child, is it a leaf. A processor guesses the answers to go on working, and throws the work away when it guessed wrongly. Arinsal asks fewer questions whose answers cannot be guessed. It finds the same entries.
+
+## What stays the same
+
+Results, the order of keys in `maps:to_list/1`, iterators and printing, exceptions with their `error_info`, the words that a new map takes on the heap, reductions, and trace events.
+
+## Contents
 
 - [Small maps](#small-maps)
 - [Large maps](#large-maps)
@@ -11,12 +19,12 @@ A map of up to 32 keys is a sorted tuple of keys beside a tuple of values. A lar
 
 `maps:is_key/2`, `maps:find/2` and the map patterns of match specifications look for a key in a small map by comparing it with one after the other. A small integer, an atom or another term that fits in a word is compared as a word, every other term with a comparison function.
 
-In OTP 29.1.1 both kinds of comparison are one loop, with one compare instruction for all positions. Arinsal
+In OTP 29.1.1 one loop serves both kinds, with one compare instruction for all positions. In Arinsal
 
-- keeps the search for word-sized keys free of function calls. It then needs no saved registers, and the search for other keys and for keys in large maps are functions of their own;
-- compares four keys per turn, each with its own branch. The processor predicts a branch by its address and what came before. With a single branch it often guesses wrong where the loop ends; with four it learns at which position a key was found last time. There is also one bound check for four keys instead of four.
+- word-sized keys have a loop of their own, which needs no function calls and so no saved registers;
+- this loop compares four keys per turn, each with a branch of its own. The processor predicts a branch by its address and what came before. With a single branch it often guesses wrong where the loop ends; with four it learns at which position a key was found last time. There is also one bound check for four keys instead of four.
 
-The order of the comparisons, results, exceptions and reductions are those of OTP. Lookups that the JIT compiles inline do not use this loop.
+The keys are compared in the order of OTP. Lookups that the JIT compiles inline do not use this loop.
 
 Ryzen 7 9700X (Zen 5), one core, user-space cycles (instructions) per call, medians of five rotated runs of the plain release build, a map with eight keys.
 
