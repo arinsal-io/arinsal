@@ -12,13 +12,10 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
 
-mod message_heap;
-pub use message_heap::{MessageHeap, copy_message_literals, words_have_heap_reference};
-mod node_fragment;
-use node_fragment::visit_fragment_words;
-pub use node_fragment::{FragmentMut, NodeFragment};
-mod message_data;
-pub use message_data::MessageData;
+mod message_words;
+pub use message_words::{MessageWords, SignalNode};
+mod heap_block;
+pub use heap_block::{InlineHeapAlloc, InlineHeapOwners, MessageHeapBlock};
 mod msg_ptr;
 use msg_ptr::{erts_cleanup_message, used_frag_size};
 pub(crate) use msg_ptr::{
@@ -26,10 +23,13 @@ pub(crate) use msg_ptr::{
     erts_msg_next, saved_message_fragments,
 };
 pub use msg_ptr::{erts_heap_frag_size, erts_init_message, erts_msg_hfrag};
-mod heap_block;
-pub use heap_block::{InlineHeapAlloc, InlineHeapOwners, MessageHeapBlock};
-mod message_words;
-pub use message_words::{MessageWords, SignalNode};
+mod message_data;
+pub use message_data::MessageData;
+mod node_fragment;
+use node_fragment::visit_fragment_words;
+pub use node_fragment::{FragmentMut, NodeFragment};
+mod message_heap;
+pub use message_heap::{MessageHeap, copy_message_literals, words_have_heap_reference};
 pub(crate) mod heap_factory;
 #[allow(unsafe_code)]
 mod raw;

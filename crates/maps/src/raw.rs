@@ -6,25 +6,25 @@ use arinsal_term::{ExitMode, erts_exit};
 use arinsal_term::{HeapAlloc, Term};
 use std::mem::MaybeUninit;
 
-mod map_next;
-pub use map_next::erts_internal_map_next_3;
-pub(crate) use map_next::flatmap_next;
-mod flatmap_from_list;
-pub(crate) use flatmap_from_list::flatmap_from_validated_pairs;
-pub use flatmap_from_list::{ConsCursor, flatmap_from_validated_list};
-mod hashmap_merge;
-pub(crate) use hashmap_merge::{HamtCursor, HashmapMergeFrame, merge_collision_node, top_frame};
-mod map_get;
-pub(crate) use map_get::{flatmap_get_ptr, get_ptr, hashmap_get_ptr, read_get_ptr};
+mod hashmap_insert;
+pub(crate) use hashmap_insert::hashmap_insert;
+mod jit_map_elements;
+pub use jit_map_elements::beam_jit_get_map_elements;
+mod hashmap_delete;
+pub(crate) use hashmap_delete::hashmap_delete;
 mod flatmap_put;
 pub(crate) use flatmap_put::{flatmap_put, flatmap_put_absent};
 pub use flatmap_put::{update, update_with_freshness};
-mod hashmap_delete;
-pub(crate) use hashmap_delete::hashmap_delete;
-mod jit_map_elements;
-pub use jit_map_elements::beam_jit_get_map_elements;
-mod hashmap_insert;
-pub(crate) use hashmap_insert::hashmap_insert;
+mod map_get;
+pub(crate) use map_get::{flatmap_get_ptr, get_ptr, hashmap_get_ptr, read_get_ptr};
+mod hashmap_merge;
+pub(crate) use hashmap_merge::{HamtCursor, HashmapMergeFrame, merge_collision_node, top_frame};
+mod flatmap_from_list;
+pub(crate) use flatmap_from_list::flatmap_from_validated_pairs;
+pub use flatmap_from_list::{ConsCursor, flatmap_from_validated_list};
+mod map_next;
+pub use map_next::erts_internal_map_next_3;
+pub(crate) use map_next::flatmap_next;
 
 /// Reserve uninitialized words for a flatmap.
 // Port of erts/emulator/beam/erl_map.c (hashmap_from_validated_list, hashmap_delete), OTP-29.1.1.

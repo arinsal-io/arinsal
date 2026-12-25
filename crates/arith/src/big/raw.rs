@@ -12,29 +12,29 @@ use arinsal_term::raw::with_bignum_digits;
 use arinsal_term::{HeapAlloc, ProcessHeap, Term};
 use std::cmp::Ordering;
 
+mod add_sub;
+pub(crate) use add_sub::{mixed_plus, unary_minus};
+pub(super) use add_sub::{plus_minus, plus_small};
+mod mul;
+pub(crate) use mul::mixed_times;
+pub(super) use mul::mul_add;
+use mul::{maybe_shrink, unsigned_small};
+mod bitwise;
+pub(crate) use bitwise::lshift;
+pub(super) use bitwise::{BitOp, bitwise, bnot};
+mod div;
+pub(super) use div::div_rem;
+mod convert;
+pub(super) use convert::{
+    byte_count, compare, copy_sign, from_bytes, from_digits, from_double, from_i64, from_u64,
+    to_bytes, to_double, to_i64, to_i128, ucompare,
+};
 mod to_text;
 pub use to_text::{TmpBuf, sint_to_buf};
 pub(crate) use to_text::{
     big_integer_estimate, buf_to_intlist, erts_big_to_binary_bytes, erts_big_to_list,
     erts_big_to_string,
 };
-mod convert;
-pub(super) use convert::{
-    byte_count, compare, copy_sign, from_bytes, from_digits, from_double, from_i64, from_u64,
-    to_bytes, to_double, to_i64, to_i128, ucompare,
-};
-mod div;
-pub(super) use div::div_rem;
-mod bitwise;
-pub(crate) use bitwise::lshift;
-pub(super) use bitwise::{BitOp, bitwise, bnot};
-mod mul;
-pub(crate) use mul::mixed_times;
-pub(super) use mul::mul_add;
-use mul::{maybe_shrink, unsigned_small};
-mod add_sub;
-pub(crate) use add_sub::{mixed_plus, unary_minus};
-pub(super) use add_sub::{plus_minus, plus_small};
 
 pub(crate) const BIG_ARITY_MAX: usize = 65_535;
 const FLOAT: u64 = 0x18;

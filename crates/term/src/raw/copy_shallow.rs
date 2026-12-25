@@ -3,8 +3,9 @@
 //! Port of erts/emulator/beam/copy.c (`copy_shallow_x`), OTP-29.1.1.
 
 use super::copy;
+use super::external::external_thing_node;
 use super::off_heap::OffHeapHeader;
-use super::{external_thing_node, load_at, store_at};
+use super::{load_at, store_at};
 use crate::{ARITY, BIN_REF, SUB_BITS, Term};
 
 /// Copy one self-contained table block word by word, offsetting its pointers and linking its
