@@ -8,7 +8,8 @@
 %%   storm(Options, Seed)               readers beside writers of the same tables, `ok`
 %%   main([Minutes, Seed])              storms over all tables until the time is over
 -module(ets_collect_first).
--export([model/2, storm/2, storm/3, main/1, deleted/1, renamed/1, limits/0, deep/1, dirty/1,
+-export([model/2, storm/2, storm/3, main/1, deleted/1, renamed/1, closed/1,
+         inherited/1, limits/0, deep/1, dirty/1,
          collections/0, traced/0, tracer/0]).
 
 keys() -> 24.
@@ -183,50 +184,72 @@ whole(K, R) ->
 %% ---- the table goes away during the collection ----------------------------------------------
 
 %% The live heap makes the collection long, so that the other process gets its turn in it.
-%% An error names the table and the key.
+%% An error names the table and the key, and tells why.
 deleted(Kind) ->
-    away(fun(T) -> ets:delete(T) end, Kind, lists:seq(1, 150)).
+    away(fun new/1, fun(T) -> ets:delete(T) end, id, Kind).
 
 renamed(Kind) ->
-    away(fun(T) -> ets:rename(T, other), ets:delete(other) end, Kind, lists:seq(1, 150)).
+    away(fun new/1, fun(T) -> ets:rename(T, other), ets:delete(other) end, id, Kind).
 
-away(Remove, Kind, Rounds) ->
+%% The owner takes the right to read the table from the others.
+closed(Kind) ->
+    away(fun new/1, fun(T) -> ets:setopts(T, {protection, private}) end, access, Kind).
+
+%% The owner dies and the heir gets the table, which can be read all the time until that deletes it.
+inherited(Kind) ->
+    Self = self(),
+    away(fun(K) ->
+             spawn(fun() -> Self ! {table, new([{heir, Self, self()} | K])}, receive die -> ok end end),
+             receive {table, T} -> T end
+         end,
+         fun(T) ->
+             ets:info(T, owner) ! die,
+             receive {'ETS-TRANSFER', T, _, _} -> busy(3000), ets:delete(T) end
+         end, id, Kind).
+
+new(Kind) ->
+    T = ets:new(first, [public | Kind]),
+    ets:insert(T, [row(K, 40) || K <- lists:seq(1, keys())]),
+    T.
+
+away(New, Remove, Cause, Kind) ->
     setup(),
     Live = [{I, I} || I <- lists:seq(1, 4000)],
     Self = self(),
-    Reader = monitored([{fullsweep_after, 0}], fun() -> away_reader(Live, Self) end),
+    Reader = monitored([{fullsweep_after, 0}], fun() -> away_reader(Live, Cause, Self) end),
     lists:foreach(fun(N) ->
-        T = ets:new(first, [public | Kind]),
-        ets:insert(T, [row(K, V) || K <- lists:seq(1, keys()), V <- [40]]),
+        T = New(Kind),
         Reader ! {table, T},
         receive {Reader, reading} -> ok end,
         erlang:yield(),
         busy(N * 40),
         Remove(T),
-        receive {Reader, gone} -> ok; {'DOWN', _, _, Reader, Why} -> exit(Why) end
-    end, Rounds),
+        receive {Reader, gone} -> ok; {'DOWN', _, _, Reader, Why} -> exit(Why) end,
+        Cause =:= id orelse ets:delete(T)
+    end, lists:seq(1, 150)),
     Reader ! stop,
     ended(Reader).
 
 busy(0) -> ok;
 busy(N) -> busy(N - 1).
 
-away_reader(Live, Parent) ->
+away_reader(Live, Cause, Parent) ->
     receive
         stop -> 4000 = length(Live), exit(done);
-        {table, T} -> Parent ! {self(), reading}, until_gone(T, 1), Parent ! {self(), gone},
-                      away_reader(Live, Parent)
+        {table, T} -> Parent ! {self(), reading}, until_gone(T, Cause, 1), Parent ! {self(), gone},
+                      away_reader(Live, Cause, Parent)
     end.
 
-until_gone(T, N) ->
+until_gone(T, Cause, N) ->
     K = N rem keys() + 1,
     try ets:lookup(T, key(K)) of
-        [R] -> true = whole(K, R), until_gone(T, N + 1)
+        [R] -> true = whole(K, R), until_gone(T, Cause, N + 1)
     catch
         error:badarg:Stack ->
             [{ets, lookup, Args, Info} | _] = Stack,
             true = Args =:= [T, key(K)],
-            #{cause := id} = proplists:get_value(error_info, Info)
+            #{cause := Cause} = proplists:get_value(error_info, Info),
+            true = Cause =:= access orelse ets:info(T, owner) =:= undefined
     end.
 
 %% ---- limits of the heap -------------------------------------------------------------------

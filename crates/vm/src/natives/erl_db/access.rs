@@ -62,11 +62,11 @@ fn ets_lookup_without_value(c_p: *mut ProcessHeader, reg: *mut Term, no_room: &u
 /// The lookup after the collection of [`make_room`].
 fn ets_lookup_collected(c_p: *mut ProcessHeader, reg: *mut Term) -> Term {
     let ret = ets_lookup(c_p, reg, None);
-    let p = &mut crate::CP::bif_p(c_p);
-    if !p.heap().abi.mbuf.is_empty() {
-        // The rows have grown. The collection freed the fragment that the caller of the BIF took
-        // for `live_hf_end`, and all that is on `mbuf` now is of this BIF.
-        p.heap_mut().save_live_frags_mark(0);
+    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
+        // The caller of the BIF collects again: the rows have grown. The first collection freed
+        // the fragment that the caller took for `live_hf_end`, and all that is on `mbuf` now is of
+        // this BIF. Without a collection there is no mark, which the next one would find.
+        crate::CP::bif_p(c_p).heap_mut().save_live_frags_mark(0);
     }
     ret
 }

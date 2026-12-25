@@ -35,8 +35,9 @@ CASE_START = re.compile(r"^ARINSAL_CASE_START (\S+) (\d+)$")
 CASE_END = re.compile(r"^ARINSAL_CASE_END (\S+)$")
 
 # A port closes only when its output is written. Two ends of one connection in one node, both with
-# full queues and nobody left to read (gen_tcp_misc:bidirectional_traffic), never get there, in
-# erl neither, and the node would wait for them for ever.
+# full queues and nobody left to read (gen_tcp_misc:bidirectional_traffic), never get there, not in
+# erl either, and halt/0 waits for them without a limit. After this one, in milliseconds, the node
+# exits with 255; the results are read from the logs, which are complete by then.
 HALT = "halt(0, [{flush_timeout, 20000}])."
 
 

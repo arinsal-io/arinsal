@@ -5,6 +5,8 @@ use super::{bif_args, ets_lookup, ets_lookup_2, ets_lookup_collected, make_room}
 use crate::erl_gc::erts_gc_after_bif_call_lhf;
 use crate::natives::erl_db::{ets_delete_1, ets_insert_2, ets_new_2};
 use crate::nif_test_support::{new_test_process, run_on_normal_scheduler};
+use crate::raw::gc_ffi::gc_after_bif_desired;
+use arinsal_term::raw::INVALID_HFRAG_PTR;
 use arinsal_term::{ErtsCodePtr, Term, TermBuilder, VecHeap, atoms, exact_eq};
 
 /// `{Key, lists:seq(1, length)}`.
@@ -127,6 +129,26 @@ fn a_row_that_grew_during_the_collection_goes_to_a_fragment() {
         let ret = reader.epilogue(ret);
         assert!(reader.p.heap.abi.mbuf.is_empty());
         reader.assert_found(ret, 3000);
+    });
+}
+
+/// The reserved words between heap and stack are not for the row, but they count when the caller of
+/// the BIF decides about the collection. When it makes none, the next one, whoever asks for it,
+/// must not take every fragment there is by then for a live one.
+#[test]
+fn a_fragment_that_is_not_collected_after_the_lookup_is_not_marked_live() {
+    run_on_normal_scheduler(|| {
+        let mut reader = Reader::new();
+        assert!(reader.make_room());
+        let left = reader.p.heap.heap_words_left();
+        // The first length whose row, 8 + 2 * length words, does not fit.
+        let length = (left - 8) / 2 + 1;
+        reader.insert(length as i64);
+        let ret = ets_lookup_collected(reader.p.native_header(), reader.reg.as_mut_ptr());
+        assert!(!reader.p.heap.abi.mbuf.is_empty());
+        assert!(!gc_after_bif_desired(reader.p.native_header()));
+        assert_eq!(reader.p.heap.abi.live_hf_end, INVALID_HFRAG_PTR);
+        reader.assert_found(ret, length as i64);
     });
 }
 

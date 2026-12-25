@@ -16,9 +16,10 @@ rows are then copied once, to a heap that has room for them.
 2. If not, nothing is copied. The lookup leaves the table: it holds no lock, and what it found is not
    used any more. The process collects its garbage. The table and the key are roots of the collection and are
    read again from where it moved them.
-3. The lookup is made again from the start. It returns what it finds then. If another process has deleted or renamed
-   the table or changed the row meanwhile, the result is that of a call made a moment later. If the
-   row has grown and does not fit again, it goes to a fragment as in OTP; there is no third lookup.
+3. The lookup is made again from the start. It returns what it finds then. If another process has changed
+   the row meanwhile, the result is that of a call made a moment later. It is `badarg` if the table was deleted
+   or made private, or if the call named it and it was renamed. If the row has grown and does not fit again, it goes to a
+   fragment as in OTP; there is no third lookup.
 
 The new heap is sized as if the rows were on it already. Asking only for free room of that size makes the heap
 smaller than in OTP after the same collection, and large rows were then slower than before.
@@ -70,4 +71,4 @@ A read that finds room costs the same as before: 245 instructions instead of 247
 The process that reads rows of 45 words has 2208 words of heap instead of 3196, with 211 words 3573 instead of 4184.
 
 The tests are in `crates/vm/tests/ets/ets_collect_first.rs`. They compare random reads on tiny heaps with OTP,
-also beside writers and with tables that are deleted or renamed meanwhile.
+also beside writers and with tables that are deleted, renamed, made private or inherited meanwhile.

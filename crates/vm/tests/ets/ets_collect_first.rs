@@ -57,6 +57,22 @@ fn a_table_is_renamed_during_the_collection() {
 }
 
 #[test]
+fn a_table_becomes_private_during_the_collection() {
+    compare(
+        "closed",
+        &[vec![options(&["set"])], vec![options(&["ordered_set"])]],
+    );
+}
+
+#[test]
+fn a_table_changes_its_owner_during_the_collection() {
+    compare(
+        "inherited",
+        &[vec![options(&["set"])], vec![options(&["ordered_set"])]],
+    );
+}
+
+#[test]
 fn the_limits_of_the_heap_match_erl() {
     compare("limits", &[vec![]]);
 }

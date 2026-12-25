@@ -6,7 +6,7 @@ A search through either asks many small questions: is this the key, is there a c
 
 ## What stays the same
 
-Results, the order of keys in `maps:to_list/1`, iterators and printing, exceptions with their `error_info`, the words that a new map takes on the heap, reductions, and trace events.
+Results, the hash and the shape of the tree, the order of keys in `maps:to_list/1`, iterators and printing, exceptions with their `error_info`, the words that a new map takes on the heap, reductions, and trace events.
 
 ## Contents
 
@@ -14,6 +14,7 @@ Results, the order of keys in `maps:to_list/1`, iterators and printing, exceptio
 - [Large maps](#large-maps)
 - [Adding and replacing a key in a large map](#adding-and-replacing-a-key-in-a-large-map)
 - [`is_map_key/2`](#is_map_key2)
+- [Tests](#tests)
 
 ## Small maps
 
@@ -127,9 +128,7 @@ In a map of eight keys a lookup takes 14.4 cycles (66 instructions) instead of 3
 
 Each use in a module's code takes 44 bytes more on average. The modules `maps`, `sets` and `lists` keep their size, and `erl_lint` grows by 0.2 %.
 
-## What stays the same
-
-Results, exceptions and their error information, reductions, trace events, the hash, the shape of the tree, the order in which a map lists its keys, and the heap words that an update takes.
+## Tests
 
 The tests compare maps of 33 to 530,000 keys with OTP: small integers, atoms, binaries and other terms, keys that are there and keys that are not, chains of random updates, roots without children for the lowest digits, integers chosen so that up to 15 digits of their hashes are equal, and binaries and tuples chosen so that all 64 bits are.
 
