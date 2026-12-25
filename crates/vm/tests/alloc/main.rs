@@ -12,6 +12,8 @@ mod ethr;
 mod ethread_raw;
 mod hash;
 mod instances;
+#[path = "../common/interrupt.rs"]
+mod interrupt;
 mod layer_bench;
 mod magic_ref;
 mod mmap;

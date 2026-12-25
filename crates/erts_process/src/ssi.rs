@@ -486,6 +486,9 @@ pub fn erts_sched_poke(ssi: &ErtsSchedulerSleepInfo) {
 /// `thr_prgr_prep_wait`.
 pub(crate) fn thr_prgr_prep_wait(ssi: &ErtsSchedulerSleepInfo) {
     ssi.flags.fetch_or(ERTS_SSI_FLG_SLEEPING, Ordering::Acquire);
+    // `block_thread` reads LFLG_BLOCK next: either it sees the block ended or the unblocker
+    // sees this flag and wakes the thread.
+    arinsal_thr_progress::mb_after_write();
 }
 
 /// `thr_prgr_wait`.

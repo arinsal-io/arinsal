@@ -529,7 +529,8 @@ impl ErtsPTab {
                         .compare_exchange(
                             self.r.o.invalid_data,
                             data,
-                            Ordering::Relaxed,
+                            // Whoever takes the identifier fills the slot emptied above.
+                            Ordering::Release,
                             Ordering::Relaxed,
                         )
                         .is_ok()

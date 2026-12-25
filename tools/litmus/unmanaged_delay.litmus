@@ -1,0 +1,20 @@
+AArch64 unmanaged_delay
+(* expect: Never
+A thread thread progress does not wait for counts itself (erts_thr_progress_unmanaged_delay__,
+and the same step in ddq_enqueue and erts_sspa_remote_free) and then looks at a slot, beside a
+thread that empties the slot and, behind a full barrier, looks at the count to see whether it may
+free what was in it. x10 = refc, x11 = the index of the count in use, x12 = slot.
+Forbidden: the lookup finds the old element and the count is still seen as 0. *)
+{
+0:X10=refc; 0:X11=ix; 0:X12=slot;
+1:X10=refc; 1:X12=slot;
+int64_t refc=0; int ix=0; int64_t slot=1;
+}
+ P0                | P1             ;
+ MOV X1,#1         | STLR XZR,[X12] ;
+ LDADDA X1,X2,[X10]| DMB SY         ;
+ DMB ISH           | LDR X5,[X10]   ;
+ LDAR W3,[X11]     |                ;
+ LDAR X4,[X12]     |                ;
+exists
+(0:X4=1 /\ 1:X5=0)

@@ -1,0 +1,19 @@
+AArch64 block_wait
+(* expect: Never
+A thread that thread progress blocks (block_managed_thread: the wait callback raises SLEEPING, then
+the leader flags are read) beside the thread that ends the block (it clears LFLG_BLOCK and, behind a
+full barrier, wakes those whose SLEEPING it sees). x10 = ssi flags, x11 = leader flags (1 = BLOCK).
+Forbidden: the first goes to sleep on a block that ended and nobody wakes it. *)
+{
+0:X10=flags; 0:X11=lflgs;
+1:X10=flags; 1:X11=lflgs;
+int flags=0; int lflgs=1;
+}
+ P0                | P1               ;
+ MOV W1,#1         | MOV W1,#1        ;
+ LDSETA W1,W2,[X10]| LDCLRL W1,W2,[X11];
+ DMB ISH           | DMB ISH          ;
+ LDR W3,[X11]      | DMB ISH          ;
+                   | LDR W5,[X10]     ;
+exists
+(0:X3=1 /\ 1:X5=0)

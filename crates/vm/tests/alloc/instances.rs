@@ -21,6 +21,7 @@ use std::thread;
 use std::time::Duration;
 
 mod block_cache;
+mod random;
 
 /// Normal schedulers of the test runtime (`+S 3`): scheduler `n` owns instance `n`.
 const SCHEDULERS: usize = 3;
@@ -59,20 +60,19 @@ fn four_instances() -> Arc<ThreadSpecificAllocators> {
     ))
 }
 
-/// Run `f` where instance `instance` is used: on its owning scheduler, or on scheduler 1 (a
-/// managed thread that takes `allctr->mutex`) for a thread-safe instance.
+/// Run `f` where instance `instance` is used: on its owning scheduler, or for a thread-safe
+/// instance on this thread, which is no scheduler as none of its users is: its carriers are
+/// counted with the segments of these threads (`ERTS_MSEG_ALLCTR_SS`).
 fn on_owner<A: Allocators, R: Send + 'static>(
     allocators: &A,
     instance: usize,
     f: impl FnOnce(&ThreadSpecificAllocators) -> R + Send + 'static,
 ) -> R {
-    let owner = if allocators.thread_safe(instance) {
-        1
-    } else {
-        instance
-    };
+    if allocators.thread_safe(instance) {
+        return f(allocators);
+    }
     let allocators = allocators.clone();
-    run_on_scheduler(owner, move || f(&allocators))
+    run_on_scheduler(instance, move || f(&allocators))
 }
 
 /// Test allocators (`Arc`) or a started allocator of the runtime (`&'static`).

@@ -5,6 +5,7 @@ use arinsal_vm as _;
 
 mod atom_hash_differential;
 mod atom_intern_all;
+mod atom_random;
 mod binref_chain;
 mod bytes_to_list;
 mod compare_differential;
@@ -12,9 +13,12 @@ mod eq_shapes_perf;
 mod gc;
 mod hamt;
 mod heap_factory;
+#[path = "../common/interrupt.rs"]
+mod interrupt;
 mod literal_copy;
 mod magic_bin_safe_api;
 mod pid_order_local_external;
+mod ptab_random;
 mod record_canonical;
 mod shared_copy;
 mod term_core;

@@ -1,0 +1,16 @@
+AArch64 unmanaged_delay-acquire_only
+(* expect: Sometimes
+The count is raised with acquire order alone, as OTP 29.1.1 does where it trusts the compiler:
+the lookup may be done before the count is seen. *)
+{
+0:X10=refc; 0:X11=ix; 0:X12=slot;
+1:X10=refc; 1:X12=slot;
+int64_t refc=0; int ix=0; int64_t slot=1;
+}
+ P0                | P1             ;
+ MOV X1,#1         | STLR XZR,[X12] ;
+ LDADDA X1,X2,[X10]| DMB SY         ;
+ LDAR W3,[X11]     | LDR X5,[X10]   ;
+ LDAR X4,[X12]     |                ;
+exists
+(0:X4=1 /\ 1:X5=0)

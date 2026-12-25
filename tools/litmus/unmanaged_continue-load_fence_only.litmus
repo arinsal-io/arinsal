@@ -1,0 +1,20 @@
+AArch64 unmanaged_continue-load_fence_only
+(* expect: Sometimes
+The last unmanaged thread leaves its delay (unmanaged_continue: the count goes to 0, then the leader
+flags are read) beside the leader that resigns waiting for it (leader_update: the flags are set and,
+behind a full barrier, the count is read again). x10 = refc, x11 = leader flags (1 = no leader,
+waiting). With the load barrier alone, as it was, reached: the first sees no resigned leader and the second still counts it, so neither
+wakes a thread for the requests that wait. *)
+{
+0:X10=refc; 0:X11=lflgs;
+1:X10=refc; 1:X11=lflgs;
+int64_t refc=1; int lflgs=0;
+}
+ P0                | P1               ;
+ MOV X1,#-1        | MOV W1,#1        ;
+ LDADDL X1,X2,[X10]| LDSETL W1,W2,[X11];
+ DMB ISHLD         | DMB ISH          ;
+                   | LDR X5,[X10]     ;
+ LDR W3,[X11]      |                  ;
+exists
+(0:X3=0 /\ 1:X5=1)

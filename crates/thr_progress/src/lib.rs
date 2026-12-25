@@ -97,8 +97,11 @@ const MB_WRITE_ORDER: Ordering = Ordering::Release;
 #[cfg(not(target_arch = "aarch64"))]
 const MB_WRITE_ORDER: Ordering = Ordering::SeqCst;
 
-#[inline]
-fn mb_after_write() {
+/// The barrier of an ethread `_mb` operation, or of an `_acqb` one its caller follows with loads
+/// that must see what other threads wrote before they saw this write: on AArch64 an acquire
+/// read-modify-write leaves its own write free to become visible after them.
+#[inline(always)]
+pub fn mb_after_write() {
     #[cfg(target_arch = "aarch64")]
     fence(Ordering::SeqCst);
 }
@@ -912,15 +915,27 @@ fn update_non_leader(tpd: &ErtsThrPrgrData) -> bool {
     res
 }
 
+/// Whether the unmanaged threads the last leader waited for (`LFLG_WAITING_UM`) have left since.
+///
+/// Beyond erts, whose `erts_thr_progress_prepare_wait` takes the flag for a promise that the last
+/// of them wakes a thread. It does, and so does the leader that resigns just after it left, but
+/// `erts_sched_poke` wakes only a thread that has announced its sleep: one still on its way here
+/// has to look itself, or a requested value is never reached while all threads sleep.
+#[cold]
+fn unmanaged_are_gone() -> bool {
+    // The resigning leader stored the index before it set the flag; -1 if a new one took over.
+    let waiting = intrnl().misc().umrefc_waiting.load(Ordering::Relaxed);
+    usize::try_from(waiting).is_ok_and(|ix| intrnl().umrefc(ix).load(Ordering::Relaxed) == 0)
+}
+
 // Port of erl_thr_progress.c:884 (erts_thr_progress_prepare_wait), OTP-29.1.1.
 fn prepare_wait(tpd: &ErtsThrPrgrData) {
     block_count_dec();
     tpd.confirmed.set(VAL_WAITING);
     set_mb(&intrnl().confirmations()[tpd.id.get()].0, VAL_WAITING);
-    let lflgs = intrnl().misc().lflgs.load(Ordering::Relaxed);
-    if lflgs & (LFLG_NO_LEADER | LFLG_WAITING_UM | LFLG_ACTIVE_MASK) == LFLG_NO_LEADER
-        && got_sched_wakeups()
-    {
+    let lflgs = intrnl().misc().lflgs.load(Ordering::Acquire);
+    let alone = lflgs & (LFLG_NO_LEADER | LFLG_ACTIVE_MASK) == LFLG_NO_LEADER;
+    if alone && (lflgs & LFLG_WAITING_UM == 0 || unmanaged_are_gone()) && got_sched_wakeups() {
         // Someone needs to make progress.
         wakeup_managed(if tpd.deep_sleeper.get() {
             1
@@ -1348,6 +1363,8 @@ pub fn erts_thr_progress_unmanaged_delay__() -> DelayHandle {
     let mut umrefc_ix = misc.umrefc_current.load(Ordering::Acquire) as usize;
     loop {
         intrnl().umrefc(umrefc_ix).fetch_add(1, Ordering::Acquire);
+        // The leader sees this count, or the lookups after it see what was unlinked before.
+        mb_after_write();
         let tmp_ix = misc.umrefc_current.load(Ordering::Acquire) as usize;
         if tmp_ix == umrefc_ix {
             break;
@@ -1389,6 +1406,8 @@ fn unmanaged_continue(umrefc_ix: usize) {
     let refc = intrnl().umrefc(umrefc_ix).fetch_sub(1, Ordering::Release) - 1;
     if refc == 0 {
         fence(Ordering::Acquire);
+        // This thread sees that the leader resigned, or the leader that the count is 0.
+        mb_after_write();
         let lflgs = intrnl().misc().lflgs.load(Ordering::Relaxed);
         if lflgs & (LFLG_NO_LEADER | LFLG_WAITING_UM | LFLG_ACTIVE_MASK)
             == (LFLG_NO_LEADER | LFLG_WAITING_UM)
@@ -2038,6 +2057,50 @@ mod tests {
                 unregister_managed_thread();
             });
             wait_held.recv().unwrap();
+            delay.continue_();
+            continued.send(()).unwrap();
+        });
+    }
+
+    /// The last unmanaged thread leaves, and wakes the thread the leader was, before that one
+    /// has announced its sleep: the wakeup is spent, so the thread looks again before it sleeps.
+    #[test]
+    fn a_wakeup_request_outlives_an_unmanaged_delay_that_ends_before_the_sleep() {
+        init_for_test(1, 2, 0);
+        static POKED: AtomicBool = AtomicBool::new(false);
+        let (resigned, wait_resigned) = std::sync::mpsc::channel();
+        let (continued, wait_continued) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let other = raw::test_registrations::register_flag(&POKED, 0);
+                erts_thr_progress_active(other, false);
+                erts_thr_progress_prepare_wait(other);
+                // Asleep for good: only the other thread's wakeups count here.
+            });
+            scope.spawn(move || {
+                let managed = raw::test_registrations::register_flag(&POKED, 1);
+                waiting.join().unwrap();
+                request_wakeup_managed(managed, erts_thr_progress_later(managed));
+                resigned.send(()).unwrap();
+                wait_continued.recv().unwrap();
+                // Resigns at once, waiting for the unmanaged thread.
+                erts_thr_progress_active(managed, false);
+                resigned.send(()).unwrap();
+                wait_continued.recv().unwrap();
+                assert!(
+                    POKED.swap(false, Ordering::SeqCst),
+                    "the last one out wakes a thread"
+                );
+                erts_thr_progress_prepare_wait(managed);
+                assert!(
+                    POKED.load(Ordering::SeqCst),
+                    "asleep with a request nobody else will serve"
+                );
+            });
+            wait_resigned.recv().unwrap();
+            let delay = erts_thr_progress_unmanaged_delay();
+            continued.send(()).unwrap();
+            wait_resigned.recv().unwrap();
             delay.continue_();
             continued.send(()).unwrap();
         });

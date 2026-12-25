@@ -3,7 +3,9 @@
 //! Port of `erl_sched_spec_pre_alloc.c` and `erl_sched_spec_pre_alloc.h`, OTP-29.1.1.
 
 use crate::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned};
-use arinsal_thr_progress::{current_value, has_reached_value, is_managed_thread, later_value};
+use arinsal_thr_progress::{
+    current_value, has_reached_value, is_managed_thread, later_value, mb_after_write,
+};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -240,6 +242,8 @@ impl SspaPool {
         let mut ix = tail.um_refc_ix.load(Ordering::Acquire) as usize;
         loop {
             tail.um_refc[ix].fetch_add(1, Ordering::Acquire);
+            // The owner sees this count, or the walk below starts behind its `unref_end`.
+            mb_after_write();
             let current = tail.um_refc_ix.load(Ordering::Acquire) as usize;
             if current == ix {
                 break;

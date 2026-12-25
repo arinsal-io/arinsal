@@ -31,6 +31,7 @@ mod list_move_differential;
 mod literal_gc;
 mod map_single_update_gc_differential;
 mod memory_accounting;
+mod memory_soak;
 mod prepare_loading_gc_differential;
 mod resume_gc_timing_differential;
 mod schedule_in_dirty_gc;

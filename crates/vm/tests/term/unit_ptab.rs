@@ -24,7 +24,7 @@ fn table_block_bytes(create: impl FnOnce() -> ErtsPTab) -> (ErtsPTab, usize) {
     (table, ll_alloc_blocks_size() - before)
 }
 
-fn table(size: u32, legacy: bool) -> ErtsPTab {
+pub(crate) fn table(size: u32, legacy: bool) -> ErtsPTab {
     ErtsPTab::erts_ptab_init_table(ErtsAlcType::PROC_TABLE, &INVALID, size, legacy)
 }
 
@@ -230,12 +230,12 @@ fn ring_words_follow_erts_over_several_laps() {
     }
 }
 
-fn delete(table: &ErtsPTab, data: u64) {
+pub(crate) fn delete(table: &ErtsPTab, data: u64) {
     table.erts_ptab_delete_element(Term::pid_from_pixdata(table.r.o.data2pixdata(data)));
 }
 
 /// A whole release pass.
-fn release(table: &ErtsPTab) {
+pub(crate) fn release(table: &ErtsPTab) {
     let mut next = Some(0);
     while let Some(first) = next {
         next = table.release_unused(first);

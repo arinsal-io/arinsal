@@ -371,7 +371,7 @@ impl ErtsPTab {
                     .r
                     .o
                     .free_id_word(ix)
-                    .swap(self.r.o.invalid_data, Ordering::Relaxed);
+                    .swap(self.r.o.invalid_data, Ordering::Acquire);
                 if data != self.r.o.invalid_data {
                     break data;
                 }

@@ -664,6 +664,25 @@ pub(super) mod test_registrations {
         }
     }
 
+    /// Registers scheduler `id` with wakeups that only set `woke`.
+    pub(crate) fn register_flag(woke: &'static AtomicBool, id: usize) -> &'static ErtsThrPrgrData {
+        unsafe fn wakeup(arg: *mut c_void) {
+            // SAFETY: The argument is the permanent test flag.
+            unsafe { &*arg.cast::<AtomicBool>() }.store(true, Ordering::SeqCst);
+        }
+        let callbacks = ErtsThrPrgrCallbacks {
+            arg: ptr::from_ref(woke).cast_mut().cast(),
+            wakeup: Some(wakeup),
+            prepare_wait: Some(|_| {}),
+            wait: Some(|_| {}),
+            finalize_wait: Some(|_| {}),
+        };
+        // SAFETY: Tests give every thread its own slot, and the flag outlives the domain.
+        unsafe {
+            erts_thr_progress_register_managed_thread(test_esdp(Some(id)), callbacks, false, false)
+        }
+    }
+
     pub(crate) fn register_probe(
         probe: &'static Probe,
         id: Option<usize>,

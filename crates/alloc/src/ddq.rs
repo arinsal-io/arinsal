@@ -14,6 +14,7 @@
 use crate::typed::ErtsAlcType;
 use arinsal_thr_progress::{
     current_value, erts_thr_progress_cmp, has_reached_value, is_managed_thread, later_value,
+    mb_after_write,
 };
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
@@ -157,6 +158,8 @@ impl ErtsDDTail {
             um_refc_ix = self.um_refc_ix.load(Ordering::Acquire) as usize;
             loop {
                 self.um_refc[um_refc_ix].fetch_add(1, Ordering::Acquire);
+                // The owner sees this count, or the walk below starts behind its `unref_end`.
+                mb_after_write();
                 let current = self.um_refc_ix.load(Ordering::Acquire) as usize;
                 if current == um_refc_ix {
                     break;
