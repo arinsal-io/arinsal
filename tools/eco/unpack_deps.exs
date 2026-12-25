@@ -3,7 +3,8 @@
 [packages] = System.argv()
 {lock, _} = Code.eval_file("mix.lock")
 
-for {app, entry} when elem(entry, 0) == :hex <- lock do
+# An old entry without the checksum of the archive is not fetched (documentation tools have such).
+for {app, entry} when elem(entry, 0) == :hex and tuple_size(entry) == 8 <- lock do
   [:hex, name, version, inner, managers, _deps, repo, outer] = Tuple.to_list(entry)
   {:ok, files} = :erl_tar.extract(~c"#{packages}/#{name}-#{version}.tar", [:memory])
   contents = :proplists.get_value(~c"contents.tar.gz", files)

@@ -945,7 +945,15 @@ pub(super) fn suspend_scheduler(esdp: &ErtsSchedulerData, rq: &mut run_queue::Rq
     // Port of erts/emulator/beam/erl_process.c:7849-7864 (suspend_scheduler), OTP-29.1.1.
     if let Some(kind) = esdp.dirty_kind() {
         dirty_active(kind, -1);
+        // Unlike erts: the wake-up of a new entry may have gone to this scheduler, which takes
+        // none any more, and it is the only one the entry has. It goes on to the next sleeper;
+        // one that is being suspended too passes it on in turn. An entry added from here on
+        // finds this scheduler out of the list of sleepers.
+        let entries_left = rq.run_queue().has_runnable_work();
         rq.unlock();
+        if entries_left {
+            esdp.runq().wake_dirty_scheduler();
+        }
         esdp.sched_wall_time_change(false);
     } else {
         if no != 1 {

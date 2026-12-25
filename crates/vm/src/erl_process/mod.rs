@@ -1002,6 +1002,40 @@ mod dirty_state_tests {
 mod proxy_requeue_tests {
     use super::*;
 
+    /// `active_sys_enqueue` reads the state word before it takes the status lock. The process may
+    /// fetch its last task in between and clear `ERTS_PSFLG_SYS_TASKS`; the task linked after
+    /// that has to set it again, or nobody ever fetches the task and its requester waits forever.
+    #[test]
+    fn a_task_linked_after_the_last_one_was_fetched_is_announced() {
+        let scheduler = crate::boot::test_scheduler_unstarted(1);
+        let pid = scheduler.spawn().unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
+        let word = || process.proc_state().read_mb();
+        let fail_state = psflg::EXITING | psflg::FREE;
+        let task = || crate::signals::flush_trace_messages_task();
+        process
+            .schedule_process_sys_task(Priority::Normal, task(), fail_state)
+            .ok()
+            .unwrap();
+        // The requester's read of the state word.
+        let state = word();
+        assert!(state.intersects(psflg::SYS_TASKS));
+        // The process fetches the last task.
+        let (fetched, qmask) = process.fetch_sys_task(state, 0);
+        assert!(fetched.is_some());
+        assert_eq!(qmask, 0);
+        assert!(!word().intersects(psflg::SYS_TASKS));
+        // The requester gets the status lock and links its task.
+        process.active_sys_enqueue(
+            Some((Priority::Normal, task())),
+            psflg::SYS_TASKS,
+            state,
+            fail_state,
+        );
+        assert!(word().intersects(psflg::SYS_TASKS));
+        assert!(process.fetch_sys_task(word(), 0).0.is_some());
+    }
+
     /// The priority fields of the state word follow erts: `erl_create_process` sets user and
     /// actual priority, `active_sys_enqueue` elevates ACT_PRIO with `ERTS_PSFLG_SYS_TASKS`,
     /// `erts_set_process_priority` keeps the elevation, and `fetch_sys_task` drops it again.

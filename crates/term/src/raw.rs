@@ -100,8 +100,7 @@ pub(crate) use bitstring::{atom_literal_bytes, init_heap_bits};
 mod iolist_binary;
 use iolist_binary::iolist_iovec_sub_bits;
 pub use iolist_binary::{
-    IovecSegment, UninitBitstringWithAddress, allocate_iolist_binary, erts_pin_writable_binary,
-    erts_shrink_binary_term, finish_iolist_binary_output, with_iolist_binary_output,
+    IovecSegment, UninitBitstringWithAddress, erts_pin_writable_binary, erts_shrink_binary_term,
 };
 mod term_builder;
 pub use term_builder::{decode_ets_binary, decode_ets_magic_ref};

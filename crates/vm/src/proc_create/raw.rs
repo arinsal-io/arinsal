@@ -783,7 +783,11 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
             literal_words + 2 * ygen_usage
         };
         process.check_for_possibly_long_gc(size);
-        if process_flags_word(c_p).intersects(F_DIRTY_MAJOR_GC) {
+        // Unlike erts, which looks for F_DIRTY_MAJOR_GC only: a minor collection may wait for a
+        // dirty scheduler already, put off because of signals that have been handled since. The
+        // major collection below would wait with it, and the literals would get their old heap
+        // in place of the one the process has.
+        if process_flags_word(c_p).intersects(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
             set_process_flag(c_p, F_DIRTY_CLA, true);
             return 10;
         }
@@ -903,8 +907,8 @@ pub(crate) fn sched_out_fetch_signals(
     trace_flags: u32,
 ) {
     use crate::receive::{
-        FS_FLUSHING_SIGS, FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW, FS_NON_FETCH_CNT_MASK,
-        FS_NON_FETCH_CNT1,
+        FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW, FS_NON_FETCH_CNT_MASK, FS_NON_FETCH_CNT1,
+        is_flushing_sigs,
     };
     if !state.intersects(crate::psflg::MSG_SIG_IN_Q) {
         return;
@@ -912,7 +916,7 @@ pub(crate) fn sched_out_fetch_signals(
     let flags = signal_flags(c_p.as_ptr());
     if (flags & (FS_MON_MSGQ_LEN_HIGH | FS_MON_MSGQ_LEN_LOW) == 0
         && !crate::trace::is_traced_word(trace_flags, crate::trace::RECEIVE))
-        || flags & FS_FLUSHING_SIGS != 0
+        || is_flushing_sigs(flags)
     {
         return;
     }
@@ -932,7 +936,7 @@ pub(crate) fn sched_out_fetch_signals(
 // Port of erts/emulator/beam/erl_process.c:10155-10167 (erts_schedule, execute_process: the
 // `!run_process` fetch), OTP-29.1.1.
 pub(crate) fn execute_process_fetch_signals(process: &crate::erl_process::proc_ref::ProcRef) {
-    use crate::receive::{FS_FLUSHING_SIGS, FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
+    use crate::receive::{FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW, is_flushing_sigs};
     let mut main = process.lock_main();
     let mut msgq = process.erts_proc_lock_msgq();
     let c_p = crate::CP::new(process, &mut main);
@@ -940,7 +944,7 @@ pub(crate) fn execute_process_fetch_signals(process: &crate::erl_process::proc_r
     let trace_flags = process.trace_flags_word();
     if (flags & (FS_MON_MSGQ_LEN_HIGH | FS_MON_MSGQ_LEN_LOW) != 0
         || crate::trace::is_traced_word(trace_flags.load(Ordering::Relaxed), crate::trace::RECEIVE))
-        && flags & FS_FLUSHING_SIGS == 0
+        && !is_flushing_sigs(flags)
     {
         // SAFETY: MAIN and MSGQ are held for the whole fetch.
         unsafe {
@@ -973,7 +977,7 @@ pub(crate) fn handle_incoming(
         0
     );
     if !local_only
-        && signal_flags(c_p) & crate::receive::FS_FLUSHING_SIGS == 0
+        && !crate::receive::is_flushing_sigs(signal_flags(c_p))
         && (*state).intersects(psflg::SIG_IN_Q)
     {
         fetch_signals(&mut crate::CP::bif_p(c_p.cast()));

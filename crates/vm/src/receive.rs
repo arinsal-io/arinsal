@@ -38,6 +38,19 @@ pub(crate) const FS_WAIT_HANDLE_SIGS: u32 = 1 << 5;
 pub(crate) const FS_FLUSHING_SIGS: u32 = 1 << 7;
 /// `FS_FLUSHED_SIGS`: flushing of signals completed (erl_process.h:1667).
 pub(crate) const FS_FLUSHED_SIGS: u32 = 1 << 8;
+
+/// A BIF of the process waits for its flush signal, which is not handled yet: until then no
+/// other signals are fetched and no system tasks run.
+///
+/// Unlike erts, which goes on so until the BIF runs again and clears both flags. That never
+/// happens when one of the flushed signals suspended the process: the signal that resumes it stays
+/// in the outer queue, its system tasks stay queued, and a scheduler takes it up without end.
+// Port of erts/emulator/beam/erl_process.c, erl_proc_sig_queue.c (`sig_qs.flags &
+// FS_FLUSHING_SIGS`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) const fn is_flushing_sigs(flags: u32) -> bool {
+    flags & (FS_FLUSHING_SIGS | FS_FLUSHED_SIGS) == FS_FLUSHING_SIGS
+}
 /// `FS_NON_FETCH_CNT1`: one schedule-out of an active, monitored or receive-traced process
 /// that did not fetch its outer signal queue (erl_process.h:1668).
 pub(crate) const FS_NON_FETCH_CNT1: u32 = 1 << 9;

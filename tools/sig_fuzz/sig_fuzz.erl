@@ -16,9 +16,17 @@
 %%  - no process sleeps while a message it waits for is in its queue (the watchdog);
 %%  - links and monitors have both halves when all is quiet.
 %%
-%% usage: erl -noshell -pa EBIN -run sig_fuzz main FROM COUNT [SECONDS]
+%% usage: erl -noshell -pa EBIN -run sig_fuzz main FROM COUNT [SECONDS [erl]]
 %% Runs COUNT seeds from FROM on, or as many as fit into SECONDS. Prints `violation` lines and a
 %% summary, and halts with 0 only without a violation. `run.sh` beside this file runs it for long.
+%%
+%% `erl` leaves out what `erl` 29.1.1 does wrong and Arinsal does not:
+%%  - a process suspended in a `receive ... after T` with less than a millisecond of T left never
+%%    times out (erl_hl_timer.c, erts_resume_paused_proc_timer);
+%%  - a send_after timer that has just sent its message is held by a suspend, and its message comes
+%%    twice or as some other term (erl_hl_timer.c, erts_pause_bif_timers);
+%%  - a dirty call made while dirty schedulers go offline may wait for the next dirty call
+%%    (erl_process.c, wake_dirty_scheduler).
 -module(sig_fuzz).
 -compile([nowarn_deprecated_catch, {no_auto_import, [round/1]}]).
 -export([main/1, round/1, actor/4, hibernated/1, sink/0, dirty_hog/0]).
@@ -30,10 +38,7 @@
 -define(RCV, 2).
 -define(LINK, 3).
 -define(HANG, 60000).
-%% Suspending a process in a `receive ... after T` with less than a millisecond of T left loses the
-%% timeout on `erl` 29.1.1 (erl_hl_timer.c, erts_resume_paused_proc_timer sets no timer for 0 ms
-%% but F_TIMO, with which the process waits for ever), and so on Arinsal. A round therefore has
-%% either suspends or such receives.
+%% Suspends in this round, and an emulator on which they lose timeouts.
 -define(SUSPENDS, (get(suspends) =:= true)).
 
 -record(s, {u, slot, c, n, ops,
@@ -53,9 +58,10 @@ main([From0, Count0 | Rest]) ->
     From = list_to_integer(From0),
     Count = list_to_integer(Count0),
     Until = case Rest of
-                [S] -> erlang:monotonic_time(second) + list_to_integer(S);
+                [S | _] -> erlang:monotonic_time(second) + list_to_integer(S);
                 [] -> infinity
             end,
+    persistent_term:put(sf_avoid, lists:member("erl", Rest)),
     erts_debug:set_internal_state(available_internal_state, true),
     ets:new(sf_cov, [public, named_table, {write_concurrency, true}]),
     {Done, Bad} = rounds(From, From + Count, Until, 0, 0),
@@ -286,11 +292,10 @@ hog_loop(N) -> hog_loop(N + 1).
 hog_loop1(0) -> ok;
 hog_loop1(N) -> hog_loop1(N - 1).
 
-%% No dirty CPU call in a round that takes schedulers offline. erts 29.1.1 wakes one sleeping dirty
-%% scheduler for a new entry; when that one is just being taken offline it goes to sleep without
-%% passing the wake-up on, and the entry waits for the next dirty call.
+avoid() -> persistent_term:get(sf_avoid, false).
+
 dirty_cpu(Ms) ->
-    case ets:lookup_element(sf_reg, offline, 2) of
+    case avoid() andalso ets:lookup_element(sf_reg, offline, 2) of
         true -> ok;
         false -> erts_debug:dirty_cpu(wait, Ms), cov(dirty)
     end.
@@ -314,7 +319,7 @@ actor({Slot, U}, C, N, {Ops, Seed}) ->
     _ = rand:seed(exsss, {Seed, Slot, U}),
     process_flag(trap_exit, true),
     receive registered -> ok end,
-    put(suspends, ets:lookup_element(sf_reg, suspends, 2)),
+    put(suspends, avoid() andalso ets:lookup_element(sf_reg, suspends, 2)),
     case process_info(self(), message_queue_data) of
         {_, off_heap} -> force_buffers();
         _ -> ok
@@ -812,9 +817,6 @@ short(P, Ref, Tag, I, K, Payload, S) ->
 
 %% Timers
 
-%% Not in a round with suspends, which hold and re-arm these timers. `erl` 29.1.1 holds one that has
-%% just sent its message as well (erl_hl_timer.c, erts_pause_bif_timers): the message comes twice, or
-%% as some other term. suspend_fired_timer.rs of crates/vm/tests/process tests it on Arinsal.
 do_timer(S) when S#s.susp -> S;
 do_timer(#s{tms = Ts} = S) ->
     Id = make_ref(),
@@ -1076,8 +1078,9 @@ chaos_op(20, _, _, Sus) ->
     Sus;
 chaos_op(21, _, _, Sus) ->
     case rand:uniform(4) of
-        1 -> _ = erlang:system_flag(multi_scheduling, block_normal), busy(3000),
-             _ = erlang:system_flag(multi_scheduling, unblock_normal), cov(blocked);
+        1 -> {Block, Unblock} = pick([{block_normal, unblock_normal}, {block, unblock}]),
+             _ = erlang:system_flag(multi_scheduling, Block), busy(3000),
+             _ = erlang:system_flag(multi_scheduling, Unblock), cov(Block);
         _ -> ok
     end,
     Sus;

@@ -298,13 +298,16 @@ impl RunStateWord<'_> {
                 // The entry goes to the actual priority of `n`.
                 enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
-            if n == a && enqueue.0 == Enqueue::Not {
-                return StateChange::unchanged(a);
-            }
+            // `state` was read before the status lock: only the swap tells whether the word still
+            // has the bits, also when it changes nothing.
             let e = a;
             a = self.0.cmpxchg_mb(n, e);
             if a == e {
                 return StateChange::new(enqueue, a, n);
+            }
+            if a == n && enqueue.0 == Enqueue::Not {
+                // `already_scheduled`
+                return StateChange::unchanged(a);
             }
         }
     }

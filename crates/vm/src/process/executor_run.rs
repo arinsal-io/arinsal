@@ -42,7 +42,7 @@ pub(super) fn schedule_in_running_sys(
         // written receive of prim_eval) runs no system task (erl_process.c:10352-10372).
         if *state & (psflg::SYS_TASKS | psflg::EXITING) == psflg::SYS_TASKS
             && !raw::process_flags(c_p).intersects(arinsal_term::pflags::F_DELAY_GC)
-            && raw::signal_flags(c_p.as_ptr()) & crate::receive::FS_FLUSHING_SIGS == 0
+            && !crate::receive::is_flushing_sigs(raw::signal_flags(c_p.as_ptr()))
         {
             *reds -= crate::signals::execute_sys_tasks(c_p.as_ptr(), esdp, state, *reds);
         }
@@ -93,8 +93,7 @@ fn schedule_in_signals(c_p: &mut CP<'_>, state: &mut arinsal_term::PsFlg, reds: 
     // Erlang work (`ERTS_PSFLG_ACTIVE`) and no dirty work, unless a BIF is flushing signals.
     // Port of erl_process.c:10334-10344, OTP-29.1.1.
     let mut sig_reds = if *state & (psflg::DIRTY_WORK | psflg::ACTIVE) == psflg::ACTIVE
-        && crate::proc_create::raw::signal_flags(c_p.as_ptr()) & crate::receive::FS_FLUSHING_SIGS
-            == 0
+        && !crate::receive::is_flushing_sigs(crate::proc_create::raw::signal_flags(c_p.as_ptr()))
     {
         SIG_HANDLE_REDS_MAX_PREFERED
     } else {

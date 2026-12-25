@@ -572,10 +572,11 @@ fn process_tree_reference_keeps_the_timer_after_wheel_removal() {
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers, create_paused_bif_timer,
-// access_btm), OTP-29.1.1: every timer of the tree gets a paused copy, then each active one
-// is canceled and leaves the tree; one whose timeout won the state CAS stays.
+// access_btm), OTP-29.1.1: each active timer of the tree is canceled, leaves the tree and gets a
+// paused copy. One whose timeout won the state CAS stays in the tree and, unlike in erts, gets no
+// copy: it has sent its message.
 #[test]
-fn pause_copies_every_timer_and_cancels_the_active_ones() {
+fn pause_holds_the_timers_it_cancels() {
     let wheel = test_wheel(0);
     let pid = wheel.scheduler.spawn().unwrap();
     let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
@@ -632,7 +633,7 @@ fn pause_copies_every_timer_and_cancels_the_active_ones() {
         copies.push(key);
     }
     copies.sort_unstable();
-    similar_asserts::assert_eq!(copies, [1, 2, 3, 4, 5]);
+    similar_asserts::assert_eq!(copies, [1, 2, 4, 5]);
 }
 
 #[test]

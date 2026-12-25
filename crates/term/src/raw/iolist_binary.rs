@@ -6,7 +6,7 @@
 use super::bitstring::binary_payload;
 use super::bitstring::erl_sub_bits_init;
 use super::{load_at, read_tagged, store_at, write_tagged};
-use crate::{HEAP_BITS, HeapAlloc, Term, TermError};
+use crate::{HEAP_BITS, HeapAlloc, Term};
 use std::ptr::NonNull;
 
 /// One used element of a `term_to_iovec` I/O vector (`iov[ix]` with `termv[ix]`).
@@ -116,43 +116,6 @@ pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
     store_at(base_flags, pinned_header.wrapping_add(4) as u64);
 }
 
-/// The final binary of the iolist and term-to-binary passes: a unique writer of `byte_len`
-/// bytes that the pass fills in place and `finish_iolist_binary_output` then shares.
-// Port of erts/emulator/beam/erl_bits.c (erts_bin_nrml_alloc + ProcBin of the result of
-// erts_iolist_to_buf / erts_term_to_binary_int), OTP-29.1.1.
-pub fn allocate_iolist_binary<H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    byte_len: usize,
-) -> Result<Term, TermError> {
-    if byte_len == 0 {
-        return Ok(crate::TermBuilder::new(heap).binary(&[]));
-    }
-    // Size check that stays here, as iolist overflow / `IS_BINARY_SIZE_OK`: the bit length
-    // must fit a word. `erts_bin_nrml_alloc` itself does not return system_limit.
-    let bit_len = byte_len
-        .checked_mul(8)
-        .filter(|bits| *bits <= isize::MAX as usize)
-        .ok_or(TermError::SystemLimit)?;
-    let term = crate::TermBuilder::new(heap).writable_binary(&[], 0, byte_len);
-    crate::writable_extend_private(term, bit_len)?;
-    Ok(term)
-}
-
-/// Give the pass that allocated `term` with [`allocate_iolist_binary`] a mutable view of its
-/// bytes for the duration of `f`; `None` when `term` is not an active writer.
-///
-/// The view cannot escape `f`, and the pass owns the writer, so nothing else reads the bytes.
-pub fn with_iolist_binary_output<R>(
-    term: Term,
-    heap: &mut (impl HeapAlloc + ?Sized),
-    f: impl FnOnce(&mut [u8]) -> R,
-) -> Option<R> {
-    // SAFETY: the writer was allocated by the running pass, which is the only user of its bytes
-    // until `finish_iolist_binary_output`, and the view ends with `f`.
-    let output = unsafe { crate::writable_bytes_mut(term, heap) }?;
-    Some(f(output))
-}
-
 /// A newly allocated bitstring whose payload stays borrowed at the returned allocation address.
 ///
 /// The heap borrow prevents collection or resize until the caller finishes filling the payload.
@@ -191,9 +154,4 @@ impl<'heap> UninitBitstringWithAddress<'heap> {
     pub fn with_bytes_mut<R>(&mut self, body: impl FnOnce(&mut [u8]) -> R) -> R {
         body(self.payload)
     }
-}
-
-/// End the unique writer before the completed binary is shared with Erlang code.
-pub fn finish_iolist_binary_output(term: Term) {
-    crate::writable_finalize(term);
 }

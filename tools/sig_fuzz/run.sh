@@ -14,6 +14,7 @@ out=$here/../../tmp/sig_fuzz
 mkdir -p "$out" && rm -f "$out"/*.log
 erlc -o "$out" "$here/sig_fuzz.erl" || exit 2
 end=$((SECONDS + minutes * 60))
+[[ ${emu##*/} == erl ]] && avoid=erl || avoid=
 scheds=(1 2 4 8 $(($(nproc) * 2)))
 
 shard() {
@@ -24,7 +25,7 @@ shard() {
         log=$out/$1-$node-S$sched.log
         ((left > 300)) && left=300
         timeout -k 5 1200 "$emu" +S "$sched" -noshell -pa "$out" \
-            -run sig_fuzz main "$seed" 100000 "$left" >"$log" 2>&1
+            -run sig_fuzz main "$seed" 100000 "$left" $avoid >"$log" 2>&1
         status=$?
         ((status == 0)) || echo "node_failed status=$status" >>"$log"
         node=$((node + 1))
