@@ -56,3 +56,36 @@ run() ->
         .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// erl_printf_term.c prints `ref_no_numbers` numbers of a reference: the five of a pid reference
+/// too, without which the text of an alias does not name the alias.
+#[test]
+fn printed_references_name_the_reference_as_otp() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r##"
+-module(ref_to_list_differential).
+-export([run/0]).
+numbers(Text) -> length(string:split(lists:flatten(Text), ".", all)).
+run() ->
+    {_, Monitor} = spawn_opt(fun() -> receive stop -> ok end end, [{monitor, [{alias, explicit_unalias}]}]),
+    Alias = alias(),
+    Refs = [{plain, make_ref()}, {alias, Alias}, {priority, alias([priority])}, {monitor, Monitor},
+            {table, ets:new(t, [])}, {atomics, atomics:new(1, [])}],
+    list_to_ref(ref_to_list(Alias)) ! hello,
+    [receive hello -> received after 5000 -> lost end |
+     [{Kind, numbers(ref_to_list(Ref)), numbers(io_lib:format("~p", [Ref])),
+       numbers(io_lib:format("~w", [[Ref]])), list_to_ref(ref_to_list(Ref)) =:= Ref,
+       ref_to_list(list_to_ref(ref_to_list(Ref))) =:= ref_to_list(Ref)} || {Kind, Ref} <- Refs]].
+"##;
+    let beam = reference
+        .compile_named("ref_to_list_differential", source, &[])
+        .unwrap();
+    reference.load("ref_to_list_differential", &beam).unwrap();
+    let expected = reference.call("ref_to_list_differential", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("ref_to_list_differential", "run", &[], 1)
+        .unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}

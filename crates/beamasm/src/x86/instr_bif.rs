@@ -12,17 +12,16 @@ use crate::common::args::{
 };
 
 use super::beam_asm::register::{
-    ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG4, ARG5, ARG5D, ARG6, C_P, E, FCALLS, HTOP,
-    RET,
+    ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG4, ARG5, ARG5D, C_P, E, FCALLS, HTOP, RET,
 };
 use super::beam_asm::{
-    BeamAssembler, ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_x_ref_at, process,
-    process_ref, tmp_mem_q,
+    BeamAssembler, ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_scheduler_reg_ref,
+    get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::{
-    addr, beam_jit_call_bif, beam_jit_call_nif, beam_jit_inet_send, beam_jit_load_nif,
+    addr, beam_jit_call_bif, beam_jit_inet_send, beam_jit_load_nif, beam_jit_post_nif,
     erts_gc_after_bif_call_lhf, erts_printable_return_address, erts_trapping_length_1,
     get_on_load_address, ubif2mfa,
 };
@@ -199,6 +198,18 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:711-817
     // (emit_bif_nif_epilogue), OTP-29.1.1.
     pub(crate) fn emit_bif_nif_epilogue(&mut self) {
+        let spec = Update::REDUCTIONS
+            .union(Update::STACK)
+            .union(Update::HEAP)
+            .union(Update::CODE_INDEX);
+        self.asm.emit_leave_runtime(spec);
+        self.emit_bif_nif_return();
+    }
+
+    /// The epilogue after the runtime is left: the result is in `RET`.
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:711-817
+    // (emit_bif_nif_epilogue), OTP-29.1.1.
+    fn emit_bif_nif_return(&mut self) {
         let check_trap = self.asm.new_label();
         let trap = self.asm.new_label();
         let error = self.asm.new_label();
@@ -206,11 +217,6 @@ impl BeamGlobalAssembler {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         let a = &mut self.asm;
-        let spec = Update::REDUCTIONS
-            .union(Update::STACK)
-            .union(Update::HEAP)
-            .union(Update::CODE_INDEX);
-        a.emit_leave_runtime(spec);
         a.emit_test_the_non_value(RET);
         a.short_jcc(CondCode::E, check_trap);
         a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
@@ -363,32 +369,81 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:978-1013
     // (emit_call_nif_shared), OTP-29.1.1.
     pub(crate) fn emit_call_nif_shared(&mut self) {
+        self.emit_call_nif_body();
+    }
+
+    /// `beam_jit_call_nif` in the fragment. The environment is the scheduler's
+    /// (`SchedulerRegisters::nif_env`), of which a call fills four words. A callback without an
+    /// after-effect (`env->after == 0`) leaves nothing to undo but `env->proc`; the others, and
+    /// a process that wants a collection, go through `beam_jit_post_nif`.
+    // Beyond erts (docs/runtime/nif-call.md). Port of
+    // erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif) and
+    // erts/emulator/beam/erl_nif.c:249-282, 350-355 (erts_pre_nif, erts_post_nif), OTP-29.1.1.
+    fn emit_call_nif_body(&mut self) {
+        use crate::nif_env;
+        let post = self.asm.new_label();
+        let finished = self.asm.new_label();
+        let env = |field| get_scheduler_reg_ref(crate::nif_env_offset(field), 8);
+        let word = |index: i32| qword_ptr(ARG3, index * 8 + BEAM_ASM_FUNC_PROLOGUE_SIZE as i32);
+        let (codemfa, live_hf_end) = (tmp_mem_q(1), tmp_mem_q(2));
+        let s_reserved = (arinsal_term::s_reserved() * 8) as i32;
+        let mfa = core::mem::size_of::<ErtsCodeMfa>() as i32;
+        let arity = core::mem::offset_of!(ErtsCodeMfa, arity) as i32 - mfa;
         let a = &mut self.asm;
-        let spec = Update::REDUCTIONS.union(Update::STACK).union(Update::HEAP);
-        a.emit_enter_runtime(spec);
-        a.emit(|e| e.mov_rr(ARG1, C_P));
-        a.emit(|e| e.mov_rr(ARG2, ARG3));
+
+        // erts_pre_nif: `proc`, `hp = HEAP_TOP(p)`, `hp_end = HEAP_LIMIT(p)`, `mod_nif`.
+        // `env->proc` is `current_nif` too.
+        a.emit(|e| e.lea(ARG5, qword_ptr(E, -s_reserved)));
+        a.emit_enter_runtime(LIGHT_BIF_UPDATE);
+        a.emit(|e| e.mov_mr(env(nif_env::HP_END), ARG5));
+        a.emit(|e| e.mov_mr(env(nif_env::HP), HTOP));
+        a.emit(|e| e.mov_rm(ARG4, word(2)));
+        a.emit(|e| e.mov_mr(env(nif_env::MOD_NIF), ARG4));
+        a.emit(|e| e.mov_mr(env(nif_env::PROC), C_P));
+        // `c_p->current` is for handle_error and enif_schedule_nif.
+        a.emit(|e| e.lea(ARG4, qword_ptr(ARG3, -mfa)));
+        a.emit(|e| e.mov_mr(process_ref(process::CURRENT, 8), ARG4));
+        a.emit(|e| e.mov_mr(codemfa, ARG4));
+        a.emit(|e| e.mov_rm(ARG5, process_ref(process::MBUF, 8)));
+        a.emit(|e| e.mov_mr(live_hf_end, ARG5));
+        // `(*fp)(&env, arity, reg)`.
+        a.emit(|e| e.mov_rm(RET, word(1)));
+        a.emit(|e| e.mov_rm(ARG2D, dword_ptr(ARG3, arity)));
+        a.emit(|e| e.lea(ARG1, env(0)));
         a.load_x_reg_array(ARG3);
-        a.emit(|e| {
-            e.mov_rm(
-                ARG4,
-                qword_ptr(ARG2, 8 + BEAM_ASM_FUNC_PROLOGUE_SIZE as i32),
-            )
-        });
-        a.emit(|e| {
-            e.mov_rm(
-                ARG5,
-                qword_ptr(ARG2, 16 + BEAM_ASM_FUNC_PROLOGUE_SIZE as i32),
-            )
-        });
-        a.emit(|e| {
-            e.mov_rm(
-                ARG6,
-                qword_ptr(ARG2, 24 + BEAM_ASM_FUNC_PROLOGUE_SIZE as i32),
-            )
-        });
-        a.runtime_call(addr(beam_jit_call_nif as *const ()));
-        self.emit_bif_nif_epilogue()
+        a.dynamic_runtime_call(RET);
+
+        a.emit(|e| e.cmp_mi(env(nif_env::AFTER), 0));
+        a.jcc(CondCode::NE, post);
+        // ERTS_IS_GC_AFTER_BIF_DESIRED. A process with heap fragments leaves the comparison of
+        // their size with the free heap to beam_jit_post_nif.
+        a.emit(|e| e.cmp_mi(process_ref(process::MBUF_SZ, 8), 0));
+        a.jcc(CondCode::NE, post);
+        a.emit(|e| e.mov_rm(ARG1, process_ref(process::BIN_VHEAP_SZ, 8)));
+        a.emit(|e| e.cmp_mr(process_ref(process::OFF_HEAP_OVERHEAD, 8), ARG1));
+        a.jcc(CondCode::A, post);
+        a.emit(|e| e.test_mi(process_ref(process::FLAGS, 4), F_FORCE_OR_DISABLE_GC));
+        a.jcc(CondCode::NE, post);
+
+        a.bind(finished);
+        a.emit(|e| e.mov_mi(env(nif_env::PROC), 0));
+        a.emit(|e| e.mov_rm(HTOP, env(nif_env::HP)));
+        a.emit_leave_runtime(
+            Update::REDUCTIONS
+                .union(Update::STACK)
+                .union(Update::CODE_INDEX),
+        );
+        self.emit_bif_nif_return();
+
+        let a = &mut self.asm;
+        a.bind(post);
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.emit(|e| e.mov_rm(ARG2, live_hf_end));
+        a.load_x_reg_array(ARG3);
+        a.emit(|e| e.mov_rr(ARG4, RET));
+        a.emit(|e| e.mov_rm(ARG5, codemfa));
+        a.runtime_call(addr(beam_jit_post_nif as *const ()));
+        a.jmp(finished);
     }
 
     /// Calls `beam_jit_load_nif`, retaining its entry address when it yields.
@@ -433,7 +488,6 @@ impl BeamGlobalAssembler {
     // (emit_call_nif_yield_helper), OTP-29.1.1.
     pub(crate) fn emit_call_nif_yield_helper(&mut self) {
         let yield_label = self.asm.new_label();
-        let call_nif = self.label(GlobalLabels::CallNifShared);
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         let a = &mut self.asm;
         if arinsal_alloc::erts_alcu_enable_code_atags() {
@@ -441,8 +495,10 @@ impl BeamGlobalAssembler {
             a.emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3));
         }
         a.emit(|e| e.dec_r(FCALLS));
-        a.short_jcc(CondCode::L, yield_label);
-        a.jmp(call_nif);
+        a.jcc(CondCode::L, yield_label);
+        self.emit_call_nif_body();
+
+        let a = &mut self.asm;
         a.bind(yield_label);
         let mfa_offset = -(core::mem::size_of::<crate::common::beam_asm_h::ErtsCodeInfo>() as i32)
             + core::mem::offset_of!(crate::common::beam_asm_h::ErtsCodeInfo, mfa) as i32;

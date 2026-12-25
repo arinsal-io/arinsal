@@ -50,17 +50,24 @@ fn t_elem(token: Term, index: usize) -> Term {
 /// `unsigned_val(SEQ_TRACE_T_*(token))` of a small element.
 #[inline(always)]
 fn t_unsigned(token: Term, index: usize) -> u64 {
-    t_elem(token, index)
-        .as_small()
-        .expect("a token counter is a small") as u64
+    unsigned_val(t_elem(token, index))
+}
+
+/// The payload of the small `counter`, without its sign.
+#[inline(always)]
+fn unsigned_val(counter: Term) -> u64 {
+    debug_assert!(counter.as_small().is_some());
+    counter.word() >> 4
 }
 
 fn t_flags(token: Term) -> u64 {
     t_unsigned(token, T_FLAGS)
 }
 
+/// A counter that has outgrown a small wraps, as in erts: each spawn with a token sets the
+/// parent's clock to the tagged word of the serial, sixteen times the serial.
 fn make_small(value: u64) -> Term {
-    Term::small(value as i64).expect("a seq_trace counter is a small")
+    Term::make_small(value as i64)
 }
 
 /// `SEQ_TRACE_T_SERIAL(token)`: the element itself, a tagged small.
@@ -444,8 +451,8 @@ pub(crate) fn erts_seq_trace(
             let tuple = t_tuple(token);
             tuple.set(T_LASTCNT, lastcnt);
             tuple.set(T_SERIAL, serial);
-            p.heap_mut().abi.seq_trace_clock = serial.as_small().expect("small serial") as u64;
-            p.heap_mut().abi.seq_trace_lastcnt = lastcnt.as_small().expect("small lastcnt") as u64;
+            p.heap_mut().abi.seq_trace_clock = unsigned_val(serial);
+            p.heap_mut().abi.seq_trace_lastcnt = unsigned_val(lastcnt);
             old_value
         }
         "sequential_trace_token" => {

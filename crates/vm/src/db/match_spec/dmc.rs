@@ -509,7 +509,16 @@ impl Dmc<'_> {
             }
             // `_TAG_HEADER_REF` is the internal ref header only: an external ref takes the
             // `default:` arm (matchEqBin with a private copy).
-            TermKind::Ref if c.is_internal_ref() => self.emit_inline_object(MATCH_EQ_REF, c),
+            TermKind::Ref if c.is_internal_ref() => {
+                // matchEqRef reads the numbers of a magic reference in its binary, so the
+                // program holds a reference to it: a compiled pattern outlives its source.
+                let c = if c.magic_ref_numbers().is_some() {
+                    super::raw::dmc_private_copy(&mut self.save, c)
+                } else {
+                    c
+                };
+                self.emit_inline_object(MATCH_EQ_REF, c);
+            }
             TermKind::Number if is_float_term(c) => {
                 self.emit1(MATCH_EQ_FLOAT, super::float_bits(c)?);
             }

@@ -46,6 +46,11 @@ impl SchedulerData {
         self.registers.x_reg_array_ptr()
     }
 
+    /// The environment of the NIF native code is running on this scheduler, or null.
+    pub(crate) fn running_nif_env(&self) -> *const arinsal_nif::ErlNifEnv {
+        self.registers.running_nif_env()
+    }
+
     fn with_registers(registers: super::registers::RegisterBlock) -> Self {
         Self {
             registers,

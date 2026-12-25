@@ -7,7 +7,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(seq_trace_receive_heap_diff).
--export([run/0, fragments/0, reset_queued/0, spawn_order/0]).
+-export([run/0, fragments/0, reset_queued/0, spawn_order/0, counter_wraps/0]).
 run() ->
     Tracer = spawn_link(fun() -> loop([]) end),
     seq_trace:set_system_tracer(Tracer),
@@ -47,6 +47,21 @@ fragments() ->
     Receiver ! collect,
     Answers = receive {Receiver, F, S} -> {F, S} end,
     receive {'DOWN', Monitor, process, Receiver, normal} -> Answers end.
+
+%% Each spawn multiplies the parent's clock by sixteen, so it soon outgrows a small.
+counter_wraps() ->
+    seq_trace:set_token(label, 1),
+    Tokens = [begin
+        spawn(fun() -> ok end),
+        seq_trace:set_token(send, true),
+        {_, _, Serial, _, Last} = seq_trace:get_token(),
+        {Serial, Last}
+    end || _ <- lists:seq(1, 40)],
+    self() ! hello,
+    receive hello -> ok end,
+    {_, _, After, _, _} = seq_trace:get_token(),
+    seq_trace:set_token([]),
+    {Tokens, After}.
 
 spawn_order() ->
     Collector = spawn(fun() -> loop([]) end),
@@ -115,6 +130,12 @@ fn received_off_heap_message_fragments_survive_garbage_collection() {
 #[test]
 fn seq_trace_reset_clears_queued_messages_from_processes_and_ports() {
     compare("reset_queued");
+}
+
+/// A counter that no longer fits a small wraps.
+#[test]
+fn a_seq_trace_counter_wraps_after_many_spawns() {
+    compare("counter_wraps");
 }
 
 /// erl_create_process emits the seq_trace spawn_request events before the procs trace

@@ -69,9 +69,10 @@ pub struct ErtsSchedulerData {
     pub(crate) dirty_no: usize,
     /// `esdp->flxctr_slot_no`, assigned by the decentralized counter group callback.
     pub flxctr_slot_no: Cell<u32>,
-    /// `esdp->current_nif`: the NIF environment running on this scheduler (`NULL` when none).
+    /// The environment of the dirty NIF running on this scheduler (`NULL` when none). A normal
+    /// scheduler's is in its register file: [`ErtsSchedulerData::current_nif`] is erts' field.
     // Port of erts/emulator/beam/erl_process.h:703 (`ErtsSchedulerData_.current_nif`), OTP-29.1.1.
-    pub current_nif: Cell<*const arinsal_nif::ErlNifEnv>,
+    pub dirty_nif: Cell<*const arinsal_nif::ErlNifEnv>,
     /// `esdp->current_port`: the port executing on this scheduler (`NULL` when none).
     // Port of erts/emulator/beam/erl_process.h:705 (`ErtsSchedulerData_.current_port`), OTP-29.1.1.
     pub current_port: Cell<*const crate::drv::PortStruct>,
@@ -175,6 +176,17 @@ pub fn erts_sched_registers(esdp: &ErtsSchedulerData) -> &crate::process::Schedu
 }
 
 impl ErtsSchedulerData {
+    /// `esdp->current_nif`: the NIF environment running on this scheduler (`NULL` when none).
+    // Port of erts/emulator/beam/erl_process.h:703 (`ErtsSchedulerData_.current_nif`), OTP-29.1.1.
+    pub fn current_nif(&self) -> *const arinsal_nif::ErlNifEnv {
+        let env = self.registers.running_nif_env();
+        if env.is_null() {
+            self.dirty_nif.get()
+        } else {
+            env
+        }
+    }
+
     /// Charge reductions to the owning scheduler (`esdp->reductions += reds`).
     #[inline]
     pub fn add_reductions(&self, reds: u64) {
@@ -457,7 +469,7 @@ pub(super) fn build_normal_scheduler_data(
         flxctr_slot_no: Cell::new(0),
         current_process: Cell::new(std::ptr::null_mut()),
         free_process: AtomicPtr::new(std::ptr::null_mut()),
-        current_nif: Cell::new(std::ptr::null()),
+        dirty_nif: Cell::new(std::ptr::null()),
         current_port: Cell::new(std::ptr::null()),
         ref_unique: unique::SchedRefUnique::new_normal(id as u32 + 1),
         worker_count: workers,
@@ -522,7 +534,7 @@ pub(super) fn build_dirty_scheduler_data(
         flxctr_slot_no: Cell::new(0),
         current_process: Cell::new(std::ptr::null_mut()),
         free_process: AtomicPtr::new(std::ptr::null_mut()),
-        current_nif: Cell::new(std::ptr::null()),
+        dirty_nif: Cell::new(std::ptr::null()),
         current_port: Cell::new(std::ptr::null()),
         ref_unique: unique::SchedRefUnique::new_dirty(thr_id),
         worker_count: workers,

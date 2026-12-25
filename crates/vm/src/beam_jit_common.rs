@@ -354,38 +354,35 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
 
-/// Calls the NIF of a `call_nif` sequence: `fp` of library `nif_mod`, for the function whose
-/// code (or `ErtsNifBeamStub` code) `I` is.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif), OTP-29.1.1.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:870-911, OTP-29.1.1.
+/// The end of a NIF that had an after-effect, or of any NIF when the process may want a
+/// collection. `call_nif_shared` does the rest of `beam_jit_call_nif` itself and reloads HTOP
+/// from `env->hp`.
+// Beyond erts (docs/runtime/nif-call.md). Port of
+// erts/emulator/beam/jit/beam_jit_common.cpp:656-677 (beam_jit_call_nif), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_call_nif(
+pub extern "C" fn beam_jit_post_nif(
     c_p: *mut ProcessHeader,
-    i: usize,
+    live_hf_end: usize,
     reg: *mut Term,
-    fp: usize,
-    nif_mod: usize,
+    result: Term,
+    codemfa: *const arinsal_term::ErtsCodeMfa,
 ) -> Term {
-    // erts_code_to_codemfa(I); `current` is set to please handle_error.
-    let codemfa = std::ptr::with_exposed_provenance::<arinsal_term::ErtsCodeMfa>(
-        i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>(),
-    );
-    crate::natives::raw::set_nif_current(c_p, codemfa);
-    let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
-    let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
-    let value = crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg, arity);
-    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
-        return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
-            c_p,
-            live_hf_end,
-            value,
-            reg,
-            arity as u64,
-        );
-    }
-    value
+    let env = crate::natives::raw::sched_nif_env(reg);
+    let result = if env.finish_call() {
+        Term::NON_VALUE
+    } else {
+        result
+    };
+    let result = if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
+        let arity = crate::natives::raw::code_mfa(codemfa).arity;
+        crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(c_p, live_hf_end, result, reg, arity as u64)
+    } else {
+        result
+    };
+    env.set_hp(crate::raw::gc_ffi::htop(c_p));
+    result
 }
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitCallNifFn = beam_jit_call_nif;
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitPostNifFn = beam_jit_post_nif;
 
 pub use arinsal_beamasm::common::beam_jit_common_hpp::BeamJitNifLoadRet;
 

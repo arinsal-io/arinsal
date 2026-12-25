@@ -25,6 +25,16 @@ fn array_to_list(array: &[Term], heap: &mut ProcessHeap) -> Term {
     TermBuilder::new(heap).list_from_slice(array)
 }
 
+/// `matchEqRef`: the words of the reference at `pc` when `value` is equal to it. Cold: few
+/// patterns name a reference, and its call takes registers of the loop of [`db_prog_match`].
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchEqRef), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn match_eq_ref(pc: *const u64, value: Term) -> Option<usize> {
+    let (literal, words) = super::raw::inline_ref(pc);
+    (value.classify() == TermKind::Ref && exact_eq(literal, value)).then_some(words)
+}
+
 /// `MATCH_SET_RETURN_TRACE`: return trace requested.
 // Port of erts/emulator/beam/global.h, OTP-29.1.1.
 pub(crate) const MATCH_SET_RETURN_TRACE: u32 = 0x1;
@@ -283,17 +293,23 @@ pub(super) fn db_prog_match(
                     }
                     ep = ep.wrapping_add(1);
                 }
-                dmc::MATCH_EQ_REF | dmc::MATCH_EQ_BIG => {
+                // `EQ`, not the words: a magic reference has its off-heap link in them.
+                dmc::MATCH_EQ_REF => {
+                    let Some(words) = match_eq_ref(pc, deref!()) else {
+                        fail!();
+                    };
+                    pc = pc.wrapping_add(words);
+                    ep = ep.wrapping_add(1);
+                }
+                dmc::MATCH_EQ_BIG => {
                     let header = super::raw::word_at(pc);
                     let words = arinsal_term::raw::boxed_object_word_count(header)
                         .expect("compiled match literal has a valid boxed header");
                     let value = deref!();
-                    let kind_matches = if op == dmc::MATCH_EQ_REF {
-                        value.classify() == TermKind::Ref
-                    } else {
-                        value.classify() == TermKind::Number && !is_float_term(value)
-                    };
-                    if !kind_matches || !super::raw::boxed_words_equal(value, pc, words) {
+                    if value.classify() != TermKind::Number
+                        || is_float_term(value)
+                        || !super::raw::boxed_words_equal(value, pc, words)
+                    {
                         fail!();
                     }
                     pc = pc.wrapping_add(words);

@@ -15,6 +15,7 @@ mod ets_gaps;
 mod ets_heir;
 mod ets_insert_reds;
 mod ets_lock_free_reads;
+mod ets_match_refs;
 mod ets_memctr;
 mod ets_point_ops;
 mod ets_print_table;

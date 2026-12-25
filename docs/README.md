@@ -29,6 +29,7 @@ Reference documentation for Arinsal, for users and contributors.
     - [Waking a process next to its waker](runtime/wake-affinity.md): the message stays in one core's cache
     - [Timers of `receive ... after`](runtime/receive-timers.md): timers stay in the wheel and are used again
     - [Leaving a `receive` with an empty queue](runtime/receive-returns.md): calls and returns in balance for the processor
+    - [Calling a NIF](runtime/nif-call.md): the environment stays in place, and only what a NIF used is cleaned up
   - Sockets and ports
     - [A TCP send as one operation](runtime/inet-send.md): no monitor, header and reply message
     - [Immediate port calls](runtime/immediate-port-calls.md): less work around the driver, data gathered in one walk

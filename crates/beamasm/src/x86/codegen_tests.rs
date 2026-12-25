@@ -245,9 +245,7 @@ fn call_nif_global_fragments_match_erts_dump() {
     let (code, ranges) = global_assembler_code();
     for (label, name) in [
         (GlobalLabels::CallNifEarly, "call_nif_early"),
-        (GlobalLabels::CallNifShared, "call_nif_shared"),
         (GlobalLabels::DispatchNif, "dispatch_nif"),
-        (GlobalLabels::CallNifYieldHelper, "call_nif_yield_helper"),
     ] {
         let expected = global_dump_fragment(&dump, name)
             .unwrap_or_else(|| panic!("erts dump has no global::{name}"));

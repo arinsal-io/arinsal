@@ -328,8 +328,9 @@ fn print_term(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) {
                 let numbers = if obj.is_internal_ref() {
                     // REF_DEF: the numbers of a magic reference must stay resolvable.
                     obj.save_magic_ref();
-                    let internal = obj.local_ref_numbers().or_else(|| obj.magic_ref_numbers());
-                    internal.map(|numbers| (0, numbers.to_vec()))
+                    // A pid reference (an alias) prints its pid too: `list_to_ref/1` reads it.
+                    let (numbers, count) = obj.internal_ref_numbers_n();
+                    Some((0, numbers[..count].to_vec()))
                 } else {
                     match obj.identity() {
                         Some(Identity::Ref { node, ids, .. }) => {

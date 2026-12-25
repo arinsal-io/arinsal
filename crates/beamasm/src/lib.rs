@@ -115,6 +115,34 @@ pub struct SchedulerRegisters {
     /// `start_time`: monotonic start of the slice `check_monitor_long_schedule` times.
     // Port of erts/emulator/beam/erl_process.h:671, OTP-29.1.1.
     pub start_time: u64,
+    /// Pads the environment to one cache line.
+    _nif_env_align: [u64; 6],
+    /// The environment of the NIF running on this scheduler (`struct enif_environment_t`, which
+    /// erts keeps in the frame of `beam_jit_call_nif`): native code fills four words of it for a
+    /// call, and the rest stays zero from call to call. `ENV_PROC` is 0 outside a NIF, which is
+    /// `esdp->current_nif == NULL`. The offsets are checked against `ErlNifEnv` in the VM.
+    // Beyond erts (docs/runtime/nif-call.md).
+    pub nif_env: [u64; nif_env::WORDS],
+}
+
+/// Word layout of [`SchedulerRegisters::nif_env`] (`ErlNifEnv`).
+pub mod nif_env {
+    pub const WORDS: usize = 8;
+    pub const MOD_NIF: usize = 0;
+    pub const PROC: usize = 8;
+    pub const HP: usize = 16;
+    pub const HP_END: usize = 24;
+    pub const AFTER: usize = 40;
+}
+
+const _: () = assert!(
+    std::mem::offset_of!(SchedulerRegisters, nif_env).is_multiple_of(ERTS_CACHE_LINE_SIZE)
+        || ERTS_CACHE_LINE_SIZE > 64
+);
+
+/// Offset of the field `field` of the scheduler's NIF environment.
+pub const fn nif_env_offset(field: usize) -> usize {
+    std::mem::offset_of!(SchedulerRegisters, nif_env) + field
 }
 
 /// Offset of `x_reg_array` (`getXRef(0)` on arm64, the x86-64 `registers` base).
@@ -194,6 +222,8 @@ impl Default for SchedulerRegisters {
             f_reg_array: [0.0; 1024],
             start_time_i: 0,
             start_time: 0,
+            _nif_env_align: [0; 6],
+            nif_env: [0; nif_env::WORDS],
         }
     }
 }
@@ -245,7 +275,8 @@ const _: () = {
     assert!(core::mem::offset_of!(SchedulerRegisters, erl_bits_state) == 48);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time_i) == 16512);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time) == 16520);
-    assert!(core::mem::size_of::<SchedulerRegisters>() == 16528);
+    // erts' 16528 bytes, then the NIF environment on its own cache line.
+    assert!(core::mem::size_of::<SchedulerRegisters>() == 16640);
 };
 
 #[cfg(test)]

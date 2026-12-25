@@ -848,14 +848,15 @@ unsafe extern "C" {
         reg: *mut Term,
         func: Term,
     ) -> usize;
-    /// `Eterm beam_jit_call_nif(Process *c_p, ErtsCodePtr I, Eterm *reg, BeamJitNifF *fp,
-    /// struct erl_module_nif *NifMod)`, called by `call_nif_shared`.
-    pub safe fn beam_jit_call_nif(
+    /// `Eterm beam_jit_post_nif(Process *c_p, ErlHeapFragment *live_hf_end, Eterm *reg,
+    /// Eterm result, const ErtsCodeMFA *codemfa)`, called by `call_nif_shared` after a NIF with
+    /// an after-effect.
+    pub safe fn beam_jit_post_nif(
         c_p: *mut crate::ProcessHeader,
-        i: usize,
+        live_hf_end: usize,
         reg: *mut Term,
-        fp: usize,
-        nif_mod: usize,
+        result: Term,
+        codemfa: *const arinsal_term::ErtsCodeMfa,
     ) -> Term;
     /// `Eterm beam_jit_call_bif(Process *c_p, Eterm *reg, ErtsCodePtr I, ErtsBifFunc vbf,
     /// Uint arity)`, called by `call_bif_shared`.
@@ -908,7 +909,7 @@ unsafe extern "C" {
 }
 const _: crate::common::beam_jit_common_hpp::ErtsGcAfterBifCallLhfFn = erts_gc_after_bif_call_lhf;
 const _: crate::common::beam_jit_common_hpp::CallErrorHandlerFn = call_error_handler;
-const _: crate::common::beam_jit_common_hpp::BeamJitCallNifFn = beam_jit_call_nif;
+const _: crate::common::beam_jit_common_hpp::BeamJitPostNifFn = beam_jit_post_nif;
 const _: crate::common::beam_jit_common_hpp::BeamJitCallBifFn = beam_jit_call_bif;
 const _: crate::common::beam_jit_common_hpp::AddStacktraceFn = add_stacktrace;
 const _: crate::common::beam_jit_common_hpp::ErtsCallNifEarlyFn = erts_call_nif_early;

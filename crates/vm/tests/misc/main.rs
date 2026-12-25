@@ -52,6 +52,7 @@ mod monotonic_time_units_differential;
 mod msacc_threads;
 mod nif_api_differential;
 mod nif_binding;
+mod nif_call_differential;
 mod nif_crypto;
 mod nif_dynamic;
 mod nif_nb;

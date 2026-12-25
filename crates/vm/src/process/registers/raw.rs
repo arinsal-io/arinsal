@@ -26,10 +26,28 @@ impl RegisterBlock {
             !block.is_null(),
             "esdp->registers is set by process_main or init_scheduler_registers"
         );
-        // SAFETY: `block` is this scheduler's live register file (stack frame of `process_main`
-        // or the permanent dirty scheduler allocation).
-        let reg = unsafe { &raw mut (*block).x_reg_array }.cast::<arinsal_term::Term>();
-        (reg, arinsal_beamasm::ERTS_X_REGS_ALLOCATED)
+        let reg = arinsal_beamasm::SchedulerRegisters::reg_ptr(block);
+        (reg.cast(), arinsal_beamasm::ERTS_X_REGS_ALLOCATED)
+    }
+
+    /// The environment of the NIF native code is running on this scheduler, or null: its
+    /// `proc` is set for the call only.
+    // Beyond erts (docs/runtime/nif-call.md).
+    pub(crate) fn running_nif_env(&self) -> *const arinsal_nif::ErlNifEnv {
+        use arinsal_beamasm::nif_env;
+        let block = self.0.get();
+        if block.is_null() {
+            return std::ptr::null();
+        }
+        // SAFETY: `block` is this scheduler's live register file, zeroed at rest by process_main;
+        // the words are read in place, as the running NIF holds pointers to them.
+        unsafe {
+            let env = (&raw const (*block).nif_env).cast::<u64>();
+            if env.add(nif_env::PROC / 8).read() == 0 {
+                return std::ptr::null();
+            }
+            env.cast()
+        }
     }
 
     /// Runs `f` with the register file. Callers are the scheduler's Rust steps in

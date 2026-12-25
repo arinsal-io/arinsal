@@ -129,7 +129,7 @@ extern "Rust" fn erts_current_alloc_origin(code_atags: bool, default_id: u32) ->
         // moved. A loaded library points to a published module table entry, whose atom is
         // immutable across code-index changes.
         unsafe {
-            let current_nif = esdp.current_nif.get();
+            let current_nif = esdp.current_nif();
             if !current_nif.is_null() {
                 let lib = &*arinsal_nif::ErlNifEnv::module(current_nif);
                 let module = lib.erts_nif_get_module().cast::<crate::module::Module>();
@@ -229,7 +229,7 @@ mod tests {
             erts_current_alloc_origin(false, AM_SYSTEM),
             (AM_SYSTEM, fake_pid)
         );
-        esdp.current_nif.set(&raw mut env);
+        esdp.dirty_nif.set(&raw mut env);
         assert_eq!(
             erts_current_alloc_origin(false, AM_SYSTEM),
             (atom.0, fake_pid)
@@ -246,7 +246,7 @@ mod tests {
             erts_current_alloc_origin(false, AM_SYSTEM),
             (AM_SYSTEM, fake_pid)
         );
-        esdp.current_nif.set(std::ptr::null());
+        esdp.dirty_nif.set(std::ptr::null());
         assert_eq!(
             erts_current_alloc_origin(true, AM_SYSTEM),
             (AM_SYSTEM, fake_cp)

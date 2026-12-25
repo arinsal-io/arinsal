@@ -5,12 +5,24 @@
 
 use arinsal_beamasm::ProcessHeader;
 
+/// The process in whose BIF or NIF call native code is.
+#[inline(always)]
+fn c_p<'a>(p: *const ProcessHeader) -> &'a ProcessHeader {
+    // SAFETY: the caller runs the live process under MAIN, with its cursors in the process.
+    unsafe { &*p }
+}
+
 /// The `live_hf_end` saved before invoking a BIF.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:598, OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn mbuf(p: *const ProcessHeader) -> usize {
-    // SAFETY: the BIF entry has a live process under MAIN.
-    unsafe { (*p).mbuf.head_addr() }
+    c_p(p).mbuf.head_addr()
+}
+
+/// `HEAP_TOP(c_p)`.
+#[inline(always)]
+pub(crate) fn htop(p: *const ProcessHeader) -> *mut u64 {
+    c_p(p).htop
 }
 
 /// The BIF epilogue also runs for `F_DISABLE_GC` to record the fragment boundary.

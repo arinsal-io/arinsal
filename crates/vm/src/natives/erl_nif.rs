@@ -105,56 +105,14 @@ fn real_process(proc: *mut Process) -> *mut Process {
 
 /// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread or outside a NIF call.
 pub(super) fn current_nif() -> Option<*const arinsal_nif::ErlNifEnv> {
-    let ptr = crate::erts_get_scheduler_data(|esdp| esdp.current_nif.get())?;
+    let ptr = crate::erts_get_scheduler_data(|esdp| esdp.current_nif())?;
     (!ptr.is_null()).then_some(ptr)
-}
-
-/// The NIF part of `beam_jit_call_nif`: `fp` of library `nif_mod` with the arguments in `reg`.
-/// An exception or a TRAP (`enif_schedule_nif`) returns `THE_NON_VALUE` with `c_p->freason`
-/// set.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif: erts_pre_nif
-// with `NifMod`, `(c_p->scheduler_data)->current_nif = &env`, `(*fp)(&env, arity, reg)`,
-// `current_nif = NULL`, `exception_thrown` -> THE_NON_VALUE, erts_post_nif), OTP-29.1.1.
-pub(crate) fn beam_jit_call_nif(
-    c_p: *mut Process,
-    (fp, nif_mod): (usize, usize),
-    reg: *mut Term,
-    arity: usize,
-) -> Term {
-    let Some(fptr) = crate::natives::raw::nif_fptr(fp) else {
-        crate::raw::beam_common_ffi::exception_fields(c_p.cast()).freason =
-            arinsal_term::exc::EXC_BADARG;
-        return Term::NON_VALUE;
-    };
-    let lib = ModuleNifPtr::from_address(nif_mod);
-    let mut env = raw::erts_pre_nif(c_p, &lib, std::ptr::null());
-    // ERTS_UNREQ_PROC_MAIN_LOCK affects only the lock checker (beam_common.h:103).
-    // MAIN stays held as the NIF calls back into runtime operations.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:647-655, OTP-29.1.1.
-    let env_ptr = &raw mut env;
-    crate::erts_get_scheduler_data(|esdp| {
-        debug_assert!(esdp.current_nif.get().is_null());
-        esdp.current_nif.set(env_ptr);
-    });
-    let result = raw::call_nif(&lib.library, env_ptr, fptr, (reg, arity));
-    crate::erts_get_scheduler_data(|esdp| {
-        debug_assert_eq!(esdp.current_nif.get(), env_ptr);
-        esdp.current_nif.set(std::ptr::null());
-    });
-    erts_post_nif(&mut env);
-    debug_assert!(!env.exiting);
-    if env.exception_thrown() {
-        return Term::NON_VALUE;
-    }
-    result
 }
 
 // Port of erts/emulator/beam/erl_nif.c:350-355 (erts_post_nif), OTP-29.1.1.
 fn erts_post_nif(env: &mut arinsal_nif::ErlNifEnv) {
     env.flush_env();
     env.free_tmp_objs();
-    let c_p = raw::env_process(env);
-    env.exiting = crate::raw::dirty_shadow::process_is_exiting(c_p);
 }
 
 /// Unload the NIF library bound to the old module instance.
@@ -303,8 +261,7 @@ fn schedule(
     dirty_flag: Option<arinsal_term::PsFlg>,
 ) -> Term {
     let Some(reg) = crate::erts_get_scheduler_data(|esdp| {
-        (!esdp.current_nif.get().is_null())
-            .then(|| crate::erts_sched_registers(esdp).x_reg_array_ptr())
+        (!esdp.current_nif().is_null()).then(|| crate::erts_sched_registers(esdp).x_reg_array_ptr())
     })
     .flatten() else {
         return Term::NON_VALUE;
@@ -386,14 +343,24 @@ fn schedule_locked(
         ),
         argv,
     );
+    keep_nif_mod(nep, env);
+    Term::NON_VALUE
+}
+
+/// `if (!ep->m)`: the first time a call is scheduled, or after `erts_nfunc_cleanup_nif_mod`, the
+/// wrapper takes a reference to the library of `env`.
+// Port of erts/emulator/beam/erl_nif.c:389-393 (schedule), OTP-29.1.1.
+fn keep_nif_mod(
+    nep: *mut crate::erl_nfunc_sched::ErtsNativeFunc,
+    env: *const arinsal_nif::ErlNifEnv,
+) {
     let ep = crate::erl_nfunc_sched::nfunc_at(nep);
     if ep.m == 0 {
-        // First time this call is scheduled: erts_refc_inc(&env->mod_nif->dynlib_refc, 2).
+        // erts_refc_inc(&env->mod_nif->dynlib_refc, 2).
         let lib = ModuleNifPtr::from_address(raw::env_module_nif(env));
         lib.library.ref_dynlib();
         ep.m = lib.as_ptr().expose_provenance();
     }
-    Term::NON_VALUE
 }
 
 /// NIF execution wrapper used by `enif_schedule_nif` for regular NIFs: it calls the actual
@@ -607,7 +574,7 @@ pub(crate) fn erts_call_dirty_nif<'p>(
         .read_band_mb(!(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC));
     let argv = crate::process::erts_dirty_sched_x_reg_array(|reg| reg.as_mut_ptr());
     let env_ptr = &raw mut env;
-    assert!(esdp.current_nif.replace(env_ptr).is_null());
+    assert!(esdp.dirty_nif.replace(env_ptr).is_null());
     // erts_proc_unlock(c_p, ERTS_PROC_LOCK_MAIN).
     drop(main);
     let library = &lib.library;
@@ -641,7 +608,7 @@ pub(crate) fn erts_call_dirty_nif<'p>(
     };
     // erts_proc_lock(c_p, ERTS_PROC_LOCK_MAIN).
     let mut main = process.lock_main();
-    assert_eq!(esdp.current_nif.replace(std::ptr::null()), env_ptr);
+    assert_eq!(esdp.dirty_nif.replace(std::ptr::null()), env_ptr);
     let mut c_p = crate::process::CP::new(process, &mut main);
     debug_assert_eq!(real_process(shadow), c_p.as_ptr());
     let exiting = c_p.state().read_acqb().intersects(psflg::EXITING);
@@ -694,6 +661,9 @@ pub(crate) fn erts_call_dirty_nif<'p>(
                     (&value as *const Term, 1),
                 );
             });
+            // A dirty NIF that raised after it scheduled a dirty NIF: `dirty_nif_exception` ran
+            // on this scheduler and has dropped the wrapper's reference.
+            keep_nif_mod(nep, env_ptr);
         }
         crate::raw::dirty_shadow::dirty_continuation(&mut c_p, abi.i, abi.arity);
     }

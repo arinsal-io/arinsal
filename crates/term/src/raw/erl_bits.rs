@@ -113,6 +113,7 @@ pub fn set_match_position(term: Term, position: usize) -> bool {
 
 /// End the unique writer's lifetime before sharing, matching, or sending a binary.
 // Port of erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
+#[inline]
 pub fn writable_finalize(term: Term) {
     if sub_bits_flags(term) & SUB_BITS_VOLATILE != 0 {
         let original = Term(boxed_word(term, 4));

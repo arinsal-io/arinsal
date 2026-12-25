@@ -79,9 +79,15 @@ pub type BeamJitCallBifFn = extern "C" fn(
     ErtsBifFunc,
     usize,
 ) -> arinsal_term::Term;
-/// `Eterm beam_jit_call_nif(Process *c_p, ErtsCodePtr I, Eterm *reg, BeamJitNifF *fp, struct erl_module_nif *NifMod)`.
-pub type BeamJitCallNifFn =
-    extern "C" fn(*mut crate::ProcessHeader, usize, *mut Term, usize, usize) -> Term;
+/// `Eterm beam_jit_post_nif(Process *c_p, ErlHeapFragment *live_hf_end, Eterm *reg, Eterm result, const ErtsCodeMFA *codemfa)`:
+/// the second half of `beam_jit_call_nif`, for a NIF with an after-effect.
+pub type BeamJitPostNifFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    usize,
+    *mut Term,
+    Term,
+    *const arinsal_term::ErtsCodeMfa,
+) -> Term;
 /// `ErtsMessage *beam_jit_decode_dist(Process *c_p, ErtsMessage *msgp)`.
 pub type BeamJitDecodeDistFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut crate::ErtsMessage) -> *mut crate::ErtsMessage;

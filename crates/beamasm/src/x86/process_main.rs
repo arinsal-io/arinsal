@@ -61,6 +61,11 @@ impl BeamGlobalAssembler {
         // timestamps.
         a.emit(|e| e.mov_mi(start_time_i, 0));
         a.emit(|e| e.mov_mi(start_time, 0));
+        // Beyond erts (docs/runtime/nif-call.md): the environment at rest.
+        for word in 0..crate::nif_env::WORDS {
+            let word = get_scheduler_reg_ref(crate::nif_env_offset(word * 8), 8);
+            a.emit(|e| e.mov_mi(word, 0));
+        }
         a.mov_imm(C_P, 0);
         a.mov_imm(FCALLS, 0);
         a.mov_imm(ARG3, 0);

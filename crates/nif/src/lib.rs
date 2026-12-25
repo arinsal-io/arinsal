@@ -364,7 +364,19 @@ pub(crate) struct EnvHeap {
     hp: *mut u64,
     hp_end: *mut u64,
     heap_frag: *mut arinsal_term::message::HeapFragment,
+    /// What the callback did that its end must handle (`AFTER_*`), 0 for most calls. Every
+    /// function with such an effect sets its bit, so the end of a call tests one word.
+    // Beyond erts (docs/runtime/nif-call.md).
+    after: u64,
 }
+
+/// `env->exception_thrown`: `enif_raise_exception` left the reason in `env->proc->fvalue`.
+const AFTER_EXCEPTION: u64 = 1 << 0;
+/// `env->tmp_obj_list` has objects to free (`free_tmp_objs`).
+const AFTER_TMP_OBJ: u64 = 1 << 1;
+/// `env->heap_frag` is the allocation area: `hp` belongs to `MBUF(p)`, not to the heap.
+const AFTER_HEAP_FRAG: u64 = 1 << 2;
+
 impl EnvHeap {
     // Port of erts/emulator/beam/erl_nif.c (enif_self), OTP-29.1.1.
     fn process_pid(&self) -> Option<Term> {
@@ -408,6 +420,7 @@ impl EnvHeap {
         let (fragment, mem, _, alloc_size) =
             self.proc_ref().mbuf_head().expect("erts_heap_alloc MBUF");
         self.heap_frag = fragment;
+        self.after |= AFTER_HEAP_FRAG;
         self.hp = hp.wrapping_add(need);
         self.hp_end = mem.wrapping_add(alloc_size);
         hp
@@ -416,7 +429,8 @@ impl EnvHeap {
     /// heap pointers back so an ordinary `HAlloc` can run.
     pub(crate) fn flush_env(&mut self) {
         if self.heap_frag.is_null() {
-            debug_assert_eq!(self.hp_end, self.proc_ref().heap_limit());
+            debug_assert_eq!(self.after & AFTER_HEAP_FRAG, 0);
+            debug_assert!(self.hp_end <= self.proc_ref().heap_limit());
             debug_assert!(self.hp >= self.proc_ref().abi.htop);
             let top = self.hp;
             self.proc_mut().abi.htop = top;
@@ -436,11 +450,13 @@ impl EnvHeap {
         match self.proc_ref().mbuf_head() {
             None => {
                 self.heap_frag = ptr::null_mut();
+                self.after &= !AFTER_HEAP_FRAG;
                 self.hp = self.proc_ref().abi.htop;
                 self.hp_end = self.proc_ref().heap_limit();
             }
             Some((fragment, mem, used, alloc_size)) => {
                 self.heap_frag = fragment;
+                self.after |= AFTER_HEAP_FRAG;
                 self.hp = mem.wrapping_add(used);
                 self.hp_end = mem.wrapping_add(alloc_size);
             }
@@ -541,12 +557,23 @@ pub struct ErlNifEnv {
     heap: EnvHeap,
     /// Temporary objects of the call (`alloc_tmp_obj`).
     tmp_obj_list: raw::TmpObjList,
-    /// `exception_thrown`: `enif_raise_exception` left the reason in `env->proc->fvalue`.
-    exception_thrown: bool,
     /// `env->tracee`, a borrowed Process pointer for the duration of a tracer callback.
     tracee: *const ProcessHeap,
-    /// The process's exit state after `erts_post_nif`.
-    pub exiting: bool,
+}
+
+/// Byte offsets of the fields native code fills before a call and reads after it
+/// (`call_nif_shared`), in the environment of a scheduler's register file.
+// Beyond erts (docs/runtime/nif-call.md).
+pub mod env_layout {
+    use super::{EnvHeap, ErlNifEnv};
+    use std::mem::offset_of;
+    pub const SIZE: usize = size_of::<ErlNifEnv>();
+    pub const ALIGN: usize = align_of::<ErlNifEnv>();
+    pub const MOD_NIF: usize = offset_of!(ErlNifEnv, mod_nif);
+    pub const PROC: usize = offset_of!(ErlNifEnv, heap) + offset_of!(EnvHeap, proc);
+    pub const HP: usize = offset_of!(ErlNifEnv, heap) + offset_of!(EnvHeap, hp);
+    pub const HP_END: usize = offset_of!(ErlNifEnv, heap) + offset_of!(EnvHeap, hp_end);
+    pub const AFTER: usize = offset_of!(ErlNifEnv, heap) + offset_of!(EnvHeap, after);
 }
 
 impl ErlNifEnv {
@@ -573,10 +600,9 @@ impl ErlNifEnv {
                 hp,
                 hp_end,
                 heap_frag: ptr::null_mut(),
+                after: 0,
             },
             tracee,
-            exception_thrown: false,
-            exiting: false,
             tmp_obj_list: raw::TmpObjList::default(),
         }
     }
@@ -615,7 +641,7 @@ impl ErlNifEnv {
     /// process by the dirty executor (`erts_flush_dirty_shadow_proc`).
     pub fn post_nif(mut self) -> bool {
         self.flush_env();
-        self.exception_thrown
+        self.exception_thrown()
     }
 
     /// Release the temporary objects that are valid only during the callback.
@@ -629,6 +655,7 @@ impl ErlNifEnv {
     // Port of erts/emulator/beam/erl_nif.c (alloc_tmp_obj, is_proc_bound), OTP-29.1.1.
     fn alloc_tmp_obj(&mut self, size: usize) -> &mut [u8] {
         let proc_bound = !self.mod_nif.is_null();
+        self.heap.after |= AFTER_TMP_OBJ;
         self.tmp_obj_list.alloc_tmp_obj(proc_bound, size)
     }
 
@@ -639,8 +666,29 @@ impl ErlNifEnv {
     }
 
     /// Whether this call raised an exception with `enif_raise_exception`.
+    #[inline(always)]
     pub fn exception_thrown(&self) -> bool {
-        self.exception_thrown
+        self.heap.after & AFTER_EXCEPTION != 0
+    }
+
+    /// The end of a callback that had an after-effect: `erts_post_nif`, then the state in which
+    /// native code finds the environment before the next call (`heap_frag`, `tmp_obj_list` and
+    /// `after` zero). Returns `exception_thrown`.
+    // Port of erts/emulator/beam/erl_nif.c:350-355 (erts_post_nif), OTP-29.1.1.
+    pub fn finish_call(&mut self) -> bool {
+        let exception = self.exception_thrown();
+        self.flush_env();
+        // `current_nif = NULL` before anything is freed or collected.
+        self.heap.proc = ptr::null_mut();
+        self.free_tmp_objs();
+        self.heap.heap_frag = ptr::null_mut();
+        self.heap.after = 0;
+        exception
+    }
+
+    /// Hand the top of the process heap to native code, which reloads HTOP from `env->hp`.
+    pub fn set_hp(&mut self, htop: *mut u64) {
+        self.heap.hp = htop;
     }
 
     /// The heap bound to this NIF environment.
@@ -950,7 +998,7 @@ impl ErtsModuleNif {
         let mut message = NifMessageEnv::with_module(self, tracee);
         let env = message.env();
         let result = call_fptr(env, fptr, (argv, argc));
-        if env.exception_thrown {
+        if env.exception_thrown() {
             return Term::NON_VALUE;
         }
         result

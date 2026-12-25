@@ -1223,18 +1223,7 @@ fn emit_nif_fragments(code: &mut CodeBuffer, labels: NifFragmentLabels, runtime:
     // call_nif_shared: ARG3 = I, just past an ErtsCodeInfo; reductions are checked in module
     // code, not here.
     code.bind(labels.call_nif_shared);
-    emit_enter_runtime(code, 6, RUNTIME_UPDATE);
-    code.emit(|encoder| {
-        encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        encoder.mov_reg(Gpr::x(1), ARG3)?;
-        crate::arm::beam_asm::load_x_reg_array(encoder, ARG3)?;
-        encoder.ldr_uoff(Gpr::x(3), Gpr::x(1), (4 + prologue) as u32)?;
-        encoder.ldr_uoff(Gpr::x(4), Gpr::x(1), (12 + prologue) as u32)?;
-        encoder.ldur(Gpr::x(5), Gpr::x(1), (16 + prologue) as i16)?;
-        encoder.mov_const(Gpr::x(17), addr(rt::beam_jit_call_nif as *const ()) as u64)?;
-        encoder.blr(Gpr::x(17))
-    });
-    emit_bif_nif_epilogue(code, &runtime_tail);
+    emit_call_nif_body(code, &runtime_tail);
 
     // call_bif_shared: ARG2 = BIF MFA, ARG3 = I (need not point past an MFA), ARG4 = the
     // function to call. "Heavy" BIFs need up-to-date `c_p->i`, `c_p->current` and
@@ -1290,7 +1279,7 @@ fn emit_nif_fragments(code: &mut CodeBuffer, labels: NifFragmentLabels, runtime:
     }
     code.emit(|encoder| encoder.subs_imm(Gpr::w(22), Gpr::w(22), 1, false));
     code.b_cond(Cond::Le, yield_label);
-    code.b(labels.call_nif_shared);
+    emit_call_nif_body(code, &runtime_tail);
     code.bind(yield_label);
     code.emit(|encoder| {
         encoder.ldur(Gpr::w(9), ARG3, CODE_MFA_ARITY - CODE_MFA_BYTES as i16)?;
@@ -1310,6 +1299,80 @@ fn emit_nif_fragments(code: &mut CodeBuffer, labels: NifFragmentLabels, runtime:
     code.b(context_switch);
 }
 
+/// `beam_jit_call_nif` in the fragment, with I in ARG3. The environment is the scheduler's
+/// (`SchedulerRegisters::nif_env`), of which a call fills four words. A callback without an
+/// after-effect (`env->after == 0`) leaves nothing to undo but `env->proc`; the others, and a
+/// process that wants a collection, go through `beam_jit_post_nif`.
+// Beyond erts (docs/runtime/nif-call.md). Port of
+// erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif) and
+// erts/emulator/beam/erl_nif.c:249-282, 350-355 (erts_pre_nif, erts_post_nif), OTP-29.1.1.
+fn emit_call_nif_body(code: &mut CodeBuffer, tail: &EpilogueTargets) {
+    use crate::bif::ErtsCodeMfa;
+    use crate::nif_env;
+    use core::mem::{offset_of, size_of};
+    const { assert!(nif_env::PROC == nif_env::MOD_NIF + 8 && nif_env::HP_END == nif_env::HP + 8) };
+    const MFA: usize = size_of::<ErtsCodeMfa>();
+    let prologue = crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE;
+    let env = |field| crate::nif_env_offset(field) as u32;
+    // TMP_MEM words 1 and 2: `codemfa`, `live_hf_end`.
+    let saved = crate::arm::beam_asm::tmp_mem_ref(1) as i16;
+    let (post, finished) = (code.new_label(), code.new_label());
+    let (reg, c_p, e, htop) = (Gpr::x(19), Gpr::x(21), Gpr::x(20), Gpr::x(23));
+
+    emit_enter_runtime(code, 6, RUNTIME_UPDATE);
+    code.emit(|encoder| {
+        encoder.add_imm(Gpr::x(0), reg, (env(0) & 0xfff) as u16, false)?;
+        encoder.add_imm(Gpr::x(0), Gpr::x(0), (env(0) >> 12) as u16, true)?;
+        // erts_pre_nif: `mod_nif`, `proc`, `hp = HEAP_TOP(p)`, `hp_end = HEAP_LIMIT(p)`.
+        // `env->proc` is `current_nif` too.
+        encoder.ldur(Gpr::x(9), Gpr::x(2), (12 + prologue) as i16)?;
+        encoder.stp(Gpr::x(9), c_p, Gpr::x(0), nif_env::MOD_NIF as i16)?;
+        encoder.sub_imm(
+            Gpr::x(10),
+            e,
+            (arinsal_term::s_reserved() * 8) as u16,
+            false,
+        )?;
+        encoder.stp(htop, Gpr::x(10), Gpr::x(0), nif_env::HP as i16)?;
+        // `c_p->current` is for handle_error and enif_schedule_nif.
+        encoder.sub_imm(Gpr::x(9), Gpr::x(2), MFA as u16, false)?;
+        encoder.str_uoff(Gpr::x(9), c_p, process::CURRENT as u32)?;
+        encoder.ldr_uoff(Gpr::x(10), c_p, process::MBUF as u32)?;
+        encoder.stp(Gpr::x(9), Gpr::x(10), reg, saved)?;
+        // `(*fp)(&env, arity, reg)`.
+        encoder.ldur(Gpr::x(8), Gpr::x(2), (4 + prologue) as i16)?;
+        encoder.ldr_uoff(Gpr::w(1), Gpr::x(9), offset_of!(ErtsCodeMfa, arity) as u32)?;
+        crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(2))?;
+        encoder.blr(Gpr::x(8))?;
+        encoder.ldr_uoff(Gpr::x(9), reg, env(nif_env::AFTER))?;
+        encoder.ldr_uoff(htop, reg, env(nif_env::HP))
+    });
+    code.cbnz(Gpr::x(9), post);
+    emit_gc_desired_test(code, post);
+
+    code.bind(finished);
+    code.emit(|encoder| encoder.str_uoff(Gpr::xzr(), reg, env(nif_env::PROC)));
+    emit_leave_runtime(
+        code,
+        6,
+        Update::REDUCTIONS
+            .union(Update::STACK)
+            .union(Update::CODE_INDEX),
+    );
+    emit_bif_nif_return(code, tail);
+
+    code.bind(post);
+    code.emit(|encoder| {
+        encoder.mov_reg(Gpr::x(3), Gpr::x(0))?;
+        encoder.mov_reg(Gpr::x(0), c_p)?;
+        encoder.ldp(Gpr::x(4), Gpr::x(1), reg, saved)?;
+        crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(2))?;
+        runtime_call(encoder, addr(rt::beam_jit_post_nif as *const ()))?;
+        encoder.ldr_uoff(htop, reg, env(nif_env::HP))
+    });
+    code.b(finished);
+}
+
 /// The common tail of `call_bif_shared` and `call_nif_shared`, entered with the result in
 /// ARG1 inside an entered runtime: return it to the continuation on E, context-switch on a
 /// trap, or raise with `c_p->current` as the BIF MFA.
@@ -1323,13 +1386,27 @@ struct EpilogueTargets {
 }
 
 fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) {
+    // Another process may have loaded new code and notified this one through the call, so the
+    // active code index is reloaded with the rest (`Update::eCodeIndex`).
+    emit_leave_runtime(
+        code,
+        6,
+        Update::HEAP_ALLOC
+            .union(Update::REDUCTIONS)
+            .union(Update::CODE_INDEX),
+    );
+    emit_bif_nif_return(code, tail);
+}
+
+/// The epilogue after the runtime is left, with the X registers still in their array: only a
+/// trap or an error reads them.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:630-719 (emit_bif_nif_epilogue),
+// OTP-29.1.1.
+fn emit_bif_nif_return(code: &mut CodeBuffer, tail: &EpilogueTargets) {
     const ARG3: Gpr = Gpr::x(2);
     const PROCESS_I: u32 = process::I as u32;
     const PROCESS_FREASON: u32 = process::FREASON as u32;
     const PROCESS_FLAGS: u32 = process::FLAGS as u32;
-    // Another process may have loaded new code and notified this one through the call, so the
-    // active code index is reloaded with the rest (`Update::eCodeIndex`).
-    emit_leave_runtime(code, 6, RUNTIME_UPDATE.union(Update::CODE_INDEX));
     let check_trap = code.new_label();
     let trap = code.new_label();
     let error = code.new_label();
@@ -1344,6 +1421,7 @@ fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) {
         encoder.ret(Gpr::x(30))
     });
     code.bind(check_trap);
+    emit_leave_runtime(code, 6, Update::X_REGS);
     code.emit(|encoder| {
         encoder.ldr_uoff(Gpr::x(9), Gpr::x(21), PROCESS_FREASON)?;
         encoder.cmp_imm(Gpr::x(9), TRAP_REASON, false)
@@ -1378,7 +1456,7 @@ fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) {
     code.bind(error);
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:705-718 (emit_bif_nif_epilogue,
     // `error`), OTP-29.1.1: the error address is the printable return address on E and the
-    // BIF MFA is `c_p->current` (set by call_bif_shared or beam_jit_call_nif).
+    // BIF MFA is `c_p->current` (set by call_bif_shared or call_nif_shared).
     code.emit(|encoder| encoder.mov_reg(Gpr::x(1), Gpr::x(20)));
     emit_enter_runtime(code, 6, Update::NONE);
     code.emit(|encoder| {

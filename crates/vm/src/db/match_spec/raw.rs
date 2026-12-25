@@ -556,6 +556,15 @@ pub(super) fn boxed_words_equal(term: Term, pc: *const u64, words: usize) -> boo
     arinsal_term::raw::boxed_object_words_equal(term, literal)
 }
 
+/// The internal reference emitted after `matchEqRef`, `make_internal_ref(pc)`, and its words.
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchEqRef), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn inline_ref(pc: *const u64) -> (Term, usize) {
+    let words = arinsal_term::raw::boxed_object_word_count(word_at(pc))
+        .expect("compiled match literal has a valid boxed header");
+    (arinsal_term::raw::make_boxed(pc.cast_mut()), words)
+}
+
 /// Interpret a DMC word emitted from a live term in the program heap.
 #[inline(always)]
 pub(super) fn term(word: u64) -> Term {

@@ -21,14 +21,22 @@ pub(super) fn restore_nif_heap(c_p: *mut crate::Process, saved: arinsal_term::Ni
     unsafe { (*c_p).heap.end_nif_call(saved) }
 }
 
-/// Set the MFA for error handling before calling the NIF.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:634 (beam_jit_call_nif), OTP-29.1.1.
-pub(crate) fn set_nif_current(
-    c_p: *mut arinsal_beamasm::ProcessHeader,
-    codemfa: *const arinsal_term::ErtsCodeMfa,
-) {
-    // SAFETY: BeamAsm passes the live, MAIN-locked process with its register state spilled.
-    unsafe { (*c_p).current = codemfa };
+/// The environment native code calls NIFs with: the one of the register file `reg` is in.
+// Beyond erts (docs/runtime/nif-call.md).
+pub(crate) fn sched_nif_env<'a>(reg: *mut Term) -> &'a mut arinsal_nif::ErlNifEnv {
+    use arinsal_beamasm::{SchedulerRegisters, nif_env};
+    use arinsal_nif::{ErlNifEnv, env_layout};
+    const {
+        assert!(env_layout::SIZE == nif_env::WORDS * 8 && env_layout::ALIGN == 8);
+        assert!(env_layout::MOD_NIF == nif_env::MOD_NIF && env_layout::PROC == nif_env::PROC);
+        assert!(env_layout::HP == nif_env::HP && env_layout::HP_END == nif_env::HP_END);
+        assert!(env_layout::AFTER == nif_env::AFTER);
+    };
+    let registers = SchedulerRegisters::from_reg(reg);
+    // SAFETY: `reg` is the running scheduler's register file, whose `nif_env` words have the
+    // layout of `ErlNifEnv` (above), start as its zero state and are reached by this scheduler
+    // only: by the running NIF, or by its caller before and after it.
+    unsafe { &mut *(&raw mut (*registers).nif_env).cast::<ErlNifEnv>() }
 }
 
 /// MAIN-protected heap used to build the load error term after the NIF callback returns.

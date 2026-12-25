@@ -454,13 +454,15 @@ unsafe extern "C" {
         function: crate::common::beam_jit_common_hpp::ErtsBifFunc,
         arity: usize,
     ) -> arinsal_term::Term;
-    /// `Eterm beam_jit_call_nif(Process *, ErtsCodePtr, Eterm *, BeamJitNifF *, erl_module_nif *)`.
-    pub safe fn beam_jit_call_nif(
+    /// `Eterm beam_jit_post_nif(Process *c_p, ErlHeapFragment *live_hf_end, Eterm *reg,
+    /// Eterm result, const ErtsCodeMFA *codemfa)`, called by `call_nif_shared` after a NIF with
+    /// an after-effect.
+    pub safe fn beam_jit_post_nif(
         c_p: *mut crate::ProcessHeader,
-        instruction: usize,
-        registers: *mut Term,
-        function: usize,
-        module: usize,
+        live_hf_end: usize,
+        reg: *mut Term,
+        result: Term,
+        codemfa: *const arinsal_term::ErtsCodeMfa,
     ) -> Term;
     /// `enum beam_jit_nif_load_ret beam_jit_load_nif(Process *, ErtsCodePtr, Eterm *)`.
     pub safe fn beam_jit_load_nif(
@@ -477,7 +479,7 @@ const _: crate::common::beam_jit_common_hpp::ErtsCallNifEarlyFn = erts_call_nif_
 const _: crate::common::beam_jit_common_hpp::ErtsPrintableReturnAddressFn =
     erts_printable_return_address;
 const _: crate::common::beam_jit_common_hpp::BeamJitCallBifFn = beam_jit_call_bif;
-const _: crate::common::beam_jit_common_hpp::BeamJitCallNifFn = beam_jit_call_nif;
+const _: crate::common::beam_jit_common_hpp::BeamJitPostNifFn = beam_jit_post_nif;
 const _: crate::common::beam_jit_common_hpp::BeamJitLoadNifFn = beam_jit_load_nif;
 
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp, OTP-29.1.1: the JIT-only runtime

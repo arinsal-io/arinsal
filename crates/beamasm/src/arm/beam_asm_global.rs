@@ -497,6 +497,11 @@ impl BeamGlobalAssembler {
             e.add_imm(SCHEDULER_REGS, Gpr::sp(), 0, false)?;
             e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, start_time_i)?;
             e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, start_time)?;
+            // Beyond erts (docs/runtime/nif-call.md): the environment at rest.
+            for word in 0..crate::nif_env::WORDS {
+                let word = crate::nif_env_offset(word * 8) as u32;
+                e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, word)?;
+            }
             e.mov_const(C_P, 0)?;
             e.mov_const(FCALLS, 0)?;
             e.mov_const(ARG3, 0)

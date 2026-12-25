@@ -1229,8 +1229,7 @@ mod tests {
                 | G::ILoopRecShared
                 | G::BifNifEpilogue
                 | G::CallBifShared
-                | G::CallLightBifShared
-                | G::CallNifShared => {
+                | G::CallLightBifShared => {
                     vec![active]
                 }
                 G::PlusBodyShared => vec![mfa_address(&crate::x86::instr_arith::PLUS_MFA)],
@@ -1307,6 +1306,14 @@ mod tests {
             if label == GlobalLabels::BsPrivateAppendShared {
                 // Beyond erts (docs/runtime/binary-append.md); the `bs_private_append_grow`
                 // tests of arinsal_vm compare its results with those of erl.
+                continue;
+            }
+            if matches!(
+                label,
+                GlobalLabels::CallNifShared | GlobalLabels::CallNifYieldHelper
+            ) {
+                // Beyond erts (docs/runtime/nif-call.md); the `nif_call_differential` tests of
+                // arinsal_vm compare what NIFs do with erl.
                 continue;
             }
             if label == GlobalLabels::ProcessMain {
@@ -1529,9 +1536,16 @@ mod tests {
             return;
         };
         let main = fragment_lines(&dump, "process_main");
-        let prologue = main[..4]
-            .iter()
-            .map(|line| crate::x86::jdump::erts_to_arinsal(line))
+        // Beyond erts: the register file in this frame ends with the NIF environment.
+        let nif_env = core::mem::size_of::<crate::SchedulerRegisters>()
+            - core::mem::offset_of!(crate::SchedulerRegisters, _nif_env_align);
+        let frame: usize = main[0].strip_prefix("sub rsp, ").unwrap().parse().unwrap();
+        let prologue = std::iter::once(format!("sub rsp, {}", frame + nif_env))
+            .chain(
+                main[1..4]
+                    .iter()
+                    .map(|line| crate::x86::jdump::erts_to_arinsal(line)),
+            )
             .collect::<Vec<_>>();
         let (Some(prologue), Some(zeros), Some(ones)) = (
             crate::x86::jdump::gnu_as(&prologue),
