@@ -4,7 +4,9 @@ use arinsal_a64::enc::{Cond, Gpr};
 
 use super::beam_asm::{TMP1, x_ref};
 use crate::beam_asm_global::{GlobalLabels, runtime_call};
-use crate::common::args::{ArgExport, ArgLabel, ArgLambda, ArgRegister, ArgSource, ArgWord};
+use crate::common::args::{
+    ArgExport, ArgLabel, ArgLambda, ArgRegister, ArgSource, ArgVal, ArgWord,
+};
 use crate::module::BeamModuleAssembler;
 use crate::rt::addr;
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -361,10 +363,21 @@ impl BeamModuleAssembler {
         bif: ArgWord,
         dst: ArgRegister,
     ) {
-        let (src1, src2) = self.load_two_sources(src1.into(), TMP1, src2.into(), Gpr::x(9));
-        self.code
-            .emit(|e| e.stp(src1, src2, Gpr::x(19), x_ref(0) as i16));
+        self.store_bif2_args(src1.into(), src2.into());
         self.emit_i_bif(fail, bif, dst)
+    }
+
+    fn store_bif2_args(&mut self, src1: ArgVal, src2: ArgVal) {
+        let (src1, src2) = self.load_two_sources(src1, TMP1, src2, Gpr::x(9));
+        self.code
+            .emit(|e| e.stp(src1, src2, Gpr::x(19), x_ref(0) as i16))
+    }
+
+    /// Calls a guard BIF of two arguments that raises if it fails; the result is in ARG1.
+    pub(crate) fn emit_i_bif2_call(&mut self, src1: ArgVal, src2: ArgVal, bif: ArgWord) {
+        self.store_bif2_args(src1, src2);
+        self.mov_arg_to_reg(Gpr::x(3), bif.into());
+        self.fragment_call(self.ga(GlobalLabels::IBifBodyShared))
     }
 
     /// `i_bif3 Src1 Src2 Src3 Fail Bif Dst`.

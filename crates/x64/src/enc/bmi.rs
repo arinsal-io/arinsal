@@ -10,6 +10,7 @@ const ANDN: Opcode = Opcode::m0f38(0xF2);
 const BZHI: Opcode = Opcode::m0f38(0xF5);
 const MULX: Opcode = Opcode::m0f38(0xF6).with_pp(Pp::PF2);
 const PEXT: Opcode = Opcode::m0f38(0xF5).with_pp(Pp::PF3);
+const RORX: Opcode = Opcode::m0f3a(0xF0).with_pp(Pp::PF2);
 const SARX: Opcode = Opcode::m0f38(0xF7).with_pp(Pp::PF3);
 const SHLX: Opcode = Opcode::m0f38(0xF7).with_pp(Pp::P66);
 const SHRX: Opcode = Opcode::m0f38(0xF7).with_pp(Pp::PF2);
@@ -127,6 +128,23 @@ impl Emitter {
     pub fn pext_rrr(&mut self, dst: Gp, src: Gp, mask: Gp) -> Result<(), EncodeError> {
         super::emit_logged!(self, "", "pext", [dst, src, mask], |this| {
             this.bmi_three(PEXT, dst, src, mask)
+        })
+    }
+
+    /// `rorx dst, src, count` with an immediate count (asmjit `a.rorx(Gp, Gp, Imm)`; BMI2).
+    pub fn rorx_rri(&mut self, dst: Gp, src: Gp, count: i64) -> Result<(), EncodeError> {
+        super::emit_logged!(self, "", "rorx", [dst, src, count], |this| {
+            let (d, size) = Self::bmi_id(dst)?;
+            let (s, _) = Self::bmi_id(src)?;
+            let count = u8::try_from(count).map_err(|_| EncodeError::InvalidImmediate(count))?;
+            this.vex_rm(
+                RORX.with_w(size == 8),
+                false,
+                d,
+                0,
+                Rm::Reg(s),
+                Imm::new(u64::from(count), 1),
+            )
         })
     }
 

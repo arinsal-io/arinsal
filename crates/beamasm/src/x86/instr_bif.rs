@@ -993,16 +993,22 @@ impl BeamModuleAssembler {
         self.emit_i_bif(&[src1.into(), src2.into(), src3.into()], fail, bif, dst)
     }
 
-    fn emit_i_bif(&mut self, args: &[ArgVal], fail: ArgLabel, bif: ArgWord, dst: ArgRegister) {
+    /// Calls a guard BIF that raises if it fails; the result is in RET.
+    pub(super) fn emit_i_bif_call(&mut self, args: &[ArgVal], bif: ArgWord) {
         self.emit_setup_guard_bif(args, bif);
+        let fragment = self.ga_get(GlobalLabels::IBifBodyShared);
+        self.safe_fragment_call(fragment);
+    }
+
+    fn emit_i_bif(&mut self, args: &[ArgVal], fail: ArgLabel, bif: ArgWord, dst: ArgRegister) {
         if fail.get() != 0 {
+            self.emit_setup_guard_bif(args, bif);
             let fragment = self.ga_get(GlobalLabels::IBifGuardShared);
             self.safe_fragment_call(fragment);
             let target = self.resolve_beam_label(fail);
             self.asm.jcc(CondCode::E, target);
         } else {
-            let fragment = self.ga_get(GlobalLabels::IBifBodyShared);
-            self.safe_fragment_call(fragment);
+            self.emit_i_bif_call(args, bif);
         }
         self.mov_arg_from_reg(dst.into(), RET)
     }

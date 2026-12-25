@@ -13,3 +13,9 @@ workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_erts_process = { path = "../erts_process" }
 arinsal_term.workspace = true
+
+[dev-dependencies]
+# A running node, for its lookup fragment.
+arinsal_beamasm = { path = "../beamasm" }
+arinsal_vm = { path = "../vm" }
+libc = "0.2"

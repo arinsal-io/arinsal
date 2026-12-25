@@ -58,10 +58,11 @@ impl BeamGlobalAssembler {
             ARG2,
             None,
         );
+        let walk = self.code.new_label();
         self.bind(GlobalLabels::IGetMapElementShared);
-        emit_i_get_map_element_shared(&mut self.code);
+        emit_i_get_map_element_shared(&mut self.code, walk);
         self.bind(GlobalLabels::IGetMapElementHashShared);
-        emit_i_get_map_element_hash_shared(&mut self.code);
+        emit_i_get_map_element_hash_shared(&mut self.code, walk);
         self.emit_linear_test(
             GlobalLabels::LinearUpdateMapSingleExactBody,
             GlobalLabels::UpdateMapSingleExactBodyLinearShared,
@@ -297,8 +298,6 @@ const TMP1: Gpr = Gpr::x(8);
 const TMP2: Gpr = Gpr::x(9);
 const TMP3: Gpr = Gpr::x(10);
 const TMP4: Gpr = Gpr::x(11);
-const TMP5: Gpr = Gpr::x(12);
-const TMP6: Gpr = Gpr::x(13);
 /// `_HEADER_MAP_SUBTAG_MASK` and `HAMT_SUBTAG_HEAD_FLATMAP`.
 const HEADER_MAP_SUBTAG_MASK: u64 = 0xfc;
 const HAMT_SUBTAG_HEAD_FLATMAP: u16 = 0x2c;
@@ -306,11 +305,11 @@ const HAMT_SUBTAG_HEAD_FLATMAP: u16 = 0x2c;
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
 /// `MAP_HEADER_FLATMAP_SZ` (erl_map.h): the header, size and keys words of `flatmap_t`.
 const MAP_HEADER_FLATMAP_SZ: u64 = 3;
-const HAMT_MAX_LEVEL: u16 = 16;
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:316-361 (emit_i_get_map_element_shared),
-// OTP-29.1.1. ARG1 = map, ARG2 = key; the result is in ARG1 and ZF is set on success.
-fn emit_i_get_map_element_shared(code: &mut CodeBuffer) {
+// OTP-29.1.1. ARG1 = map, ARG2 = key; the result is in ARG1 and ZF is set on success. Beyond
+// erts, `walk` is bound to the search of the tree, which both lookup fragments share.
+fn emit_i_get_map_element_shared(code: &mut CodeBuffer, walk: Label) {
     let generic = code.new_label();
     let hashmap = code.new_label();
     code.emit(|e| {
@@ -345,23 +344,21 @@ fn emit_i_get_map_element_shared(code: &mut CodeBuffer) {
 
     code.bind(hashmap);
     emit_internal_hash_helper(code);
+    code.bind(walk);
     emit_hashmap_get_element(code)
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:493-509
 // (emit_i_get_map_element_hash_shared), OTP-29.1.1. ARG1 = map, ARG2 = key, ARG3 = hash.
-fn emit_i_get_map_element_hash_shared(code: &mut CodeBuffer) {
-    let hashmap = code.new_label();
+fn emit_i_get_map_element_hash_shared(code: &mut CodeBuffer, walk: Label) {
     code.emit(|e| {
         e.and_imm(ARG1, ARG1, !7)?;
         e.ldp(ARG4, ARG5, ARG1, 0)?;
         e.and_imm(TMP1, ARG4, HEADER_MAP_SUBTAG_MASK)?;
         e.cmp_imm(TMP1, HAMT_SUBTAG_HEAD_FLATMAP, false)
     });
-    code.b_cond(Cond::Ne, hashmap);
-    emit_flatmap_get_element(code);
-    code.bind(hashmap);
-    emit_hashmap_get_element(code)
+    code.b_cond(Cond::Ne, walk);
+    emit_flatmap_get_element(code)
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:25-60 (emit_internal_hash_helper),
@@ -384,90 +381,163 @@ fn emit_internal_hash_helper(code: &mut CodeBuffer) {
     });
 }
 
-// Port of erts/emulator/beam/jit/arm/instr_map.cpp:80-187 (emit_hashmap_get_element),
-// OTP-29.1.1. ARG1 = untagged root, ARG2 = key, ARG3 = key hash, ARG4 = node header.
-// The result is in ARG1 and ZF is set on success; every path returns.
+/// Expected keys below a node from which all of its 16 slots are in use: with 128 keys one is
+/// empty in 0.5 % of the nodes.
+const FULL_NODE_KEYS: u16 = 128;
+/// Expected keys below a node from which a child is a node rather than a leaf: 95 % with 48 keys.
+const INNER_CHILD_KEYS: u16 = 48;
+
+/// The slot of the child for the lowest digit of the complemented hash in `hash`, into `index`:
+/// how many bits of `bitmap` are set up to and including that of the digit. If the digit's own
+/// bit is clear, the key is not in the map, and any other child will do: its leaves have other
+/// keys. If there is no child up to the digit either, slot 1 is the first: every node has a
+/// child, but the word before it is no term, at the root the number of keys. `bitmap` is lost.
+fn emit_child_index(code: &mut CodeBuffer, index: Gpr, bitmap: Gpr, hash: Gpr) {
+    code.emit(|e| {
+        // 63 - digit, modulo the 64 bits of the shift.
+        e.orr_imm(index, hash, 0x30)?;
+        e.lsl_reg(bitmap, bitmap, index)?;
+        e.fmov_d_from_x(VecReg(0), bitmap)?;
+        e.cnt_8b(VecReg(0), VecReg(0))?;
+        e.addv_8b(VecReg(0), VecReg(0))?;
+        e.fmov_x_from_d(index, VecReg(0))?;
+        e.cmp_imm(index, 0, false)?;
+        e.cinc(index, index, Cond::Eq)
+    });
+}
+
+// Replaces erts/emulator/beam/jit/arm/instr_map.cpp:80-187 (emit_hashmap_get_element),
+// OTP-29.1.1, with the walk of docs/runtime/map-lookup.md. ARG1 = untagged root, ARG2 = key,
+// ARG3 = key hash, ARG4 = the root's header, ARG5 = map size. The result is in ARG1 and ZF is
+// set on success; every path returns.
 fn emit_hashmap_get_element(code: &mut CodeBuffer) {
-    let (node, key, key_hash, header) = (ARG1, ARG2, ARG3, ARG4);
-    let (depth, index) = (TMP5, TMP6);
+    let (node, key, hash, bitmap, size) = (ARG1, ARG2, ARG3, ARG4, ARG5);
+    let (child, slot, below) = (TMP1, TMP2, TMP3);
+    let full = code.new_label();
+    let sparse = code.new_label();
+    let pair = code.new_label();
+    let leaf = code.new_label();
+    let not_leaf = code.new_label();
     let node_loop = code.new_label();
-    let done = code.new_label();
-    let leaf_node = code.new_label();
-    let skip_index_adjustment = code.new_label();
     let collision_node = code.new_label();
-    // The root header is two words long; child headers are one word.
     code.emit(|e| {
-        e.add_imm(node, node, 16, false)?;
-        e.mov_reg(depth, Gpr::xzr())
+        e.ubfx(bitmap, bitmap, 16, 16)?;
+        // The root has a size word between its header and its children.
+        e.add_imm(node, node, 8, false)
     });
-    code.bind(node_loop);
+
+    // The nodes that are full for a map of this size: the digit is the slot, and the next node
+    // is known before the header of this one has been read.
+    code.bind(full);
+    code.emit(|e| e.cmp_imm(size, FULL_NODE_KEYS, false));
+    code.b_cond(Cond::Cc, sparse);
+    code.emit(|e| e.eor_imm(TMP4, bitmap, 0xffff));
+    code.cbnz(TMP4, sparse);
     code.emit(|e| {
-        e.and_imm(index, key_hash, 0xf)?;
-        e.lsr_imm(key_hash, key_hash, 4)?;
-        e.add_imm(depth, depth, 1, false)?;
-        // Fully populated nodes have the index as the entry offset.
-        e.asr_imm(Gpr::w(3), Gpr::w(3), 16)?;
-        e.cmn_imm(Gpr::w(3), 1, false)
+        e.and_imm(TMP4, hash, 0xf)?;
+        e.add_imm(node, node, 8, false)?;
+        e.ldr_regoff(child, node, TMP4, 3)?;
+        e.lsr_imm(hash, hash, 4)?;
+        e.lsr_imm(size, size, 4)?;
+        e.and_imm(node, child, !7)
     });
-    code.b_cond(Cond::Eq, skip_index_adjustment);
-    code.emit(|e| e.lsr_reg(TMP1, header, index));
-    // ZF is clear here, so the return sequence reports a miss.
-    code.tbz(TMP1, 0, done);
-    // The entry offset is the number of bitmap bits set below our index.
+    code.tbz(child, 1, leaf);
+    code.emit(|e| e.ldrh_uoff(bitmap, node, 2));
+    code.b(full);
+
+    // One level whose child is very likely a node.
+    code.bind(sparse);
     code.emit(|e| {
-        e.lsl_reg(TMP2, TMP1, index)?;
+        e.mov_const(TMP4, u64::MAX)?;
         e.eor_reg(
-            TMP1,
-            TMP2,
+            hash,
+            hash,
             Shifted {
-                reg: header,
+                reg: TMP4,
                 shift: Shift::Lsl,
                 amount: 0,
             },
         )?;
-        e.fmov_d_from_x(VecReg(0), TMP1)?;
-        e.cnt_8b(VecReg(0), VecReg(0))?;
-        e.addv_8b(VecReg(0), VecReg(0))?;
-        e.fmov_x_from_d(index, VecReg(0))
+        e.cmp_imm(size, INNER_CHILD_KEYS, false)
     });
-    code.bind(skip_index_adjustment);
+    code.b_cond(Cond::Cc, pair);
+    emit_child_index(code, TMP4, bitmap, hash);
     code.emit(|e| {
-        e.ldr_regoff(TMP1, node, index, 3)?;
-        e.and_imm(node, TMP1, !7)
+        e.ldr_regoff(child, node, TMP4, 3)?;
+        e.lsr_imm(hash, hash, 4)?;
+        e.and_imm(node, child, !7)
     });
-    // A leaf is a list cell, not a boxed node.
-    code.tbnz(TMP1, 0, leaf_node);
-    code.emit(|e| {
-        e.ldr_post(header, node, 8)?;
-        e.cmp_imm(depth, HAMT_MAX_LEVEL, false)
-    });
-    code.b_cond(Cond::Ne, node_loop);
-    code.b(collision_node);
+    code.tbz(child, 1, leaf);
+    code.emit(|e| e.ldrh_uoff(bitmap, node, 2));
 
-    code.bind(leaf_node);
+    // Two levels without a branch on the kind of the first child, which nothing can predict: the
+    // second step leaves a leaf where it is.
+    code.bind(pair);
+    emit_child_index(code, slot, bitmap, hash);
+    code.emit(|e| {
+        e.ldr_regoff(child, node, slot, 3)?;
+        e.add_reg(slot, node, slot, Shift::Lsl, 3)?;
+        e.and_imm(node, child, !7)?;
+        // Of a leaf these are bits of the key, and the index is not used.
+        e.ldrh_uoff(bitmap, node, 2)?;
+        e.lsr_imm(TMP4, hash, 4)
+    });
+    emit_child_index(code, below, bitmap, TMP4);
+    code.emit(|e| {
+        e.add_reg(below, node, below, Shift::Lsl, 3)?;
+        e.tst_imm(child, 2)?;
+        e.csel(below, below, slot, Cond::Ne)?;
+        e.ldr_uoff(child, below, 0)?;
+        e.and_imm(node, child, !7)
+    });
+    code.tbz(child, 0, not_leaf);
+
+    code.bind(leaf);
     code.emit(|e| {
         e.ldp(TMP1, ARG1, node, 0)?;
-        e.cmp_reg(TMP1, key, Shift::Lsl, 0)
+        e.cmp_reg(TMP1, key, Shift::Lsl, 0)?;
+        e.ret(Gpr::x(30))
     });
-    code.bind(done);
-    code.emit(|e| e.ret(Gpr::x(30)));
+
+    // The levels below, one at a time.
+    code.bind(not_leaf);
+    code.emit(|e| e.lsr_imm(hash, hash, 8));
+    code.bind(node_loop);
+    code.emit(|e| {
+        e.ldr_uoff(bitmap, node, 0)?;
+        e.tst_imm(bitmap, 0x3f)
+    });
+    code.b_cond(Cond::Eq, collision_node);
+    code.emit(|e| e.ubfx(bitmap, bitmap, 16, 16));
+    emit_child_index(code, TMP4, bitmap, hash);
+    code.emit(|e| {
+        e.ldr_regoff(child, node, TMP4, 3)?;
+        e.lsr_imm(hash, hash, 4)?;
+        e.and_imm(node, child, !7)
+    });
+    code.tbnz(child, 0, leaf);
+    code.b(node_loop);
 
     // A collision node is a tuple of leaves searched linearly.
     code.bind(collision_node);
     let linear_loop = code.new_label();
-    code.emit(|e| e.lsr_imm(TMP1, header, 6 - 3));
+    let done = code.new_label();
+    code.emit(|e| e.lsr_imm(TMP1, bitmap, 6 - 3));
     code.bind(linear_loop);
     code.emit(|e| {
-        e.sub_imm(TMP1, TMP1, 8, false)?;
         e.ldr_regoff(TMP2, node, TMP1, 0)?;
         e.and_imm(TMP2, TMP2, !7)?;
         e.ldp(TMP3, TMP4, TMP2, 0)?;
         e.cmp_reg(key, TMP3, Shift::Lsl, 0)?;
-        e.csel(ARG1, node, TMP4, Cond::Ne)
+        e.sub_imm(TMP1, TMP1, 8, false)
     });
     code.b_cond(Cond::Eq, done);
     code.cbnz(TMP1, linear_loop);
-    code.emit(|e| e.ret(Gpr::x(30)));
+    code.bind(done);
+    code.emit(|e| {
+        e.mov_reg(ARG1, TMP4)?;
+        e.ret(Gpr::x(30))
+    });
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:196-221 (emit_flatmap_get_element),

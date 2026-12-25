@@ -5,6 +5,7 @@
 use super::read_word;
 use arinsal_term::raw::term_from_bits;
 use arinsal_term::{Header, Term, exact_eq, internal_hash};
+use std::hint::select_unpredictable;
 use std::ptr::NonNull;
 
 /// Returns the address of a value in a live flatmap or HAMT.
@@ -89,49 +90,119 @@ fn flatmap_get_boxed_ptr(
 
 /// The HAMT arm of `erts_maps_get` with the key's hash already computed.
 // Port of erts/emulator/beam/erl_map.c:2424-2474 (erts_hashmap_get), OTP-29.1.1.
-pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<NonNull<Term>> {
-    // SAFETY: callers checked that the term is a live HAMT head.
-    let ptr = unsafe { map.raw_ptr() };
-    let mut node_ptr = ptr.wrapping_add(1);
-    let mut node_header = Header::from_bits(read_word(ptr, 0));
-    loop {
-        let bitmap = node_header.hamt_bitmap();
-        let mut index = usize::try_from(hash & 0xf).unwrap();
-        if bitmap != u16::MAX {
-            let bit = 1_u16 << index;
-            if bitmap & bit == 0 {
-                return None;
-            }
-            index = (bitmap & (bit - 1)).count_ones() as usize;
-        }
-        let child = term_from_bits(read_word(node_ptr, index + 1));
-        if child.tagged_word() & 3 == 1 {
-            // SAFETY: the list child is a live two-word leaf.
-            let pair = unsafe { child.raw_ptr() };
-            return if exact_eq(term_from_bits(read_word(pair, 0)), key) {
-                leaf_value(pair)
-            } else {
-                None
-            };
-        }
+pub(crate) fn hashmap_get_ptr(map: Term, key: Term, hash: u64) -> Option<NonNull<Term>> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: the processor has the instruction.
+        return unsafe { walk_popcnt(map, key, hash) };
+    }
+    walk(map, key, hash)
+}
 
+/// [`walk`] with the children of a node counted by one instruction.
+///
+/// # Safety
+/// The processor has `popcnt`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn walk_popcnt(map: Term, key: Term, hash: u64) -> Option<NonNull<Term>> {
+    walk(map, key, hash)
+}
+
+/// Expected keys below a node from which all of its 16 slots are in use, and from which a child
+/// is a node rather than a leaf.
+const FULL_NODE_KEYS: usize = 128;
+const INNER_CHILD_KEYS: usize = 48;
+
+/// The walk of generated code (`emit_hashmap_get_element`) for every kind of key: full nodes
+/// without their bitmap, then two levels without a branch on the kind of the first child.
+#[inline(always)]
+fn walk(map: Term, key: Term, mut hash: u64) -> Option<NonNull<Term>> {
+    /// The bits of the bitmap up to and including that of the hash digit, moved up to bit 31. The
+    /// digit's own bit is the uppermost: if it is clear, the key is not in the map.
+    #[inline(always)]
+    fn up_to_digit(bitmap: u16, hash: u64) -> u32 {
+        u32::from(bitmap) << (31 - (hash & 0xf))
+    }
+    let is_absent = |bits: u32| bits >> 31 == 0;
+    /// The slot of the digit's child, or the one before it if there is none. Slot 1 in place of
+    /// the header, so that there always is a child to be read.
+    #[inline(always)]
+    fn child_index(bits: u32) -> usize {
+        bits.count_ones().max(1) as usize
+    }
+    /// The bitmap of a node, or some bits of the key of a leaf.
+    #[inline(always)]
+    fn node_bitmap(node: *const u64) -> u16 {
+        Header::from_bits(read_word(node, 0)).hamt_bitmap()
+    }
+    let untag = |child: u64| (child & !3) as *const u64;
+    let is_node = |child: u64| child & 2 != 0;
+    let leaf = |child: u64| {
+        let pair = untag(child);
+        exact_eq(term_from_bits(read_word(pair, 0)), key)
+            .then(|| leaf_value(pair))
+            .flatten()
+    };
+
+    // SAFETY: callers checked that the term is a live HAMT head.
+    let mut node = unsafe { map.raw_ptr() };
+    let mut keys = usize::try_from(read_word(node, 1)).unwrap();
+    let mut bitmap = node_bitmap(node);
+    // The root has a size word before its children.
+    node = node.wrapping_add(1);
+    while keys >= FULL_NODE_KEYS && bitmap == u16::MAX {
+        let child = read_word(node, 1 + (hash & 0xf) as usize);
         hash >>= 4;
-        // SAFETY: a non-leaf child is a live boxed node.
-        node_ptr = unsafe { child.raw_ptr() };
-        node_header = Header::from_bits(read_word(node_ptr, 0));
-        if node_header.thing_subtag() == 0 {
-            let arity = node_header.arityval();
-            for index in 0..arity {
-                let leaf = term_from_bits(read_word(node_ptr, index + 1));
-                // SAFETY: every collision tuple slot holds a live two-word leaf.
-                let pair = unsafe { leaf.raw_ptr() };
-                if exact_eq(term_from_bits(read_word(pair, 0)), key) {
-                    return leaf_value(pair);
-                }
-            }
+        keys >>= 4;
+        if !is_node(child) {
+            return leaf(child);
+        }
+        node = untag(child);
+        bitmap = node_bitmap(node);
+    }
+    if keys >= INNER_CHILD_KEYS {
+        let bits = up_to_digit(bitmap, hash);
+        if is_absent(bits) {
             return None;
         }
+        let child = read_word(node, child_index(bits));
+        hash >>= 4;
+        if !is_node(child) {
+            return leaf(child);
+        }
+        node = untag(child);
+        bitmap = node_bitmap(node);
     }
+    let first_bits = up_to_digit(bitmap, hash);
+    let slot = node.wrapping_add(child_index(first_bits));
+    let first = read_word(slot, 0);
+    node = untag(first);
+    let second_bits = up_to_digit(node_bitmap(node), hash >> 4);
+    let below = node.wrapping_add(child_index(second_bits));
+    let has_second = is_node(first);
+    let mut child = read_word(select_unpredictable(has_second, below, slot), 0);
+    // Unlike generated code, this does not leave it to the comparison of the leaf's key, which can
+    // be a long one.
+    if is_absent(first_bits & select_unpredictable(has_second, second_bits, u32::MAX)) {
+        return None;
+    }
+    hash >>= 8;
+    while is_node(child) {
+        node = untag(child);
+        let header = Header::from_bits(read_word(node, 0));
+        if header.thing_subtag() == 0 {
+            // A collision node, a tuple of leaves.
+            return (1..=header.arityval()).find_map(|index| leaf(read_word(node, index)));
+        }
+        let bits = up_to_digit(header.hamt_bitmap(), hash);
+        if is_absent(bits) {
+            return None;
+        }
+        child = read_word(node, child_index(bits));
+        hash >>= 4;
+    }
+    leaf(child)
 }
 
 /// The value slot of the `[Key | Value]` leaf at `pair`.

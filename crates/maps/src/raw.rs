@@ -2,7 +2,6 @@
 
 use crate::{CheckedFlatMap, header};
 use arinsal_term::raw::{MapRef, halloc_uninit, term_from_bits};
-use arinsal_term::{ExitMode, erts_exit};
 use arinsal_term::{HeapAlloc, Term};
 use std::mem::MaybeUninit;
 
@@ -125,12 +124,6 @@ const MAP_HEADER_HAMT_HEAD_ARRAY: u64 = header(2, 0xffff);
 /// `hashmap_bitcount`.
 const fn hashmap_bitcount(word: u16) -> u32 {
     word.count_ones()
-}
-/// `erts_exit(ERTS_ERROR_EXIT, "bad primary tag %p\r\n", node)`.
-#[cold]
-#[inline(never)]
-fn bad_primary_tag(node: u64) -> ! {
-    erts_exit(ExitMode::Abort, &format!("bad primary tag {node:#x}\r\n"))
 }
 /// `hashmap_index`.
 #[inline(always)]

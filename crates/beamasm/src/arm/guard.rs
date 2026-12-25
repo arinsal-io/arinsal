@@ -1626,10 +1626,10 @@ impl BeamModuleAssembler {
         self.flush_var(dst);
     }
 
-    /// Emits the inlined `is_map_key/2` for a source known to be a map. Any other source is
-    /// the `i_bif2` call of the loader (`emit_bif_by_identity`).
+    /// Emits `is_map_key/2`: the test for a map as in `map_get/2`, then the lookup. Any other
+    /// source fails the guard, or raises through the BIF.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:799-825 (emit_bif_is_map_key),
-    // OTP-29.1.1.
+    // OTP-29.1.1, which calls the BIF for every source that is not known to be a map.
     pub fn emit_bif_is_map_key(
         &mut self,
         bif: ArgWord,
@@ -1638,22 +1638,52 @@ impl BeamModuleAssembler {
         src: ArgSource,
         destination: ArgRegister,
     ) {
-        let map = src.into();
-        if !self.exact_type(map, type_id::MAP) {
+        let map = ArgVal::from(src);
+        if self.masked_types(map, type_id::MAP) == type_id::NONE {
             self.emit_i_bif2(key, src, fail, bif, destination);
             return;
         }
-        let (key, destination) = (key.into(), destination.into());
+        let (key, destination) = (ArgVal::from(key), destination.into());
+        let raise =
+            (fail.get() == 0 && !self.exact_type(map, type_id::MAP)).then(|| self.code.new_label());
         self.mov_arg_to_reg(ARG1, map);
         self.mov_arg_to_reg(ARG2, key);
-        if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE) {
+        if !self.exact_type(map, type_id::MAP) {
+            let not_map = raise.unwrap_or_else(|| self.resolve_beam_label(fail));
+            if !self.always_one_of(map, type_id::ALWAYS_BOXED) {
+                self.emit_is_boxed(not_map, ARG1);
+            }
+            if self.masked_types(map, type_id::MAYBE_BOXED) != type_id::MAP {
+                self.code.emit(|e| {
+                    e.ldur(TMP1, ARG1, -2)?;
+                    e.and_imm(TMP1, TMP1, 0x3f)?;
+                    e.cmp_imm(TMP1, 0x2c, false)
+                });
+                self.code.b_cond(Cond::Ne, not_map);
+            }
+        }
+        let present = if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE) {
             self.fragment_call(self.ga(GlobalLabels::IGetMapElementShared));
-            self.emit_cond_to_bool(Cond::Eq, destination);
+            Cond::Eq
         } else {
             self.emit_get_map_element_call(addr(rt::get_map_element as *const ()));
             self.code.emit(|e| e.cmp_imm(ARG1, 0, false));
-            self.emit_cond_to_bool(Cond::Ne, destination);
-        }
+            Cond::Ne
+        };
+        let Some(raise) = raise else {
+            return self.emit_cond_to_bool(present, destination);
+        };
+        let done = self.code.new_label();
+        self.code.emit(|e| {
+            e.mov_const(TMP3, 0x4b)?;
+            e.mov_const(TMP4, 0x0b)?;
+            e.csel(ARG1, TMP3, TMP4, present)
+        });
+        self.code.b(done);
+        self.code.bind(raise);
+        self.emit_i_bif2_call(key, map, bif);
+        self.code.bind(done);
+        self.mov_reg_to_arg(destination, ARG1)
     }
 
     /// Emits `map_get/2`: a failing guard branches to its label, a failing body call raises

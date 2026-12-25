@@ -7,7 +7,7 @@ use arinsal_term::{ProcessHeap, from_owned};
 const MODULE: &str = "maps_moved_differential";
 const SOURCE: &str = r#"
 -module(maps_moved_differential).
--export([run/1, run_reductions/1, run_trap_probe/1, project/2]).
+-export([run/1, run_reductions/1, run_trap_probe/1]).
 
 norm(M) when is_map(M) -> {map, lists:sort([{norm(K), norm(V)} || {K, V} <- maps:to_list(M)])};
 norm(T) when is_tuple(T) -> list_to_tuple([norm(E) || E <- tuple_to_list(T)]);
@@ -54,9 +54,6 @@ run_trap_probe(Size) ->
         {keys, Map},
         {values, Map}
     ]).
-
-project(Map, keys) -> maps:keys(Map);
-project(Map, values) -> maps:values(Map).
 "#;
 
 fn map_case(name: &str, args: Vec<O>) -> O {
@@ -174,65 +171,19 @@ fn moved_maps_bifs_match_otp_through_vm() {
 
 #[test]
 fn moved_maps_projection_collision_nodes_match_otp_through_vm() {
+    // The fixture makes the maps: an argument travels in the external format, which knows no nodes.
+    const MODULE: &str = "map_walk_differential";
+    const SOURCE: &str = include_str!("map_walk_differential.erl");
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
-    let pairs = [(1_i64, 10_i64), (2, 20), (3, 30)];
-    let expected_map = O::Map(
-        pairs
-            .iter()
-            .map(|(key, value)| (O::Int(*key), O::Int(*value)))
-            .collect(),
-    );
+    let CallResult::Ok(expected) = reference.call(MODULE, "projections", &[]) else {
+        panic!("OTP collision fixture failed");
+    };
     let mut vm = crate::common::node();
-    let mut heap = ProcessHeap::with_words(256);
-    let entries = pairs.map(|(key, value)| {
-        (
-            0,
-            arinsal_term::Term::small(key).unwrap(),
-            arinsal_term::Term::small(value).unwrap(),
-        )
-    });
-    let mut leaves = arinsal_term::hashmap_leaves_hashed(&entries, &mut heap);
-    let map = arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap).unwrap();
-    assert!(map.is_hashmap());
-
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    for (name, selector) in [("keys", "keys"), ("values", "values")] {
-        let expected = reference.call(
-            MODULE,
-            "project",
-            &[expected_map.clone(), O::atom(selector)],
-        );
-        let expected_values = match &expected {
-            CallResult::Ok(O::List { elems, tail }) if tail.as_ref() == &O::Nil => elems
-                .iter()
-                .map(|term| match term {
-                    O::Int(value) => *value,
-                    other => panic!("unexpected OTP projection element: {other:?}"),
-                })
-                .collect::<Vec<_>>(),
-            other => panic!("OTP maps:{name} did not return a proper list: {other:?}"),
-        };
-        let selector = O::atom(selector);
-        let selector = from_owned(&selector, &mut heap).expect("allocate projection selector");
-        let actual = vm
-            .eval_scheduled(MODULE, "project", &[map, selector], 1)
-            .unwrap_or_else(|error| panic!("VM maps:{name} failed: {error}"));
-        let actual_values = match &actual.term {
-            O::List { elems, tail } if tail.as_ref() == &O::Nil => elems
-                .iter()
-                .map(|term| match term {
-                    O::Int(value) => *value,
-                    other => panic!("unexpected VM projection element: {other:?}"),
-                })
-                .collect::<Vec<_>>(),
-            other => panic!("VM maps:{name} returned {other:?}"),
-        };
-        let mut actual_values = actual_values;
-        let mut expected_values = expected_values;
-        actual_values.sort_unstable();
-        expected_values.sort_unstable();
-        similar_asserts::assert_eq!(actual_values, expected_values, "maps:{name} collision node");
-    }
+    let actual = vm
+        .eval_scheduled(MODULE, "projections", &[], 1)
+        .expect("run collision fixture");
+    similar_asserts::assert_eq!(expected, actual.term);
 }

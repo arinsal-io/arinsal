@@ -234,8 +234,11 @@ name = "arinsal_maps"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_beamasm",
  "arinsal_erts_process",
  "arinsal_term",
+ "arinsal_vm",
+ "libc",
 ]
 
 [[package]]

@@ -27,7 +27,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [ETS lookups that do not wait for each other](runtime/ets-lock-free-reads.md): a version in each row shows that a lookup got a whole row; writers lock as in OTP
 - [Short ETS rows](runtime/ets-flat-copy.md): a row whose values fit in words is copied as one block
 - [The hash and the comparison of a table key](runtime/table-key-hash.md): the hash values of OTP, computed in registers
-- [Finding a key in a small map](runtime/map-lookup.md): four keys per turn
+- [Finding a key in a map](runtime/map-lookup.md): the maps of OTP, searched so that the processor has less to guess
 - [Merging large maps word by word](runtime/map-merge.md): the merge of OTP, with loads that do not wait for the stores before them
 - [The empty map literal](runtime/empty-map-literal.md): one empty map per node, shared by everybody
 
