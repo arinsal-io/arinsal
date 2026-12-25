@@ -18,10 +18,17 @@ run() ->
     timer:sleep(20),
     erlang:send(A, hello, [priority]),
     exit(P, kill),
-    Refs = [begin R = monitor(process, P), P ! N, R end || N <- lists:seq(1, 30000)],
+    %% Many processes with few monitors each: test builds check the whole monitor tree of a
+    %% process after every insert.
+    Ms = [spawn_opt(fun() -> Me ! {self(), monitor_and_wait(P)} end, [{priority, max}])
+          || _ <- lists:seq(1, 100)],
     process_flag(priority, normal),
-    [Why] = lists:usort([receive {'DOWN', R, process, P, W} -> W after 60000 -> hang end || R <- Refs]),
+    [Why] = lists:usort(lists:append([receive {M, W} -> W after 60000 -> [hang] end || M <- Ms])),
     Why.
+
+monitor_and_wait(P) ->
+    Refs = [begin R = monitor(process, P), P ! N, R end || N <- lists:seq(1, 300)],
+    lists:usort([receive {'DOWN', R, process, P, W} -> W end || R <- Refs]).
 "#;
 
 #[test]
