@@ -162,7 +162,8 @@ fn linear_source(c_p: *mut ProcessHeader, map: Term) -> bool {
 /// Beyond erts: after the stock update of a linear update, its result is the token when it is
 /// a flatmap block this call allocated. A stock update returns either its source (no value
 /// changed) or a block it built on the heap, never another literal, so "not the source" is the
-/// whole test for a fresh block.
+/// whole test for a fresh block. `source` is where the source is after the update: a collection
+/// in it moves the source, and an unchanged result then differs from the word before it.
 #[inline(always)]
 fn linear_result(c_p: *mut ProcessHeader, source: Term, result: Term) {
     if result != source && result.is_flatmap() {
@@ -523,7 +524,7 @@ pub extern "C" fn erts_gc_update_map_assoc_owned(
     if linear_source(c_p, map) {
         update_map_assoc_in_place(c_p, reg, live, n, data)
     } else {
-        update_map_assoc_copy(c_p, reg, live, n, data, map)
+        update_map_assoc_copy(c_p, reg, live, n, data)
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
@@ -550,10 +551,10 @@ fn update_map_assoc_copy(
     live: u64,
     n: u64,
     data: *const Term,
-    map: Term,
 ) -> Term {
     let result = erts_gc_update_map_assoc(c_p, reg, live, n, data);
-    linear_result(c_p, map, result);
+    // `X[live]` is a root of the update's collection: the source where it is now.
+    linear_result(c_p, read_term(reg, live as usize), result);
     result
 }
 
@@ -572,7 +573,7 @@ pub extern "C" fn erts_gc_update_map_exact_owned(
     if linear_source(c_p, map) {
         update_map_exact_in_place(c_p, reg, live, n, data)
     } else {
-        update_map_exact_copy(c_p, reg, live, n, data, map)
+        update_map_exact_copy(c_p, reg, live, n, data)
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =
@@ -597,7 +598,7 @@ fn update_map_exact_in_place(
         // Port of erts/emulator/beam/beam_common.c:2338-2343 (erts_gc_update_map_exact: the
         // walk ends with a key left), OTP-29.1.1.
         OwnedWalk::Missing(j) => set_map_error(&mut p, MapError::Badkey(key(j))),
-        OwnedWalk::Refused => update_map_exact_copy(c_p, reg, live, n, data, map),
+        OwnedWalk::Refused => update_map_exact_copy(c_p, reg, live, n, data),
     }
 }
 
@@ -608,11 +609,11 @@ fn update_map_exact_copy(
     live: u64,
     n: u64,
     data: *const Term,
-    map: Term,
 ) -> Term {
     let result = erts_gc_update_map_exact(c_p, reg, live, n, data);
     if result != Term::NON_VALUE {
-        linear_result(c_p, map, result);
+        // The source where a collection moved it, as in [`update_map_assoc_copy`].
+        linear_result(c_p, read_term(reg, live as usize), result);
     }
     result
 }
@@ -1021,7 +1022,7 @@ fn update_map_assoc<const TOKEN: bool>(
                         return map;
                     }
                     // The block may not be written: the stock update copies it.
-                    return update_map_assoc_copy(c_p, reg, live as u64, n as u64, data, map);
+                    return update_map_assoc_copy(c_p, reg, live as u64, n as u64, data);
                 }
                 new_key = get_term(data, 2 * found, reg, stack);
             }

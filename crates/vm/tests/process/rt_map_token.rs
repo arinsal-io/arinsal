@@ -405,3 +405,53 @@ fn map_token_traced_and_saved_maps_put_matches_erl() {
     let actual = crate::common::peer_eval(&[], &[&beam], "rt_map_token_put:run()");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
+
+/// A loop whose first updates of two keys store the values the map has, on a heap that fills
+/// at one of them: the collection moves the map, and the update returns it unchanged, at its
+/// new address. It is still the caller's map and must not become the token, or the last
+/// iteration, which changes the values, writes the map the caller holds.
+const UNCHANGED: &str = r#"-module(rt_map_token_unchanged).
+-export([run/0]).
+
+exact(0, M) -> M;
+exact(N, M) -> exact(N - 1, M#{1 := a(N), 2 := b(N)}).
+
+assoc(0, M) -> M;
+assoc(N, M) -> assoc(N - 1, M#{1 => a(N), 2 => b(N)}).
+
+a(N) when N > 1 -> 1; a(_) -> 99.
+b(N) when N > 1 -> 1; b(_) -> 98.
+
+one(Loop, Garbage) ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(
+                   fun() ->
+                           G = lists:seq(1, Garbage),
+                           Kept = maps:from_list([{1, 1}, {2, 1}, {3, length(G)}]),
+                           New = Loop(200, Kept),
+                           Parent ! {self(), Kept, New}
+                   end),
+    receive {'DOWN', Ref, _, _, normal} -> ok end,
+    receive {Pid, Kept, New} -> {Kept, New} end.
+
+run() ->
+    [one(Loop, Garbage) || Garbage <- lists:seq(1, 200), Loop <- [fun exact/2, fun assoc/2]].
+"#;
+
+#[test]
+fn map_token_unchanged_update_that_collects_matches_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping the unchanged update token test");
+        return;
+    };
+    let beam = reference
+        .compile_named("rt_map_token_unchanged", UNCHANGED, &[])
+        .expect("compile the unchanged update module");
+    reference
+        .load("rt_map_token_unchanged", &beam)
+        .expect("load the unchanged update module on erl");
+    let expected = reference.call("rt_map_token_unchanged", "run", &[]);
+    assert!(matches!(&expected, CallResult::Ok(_)), "erl: {expected:?}");
+    let actual = crate::common::peer_eval(&[], &[&beam], "rt_map_token_unchanged:run()");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}

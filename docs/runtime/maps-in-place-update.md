@@ -394,6 +394,12 @@ reached from a code address through the code range arrays), which the site table
   linear fun compiled with `+line_coverage` whose `badkey` must carry its own line, and a
   traced and a saved `maps:put/3` whose result is its argument.
   The nested fold and owned-loop cases also run with `+JPperf fp` on Linux x86-64.
+- `tools/map_token_fuzz/`: random programs of updates, folds, own loops, handed-on results,
+  guards, exceptions, collections, traces and reloads, run on `erl` and here in 13
+  configurations each. A program keeps versions of its maps with the text they had and
+  compares them at its end. `crates/vm/tests/process/rt_map_token_fuzz.rs` runs 100 fixed
+  seeds; `run.sh` runs any others. The same file runs the shapes `elixirc` makes
+  (`fixtures/rt_map_token_shapes.ex`).
 - `crates/beamops/src/map_ownership/linear/tests.rs`: the frame size the analysis gives each
   instruction, for every `allocate`, `trim` and `deallocate` form, branches, loops and paths
   that meet with different frames; which entry candidates the loops of a module confirm.
