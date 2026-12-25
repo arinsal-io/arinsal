@@ -1,0 +1,26 @@
+AArch64 private_message
+(* expect: Never
+A sender appends a message to the private queue under the main lock of the receiver, which found
+the queue empty and goes to wait under the same lock (push_private in
+erl_proc_sig_queue/direct.rs, wait_at in proc_create/raw.rs).
+x10 = main lock, x11 = private queue, x12 = state word (1 = ACTIVE).
+Forbidden: the receiver finds no message and the sender, which reads the state after it gave the
+lock back, finds the receiver active and does not wake it. *)
+{
+0:X10=m; 0:X11=q; 0:X12=s;
+1:X10=m; 1:X11=q; 1:X12=s;
+int m=0; int q=0; int s=1;
+}
+ P0                 | P1                  ;
+ MOV W1,#1          | MOV W1,#1           ;
+ LDAXR W2,[X10]     | LDAXR W2,[X10]      ;
+ CBNZ W2,L10        | CBNZ W2,L11         ;
+ STXR W5,W1,[X10]   | STXR W5,W1,[X10]    ;
+ CBNZ W5,L10        | CBNZ W5,L11         ;
+ STR W1,[X11]       | LDR W3,[X11]        ;
+ STLR WZR,[X10]     | LDCLRAL W1,W4,[X12] ;
+ LDR W4,[X12]       | STLR WZR,[X10]      ;
+ MOV W6,#1          | MOV W6,#1           ;
+ L10:               | L11:                ;
+exists
+(0:X6=1 /\ 1:X6=1 /\ 1:X3=0 /\ 0:X4=1)

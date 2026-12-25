@@ -1,0 +1,18 @@
+AArch64 scheduler_poke
+(* expect: Never
+Aux work is set for a scheduler that goes to sleep (set_aux_work_flags_wakeup_nob and
+erts_sched_poke against sched_prep_spin_wait and scheduler_wait; crates/erts_process/src/ssi.rs).
+x10 = ssi flags (1 = SLEEPING), x11 = aux work.
+Forbidden: the poke finds no sleeper and the scheduler finds no work. *)
+{
+0:X10=f; 0:X11=a;
+1:X10=f; 1:X11=a;
+int f=0; int a=0;
+}
+ P0                 | P1                  ;
+ MOV W1,#1          | MOV W1,#1           ;
+ LDSET W1,W2,[X11]  | SWPAL W1,W2,[X10]   ;
+ DMB ISH            | LDAR W3,[X11]       ;
+ LDR W3,[X10]       |                     ;
+exists
+(0:X3=0 /\ 1:X3=0)

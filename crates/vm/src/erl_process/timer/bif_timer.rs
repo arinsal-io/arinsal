@@ -89,7 +89,7 @@ pub(crate) fn setup_bif_timer(
                 let mut btm = BtmLock::from_held(proc.native_abi());
                 let (mut tree, mut paused) = proc.btm_fields(&mut btm);
                 if let Some(paused) = paused.get() {
-                    create_paused_bif_timer(tmr, paused, esdp);
+                    paused.push(create_paused_bif_timer(tmr, esdp));
                     false
                 } else {
                     tree.insert(tmr.btm_mut());

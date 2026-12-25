@@ -1,0 +1,17 @@
+AArch64 receive_timeout-no_timeout_fence
+(* expect: Sometimes
+The timeout reads the state word with a load-acquire of ARMv8.3 (RCpc) and without the fence. *)
+{
+0:X10=t; 0:X11=s;
+1:X10=t; 1:X11=s;
+int t=1; int s=1;
+}
+ P0                  | P1                 ;
+ MOV W1,#1           | MOV W1,#2          ;
+ LDCLRAL W1,W2,[X11] | LDAXR W2,[X10]     ;
+ LDAR W3,[X10]       | STLXR W5,W1,[X10]  ;
+                     | CBNZ W5,L10        ;
+                     | LDAPR W3,[X11]     ;
+                     | L10:               ;
+exists
+(1:X5=0 /\ 0:X3=1 /\ 1:X3=1)

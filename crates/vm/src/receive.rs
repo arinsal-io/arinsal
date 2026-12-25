@@ -391,6 +391,8 @@ impl Process {
 
     /// The prio queue info of a terminating process goes away first
     /// (`erts_proc_sig_handle_exit`); priority items deleted while exiting do not count down.
+    /// The flags go with it: with a long signal queue the exit yields and comes here again. erts
+    /// leaves them set and crashes then on the info it has freed.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7270-7271 (erts_proc_sig_handle_exit),
     // OTP-29.1.1.
     pub(crate) fn destroy_prio_q_info_terminating(
@@ -399,6 +401,7 @@ impl Process {
     ) {
         if qs.flags & (FS_PRIO_MQ | FS_PRIO_MQ_END_MARK) != 0 {
             MessageQueue::new(qs).destroy_prio_q_info(psd, true);
+            qs.flags &= !(FS_PRIO_MQ | FS_PRIO_MQ_SAVE | FS_PRIO_MQ_END_MARK);
         }
     }
 

@@ -1,0 +1,15 @@
+AArch64 scheduler_poke-no_fence
+(* expect: Sometimes
+The poke reads the flags right after it set the work. *)
+{
+0:X10=f; 0:X11=a;
+1:X10=f; 1:X11=a;
+int f=0; int a=0;
+}
+ P0                 | P1                  ;
+ MOV W1,#1          | MOV W1,#1           ;
+ LDSET W1,W2,[X11]  | SWPAL W1,W2,[X10]   ;
+                    | LDAR W3,[X11]       ;
+ LDR W3,[X10]       |                     ;
+exists
+(0:X3=0 /\ 1:X3=0)

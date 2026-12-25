@@ -8,7 +8,7 @@
 
 use super::bif_timer::{access_btm, init_btm_message};
 use super::create::{ErtsCreateTimerFunc, ErtsTmrType, create_hl_timer, create_tw_timer};
-use super::raw::{PausedBifTimers, TimerPtr};
+use super::raw::TimerPtr;
 use super::timeout_pos::{BIF_TIMER_SHORT_TIME, get_time_left, get_timeout_pos};
 use crate::erl_time_sup::erts_get_monotonic_time;
 use crate::twheel::TIMER_WHEEL_MSEC;
@@ -29,24 +29,28 @@ pub(super) fn time_left_for_timer_in_msec(tmr: TimerPtr, esdp: &crate::ErtsSched
     get_time_left(Some(esdp), tmr.read_timeout()) as u64
 }
 
-/// Prepends a copy of `tmr` with its own message buffer and the time it has left.
-// Port of erts/emulator/beam/erl_hl_timer.c (create_paused_bif_timer), OTP-29.1.1.
+/// A copy of `tmr` with its own message buffer and the time it has left.
+// Port of erts/emulator/beam/erl_hl_timer.c (create_paused_bif_timer), OTP-29.1.1; the caller
+// prepends it to the paused list.
 pub(super) fn create_paused_bif_timer(
     tmr: TimerPtr,
-    paused: &mut PausedBifTimers,
     esdp: &crate::ErtsSchedulerData,
-) {
+) -> PausedBifTimer {
     let (message, bp) = init_btm_message(tmr.btm().message());
-    paused.push(PausedBifTimer {
+    PausedBifTimer {
         remaining: time_left_for_timer_in_msec(tmr, esdp),
         message,
         bp,
-    });
+    }
 }
 
 /// Holds the BIF timers aimed at `c_p`: each is canceled through the process's own tree,
 /// whichever scheduler's wheel holds it, and its message and time left are kept in the
 /// paused list; nested pauses only count. `held` is `c_p`'s BTM lock when the caller has it.
+///
+/// Unlike erts, only a timer that this cancels is kept. One that fires meanwhile has sent its
+/// message and stays in the tree until its timeout gets the BTM lock; erts keeps it as well, so
+/// that the message comes twice, the second time copied from a buffer that `c_p` may have freed.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers,
 // add_bif_timer_to_worklist), OTP-29.1.1.
 pub(crate) fn erts_pause_bif_timers(
@@ -69,9 +73,19 @@ pub(crate) fn erts_pause_bif_timers(
         }
         while let Some(tmr) = worklist.pop() {
             let sid = tmr.sid();
-            let (_, mut paused) = c_p.btm_fields(btm);
-            create_paused_bif_timer(tmr, paused.get().expect("created above"), esdp);
-            access_btm(Some(tmr), sid, esdp, true, Some(&mut *btm));
+            // The message of a timer active here can be copied even if it fires now: then it is in
+            // the queue of `c_p`, which frees it only under the main lock.
+            let held = tmr
+                .btm()
+                .is_active()
+                .then(|| create_paused_bif_timer(tmr, esdp));
+            if access_btm(Some(tmr), sid, esdp, true, Some(&mut *btm)).is_some() {
+                let (_, mut paused) = c_p.btm_fields(btm);
+                paused
+                    .get()
+                    .expect("created above")
+                    .push(held.expect("a canceled timer was active"));
+            }
         }
     };
     match held {

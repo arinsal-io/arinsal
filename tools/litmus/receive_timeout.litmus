@@ -1,0 +1,22 @@
+AArch64 receive_timeout
+(* expect: Never
+A receive timeout fires while the receiver goes to wait (wait_at in proc_create/raw.rs,
+proc_timeout_common in erl_process/timer/expiry.rs).
+x10 = common.timer (1 = armed, 2 = ERTS_PTMR_TIMEDOUT), x11 = state word (1 = ACTIVE).
+Forbidden: the receiver clears ACTIVE and finds the timer armed, and the timeout finds the
+receiver active and wakes nobody: the receiver then waits for ever. *)
+{
+0:X10=t; 0:X11=s;
+1:X10=t; 1:X11=s;
+int t=1; int s=1;
+}
+ P0                  | P1                 ;
+ MOV W1,#1           | MOV W1,#2          ;
+ LDCLRAL W1,W2,[X11] | LDAXR W2,[X10]     ;
+ LDAR W3,[X10]       | STLXR W5,W1,[X10]  ;
+                     | CBNZ W5,L10        ;
+                     | DMB ISH            ;
+                     | LDAR W3,[X11]      ;
+                     | L10:               ;
+exists
+(1:X5=0 /\ 0:X3=1 /\ 1:X3=1)
