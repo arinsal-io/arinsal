@@ -330,6 +330,8 @@ fn tcp_send_or_shutdown_error(handle: Port, inner: &mut TcpDescriptor, err: i32)
         if inner.inet.exitf != 0 {
             handle.driver_exit(0);
         } else {
+            // Beyond erts: a receive queued before the socket became active is answered too.
+            tcp_close_check(handle, inner);
             tcp_desc_close(handle, inner);
         }
     } else {
@@ -501,10 +503,11 @@ fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             Err(err) if err != libc::EAGAIN && err != libc::EINTR => {
                 return tcp_send_error(handle, inner, err);
             }
-            // With delay_send the output may run from the timer without a select, so
-            // select to get into the right state.
+            // A delayed send runs the output from its timer without a select, so select to get
+            // into the right state. Unlike erts, which asks for the `delay_send` option here: it
+            // may have been turned off since the send, and nothing would write the queue then.
             Err(_) => {
-                if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
+                if inner.inet.event_mask & libc::c_long::from(FD_WRITE) == 0 {
                     sock_select(handle, &mut inner.inet, FD_WRITE, true);
                 }
                 return 0;

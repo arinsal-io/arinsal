@@ -8,7 +8,9 @@
 %%             receives, and disturbers. Checked against rules that hold for every legal order.
 %%   other     datagram sockets, listeners and connects, programs behind `open_port/2`; many pairs
 %%             whose readers go in and out of active mode; writes that meet a reset; sends while a
-%%             file goes out.
+%%             file goes out; connects that are refused or time out; several acceptors; two ports
+%%             on one descriptor; any operation in any state of a socket; callers that others
+%%             lock, suspend and kill.
 %% The result is a term. `{broken, _}` in it names a rule that did not hold, on whichever runtime.
 %% `tools/port_fuzz/run.sh` compares the results of two runtimes for a long run, and
 %% `crates/vm/tests/inet/port_fuzz.rs` does it for fixed seeds.
@@ -20,8 +22,8 @@
 
 %% One end: `wire` are the bytes sent to it that it has not given out, `eof` that no more come,
 %% `mode` how it receives, `head` that the driver parses HTTP headers, `asked` that a receive of
-%% more bytes than there were had time 0: the driver keeps waiting for that many (a later timeout
-%% resets it).
+%% more bytes than there were had time 0: in erl 29.1.1 the driver keeps waiting for that many (a
+%% later timeout resets it).
 -record(e, {sock, owner, mode = false, wire = <<>>, eof = false, dead = false, exit = true, sndshut = false, head = false, asked = false}).
 -record(st, {a, b, packet, actors, sink, watch = [], family}).
 
@@ -90,7 +92,13 @@ run(Kind, Seed) ->
 kind(script) -> script();
 kind(crowd) -> crowd();
 kind(other) ->
-    case pick([datagram, datagram, listener, program, program, descriptor, storm, storm, storm, reset, file_busy]) of
+    case pick([datagram, datagram, listener, program, program, descriptor, storm, storm, storm, reset, file_busy,
+          connects, acceptors, shared, states, states, states, pestered, pestered]) of
+        connects -> connects();
+        acceptors -> acceptors();
+        shared -> shared();
+        states -> states();
+        pestered -> pestered();
         storm -> storm();
         reset -> reset();
         file_busy -> file_busy();
@@ -350,15 +358,15 @@ send_by(S, D) ->
         8 -> {twice, fun() -> {prim_inet:send(S, D), prim_inet:send(S, [])} end}
     end.
 
-%% A port that ends drops the commands on their way to it, and then nothing answers.
+%% Without a monitor, so that the timer of the receive is all that ends it when a port that ends
+%% drops the command on its way.
 command(S, D) ->
-    Ref = monitor(port, S),
+    Ref = make_ref(),
     B = term_to_binary(Ref, [local]),
     true = erlang:port_command(S, [<<(byte_size(B)):16, B/binary>>, D]),
-    receive
-        {inet_reply, S, R, Ref} -> demonitor(Ref, [flush]), R;
-        {'DOWN', Ref, _, _, _} -> receive {inet_reply, S, R, Ref} -> R after 0 -> {error, closed} end
-    after long() -> {broken, no_reply}
+    receive {inet_reply, S, R, Ref} -> R
+    after long() ->
+        case erlang:port_info(S) of undefined -> {error, closed}; _ -> {broken, no_reply} end
     end.
 
 send(X, St) ->
@@ -632,8 +640,12 @@ settle(X, S, E, Expected, St) ->
             N = byte_size(D),
             check(N > 0 andalso N =< byte_size(W) andalso binary:part(W, 0, N) =:= D,
                   {active_raw, N, byte_size(W)}),
-            settle(X, given(X, S, E#e{wire = binary:part(W, min(N, byte_size(W)),
-                                                         max(0, byte_size(W) - N))}, St));
+            E1 = E#e{wire = binary:part(W, min(N, byte_size(W)), max(0, byte_size(W) - N))},
+            case E of
+                #e{mode = true} -> settle(X, given(X, S, E1, St));
+                #e{eof = true} -> settle(X, given(X, S, E1, St));
+                _ -> settle(X, raw_rest(X, S, E1, St))
+            end;
         {{ok, D, _}, {tcp, S, D1}} when P =:= line, D1 =/= D, D1 =/= <<>> ->
             check(prefix(D1, D), {active_line, short(D1), short(D)}), %% longer than the buffer
             settle(X, given(X, S, E#e{wire = after_part(D1, E#e.wire)}, St));
@@ -646,6 +658,29 @@ settle(X, S, E, Expected, St) ->
         _ ->
             check(false, {active, P, E#e.mode, short(Expected), short(M)}),
             ended(X, St)
+    end.
+
+%% How many messages raw bytes come in depends on the moment, and with it what a count leaves
+%% over: the rest is taken at once and the socket is passive.
+raw_rest(X, S, E, St) ->
+    Left = byte_size(E#e.wire),
+    Rest = on(E#e.owner, fun() ->
+        ok = inet:setopts(S, [{active, false}]),
+        Came = raw_came(S, <<>>),
+        case Left - byte_size(Came) of
+            More when More > 0 ->
+                case gen_tcp:recv(S, More, long()) of {ok, D} -> <<Came/binary, D/binary>>; R -> R end;
+            _ -> Came
+        end
+    end),
+    check(Rest =:= E#e.wire, {raw_rest, Left, short(Rest)}),
+    put_end(X, E#e{wire = <<>>, mode = false}, St).
+
+raw_came(S, Acc) ->
+    receive
+        {tcp, S, D} -> raw_came(S, <<Acc/binary, D/binary>>);
+        {tcp_passive, S} -> raw_came(S, Acc)
+    after 0 -> Acc
     end.
 
 %% One message was given out: `once` and a count run down.
@@ -1706,6 +1741,380 @@ listener() ->
     flush(),
     {Refused, gen_tcp:accept(L, 0)}.
 
+%% ---- connects and acceptors ---------------------------------------------------------------
+
+tcp_opts() -> [{inet_backend, inet}, binary, {active, false}].
+
+listen(Family, Opts) ->
+    case Family of
+        inet ->
+            {ok, L} = gen_tcp:listen(0, tcp_opts() ++ [{ip, {127,0,0,1}} | Opts]),
+            {ok, Port} = inet:port(L),
+            {L, {127,0,0,1}, Port, none};
+        local ->
+            Name = local_name(),
+            {ok, L} = gen_tcp:listen(0, tcp_opts() ++ [{ifaddr, {local, Name}} | Opts]),
+            {L, {local, Name}, 0, Name}
+    end.
+
+%% Connects that nobody answers: refused, no such name, a full queue, a caller that ends.
+connects() ->
+    {L, Addr, Port, Name} = listen(inet, [{backlog, 1}]),
+    Connect = fun(T) -> gen_tcp:connect(Addr, Port, tcp_opts(), T) end,
+    Full = [Connect(150) || _ <- lists:seq(1, 3 + rnd(2))],
+    Killed = [begin
+                  {P, M} = spawn_monitor(fun() -> Connect(infinity) end),
+                  timer:sleep(rnd(3) - 1),
+                  exit(P, kill),
+                  receive {'DOWN', M, _, _, _} -> ok end
+              end || _ <- lists:seq(1, rnd(3))],
+    %% A connect that waits succeeds once there is room.
+    Waits = start(actor(), fun() ->
+        case Connect(long()) of
+            {ok, C} -> {gen_tcp:send(C, <<"late">>), gen_tcp:shutdown(C, write)};
+            E -> E
+        end
+    end),
+    Accepted = [gen_tcp:accept(L, long()) || {ok, _} <- Full],
+    Late = accept_until(L, <<"late">>, 6),
+    log({connects, [element(1, R) || R <- Full], [E || {error, E} <- Full], length(Killed),
+         [element(1, R) || R <- Accepted], wait(Waits, long()), Late}),
+    [gen_tcp:close(C) || {ok, C} <- Full ++ Accepted],
+    ok = gen_tcp:close(L),
+    none = Name,
+    Refused = [Connect(pick([1000, 5000, infinity])) || _ <- lists:seq(1, rnd(4))],
+    Zero = Connect(0),
+    check(lists:member(Zero, [{error, timeout}, {error, econnrefused}]), {connect_zero, Zero}),
+    None = [gen_tcp:connect({local, local_name()}, 0, tcp_opts(), T) || T <- [0, 100, infinity]],
+    {L2, Addr2, _, Name2} = listen(local, []),
+    gen_tcp:close(L2),
+    Left = gen_tcp:connect(Addr2, 0, tcp_opts(), 1000),
+    file:delete(Name2),
+    log({refused, Refused, None, Left}),
+    flush(),
+    done.
+
+%% Connections of callers that were killed come first, and are closed.
+accept_until(_, _, 0) -> not_accepted;
+accept_until(L, D, N) ->
+    case gen_tcp:accept(L, long()) of
+        {ok, S} ->
+            R = gen_tcp:recv(S, byte_size(D), long()),
+            gen_tcp:close(S),
+            case R of {ok, D} -> accepted; _ -> accept_until(L, D, N - 1) end;
+        E -> E
+    end.
+
+%% Acceptors with and without a timeout, some of which end; each connection goes to one of them.
+acceptors() ->
+    {L, Addr, Port, Name} = listen(family(), [{backlog, 50}]),
+    Accept = fun(T) ->
+        case gen_tcp:accept(L, T) of
+            {ok, S} -> R = gen_tcp:recv(S, 4, long()), gen_tcp:close(S), R;
+            E -> E
+        end
+    end,
+    Short = [start(actor(), fun() -> Accept(T) end) || T <- [rnd(40) - 1 || _ <- lists:seq(1, rnd(6))]],
+    As = [actor() || _ <- lists:seq(1, 1 + rnd(8))],
+    Long = [{A, start(A, fun() -> Accept(pick([infinity, long()])) end)} || A <- As],
+    timer:sleep(rnd(20)),
+    Dead = [begin unlink(A), exit(A, kill), W end || {A, W} <- Long, chance(25)],
+    Timeouts = [wait(W, long()) || W <- Short],
+    Live = [W || {_, W} <- Long] -- Dead,
+    K = rnd(length(Live) + 1) - 1,
+    timer:sleep(20),
+    Cs = [begin
+              {ok, C} = gen_tcp:connect(Addr, Port, tcp_opts(), long()),
+              ok = gen_tcp:send(C, <<I:32>>),
+              C
+          end || I <- lists:seq(1, K)],
+    timer:sleep(300),
+    Close = gen_tcp:close(L),
+    Rs = lists:sort([wait(W, long()) || W <- Live]),
+    check(Rs =:= [{error, closed} || _ <- lists:seq(1, length(Live) - K)] ++ [{ok, <<I:32>>} || I <- lists:seq(1, K)],
+          {acceptors, K, Rs}),
+    check([T || T <- Timeouts, T =/= {error, timeout}] =:= [], {accept_timeouts, Timeouts}),
+    log({acceptors, length(Short), length(Live), length(Dead), K, Close}),
+    [gen_tcp:close(C) || C <- Cs],
+    [file:delete(Name) || Name =/= none],
+    [begin unlink(A), exit(A, kill) end || A <- As],
+    flush(),
+    done.
+
+%% ---- two ports on one descriptor ----------------------------------------------------------
+
+shared() -> shared(pick([tcp, udp, listen])).
+
+shared(tcp) ->
+    {C, S} = pair(inet, []),
+    log({shared, tcp, [shared_tcp(C, S) || _ <- lists:seq(1, rnd(3))]}),
+    gen_tcp:close(C), gen_tcp:close(S),
+    flush(),
+    done;
+shared(udp) ->
+    {ok, A} = gen_udp:open(0, tcp_opts() ++ [{ip, {127,0,0,1}}]),
+    {ok, Port} = inet:port(A),
+    {ok, Fd} = inet:getfd(A),
+    Echo = fun(S, D) ->
+        ok = gen_udp:send(S, {127,0,0,1}, Port, D),
+        gen_udp:recv(S, 0, long()) =:= {ok, {{127,0,0,1}, Port, D}}
+    end,
+    Rs = [begin
+              {ok, B} = gen_udp:open(0, tcp_opts() ++ [{fd, Fd}]),
+              R = {Echo(B, bytes(rnd(500))), inet:port(B) =:= {ok, Port}, gen_udp:recv(B, 0, rnd(3))},
+              ok = gen_udp:close(B),
+              gone(B),
+              {R, Echo(A, bytes(rnd(500)))}
+          end || _ <- lists:seq(1, rnd(4))],
+    log({shared, udp, Rs}),
+    gen_udp:close(A),
+    flush(),
+    done;
+shared(listen) ->
+    {L, Addr, Port, _} = listen(inet, []),
+    {ok, Fd} = inet:getfd(L),
+    Serve = fun(X) ->
+        {ok, C} = gen_tcp:connect(Addr, Port, tcp_opts(), long()),
+        {ok, S} = gen_tcp:accept(X, long()),
+        ok = gen_tcp:send(C, <<"abc">>),
+        R = gen_tcp:recv(S, 3, long()),
+        gen_tcp:close(C), gen_tcp:close(S),
+        R
+    end,
+    Rs = [begin
+              {ok, M} = gen_tcp:listen(0, tcp_opts() ++ [{fd, Fd}]),
+              R = {Serve(M), gen_tcp:accept(M, rnd(5)), gen_tcp:close(M)},
+              gone(M),
+              {R, Serve(L)}
+          end || _ <- lists:seq(1, rnd(4))],
+    log({shared, listen, Rs}),
+    gen_tcp:close(L),
+    flush(),
+    done.
+
+%% The descriptor goes to a second port and back while the first one ignores it.
+shared_tcp(C, S) ->
+    {ok, Fd} = inet:getfd(C),
+    ok = prim_inet:ignorefd(C, true),
+    {ok, B} = gen_tcp:fdopen(Fd, tcp_opts()),
+    D = bytes(rnd(3000)),
+    ok = gen_tcp:send(S, D),
+    R1 = gen_tcp:recv(B, byte_size(D), long()) =:= {ok, D},
+    ok = gen_tcp:send(B, D),
+    R2 = gen_tcp:recv(S, byte_size(D), long()) =:= {ok, D},
+    ok = gen_tcp:close(B),
+    gone(B),
+    ok = prim_inet:ignorefd(C, false),
+    ok = gen_tcp:send(S, D),
+    R3 = gen_tcp:recv(C, byte_size(D), long()) =:= {ok, D},
+    ok = inet:setopts(C, [{active, once}]),
+    ok = gen_tcp:send(S, <<"x">>),
+    R4 = receive {tcp, C, <<"x">>} -> true after long() -> false end,
+    check({R1, R2, R3, R4} =:= {true, true, true, true}, {shared_tcp, R1, R2, R3, R4}),
+    byte_size(D).
+
+%% The descriptor is free for others once the port has stopped.
+gone(P) ->
+    M = monitor(port, P),
+    receive {'DOWN', M, _, _, _} -> ok end,
+    timer:sleep(20).
+
+%% ---- any operation in any state -----------------------------------------------------------
+
+states() ->
+    State = pick([new, bound, listening, connected, connected, half, ended, peer_closed, peer_closed,
+                  peer_read, closed, udp, udp, udp_connected]),
+    {S, Peer} = in_state(State),
+    log({state, State}),
+    [log(state_op(S, State)) || _ <- lists:seq(1, 4 + rnd(12))],
+    timer:sleep(30),
+    catch gen_tcp:close(S),
+    [catch gen_tcp:close(Peer) || Peer =/= none],
+    log({messages, lists:usort([case M of
+                                    T when is_tuple(T) -> {element(1, T), tuple_size(T)};
+                                    _ -> M
+                                end || M <- mailbox(), not is_tuple(M) orelse element(1, M) =/= 'EXIT'])}),
+    done.
+
+mailbox() -> receive M -> [M | mailbox()] after 0 -> [] end.
+
+in_state(new) -> {ok, S} = prim_inet:open(tcp, inet, stream), {S, none};
+in_state(bound) ->
+    {S, _} = in_state(new),
+    {ok, _} = prim_inet:bind(S, {127,0,0,1}, 0),
+    {S, none};
+in_state(listening) -> {S, _} = in_state(bound), ok = prim_inet:listen(S, 5), {S, none};
+in_state(connected) -> {_, _} = pair([{exit_on_close, chance(50)}]);
+in_state(half) -> {S, P} = in_state(connected), ok = gen_tcp:shutdown(S, write), {S, P};
+in_state(ended) -> {S, P} = pair([{exit_on_close, false}]), ok = gen_tcp:shutdown(P, write), {S, P};
+in_state(peer_closed) ->
+    {S, P} = in_state(connected),
+    [ok = gen_tcp:send(P, <<"last words">>) || chance(50)],
+    ok = gen_tcp:close(P),
+    timer:sleep(5),
+    {S, none};
+in_state(peer_read) ->
+    {S, P} = in_state(connected),
+    ok = gen_tcp:close(P),
+    {error, closed} = gen_tcp:recv(S, 0, long()),
+    {S, none};
+in_state(closed) -> {S, P} = in_state(connected), ok = gen_tcp:close(S), {S, P};
+in_state(udp) ->
+    {ok, S} = gen_udp:open(0, tcp_opts() ++ [{ip, {127,0,0,1}}]),
+    {S, none};
+in_state(udp_connected) ->
+    {S, _} = in_state(udp),
+    {P, _} = in_state(udp),
+    {ok, Port} = inet:port(P),
+    ok = gen_udp:connect(S, {127,0,0,1}, Port),
+    {S, P}.
+
+state_op(S, State) ->
+    {Op, F} = case state_op(S) of
+                  %% It would listen on every interface.
+                  {listen, _} when State =:= new -> {none, fun() -> none end};
+                  {connect, _} when State =:= udp; State =:= udp_connected -> {refused, fun() -> udp_refused(S) end};
+                  X -> X
+              end,
+    R = try F() catch C:E -> {C, E} end,
+    %% Messages and an end that follow from the call come before the next one.
+    case Op of {setopts, _} -> timer:sleep(20); _ -> ok end,
+    {State, Op, state_result(R)}.
+
+state_op(S) ->
+    T = pick([0, 1, 20]),
+    case rnd(20) of
+        N when N =< 5 ->
+            O = pick([{active, true}, {active, once}, {active, 2}, {active, -3}, {active, false}, {active, false},
+                      {active, false}, {packet, 4}, {packet, 0}, {packet, line}, {nodelay, true}, {keepalive, true},
+                      {linger, {true, 1}}, {linger, {false, 0}}, {sndbuf, 9000}, {recbuf, 9000}, {buffer, 100},
+                      {high_watermark, 10}, {low_watermark, 5}, {reuseaddr, true}, {tos, 16}, {priority, 3},
+                      {send_timeout, 5}, {send_timeout_close, true}, {delay_send, true}, {header, 2}, {mode, list},
+                      {show_econnreset, true}, {exit_on_close, false}, {read_packets, 2}, {broadcast, true},
+                      {recvtos, true}, {recvttl, true}, {ttl, 9}, {packet_size, 5}, {deliver, term},
+                      {bind_to_device, <<"nosuch">>}, {raw, 6, 1, <<1:32/native>>}, {raw, 77, 1, <<>>},
+                      {multicast_ttl, 2}, {multicast_loop, false}, {multicast_if, {127,0,0,1}},
+                      {add_membership, {{224,0,0,251}, {127,0,0,1}}},
+                      {drop_membership, {{224,0,0,251}, {127,0,0,1}}}, {ipv6_v6only, true}, {reuseport, true}]),
+            {{setopts, O}, fun() -> prim_inet:setopts(S, [O]) end};
+        N when N =< 8 ->
+            Os = [pick([active, packet, nodelay, keepalive, linger, sndbuf, recbuf, buffer, high_watermark,
+                        low_watermark, reuseaddr, tos, tclass, priority, send_timeout, send_timeout_close, delay_send,
+                        header, mode, show_econnreset, exit_on_close, read_packets, broadcast, recvtos, recvttl,
+                        ttl, packet_size, deliver, {raw, 6, 1, 4}, {raw, 77, 1, 4}, multicast_ttl, multicast_loop,
+                        ipv6_v6only, reuseport, bind_to_device, dontroute, pktoptions, nopush])
+                  || _ <- lists:seq(1, rnd(4))],
+            {{getopts, Os}, fun() -> prim_inet:getopts(S, Os) end};
+        %% With time 0 and a length erl 29.1.1 keeps the length for whatever reads next.
+        9 -> {{recv, T}, fun() -> prim_inet:recv(S, case T of 0 -> 0; _ -> pick([0, 0, 1, 3, 100]) end, T) end};
+        10 -> {{recvfrom, T}, fun() -> prim_inet:recvfrom(S, 0, T) end};
+        11 -> {{accept, T}, fun() -> prim_inet:accept(S, T) end};
+        12 -> {send, fun() -> prim_inet:send(S, iodata()) end};
+        13 -> H = pick([read, write, read_write]), {{shutdown, H}, fun() -> prim_inet:shutdown(S, H) end};
+        14 -> {connect, fun() -> prim_inet:connect(S, {127,0,0,1}, 1, 50) end};
+        15 -> {bind, fun() -> prim_inet:bind(S, {127,0,0,1}, 0) end};
+        16 -> {listen, fun() -> prim_inet:listen(S, 3) end};
+        17 -> W = pick([peername, sockname, getstatus, gettype, getfd, peernames, socknames]),
+              {W, fun() -> prim_inet:W(S) end};
+        18 -> {unrecv, fun() -> prim_inet:unrecv(S, bytes(rnd(20))) end};
+        19 -> {getstat, fun() -> prim_inet:getstat(S, [recv_cnt, recv_oct, send_cnt, send_oct]) end};
+        20 -> {sendto, fun() -> prim_inet:sendto(S, {{127,0,0,1}, 9}, [], bytes(rnd(50))) end}
+    end.
+
+%% The error of a refused datagram goes to the next call. An active socket may report it first, so
+%% the socket is passive, and connected to a living one in the end.
+udp_refused(S) ->
+    Passive = prim_inet:setopts(S, [{active, false}]),
+    Connect = prim_inet:connect(S, {127,0,0,1}, 1, 50),
+    Rs = [begin
+              Sent = prim_inet:sendto(S, {{127,0,0,1}, 1}, [], <<"x">>),
+              timer:sleep(5),
+              {Sent, case rnd(3) of
+                         1 -> prim_inet:recvfrom(S, 0, 20);
+                         2 -> prim_inet:sendto(S, {{127,0,0,1}, 1}, [], <<"y">>);
+                         3 -> R1 = prim_inet:recvfrom(S, 0, 100), {R1, prim_inet:recvfrom(S, 0, 1)}
+                     end}
+          end || _ <- lists:seq(1, rnd(3))],
+    Left = prim_inet:recvfrom(S, 0, 1),
+    {P, _} = in_state(udp),
+    {ok, Port} = inet:port(P),
+    {Passive, Connect, Rs, Left, prim_inet:connect(S, {127,0,0,1}, Port, 50)}.
+
+%% Addresses, ports and descriptors differ from run to run. `multicast_if` is not asked for: the
+%% answer of erl 29.1.1 is what happened to be in memory.
+state_result({ok, {{_,_,_,_}, P}}) when P > 1023 -> {ok, address};
+state_result({ok, {local, _}}) -> {ok, local};
+state_result({ok, [_ | _] = L}) -> {ok, [state_result({ok, X}) || X <- L]};
+state_result({ok, N}) when is_integer(N) -> {ok, integer};
+state_result(R) -> R.
+
+%% ---- callers that others lock, suspend and kill -------------------------------------------
+
+pestered() ->
+    {C, S} = pair([]),
+    Seed = {rnd(1 bsl 40), 5, 6},
+    N = 200 + rnd(1500),
+    Size = pick([1, 60, 200, 1500]),
+    Killed = chance(40),
+    {P, M} = spawn_monitor(fun() ->
+        receive go -> ok end,
+        rand:seed(exsss, Seed),
+        exit({calls, pestered_calls(C, S, N, Size)})
+    end),
+    [ok = gen_tcp:controlling_process(X, P) || X <- [C, S]],
+    Kinds = [pick([register, info, message, suspend, gc, links, register, message]) || _ <- lists:seq(1, 1 + rnd(3))],
+    Ps = [spawn_monitor(fun() -> pester(K, P, 0) end) || K <- Kinds],
+    P ! go,
+    [begin [erlang:yield() || _ <- lists:seq(1, rnd(2000))], exit(P, kill) end || Killed],
+    End = receive {'DOWN', M, _, _, R} -> R after long() * 2 -> exit(P, kill), {broken, pestered_silent, Kinds} end,
+    [receive {'DOWN', W, _, _, normal} -> ok; {'DOWN', W, _, _, X} -> check(false, {pester, X})
+     after long() -> check(false, pester_silent) end || {_, W} <- Ps],
+    check(End =:= {calls, ok} orelse Killed andalso End =:= killed, {pestered, Kinds, End}),
+    log({pestered, N, Size, Kinds, Killed}),
+    [catch gen_tcp:close(X) || X <- [C, S]],
+    flush(),
+    done.
+
+pestered_calls(_, _, 0, _) -> ok;
+pestered_calls(C, S, N, Size) ->
+    D = <<N:32, 0:(Size * 8)>>,
+    ok = case rnd(3) of 1 -> gen_tcp:send(C, D); 2 -> prim_inet:send(C, D); 3 -> command(C, D) end,
+    L = byte_size(D),
+    R = case rnd(4) of
+            1 -> ok = inet:setopts(S, [{active, once}]), pestered_message(S, L, <<>>);
+            2 -> {ok, _} = inet:getstat(S, [recv_cnt]), gen_tcp:recv(S, L, long());
+            _ -> gen_tcp:recv(S, L, infinity)
+        end,
+    case R of
+        {ok, D} -> pestered_calls(C, S, N - 1, Size);
+        _ -> {N, short(R)}
+    end.
+
+pestered_message(_, L, Acc) when byte_size(Acc) >= L -> {ok, Acc};
+pestered_message(S, L, Acc) ->
+    receive {tcp, S, D} -> [ok = inet:setopts(S, [{active, once}]) || byte_size(Acc) + byte_size(D) < L],
+                           pestered_message(S, L, <<Acc/binary, D/binary>>)
+    after long() -> {message_lost, byte_size(Acc)} end.
+
+pester(K, P, N) ->
+    Name = list_to_atom("port_fuzz_pestered_" ++ integer_to_list(erlang:phash2(self(), 8))),
+    On = try
+             case K of
+                 register -> register(Name, P), unregister(Name);
+                 info -> process_info(P, pick([messages, current_stacktrace, links, memory, status]));
+                 message -> [P ! {pest, I} || N rem 50 =:= 0, I <- lists:seq(1, 3)];
+                 suspend -> erlang:suspend_process(P), erlang:resume_process(P);
+                 gc -> garbage_collect(P);
+                 links -> link(P), unlink(P)
+             end,
+             is_process_alive(P)
+         catch error:_ -> is_process_alive(P)
+         end,
+    case On of
+        true -> [erlang:yield() || _ <- lists:seq(1, N rem 7)], pester(K, P, N + 1);
+        false -> ok
+    end.
+
 %% ---- programs -----------------------------------------------------------------------------
 
 program() ->
@@ -1724,11 +2133,22 @@ program() ->
               _ -> iodata()
           end || _ <- lists:seq(1, rnd(15))],
     [case rnd(3) of
-         1 -> true = port_command(Port, D);
+         1 -> catch port_command(Port, D);
          2 -> Port ! {self(), {command, D}};
-         3 -> spawn_wait(fun() -> true = port_command(Port, D) end)
+         %% An earlier command that was too large may have ended the port.
+         3 -> spawn_wait(fun() -> catch port_command(Port, D) end)
      end || D <- Ds],
     All = iolist_to_binary(Ds),
+    Large = P =:= 2 andalso lists:any(fun(D) -> iolist_size(D) > 65535 end, Ds),
+    program_read(P, Port, Pid, Bin, Opts, Ds, All, Large).
+
+%% Data longer than the packet header can say ends the port.
+program_read(_, Port, _, _, _, _, _, true) ->
+    Exit = receive {'EXIT', Port, Why} -> Why after long() -> {broken, no_exit} end,
+    log({program_too_large, Exit}),
+    flush(),
+    done;
+program_read(P, Port, Pid, Bin, Opts, Ds, All, false) ->
     List = fun(B) -> if Bin =:= [] -> binary_to_list(B); true -> B end end,
     case P of
         stream -> check(stream(Port, byte_size(All)) =:= All, stream);

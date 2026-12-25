@@ -168,7 +168,28 @@ pub extern "C" fn enif_get_int(_: *mut ErlNifEnv, t: Term, out: *mut c_int) -> c
 }
 #[inline(always)]
 pub extern "C" fn enif_get_ulong(_: *mut ErlNifEnv, t: Term, out: *mut c_ulong) -> c_int {
-    get_integer(t, out)
+    let found = get_integer(t, out);
+    if found == 0 {
+        put_uint_error(t, out);
+    }
+    found
+}
+/// `term_to_Uint` leaves the reason of a failure in the variable, where a library that does not
+/// look at the result finds it.
+// Port of erts/emulator/beam/big.c (term_to_Uint), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn put_uint_error(t: Term, out: *mut c_ulong) {
+    use arinsal_term::exc::{EXC_BADARG, EXC_SYSTEM_LIMIT};
+    let too_big = t.is_big() && !t.is_negative_bignum();
+    put(
+        out,
+        if too_big {
+            EXC_SYSTEM_LIMIT
+        } else {
+            EXC_BADARG
+        },
+    );
 }
 #[inline(always)]
 pub extern "C" fn enif_get_uint(_: *mut ErlNifEnv, t: Term, out: *mut c_uint) -> c_int {
@@ -1043,7 +1064,8 @@ pub extern "C" fn arinsal_nif_free_formatted(p: *mut c_char) {
 
 /// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
 /// libraries resolve by name. The small functions a NIF calls for each argument are inlined into
-/// their symbol, so a call is one jump through the library's table. Static NIFs call the Rust items above directly.
+/// their symbol, so a call is one jump through the library's table. Static NIFs call the Rust items
+/// above directly.
 // Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
 mod dyn_export {
     use super::*;

@@ -72,3 +72,5 @@ With one scheduler nothing changes. Parallel `gen_server:call/2` takes the same 
 ## On an overloaded machine
 
 The gain needs free cores. With about 50 runnable threads on 16 hardware threads, the benchmark that sends to 1,000 processes in turn gave no stable result: four sets of interleaved runs took 0.74, 0.95, 1.22 and 1.29 times as long as before. The time without this change also varied widely between the sets. Its cause was not examined further.
+
+Processes can also be overtaken there. In OTP a chain of processes that wake each other waits in the queue of its home, together with the processes that are queued there. In Arinsal the chain may go on in the queue of its waker, while the operating system lets the thread of the home scheduler wait for a core. In a test of a web server on two busy cores, up to 77 freshly started processes ran only after the process they wanted to call had stopped, against up to 4 in OTP. Erlang does not define an order between different processes, and a scheduler with a core of its own takes its queue in turn as before.

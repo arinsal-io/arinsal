@@ -384,7 +384,10 @@ fn recv_req(
     let Some(id) = inet_drv::enq_async(port, &mut inner.inet, PACKET_REQ_RECV as i32) else {
         return ctl_error(libc::EALREADY, rbuf, rsize);
     };
-    if packet_inet_input(port, inner) == 0 && timeout != INFINITY {
+    packet_inet_input(port, inner);
+    // Beyond erts, which also sets the timer after an error answered the receive: the timer
+    // then ends the next receive.
+    if inner.inet.async_op().is_some() && timeout != INFINITY {
         crate::port::io::driver_set_timer(&port, u64::from(timeout));
     }
     ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
@@ -627,7 +630,9 @@ fn packet_inet_input(handle: Port, inner: &mut UdpDescriptor) -> i32 {
             return count;
         }
         count += 1;
-        if inner.inet.active == INET_PASSIVE {
+        // Beyond erts: a receive queued before the socket became active, and passive again with
+        // this packet, still waits: it takes the next one.
+        if inner.inet.active == INET_PASSIVE && inner.inet.async_op().is_none() {
             // Passive mode reads one packet only.
             crate::port::io::driver_cancel_timer(&handle);
             sock_select(handle, &mut inner.inet, FD_READ, false);
@@ -970,7 +975,10 @@ const FD_WRITE: i32 = crate::drv::SELECT_WRITE;
 /// The receive timer ran out: the queued receive gets `{error, timeout}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:15013 (packet_inet_timeout), OTP-29.1.1.
 fn packet_inet_timeout(port: Port, inner: &mut UdpDescriptor) {
-    sock_select(port, &mut inner.inet, FD_READ, false);
+    // Beyond erts: a socket that became active meanwhile goes on reading.
+    if inner.inet.active == INET_PASSIVE {
+        sock_select(port, &mut inner.inet, FD_READ, false);
+    }
     inet_drv::async_error_am(port, &mut inner.inet, "timeout");
 }
 

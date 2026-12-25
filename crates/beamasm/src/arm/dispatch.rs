@@ -1327,12 +1327,11 @@ fn emit_call_nif_body(code: &mut CodeBuffer, tail: &EpilogueTargets) {
         // `env->proc` is `current_nif` too.
         encoder.ldur(Gpr::x(9), Gpr::x(2), (12 + prologue) as i16)?;
         encoder.stp(Gpr::x(9), c_p, Gpr::x(0), nif_env::MOD_NIF as i16)?;
-        encoder.sub_imm(
-            Gpr::x(10),
-            e,
-            (arinsal_term::s_reserved() * 8) as u16,
-            false,
-        )?;
+        // HEAP_LIMIT is MAX(htop, stop - S_REDZONE): a light BIF has filled the heap up to the red
+        // zone, and the return address of this call lies in it.
+        encoder.sub_imm(Gpr::x(10), e, (arinsal_term::s_redzone() * 8) as u16, false)?;
+        encoder.cmp_reg(Gpr::x(10), htop, Shift::Lsl, 0)?;
+        encoder.csel(Gpr::x(10), Gpr::x(10), htop, Cond::Hi)?;
         encoder.stp(htop, Gpr::x(10), Gpr::x(0), nif_env::HP as i16)?;
         // `c_p->current` is for handle_error and enif_schedule_nif.
         encoder.sub_imm(Gpr::x(9), Gpr::x(2), MFA as u16, false)?;

@@ -430,7 +430,7 @@ impl EnvHeap {
     pub(crate) fn flush_env(&mut self) {
         if self.heap_frag.is_null() {
             debug_assert_eq!(self.after & AFTER_HEAP_FRAG, 0);
-            debug_assert!(self.hp_end <= self.proc_ref().heap_limit());
+            debug_assert_eq!(self.hp_end, self.proc_ref().heap_limit());
             debug_assert!(self.hp >= self.proc_ref().abi.htop);
             let top = self.hp;
             self.proc_mut().abi.htop = top;

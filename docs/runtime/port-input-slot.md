@@ -36,4 +36,4 @@ Ryzen 7 9700X (Zen 5), interleaved runs. "Before" and "After" differ only in thi
 | the same, user cycles | 8,508 | 5,880 | 5,430 |
 | TCP proxy, 4 schedulers, CPU per transaction | 13.43 µs | 10.75 µs | 10.61 µs |
 
-Tests: `crates/vm/tests/inet/inet_port_exec.rs` against OTP 29.1.1. `port_input_keeps_order_behind_other_tasks` sends 3,000 packets to a port that other processes keep busy, where about three quarters of the events are queued as tasks and the rest stay in the port. Others cancel an event or close the port while one is under way, and compare the trace and profile messages.
+Tests: `crates/vm/tests/inet/inet_port_exec.rs` against OTP 29.1.1. `port_input_keeps_order_behind_other_tasks` sends 3,000 packets to a port that other processes keep busy, where about three quarters of the events are queued as tasks and the rest stay in the port. Others cancel an event or close the port while one is under way, and compare the trace and profile messages. `crates/vm/tests/ports/port_input_slot.rs` drives a small driver that cancels, reselects and closes while events arrive, and checks that no byte is lost and no event comes after its cancellation.

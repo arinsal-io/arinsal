@@ -13,6 +13,7 @@ use super::descriptor::{InetDescriptor, TcpDescriptor, inet_input_count};
 use super::driver::am;
 use super::packet::{TcpPacketCallbacks, packet_type};
 use super::raw::{DrvBinary, alloc_buffer};
+use super::recv::tcp_restart_recv;
 use super::spec::{PACKET_ERL_DRV_TERM_DATA_LEN, Spec, erl_drv_output_term, erl_drv_send_term};
 use super::timers::{cancel_multi_timer, tcp_inet_recv_timeout};
 use crate::Pid;
@@ -94,7 +95,8 @@ pub(super) fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usiz
     while len > 0 {
         // tcp_reply_data: deliver = port goes to the owner; a passive socket answers the
         // queued receive (deq_async).
-        let who = if inner.inet.active != INET_PASSIVE || inner.inet.deliver == DELIVER_PORT {
+        let active = inner.inet.active != INET_PASSIVE;
+        let who = if active || inner.inet.deliver == DELIVER_PORT {
             DataWho::Active
         } else {
             // inet_async_data: deq_async.
@@ -146,6 +148,10 @@ pub(super) fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usiz
         }
         count += 1;
         if inner.inet.active == INET_PASSIVE {
+            if active && inner.inet.async_op().is_some() {
+                tcp_restart_recv(handle, inner);
+                return count;
+            }
             cancel_multi_timer(handle, inner, tcp_inet_recv_timeout);
             sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, false);
             if inner.i_buf.is_some() {

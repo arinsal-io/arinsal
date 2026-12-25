@@ -85,6 +85,7 @@ mod spawn_heap_size;
 mod spawn_monitor_tag;
 mod spawn_priority_differential;
 mod suspend_due_receive_timer;
+mod suspend_during_flush;
 mod suspend_fired_timer;
 mod suspend_in_flush;
 mod time_tree_cancel_differential;

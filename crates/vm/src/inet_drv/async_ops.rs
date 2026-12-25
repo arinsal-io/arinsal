@@ -185,7 +185,7 @@ pub(super) fn send_async_error(port: Port, aref: i32, recipient: Pid, reason: &s
 pub(super) fn enq_async_w_tmo(
     port: Port,
     desc: &mut InetDescriptor,
-    req: i32,
+    (req, length): (i32, i32),
     timeout: u32,
     monitor: Option<ErlDrvMonitor>,
 ) -> Option<u16> {
@@ -198,6 +198,7 @@ pub(super) fn enq_async_w_tmo(
         id,
         caller: Pid::from_internal(port.caller()),
         req,
+        length,
         tmo: InetAsyncTmo { value: timeout },
         monitor: monitor.unwrap_or_else(ErlDrvMonitor::uninit),
     });
@@ -209,7 +210,7 @@ pub(super) fn enq_async_w_tmo(
 
 // Port of erts/emulator/drivers/common/inet_drv.c:2448 (enq_async), OTP-29.1.1.
 pub(crate) fn enq_async(port: Port, desc: &mut InetDescriptor, req: i32) -> Option<u16> {
-    enq_async_w_tmo(port, desc, req, INFINITY, None)
+    enq_async_w_tmo(port, desc, (req, 0), INFINITY, None)
 }
 
 /// `deq_async` / `deq_async_w_tmo`: the op of `desc->opt`, which leaves the queue.
@@ -296,6 +297,7 @@ pub(super) fn enq_multi_op(
             id,
             caller,
             req: REQ_ACCEPT as i32,
+            length: 0,
             tmo: InetAsyncTmo { mtd: timeout },
             monitor,
         },

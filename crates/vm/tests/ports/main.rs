@@ -18,6 +18,7 @@ mod port_eof_close;
 mod port_exit_demonitor_race;
 mod port_exit_queued_differential;
 mod port_fix;
+mod port_input_slot;
 mod port_life;
 mod port_link_trees_differential;
 mod port_monitor_differential;

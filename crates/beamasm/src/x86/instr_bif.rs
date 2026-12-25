@@ -386,14 +386,16 @@ impl BeamGlobalAssembler {
         let env = |field| get_scheduler_reg_ref(crate::nif_env_offset(field), 8);
         let word = |index: i32| qword_ptr(ARG3, index * 8 + BEAM_ASM_FUNC_PROLOGUE_SIZE as i32);
         let (codemfa, live_hf_end) = (tmp_mem_q(1), tmp_mem_q(2));
-        let s_reserved = (arinsal_term::s_reserved() * 8) as i32;
+        let s_redzone = (arinsal_term::s_redzone() * 8) as i32;
         let mfa = core::mem::size_of::<ErtsCodeMfa>() as i32;
         let arity = core::mem::offset_of!(ErtsCodeMfa, arity) as i32 - mfa;
         let a = &mut self.asm;
 
         // erts_pre_nif: `proc`, `hp = HEAP_TOP(p)`, `hp_end = HEAP_LIMIT(p)`, `mod_nif`.
-        // `env->proc` is `current_nif` too.
-        a.emit(|e| e.lea(ARG5, qword_ptr(E, -s_reserved)));
+        // `env->proc` is `current_nif` too. HEAP_LIMIT is MAX(htop, stop - S_REDZONE).
+        a.emit(|e| e.lea(ARG5, qword_ptr(E, -s_redzone)));
+        a.emit(|e| e.cmp_rr(ARG5, HTOP));
+        a.emit(|e| e.cmovcc_rr(CondCode::B, ARG5, HTOP));
         a.emit_enter_runtime(LIGHT_BIF_UPDATE);
         a.emit(|e| e.mov_mr(env(nif_env::HP_END), ARG5));
         a.emit(|e| e.mov_mr(env(nif_env::HP), HTOP));

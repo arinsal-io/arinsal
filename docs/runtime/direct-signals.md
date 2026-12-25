@@ -29,6 +29,8 @@ If any of this fails, the signal goes through the queue as in OTP. That is the c
 
 A process that has to see its own earlier signals first, for example in `process_info(self(), messages)`, sends itself a flush signal in OTP and handles its queue up to that signal. When a look at the queue finds only messages, there is nothing to wait for and no flush signal is sent.
 
+While a process handles its queue up to the flush signal, it takes no new signals from outside. OTP 29.1.1 keeps to that even after the flush signal was reached, as long as the call that asked for it has not gone on. If one of the handled signals suspended the process, the `resume` or `exit` that would end the suspension is never seen: the process hangs, cannot be killed, and keeps a scheduler busy. Arinsal takes new signals again as soon as the flush signal is reached.
+
 ## What stays the same
 
 - **Order.** A signal is applied directly only when no signal is ahead of it, so the signals between two processes keep their order, also between messages and other signals. Messages are never ahead of a monitor, link or exit in a way a program can see: those signals do not wait for a `receive`.

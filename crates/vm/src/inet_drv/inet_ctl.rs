@@ -37,7 +37,7 @@ use super::descriptor::{
 };
 use super::ifaces::{ifget_flags, inet_ctl_getiflist};
 use super::raw::{self, InetDescPtr, write_control};
-use super::recv::tcp_recv;
+use super::recv::{tcp_recv, tcp_restart_recv};
 use super::reply::{INET_REP_OK, ctl_error, ctl_reply, ctl_reply_ok, ctl_xerror};
 #[cfg(have_so_bindtodevice)]
 use super::socket::SO_BINDTODEVICE;
@@ -129,6 +129,12 @@ pub(crate) fn inet_ctl(
                 // Let's hope that the descriptor really is a tcp_descriptor here.
                 if let Some(desc) = d.as_tcp() {
                     tcp_deliver(port, desc, 0);
+                }
+                ctl_reply_ok(rbuf, rsize)
+            }
+            3 => {
+                if let Some(desc) = d.as_tcp() {
+                    tcp_restart_recv(port, desc);
                 }
                 ctl_reply_ok(rbuf, rsize)
             }
@@ -931,7 +937,8 @@ enum SetoptArg<'a> {
 }
 
 /// Set socket options: returns -1 on error, 0 if ok, 1 if ok and the queued data has to be
-/// delivered (`tcp_deliver`), 2 if ok and a read has to be tried (`tcp_recv`).
+/// delivered (`tcp_deliver`), 2 if ok and a read has to be tried (`tcp_recv`), 3 if ok and the
+/// queued receive starts again (`tcp_restart_recv`; not in erts).
 // Port of erts/emulator/drivers/common/inet_drv.c:6871 (inet_set_opts), OTP-29.1.1.
 pub(crate) fn inet_set_opts(port: Port, d: &mut InetDescPtr<'_>, mut ptr: &[u8]) -> i32 {
     let old_htype = d.inet().htype;
@@ -1449,11 +1456,30 @@ pub(crate) fn inet_set_opts(port: Port, d: &mut InetDescPtr<'_>, mut ptr: &[u8])
     if (desc.stype == libc::SOCK_STREAM && is_connected(desc))
         || (desc.stype == libc::SOCK_DGRAM && is_open(desc))
     {
+        let queued_recv = desc.async_op().is_some();
         // XXX: UDP sockets could also trigger immediate read here NIY.
         let trigger_recv = desc.stype == libc::SOCK_STREAM
             && old_active == INET_PASSIVE
             && (desc.active == INET_ONCE || desc.active == INET_MULTI)
             && desc.htype == old_htype;
+        if queued_recv && desc.active != old_active {
+            // Beyond erts: inet_drv.c assumes that no receive is queued on an active socket.
+            if desc.active == INET_PASSIVE {
+                // The receive keeps its timer and the selection.
+                return if desc.stype == libc::SOCK_STREAM {
+                    3
+                } else {
+                    0
+                };
+            }
+            // What the receive lacks is not what the active socket waits for.
+            if old_active == INET_PASSIVE
+                && let Some(tdesc) = d.as_tcp()
+            {
+                tdesc.i_remain = 0;
+            }
+        }
+        let desc = d.inet();
         if trigger_recv {
             return 2;
         }

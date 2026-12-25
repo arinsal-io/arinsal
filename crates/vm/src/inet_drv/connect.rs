@@ -197,7 +197,7 @@ pub(super) fn accept_socket(
                 let id = enq_async_w_tmo(
                     handle,
                     &mut inner.inet,
-                    REQ_ACCEPT as i32,
+                    (REQ_ACCEPT as i32, 0),
                     timeout,
                     Some(monitor),
                 )

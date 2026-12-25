@@ -322,7 +322,7 @@ impl InetDescriptor {
 
     // INET_MAX_ASYNC is 1. Borrow the slot from this descriptor instead of borrowing it
     // through the cursor of an earlier exclusive callback.
-    pub(super) fn async_op(&self) -> Option<&InetAsyncOp> {
+    pub(crate) fn async_op(&self) -> Option<&InetAsyncOp> {
         if self.opt.is_null() {
             return None;
         }
@@ -339,6 +339,9 @@ pub(crate) struct InetAsyncOp {
     pub(crate) id: i32,
     pub(crate) caller: Pid,
     pub(super) req: i32,
+    /// The length a `TCP_REQ_RECV` asked for, else 0. Beyond erts, in the record's padding: a
+    /// receive that waits while the socket is active starts again when it is passive.
+    pub(super) length: i32,
     pub(super) tmo: InetAsyncTmo,
     /// `driver_monitor_process` of an accepting process.
     pub(super) monitor: ErlDrvMonitor,
@@ -475,6 +478,7 @@ mod layout_tests {
         assert_eq!(offset_of!(InetAsyncOp, id), 0);
         assert_eq!(offset_of!(InetAsyncOp, caller), 8);
         assert_eq!(offset_of!(InetAsyncOp, req), 16);
+        assert_eq!(offset_of!(InetAsyncOp, length), 20);
         assert_eq!(offset_of!(InetAsyncOp, tmo), 24);
         assert_eq!(offset_of!(InetAsyncOp, monitor), 32);
         assert_eq!(size_of::<InetAsyncOp>(), 64);

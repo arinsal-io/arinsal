@@ -6,7 +6,7 @@
 
 use super::async_ops::{
     async_error, async_error_am, async_error_am_all, async_ok_port, demonitor_op, deq_multi_op,
-    enq_async, send_async_error, send_async_ok_port,
+    enq_async_w_tmo, send_async_error, send_async_ok_port,
 };
 use super::buffer::{
     packet_header_length, tcp_clear_input, tcp_expand_buffer, tcp_push_buffer, tcp_remain,
@@ -33,7 +33,8 @@ use super::send::cancel_send_timer;
 use super::sendfile::tcp_sendfile_aborted;
 use super::socket::errno_str;
 use super::timers::{
-    add_multi_timer, clean_multi_timers, remove_multi_timer, tcp_inet_recv_timeout,
+    add_multi_timer, cancel_multi_timer, clean_multi_timers, remove_multi_timer,
+    tcp_inet_recv_timeout,
 };
 use crate::drv::Port;
 use arinsal_term::Term;
@@ -71,7 +72,8 @@ pub(super) fn recv_req(
     if !(0..=TCP_MAX_PACKET).contains(&length) {
         return ctl_error(libc::ENOMEM, rbuf, rsize);
     }
-    let Some(id) = enq_async(handle, &mut inner.inet, TCP_REQ_RECV as i32) else {
+    let req = (TCP_REQ_RECV as i32, length);
+    let Some(id) = enq_async_w_tmo(handle, &mut inner.inet, req, INFINITY, None) else {
         return ctl_error(libc::EALREADY, rbuf, rsize);
     };
     tcp_inet_recv(handle, inner, length as usize, timeout);
@@ -170,6 +172,9 @@ pub(super) fn tcp_inet_input(handle: Port, inner: &mut TcpDescriptor) -> i32 {
 fn tcp_inet_recv(handle: Port, inner: &mut TcpDescriptor, n: usize, timeout: u32) {
     if inet_ignored(&inner.inet) || tcp_recv(handle, inner, n) == 0 {
         if timeout == 0 {
+            // The length asked for goes with the receive, as in tcp_inet_recv_timeout. In erts
+            // it stays: the next receive then waits for that many bytes.
+            inner.i_remain = 0;
             async_error_am(handle, &mut inner.inet, "timeout");
         } else {
             if timeout != INFINITY {
@@ -187,6 +192,25 @@ fn tcp_inet_recv(handle: Port, inner: &mut TcpDescriptor, n: usize, timeout: u32
                 inner.inet.flags |= INET_IGNORE_READ;
             }
         }
+    }
+}
+
+/// The socket became passive with a receive still in the queue: start that receive again. It
+/// keeps its timer, and waits for input unless the data is there.
+///
+/// Beyond erts: inet_drv.c assumes that no receive is queued on an active socket. It stops
+/// reading and drops the timer, so the receive is never answered.
+#[cold]
+pub(super) fn tcp_restart_recv(handle: Port, inner: &mut TcpDescriptor) {
+    let Some(op) = inner.inet.async_op() else {
+        return;
+    };
+    // Only a raw receive has a length; the packet type may have changed since.
+    let length = if inner.inet.htype == 0 { op.length } else { 0 };
+    if inet_ignored(&inner.inet) {
+        inner.inet.flags |= INET_IGNORE_READ;
+    } else if tcp_recv(handle, inner, length as usize) == 0 {
+        sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, true);
     }
 }
 
@@ -366,6 +390,9 @@ fn tcp_recv_closed(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             handle.driver_exit(0);
         } else {
             desc_close_read(handle, inner);
+            // Beyond erts: a receive queued before the socket became active is answered too.
+            cancel_multi_timer(handle, inner, tcp_inet_recv_timeout);
+            async_error_am_all(handle, &mut inner.inet, "closed");
         }
     }
     -1
@@ -406,6 +433,9 @@ fn tcp_recv_error(handle: Port, inner: &mut TcpDescriptor, err: i32) -> i32 {
             handle.driver_exit(err);
         } else {
             desc_close_read(handle, inner);
+            // Beyond erts: a receive queued before the socket became active is answered too.
+            cancel_multi_timer(handle, inner, tcp_inet_recv_timeout);
+            async_error_am_all(handle, &mut inner.inet, &errno_str(err));
         }
     }
     -1

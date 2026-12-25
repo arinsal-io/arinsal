@@ -11,7 +11,7 @@ use arinsal_difftest::{CallOptions, CallResult, RefErl, pretty};
 use arinsal_etf::OwnedTerm;
 use similar_asserts::assert_eq;
 
-fn fixtures() -> PathBuf {
+pub(super) fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../drv/tests/fixtures")
 }
 
@@ -28,7 +28,7 @@ fn otp_include() -> PathBuf {
     PathBuf::from(String::from_utf8(output.stdout).unwrap())
 }
 
-fn compile_driver(dir: &Path, name: &str) {
+pub(super) fn compile_driver(dir: &Path, name: &str) {
     let status = Command::new("cc")
         .args([
             "-shared",

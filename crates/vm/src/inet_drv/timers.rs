@@ -4,7 +4,9 @@
 //! fire_multi_timers), OTP-29.1.1.
 
 use super::async_ops::{async_error_am, demonitor_op, remove_multi_op, send_async_error};
-use super::close::{FD_ACCEPT, FD_CLOSE, FD_READ, sock_select, tcp_closed_message, tcp_desc_close};
+use super::close::{
+    FD_ACCEPT, FD_CLOSE, FD_READ, sock_select, tcp_close_check, tcp_closed_message, tcp_desc_close,
+};
 use super::codes::{
     INET_F_BUSY, INET_F_MULTI_CLIENT, INET_PASSIVE, INET_STATE_ACCEPTING, INET_STATE_CONNECTED,
     INET_STATE_CONNECTING, INET_STATE_LISTENING,
@@ -243,11 +245,13 @@ pub(super) fn tcp_inet_multi_timeout(handle: Port, inner: &mut TcpDescriptor, ca
 }
 
 /// The receive's timer fired: the read of known length is dropped and it gets
-/// `{error, timeout}`.
+/// `{error, timeout}`. Beyond erts: a socket that became active meanwhile goes on reading.
 // Port of erts/emulator/drivers/common/inet_drv.c:11941 (tcp_inet_recv_timeout), OTP-29.1.1.
 pub(super) fn tcp_inet_recv_timeout(handle: Port, inner: &mut TcpDescriptor, _caller: Term) -> i32 {
-    sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, false);
-    inner.i_remain = 0;
+    if inner.inet.active == INET_PASSIVE {
+        sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, false);
+        inner.i_remain = 0;
+    }
     async_error_am(handle, &mut inner.inet, "timeout");
     1
 }
@@ -270,6 +274,8 @@ pub(super) fn tcp_inet_send_timeout(handle: Port, inner: &mut TcpDescriptor, _ca
             return -1;
         }
     }
+    // Beyond erts: a queued receive is answered, as by tcp_send_or_shutdown_error.
+    tcp_close_check(handle, inner);
     tcp_desc_close(handle, inner);
     1
 }

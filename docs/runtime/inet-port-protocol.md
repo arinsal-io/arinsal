@@ -29,6 +29,18 @@ Each operation monitors the port and removes the monitor at the end. Both halves
 
 Data that has to be copied, up to 128 bytes for a command and 64 for a control, is gathered in a buffer on the stack of the call. The driver has used it when the call returns. If the data must outlive the call, because the port is busy, a trace wants to see it, or the kernel did not take all of it, it is copied into a binary at that moment.
 
+## A receive that is still waiting
+
+A `recv` that finds too little data leaves a request in the socket. Other processes can go on using the socket: they can change its mode, send on it, or see the peer close it. In OTP 29.1.1 the driver assumes that none of this happens while a request waits, and the reader can then wait for ever, or the socket stops receiving. Arinsal treats the request as what it is, the next one to be served:
+
+- **To `{active, true | once | N}`.** The bytes collected so far and the data that follows are delivered as messages. The request stays, with its timer. If the timer fires, the reader gets `{error, timeout}` and the socket goes on delivering.
+- **Back to passive** (`{active, false}`, the end of `once`, or the end of `N`). The request goes on with the length it asked for.
+- **The peer closes or resets the connection**, or a send times out with `{send_timeout_close, true}`. The request is answered with the error.
+- **`recv(Socket, Length, 0)`** that finds too little data leaves nothing behind. The next `recv` starts with its own length.
+- **UDP.** The timer of a request ends when the request is answered, also when the answer is an error.
+
+Programs in which one process reads and nothing else touches the mode see no difference.
+
 ## What stays the same
 
 The bytes that the driver accepts and the terms it returns, the order of all messages in the mailbox, trace events of processes and ports, timeouts, and the behaviour when the port or its owner ends during an operation.

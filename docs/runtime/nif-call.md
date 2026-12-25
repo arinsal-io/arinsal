@@ -39,13 +39,15 @@ Libraries are not compiled again and see no difference.
 | Between two calls `heap_frag`, `tmp_obj_list`, `tracee` and `after` are zero. `process_main` zeroes the environment once, and `beam_jit_post_nif` restores the zeros after every call that set a bit. | the next call, which does not write these fields |
 | Every function that leaves something to do sets its bit: `enif_raise_exception`, `alloc_tmp_obj`, `alloc_heap_heavy`, `cache_env`. | the test after the call |
 | `hp` in the environment is the heap top when no fragment is active. Runtime functions that allocate write it back first and read it again afterwards. | generated code, which loads its heap register from it |
-| `hp_end` leaves the reserved words below the stack free. | the stack of the next Erlang call |
+| `hp_end` is the heap limit that every allocation of the runtime has: all words up to the red zone below the stack (three return addresses). It is never below `hp`: on arm64 a BIF can fill the heap up to the red zone, and the return address of the next NIF call then lies in the zone. One word less, and a NIF that fills the heap would get a fragment, and a collection, that OTP does not have. | the red zone, for the next calls on the stack; the same collections as in OTP |
 | The process field is set exactly while the NIF runs. | `enif_schedule_nif`, and allocation tags, which name the module of the running NIF |
 | The code that calls NIFs does not nest on one scheduler. Tracer NIFs, load callbacks and dirty NIFs have environments of their own. | the single environment per scheduler |
 
 ## What stays the same
 
-Results, exceptions and stack traces, trace messages, reductions, when a collection is due, when temporary objects are freed, scheduling with `enif_schedule_nif`, and dirty NIFs, whose call has not changed.
+Results, exceptions and stack traces, the values that the `enif_get_*` functions leave behind when they fail, trace messages, reductions, when a collection is due, when temporary objects are freed, scheduling with `enif_schedule_nif`, and dirty NIFs, whose call has not changed.
+
+A library must not use its environment after the NIF has returned. If it does, it finds what it finds in OTP: the environment of the NIF that runs now on that scheduler, or, when none runs, no process. A thread that sends with such an environment crashes both runtimes.
 
 ## Measured effect
 
@@ -63,3 +65,5 @@ One turn with the NIF that returns its argument takes 13.8 ns in OTP, 11.7 ns be
 ## Tests
 
 `crates/vm/tests/misc/nif_call_differential.rs`, against OTP 29.1.1. `random_nif_programs_match_erts` runs 1500 random programs in both and compares results, messages, exceptions, stack traces, and the trace events of every third one. A program is a list of up to nine steps out of 35, followed by one of eight ways to end. The steps read and make terms, allocate past the heap, use binaries and resources, and send; the endings raise, or continue on a normal or a dirty scheduler. The other cases check that a process with fragments and off-heap binaries is collected after the same calls as in OTP, that temporary buffers are freed, that memory is noted for the module of a NIF only while the NIF runs, and that a dirty NIF may raise and schedule itself in one call.
+
+The module `nif_attack` goes for the state a call leaves behind. It fills the heap to each of its last words, in a NIF or in a BIF called before it, then allocates in 29 ways, also with frame pointers, and compares collections and fragments. It reads and makes integers at the ends of every range; runs resource destructors and tracer NIFs that allocate and raise while a NIF runs; schedules chains of normal and dirty NIFs; reaches `max_heap_size`; and replaces the module while its NIFs are scheduled. One case has no reference: 24 processes call NIFs while another process suspends, collects, traces and kills them.
