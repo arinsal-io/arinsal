@@ -9,15 +9,47 @@
 //! The `eq` array reads port erts/emulator/beam/utils.c.
 
 use crate::{ARITY, BIN_REF, HEAP_BITS, Header, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError};
-use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
-};
-use std::cell::UnsafeCell;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use std::marker::PhantomData;
-use std::mem::{ManuallyDrop, MaybeUninit};
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
+mod subtract_union;
+pub use subtract_union::SubtractUnion;
+mod refs;
+pub(crate) use refs::write_ref_thing;
+pub use refs::{
+    ERTS_REF_THING_SIZE, erts_make_ref_in_buffer, local_ref_with_ids, local_ref_with_process_heap,
+};
+mod copy_shallow;
+pub use copy_shallow::{copy_shallow_x, finish_shallow_copy};
+mod fun_table;
+pub use fun_table::{
+    ErtsExportGetOrMakeStubFn, ErtsFunEntryGetOrMakeStubFn, ExportStatic, bind_lambda_literal,
+    unbound_lambda_literal,
+};
+pub(crate) use fun_table::{export_get_or_make_stub, fun_entry_get_or_make_stub};
+mod dist_link;
+pub use dist_link::{
+    ErtsDerefDistEntryFn, ErtsFindOrInsertDistEntryFn, ErtsRefDistEntryFn, ErtsStartTimerCallbackFn,
+};
+pub(crate) use dist_link::{
+    deref_dist_entry, find_or_insert_dist_entry, ref_dist_entry, start_timer_callback,
+};
+mod literal_area;
+pub(crate) use literal_area::{copy_literal_area, owned_literal_area};
+pub use literal_area::{
+    copy_literal_area_ptr, current_copy_literal_area, publish_copy_literal_area, take_literal_area,
+};
+mod phash2_trap;
+pub(crate) use phash2_trap::Phash2TrapBuf;
+mod heap_alloc;
+pub use heap_alloc::{
+    cleanup_process_off_heap, deallocate_process_heap, halloc, heap_only_alloc,
+    is_gc_desired_internal,
+};
+pub(crate) use heap_alloc::{clear_for_exit, heap_limit_addr};
 mod process_info_bin;
 pub(crate) use process_info_bin::{
     for_each_process_info_binary, process_info_bin_list, process_info_binary_refcount,
@@ -56,270 +88,6 @@ unsafe impl Sync for crate::NativeAbi {}
 // The heap's mutation methods require an exclusive borrow.
 unsafe impl Sync for crate::VecHeap {}
 
-impl ProcessHeap {
-    /// Allocate `words`, with `extra` available if allocation needs a new fragment.
-    // Port of erts/emulator/beam/erl_vm.h:154-160 (HAllocX), OTP-29.1.1.
-    #[inline(always)]
-    pub fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        // SAFETY: self owns both the heap and its fragment list.
-        unsafe { halloc(self, words, extra) }
-    }
-
-    /// Extend the newest fragment or link a new one to the process's fragment list.
-    // Port of erts/emulator/beam/utils.c:135-192 (erts_heap_alloc), OTP-29.1.1.
-    pub fn heap_fragment_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        // SAFETY: self owns the process's fragment list.
-        unsafe { erts_heap_alloc(self, words, extra) }
-    }
-}
-
-// Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn heap_limit_addr(htop: *mut u64, stop: *mut u64) -> usize {
-    let top = htop as usize;
-    let red = (stop as usize).wrapping_sub(crate::erl_vm_h::s_redzone_bytes());
-    top.max(red)
-}
-
-impl crate::ProcessHeap {
-    /// Write `ErtsRecordInstance` at HTOP. The caller ensures room before writing and advances
-    /// HTOP only after every explicit field has matched the definition.
-    // Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record,
-    // erl_update_native_record), OTP-29.1.1.
-    pub fn write_record_at_htop(
-        &mut self,
-        definition: Term,
-        field_count: usize,
-        field: impl FnMut(usize) -> Term,
-    ) -> Term {
-        debug_assert!(self.heap_words_left() >= field_count + 2);
-        write_record_instance(self.abi.htop, definition, field_count, field)
-    }
-}
-
-// Port of erts/emulator/beam/erl_record.h (ErtsRecordInstance, MAKE_RECORD_HEADER), OTP-29.1.1.
-fn write_record_instance(
-    hp: *mut u64,
-    definition: Term,
-    field_count: usize,
-    mut field: impl FnMut(usize) -> Term,
-) -> Term {
-    store_at(hp, ((1 + field_count) as u64) << 6 | crate::RECORD);
-    store_at(hp.wrapping_add(1), definition.bits());
-    for index in 0..field_count {
-        store_at(hp.wrapping_add(2 + index), field(index).bits());
-    }
-    Term::from_ptr(hp, 2)
-}
-
-/// Allocate `words` from HTOP, or from the process's fragment list when its heap is full.
-// Port of erts/emulator/beam/erl_vm.h:154-160 (HAllocX), OTP-29.1.1.
-///
-/// # Safety
-/// The caller owns the heap cursors and fragment list of the live process at `p`.
-#[inline(always)]
-pub unsafe fn halloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
-    // SAFETY: MAIN covers HTOP.
-    let top = unsafe { (*p).abi.htop };
-    // SAFETY: MAIN covers the heap start.
-    let heap = unsafe { (*p).abi.heap };
-    if heap.is_null() || {
-        // SAFETY: MAIN covers the live heap's stack cursor.
-        let stop = unsafe { (*p).abi.stop };
-        (heap_limit_addr(top, stop).wrapping_sub(top as usize) >> 3) < words
-    } {
-        // SAFETY: the caller owns the process fragment list under MAIN.
-        return unsafe { erts_heap_alloc(p, words, extra) };
-    }
-    // SAFETY: MAIN permits advancing HTOP into the space checked above.
-    unsafe { (*p).abi.htop = top.wrapping_add(words) };
-    top
-}
-
-// Port of erts/emulator/beam/utils.c:135-192 (erts_heap_alloc), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-unsafe fn erts_heap_alloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
-    // SAFETY: MAIN owns the fragment list.
-    let mbuf = unsafe { &mut (*p).abi.mbuf };
-    if let Some(bp) = mbuf.head() {
-        let used = bp.used_size();
-        if words <= bp.alloc_size() - used {
-            bp.set_used_size(used + words);
-            // SAFETY: MAIN owns the count of words used in process fragments.
-            unsafe { (*p).abi.mbuf_sz += words };
-            return bp.mem().wrapping_add(used);
-        }
-    }
-    // SAFETY: MAIN owns the used-word count, which is disjoint from the borrowed list.
-    let mbuf_sz = unsafe { &mut (*p).abi.mbuf_sz };
-    erts_heap_alloc_new_fragment(mbuf, words, extra, mbuf_sz)
-}
-
-// Port of erts/emulator/beam/utils.c:171-191 (erts_heap_alloc), OTP-29.1.1.
-// Keep the allocator's register-save frame off the existing-fragment path.
-#[cold]
-#[inline(never)]
-fn erts_heap_alloc_new_fragment(
-    mbuf: &mut heap_frag::MbufList,
-    words: usize,
-    extra: usize,
-    mbuf_sz: &mut usize,
-) -> *mut u64 {
-    let bp = heap_frag::HeapFrag::new_message_buffer(words.wrapping_add(extra), words);
-    mbuf.push(bp);
-    *mbuf_sz += words;
-    bp.mem()
-}
-
-pub(crate) fn clear_for_exit(p: &mut ProcessHeap) {
-    // SAFETY: the unique heap borrow owns the off-heap chain and writable binary list.
-    unsafe { cleanup_process_off_heap(p) };
-    // SAFETY: the unique borrow owns the heap generations after off-heap cleanup.
-    unsafe { deallocate_process_heap(p) };
-}
-
-/// Release off-heap owners before freeing the heap and fragments that link them.
-// Port of erts/emulator/beam/erl_process.c:13444-13453 (delete_process), OTP-29.1.1.
-///
-/// # Safety
-/// `p` is a real process heap with its off-heap state exclusively owned by the caller.
-pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
-    debug_assert!(
-        // SAFETY: the caller owns the live process heap and can read its flags.
-        !unsafe { (*p).abi.static_flags }.intersects(crate::ERTS_STC_FLG_SHADOW_PROC)
-    );
-    // SAFETY: the caller owns the chain head for this process.
-    let first = unsafe { (*p).abi.off_heap.first };
-    crate::gc::release_off_heap_chain(first);
-    // SAFETY: the caller exclusively owns the now released off-heap chain.
-    unsafe { (*p).abi.off_heap = crate::ErlOffHeap::default() };
-    // SAFETY: the caller exclusively owns the writable binary list.
-    let writable = unsafe { std::mem::take(&mut (*p).abi.wrt_bins) };
-    crate::gc::release_off_heap_chain(writable);
-}
-
-/// Release the young and old generations of an exiting process.
-// Port of erts/emulator/beam/erl_process.c:13459-13473 (delete_process), OTP-29.1.1.
-///
-/// # Safety
-/// The caller owns the heap fields of `p`, and its off-heap owners have been released.
-pub unsafe fn deallocate_process_heap(p: *mut ProcessHeap) {
-    let null = std::ptr::null_mut();
-    // SAFETY: the caller exclusively owns the young generation.
-    let heap = unsafe { std::mem::replace(&mut (*p).abi.heap, null) };
-    // SAFETY: the caller exclusively owns the abandoned generation.
-    let abandoned = unsafe { std::mem::replace(&mut (*p).abi.abandoned_heap, null) };
-    // SAFETY: the caller owns the process flags under the heap's exclusive access.
-    unsafe { (*p).abi.flags &= !crate::pflags::F_ABANDONED_HEAP_USE };
-    // SAFETY: the caller uniquely owns the fragment list and its disjoint accounting fields.
-    let fragments = unsafe { (*p).abi.mbuf.take() };
-    // SAFETY: the caller owns the saved-message head, disjoint from the other fields.
-    let msg_frag = unsafe { &mut (*p).abi.msg_frag };
-    // SAFETY: the caller owns the fragment word count, disjoint from the saved-message head.
-    let mbuf_size = unsafe { &mut (*p).abi.mbuf_sz };
-    crate::gc::deallocate_young_generation(heap, abandoned, fragments, msg_frag, mbuf_size);
-    // SAFETY: the caller owns the heap fields and the token state. The process header
-    // permits concurrent writes to the other locks' fields through their own cells.
-    let abi = unsafe { &mut (*p).abi };
-    abi.heap_sz = 0;
-    abi.hend = null;
-    abi.htop = null;
-    abi.stop = null;
-    abi.high_water = null;
-    abi.clear_map_callers();
-    abi.old_htop = null;
-    abi.old_hend = null;
-    let old_heap = std::mem::replace(&mut abi.old_heap, null);
-    heap_words::heap_free(ErtsAlcType::OLD_HEAP, old_heap);
-    abi.live_hf_end = INVALID_HFRAG_PTR;
-}
-
-/// `ERTS_IS_GC_DESIRED_INTERNAL`, with the live heap and stack cursor values.
-// Port of erts/emulator/beam/erl_gc.h:132-142, OTP-29.1.1.
-///
-/// # Safety
-/// The caller owns MAIN for the live process at `p` and supplies its current cursors.
-#[inline(always)]
-pub unsafe fn is_gc_desired_internal(
-    p: *const crate::NativeAbi,
-    htop: *const u64,
-    stop: *const u64,
-    extra_flags: crate::PFlags,
-) -> bool {
-    let free = (stop.addr() as isize).wrapping_sub(htop.addr() as isize) >> 3;
-    // SAFETY: MAIN covers the fragment size.
-    let mbuf_size = unsafe { (*p).mbuf_sz };
-    // SAFETY: MAIN covers the off-heap overhead.
-    let overhead = unsafe { (*p).off_heap.overhead };
-    // SAFETY: MAIN covers the binary heap threshold.
-    let bin_heap_size = unsafe { (*p).bin_vheap_sz };
-    // SAFETY: MAIN covers the process flags.
-    let flags = unsafe { (*p).flags };
-    (free < mbuf_size as isize)
-        | (overhead > bin_heap_size)
-        | flags.intersects(crate::pflags::F_FORCE_GC | extra_flags)
-}
-
-/// Advance HTOP after the caller has reserved `used_words` below the heap limit.
-// Port of erts/emulator/beam/erl_vm.h:202-210 (`HeapOnlyAlloc`), OTP-29.1.1.
-#[inline(always)]
-pub fn heap_only_alloc(htop: &mut *mut u64, used_words: usize) -> *mut u64 {
-    let top = *htop;
-    *htop = top.wrapping_add(used_words);
-    top
-}
-
-use crate::Atom;
-
-// Port of erts/emulator/beam/erl_term_hashing.c:805 (make_hash2_ctx_bin_dtor), OTP-29.1.1.
-crate::magic_payload!(crate::ErtsMakeHash2Context => make_hash2_ctx_bin_dtor);
-crate::exclusive_magic_payload!(crate::ErtsMakeHash2Context);
-
-/// Scratch buffer for trapping unaligned binary hashing (`ERTS_ALC_T_PHASH2_TRAP`).
-///
-/// Ownership is linear (no `Copy`/`Clone` and no `Drop` on the handle itself so `TrapLocation`
-/// stays drop-free); callers free it via [`Self::free_if_allocated`] either on completion or in
-/// `ErtsMakeHash2Context::drop`.
-// Port of erts/emulator/beam/erl_term_hashing.c:1359,1401 (`ctx.buf`, `ERTS_ALC_T_PHASH2_TRAP`),
-// OTP-29.1.1.
-pub(crate) struct Phash2TrapBuf {
-    ptr: usize,
-    len: usize,
-}
-
-impl Phash2TrapBuf {
-    pub(crate) const EMPTY: Self = Self { ptr: 0, len: 0 };
-
-    #[cold]
-    pub(crate) fn alloc(bytes: usize) -> Self {
-        let block = erts_alloc_fnf(ErtsAlcType::PHASH2_TRAP, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PHASH2_TRAP, bytes));
-        // SAFETY: `erts_alloc_fnf` returned `bytes` writable bytes; zeroing matches `vec![0; len]`.
-        unsafe { std::ptr::write_bytes(block.as_ptr(), 0, bytes) };
-        Self {
-            ptr: block.as_ptr() as usize,
-            len: bytes,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `Phash2TrapBuf` is neither `Copy` nor `Clone` and its allocation is live until
-        // `free_if_allocated`, so `&mut self` guarantees exclusive access to `self.len` bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
-    }
-
-    #[cold]
-    pub(crate) fn free_if_allocated(&mut self) {
-        if let Some(ptr) = NonNull::new(self.ptr as *mut u8) {
-            self.ptr = 0;
-            self.len = 0;
-            erts_free(ErtsAlcType::PHASH2_TRAP, ptr);
-        }
-    }
-}
-
 /// `t->seg_table[ix>>INDEX_PAGE_SHIFT][ix&INDEX_PAGE_MASK]`: the entry of a published index.
 ///
 /// The caller checks the table's published entry count first (or holds an atom of a live term).
@@ -346,182 +114,6 @@ pub(crate) fn index_lookup_published<'a, E>(
     unsafe { &*slot.cast::<E>() }
 }
 
-static COPY_LITERAL_AREA: std::sync::atomic::AtomicPtr<crate::ErtsLiteralArea> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-/// Take ownership of a published literal allocation when it leaves its table.
-///
-/// # Safety
-/// `area` must be the uniquely owned, initialized `ERTS_ALC_T_LITERAL` block.
-// Port of erts/emulator/beam/erl_bif_persistent.c (delete_tuple), OTP-29.1.1.
-pub unsafe fn take_literal_area(area: NonNull<crate::ErtsLiteralArea>) -> crate::LiteralAreaOwner {
-    crate::LiteralAreaOwner::from_raw(std::num::NonZeroUsize::new(area.as_ptr() as usize).unwrap())
-}
-
-pub(crate) fn owned_literal_area(area: &crate::LiteralAreaOwner) -> &crate::ErtsLiteralArea {
-    // SAFETY: the owner keeps the initialized header live for the borrow.
-    unsafe { &*area.as_ptr() }
-}
-
-/// `ERTS_SET_COPY_LITERAL_AREA`: the collector publishes an owned area or null.
-///
-/// # Safety
-/// Only the collector can replace the pointer. The previous area must stay live
-/// until thread progress and the scheduler block counters allow its release.
-pub unsafe fn publish_copy_literal_area(area: *mut crate::ErtsLiteralArea) {
-    COPY_LITERAL_AREA.store(area, Ordering::Release);
-}
-
-/// `ERTS_COPY_LITERAL_AREA`: the header address published by the literal collector.
-pub fn copy_literal_area_ptr() -> *mut crate::ErtsLiteralArea {
-    COPY_LITERAL_AREA.load(Ordering::Acquire)
-}
-
-/// The area published by the literal collector for an outstanding copy task.
-///
-/// # Safety
-/// The collector must be waiting for this process's copy reply for the duration
-/// of the borrow, or the area must be protected by thread progress or a block counter.
-pub unsafe fn current_copy_literal_area<'a>() -> Option<&'a crate::ErtsLiteralArea> {
-    let area = copy_literal_area_ptr();
-    // SAFETY: the caller keeps the published header live for the borrow.
-    unsafe { area.as_ref() }
-}
-
-/// Read the published area's start and byte size, or two zero words when inactive.
-pub(crate) fn copy_literal_area() -> (usize, usize) {
-    // The collector retains the published area until its release handshake has passed
-    // every process that can be copying from it.
-    // SAFETY: this is called from within a scheduler's copy or collector pass.
-    unsafe { current_copy_literal_area() }.map_or((0, 0), |area| {
-        let (start, end) = area.range();
-        (start, end - start)
-    })
-}
-
-// The signatures are compiler-checked (`const _` below and at each definition), so
-// `erts_start_timer_callback` and `erts_find_or_insert_dist_entry` are `safe`. The dist entry
-// reference calls stay unsafe: they act on a `DistEntry` reference the caller must hold.
-unsafe extern "Rust" {
-    #[link_name = "erts_start_timer_callback"]
-    safe fn start_timer_callback_ffi(
-        timeout_ms: u64,
-        callback: fn(*mut core::ffi::c_void),
-        arg: *mut core::ffi::c_void,
-    );
-    #[link_name = "erts_find_or_insert_dist_entry"]
-    safe fn find_or_insert_dist_entry_ffi(sysname: u64) -> NonNull<crate::DistEntryHead>;
-    #[link_name = "erts_deref_dist_entry"]
-    fn deref_dist_entry_ffi(dep: NonNull<crate::DistEntryHead>);
-    #[link_name = "erts_ref_dist_entry"]
-    fn ref_dist_entry_ffi(dep: NonNull<crate::DistEntryHead>);
-}
-
-// Signatures of the declarations above, checked against the same alias at each definition so
-// a mismatch fails the build instead of linking a wrong Rust ABI.
-/// Signature of `erts_start_timer_callback`.
-pub type ErtsStartTimerCallbackFn = fn(u64, fn(*mut core::ffi::c_void), *mut core::ffi::c_void);
-/// Signature of `erts_find_or_insert_dist_entry`.
-pub type ErtsFindOrInsertDistEntryFn = fn(u64) -> NonNull<crate::DistEntryHead>;
-/// Signature of `erts_deref_dist_entry`.
-pub type ErtsDerefDistEntryFn = unsafe fn(NonNull<crate::DistEntryHead>);
-/// Signature of `erts_ref_dist_entry`.
-pub type ErtsRefDistEntryFn = unsafe fn(NonNull<crate::DistEntryHead>);
-
-const _: ErtsStartTimerCallbackFn = start_timer_callback_ffi;
-const _: ErtsFindOrInsertDistEntryFn = find_or_insert_dist_entry_ffi;
-const _: ErtsDerefDistEntryFn = deref_dist_entry_ffi;
-const _: ErtsRefDistEntryFn = ref_dist_entry_ffi;
-
-/// Start the erts timer callback for a node-table entry.
-pub(crate) fn start_timer_callback(
-    timeout_ms: u64,
-    callback: fn(*mut core::ffi::c_void),
-    arg: *mut core::ffi::c_void,
-) {
-    start_timer_callback_ffi(timeout_ms, callback, arg)
-}
-
-/// Find or create the distribution entry whose atom is stored in an `ErlNode`.
-pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> NonNull<crate::DistEntryHead> {
-    find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word())
-}
-
-/// Release a `DistEntry` reference held by an `ErlNode` or an external descriptor.
-pub(crate) fn deref_dist_entry(dep: NonNull<crate::DistEntryHead>) {
-    // SAFETY: the owner acquired one reference and calls this once when disposing of it.
-    unsafe { deref_dist_entry_ffi(dep) }
-}
-
-/// Take a reference to a distribution entry the caller keeps live.
-pub(crate) fn ref_dist_entry(dep: NonNull<crate::DistEntryHead>) {
-    // SAFETY: `dep` is borrowed from a live ErlNode or distribution controller.
-    unsafe { ref_dist_entry_ffi(dep) }
-}
-
-// The VM owns the staged tables. Term construction crosses this link-time boundary just as
-// erts' external.c calls the fun/export table functions directly.
-// `safe`: a call's only precondition is that the definition has this signature, which the
-// `const _` checks below and at each definition make the compiler enforce.
-unsafe extern "Rust" {
-    safe fn erts_fun_entry_get_or_make_stub(
-        candidate: &crate::FunEntry,
-    ) -> &'static crate::FunEntry;
-    safe fn erts_export_get_or_make_stub(
-        module: crate::Atom,
-        function: crate::Atom,
-        arity: u32,
-    ) -> &'static crate::ExportEntry;
-}
-
-/// Signature of `erts_fun_entry_get_or_make_stub`.
-pub type ErtsFunEntryGetOrMakeStubFn = fn(&crate::FunEntry) -> &'static crate::FunEntry;
-/// Signature of `erts_export_get_or_make_stub`.
-pub type ErtsExportGetOrMakeStubFn =
-    fn(crate::Atom, crate::Atom, u32) -> &'static crate::ExportEntry;
-
-const _: ErtsFunEntryGetOrMakeStubFn = erts_fun_entry_get_or_make_stub;
-const _: ErtsExportGetOrMakeStubFn = erts_export_get_or_make_stub;
-
-/// Calls the runtime's staged local-fun table.
-pub(crate) fn fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'static crate::FunEntry {
-    erts_fun_entry_get_or_make_stub(candidate)
-}
-
-/// Allocates the word for a zero-capture `ErlFunThing` before the loader publishes it.
-/// The returned word may only be emitted as a code operand until its entry is bound.
-// Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
-pub fn unbound_lambda_literal(heap: &mut crate::VecHeap, arity: u8) -> u64 {
-    let header = crate::fun::local_fun_header(arity, 0);
-    let words = heap.alloc_halloc(2);
-    store_at(words, header);
-    store_at(words.wrapping_add(1), 0);
-    Term::from_ptr(words, 2).tagged_word()
-}
-
-/// Puts the canonical entry into a loader-owned zero-capture literal.
-///
-/// # Safety
-///
-/// `literal` must come from `unbound_lambda_literal`, in a live literal heap
-/// inaccessible to running code. The fun table must retain `entry`.
-// Port of erts/emulator/beam/jit/asm_load.c:1225-1237, OTP-29.1.1.
-pub unsafe fn bind_lambda_literal(literal: u64, entry: &crate::FunEntry) {
-    let words = (literal & !7) as *mut u64;
-    let slot = words.wrapping_add(1);
-    assert_eq!(load_at(slot), 0);
-    store_at(slot, std::ptr::from_ref(entry) as u64);
-}
-
-/// Calls the runtime's code-indexed export table.
-pub(crate) fn export_get_or_make_stub(
-    module: crate::Atom,
-    function: crate::Atom,
-    arity: u32,
-) -> &'static crate::ExportEntry {
-    erts_export_get_or_make_stub(module, function, arity)
-}
-
 pub(crate) mod copy;
 pub(crate) mod dist_ext;
 pub mod node_table;
@@ -543,129 +135,6 @@ pub mod process_create;
 pub mod pstack;
 pub(crate) mod rwmtx_data;
 pub mod shared_words;
-
-/// Copy one self-contained table block word by word, offsetting its pointers and linking its
-/// off-heap things into `dst`. The caller reserves one destination word per source word.
-// Port of erts/emulator/beam/copy.c:1936 (`copy_shallow_x`), OTP-29.1.1.
-pub fn copy_shallow_x(
-    block: &[u64],
-    hpp: &mut *mut u64,
-    off_heap: &mut crate::ErlOffHeap,
-) -> *mut u64 {
-    let offset = (*hpp as u64).wrapping_sub(block.as_ptr() as u64);
-    copy_shallow_from::<false>(block.as_ptr(), block.len(), offset, hpp, off_heap)
-}
-
-/// Finish a word-for-word copy of `words` words of a table block, made at `copy`: move its pointers
-/// by `offset` and link its off-heap things, which the table block keeps alive, into `off_heap`.
-// Port of erts/emulator/beam/copy.c:1936 (`copy_shallow_x`), OTP-29.1.1.
-pub fn finish_shallow_copy(
-    copy: *mut u64,
-    words: usize,
-    offset: u64,
-    off_heap: &mut crate::ErlOffHeap,
-) {
-    copy_shallow_from::<true>(copy, words, offset, &mut { copy }, off_heap);
-}
-
-/// `copy_shallow_x` of `words` words at `tp`, whose pointers move by `offset`. `IN_PLACE` when the
-/// words are already at `*hpp`, so that only what changes is stored.
-#[inline(always)]
-fn copy_shallow_from<const IN_PLACE: bool>(
-    mut tp: *const u64,
-    words: usize,
-    offset: u64,
-    hpp: &mut *mut u64,
-    off_heap: &mut crate::ErlOffHeap,
-) -> *mut u64 {
-    let mut remaining = words;
-    let start = *hpp;
-    let mut hp = start;
-    let empty = crate::global_empty_tuple().0;
-    while remaining != 0 {
-        remaining -= 1;
-        let value = load_at(tp);
-        tp = tp.wrapping_add(1);
-        let target = hp;
-        hp = hp.wrapping_add(1);
-        let tag = value & 3;
-        if tag == 3 {
-            if !IN_PLACE {
-                store_at(target, value);
-            }
-        } else if tag != 0 {
-            let relocated = if value == empty {
-                empty
-            } else {
-                value.wrapping_add(offset)
-            };
-            store_at(target, relocated);
-        } else {
-            let source = tp.wrapping_sub(1);
-            if !IN_PLACE {
-                store_at(target, value);
-            }
-            let copy_tail = |tp: &mut *const u64, hp: &mut *mut u64, words| {
-                if IN_PLACE {
-                    *tp = tp.wrapping_add(words);
-                    *hp = hp.wrapping_add(words);
-                    return;
-                }
-                for _ in 0..words {
-                    store_at(*hp, load_at(*tp));
-                    *tp = tp.wrapping_add(1);
-                    *hp = hp.wrapping_add(1);
-                }
-            };
-            let off_heap_entry = match value & 63 {
-                ARITY | crate::RECORD => continue,
-                SUB_BITS => {
-                    copy_tail(&mut tp, &mut hp, 3);
-                    store_at(hp, load_at(tp).wrapping_add(offset));
-                    tp = tp.wrapping_add(1);
-                    hp = hp.wrapping_add(1);
-                    remaining -= 4;
-                    continue;
-                }
-                BIN_REF => {
-                    // SAFETY: source is a BinRef of the live block, whose Binary it retains.
-                    let (_, _, overhead, owner) =
-                        unsafe { copy::clone_binary_owner(Term::from_ptr(source.cast_mut(), 2)) };
-                    off_heap.overhead += overhead;
-                    std::mem::forget(owner);
-                    true
-                }
-                crate::EXTERNAL_PID | crate::EXTERNAL_PORT | crate::EXTERNAL_REF => {
-                    let node = crate::Node::ref_raw(external_thing_node(Term::from_ptr(
-                        source.cast_mut(),
-                        2,
-                    )));
-                    std::mem::forget(node);
-                    true
-                }
-                crate::REF => {
-                    let data = load_at(tp);
-                    if crate::is_magic_ref_thing_with_hdr(value, data) {
-                        std::mem::forget(crate::MagicBin::thing_owner(data, true));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            let arity = crate::Header::from_bits(value).header_arity();
-            remaining -= arity;
-            copy_tail(&mut tp, &mut hp, arity);
-            if off_heap_entry {
-                OffHeapHeader::from_ptr(target).set_next(off_heap.first);
-                off_heap.first = target as usize;
-            }
-        }
-    }
-    *hpp = hp;
-    start
-}
 
 /// `br->val` of an off-heap bitstring: the address of its `Binary`, read without taking a
 /// count; `None` for a heap bitstring (erts: `br == NULL`). The term keeps the `Binary` alive,
@@ -693,65 +162,6 @@ pub fn pinned_bitstring_binary(term: &Term) -> Option<arinsal_alloc::raw::Binary
     Some(unsafe { arinsal_alloc::raw::BinaryView::from_header(binary.as_ptr()) })
 }
 
-/// Allocate an ordinary local reference before invoking the callback that returns its numbers.
-// Port of erts/emulator/beam/erl_bif_unique.c (`make_ref_0`), OTP-29.1.1.
-pub fn local_ref_with_ids(
-    heap: &mut (impl HeapAlloc + ?Sized),
-    ids: impl FnOnce() -> [u32; 3],
-) -> Option<Term> {
-    let ptr = heap.alloc_with_extra(3, 0)?;
-    Some(write_local_ref(ptr, ids()))
-}
-
-/// Process-heap `HAlloc` and fragment fallback, followed by the scheduler reference operation.
-// Port of erts/emulator/beam/erl_bif_unique.c (`make_ref_0`), OTP-29.1.1.
-pub fn local_ref_with_process_heap(
-    heap: &mut ProcessHeap,
-    ids: impl FnOnce(&ProcessHeap) -> [u32; 3],
-) -> Term {
-    let ptr = heap.alloc_halloc(3);
-    write_local_ref(ptr, ids(heap))
-}
-
-/// Write an ordinary or PID reference into a caller-reserved heap object.
-// Port of erts/emulator/beam/erl_term.h (`write_ref_thing`, `write_pid_ref_thing`), OTP-29.1.1.
-pub(crate) fn write_ref_thing(ptr: *mut u64, ids: [u32; 3], pid_data: Option<u64>) {
-    store_at(
-        ptr,
-        if pid_data.is_some() {
-            crate::PID_REF_THING_HEADER
-        } else {
-            crate::REF_THING_HEADER
-        },
-    );
-    store_at(ptr.wrapping_add(1), ((ids[0] as u64) << 32) | 0xffff_ffff);
-    store_at(ptr.wrapping_add(2), ((ids[2] as u64) << 32) | ids[1] as u64);
-    if let Some(pid_data) = pid_data {
-        store_at(ptr.wrapping_add(3), pid_data);
-    }
-}
-
-#[inline]
-fn write_local_ref(ptr: *mut u64, ids: [u32; 3]) -> Term {
-    // Port of erts/emulator/beam/erl_term.h (`write_ref_thing`), OTP-29.1.1.
-    store_at(ptr, crate::REF_THING_HEADER);
-    store_at(ptr.wrapping_add(1), ((ids[0] as u64) << 32) | 0xffff_ffff);
-    store_at(ptr.wrapping_add(2), ((ids[2] as u64) << 32) | ids[1] as u64);
-    Term::from_ptr(ptr, 2)
-}
-
-/// Words in an `ErtsORefThing` on the supported 64-bit targets.
-// Port of erts/emulator/beam/erl_term.h (ERTS_REF_THING_SIZE), OTP-29.1.1.
-pub const ERTS_REF_THING_SIZE: usize = 3;
-
-/// Create an ordinary reference in the caller's stack buffer.
-// Port of erts/emulator/beam/erl_bif_unique.c (erts_make_ref_in_buffer), OTP-29.1.1.
-pub fn erts_make_ref_in_buffer(buffer: &mut [MaybeUninit<u64>; ERTS_REF_THING_SIZE]) -> Term {
-    let mut numbers = [0; 3];
-    arinsal_erts_process::unique::erts_make_ref_in_array(&mut numbers);
-    write_local_ref(buffer.as_mut_ptr().cast(), numbers)
-}
-
 /// Reads a term from its stored tagged word, such as a process's `common.id`.
 ///
 /// # Safety contract
@@ -760,86 +170,6 @@ pub fn erts_make_ref_in_buffer(buffer: &mut [MaybeUninit<u64>; ERTS_REF_THING_SI
 pub fn term_from_bits(bits: u64) -> Term {
     // SAFETY: callers keep the storage of pointer-bearing terms live and unmoved.
     unsafe { Term::from_raw_bits(bits) }
-}
-
-/// `union { Eterm elements[N]; struct {..} rhs_set; } u` of a list BIF context.
-///
-/// The owner's stage says which member is live, as in C. Access goes through a shared
-/// reference because the context also holds a pointer into itself (`result_cdr`).
-///
-/// Contract of the element accessors: `index` (and `index + len`) is below `N`, the elements
-/// member is live and every element read was stored before. Contract of the set accessors: the
-/// set member is live and no other access to it is in progress.
-// Port of erts/emulator/beam/erl_bif_lists.c (ErtsSubtractContext.u), OTP-29.1.1.
-#[repr(transparent)]
-pub struct SubtractUnion<const N: usize, S>(UnsafeCell<SubtractUnionMembers<N, S>>);
-
-#[repr(C)]
-union SubtractUnionMembers<const N: usize, S> {
-    elements: [MaybeUninit<Term>; N],
-    rhs_set: ManuallyDrop<S>,
-}
-
-impl<const N: usize, S> SubtractUnion<N, S> {
-    /// An uninitialized union.
-    #[inline(always)]
-    pub fn new() -> Self {
-        Self(UnsafeCell::new(SubtractUnionMembers {
-            elements: [const { MaybeUninit::uninit() }; N],
-        }))
-    }
-
-    /// `u.elements[index]`.
-    #[inline(always)]
-    pub fn element(&self, index: usize) -> Term {
-        debug_assert!(index < N);
-        // SAFETY: the type's contract: an in-bounds element stored before.
-        unsafe { self.0.get().cast::<Term>().wrapping_add(index).read() }
-    }
-
-    /// `u.elements[index] = term`.
-    #[inline(always)]
-    pub fn set_element(&self, index: usize, term: Term) {
-        debug_assert!(index < N);
-        // SAFETY: the type's contract: an in-bounds slot of the live elements member.
-        unsafe { self.0.get().cast::<Term>().wrapping_add(index).write(term) }
-    }
-
-    /// `sys_memmove(&u.elements[index], &u.elements[index + 1], len * sizeof(Eterm))`.
-    #[inline(always)]
-    pub fn shift_elements_down(&self, index: usize, len: usize) {
-        debug_assert!(index + len < N);
-        let to = self.0.get().cast::<Term>().wrapping_add(index);
-        // SAFETY: the type's contract: both ranges are stored elements of the live member;
-        // `ptr::copy` permits overlap.
-        unsafe { std::ptr::copy(to.wrapping_add(1), to, len) }
-    }
-
-    /// Make `rhs_set` the live member.
-    #[inline(always)]
-    pub fn enter_set(&self, set: S) {
-        // SAFETY: the owner leaves the elements member, which needs no drop.
-        unsafe { self.0.get().cast::<S>().write(set) }
-    }
-
-    /// Run `visit` on the live `rhs_set`.
-    #[inline(always)]
-    pub fn with_set<R>(&self, visit: impl FnOnce(&mut S) -> R) -> R {
-        // SAFETY: the type's contract: the set is live and this is the only access to it.
-        visit(unsafe { &mut *self.0.get().cast::<S>() })
-    }
-
-    /// Move the members out; the source must not use a live `rhs_set` again.
-    pub fn take(&self) -> Self {
-        // SAFETY: a bitwise move of the live member; the caller drops the source's claim on it.
-        unsafe { std::ptr::read(self) }
-    }
-}
-
-impl<const N: usize, S> Default for SubtractUnion<N, S> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Reads the word at `address`.
@@ -3920,42 +3250,4 @@ impl<'heap> UninitBitstringWithAddress<'heap> {
 /// End the unique writer before the completed binary is shared with Erlang code.
 pub fn finish_iolist_binary_output(term: Term) {
     crate::writable_finalize(term);
-}
-
-/// `static Export x_trap_export` / `Export bif_trap_exports__[i]`: an export struct that erts
-/// fills in place once during `erl_init` (`erts_init_trap_export`, `init_emulator`) and reads
-/// directly afterwards.
-// Port of erts/emulator/beam/export.h (Export), bif.c (erts_init_trap_export) and
-// erl_bif_table.c (bif_trap_exports__), OTP-29.1.1.
-pub struct ExportStatic(UnsafeCell<MaybeUninit<crate::ExportEntry>>);
-
-// SAFETY: `init` writes the storage once on the main thread during `erl_init` before any reader
-// or scheduler thread starts; afterwards it is only read, and `ExportEntry` mutates through
-// atomics.
-unsafe impl Sync for ExportStatic {}
-
-impl ExportStatic {
-    /// Zero-state storage, as a C static.
-    pub const fn new() -> Self {
-        Self(UnsafeCell::new(MaybeUninit::uninit()))
-    }
-
-    /// Fill the struct in place.
-    pub fn init(&self, export: crate::ExportEntry) {
-        // SAFETY: the single init call precedes every reader (see the `Sync` impl).
-        unsafe { self.0.get().write(MaybeUninit::new(export)) };
-    }
-
-    /// The initialized export.
-    #[inline(always)]
-    pub fn get(&self) -> &crate::ExportEntry {
-        // SAFETY: `init` initialized the ExportEntry in place before any reader.
-        unsafe { &*self.0.get().cast::<crate::ExportEntry>() }
-    }
-}
-
-impl Default for ExportStatic {
-    fn default() -> Self {
-        Self::new()
-    }
 }

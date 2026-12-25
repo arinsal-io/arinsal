@@ -3,10 +3,10 @@
 //! Port of the `HAlloc`/`HeapOnlyAlloc` reservation in erts/emulator/beam/erl_vm.h and the in-place builders of
 //! erl_term.h, erl_bits.c (`erts_wrap_refc_bitstring`) and erl_bif_binary.c (`do_decode_unsigned`), OTP-29.1.1.
 
+use super::heap_alloc::write_record_instance;
 use super::{
     BinRef, cons_at, erl_sub_bits_init, erts_build_sub_bitstring, init_heap_bits, make_list,
     make_pos_bignum_header, store_at, wrap_refc_bitstring, write_heap_bitstring,
-    write_record_instance,
 };
 use crate::{HeapAlloc, Term, TermError};
 use std::marker::PhantomData;
