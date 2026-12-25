@@ -79,6 +79,7 @@ mod spawn_entry_version;
 mod spawn_heap_size;
 mod spawn_monitor_tag;
 mod spawn_priority_differential;
+mod suspend_due_receive_timer;
 mod time_tree_cancel_differential;
 mod timer_exit_differential;
 mod trace_compat;

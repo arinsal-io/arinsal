@@ -68,6 +68,10 @@ impl crate::CP<'_> {
 
     /// The last resume of the suspends that paused the receive timer sets it again with the
     /// time it had left.
+    ///
+    /// Unlike erts, a timer that was due when it was paused is set for the next tick. erts sets
+    /// it for no time at all, which only raises `F_TIMO`: the mark of a wait without a timer, so
+    /// that the receive never times out.
     // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer), OTP-29.1.1.
     pub(crate) fn erts_resume_paused_proc_timer(&mut self) {
         #[cfg(debug_assertions)]
@@ -85,7 +89,7 @@ impl crate::CP<'_> {
             return;
         };
         self.process().receive_timer().store(0, Ordering::Relaxed);
-        self.erts_set_proc_timer_uword(tmo);
+        self.erts_set_proc_timer_uword(tmo.max(1));
         pptmr.paused_proc_timer_dec_refc();
     }
 
@@ -254,17 +258,13 @@ impl crate::CP<'_> {
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_uword), OTP-29.1.1.
     fn erts_set_proc_timer_uword(&mut self, tmo: u64) {
         debug_assert_eq!(self.process().receive_timer().load(Ordering::Relaxed), 0);
-        debug_assert_eq!(tmo >> 32, 0);
-        if tmo == 0 {
-            self.heap_mut().abi.flags |= arinsal_term::pflags::F_TIMO;
-        } else {
-            let tmo = tmo as i64;
-            crate::erts_proc_sched_data(self, |c_p, esdp| {
-                let timeout_pos = get_timeout_pos(erts_get_monotonic_time(esdp), tmo);
-                c_p.set_proc_timer_common(esdp, tmo, timeout_pos, tmo < BIF_TIMER_SHORT_TIME);
-            })
-            .expect("a suspended process resumes on a scheduler thread");
-        }
+        debug_assert!(tmo != 0 && tmo >> 32 == 0);
+        let tmo = tmo as i64;
+        crate::erts_proc_sched_data(self, |c_p, esdp| {
+            let timeout_pos = get_timeout_pos(erts_get_monotonic_time(esdp), tmo);
+            c_p.set_proc_timer_common(esdp, tmo, timeout_pos, tmo < BIF_TIMER_SHORT_TIME);
+        })
+        .expect("a suspended process resumes on a scheduler thread");
     }
 }
 
