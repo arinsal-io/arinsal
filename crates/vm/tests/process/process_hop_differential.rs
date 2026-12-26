@@ -4,7 +4,7 @@
 //! (docs/runtime/batched-aux-work.md), and the order and share of the processes of one run
 //! queue.
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 
 const MODULE: &str = "process_hop_test";
 
@@ -267,7 +267,12 @@ fn compare(function: &str, schedulers: usize) {
         RefErl::start_with_erl_args(&["+S", &format!("{schedulers}:{schedulers}")]).expect("OTP");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
-    let expected = reference.call(MODULE, function, &[]);
+    // With all schedulers busy OTP itself needs more than the default 5 s on a slow machine.
+    let opts = CallOptions {
+        timeout_ms: Some(120_000),
+        ..CallOptions::default()
+    };
+    let expected = reference.call_opts(MODULE, function, &[], &opts).result;
     assert!(
         matches!(expected, CallResult::Ok(_)),
         "{function}: {expected:?}"
