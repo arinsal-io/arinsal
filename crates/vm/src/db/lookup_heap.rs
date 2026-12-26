@@ -5,19 +5,25 @@
 
 use super::StoredTerm;
 use crate::process::gc::collects_for_copy;
-use arinsal_term::{ProcessHeap, ProcessHeapHandle};
+use arinsal_term::{Incoming, ProcessHeap, ProcessHeapHandle};
 
-/// The heap of the process that looks up.
-pub(crate) struct LookupHeap<'a> {
+/// The heap of the process that looks up. Rows of fewer than `LEAST_WORDS` words never make the
+/// caller collect first: moving them from a heap fragment costs less than another lookup.
+pub(crate) struct LookupHeap<'a, const LEAST_WORDS: usize> {
     pub(in crate::db) heap: ProcessHeapHandle<'a>,
-    /// Where a caller that can collect wants the words of rows that do not fit; without it they
-    /// go to a heap fragment.
-    no_room: Option<&'a mut usize>,
+    /// Where a caller that can collect wants the size of rows that do not fit; without it they go to
+    /// a heap fragment.
+    no_room: Option<&'a mut Incoming>,
 }
 
-impl<'a> LookupHeap<'a> {
+/// For a lookup without the table lock.
+pub(crate) type LocklessHeap<'a> = LookupHeap<'a, 32>;
+/// For a lookup with the table lock, which other readers want at the same time.
+pub(crate) type LockedHeap<'a> = LookupHeap<'a, 256>;
+
+impl<'a, const LEAST_WORDS: usize> LookupHeap<'a, LEAST_WORDS> {
     #[inline(always)]
-    pub(crate) fn new(heap: ProcessHeapHandle<'a>, no_room: Option<&'a mut usize>) -> Self {
+    pub(crate) fn new(heap: ProcessHeapHandle<'a>, no_room: Option<&'a mut Incoming>) -> Self {
         Self { heap, no_room }
     }
 
@@ -32,7 +38,8 @@ impl<'a> LookupHeap<'a> {
     ) -> Option<*mut u64> {
         if self.heap.0.heap_words_left() < words {
             if let Some(no_room) = self.no_room.as_deref_mut()
-                && collects_first(self.heap.0, words, rows.map(binary_words).sum(), no_room)
+                && words >= LEAST_WORDS
+                && collects_first(self.heap.0, words, rows, no_room)
             {
                 return None;
             }
@@ -42,21 +49,27 @@ impl<'a> LookupHeap<'a> {
     }
 }
 
-/// Report `words` to a caller that is to collect first. A process that cannot collect now does not.
+/// Report `rows` with their `words` to a caller that is to collect first, if the process is to collect
+/// at all.
 #[cold]
 #[inline(never)]
-fn collects_first(heap: &ProcessHeap, words: usize, binaries: u64, no_room: &mut usize) -> bool {
-    let collects = collects_for_copy(heap, binaries);
+fn collects_first<'r>(
+    heap: &ProcessHeap,
+    words: usize,
+    rows: impl Iterator<Item = &'r StoredTerm>,
+    no_room: &mut Incoming,
+) -> bool {
+    let binaries = rows.map(binary_words).sum();
+    let incoming = Incoming { words, binaries };
+    let collects = collects_for_copy(heap, incoming);
     if collects {
-        *no_room = words;
+        *no_room = incoming;
     }
     collects
 }
 
 /// The words that the large binaries of a row add to the virtual binary heap of its reader. The
 /// binaries of a row that can be reached are never replaced, only the row as a whole.
-#[cold]
-#[inline(never)]
 fn binary_words(row: &StoredTerm) -> u64 {
     let mut words = 0;
     row.for_each_binary(|_, size, _| words += size as u64 / 8);

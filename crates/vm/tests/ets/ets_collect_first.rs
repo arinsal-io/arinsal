@@ -25,13 +25,16 @@ fn tables() -> Vec<OwnedTerm> {
     TABLES.map(options).to_vec()
 }
 
+fn tables_and_seeds(seeds: i64) -> Vec<Vec<OwnedTerm>> {
+    tables()
+        .into_iter()
+        .flat_map(|table| (1..=seeds).map(move |seed| vec![table.clone(), OwnedTerm::Int(seed)]))
+        .collect()
+}
+
 #[test]
 fn random_rows_read_on_a_tiny_heap_match_erl() {
-    let calls: Vec<_> = tables()
-        .into_iter()
-        .flat_map(|table| (1..=2).map(move |seed| vec![table.clone(), OwnedTerm::Int(seed)]))
-        .collect();
-    compare("model", &calls);
+    compare("model", &tables_and_seeds(2));
 }
 
 #[test]
@@ -87,9 +90,36 @@ fn a_heap_that_is_collected_on_a_dirty_scheduler() {
     compare("dirty", &[vec![options(&["set"])]]);
 }
 
+/// A process is charged for what it reads as in OTP and gives its scheduler up in time; its heap has
+/// the same sizes.
 #[test]
-fn the_collections_free_what_those_of_erl_free() {
-    compare("collections", &[vec![]]);
+fn reads_cost_the_reductions_of_erl() {
+    compare("reductions", &[vec![]]);
+}
+
+#[test]
+fn a_random_program_costs_the_reductions_of_erl() {
+    compare("mixed", &tables_and_seeds(4));
+}
+
+fn row_lengths() -> Vec<Vec<OwnedTerm>> {
+    [1, 10, 30, 100, 200, 300, 500, 1000, 3000]
+        .map(|cells| vec![OwnedTerm::Int(cells)])
+        .to_vec()
+}
+
+#[test]
+fn the_collections_are_those_of_erl() {
+    let calls: Vec<_> = row_lengths()
+        .into_iter()
+        .flat_map(|row| [0, 3000, 100_000].map(|bytes| vec![row[0].clone(), OwnedTerm::Int(bytes)]))
+        .collect();
+    compare("collections", &calls);
+}
+
+#[test]
+fn call_memory_counts_the_rows() {
+    compare("memory", &row_lengths());
 }
 
 #[test]

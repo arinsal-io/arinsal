@@ -847,7 +847,10 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     set_proc_state_gc(c_p, false);
 
     let mut reds = i64::from(stats.reductions)
-        + i64::from(arinsal_term::gc_cost(young_words + literal_words, 0));
+        + i64::from(arinsal_term::gc_cost(
+            (young_words + literal_words) as u64,
+            0,
+        ));
     if hibernated {
         reds += i64::from(garbage_collect_hibernate_arg_reg(c_p, live, false).reductions);
     }
@@ -1238,7 +1241,7 @@ pub(crate) fn garbage_collect_arg_reg(
             need,
             fcalls,
             max_young_gen_usage,
-            0,
+            arinsal_term::Incoming::default(),
         )
     }
 }

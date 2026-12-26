@@ -9,7 +9,7 @@ use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_free};
 use crate::db::flxctr::FlxCtr;
 use crate::db::hash::HashNode;
 use crate::db::tree::TreeRoot;
-use crate::db::{DB_BAG, DB_DUPLICATE_BAG, HASH_DBTERM_OFFSET, LookupHeap};
+use crate::db::{DB_BAG, DB_DUPLICATE_BAG, HASH_DBTERM_OFFSET, LockedHeap};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{erts_encode_ext_ets, erts_encode_ext_size_ets};
 use arinsal_term::raw::shared_words::{copy_shared_words, store_shared_word};
@@ -267,7 +267,7 @@ pub(in crate::db) fn get_term_list(
     keypos: usize,
     key: Term,
     hash: u64,
-    dst: LookupHeap<'_>,
+    dst: LockedHeap<'_>,
 ) -> Term {
     let next = first.prefix.next.as_deref();
     let mut end = next;
@@ -294,7 +294,7 @@ fn build_term_list(
     end: Option<&HashNode>,
     size: usize,
     keypos: usize,
-    mut dst: LookupHeap<'_>,
+    mut dst: LockedHeap<'_>,
 ) -> Term {
     let objects = std::iter::successors(Some(first), |node| node.prefix.next.as_deref())
         .take_while(|node| !end.is_some_and(|end| std::ptr::eq(*node, end)))
@@ -415,7 +415,7 @@ impl StoredTerm {
         &self,
         keypos: usize,
         offset: usize,
-        mut dst: LookupHeap<'_>,
+        mut dst: LockedHeap<'_>,
     ) -> Term {
         let size = self.alloc_words() + 2;
         let Some(hp) = dst.halloc(size, std::iter::once(self)) else {

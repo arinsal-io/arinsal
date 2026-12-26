@@ -502,7 +502,7 @@ impl Node {
 // The `db_tree` entries of `tb->common.meth`; an ordered set is never fine-locked, so every
 // change holds the exclusive table lock.
 use crate::db::{
-    DbUpdateHandle, DbUpdateU, LookupHeap, TREE_DBTERM_OFFSET, TableGuard, TableReadGuard,
+    DbUpdateHandle, DbUpdateU, LockedHeap, TREE_DBTERM_OFFSET, TableGuard, TableReadGuard,
     db_key_and_objects, dbterm, key_of,
 };
 use arinsal_term::{ProcessHeapHandle, TermBuilder, copy_term};
@@ -627,7 +627,7 @@ pub(super) fn db_finalize_dbterm_tree(ok: bool, handle: &mut DbUpdateHandle<'_>)
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_get_tree, db_get_tree_common), OTP-29.1.1.
-pub(super) fn db_get_tree(tb: &TableReadGuard<'_>, key: Term, ret: LookupHeap<'_>) -> Term {
+pub(super) fn db_get_tree(tb: &TableReadGuard<'_>, key: Term, ret: LockedHeap<'_>) -> Term {
     let keypos = tb.keypos();
     match tb.tree().get(&tb.common().counters, key, keypos) {
         Some(object) => object.look_up(keypos, TREE_DBTERM_OFFSET, ret),

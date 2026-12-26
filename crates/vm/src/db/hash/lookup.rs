@@ -5,7 +5,7 @@ use super::{HashIter, HashStorage, RawHashIter, ets_hash};
 use crate::db::TableReadGuard;
 use crate::db::dbterm::get_term_list;
 use crate::db::raw::hash_table::HashReadLock;
-use crate::db::{EtsError, HASH_DBTERM_OFFSET, LookupHeap};
+use crate::db::{EtsError, HASH_DBTERM_OFFSET, LockedHeap};
 use arinsal_term::Term;
 use arinsal_term::{ProcessHeapHandle, TermBuilder, exact_eq};
 
@@ -15,7 +15,7 @@ pub(super) fn exact_key(left: Term, right: Term) -> bool {
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash), OTP-29.1.1.
-pub(in crate::db) fn db_get_hash(tb: &TableReadGuard<'_>, key: Term, ret: LookupHeap<'_>) -> Term {
+pub(in crate::db) fn db_get_hash(tb: &TableReadGuard<'_>, key: Term, ret: LockedHeap<'_>) -> Term {
     let keypos = tb.keypos();
     let storage = tb.hash();
     let hash = ets_hash(key);

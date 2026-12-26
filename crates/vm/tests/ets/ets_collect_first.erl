@@ -8,9 +8,9 @@
 %%   storm(Options, Seed)               readers beside writers of the same tables, `ok`
 %%   main([Minutes, Seed])              storms over all tables until the time is over
 -module(ets_collect_first).
--export([model/2, storm/2, storm/3, main/1, deleted/1, renamed/1, closed/1,
+-export([model/2, reductions/0, mixed/2, storm/2, storm/3, main/1, deleted/1, renamed/1, closed/1,
          inherited/1, limits/0, deep/1, dirty/1,
-         collections/0, traced/0, tracer/0]).
+         collections/2, memory/1, spin/2, traced/0, tracer/0]).
 
 keys() -> 24.
 
@@ -255,22 +255,27 @@ until_gone(T, Cause, N) ->
 %% ---- limits of the heap -------------------------------------------------------------------
 
 %% A process that keeps what it reads is killed at its limit, also in the collection before the
-%% copy; one that keeps nothing goes on.
+%% copy; one that keeps nothing goes on. The lookup that is killed does not return, and it is the
+%% same one as in OTP.
 limits() ->
     setup(),
     T = ets:new(t, [public]),
     [ets:insert(T, row(K, 40)) || K <- lists:seq(1, keys())],
-    Limit = fun(Size) -> #{size => Size, kill => true, error_logger => false} end,
+    Limit = fun(Size) -> #{size => Size, kill => true, error_logger => false,
+                           include_shared_binaries => Size =:= 50000} end,
     [begin
-         P = monitored([{max_heap_size, Limit(Size)} | O], fun() -> exit({done, keep(T, Keep, 3000, [])}) end),
-         ended(P)
-     end || Size <- [20000, 100000], Keep <- [true, false], O <- [[], [{fullsweep_after, 0}]]]
+         Count = atomics:new(1, []),
+         P = monitored([{max_heap_size, Limit(Size)} | O],
+                       fun() -> exit({done, keep(T, Keep, 3000, [], Count)}) end),
+         {ended(P), atomics:get(Count, 1)}
+     end || Size <- [20000, 50000, 100000], Keep <- [true, false], O <- [[], [{fullsweep_after, 0}]]]
         ++ [in_heap([{fullsweep_after, 0}], fun() -> logged(T, 3000, 0) end)].
 
-keep(_, _, 0, _) -> ok;
-keep(T, Keep, N, Acc) ->
+keep(_, _, 0, _, _) -> ok;
+keep(T, Keep, N, Acc, Count) ->
     Rows = ets:lookup(T, key(N rem keys() + 1)),
-    keep(T, Keep, N - 1, case Keep of true -> [Rows | Acc]; false -> Acc end).
+    atomics:add(Count, 1, 1),
+    keep(T, Keep, N - 1, case Keep of true -> [Rows | Acc]; false -> Acc end, Count).
 
 %% The limit without `kill` changes nothing for the lookup.
 logged(T, N, Sum) ->
@@ -303,8 +308,15 @@ dirty(Options) ->
     in_heap([], fun() ->
         Live = [{I, I} || I <- lists:seq(1, 60000)],
         Sum = logged_loop(T, 30000, 0),
-        {length(Live), Sum}
+        {length(Live), Sum, large_rows(1000)}
     end).
+
+%% Here it is the lookup that finds no room and has to wait for the dirty scheduler.
+large_rows(N) ->
+    T = ets:new(t, [bag]),
+    Rows = [{1, I, lists:seq(1, 3000)} || I <- [1, 2, 3]],
+    ets:insert(T, Rows),
+    lists:usort([ets:lookup(T, 1) =:= Rows || _ <- lists:seq(1, N)]).
 
 in_heap(Options, F) ->
     P = monitored(Options, fun() -> exit({done, F()}) end),
@@ -312,37 +324,130 @@ in_heap(Options, F) ->
 
 %% ---- what the collections look like ---------------------------------------------------------
 
-%% A loop that keeps nothing: the number of collections and the words they free per read are
-%% those of `erl` within a tenth, and its heap does not grow.
-collections() ->
-    T = ets:new(t, [public]),
-    ets:insert(T, {1, lists:seq(1, 40)}),
-    {done, {Freed, Size}} = in_heap([], fun() ->
-        spin(T, 1000),
+%% What a loop of reads costs: its reductions, and the sizes and the number of collections of its
+%% heap at the end, all exact. No collection here is so large that it goes to a dirty scheduler.
+reductions() ->
+    [begin
+        T = ets:new(t, [public, Type]),
+        ets:insert(T, [{1, N, lists:seq(1, Cells)} || N <- [1, 2, 3]]),
+        {done, Cost} = in_heap([], fun() ->
+            Live = lists:seq(1, Keep),
+            spin(T, 1000),
+            {_, Before} = process_info(self(), reductions),
+            spin(T, 5000),
+            [{_, After}, Heap] = process_info(self(), [reductions, garbage_collection_info]),
+            {After - Before, Heap, length(Live)}
+        end),
+        ets:delete(T),
+        {Type, Cells, Keep, Cost}
+     end || Type <- [set, bag, ordered_set], Cells <- [1, 10, 20, 30, 100, 300, 1000, 3000],
+            Keep <- [0, 3000], {Type, Cells} =/= {bag, 3000}].
+
+%% The same for a random program: rows of all lengths and with binaries of up to 80,000 bytes, some
+%% of them kept, and other garbage between the reads. The keys are built for each lookup and are
+%% garbage after it. The heap stays too small for a dirty scheduler, whose timing would change the
+%% costs.
+mixed(Kind, Seed) ->
+    T = ets:new(t, [public, named_table | Kind]),
+    rand:seed(exsss, {Seed, 5, 6}),
+    [ets:insert(T, {key(K), N, binary:copy(<<K>>, len(rand:uniform(6)) * 40),
+                    list_to_tuple(lists:seq(1, len(rand:uniform(6))))})
+     || K <- lists:seq(1, 30), N <- lists:seq(1, rand:uniform(3))],
+    Options = lists:nth(Seed rem 4 + 1, [[], [{fullsweep_after, 0}], [{min_heap_size, 2000}],
+                                         [{message_queue_data, off_heap}, {fullsweep_after, 5}]]),
+    {done, Costs} = in_heap(Options, fun() ->
+        rand:seed(exsss, {Seed, 7, 8}),
+        mixed(T, 200, [], [])
+    end),
+    ets:delete(T),
+    Costs.
+
+len(1) -> 0;
+len(2) -> rand:uniform(20);
+len(3) -> rand:uniform(100);
+len(4) -> rand:uniform(300);
+len(5) -> rand:uniform(1000);
+len(6) -> rand:uniform(2000).
+
+mixed(_, 0, _, Costs) -> Costs;
+mixed(T, N, Kept, Costs) ->
+    {_, Before} = process_info(self(), reductions),
+    Next = mixed_steps(T, 20, Kept),
+    [{_, After}, Heap] = process_info(self(), [reductions, garbage_collection_info]),
+    mixed(T, N - 1, Next, [erlang:phash2({After - Before, Heap}, 1 bsl 27) | Costs]).
+
+mixed_steps(_, 0, Kept) -> Kept;
+mixed_steps(T, N, Kept) ->
+    Next = case rand:uniform(10) of
+        1 -> lists:sublist(Kept, rand:uniform(3));
+        2 -> _ = lists:seq(1, rand:uniform(500)), Kept;
+        3 -> lists:sublist([look(N rem 5, T, key(rand:uniform(30))) | Kept], 3);
+        _ -> _ = look(N rem 5, T, key(rand:uniform(33))), Kept
+    end,
+    mixed_steps(T, N - 1, Next).
+
+%% Every collection of such a loop. Its events tell about a heap without the row that is copied after
+%% it; in OTP the row is in a fragment before the collection and on the heap after it. Those are the
+%% fields that `tracer/1` leaves out. The loop takes less than one time slice: a process that is
+%% scheduled in again may collect, and with a tracer the slices of `erl` do not always end at the
+%% same place.
+collections(Cells, Bytes) ->
+    T = ets:new(t, [public, named_table]),
+    ets:insert(T, {1, lists:seq(1, Cells), binary:copy(<<1>>, Bytes)}),
+    {done, Events} = in_heap([], fun() ->
         S = self(),
-        Tracer = spawn(ets_collect_first, tracer, []),
+        Tracer = spawn_link(ets_collect_first, tracer, []),
         erlang:trace(S, true, [garbage_collection, {tracer, Tracer}]),
-        spin(T, 20000),
+        erlang:yield(),
+        spin(T, 40000 div (Cells + 40)),
         erlang:trace(S, false, [garbage_collection]),
         Ref = erlang:trace_delivered(S),
         receive {trace_delivered, S, Ref} -> ok end,
-        Tracer ! {sum, S},
-        Sum = receive {sum, X} -> X end,
-        {Sum, element(2, process_info(S, total_heap_size))}
+        Tracer ! {events, S},
+        receive {events, X} -> X end
     end),
-    %% 85 words for the row and its list.
-    {abs(Freed - 20000 * 85) < 20000 * 9, Size < 5000}.
+    ets:delete(T),
+    {length(Events), lists:sublist(Events, 20), erlang:phash2(Events, 1 bsl 32)}.
+
+%% The words that call_memory counts for the function that reads. The first collection also moves the
+%% messages that wait to the heap, and they count as well, once.
+memory(Cells) ->
+    T = ets:new(t, [public]),
+    ets:insert(T, {1, lists:seq(1, Cells)}),
+    [memory(T, Messages, 1000) || Messages <- [0, 200]].
+
+memory(T, Messages, N) ->
+    MFA = {ets_collect_first, spin, 2},
+    1 = erlang:trace_pattern(MFA, true, [local, call_memory]),
+    P = monitored([], fun() ->
+        receive go -> ok end,
+        erlang:trace(self(), true, [call]),
+        spin(T, N),
+        erlang:trace(self(), false, [call]),
+        exit(done)
+    end),
+    [P ! {I, lists:seq(1, 50)} || I <- lists:seq(1, Messages)],
+    P ! go,
+    done = ended(P),
+    {call_memory, [{_, Calls, Words}]} = erlang:trace_info(MFA, call_memory),
+    1 = erlang:trace_pattern(MFA, false, [local, call_memory]),
+    {Calls, Words}.
 
 spin(_, 0) -> ok;
-spin(T, N) -> [{1, _}] = ets:lookup(T, 1), spin(T, N - 1).
+spin(T, N) -> [_ | _] = ets:lookup(T, 1), spin(T, N - 1).
 
-tracer() -> tracer(0).
-tracer(Sum) ->
+tracer() -> tracer([]).
+tracer(Events) ->
     receive
-        {trace, _, Tag, Info} when Tag =:= gc_minor_end; Tag =:= gc_major_end ->
-            tracer(Sum + proplists:get_value(wordsize, Info));
-        {trace, _, _, _} -> tracer(Sum);
-        {sum, P} -> P ! {sum, Sum}
+        {trace, _, Tag, Info} ->
+            Hidden = case Tag of
+                gc_minor_start -> [mbuf_size];
+                gc_major_start -> [mbuf_size];
+                gc_minor_end -> [mbuf_size, heap_size, recent_size];
+                gc_major_end -> [mbuf_size, heap_size, recent_size]
+            end,
+            tracer([{Tag, [E || {K, _} = E <- Info, not lists:member(K, Hidden)]} | Events]);
+        {events, P} -> P ! {events, lists:reverse(Events)}
     end.
 
 %% The lookup with a call trace on it: every call and its return, in order.

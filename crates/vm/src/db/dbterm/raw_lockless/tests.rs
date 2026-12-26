@@ -6,7 +6,7 @@ use super::{
     HashDbTerm, HashWriter, RowCursor, StoredTerm, copy_row_element, copy_set_row, held,
     store_in_place,
 };
-use crate::db::LookupHeap;
+use crate::db::LocklessHeap;
 use crate::db::hash::HashNode;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{ProcessHeap, VecHeap, exact_eq};
@@ -67,7 +67,7 @@ fn copies_beside_a_writer(kind: Fields) {
         let mut copies = 0;
         while copies == 0 || !done.load(Ordering::Relaxed) {
             let mut heap = ProcessHeap::with_words(512);
-            let ret = LookupHeap::new(ProcessHeapHandle(&mut heap), None);
+            let ret = LocklessHeap::new(ProcessHeapHandle(&mut heap), None);
             if let Some(list) = copy_set_row(row, ret) {
                 let copy = Cons::try_from(list).unwrap().head();
                 let n = Tuple::try_from(copy).unwrap().get(1).unwrap();

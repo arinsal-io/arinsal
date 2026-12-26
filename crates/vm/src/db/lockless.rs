@@ -3,7 +3,7 @@
 use super::hash;
 use super::{
     DB_PRIVATE, DB_PROTECTED, DB_PROTECTION, DB_PUBLIC, DbTable, DbTableCommon, EtsError,
-    LookupHeap,
+    LocklessHeap,
 };
 use arinsal_term::{Atom, ProcessHeapHandle, Term};
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -90,7 +90,7 @@ impl DbTable {
 
     /// `db_get` of a hash table without a lock; `None` sends the caller to the locked lookup.
     #[inline(always)]
-    pub(crate) fn lookup_lockless(&self, key: Term, ret: LookupHeap<'_>) -> Option<Term> {
+    pub(crate) fn lookup_lockless(&self, key: Term, ret: LocklessHeap<'_>) -> Option<Term> {
         hash::db_get_hash_lockless(self, key, ret)
     }
 

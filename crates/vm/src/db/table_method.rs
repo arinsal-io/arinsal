@@ -9,7 +9,7 @@ use super::raw;
 use super::tree;
 use super::tree_select;
 use super::update_handle::DbUpdateHandle;
-use super::{DbTableCommon, EtsError, LookupHeap, PreparedObject};
+use super::{DbTableCommon, EtsError, LockedHeap, PreparedObject};
 use super::{TableGuard, TableReadGuard, TableWriteGuard};
 use arinsal_term::{ProcessHeapHandle, Term};
 
@@ -30,7 +30,7 @@ pub(crate) struct DbTableMethod {
     /// result is `false`. A bag's key chain walk adds one to `*consumed_reds_p` per object it
     /// passes (`SWord *consumed_reds_p`).
     pub(crate) db_put: fn(&mut TableGuard<'_>, Term, bool, &mut isize) -> Result<bool, EtsError>,
-    pub(crate) db_get: fn(&TableReadGuard<'_>, Term, LookupHeap<'_>) -> Term,
+    pub(crate) db_get: fn(&TableReadGuard<'_>, Term, LockedHeap<'_>) -> Term,
     /// The one-based element `ndex` of the object at the key, a list of them for a bag.
     pub(crate) db_get_element:
         fn(&TableReadGuard<'_>, Term, usize, &mut ProcessHeapHandle<'_>) -> Result<Term, EtsError>,

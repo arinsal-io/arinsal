@@ -381,7 +381,14 @@ fixed(Options) ->
                                  ets:safe_fixtable(T, false)
                              end || N <- lists:seq(1, 1500)]
                     end),
-    {Result, ets:info(T, size), ets:info(T, memory)}.
+    {Result, ets:info(T, size), fixed_memory(Options, T)}.
+
+%% With `auto` the number of locks, which is part of the memory, follows the contention of the run.
+fixed_memory(Options, T) ->
+    case lists:member({write_concurrency, auto}, Options) of
+        true -> auto;
+        false -> ets:info(T, memory)
+    end.
 
 %% select_delete and select_replace beside lookups.
 traversal_writers(Options) ->

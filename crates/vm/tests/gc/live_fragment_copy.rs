@@ -354,7 +354,11 @@ impl Process {
             })
             .collect();
 
-        let gc_args = (live_hf_end as usize, self.heap.young_gen_usage());
+        let gc_args = arinsal_term::GcArgs {
+            live_hf_end: live_hf_end as usize,
+            ygen_usage: self.heap.young_gen_usage(),
+            incoming_binaries: 0,
+        };
         let mut major = random.below(5) == 0;
         if !major {
             let mut objv = [GcRootRange::from_slice(&mut root_terms)];

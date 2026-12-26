@@ -5,7 +5,7 @@ use super::{HashNode, HashStorage, ets_hash};
 use crate::db::dbterm::raw_lockless::{
     RowCursor, copy_bag_elements, copy_bag_rows, copy_row_element, copy_set_row, held,
 };
-use crate::db::{DbTable, EtsError, LookupHeap};
+use crate::db::{DbTable, EtsError, LocklessHeap};
 use arinsal_term::Term;
 use arinsal_term::{ProcessHeapHandle, exact_eq};
 
@@ -88,7 +88,7 @@ impl HashStorage {
 pub(in crate::db) fn db_get_hash_lockless(
     tb: &DbTable,
     key: Term,
-    ret: LookupHeap<'_>,
+    ret: LocklessHeap<'_>,
 ) -> Option<Term> {
     let keypos = tb.keypos();
     let hash = ets_hash(key);

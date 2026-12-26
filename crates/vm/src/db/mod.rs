@@ -96,7 +96,7 @@ mod db_alloc;
 mod lookup_heap;
 pub(in crate::db) use self::lockless::LOOKUPS_NONE;
 use self::lockless::{LOOKUPS_LOCKED, LOOKUPS_OWNER};
-pub(crate) use self::lookup_heap::LookupHeap;
+pub(crate) use self::lookup_heap::{LockedHeap, LocklessHeap};
 pub(crate) use self::owned_tables::db_info;
 use self::table_method::{DB_CATREE, DB_HASH, DB_TREE};
 pub(crate) use self::table_method::{
@@ -588,7 +588,7 @@ fn db_key_and_objects(
     let Some(key) = key else {
         return Ok(Term::atom(atoms::EOT));
     };
-    let heap = LookupHeap::new(ProcessHeapHandle(&mut *ret.0), None);
+    let heap = LockedHeap::new(ProcessHeapHandle(&mut *ret.0), None);
     let objects = (tb.common().meth.db_get)(tb, key, heap);
     if objects.is_non_value() {
         return Err(EtsError::BadArg);

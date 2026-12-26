@@ -44,8 +44,7 @@ impl CP<'_> {
     /// `garbage_collect(p, live_hf_end, need, objv, nobj, fcalls, max_young_gen_usage)`:
     /// `objv` is the root array the caller holds (the register array `reg[..live]`, or
     /// `c_p->arg_reg` of a process that is not running), never read back from the process.
-    /// `incoming` words are about to be copied to the heap: they are a part of `need`, and the
-    /// heap is sized and limited as if they were on it already (docs/runtime/ets-collect-first.md).
+    /// `incoming` is not a part of `need`.
     // Port of erts/emulator/beam/erl_gc.c:758-964 (garbage_collect), OTP-29.1.1.
     pub(crate) fn garbage_collect(
         &mut self,
@@ -54,7 +53,7 @@ impl CP<'_> {
         need: usize,
         fcalls: i32,
         max_young_gen_usage: usize,
-        incoming: usize,
+        incoming: arinsal_term::Incoming,
     ) -> arinsal_term::GcStats {
         let delayed = |reductions| arinsal_term::GcStats {
             reductions,
@@ -73,7 +72,7 @@ impl CP<'_> {
             Process::young_gen_usage(self.heap_mut(), &mut ext_msg_usage)
         } else {
             max_young_gen_usage
-        } + incoming;
+        } + incoming.words;
         // erl_gc.c:789-793: a potentially long collection goes to a dirty CPU scheduler.
         let dirty = crate::current_scheduler_type().is_dirty();
         if !dirty {
@@ -98,7 +97,11 @@ impl CP<'_> {
         }
         let traced = crate::trace::flags(self.process()) & crate::trace::GC != 0;
         let roots = std::slice::from_mut(&mut objv);
-        let gc_args = (live_hf_end, ygen_usage);
+        let gc_args = arinsal_term::GcArgs {
+            live_hf_end,
+            ygen_usage,
+            incoming_binaries: incoming.binaries,
+        };
         let mut collected = None;
         // erl_gc.c:831-856: a minor collection unless a full sweep is due; one that finds no
         // room in the old heap (`-1`) continues as a major collection.
@@ -108,14 +111,15 @@ impl CP<'_> {
             }
             // erl_gc.c:1435-1458 (minor_collection): the max heap size check comes first.
             if self.max_heap_size_reached(|heap| {
-                heap.minor_max_heap_check(need + ext_msg_usage, ygen_usage)
+                heap.minor_max_heap_check(need + incoming.words + ext_msg_usage, ygen_usage)
             }) {
                 return self.max_heap_size_kill(need, fcalls);
             }
-            match self
-                .heap_mut()
-                .minor_collection(roots, need + ext_msg_usage, gc_args)
-            {
+            match self.heap_mut().minor_collection(
+                roots,
+                need + incoming.words + ext_msg_usage,
+                gc_args,
+            ) {
                 Some(stats) => {
                     if dirty {
                         self.heap_mut().set_flag(F_DIRTY_MINOR_GC, false);
@@ -149,9 +153,11 @@ impl CP<'_> {
                 if self.max_heap_size_reached(|heap| heap.major_max_heap_check(ygen_usage)) {
                     return self.max_heap_size_kill(need, fcalls);
                 }
-                let stats = self
-                    .heap_mut()
-                    .major_collection(roots, need + ext_msg_usage, gc_args);
+                let stats = self.heap_mut().major_collection(
+                    roots,
+                    need + incoming.words + ext_msg_usage,
+                    gc_args,
+                );
                 if dirty {
                     self.heap_mut()
                         .set_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC, false);
@@ -159,8 +165,12 @@ impl CP<'_> {
                 (stats, arinsal_term::atoms::GC_MAJOR_END)
             }
         };
-        // They were counted as used before the collection, and are not on the heap yet.
-        stats.words_reclaimed -= incoming as u64;
+        // The incoming words were counted as used before the collection and are not on the heap yet.
+        // The process pays for them as in OTP, where the collection moves them.
+        if incoming.words != 0 {
+            stats.words_reclaimed -= incoming.words as u64;
+            stats.reductions = stats.cost(incoming.words);
+        }
         crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), false);
         if traced {
             self.trace_gc(end_tag, stats.words_reclaimed as usize);

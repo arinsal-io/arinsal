@@ -209,7 +209,11 @@ fn minor_collection_returns_minus_one_when_the_old_heap_has_no_room() {
     heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
     heap.abi.high_water = heap.abi.heap.wrapping_add(80);
     let before = (heap.abi.heap, heap.abi.old_heap, heap.abi.gen_gcs);
-    let gc_args = (arinsal_term::raw::INVALID_HFRAG_PTR, heap.young_gen_usage());
+    let gc_args = arinsal_term::GcArgs {
+        live_hf_end: arinsal_term::raw::INVALID_HFRAG_PTR,
+        ygen_usage: heap.young_gen_usage(),
+        incoming_binaries: 0,
+    };
 
     assert!(!heap.collection_is_major());
     assert!(heap.minor_collection(&mut [], 0, gc_args).is_none());
@@ -219,4 +223,29 @@ fn minor_collection_returns_minus_one_when_the_old_heap_has_no_room() {
     heap.abi.bin_old_vheap = heap.abi.bin_old_vheap_sz;
     assert!(heap.minor_collection(&mut [], 0, gc_args).is_none());
     assert_eq!((heap.abi.heap, heap.abi.old_heap, heap.abi.gen_gcs), before);
+}
+
+/// The binaries of a term that is copied after the collection count as if they hung on the process
+/// already (docs/runtime/ets-collect-first.md): 900 of 1000 words are more than three quarters, and
+/// both virtual heaps grow by the golden ratio, as `sweep_off_heap` does it in OTP.
+#[test]
+fn incoming_binaries_size_the_virtual_heaps() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut heap = ProcessHeap::with_words(512);
+    heap.init_bin_vheap_size(1000);
+    heap.abi.off_heap.overhead = 900;
+    let gc_args = arinsal_term::GcArgs {
+        live_hf_end: arinsal_term::raw::INVALID_HFRAG_PTR,
+        ygen_usage: heap.young_gen_usage(),
+        incoming_binaries: 900,
+    };
+    heap.major_collection(&mut [], 0, gc_args);
+    assert_eq!(
+        (
+            heap.bin_vheap_used(),
+            heap.bin_vheap_block_size(),
+            heap.bin_old_vheap_block_size()
+        ),
+        (900, 1618, 1618)
+    );
 }

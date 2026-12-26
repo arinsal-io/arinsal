@@ -12,7 +12,7 @@
 
 use super::super::hash::HashNode;
 use super::super::raw::hash_table::free_segment_nt;
-use super::super::{DbTableCommon, EtsError, LookupHeap};
+use super::super::{DbTableCommon, EtsError, LocklessHeap};
 use super::{
     FLAT_IMMED_BIT, HASH_DBTERM_OFFSET, HashDbTerm, StoredTerm, VERSION_MASK, VERSION_ONE,
 };
@@ -670,7 +670,7 @@ fn copy_part(
 /// `[Object]` of a set row; `None` when a writer changed it meanwhile.
 // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
 #[inline(always)]
-pub(in crate::db) fn copy_set_row(row: &HashNode, mut dst: LookupHeap<'_>) -> Option<Term> {
+pub(in crate::db) fn copy_set_row(row: &HashNode, mut dst: LocklessHeap<'_>) -> Option<Term> {
     let version = version(row)?;
     let part = row_words(row, version);
     let words = part.len();
@@ -695,7 +695,7 @@ pub(in crate::db) fn copy_set_row(row: &HashNode, mut dst: LookupHeap<'_>) -> Op
 pub(in crate::db) fn copy_bag_rows(
     rows: &[&HashNode],
     keypos: usize,
-    mut dst: LookupHeap<'_>,
+    mut dst: LocklessHeap<'_>,
 ) -> Term {
     let size = rows.iter().map(|row| row.term_size_words() + 2).sum();
     let Some(start) = dst.halloc(size, rows.iter().map(|row| &***row)) else {
