@@ -15,7 +15,9 @@
 )]
 
 use arinsal_term::raw::{Cons, Tuple};
-use arinsal_term::{Header, HeapAlloc, Term, atoms, cmp_exact, exact_eq, internal_hash};
+use arinsal_term::{
+    Header, HeapAlloc, Term, atoms, cmp_exact, exact_eq, internal_hash, key_position,
+};
 
 pub use arinsal_term::flat_key_cmp as cmp_flatmap_keys;
 /// Return the node's empty flatmap literal without allocating heap words.
@@ -416,17 +418,14 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
         }
         (i < n).then_some(i)
     } else {
-        let mut i = 0;
-        while i < n {
-            if exact_eq(ks[i], key) {
-                break;
-            } else if i + 1 < n {
-                output[i + 1].write(ks[i].tagged_word());
-                output[value_at + i].write(vs[i].tagged_word());
-            }
-            i += 1;
+        let found = key_position(ks, key);
+        if let Some(i) = found
+            && n > 1
+        {
+            raw::copy_terms(&mut output[1..=i], &ks[..i]);
+            raw::copy_terms(&mut output[value_at..value_at + i], &vs[..i]);
         }
-        (i < n).then_some(i)
+        found
     };
     let Some(found) = found else {
         heap.hrelease(start.wrapping_add(need_words), start);

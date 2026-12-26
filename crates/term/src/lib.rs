@@ -11,9 +11,11 @@ extern crate self as arinsal_term;
 mod atom;
 use raw::{bignum, bignum_div};
 mod bits;
+mod cmp;
 pub mod code_ix;
 pub mod dist_ext;
 use raw::copy;
+mod eq;
 pub mod erl_bits;
 pub mod erl_code_staged;
 pub mod erl_hl_timer;
@@ -146,6 +148,10 @@ pub use raw::heap_frag::LiteralFragments;
 pub use raw::writable_bytes_mut;
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
+pub use cmp::{
+    cmp, cmp_compound, cmp_exact, erts_cmp_flatmap_keys, flat_key_cmp, integer_magnitude_cmp,
+};
+pub use eq::{exact_eq, exact_eq_after_word_mismatch, key_position, loose_eq};
 pub use node_table::{
     ConnState, DistEntryHead, DistEntryRw, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO,
     ERTS_ATOM_CACHE_SIZE, ErlNode, ErtsAtomCache, ErtsDistCache, Node, erts_init_node_table,
@@ -156,9 +162,7 @@ pub use node_table::{
     erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay, try_delete_node,
 };
 pub use ops::{
-    cmp, cmp_compound, cmp_exact, erts_cmp_flatmap_keys, exact_eq, exact_eq_after_word_mismatch,
-    flat_key_cmp, flat_size, integer_magnitude_cmp, loose_eq, size_object, size_object_litopt,
-    small_add, small_mul, small_sub, term_contains,
+    flat_size, size_object, size_object_litopt, small_add, small_mul, small_sub, term_contains,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use owned::{from_owned, to_owned};
@@ -337,6 +341,39 @@ pub(crate) const ORDINARY_REF_MARKER: u32 = u32::MAX;
 pub(crate) const fn is_magic_ref_thing_with_hdr(header: u64, word1: u64) -> bool {
     header == REF_THING_HEADER && word1 & 0xffff_ffff != ORDINARY_REF_MARKER as u64
 }
+
+/// The kinds of the boxed objects, by the lower bits of the header, and of the other words that
+/// are no lists, by their own.
+const KINDS: ([TermKind; 64], [TermKind; 64]) = {
+    let mut kinds = ([TermKind::Invalid; 64], [TermKind::Invalid; 64]);
+    let mut bits = 0;
+    while bits < 64 {
+        kinds.0[bits] = match bits as u64 {
+            ARITY => TermKind::Tuple,
+            POS_BIG | NEG_BIG | FLOAT => TermKind::Number,
+            REF | EXTERNAL_REF => TermKind::Ref,
+            FUN => TermKind::Fun,
+            EXTERNAL_PORT => TermKind::Port,
+            EXTERNAL_PID => TermKind::Pid,
+            RECORD => TermKind::Record,
+            MAP => TermKind::Map,
+            HEAP_BITS | SUB_BITS => TermKind::Bitstring,
+            BIN_REF => TermKind::BinRef,
+            _ => TermKind::Invalid,
+        };
+        kinds.1[bits] = match (bits, bits & 15) {
+            (0x0b, _) => TermKind::Atom,
+            (0x1b, _) => TermKind::Catch,
+            (0x3b, _) => TermKind::Nil,
+            (_, 3) => TermKind::Pid,
+            (_, 7) => TermKind::Port,
+            (_, 15) => TermKind::Number,
+            _ => TermKind::Invalid,
+        };
+        bits += 1;
+    }
+    kinds
+};
 
 /// Coarse type tag, ordered according to Erlang term order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -619,37 +656,15 @@ impl Term {
             .is_some_and(|h| h & 63 == MAP && h & 0xc0 == 0)
     }
     /// Classify a valid term without allocating.
+    // Port of erts/emulator/beam/erl_term.c (tag_val_def), OTP-29.1.1.
+    #[inline(always)]
     pub fn classify(self) -> TermKind {
-        if self.as_small().is_some() {
-            return TermKind::Number;
-        }
-        if self.as_atom().is_some() {
-            return TermKind::Atom;
-        }
-        match self.0 & 3 {
-            1 => TermKind::List,
-            2 => match self.header().unwrap_or(0) & 63 {
-                ARITY => TermKind::Tuple,
-                POS_BIG | NEG_BIG | FLOAT => TermKind::Number,
-                REF | EXTERNAL_REF => TermKind::Ref,
-                FUN => TermKind::Fun,
-                EXTERNAL_PORT => TermKind::Port,
-                EXTERNAL_PID => TermKind::Pid,
-                RECORD => TermKind::Record,
-                MAP => TermKind::Map,
-                HEAP_BITS | SUB_BITS => TermKind::Bitstring,
-                BIN_REF => TermKind::BinRef,
-                _ => TermKind::Invalid,
-            },
-            3 => match self.0 & 63 {
-                0x3b => TermKind::Nil,
-                0x1b => TermKind::Catch,
-                _ if self.0 & 15 == 3 => TermKind::Pid,
-                _ if self.0 & 15 == 7 => TermKind::Port,
-                _ => TermKind::Invalid,
-            },
-            _ => TermKind::Invalid,
-        }
+        let (word, table) = match self.0 & 3 {
+            1 => return TermKind::List,
+            2 => (raw::boxed_word(self, 0), &KINDS.0),
+            _ => (self.0, &KINDS.1),
+        };
+        table[(word & 63) as usize]
     }
     /// Read a boxed header. The term must still belong to a live, stable heap.
     #[inline]

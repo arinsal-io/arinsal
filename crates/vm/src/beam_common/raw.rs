@@ -6,7 +6,7 @@ use crate::raw::beam_common_ffi::read_term;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_maps::{MapError, erts_empty_map, erts_hashmap_insert, flatmap_key_cmp};
 use arinsal_term::raw::{Tuple, make_boxed};
-use arinsal_term::{HeapFactory, Term, exact_eq};
+use arinsal_term::{HeapFactory, Term, exact_eq, key_position};
 
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
@@ -465,7 +465,7 @@ fn owned_flatmap_store_one(p: &crate::CP<'_>, map: Term, key: Term, value: Term)
     let found = if key.is_immed() {
         keys.iter().position(|&old| old == key)
     } else {
-        keys.iter().position(|&old| exact_eq(old, key))
+        key_position(keys, key)
     };
     let Some(at) = found else {
         return OwnedStore::Missing;

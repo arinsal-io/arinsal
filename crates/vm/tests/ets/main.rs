@@ -21,6 +21,7 @@ mod ets_memctr;
 mod ets_point_ops;
 mod ets_print_table;
 mod ets_process_exit_differential;
+mod ets_random_specs;
 mod ets_rest;
 mod ets_select;
 mod ets_select_gc;

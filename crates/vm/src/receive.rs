@@ -847,10 +847,21 @@ impl crate::CP<'_> {
     pub(crate) fn loop_rec_end(&mut self) {
         // Port of erts/emulator/beam/erl_proc_sig_queue.h:2384 (erts_msgq_set_save_next),
         // OTP-29.1.1.
-        let (heap, _, psd) = self.rootset_mut();
-        let mut msgq = MessageQueue::new(&mut heap.abi.sig_qs);
+        let mut msgq = MessageQueue::new(&mut self.heap_mut().abi.sig_qs);
         msgq.set_save_next();
-        msgq.pass_markers_at_save(psd);
+        if msgq.marker_at(msgq.save_field()).is_some() {
+            self.pass_recv_markers();
+        }
+    }
+
+    /// `erts_msgq_pass_recv_markers` at the save pointer. Out of line and given the process, so
+    /// that the step past a message, of which a receive takes one for each message it leaves in
+    /// the queue, needs no frame.
+    #[cold]
+    #[inline(never)]
+    fn pass_recv_markers(&mut self) {
+        let (heap, _, psd) = self.rootset_mut();
+        MessageQueue::new(&mut heap.abi.sig_qs).pass_markers_at_save(psd);
     }
 
     #[inline(always)]

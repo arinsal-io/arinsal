@@ -27,6 +27,8 @@ In OTP 29.1.1 one loop serves both kinds, with one compare instruction for all p
 
 The keys are compared in the order of OTP. Lookups that the JIT compiles inline do not use this loop.
 
+Any other key is prepared once before the search. Its first and last elements, or its first bits, settle most comparisons without a call. This is told in [Term comparison](term-comparison.md#linear-search-of-a-small-map-precomputed-key-words).
+
 Ryzen 7 9700X (Zen 5), one core, user-space cycles (instructions) per call, medians of five rotated runs of the plain release build, a map with eight keys.
 
 | Function | erts 29.1.1 | Before | Out of line | Four keys per turn |

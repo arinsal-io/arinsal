@@ -38,7 +38,7 @@ pub(crate) fn external_thing_node<'a>(term: Term) -> &'a crate::node_table::ErlN
 }
 
 /// The header, `ExternalThing.node` and first data word of an external pid or port.
-pub(crate) fn external_thing_identity<'a>(
+fn external_thing_identity<'a>(
     term: Term,
 ) -> Option<(u64, &'a crate::node_table::ErlNode, [u64; 1])> {
     let header = term.header()?;

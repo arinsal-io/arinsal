@@ -83,11 +83,15 @@ unsafe fn shrink_refc_binary_term(term: Term, size: usize) {
 
 /// Pin a writable binary after the caller resolved the `ErlSubBits` and its `BinRef`.
 ///
+/// Nearly always there is nothing to pin. The test is part of the callers, so that their code does
+/// not depend on what a profile says about this call.
+///
 /// # Safety
 ///
 /// Both pointers must address the live objects, and a volatile sub-bitstring must belong to
 /// the current process and reference its writable binary allocation.
 // Port of erts/emulator/beam/erl_bits.c:2051 (erts_pin_writable_binary), OTP-29.1.1.
+#[inline(always)]
 pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
     let base_flags = sub.wrapping_add(1);
     if load_at(base_flags) & crate::bits::SUB_BITS_VOLATILE == 0 {

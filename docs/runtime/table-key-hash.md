@@ -22,7 +22,7 @@ A binary on the heap fills whole words, so its bytes are hashed by words, and th
 
 ## The comparison
 
-Two binaries on the heap are compared by words in place, without a call. A binary, or a tuple whose elements are the same words, that is an element of a compared tuple, map or fun environment is settled where it is met. Only other compound parts go on the stack, as in OTP. Bitstrings at bit offsets are compared 56 bits at a time.
+Two binaries on the heap are compared by words in place, without a call. Bitstrings at bit offsets are compared 56 bits at a time. How the elements of a tuple, a list or a map are compared is told in [Term comparison](term-comparison.md).
 
 ## Hash bits in the `persistent_term` table
 

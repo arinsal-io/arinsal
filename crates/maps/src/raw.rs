@@ -97,6 +97,14 @@ pub(crate) fn copy_terms(dst: &mut [MaybeUninit<u64>], src: &[Term]) {
     dst.write_copy_of_slice(words);
 }
 
+/// The `n` keys or values of a live flatmap, from the address of the first.
+#[inline(always)]
+pub(crate) fn terms_at<'h>(first: *const u64, n: usize) -> &'h [Term] {
+    // SAFETY: Term is transparent over u64, and the callers take the address and the number from
+    // the header of a flatmap that stays live and unmoved during the search.
+    unsafe { std::slice::from_raw_parts(first.cast(), n) }
+}
+
 /// Insert in a HAMT already selected by the caller's map-header check.
 ///
 /// # Safety
