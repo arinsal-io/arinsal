@@ -47,16 +47,36 @@ pub(crate) fn printable_return_address(p: *const ProcessHeader, e: *const u64) -
     0
 }
 
-/// Inspects an Erlang stack frame header, returning `(return_address, frame_body)`.
+/// Inspects the Erlang stack frame at `frame`, returning `(return_address, frame_body)`.
 // Port of erts/emulator/beam/beam_common.h:306-318 (erts_inspect_frame), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn erts_inspect_frame(frame: *const u64) -> (usize, *const u64) {
+    debug_assert_frame(frame);
+    frame_words(frame)
+}
+
+/// The assertions of `erts_inspect_frame`: a frame starts at `frame`.
+// Port of erts/emulator/beam/beam_common.h:308-316 (erts_inspect_frame: the `ASSERT`s, and
+// `is_CP` in the checked `cp_val` of both words), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn debug_assert_frame(frame: *const u64) {
     debug_assert!(arinsal_term::is_cp(read_word(frame, 0)));
+    if cfg!(debug_assertions)
+        && arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa
+    {
+        let fp = read_word(frame, 0) as usize;
+        assert!(fp == 0 || frame.addr() < fp);
+        assert!(arinsal_term::is_cp(read_word(frame, 1)));
+    }
+}
+
+/// The words at `frame` read as `(return_address, frame_body)`, whether a frame starts there or
+/// not. Everything but the scan of `gather_stacktrace` uses [`erts_inspect_frame`].
+#[inline(always)]
+pub(crate) fn frame_words(frame: *const u64) -> (usize, *const u64) {
     match arinsal_term::erts_frame_layout() {
         arinsal_term::ErtsFrameLayout::Ra => (read_word(frame, 0) as usize, frame.wrapping_add(1)),
         arinsal_term::ErtsFrameLayout::FpRa => {
-            let fp = read_word(frame, 0) as usize;
-            debug_assert!(fp == 0 || frame.addr() < fp);
             (read_word(frame, 1) as usize, frame.wrapping_add(2))
         }
     }

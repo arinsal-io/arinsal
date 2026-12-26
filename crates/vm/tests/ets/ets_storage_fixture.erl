@@ -287,7 +287,15 @@ walk(_Table, '$end_of_table', _Direction, Acc) -> lists:reverse(Acc);
 walk(Table, Key, Direction, Acc) ->
     walk(Table, apply(ets, Direction, [Table, Key]), Direction, [Key | Acc]).
 
+%% A lock of the tree that is taken for a moment by the housekeeping of another scheduler makes an
+%% operation split or join a node more or less. That is one run in 800 on erl and here, so what
+%% most of nine runs give is compared.
 catree_boxed_keys() ->
+    Runs = [catree_boxed_keys_once() || _ <- lists:seq(1, 9)],
+    {_, Usual} = lists:max([{length([R || R <- Runs, R =:= Run]), Run} || Run <- Runs]),
+    Usual.
+
+catree_boxed_keys_once() ->
     erts_debug:set_internal_state(available_internal_state, true),
     T = ets:new(t, [ordered_set, public, {write_concurrency, true},
                     {decentralized_counters, false}]),

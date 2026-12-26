@@ -425,13 +425,11 @@ impl TableReadGuard<'_> {
         (keys, after): (TreeKeys, Option<Term>),
         (chunk_size, mut got, mut accum): (usize, usize, Term),
     ) -> Result<(TreeScanEnd, Term, usize), EtsError> {
+        let mut scan = program.scan(c_p.proc_ptr());
         let end = self.tree_scan(keys, backwards, after, TREE_SELECT_ITERATIONS, |object| {
             object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term| {
-                let result = program.db_match_dbterm_uncompressed(
-                    c_p.proc_ptr(),
-                    term,
-                    match_spec::ERTS_PAM_COPY_RESULT,
-                );
+                let result =
+                    scan.db_match_dbterm_uncompressed(term, match_spec::ERTS_PAM_COPY_RESULT);
                 if !result.is_non_value() {
                     accum = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
                         .cons(result, accum);

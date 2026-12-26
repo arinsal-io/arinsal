@@ -27,25 +27,41 @@ A build whose blocks were ordered by a tool from a recorded profile of the same 
 
 A match specification of `ets:select/2` or of a trace pattern is compiled to a small program. One function runs it for each row of the table or each traced call, `db_prog_match`, a loop over 65 kinds of instructions. OTP has the same function and the same programs. Nearly every instruction uses three pointers: to the program, to the term that is matched and to the stack of the terms being built. The loop is fast when they stay in registers.
 
-A compiler cannot know that a third of the instructions occur only in programs for trace patterns. Those call into tracing, and their calls took registers away from the loop: depending on the build, one of the three pointers was saved and loaded again around every guard. Three things are arranged differently from OTP:
+A compiler cannot know that a third of the instructions occur only in programs for trace patterns. Those call into tracing, and their calls took registers away from the loop: depending on the build, one of the three pointers was saved and loaded again around every guard. Four things are arranged differently from OTP:
 
 - The 18 branches of instructions that only a trace pattern can contain (`caller`, `return_trace`, `set_seq_token`, `silent` and so on) are marked with `cold_path()`. The reason is in their meaning, as for all marks.
 - The pointer to the program moves on once, at the end of an instruction. OTP moves it with every word it reads. That made the compiler carry two copies of it.
+- What is the same for all rows is looked up once for a scan by `ets:select/2`, `ets:match/2`, `ets:match_object/2`, `ets:tab2list/1` and, for hash tables, `ets:select_count/2`: the program, the scheduler, and the process without a heap on which the program builds its terms. OTP looks them up for every row.
 - The number of the instruction is not compared with the last known one. OTP stops the runtime with an error when it finds an unknown instruction. A program comes only from the compiler for match specifications inside the runtime, never from a user or a file. Debug builds check the number.
 
-Results, errors, the order of rows, reductions, the words built on the heap and all trace events are the same.
+Results, errors, the order of rows, reductions, the words built on the heap and all trace events are the same, except in the four cases of the next section.
 
-User-space instructions per call on x86-64, a `set` table of 100 rows, release builds with profile-guided optimization:
+User-space instructions per call on x86-64, release builds with a recorded profile. Before is the loop without these four changes:
 
-| | before | now |
-|---|---:|---:|
-| `ets:match_object/2`, one element bound | 26,786 | 25,139 |
-| `ets:select/2`, one guard | 42,584 | 39,955 |
-| `ets:tab2list/1` | 50,535 | 49,165 |
+| | OTP 29.1.1 | before | now |
+|---|---:|---:|---:|
+| `ets:select/2`, 1,000 rows, 100 returned | 405,429 | 284,580 | 235,111 |
+| the same, `ordered_set` | 468,735 | 444,213 | 395,182 |
+| `ets:select/2`, 100 rows, 90 returned as new tuples | 70,746 | 62,193 | 45,641 |
+| `ets:select_count/2`, 1,000 rows | 390,433 | 388,916 | 311,027 |
+| `ets:match_object/2`, 1,000 rows, 10 returned | 280,524 | 162,588 | 129,385 |
 
 Speed was not measured on arm64.
 
 Tests: `crates/vm/tests/ets/ets_random_specs.rs` compares 3,000 random match specifications with OTP, for tables of all types, lists of rows and the arguments of traced calls.
+
+## Match specifications that fail in OTP
+
+Four kinds of match specification return a wrong result in OTP 29.1.1 or end it with a segmentation fault. Arinsal returns what the specification says.
+
+- **A map whose keys become equal,** such as `#{'$2' => '$1', k => '$3'}` for a row with `k` in the second place. OTP builds the map with room for all keys, sorts it in place and drops the equal ones. It moves too few words when it drops a key, so the map can have one key twice and lose another. It also leaves the unused words as they are, and a later garbage collection can read them as terms. Arinsal moves all words behind the dropped key, and one header makes the unused words an object without terms. As with a map literal, the last of the equal keys counts.
+- **A map whose keys are all constant, but change their order when they are computed,** such as `#{3 => '$1', {const, 2} => '$2'}`. The compiler puts the keys into the program as one tuple. The body of an `ets:select/2` copies it for each row. A guard and a trace pattern do not, so sorting the map changes the program: from the second row on, the keys belong to other values. Arinsal uses the tuple of the program only when its keys are in order, and otherwise builds a tuple for each map.
+- **A map of more than 32 keys made of constants alone, with a tuple in a key,** such as `#{{const, {a}} => 1, ...}`. A map of this size stores a key by its hash, and `{const, {a}}` has another hash than `{a}`. OTP copies the map of the expression and replaces the keys in place, so `map_get/2` does not find them in the result. Arinsal builds the map from the computed keys, for each row.
+- **A variable that a condition may skip,** as in `ets:fun2ms(fun({K, V}) -> {V, K > 5000 andalso is_list(V)} end)`. A body copies a variable from the table where it is first used, and later uses take the copy. The last element of a tuple is computed first, so here the first use is behind `andalso`. When it is skipped there is no copy, and the result holds a pointer into the table. Arinsal lets only the first operand of `andalso` and `orelse` count as always computed, so a use after the condition copies again.
+
+The last case has a price. A variable that is used behind a condition and again after it is copied twice in the rows where the condition does not skip it. For 100 rows `{K, _, V}` with a list of two elements as `V`, 50 of them skipped, a select of `{V, K > 50 andalso is_list(V)}` takes 90,504 instructions. It took 66,371 without the copies that were missing, and OTP takes 86,054 without them.
+
+Tests: `ets_map_expressions.rs` compares random map expressions in bodies, guards, `ets:match_spec_run/2`, trace messages and in parallel with a model, because OTP is no reference here, and looks up every key of large maps. `maps_with_equal_keys_survive_a_collection` and `a_variable_behind_a_condition_is_copied_by_its_next_use` in `ets_select_gc.rs` collect garbage after such a select.
 
 ## The packaged build
 
@@ -99,7 +115,17 @@ The counts of two training runs are never quite the same, so functions change a 
 | `lists:subtract/2`, 100 and 10 elements | 1,884 | 1,994 | 1,956 | 2,126 |
 | `maps:from_list/1`, 8 keys | 146 | 143 | 154 | 145 |
 
-A difference of up to 13 % in one function between two builds therefore says nothing about a change, as long as the instructions are the same. No position is best for all loops, so aligning every function does not help.
+A difference of up to 13 % in one function between two builds therefore says nothing about a change, as long as the instructions are the same. No position is best for all loops, so aligning every function does not make every loop fast.
+
+Two more examples. The match interpreter jumps from one place to the next instruction, ten times for a row with a guard; the place is 33 bytes long and crossed a border in half of the positions. `erlang:raise/3` walks the stack slot by slot to find the `catch`, and this loop of 42 bytes lies on one side of a border or across it. Thousand cycles for `ets:select/2` over 1,000 rows and cycles for `erlang:raise/3` inside a `try`, means of two and of six builds for each position:
+
+| Start of the function in its 64 bytes | 0 | 16 | 32 | 48 |
+|---|---:|---:|---:|---:|
+| `ets:select/2`, before the changes above | 70.0 | 70.3 | 77.4 | 78.4 |
+| `ets:select/2`, with the first three of them | 66.3 | 71.9 | 65.8 | 68.1 |
+| `erlang:raise/3` | 79.3 | 81.9 | 80.7 | 78.6 |
+
+What alignment does is to make builds comparable. Twelve builds with the functions in different order differed by up to 17.6 % in `ets:select/2` before the changes above and 11.6 % with the first three of them. With all functions at borders of 64 bytes it was 3.3 % and 4.5 %.
 
 One loop was sensitive enough to be changed. Loading a module looks for processes that still run old code, and for that passes over all slots of the process table, by default more than a million and nearly all of them empty. A turn of the loop used to test eight slots, one cache line; it now tests 32. Per load of a module with 40 functions, the same build linked four times:
 

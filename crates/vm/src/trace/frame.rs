@@ -144,63 +144,46 @@ pub(super) fn trace_frame_words_at(process: &Process, index: usize) -> Option<us
         .map(|kind| cp_size + kind.data_words())
 }
 
-/// The run of trace frames on top of the stack holds the return_to frame of the session.
-// Port of erts/emulator/beam/beam_bp.c:938-980 (fixup_cp_before_trace, `return_to_trace`),
-// OTP-29.1.1.
-fn return_to_on_stack(process: &Process, weak_id: Term) -> bool {
+/// If the return address on top of the stack is one of a trace frame, make it the place where
+/// the function really returns to: `{caller}`, `{caller_line}` and `{current_stacktrace}` of a
+/// match specification read it. Returns the words to put back and whether the run of trace
+/// frames on top holds the return_to frame of the session.
+// Port of erts/emulator/beam/beam_bp.c (fixup_cp_before_trace), OTP-29.1.1.
+pub(super) fn fixup_cp_before_trace(p: &mut crate::CP<'_>, session: u64) -> ([Term; 2], bool) {
+    let cp_size = arinsal_term::erts_cp_size();
+    let cp_at = |heap: &arinsal_term::ProcessHeap, index: usize| {
+        let word = |offset| {
+            if offset < cp_size {
+                heap.stack_get(index + offset)
+                    .expect("a running process has a return address on its stack")
+            } else {
+                Term::NIL
+            }
+        };
+        [word(0), word(1)]
+    };
+    let cp_save = cp_at(p.heap(), 0);
+    let weak_id = session_weak_id_term(session);
+    let mut return_to_trace = false;
     let mut index = 0;
-    while let Some((frame, words)) = trace_frame_at(&process.heap, index) {
-        if matches!(frame, TraceFrame::ReturnTo { session } if session == weak_id) {
-            return true;
-        }
+    while let Some((frame, words)) = trace_frame_at(p.heap(), index) {
+        return_to_trace |= matches!(frame, TraceFrame::ReturnTo { session } if session == weak_id);
         index += words;
     }
-    false
-}
-
-/// The return_to frame of a local call, unless the session already has one on top.
-// Port of erts/emulator/beam/beam_bp.c:1181-1250 (do_call_trace, MATCH_SET_RETURN_TO_TRACE),
-// OTP-29.1.1.
-pub(super) fn push_return_to_frame(p: &mut crate::CP<'_>, session: u64, objv: &mut [Term]) {
-    let weak_id = session_weak_id_term(session);
-    if return_to_on_stack(p.process(), weak_id) {
-        return;
+    if index != 0 {
+        let cp = cp_at(p.heap(), index);
+        restore_cp_after_trace(p, cp);
     }
-    push_trace_frame(
-        p,
-        TraceFrameKind::ReturnToTrace,
-        [weak_id, Term::NIL, Term::NIL],
-        objv,
-    );
+    (cp_save, return_to_trace)
 }
 
-/// The return_trace or exception_trace frame of the traced function whose (or whose export's)
-/// `ErtsCodeInfo` is at `info`.
-// Port of erts/emulator/beam/beam_bp.c:1252-1272 (do_call_trace, MATCH_SET_RX_TRACE), OTP-29.1.1:
-// an exception_trace frame also reports a normal return, like return_trace.
-pub(super) fn push_return_trace_frame(
-    p: &mut crate::CP<'_>,
-    info: usize,
-    exception_trace: bool,
-    session: u64,
-    tracer: Term,
-    objv: &mut [Term],
-) {
-    let kind = if exception_trace {
-        TraceFrameKind::ExceptionTrace
-    } else {
-        TraceFrameKind::ReturnTrace
-    };
-    push_trace_frame(
-        p,
-        kind,
-        [
-            return_trace_mfa_term(info),
-            tracer,
-            session_weak_id_term(session),
-        ],
-        objv,
-    );
+/// Writes the return address (and frame pointer) on top of the stack.
+// Port of erts/emulator/beam/beam_bp.c (restore_cp_after_trace), OTP-29.1.1.
+pub(super) fn restore_cp_after_trace(p: &mut crate::CP<'_>, cp: [Term; 2]) {
+    let cp_size = arinsal_term::erts_cp_size();
+    for (index, word) in cp.into_iter().take(cp_size).enumerate() {
+        p.heap_mut().stack_set(index, word);
+    }
 }
 
 /// `E -= CP_SIZE + <frame size>; E[...] = ...; c_p->stop = E` of a trace frame, which the
@@ -234,37 +217,60 @@ pub(super) fn push_frame_words(p: &mut crate::CP<'_>, kind: TraceFrameKind, data
     }
 }
 
-/// Pushes one erts trace frame below the caller's return address on top of the stack;
-/// `objv` are the traced function's arguments, the X registers that are roots if a collection
-/// is needed. A tracer in `data[1]` is copied to the process heap first (`copy_object`).
-// Port of erts/emulator/beam/beam_bp.c (do_call_trace: the return_to frame, then the
-// return/exception trace frame), OTP-29.1.1.
-fn push_trace_frame(
+/// The return_trace or exception_trace frame a call asks for (`MATCH_SET_RX_TRACE`).
+pub(super) struct ReturnTrace {
+    /// The `ErtsCodeInfo` of the traced function or of its export.
+    pub(super) info: usize,
+    /// An exception_trace frame also reports a normal return, like return_trace.
+    pub(super) exception_trace: bool,
+    pub(super) tracer: Term,
+}
+
+/// Pushes the return_to frame and then the return or exception trace frame of a call below the
+/// caller's return address. One collection makes room for both and the copy of the tracer;
+/// `objv` are the traced function's arguments, the X registers that are its roots.
+// Port of erts/emulator/beam/beam_bp.c (do_call_trace, `if (need)`), OTP-29.1.1.
+pub(super) fn push_call_trace_frames(
     p: &mut crate::CP<'_>,
-    kind: TraceFrameKind,
-    mut data: [Term; 3],
+    session: u64,
+    return_to: bool,
+    return_trace: Option<ReturnTrace>,
     objv: &mut [Term],
 ) {
-    // A meta tracer lives in its own memory, which a collection of `p` does not move.
-    let tracer = matches!(
-        kind,
-        TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace
-    )
-    .then_some(data[1])
-    .filter(|tracer| !tracer.is_immed());
-    let tracer_words = tracer.map_or(0, arinsal_term::size_object);
-    let need = arinsal_term::erts_cp_size() + kind.data_words() + tracer_words;
+    let cp_size = arinsal_term::erts_cp_size();
+    let mut need = 0;
+    if return_to {
+        need += cp_size + BEAM_RETURN_TO_TRACE_FRAME_SZ;
+    }
+    if let Some(frame) = &return_trace {
+        need += cp_size + BEAM_RETURN_TRACE_FRAME_SZ + arinsal_term::size_object(frame.tracer);
+    }
+    if need == 0 {
+        return;
+    }
     if p.heap().heap_words_left() < need {
         p.erts_garbage_collect(need, objv);
     }
-    if let Some(tracer) = tracer {
-        data[1] = copy_term(tracer, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()));
+    let weak_id = session_weak_id_term(session);
+    if return_to {
+        push_frame_words(p, TraceFrameKind::ReturnToTrace, &[weak_id]);
     }
-    push_frame_words(p, kind, &data[..kind.data_words()]);
-    if matches!(
-        kind,
-        TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace
-    ) {
+    if let Some(frame) = return_trace {
+        let kind = if frame.exception_trace {
+            TraceFrameKind::ExceptionTrace
+        } else {
+            TraceFrameKind::ReturnTrace
+        };
+        // A meta tracer lives in its own memory, which the collection above does not move.
+        let tracer = copy_term(
+            frame.tracer,
+            &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
+        );
+        push_frame_words(
+            p,
+            kind,
+            &[return_trace_mfa_term(frame.info), tracer, weak_id],
+        );
         p.heap_mut().abi.return_trace_frames += 1;
     }
 }

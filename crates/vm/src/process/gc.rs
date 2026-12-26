@@ -38,10 +38,10 @@ impl CP<'_> {
         // `{wordsize, Size}` row it is consed onto. The block returns to the temp allocator
         // when `temp` drops, after the tracer message was copied, and stays readable: the
         // dead trace tuple on the tracee's heap fragment still points at it.
-        let words = crate::natives::proc::process_gc_info_words(self.process(), 0, 0) + 3 + 2;
-        let mut temp = arinsal_term::TemporaryTermBuffer::new(words);
+        let info = crate::natives::proc::ProcessGcInfo::new(self.process(), 0, 0);
+        let mut temp = arinsal_term::TemporaryTermBuffer::new(info.words() + 3 + 2);
         let mut builder = TermBuilder::new(&mut temp);
-        let msg = crate::natives::proc::build_process_gc_info(&mut builder, self.process(), 0, 0);
+        let msg = info.build(&mut builder);
         let Some(size) = Term::small(size as i64) else {
             return;
         };

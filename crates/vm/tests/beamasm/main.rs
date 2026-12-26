@@ -73,6 +73,7 @@ mod tier2_report_reload;
 mod tier2_resume;
 mod tier2_same_target;
 mod tier2_storm;
+mod tier2_trace;
 mod transform;
 #[cfg(target_arch = "x86_64")]
 mod x86_codegen;

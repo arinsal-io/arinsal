@@ -73,21 +73,14 @@ pub(crate) fn link_node_thing(head: &mut usize, thing: *mut u64, node: Node) {
 }
 
 /// Link a magic reference thing at the head of an off-heap list, which takes over `owner`'s
-/// counted reference, and charge `mb->orig_size` to the list's overhead.
-// Port of erts/emulator/beam/erl_bif_unique.h (erts_mk_magic_ref: `ohp->first`,
-// `OH_OVERHEAD`), OTP-29.1.1.
-pub(crate) fn link_magic_thing(
-    head: &mut usize,
-    overhead: &mut u64,
-    thing: *mut u64,
-    owner: crate::MagicBin,
-) {
-    let words = (owner.orig_size() / 8) as u64;
+/// counted reference. Only the first reference to a binary is charged to the list's overhead,
+/// by its maker: copies are free.
+// Port of erts/emulator/beam/erl_term.h (write_magic_ref_thing), OTP-29.1.1.
+pub(crate) fn link_magic_thing(head: &mut usize, thing: *mut u64, owner: crate::MagicBin) {
     let header = OffHeapHeader::from_ptr(thing);
     header.set_opaque(crate::MagicBin::into_raw(owner) as u64);
     header.set_next(*head);
     *head = thing as usize;
-    *overhead = overhead.saturating_add(words);
 }
 
 /// `MBUF(p)`, `MSO(p)` and `HEAP_TOP(p)` as `erts_nif_call_function` found them.
@@ -1056,7 +1049,9 @@ impl HeapAlloc for VecHeap {
         }
         self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
-    fn add_bin_vheap(&mut self, _words: u64) {}
+    fn add_bin_vheap(&mut self, words: u64) {
+        self.off_heap.overhead = self.off_heap.overhead.saturating_add(words);
+    }
     fn supports_writable_binary(&self) -> bool {
         true
     }
@@ -1064,12 +1059,7 @@ impl HeapAlloc for VecHeap {
         link_node_thing(&mut self.off_heap.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(
-            &mut self.off_heap.first,
-            &mut self.off_heap.overhead,
-            thing,
-            owner,
-        );
+        link_magic_thing(&mut self.off_heap.first, thing, owner);
     }
     fn supports_magic(&self) -> bool {
         true
@@ -1165,7 +1155,9 @@ impl HeapAlloc for TemporaryHeap {
         self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
 
-    fn add_bin_vheap(&mut self, _words: u64) {}
+    fn add_bin_vheap(&mut self, words: u64) {
+        self.off_heap.overhead = self.off_heap.overhead.saturating_add(words);
+    }
 
     fn supports_writable_binary(&self) -> bool {
         true
@@ -1176,12 +1168,7 @@ impl HeapAlloc for TemporaryHeap {
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(
-            &mut self.off_heap.first,
-            &mut self.off_heap.overhead,
-            thing,
-            owner,
-        );
+        link_magic_thing(&mut self.off_heap.first, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {

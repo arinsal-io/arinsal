@@ -98,8 +98,8 @@ pub(crate) fn reached_max_heap_size(
         .self_pid()
         .filter(|_| crate::trace::c_p_flags(process) & crate::trace::GC != 0);
     if traced.is_some() || limit.log {
-        // The first erts_process_gc_info pass sizes the exact term; the second builds it in
-        // ERTS_ALC_T_TMP using the proposed capacities from this collection check.
+        // The exact term, in ERTS_ALC_T_TMP, with the proposed capacities from this collection
+        // check.
         let (_gc_info_heap, msg) = crate::natives::proc::process_gc_info(
             process,
             check.extra_heap_size,

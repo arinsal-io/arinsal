@@ -336,7 +336,10 @@ impl HeapAlloc for FragmentMut<'_> {
         owners.overhead = owners.overhead.saturating_add(overhead_words);
     }
 
-    fn add_bin_vheap(&mut self, _words: u64) {}
+    fn add_bin_vheap(&mut self, words: u64) {
+        let owners = &mut self.fragment().off_heap;
+        owners.overhead = owners.overhead.saturating_add(words);
+    }
 
     fn update_writable_binary_overhead(
         &mut self,
@@ -374,8 +377,7 @@ impl HeapAlloc for FragmentMut<'_> {
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        let owners = &mut self.fragment().off_heap;
-        link_magic_thing(&mut owners.first, &mut owners.overhead, thing, owner);
+        link_magic_thing(&mut self.fragment().off_heap.first, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {

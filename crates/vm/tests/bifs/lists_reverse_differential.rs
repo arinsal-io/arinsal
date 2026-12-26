@@ -14,11 +14,24 @@ use arinsal_etf::OwnedTerm;
 const MODULE: &str = "lists_reverse_differential";
 const SOURCE: &str = r#"
 -module(lists_reverse_differential).
--export([k1/0, k100/0, k800/0]).
+-export([k1/0, k100/0, k800/0, split/0]).
 
 k1() -> run(1000).
 k100() -> run(100000).
 k800() -> run(800000).
+
+%% A list that does not fit on the heap: how many cells of the result are on it and how many in a
+%% fragment, for each number of free words.
+split() -> [{N, Fill, split(N, Fill)} || N <- [40, 60, 90, 150], Fill <- lists:seq(1, 24)].
+split(N, Fill) ->
+    {_, Ref} = spawn_monitor(fun() ->
+        L = lists:seq(1, N),
+        T = erlang:make_tuple(Fill, x),
+        R = lists:reverse(L, T),
+        {_, Info} = process_info(self(), garbage_collection_info),
+        exit({split, erlang:phash2(R), [lists:keyfind(K, 1, Info) || K <- [heap_size, mbuf_size]]})
+    end),
+    receive {'DOWN', Ref, process, _, {split, Hash, Sizes}} -> {Hash, Sizes} end.
 
 run(N) ->
     Me = self(),
@@ -228,4 +241,24 @@ fn lists_reverse_matches_otp() {
         }
     }
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn lists_reverse_fills_the_heap_as_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile lists:reverse probe");
+    reference
+        .load(MODULE, &beam)
+        .expect("load lists:reverse probe");
+    let CallResult::Ok(expected) = reference.call(MODULE, "split", &[]) else {
+        panic!("reference split failed");
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load probe into Arinsal");
+    let actual = vm
+        .eval_scheduled(MODULE, "split", &[], 2)
+        .expect("Arinsal split");
+    similar_asserts::assert_eq!(erl: expected, arinsal: actual.term);
 }

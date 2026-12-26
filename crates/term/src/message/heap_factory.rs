@@ -441,8 +441,12 @@ impl HeapAlloc for HeapFactory {
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
+        crate::heap::link_magic_thing(&mut self.off_heap_list().first, thing, owner);
+    }
+
+    fn add_bin_vheap(&mut self, words: u64) {
         let ohp = self.off_heap_list();
-        crate::heap::link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
+        ohp.overhead = ohp.overhead.saturating_add(words);
     }
 
     fn supports_magic(&self) -> bool {

@@ -10,7 +10,7 @@ const SOURCE: &str = r#"
 -export([minimum/0, flag/0, gc_info/0, spawn_minimum/0, spawn_minimum_only/0,
          allocation_gc/0, private_append_info/0, message_binary/0, sub_binary_tails/0,
          match_alias_tails/0, append_trap_magic_orig_size/0, resource_magic_orig_sizes/0,
-         down_split_binary_info/0, heap_minimum_rounding/0]).
+         down_split_binary_info/0, heap_minimum_rounding/0, magic_ref_copies/0]).
 minimum() -> {erlang:system_info(min_bin_vheap_size), process_info(self(), min_bin_vheap_size)}.
 flag() -> Old=process_flag(min_bin_vheap_size, 80000), {Old,process_info(self(), min_bin_vheap_size)}.
 gc_info() ->
@@ -206,6 +206,31 @@ heap_minimum_rounding([N|Ns]) ->
     SystemInfo={erlang:system_info(min_heap_size),erlang:system_info(min_bin_vheap_size)},
     [{N,SpawnInfo,OldHeap,OldBin,ProcessInfo,SystemOldHeap,SystemOldBin,SystemInfo}|
      heap_minimum_rounding(Ns)].
+%% What a new process is charged for a magic reference: the size of the binary when it makes the
+%% reference, nothing when it is handed a copy.
+magic_ref_copies() ->
+    A=atomics:new(10,[]), {ok,Re}=re:compile("a+b"), Bin=term_to_binary(A),
+    T=ets:new(t,[public]), C=ets:new(t,[public,compressed]),
+    ets:insert(T,{a,A}), ets:insert(C,{a,A}), persistent_term:put(bin_vheap_differential,A),
+    [{Name,magic_ref_charge(F)} || {Name,F} <-
+        [{atomics,fun() -> atomics:new(10,[]) end},
+         {table,fun() -> ets:new(t,[]) end},
+         {session,fun() -> trace:session_create(t,spawn(fun() -> ok end),[]) end},
+         {binary_to_term,fun() -> binary_to_term(Bin) end},
+         {list_to_ref,fun() -> list_to_ref(ref_to_list(A)) end},
+         {spawned_with,fun() -> {A,Re,T} end},
+         {message,fun() -> self()!{m,A,T}, receive M -> M end end},
+         {lookup,fun() -> ets:lookup(T,a) end},
+         {lookup_compressed,fun() -> ets:lookup_element(C,a,2) end},
+         {select,fun() -> ets:select(T,[{'_',[],['$_']}]) end},
+         {dictionary,fun() -> put(z,A) end},
+         {persistent_term,fun() -> persistent_term:get(bin_vheap_differential) end}]].
+magic_ref_charge(F) ->
+    {_,Ref}=spawn_monitor(fun() ->
+        put(result,F()),
+        {_,I}=process_info(self(),garbage_collection_info),
+        exit({vheap,proplists:get_value(bin_vheap_size,I)}) end),
+    receive {'DOWN',Ref,process,_,{vheap,V}} -> V end.
 alias(<<"FOR1",_/bits>>=C) -> C.
 rest(<<"FOR1",R/bits>>) -> R.
 append_loop(0,Acc) -> Acc;
@@ -388,4 +413,9 @@ fn match_alias_and_tail_do_not_charge_the_binary_again() {
         panic!("expected alias info tuple: {value:?}");
     };
     assert_eq!(fields.len(), 5);
+}
+
+#[test]
+fn copies_of_a_magic_ref_do_not_charge_the_binary_again() {
+    assert_equal("magic_ref_copies");
 }

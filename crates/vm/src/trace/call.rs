@@ -7,8 +7,9 @@
 
 use super::flags::{ARITY, CALL, F_SENSITIVE, RETURN_TO, SILENT, TIMESTAMP};
 use super::frame::{
-    BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ, TraceFrameKind, push_frame_words, push_return_to_frame,
-    push_return_trace_frame, trace_frame_words_at, weak_id_term,
+    BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ, ReturnTrace, TraceFrameKind, fixup_cp_before_trace,
+    push_call_trace_frames, push_frame_words, restore_cp_after_trace, trace_frame_words_at,
+    weak_id_term,
 };
 use super::raw::{self, ErtsTracer};
 use super::tracee_refs::{
@@ -16,7 +17,7 @@ use super::tracee_refs::{
 };
 use super::tracer_nif::{ErtsTracerOpt, call_enabled_tracer, send_to_tracer_nif_raw};
 use crate::Process;
-use arinsal_term::{Atom, Term, TermBuilder, atoms};
+use arinsal_term::{Atom, Term, atoms};
 
 /// `MATCH_SET_RETURN_TO_TRACE`: set by `erts_call_trace`, not by the match program.
 // Port of erts/emulator/beam/global.h (MATCH_SET_RETURN_TO_TRACE), OTP-29.1.1.
@@ -191,8 +192,8 @@ fn is_own_ref_enabled(
     }
 }
 
-/// One call trace of a breakpoint and the return frames it asks for, each pushed right away
-/// below the caller's return address.
+/// One call trace of a breakpoint and the return frames it asks for, pushed below the caller's
+/// return address.
 // Port of erts/emulator/beam/beam_bp.c (do_call_trace), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The arguments of do_call_trace.
 fn do_call_trace(
@@ -205,25 +206,20 @@ fn do_call_trace(
     session: u64,
     mut tracer: CallTracer,
 ) -> CallTracer {
+    let (cp_save, return_to_trace) = fixup_cp_before_trace(p, session);
     let flags = erts_call_trace(p, mfa, match_spec, reg, local, &mut tracer);
-    if flags & MATCH_SET_RETURN_TO_TRACE != 0 {
-        push_return_to_frame(p, session, reg);
-    }
-    if flags & MATCH_SET_RX_TRACE != 0 {
+    restore_cp_after_trace(p, cp_save);
+    let return_to = flags & MATCH_SET_RETURN_TO_TRACE != 0 && !return_to_trace;
+    let return_trace = (flags & MATCH_SET_RX_TRACE != 0).then(|| ReturnTrace {
+        info,
+        exception_trace: flags & crate::db::match_spec::MATCH_SET_EXCEPTION_TRACE != 0,
         // The frame holds `erts_tracer_true`, or a copy of the meta tracer.
-        let frame_tracer = match tracer {
+        tracer: match tracer {
             CallTracer::Ref { .. } => Term::atom(atoms::TRUE),
             CallTracer::Meta { tracer } => tracer,
-        };
-        push_return_trace_frame(
-            p,
-            info,
-            flags & crate::db::match_spec::MATCH_SET_EXCEPTION_TRACE != 0,
-            session,
-            frame_tracer,
-            reg,
-        );
-    }
+        },
+    });
+    push_call_trace_frames(p, session, return_to, return_trace, reg);
     tracer
 }
 
@@ -373,12 +369,16 @@ fn call_mfa_term(
     args: &[Term],
     arity_only: bool,
 ) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    let mut builder = TermBuilder::new(&mut heap);
+    // One reservation: the whole term goes to a heap fragment when the heap has no room for it.
+    let mut hp = p
+        .heap_mut()
+        .halloc(4 + if arity_only { 0 } else { args.len() * 2 });
     let third = if arity_only {
         Term::make_small(args.len() as i64)
     } else {
-        builder.list_from_iter(args.iter().copied())
+        args.iter()
+            .rev()
+            .fold(Term::NIL, |tail, &arg| hp.take(2).cons_at(arg, tail))
     };
-    builder.tuple3(Term::atom(module), Term::atom(function), third)
+    hp.tuple3_at(Term::atom(module), Term::atom(function), third)
 }

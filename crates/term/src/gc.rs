@@ -160,6 +160,9 @@ impl HeapAlloc for FragmentAlloc<'_> {
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         HeapAlloc::link_node(self.0, thing, node);
     }
+    fn add_bin_vheap(&mut self, words: u64) {
+        HeapAlloc::add_bin_vheap(self.0, words)
+    }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
         HeapAlloc::link_magic_ref(self.0, thing, owner)
     }

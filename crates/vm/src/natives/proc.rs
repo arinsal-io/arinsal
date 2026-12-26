@@ -14,9 +14,7 @@ mod process_flag;
 mod processes_next;
 mod raw;
 mod stack_dump;
-pub(crate) use gc_info::{
-    build_process_gc_info, monitor_heap_sizes, process_gc_info, process_gc_info_words,
-};
+pub(crate) use gc_info::{ProcessGcInfo, monitor_heap_sizes, process_gc_info};
 pub(crate) use info_args::ERTS_PI_FLAG_NEED_MSGQ;
 pub(crate) use info_request::{handle_process_info, process_info_call};
 pub(in crate::natives) use process_flag::process_flag_aux;

@@ -290,7 +290,7 @@ impl HashStorage {
             }
         }
 
-        let process = c_p.proc_ptr();
+        let mut scan = program.scan(c_p.proc_ptr());
         let compress = common.compress;
         let keypos = common.keypos as usize;
         let mut iterations_left = iterations;
@@ -306,7 +306,7 @@ impl HashStorage {
                         || uncompressed_dbterm_tuple(node),
                         |row| row.dbterm().term(),
                     );
-                    let match_res = program.db_match_dbterm_uncompressed(process, obj, pam_flags);
+                    let match_res = scan.db_match_dbterm_uncompressed(obj, pam_flags);
                     if on_match_res(c_p, match_res) {
                         got += 1;
                     }

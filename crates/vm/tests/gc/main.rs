@@ -22,6 +22,7 @@ mod dirty_signals;
 mod empty_map_literal;
 mod gc_bif_epilogue_once;
 mod gc_failed_bif_differential;
+mod gc_info_msgq_differential;
 mod gc_map_differential;
 mod gc_old_heap_size_differential;
 mod gc_reductions;
