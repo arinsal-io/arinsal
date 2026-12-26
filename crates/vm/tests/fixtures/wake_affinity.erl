@@ -1,8 +1,10 @@
 %% Placement of woken processes and ports (docs/runtime/wake-affinity.md), run with
 %% +S 2:2 +scl false (no compaction of load, which would leave scheduler 2 inactive).
-%% Wakers and spinners are bound to a scheduler (process_flag(scheduler, N)), so neither
-%% scheduler runs out of work and steals. Every scenario repeats and reports how many of 100
-%% rounds had the expected placement: balancing may move a process between two rounds.
+%% Wakers and spinners are bound to a scheduler (process_flag(scheduler, N)). A scheduler with
+%% a spinner never runs out of work, so it never steals: what was put in another queue does
+%% not run there, however long the thread of the other scheduler waits for a core. Every
+%% scenario repeats and reports how many of 100 rounds had the expected placement: balancing
+%% may move a process between two rounds.
 -module(wake_affinity).
 -export([short_run/0, long_run/0, long_last_slice/0, busy_waker/0, idle_home/0, port/0,
          bound/0, burst/0, churn/0]).
@@ -46,15 +48,25 @@ busy_waker() ->
                end),
     stop([W, A | Spin]), N.
 
-%% With its own scheduler idle a process runs there, in parallel with the waker.
-idle_home() ->
-    W = spawn_link(fun() -> echo(0) end),
+%% With its own scheduler idle a process of short runs goes there, not to the waker's queue.
+idle_home() -> idle_homes([2]).
+
+%% The same for each of several idle schedulers in turn.
+burst() -> idle_homes([2, 3, 4]).
+
+%% Wakes one process of each of the idle schedulers Ns from scheduler 1. Idle schedulers may
+%% steal from each other. The caller stays off them, so they are out of work when A wakes Ws.
+idle_homes(Ns) ->
+    process_flag(scheduler, 1),
+    Spin = spin(1),
+    Ws = [spawn_link(fun() -> echo(0) end) || _ <- Ns],
     A = waker(1),
     N = rounds(fun(_) ->
-                       home(W, 2), timer:sleep(1),
-                       ask(A, W, [work]) =:= 2
+                       [home(W, H) || {W, H} <- lists:zip(Ws, Ns)], timer:sleep(1),
+                       A ! {wake_all, Ws, self()},
+                       not lists:member(1, [receive {ran, Id} -> Id end || _ <- Ws])
                end),
-    stop([W, A]), N.
+    stop([A, Spin | Ws]), process_flag(scheduler, 0), N.
 
 %% A bound process never leaves its scheduler.
 bound() ->
@@ -99,20 +111,7 @@ inputs(C) ->
     after 0 -> []
     end.
 
-%% --- spread and progress ---------------------------------------------------------------
-
-%% +S 4:4. One process wakes 16 sleeping workers with 1 ms of work each: every scheduler works.
-burst() ->
-    Me = self(),
-    Ws = [spawn_link(fun() -> burst_worker(Me) end) || _ <- lists:seq(1, 16)],
-    N = rounds(fun(_) ->
-                       [W ! work || W <- Ws],
-                       length(lists:usort([receive {ran, Id} -> Id end || _ <- Ws])) >= 3
-               end),
-    stop(Ws), N.
-
-burst_worker(To) ->
-    receive work -> spend(100000), To ! {ran, erlang:system_info(scheduler_id)}, burst_worker(To) end.
+%% --- progress ----------------------------------------------------------------------------
 
 %% +S 4:4. Chains of every priority exchange a fixed number of messages while schedulers go
 %% offline and online, multi-scheduling is blocked and processes bind and unbind. Every message
@@ -184,8 +183,11 @@ waker_loop() ->
             settle(W),
             [self() ! queued || queued <- Opts],
             W ! {ask, From},
-            [spend(200000) || work <- Opts],
             [receive queued -> ok end || queued <- Opts],
+            waker_loop();
+        {wake_all, Ws, From} ->
+            [settle(W) || W <- Ws],
+            [W ! {ask, From} || W <- Ws],
             waker_loop()
     end.
 

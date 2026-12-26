@@ -7,8 +7,14 @@ use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 
 /// Rounds (of 100) that must follow the rule: balancing may move a process between two rounds,
-/// and more often when the machine is overloaded (59 seen). Without the rule a round fails by design.
+/// and more often when the machine is overloaded (59 seen). Without the rule a round fails by
+/// design. How long a scheduler waits for a core does not matter: only the queue a process is
+/// put on decides where it can run (fixtures/wake_affinity.erl).
 const RULE_HOLDS: i64 = 40;
+
+/// The same with one queue in use and the others empty: there is nothing to balance (100 seen
+/// with 0, 1 and 4 busy threads per core; at most 80 without the rule).
+const IDLE_RULE_HOLDS: i64 = 90;
 
 fn run(schedulers: &str, function: &str) -> i64 {
     let dir = std::env::temp_dir().join(format!(
@@ -38,9 +44,14 @@ fn run(schedulers: &str, function: &str) -> i64 {
 }
 
 #[track_caller]
-fn assert_rule(schedulers: &str, function: &str) {
+fn assert_rounds(schedulers: &str, function: &str, holds: i64) {
     let rounds = run(schedulers, function);
-    assert!(rounds >= RULE_HOLDS, "{function}: {rounds} of 100 rounds");
+    assert!(rounds >= holds, "{function}: {rounds} of 100 rounds");
+}
+
+#[track_caller]
+fn assert_rule(schedulers: &str, function: &str) {
+    assert_rounds(schedulers, function, RULE_HOLDS);
 }
 
 #[test]
@@ -65,7 +76,7 @@ fn wake_by_a_process_with_queued_messages_stays_home() {
 
 #[test]
 fn wake_with_idle_home_scheduler_stays_home() {
-    assert_rule("2:2", "idle_home");
+    assert_rounds("2:2", "idle_home", IDLE_RULE_HOLDS);
 }
 
 #[test]
@@ -78,10 +89,11 @@ fn wake_port_input_runs_where_its_process_runs() {
     assert_rule("2:2", "port");
 }
 
-/// No scheduler idles while the process that woke the others holds their queue.
+/// Three idle schedulers each get the process that lives there: none waits in the queue of the
+/// scheduler that woke them.
 #[test]
 fn wake_burst_spreads_over_the_schedulers() {
-    assert_rule("4:4", "burst");
+    assert_rounds("4:4", "burst", IDLE_RULE_HOLDS);
 }
 
 /// No wakeup is lost, and message order holds, while schedulers go offline and online,
