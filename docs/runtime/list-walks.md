@@ -41,9 +41,9 @@ against the budget of the call in both of its loops.
 
 ## Subtraction
 
-OTP copies the shorter list to an array when it has at most 16 terms, and scans the array for
-every term of the longer one. Most scans find nothing, and the processor predicts the end of such a scan
-wrongly.
+OTP copies the left list to an array when it has at most 16 terms, and otherwise the right one when
+that has at most 16, and scans the array for every term of the other list. Most scans find nothing,
+and the processor predicts the end of such a scan wrongly.
 
 Arinsal does the same. When the array holds the right list, the terms to remove, a filter of 256
 bits stands in front of the scan. It has one bit for the hash of each term of the array. An
