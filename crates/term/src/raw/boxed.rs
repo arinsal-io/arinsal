@@ -27,6 +27,19 @@ pub(crate) fn boxed_word(term: Term, word_index: usize) -> u64 {
     read_tagged(term.0, (word_index * size_of::<u64>()) as i64 - 2)
 }
 
+/// The address of the list cell or boxed object of a live term, if this is its primary tag.
+#[inline(always)]
+pub(crate) fn object_address(term: Term, tag: u64) -> Option<u64> {
+    let address = term.0.wrapping_sub(tag);
+    (address & 3 == 0).then_some(address)
+}
+
+/// Word at `word_index` of the live object at [`object_address`].
+#[inline(always)]
+pub(crate) fn word_at(object: u64, word_index: usize) -> u64 {
+    read_tagged(object, (word_index * size_of::<u64>()) as i64)
+}
+
 /// Words in a live boxed object. The layout determines the initialized range.
 #[inline(always)]
 pub(crate) fn boxed_words_at<'h>(term: Term, first: usize, len: usize) -> &'h [u64] {
@@ -35,12 +48,25 @@ pub(crate) fn boxed_words_at<'h>(term: Term, first: usize, len: usize) -> &'h [u
     unsafe { std::slice::from_raw_parts(address as *const u64, len) }
 }
 
+/// The head (0) or the tail (1) of a live list cell.
+#[inline(always)]
+pub(crate) fn cons_word(list: Term, index: usize) -> u64 {
+    debug_assert!(list.0 & 3 == 1 && index < 2);
+    read_tagged(list.0, (index * size_of::<u64>()) as i64 - 1)
+}
+
+/// The head and the tail of a live list cell.
+#[inline(always)]
+pub(crate) fn cons_words<'h>(list: Term) -> &'h [u64] {
+    debug_assert!(list.0 & 3 == 1);
+    // The same address with the tag of a boxed object.
+    boxed_words_at(Term(list.0 + 1), 0, 2)
+}
+
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (prio_queue_check_recv_marks), OTP-29.1.1.
 pub(crate) fn heap_children(term: &Term) -> &[u64] {
-    if let Ok(cell) = Cons::try_from(*term) {
-        let address = cell.term().bits() - 1;
-        // SAFETY: a live cons has exactly two initialized words kept live by the caller.
-        return unsafe { std::slice::from_raw_parts(address as *const u64, 2) };
+    if Cons::try_from(*term).is_ok() {
+        return cons_words(*term);
     }
     let Some(header) = boxed_header(*term).map(Header::from_bits) else {
         return &[];

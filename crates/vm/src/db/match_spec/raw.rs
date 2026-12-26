@@ -429,6 +429,16 @@ pub(super) fn word_at(pc: *const u64) -> u64 {
     unsafe { *pc }
 }
 
+/// Read the opcode of the instruction at `pc`.
+#[inline(always)]
+pub(super) fn op_at(pc: *const u64) -> u64 {
+    let op = word_at(pc);
+    // SAFETY: a program is only made from the text of the DMC compiler. Its first word and each
+    // word after an instruction are opcodes, and every jump leads to such a word.
+    unsafe { std::hint::assert_unchecked(op <= super::dmc::MATCH_CURRENT_STACKTRACE) };
+    op
+}
+
 /// Read an `Eterm` through db_prog_match's `ep` or `esp` cursor.
 #[inline(always)]
 pub(super) fn term_at(pointer: *const u64) -> Term {
@@ -436,10 +446,12 @@ pub(super) fn term_at(pointer: *const u64) -> Term {
     term(unsafe { *pointer })
 }
 
-// Port of erts/emulator/beam/erl_db_util.c (db_prog_match, matchCall2/3), OTP-29.1.1.
+/// One of several adjacent terms below `esp`, read with a load of its own.
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match, matchCall2/3, matchMkTuple),
+// OTP-29.1.1.
 #[inline(always)]
-pub(super) fn bif_arg_at(pointer: *const u64) -> Term {
-    // SAFETY: the compiler pushes all BIF operands onto the live expression stack. Keep
+pub(super) fn stack_term_at(pointer: *const u64) -> Term {
+    // SAFETY: the compiler pushes all operands onto the live expression stack. Keep
     // the loads word-sized, as in erts: adjacent operands arrive via separate word stores.
     term(unsafe { pointer.read_volatile() })
 }
@@ -477,13 +489,6 @@ pub(super) fn pointer_at(pointer: *const u64) -> *const u64 {
 pub(super) fn terms<'a>(pointer: *const u64, n: usize) -> &'a [Term] {
     // SAFETY: the DMC stack analysis reserves each live range before it is emitted.
     unsafe { std::slice::from_raw_parts(pointer.cast::<Term>(), n) }
-}
-
-/// Reverse `n` terms at the top of db_prog_match's expression stack.
-#[inline(always)]
-pub(super) fn reverse_terms(pointer: *mut u64, n: usize) {
-    // SAFETY: the DMC stack analysis reserves each live range before it is emitted.
-    unsafe { std::slice::from_raw_parts_mut(pointer.cast::<Term>(), n).reverse() };
 }
 
 // Port of erts/emulator/beam/erl_db_util.c (db_prog_match: matchMkHashMap), OTP-29.1.1.

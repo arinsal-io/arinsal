@@ -20,7 +20,68 @@ const fn exit_atom() -> Term {
     Term::atom(arinsal_term::atoms::EXIT_2)
 }
 
+/// `matchConsA` and `matchConsB`: `CONS`.
+#[inline(always)]
+fn build_cons(heap: &mut ProcessHeap, car: Term, cdr: Term) -> Term {
+    TermBuilder::new(heap).cons(car, cdr)
+}
+
+/// `*--esp`, `n` times: the elements of a tuple and the values of a map are on the stack in
+/// reverse.
+#[inline(always)]
+fn popped_terms(esp: *const u64, n: usize) -> impl ExactSizeIterator<Item = Term> {
+    (0..n).map(move |i| super::raw::stack_term_at(esp.wrapping_sub(i + 1)))
+}
+
+/// `matchMkTuple`: a tuple of the `n` terms below `esp`.
+#[inline(always)]
+fn build_tuple(heap: &mut ProcessHeap, esp: *const u64, n: usize) -> Term {
+    if n == 0 {
+        return arinsal_term::global_empty_tuple();
+    }
+    let mut builder = TermBuilder::new(heap);
+    let mut ehp = builder.reserve_boxed_words(n + 1, 0);
+    ehp.write_header(arinsal_term::raw::make_arityval(n));
+    for element in popped_terms(esp, n) {
+        ehp.write_term(element);
+    }
+    ehp.finish()
+}
+
+/// `matchMkFlatMap`: a map of the fresh key tuple `keys` and the `n` values below `esp`.
+#[inline(never)]
+fn build_flatmap(heap: &mut ProcessHeap, keys: Term, esp: *const u64, n: usize) -> Term {
+    TermBuilder::new(heap).flatmap_with_key_tuple_usort(keys, popped_terms(esp, n))
+}
+
+/// `matchCaller`: `{M, F, A}` of the return address at `c_p->stop[0]`.
+#[cold]
+#[inline(never)]
+fn build_caller(heap: &mut ProcessHeap, c_p: &crate::Process) -> Term {
+    let Some(caller) = crate::trace::match_caller(c_p) else {
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
+    };
+    TermBuilder::new(heap).tuple3(caller.module, caller.function, caller.arity)
+}
+
+/// `matchCallerLine`: `{M, F, A, {File, Line} | undefined}`.
+#[cold]
+#[inline(never)]
+fn build_caller_line(heap: &mut ProcessHeap, c_p: &crate::Process) -> Term {
+    let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
+    let Some(caller) = crate::trace::match_caller(c_p) else {
+        return undefined;
+    };
+    let mut builder = TermBuilder::new(heap);
+    let location = match caller.location {
+        None => undefined,
+        Some((file, line)) => builder.tuple2(file, line),
+    };
+    builder.tuple4(caller.module, caller.function, caller.arity, location)
+}
+
 /// `dpm_array_to_list`.
+#[inline(never)]
 fn array_to_list(array: &[Term], heap: &mut ProcessHeap) -> Term {
     TermBuilder::new(heap).list_from_slice(array)
 }
@@ -70,6 +131,10 @@ pub(super) const ERTS_PAM_CONTIGUOUS_TUPLE: u32 = 4;
 /// `term` is the object for table programs; `array` holds the call arguments for trace
 /// programs. `ERTS_PAM_CONTIGUOUS_TUPLE` identifies the tuple of an expanded DbTerm.
 /// Returns `THE_NON_VALUE` when no clause matched.
+///
+/// The loop runs for every row of a scanned table, and `pc`, `ep` and `esp` are used by nearly
+/// every instruction, so they have to stay in registers. The compiler weighs all instructions
+/// alike: those that only the programs of trace patterns contain are marked with `cold_path`.
 #[allow(clippy::too_many_arguments)] // The arguments of erts db_prog_match.
 #[inline(always)]
 pub(super) fn db_prog_match(
@@ -115,8 +180,9 @@ pub(super) fn db_prog_match(
         }
         // `FAIL()`: leave the instruction loop with `false`.
         let success = 'exec: loop {
-            let op = super::raw::word_at(pc);
-            pc = pc.wrapping_add(1);
+            // `pc` is at the last word read and moves on when the instruction ends: `*pc++` for
+            // each word makes the compiler carry two copies of it.
+            let op = super::raw::op_at(pc);
             macro_rules! fail {
                 () => {
                     break 'exec false
@@ -124,9 +190,8 @@ pub(super) fn db_prog_match(
             }
             macro_rules! operand {
                 () => {{
-                    let word = super::raw::word_at(pc);
                     pc = pc.wrapping_add(1);
-                    word
+                    super::raw::word_at(pc)
                 }};
             }
             macro_rules! push_esp {
@@ -175,6 +240,7 @@ pub(super) fn db_prog_match(
             match op {
                 dmc::MATCH_TRY_ME_ELSE => fail_label = operand!() as i32,
                 dmc::MATCH_ARRAY => {
+                    std::hint::cold_path();
                     let n = operand!() as usize;
                     // Only when tracing: always the first instruction.
                     if n != arity {
@@ -183,6 +249,7 @@ pub(super) fn db_prog_match(
                     ep = array.as_ptr().cast::<u64>();
                 }
                 dmc::MATCH_ARRAY_PREFIX => {
+                    std::hint::cold_path();
                     let n = operand!() as usize;
                     if n > arity {
                         fail!();
@@ -190,6 +257,7 @@ pub(super) fn db_prog_match(
                     ep = array.as_ptr().cast::<u64>();
                 }
                 dmc::MATCH_ARRAY_BIND => {
+                    std::hint::cold_path();
                     let n = operand!() as usize;
                     variables.write(n, array_to_list(array, build_proc!()))
                 }
@@ -295,20 +363,21 @@ pub(super) fn db_prog_match(
                 }
                 // `EQ`, not the words: a magic reference has its off-heap link in them.
                 dmc::MATCH_EQ_REF => {
-                    let Some(words) = match_eq_ref(pc, deref!()) else {
+                    let Some(words) = match_eq_ref(pc.wrapping_add(1), deref!()) else {
                         fail!();
                     };
                     pc = pc.wrapping_add(words);
                     ep = ep.wrapping_add(1);
                 }
                 dmc::MATCH_EQ_BIG => {
-                    let header = super::raw::word_at(pc);
+                    let literal = pc.wrapping_add(1);
+                    let header = super::raw::word_at(literal);
                     let words = arinsal_term::raw::boxed_object_word_count(header)
                         .expect("compiled match literal has a valid boxed header");
                     let value = deref!();
                     if value.classify() != TermKind::Number
                         || is_float_term(value)
-                        || !super::raw::boxed_words_equal(value, pc, words)
+                        || !super::raw::boxed_words_equal(value, literal, words)
                     {
                         fail!();
                     }
@@ -344,30 +413,24 @@ pub(super) fn db_prog_match(
                 dmc::MATCH_CONS_A => {
                     let tail = pop!();
                     let head = top_esp!();
-                    *head = TermBuilder::new(build_proc!()).cons(*head, tail);
+                    *head = build_cons(build_proc!(), *head, tail);
                 }
                 dmc::MATCH_CONS_B => {
                     let head = pop!();
                     let tail = top_esp!();
-                    *tail = TermBuilder::new(build_proc!()).cons(head, *tail);
+                    *tail = build_cons(build_proc!(), head, *tail);
                 }
                 dmc::MATCH_MK_TUPLE => {
                     let n = operand!() as usize;
-                    let base_esp = esp.wrapping_sub(n);
-                    super::raw::reverse_terms(base_esp, n);
-                    let tuple =
-                        TermBuilder::new(build_proc!()).tuple(super::raw::terms(base_esp, n));
-                    esp = base_esp;
+                    let tuple = build_tuple(build_proc!(), esp, n);
+                    esp = esp.wrapping_sub(n);
                     push_esp!(tuple);
                 }
                 dmc::MATCH_MK_FLATMAP => {
                     let n = operand!() as usize;
-                    let keys_term = pop!();
-                    let base_esp = esp.wrapping_sub(n);
-                    super::raw::reverse_terms(base_esp, n);
-                    let map = TermBuilder::new(build_proc!())
-                        .flatmap_with_key_tuple_usort(keys_term, super::raw::terms(base_esp, n));
-                    esp = base_esp;
+                    let keys = pop!();
+                    let map = build_flatmap(build_proc!(), keys, esp, n);
+                    esp = esp.wrapping_sub(n);
                     push_esp!(map);
                 }
                 dmc::MATCH_MK_HASHMAP => {
@@ -398,8 +461,8 @@ pub(super) fn db_prog_match(
                 dmc::MATCH_CALL2 => {
                     let bif = super::raw::guard_entry(operand!());
                     let mut bif_args = [
-                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
-                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
+                        super::raw::stack_term_at(esp.wrapping_sub(1)),
+                        super::raw::stack_term_at(esp.wrapping_sub(2)),
                         Term::NON_VALUE,
                     ];
                     let value = bif_result!(super::raw::call_bif(
@@ -413,9 +476,9 @@ pub(super) fn db_prog_match(
                 dmc::MATCH_CALL3 => {
                     let bif = super::raw::guard_entry(operand!());
                     let mut bif_args = [
-                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
-                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
-                        super::raw::bif_arg_at(esp.wrapping_sub(3)),
+                        super::raw::stack_term_at(esp.wrapping_sub(1)),
+                        super::raw::stack_term_at(esp.wrapping_sub(2)),
+                        super::raw::stack_term_at(esp.wrapping_sub(3)),
                     ];
                     let value = bif_result!(super::raw::call_bif(
                         bif,
@@ -458,6 +521,7 @@ pub(super) fn db_prog_match(
                     }
                 }
                 dmc::MATCH_PUSH_ARRAY_AS_LIST | dmc::MATCH_PUSH_ARRAY_AS_LIST_U => {
+                    std::hint::cold_path();
                     push_esp!(array_to_list(array, build_proc!()));
                 }
                 dmc::MATCH_TRUE => {
@@ -534,30 +598,36 @@ pub(super) fn db_prog_match(
                 dmc::MATCH_RETURN => ret = pop!(),
                 // `print_process_info` of `c_p` into a binary.
                 dmc::MATCH_PROCESS_DUMP => {
+                    std::hint::cold_path();
                     let dump = c_p.as_mut().map(crate::natives::proc::process_dump);
                     let Some(dump) = dump else { fail!() };
                     push_esp!(TermBuilder::new(build_proc!()).binary(&dump));
                 }
                 // Debugging, not for production: `erts_printf("%T\n", esp[-1])`.
                 dmc::MATCH_DISPLAY => {
+                    std::hint::cold_path();
                     crate::erl_printf::erts_printf_term_line(*top_esp!());
                     *top_esp!() = true_term;
                 }
                 dmc::MATCH_SET_RETURN_TRACE => {
+                    std::hint::cold_path();
                     *return_flags |= MATCH_SET_RETURN_TRACE;
                     push_esp!(true_term);
                 }
                 dmc::MATCH_SET_EXCEPTION_TRACE => {
+                    std::hint::cold_path();
                     *return_flags |= MATCH_SET_EXCEPTION_TRACE;
                     push_esp!(true_term);
                 }
-                dmc::MATCH_IS_SEQ_TRACE => match c_p.as_ref() {
-                    Some(c_p) => push_esp!(bool_term(crate::seq_trace::has_token(c_p.process()))),
-                    None => fail!(),
-                },
+                dmc::MATCH_IS_SEQ_TRACE => {
+                    std::hint::cold_path();
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
+                    push_esp!(bool_term(crate::seq_trace::has_token(c_p.process())));
+                }
                 // `matchSetSeqToken`: `erts_seq_trace(c_p, esp[-1], esp[-2], 0)`;
                 // `matchSetSeqTokenFake`: `seq_trace_fake(c_p, esp[-1])`.
                 dmc::MATCH_SET_SEQ_TOKEN | dmc::MATCH_SET_SEQ_TOKEN_FAKE => {
+                    std::hint::cold_path();
                     let item = super::raw::term_at(esp.wrapping_sub(1));
                     let value = super::raw::term_at(esp.wrapping_sub(2));
                     let Some(c_p) = c_p.as_mut() else { fail!() };
@@ -577,16 +647,19 @@ pub(super) fn db_prog_match(
                         if t.is_non_value() { fail_term } else { t },
                     );
                 }
-                dmc::MATCH_GET_SEQ_TOKEN => match c_p
-                    .as_ref()
-                    .map(|c_p| crate::seq_trace::token_of(c_p.process()))
-                {
-                    Some(token) if token == Term::NIL => push_esp!(Term::NIL),
-                    Some(token) => push_esp!(copy_term(token, build_proc!())),
-                    None => fail!(),
-                },
+                dmc::MATCH_GET_SEQ_TOKEN => {
+                    std::hint::cold_path();
+                    let Some(c_p) = c_p.as_ref() else { fail!() };
+                    let token = crate::seq_trace::token_of(c_p.process());
+                    push_esp!(if token == Term::NIL {
+                        token
+                    } else {
+                        copy_term(token, build_proc!())
+                    });
+                }
                 // `matchEnableTrace`/`matchDisableTrace`: `esp[-1]` is the flag.
                 dmc::MATCH_ENABLE_TRACE | dmc::MATCH_DISABLE_TRACE => {
+                    std::hint::cold_path();
                     let Some(c_p) = c_p.as_ref() else { fail!() };
                     let ok = crate::trace::match_enable_disable_trace(
                         c_p.proc_ptr(),
@@ -600,6 +673,7 @@ pub(super) fn db_prog_match(
                 // `matchEnableTrace2`/`matchDisableTrace2`: `esp[-1]` is the target and
                 // `esp[-2]` the flag.
                 dmc::MATCH_ENABLE_TRACE2 | dmc::MATCH_DISABLE_TRACE2 => {
+                    std::hint::cold_path();
                     let target = super::raw::term_at(esp.wrapping_sub(1));
                     let flag = super::raw::term_at(esp.wrapping_sub(2));
                     let Some(c_p) = c_p.as_ref() else { fail!() };
@@ -616,40 +690,19 @@ pub(super) fn db_prog_match(
                         if ok { true_term } else { fail_term },
                     );
                 }
-                // `matchCaller`: `{M, F, A}` of the return address at `c_p->stop[0]`.
                 dmc::MATCH_CALLER => {
+                    std::hint::cold_path();
                     let Some(c_p) = c_p.as_ref() else { fail!() };
-                    match crate::trace::match_caller(c_p.process()) {
-                        None => push_esp!(Term::atom(arinsal_term::atoms::UNDEFINED)),
-                        Some(caller) => push_esp!(TermBuilder::new(build_proc!()).tuple3(
-                            caller.module,
-                            caller.function,
-                            caller.arity
-                        )),
-                    }
+                    push_esp!(build_caller(build_proc!(), c_p.process()));
                 }
-                // `matchCallerLine`: `{M, F, A, {File, Line} | undefined}`.
                 dmc::MATCH_CALLER_LINE => {
+                    std::hint::cold_path();
                     let Some(c_p) = c_p.as_ref() else { fail!() };
-                    match crate::trace::match_caller(c_p.process()) {
-                        None => push_esp!(Term::atom(arinsal_term::atoms::UNDEFINED)),
-                        Some(caller) => {
-                            let mut builder = TermBuilder::new(build_proc!());
-                            let location = match caller.location {
-                                None => Term::atom(arinsal_term::atoms::UNDEFINED),
-                                Some((file, line)) => builder.tuple2(file, line),
-                            };
-                            push_esp!(builder.tuple4(
-                                caller.module,
-                                caller.function,
-                                caller.arity,
-                                location
-                            ))
-                        }
-                    }
+                    push_esp!(build_caller_line(build_proc!(), c_p.process()));
                 }
                 // `matchCurrentStacktrace`: `erts_save_stacktrace` of `c_p` to `esp[-1]` frames.
                 dmc::MATCH_CURRENT_STACKTRACE => {
+                    std::hint::cold_path();
                     let depth = pop!()
                         .as_small()
                         .and_then(|depth| usize::try_from(depth).ok());
@@ -664,6 +717,7 @@ pub(super) fn db_prog_match(
                     ));
                 }
                 dmc::MATCH_SILENT => {
+                    std::hint::cold_path();
                     let value = pop!();
                     if in_flags & ERTS_PAM_IGNORE_TRACE_SILENT == 0 {
                         let Some(c_p) = c_p.as_ref() else { fail!() };
@@ -672,6 +726,7 @@ pub(super) fn db_prog_match(
                 }
                 // `matchTrace2`: `esp[-1]` disables and `esp[-2]` enables.
                 dmc::MATCH_TRACE2 | dmc::MATCH_TRACE3 => {
+                    std::hint::cold_path();
                     let flags = (
                         super::raw::term_at(esp.wrapping_sub(1)),
                         super::raw::term_at(esp.wrapping_sub(2)),
@@ -706,8 +761,9 @@ pub(super) fn db_prog_match(
                     }
                 }
                 dmc::MATCH_HALT => break 'exec true,
-                _ => fail!(),
+                _ => unreachable!("opcode {op} in a match program"),
             }
+            pc = pc.wrapping_add(1);
         };
         if success {
             break ret;

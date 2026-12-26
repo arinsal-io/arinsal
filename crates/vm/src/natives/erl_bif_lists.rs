@@ -13,8 +13,8 @@ use arinsal_term::raw::cons_run::{
 use arinsal_term::raw::cons_walk::{Walked, walk_cells};
 use arinsal_term::raw::{Cons, SubtractUnion, Tuple, TuplePosition};
 use arinsal_term::{
-    ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch,
-    loose_eq,
+    ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, TermKind, atoms, exact_eq,
+    exact_eq_after_word_mismatch, loose_eq,
 };
 use arinsal_term::{HeapAlloc, ProcessHeapHandle};
 use std::cell::Cell;
@@ -1171,6 +1171,10 @@ fn keyfind_compound(list: Term, position: TuplePosition, key: Term) -> Walked<Te
             Some(float) => float == float_key,
             None => loose_eq(key, element),
         });
+    }
+    if matches!(key.classify(), TermKind::Bitstring | TermKind::Ref) {
+        // Such a key is equal to nothing else under `==` than under `=:=`.
+        return keyfind_walk(list, position, |element| exact_eq(key, element));
     }
     keyfind_walk(list, position, |element| loose_eq(key, element))
 }

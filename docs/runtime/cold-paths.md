@@ -23,6 +23,30 @@ Ryzen 7 9700X (Zen 5), per transaction of a TCP proxy (64 connections, 100 bytes
 
 A build whose blocks were ordered by a tool from a recorded profile of the same programs needed 10 to 16 % fewer cycles. That is the upper bound for this kind of change in a plain release build.
 
+## The loop of the match interpreter
+
+A match specification of `ets:select/2` or of a trace pattern is compiled to a small program. One function runs it for each row of the table or each traced call, `db_prog_match`, a loop over 65 kinds of instructions. OTP has the same function and the same programs. Nearly every instruction uses three pointers: to the program, to the term that is matched and to the stack of the terms being built. The loop is fast when they stay in registers.
+
+A compiler cannot know that a third of the instructions occur only in programs for trace patterns. Those call into tracing, and their calls took registers away from the loop: depending on the build, one of the three pointers was saved and loaded again around every guard. Three things are arranged differently from OTP:
+
+- The 18 branches of instructions that only a trace pattern can contain (`caller`, `return_trace`, `set_seq_token`, `silent` and so on) are marked with `cold_path()`. The reason is in their meaning, as for all marks.
+- The pointer to the program moves on once, at the end of an instruction. OTP moves it with every word it reads. That made the compiler carry two copies of it.
+- The number of the instruction is not compared with the last known one. OTP stops the runtime with an error when it finds an unknown instruction. A program comes only from the compiler for match specifications inside the runtime, never from a user or a file. Debug builds check the number.
+
+Results, errors, the order of rows, reductions, the words built on the heap and all trace events are the same.
+
+User-space instructions per call on x86-64, a `set` table of 100 rows, release builds with profile-guided optimization:
+
+| | before | now |
+|---|---:|---:|
+| `ets:match_object/2`, one element bound | 26,786 | 25,139 |
+| `ets:select/2`, one guard | 42,584 | 39,955 |
+| `ets:tab2list/1` | 50,535 | 49,165 |
+
+Speed was not measured on arm64.
+
+Tests: `crates/vm/tests/ets/ets_random_specs.rs` compares 3,000 random match specifications with OTP, for tables of all types, lists of rows and the arguments of traced calls.
+
 ## The packaged build
 
 The packaged program is built with a recorded profile (`tools/release/build_pgo.sh`), and the compiler already uses it to place blocks and functions. Per transaction of the same proxy, one scheduler, user mode, medians:

@@ -236,7 +236,9 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_beamasm",
  "arinsal_erts_process",
+ "arinsal_etf",
  "arinsal_term",
+ "arinsal_test_child",
  "arinsal_vm",
  "libc",
 ]

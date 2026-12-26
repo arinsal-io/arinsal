@@ -1169,7 +1169,7 @@ pub unsafe fn erts_bin_realloc_fnf(
 /// # Safety
 /// The caller must satisfy the requirements of [`erts_bin_realloc_fnf`].
 // Port of erts/emulator/beam/erl_binary.h:350 (erts_bin_realloc), OTP-29.1.1.
-#[inline]
+#[inline(never)]
 pub unsafe fn erts_bin_realloc(bp: NonNull<u64>, size: usize) -> NonNull<u64> {
     // SAFETY: the caller guarantees the Binary is live and uniquely owned.
     match unsafe { erts_bin_realloc_fnf(bp, size) } {

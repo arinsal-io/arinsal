@@ -80,8 +80,8 @@ pub(crate) use flatmap::flatmap_view;
 pub use flatmap::{MapRef, usort_flatmap_in_place, validate_and_sort_flatmap};
 mod boxed;
 pub(crate) use boxed::{
-    bignum_from_header, boxed_word, boxed_words_at, eq_recv_mark_id, hash_array_term,
-    hash_boxed_array, heap_children,
+    bignum_from_header, boxed_word, boxed_words_at, cons_word, cons_words, eq_recv_mark_id,
+    hash_array_term, hash_boxed_array, heap_children, object_address, word_at,
 };
 pub use boxed::{
     bignum_to_i128, boxed_header, boxed_object_word_count, boxed_object_words_equal,
@@ -109,11 +109,13 @@ pub use external::{InlineExternalPid, external_dist_entry, pid_node_name};
 pub(crate) use external::{
     compare_external_pid_keys, compare_monitor_ref_keys, external_pid_number,
     external_ref_from_header, external_ref_identity, external_ref_number, external_thing_data,
-    external_thing_identity, external_thing_node, internal_ref_number, node_entry,
+    external_thing_node, internal_ref_number, node_entry,
 };
 mod eq_hash;
-pub use eq_hash::eq;
-pub(crate) use eq_hash::{eq_array_words, eq_map_arrays, ihash_mix_end};
+pub(crate) use eq_hash::{
+    PairEnds, WordPairs, eq_array_words, flatmap_pairs, hashmap_pairs, ihash_mix_end,
+};
+pub use eq_hash::{eq, erts_cmp_compound};
 mod word_stack;
 pub use word_stack::{DEF_WSTACK_SIZE, SavedWordStack, WStackDefault, WordStack};
 pub(crate) mod bignum;

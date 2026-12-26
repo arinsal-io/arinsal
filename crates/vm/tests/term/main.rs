@@ -17,6 +17,7 @@ mod heap_factory;
 mod interrupt;
 mod literal_copy;
 mod magic_bin_safe_api;
+mod magic_ref_identity;
 mod pid_order_local_external;
 mod ptab_random;
 mod record_canonical;

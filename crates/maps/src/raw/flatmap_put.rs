@@ -3,13 +3,32 @@
 //! Port of erts/emulator/beam/erl_map.c (`erts_maps_put`, `erts_maps_update`), OTP-29.1.1.
 
 use super::hashmap_insert::hashmap_insert;
-use super::{boxed, flatmap_keys_tuple, flatmap_on_heap, map_size, read_word};
+use super::{boxed, flatmap_keys_tuple, flatmap_on_heap, map_size, read_word, terms_at};
 use crate::{
     FLATMAP_HEADER_WORDS, LIMIT, MAP_HEADER_FLATMAP, MapError, MapResult, POS_BIG_SUBTAG,
     is_atom_bits, merge,
 };
 use arinsal_term::raw::term_from_bits;
-use arinsal_term::{HeapAlloc, Term, exact_eq};
+use arinsal_term::{HeapAlloc, Term, key_position};
+
+/// The search of `erts_maps_put` and `erts_maps_update` for a key that is not one word, among the
+/// `n` keys of a small map. Returns its place, or `n`, and has copied the values before it to
+/// `hp`. Out of line, so that the search for an immediate key keeps the registers.
+#[inline(never)]
+fn copy_values_before_key(
+    ks: *const u64,
+    vs: *const u64,
+    hp: *mut u64,
+    n: usize,
+    key: Term,
+) -> usize {
+    let found = key_position(terms_at(ks, n), key).unwrap_or(n);
+    for i in 0..found {
+        // SAFETY: i < n in both the existing and the reserved value arrays.
+        unsafe { hp.wrapping_add(i).write(read_word(vs, i)) };
+    }
+    found
+}
 
 /// The flatmap branch of `erts_maps_put`.
 // Port of erts/emulator/beam/erl_map.c:2111-2222 (erts_maps_put), OTP-29.1.1.
@@ -69,14 +88,7 @@ pub(crate) fn flatmap_put<H: HeapAlloc + ?Sized>(
             i += 1;
         }
     } else {
-        while i < n {
-            if exact_eq(term_from_bits(read_word(ks, i)), key) {
-                break;
-            }
-            // SAFETY: i < n in both the existing and reserved value arrays.
-            unsafe { hp.wrapping_add(i).write(read_word(vs, i)) };
-            i += 1;
-        }
+        i = copy_values_before_key(ks, vs, hp, n, key);
     }
     if i < n {
         if read_word(vs, i) == value.tagged_word() {
@@ -288,13 +300,9 @@ pub fn update_with_freshness<H: HeapAlloc + ?Sized>(
             i += 1;
         }
     } else {
-        while i < n && !exact_eq(term_from_bits(read_word(ks, i)), key) {
-            // SAFETY: i < n in both the source and reserved value arrays.
-            unsafe { hp.write(read_word(vs, 0)) };
-            hp = hp.wrapping_add(1);
-            vs = vs.wrapping_add(1);
-            i += 1;
-        }
+        i = copy_values_before_key(ks, vs, hp, n, key);
+        hp = hp.wrapping_add(i);
+        vs = vs.wrapping_add(i);
     }
     if i == n {
         heap.hrelease(start.wrapping_add(need), start);

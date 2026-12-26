@@ -119,6 +119,24 @@ pub(crate) fn erl_once(module: &str, source: &str, expr: &str) -> Option<arinsal
     result
 }
 
+/// The reference result of `expr` from a one-shot erl and the object code of `module`, or `None`
+/// when OTP is not installed. A fixture that does not compile, or that fails in erl, panics: a
+/// reference that cannot be computed is a broken test, not a skipped one.
+#[allow(dead_code)]
+pub(crate) fn erl_reference(
+    module: &str,
+    source: &str,
+    expr: &str,
+) -> Option<(arinsal_etf::OwnedTerm, Vec<u8>)> {
+    Command::new("erl")
+        .args(["-noshell", "-noinput", "-eval", "halt()."])
+        .output_polled()
+        .ok()?;
+    let beam = erl_beam(module, source).unwrap_or_else(|| panic!("erlc failed on {module}.erl"));
+    let expected = erl_once(module, source, expr).unwrap_or_else(|| panic!("erl failed on {expr}"));
+    Some((expected, beam))
+}
+
 /// The arinsal result of `expr` in a one-shot CLI with the `beam` of `module` on the code path.
 /// The CLI is the `arinsal` binary next to the test executable, as `port_exec_helper` finds it.
 /// Panics when that binary is missing: build it with `cargo build -p arinsal_erl_main`.

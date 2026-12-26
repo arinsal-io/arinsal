@@ -17,5 +17,8 @@ arinsal_term.workspace = true
 [dev-dependencies]
 # A running node, for its lookup fragment.
 arinsal_beamasm = { path = "../beamasm" }
+arinsal_etf.workspace = true
+arinsal_term = { workspace = true, features = ["test-support"] }
+arinsal_test_child.workspace = true
 arinsal_vm = { path = "../vm" }
 libc = "0.2"

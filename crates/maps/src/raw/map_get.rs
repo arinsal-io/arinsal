@@ -2,9 +2,9 @@
 //!
 //! Port of erts/emulator/beam/erl_map.c (`erts_maps_get`, `erts_hashmap_get`), OTP-29.1.1.
 
-use super::read_word;
+use super::{read_word, terms_at};
 use arinsal_term::raw::term_from_bits;
-use arinsal_term::{Header, Term, exact_eq, internal_hash};
+use arinsal_term::{Header, Term, exact_eq, internal_hash, key_position};
 use std::hint::select_unpredictable;
 use std::ptr::NonNull;
 
@@ -74,7 +74,7 @@ pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<NonNull<Term>> {
     }
 }
 
-/// The search for a key that is compared with `EQ`. Out of line, so that the search for an
+/// The search for a key that is not one word. Out of line, so that the search for an
 /// immediate key, which calls nothing, saves no registers.
 #[inline(never)]
 fn flatmap_get_boxed_ptr(
@@ -83,8 +83,7 @@ fn flatmap_get_boxed_ptr(
     n: usize,
     key: Term,
 ) -> Option<NonNull<Term>> {
-    (0..n)
-        .find(|&index| exact_eq(term_from_bits(read_word(keys, index)), key))
+    key_position(terms_at(keys, n), key)
         .and_then(|index| NonNull::new(values.wrapping_add(index).cast_mut()))
 }
 
