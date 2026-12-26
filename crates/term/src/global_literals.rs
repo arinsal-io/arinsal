@@ -143,8 +143,7 @@ impl HeapAlloc for GlobalLiteralBuild {
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         let mut head = chunk::off_heap(self.chunk);
-        let mut overhead = 0;
-        crate::heap::link_magic_thing(&mut head, &mut overhead, thing, owner);
+        crate::heap::link_magic_thing(&mut head, thing, owner);
         chunk::set_off_heap(self.chunk, head);
     }
 

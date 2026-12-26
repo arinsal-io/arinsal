@@ -858,23 +858,11 @@ pub(super) fn db_match_keeps_key(keypos: usize, r#match: Term, body: Term) -> bo
 }
 
 impl MatchProgram {
-    /// Run the program on the contiguous tuple of an uncompressed table object.
-    // Port of erts/emulator/beam/erl_db_util.c:6196 (db_match_dbterm_uncompressed), OTP-29.1.1.
+    /// The program, ready to run on the rows of a table for `c_p`. No other program runs on this
+    /// thread until the last of them.
     #[inline(always)]
-    pub(in crate::db) fn db_match_dbterm_uncompressed(
-        &self,
-        c_p: ProcPtr,
-        object: Term,
-        flags: u32,
-    ) -> Term {
-        self.db_prog_match(
-            Some(c_p),
-            c_p,
-            object,
-            &[],
-            flags | pam::ERTS_PAM_CONTIGUOUS_TUPLE,
-            &mut 0,
-        )
+    pub(in crate::db) fn scan(&self, c_p: ProcPtr) -> TableScan<'_> {
+        TableScan(c_p, pam::ProgramRun::new(Some(c_p), self))
     }
 
     /// Consume the result before resetting the match pseudo-process heap.
@@ -906,7 +894,7 @@ impl MatchProgram {
         in_flags: u32,
         return_flags: &mut u32,
     ) -> Term {
-        pam::db_prog_match(c_p, self_, self, object, args, in_flags, return_flags)
+        pam::ProgramRun::new(c_p, self).db_prog_match(self_, object, args, in_flags, return_flags)
     }
 }
 
@@ -1026,4 +1014,18 @@ fn is_float_term(term: Term) -> bool {
 /// The IEEE bits of a float term, as `matchEqFloat` compares them.
 fn float_bits(term: Term) -> Result<u64, EtsError> {
     float(term).map(f64::to_bits).ok_or(EtsError::BadArg)
+}
+
+/// A match program that runs on the rows of a table.
+pub(in crate::db) struct TableScan<'a>(ProcPtr, pam::ProgramRun<'a>);
+
+impl TableScan<'_> {
+    /// Run the program on the contiguous tuple of an uncompressed table object.
+    // Port of erts/emulator/beam/erl_db_util.c:6196 (db_match_dbterm_uncompressed), OTP-29.1.1.
+    #[inline(always)]
+    pub(in crate::db) fn db_match_dbterm_uncompressed(&mut self, object: Term, flags: u32) -> Term {
+        let flags = flags | pam::ERTS_PAM_CONTIGUOUS_TUPLE;
+        self.1.cleanup();
+        self.1.db_prog_match(self.0, object, &[], flags, &mut 0)
+    }
 }

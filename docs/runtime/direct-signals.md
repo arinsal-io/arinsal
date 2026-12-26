@@ -19,7 +19,8 @@ A `gen_server:call/2` sends a monitor, a request, a reply to an alias and often 
 
 ## Observable differences
 
-- Reductions. A receiver is not charged for a look at an empty queue, or for handling a signal it did not have to handle. OTP charges 4 reductions for every look: one when a `receive` finds nothing and waits, and one when a message wakes it. The count is lower than in OTP by 4 for each of these looks that fetches nothing, by the cost of each signal its sender applied, and by 1 for each flush signal that was not needed. It is never higher.
+- Reductions. A receiver is not charged for a look at an empty queue, or for handling a signal it did not have to handle. OTP charges 4 reductions for every look: one when a `receive` finds nothing and waits, and one when a message wakes it. The count is lower than in OTP by 4 for each of these looks that fetches nothing, by the cost of each signal its sender applied, and by 1 for each flush signal that was not needed. No single operation is charged more than in OTP.
+- Where time slices end. A process that was charged less so far has more of its slice left, so the slice ends at a later step of the program. This can also change what a garbage collection costs: both runtimes charge a collection at most the reductions left in the slice. A collection at the end of a slice that OTP cuts to 100 reductions is cut to 104 here if the process skipped one look before. The reductions between two points of a program can therefore be higher than in OTP. With the same number of reductions used before, they are equal.
 - `Memory` of a process in a crash dump. OTP adds the size of a queue entry for every signal that waits to be handled. A monitor or link that was applied at once no longer waits, so the value is lower by that entry, 88 bytes each.
 - A process may stay asleep where OTP wakes it for a monitor or a link. This shows only in scheduler statistics.
 

@@ -29,7 +29,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Short ETS rows](runtime/ets-flat-copy.md): a row whose values fit in words is copied as one block
 - [The hash and the comparison of a table key](runtime/table-key-hash.md): the hash values of OTP, computed in registers
 - [Finding a key in a map](runtime/map-lookup.md): the maps of OTP, searched so that the processor has less to guess
-- [Term comparison](runtime/term-comparison.md): `=:=` and the term order decided without a stack frame where no work stack is needed; precomputed key words for the linear search of a small map
+- [Term comparison](runtime/term-comparison.md): `=:=` and the term order decided without a stack frame where no work stack is needed; the linear search of a small map by a loop for each shape of key
 - [Merging large maps word by word](runtime/map-merge.md): the merge of OTP, with loads that do not wait for the stores before them
 - [The empty map literal](runtime/empty-map-literal.md): one empty map per node, shared by everybody
 
@@ -77,7 +77,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Thread-specific pointers](runtime/thread-local-words.md): one load instead of a library call
 - [Freed blocks kept for the next allocation](runtime/block-cache.md): up to 16 KB of small blocks by exact size, free in all statistics
 - [Memory a node does not use](runtime/resident-memory.md): tables at full size whose pages take memory when they are used
-- [Rare branches out of the way](runtime/cold-paths.md): the same code, laid out for the instruction cache; the loop of the match interpreter; how the packaged build uses a profile
+- [Rare branches out of the way](runtime/cold-paths.md): the same code, laid out for the instruction cache; the loop of the match interpreter and match specifications that fail in OTP; how the packaged build uses a profile
 
 ## Contributing
 

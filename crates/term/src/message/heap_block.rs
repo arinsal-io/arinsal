@@ -168,7 +168,9 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         self.used = end;
         Some(pointer)
     }
-    fn add_bin_vheap(&mut self, _words: u64) {}
+    fn add_bin_vheap(&mut self, words: u64) {
+        self.owners.0.0.overhead = self.owners.0.0.overhead.saturating_add(words);
+    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -191,12 +193,7 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         link_node_thing(&mut self.owners.0.0.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(
-            &mut self.owners.0.0.first,
-            &mut self.owners.0.0.overhead,
-            thing,
-            owner,
-        );
+        link_magic_thing(&mut self.owners.0.0.first, thing, owner);
     }
     fn supports_magic(&self) -> bool {
         true

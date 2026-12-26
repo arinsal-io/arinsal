@@ -77,7 +77,7 @@ pub trait HeapAlloc {
     ) {
         unreachable!("a BinRef requires an off-heap list");
     }
-    /// Account for one retained Binary reference on the young virtual heap.
+    /// `OH_OVERHEAD(ohp, words)`: charge `words` of off-heap data to this heap's off-heap list.
     fn add_bin_vheap(&mut self, words: u64) {
         let _ = words;
     }
@@ -110,8 +110,9 @@ pub trait HeapAlloc {
     // Port of erts/emulator/beam/external.c (erts_ref_node_entry with `ohp->first`), OTP-29.1.1.
     fn link_node(&mut self, thing: *mut u64, node: Node);
     /// Link a magic reference thing into this heap's off-heap list. The thing's pointer
-    /// word names `owner`, and the list entry takes over the counted reference.
-    // Port of erts/emulator/beam/erl_bif_unique.h (erts_mk_magic_ref), OTP-29.1.1.
+    /// word names `owner`, and the list entry takes over the counted reference. Only the maker
+    /// of the first reference charges the binary, with [`HeapAlloc::add_bin_vheap`].
+    // Port of erts/emulator/beam/erl_term.h (write_magic_ref_thing), OTP-29.1.1.
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         let header = OffHeapHeader::from_ptr(thing);
         header.set_opaque(crate::MagicBin::into_raw(owner) as u64);
@@ -617,8 +618,11 @@ impl HeapAlloc for ProcessHeap {
         link_node_thing(&mut self.abi.off_heap.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
+        link_magic_thing(&mut self.abi.off_heap.first, thing, owner);
+    }
+    fn add_bin_vheap(&mut self, words: u64) {
         let off = &mut self.abi.off_heap;
-        link_magic_thing(&mut off.first, &mut off.overhead, thing, owner);
+        off.overhead = off.overhead.saturating_add(words);
     }
     fn supports_magic(&self) -> bool {
         true

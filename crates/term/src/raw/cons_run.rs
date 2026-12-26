@@ -779,8 +779,9 @@ pub fn count_cells(areas: impl BlockAreas, list: Term, limit: usize) -> (usize, 
 /// `start` up to `end`. Returns the end of the written cells, the first term not consumed and
 /// the new list.
 ///
-/// Contract: `[start, end)` is an even number of writable words the running process allocated
-/// and has not published.
+/// Contract: the running process allocated `[start, end)` and has not published it. A cell is
+/// written while its start is below `end`: when the number of words is odd, the word at `end`
+/// is writable as well.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_onheap, the loop), OTP-29.1.1.
 #[inline(always)]
 pub fn reverse_singly(
@@ -828,7 +829,8 @@ pub fn reverse_ahead(areas: impl BlockAreas, list: Term, cells: usize) -> bool {
 /// Continue [`reverse_singly`], which wrote the cell below `top`, at the cons `list` up to
 /// `end`; the results are the same.
 ///
-/// Contract: that of [`reverse_singly`], and the areas do not reach into `[top, end)`.
+/// Contract: that of [`reverse_singly`], and the areas do not reach into `[top, end)` nor to the
+/// word at an odd `end`.
 #[inline(always)]
 pub fn reverse_rest(
     areas: impl BlockAreas,
@@ -839,11 +841,12 @@ pub fn reverse_rest(
     let run = Run {
         list: list.0,
         out: top.cast(),
-        room: (end as usize - top as usize) / 16,
+        // Rounded up: a cell that starts one word below `end` counts.
+        room: (end as usize - top as usize + 8) / 16,
         ticks: usize::MAX,
     };
-    // SAFETY: the run continues at the live cons `list` and writes `room` cells below `end`,
-    // disjoint from the source.
+    // SAFETY: the run continues at the live cons `list` and writes the `room` cells that start
+    // below `end`, disjoint from the source.
     let run = unsafe { rest::<REVERSE>(areas, run) };
     let top = run.out.cast::<u64>();
     (top, Term(run.list), Term(top as u64 - 15))

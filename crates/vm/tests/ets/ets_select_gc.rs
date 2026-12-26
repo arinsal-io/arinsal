@@ -160,3 +160,116 @@ fn check(function: &str) {
         .unwrap_or_else(|error| panic!("{function}: {error}"));
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// Maps with equal keys shrink where they were built. What is left behind them must be passed over
+/// by a collection, and no key may stay twice. erl 29.1.1 fails in both, so the maps are compared
+/// with ones built without ETS. All values of a map are equal, as which key wins is not defined.
+const EQUAL_KEYS: &str = r#"
+-module(ets_select_equal_keys).
+-export([run/0]).
+
+run() ->
+    lists:all(fun(Case) -> Case end,
+              [same(Type, Keys, How) || Type <- [set, ordered_set], Keys <- [1, 2, 3, 4, 5],
+                                        How <- [minor, major, message]]).
+
+%% Of the five keys of each map the first Keys are the same.
+same(Type, Keys, How) ->
+    {_, Ref} = spawn_monitor(fun() ->
+        T = ets:new(t, [Type]),
+        true = ets:insert(T, [{I, key(1, Keys, I), key(2, Keys, I), key(3, Keys, I), key(4, Keys, I), {I}}
+                              || I <- lists:seq(1, 1500)]),
+        Spec = [{{'$1', '$2', '$3', '$4', '$5', '$6'}, [],
+                 [#{k1 => {{'$6', '$1'}}, '$2' => {{'$6', '$1'}}, '$3' => {{'$6', '$1'}},
+                    '$4' => {{'$6', '$1'}}, '$5' => {{'$6', '$1'}}}]}],
+        Got = collect(How, ets:select(T, Spec)),
+        Want = [maps:from_list([{Key, {{I}, I}} || Key <- [k1 | [key(N, Keys, I) || N <- [1, 2, 3, 4]]]])
+                || {I, _, _, _, _, _} <- ets:tab2list(T)],
+        exit({Got =:= Want, length(Got)})
+    end),
+    receive {'DOWN', Ref, process, _, {Same, Length}} -> Same andalso Length =:= 1500 end.
+
+key(N, Keys, _) when N < Keys -> k1;
+key(3, _, I) when I rem 5 =:= 0 -> k5;
+key(N, _, I) when I rem 2 =:= 0 -> list_to_atom("k" ++ integer_to_list(N + 1));
+key(N, _, I) -> {N, I}.
+
+collect(minor, L) -> erlang:garbage_collect(self(), [{type, minor}]), L;
+collect(major, L) -> erlang:garbage_collect(), L;
+collect(message, L) ->
+    self() ! L,
+    erlang:garbage_collect(),
+    receive M -> erlang:garbage_collect(), M end.
+"#;
+
+#[test]
+fn maps_with_equal_keys_survive_a_collection() {
+    let beam = RefErl::start()
+        .expect("OTP 29 reference compiler")
+        .compile_named("ets_select_equal_keys", EQUAL_KEYS, &[])
+        .unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let same = vm
+        .eval_scheduled("ets_select_equal_keys", "run", &[], 1)
+        .unwrap();
+    assert_eq!(same.term, arinsal_etf::OwnedTerm::Atom("true".into()));
+}
+
+/// A variable whose first use in the program lies behind a condition that skips it is copied by
+/// its next use. erl 29.1.1 returns a pointer into the table and ends with a segmentation fault,
+/// so the results are compared with ones computed without ETS.
+const CONDITIONAL_USES: &str = r#"
+-module(ets_select_conditional).
+-export([run/0]).
+
+run() ->
+    [{Type, N} || Type <- [set, ordered_set], {N, {Body, F}} <- lists:enumerate(bodies()),
+                  not same(Type, Body, F)].
+
+%% The last element of a tuple is evaluated first.
+bodies() ->
+    Later = {'>', '$1', 750},
+    IsList = {is_list, '$2'},
+    [{{{'$2', {'andalso', Later, IsList}}}, fun(K, V) -> {V, K > 750} end},
+     {{{'$2', {'orelse', Later, {'not', IsList}}}}, fun(K, V) -> {V, K > 750} end},
+     {{{'$2', {'andalso', Later, Later, IsList}}}, fun(K, V) -> {V, K > 750} end},
+     {{{'$2', {'andalso', {'orelse', Later, IsList}, true}}}, fun(_, V) -> {V, true} end},
+     {{{'$2', {'andalso', IsList, Later}}}, fun(K, V) -> {V, K > 750} end},
+     {{{'$2', '$2', {'andalso', atom, IsList}}}, fun(_, V) -> {V, V, 'EXIT'} end},
+     {['$2', '$$' | {'andalso', false, IsList}], fun(K, V) -> [V, [K, V] | false] end},
+     {{{'$2', {'orelse', true, {'==', {{'$2', '$2'}}, 1}}}}, fun(_, V) -> {V, true} end}].
+
+same(Type, Body, F) ->
+    {_, Ref} = spawn_monitor(fun() ->
+        T = ets:new(t, [Type]),
+        true = ets:insert(T, [{K, value(K)} || K <- lists:seq(1, 1500)]),
+        Rows = ets:select(T, [{{'$1', '$2'}, [], [{{'$1', Body}}]}]),
+        true = ets:delete(T),
+        Other = ets:new(t, [Type]),
+        true = ets:insert(Other, [{K, [other, K | {K, other}]} || K <- lists:seq(1, 1500)]),
+        erlang:garbage_collect(),
+        exit({same, lists:sort(Rows) =:= [{K, F(K, value(K))} || K <- lists:seq(1, 1500)]})
+    end),
+    receive {'DOWN', Ref, process, _, Reason} -> Reason =:= {same, true} end.
+
+value(K) -> [K, {K, [K]}, K + 1].
+"#;
+
+#[test]
+fn a_variable_behind_a_condition_is_copied_by_its_next_use() {
+    let beam = RefErl::start()
+        .expect("OTP 29 reference compiler")
+        .compile_named("ets_select_conditional", CONDITIONAL_USES, &[])
+        .unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let failed = vm
+        .eval_scheduled("ets_select_conditional", "run", &[], 1)
+        .unwrap();
+    assert!(
+        failed.term == arinsal_etf::OwnedTerm::Nil,
+        "{}",
+        failed.term
+    );
+}

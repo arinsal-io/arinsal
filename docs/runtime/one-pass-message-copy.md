@@ -31,4 +31,18 @@ Ryzen 7 9700X (Zen 5), "Before" and "After" differ only in this change. The runs
 
 The unfavourable case is a message whose last part needs the size, for example a list of 100 integers that ends in a binary. Its first pass is wasted, and a round trip takes 0 to 6 % longer.
 
-Tests: `copies*`, `random_terms`, `reductions`, `hibernated` and `traced` in `crates/vm/tests/process/process_hop_differential.rs` against OTP 29.1.1.
+## The sizes of a process with waiting messages
+
+`process_info(Pid, garbage_collection_info)` and the trace events of garbage collections report `mbuf_size`. With an on-heap message queue this includes the data of messages that still wait in blocks of their own, so the queue has to be walked. OTP walks it twice, to size the answer and to build it. The caller holds the lock of the process and takes no message in between, so the sum is the same both times. Arinsal walks the queue once. The answer is the same.
+
+Per call for another process, one scheduler, user mode:
+
+| Messages in the queue | Instructions: OTP 29.1.1 | Arinsal | Cycles: OTP 29.1.1 | Arinsal |
+|---:|---:|---:|---:|---:|
+| 0 | 5,924 | 2,134 | 1,217 | 369 |
+| 10 | 6,144 | 2,268 | 1,254 | 385 |
+| 10,000 | 405,002 | 261,476 | 120,347 | 61,217 |
+
+Tests: `crates/vm/tests/gc/gc_info_msgq_differential.rs`.
+
+Tests of the copy: `copies*`, `random_terms`, `reductions`, `hibernated` and `traced` in `crates/vm/tests/process/process_hop_differential.rs` against OTP 29.1.1.

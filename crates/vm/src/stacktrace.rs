@@ -30,8 +30,20 @@ pub(crate) fn make_arglist(p: &mut crate::CP<'_>, registers: *const u64, arity: 
     args
 }
 
+/// The return addresses on the stack of `p`, as long as `trace` has room for them.
+///
+/// This is a scan: each CP on the stack is taken for the start of a frame. That is so for a stack
+/// as the program left it, and asserted. While a match specification of a call trace runs, it is
+/// not so for the first words of the stack: `fixup_cp_before_trace` has replaced the return
+/// address of the trace frame on top, its data is scanned, and the `&mfa` in it is a CP. `erl`
+/// reports it as a frame of its own (a debug build of it stops at the assertion). `frames_from`
+/// is the address from which on each CP starts a frame.
 // Port of erts/emulator/beam/beam_common.c:782-837 (gather_stacktrace), OTP-29.1.1.
-fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
+fn gather_stacktrace(
+    p: &Process,
+    trace: crate::raw::stacktrace::StackTrace,
+    frames_from: *const u64,
+) {
     use crate::beam_jit_main::{
         beam_call_trace_return, beam_exception_trace, beam_return_to_trace, beam_return_trace,
     };
@@ -62,7 +74,10 @@ fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
     while ptr < stack_start && trace.depth() < max_depth {
         let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
         if arinsal_term::is_cp(word) {
-            let (return_address, frame) = crate::raw::beam_common_ffi::erts_inspect_frame(ptr);
+            if ptr >= frames_from {
+                crate::raw::beam_common_ffi::debug_assert_frame(ptr);
+            }
+            let (return_address, frame) = crate::raw::beam_common_ffi::frame_words(ptr);
             if return_address == return_trace || return_address == exception_trace {
                 ptr = frame.wrapping_add(BEAM_RETURN_TRACE_FRAME_SZ);
             } else if return_address == call_trace_return {
@@ -188,7 +203,7 @@ pub(super) fn save_stacktrace(
     let hp = p.heap_mut().halloc(package_words);
     let ftrace = crate::raw::stacktrace::package(hp, saved_trace.boxed(), args, error_info);
     p.heap_mut().abi.ftrace = ftrace;
-    gather_stacktrace(p.process(), saved_trace);
+    gather_stacktrace(p.process(), saved_trace, std::ptr::null());
 }
 
 /// The generic exit code of a class (`EXC_ERROR`, `EXC_EXIT`, `EXC_THROWN`), zero for none.
@@ -352,7 +367,6 @@ fn erts_build_stacktrace(
     mut factory: Option<&mut HeapFactory>,
     reserve: Option<&mut usize>,
     mut temporary_heap: Option<&mut HeapFactory>,
-    direct: Option<(&mut crate::CP<'_>, usize)>,
 ) -> Term {
     let mut trace = crate::raw::tmp::TmpBuf::<u64>::with_capacity(
         crate::raw::stacktrace::STACKTRACE_TRACE_OFFSET_WORDS + max_depth,
@@ -367,18 +381,11 @@ fn erts_build_stacktrace(
             trace.push(i);
         }
     }
-    gather_stacktrace(c_p.process(), trace);
+    gather_stacktrace(c_p.process(), trace, std::ptr::null());
     let depth = trace.depth();
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = 3;
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
-    if let Some((build_proc, extra)) = direct {
-        let mut hp = build_proc
-            .heap_mut()
-            .halloc_with_extra(heap_size - 3, extra);
-        return build_stacktrace_frames(&mut hp, frames);
-    }
-
     let mut reserve_size = reserve.as_deref().copied().unwrap_or(0) + heap_size;
     let mut result = Term::NIL;
     let args = Term::atom(arinsal_term::atoms::TRUE);
@@ -419,22 +426,31 @@ fn build_stacktrace_frames(hp: &mut Uninit<'_>, frames: &[FunctionInfo]) -> Term
 }
 
 /// Read the live stack from `c_p` and construct its frames on the match interpreter's heap.
-// Port of erts/emulator/beam/erl_db_util.c:2945 (matchCurrentStacktrace), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_db_util.c:2945 (matchCurrentStacktrace: erts_save_stacktrace,
+// then one HAllocX for all frames), OTP-29.1.1.
 pub(crate) fn match_current_stacktrace(
     c_p: &mut crate::CP<'_>,
     build_proc: &mut crate::CP<'_>,
     depth: usize,
     extra: usize,
 ) -> Term {
-    erts_build_stacktrace(
-        c_p,
-        depth,
-        false,
-        None,
-        None,
-        None,
-        Some((build_proc, extra)),
-    )
+    use crate::raw::stacktrace::{STACKTRACE_TRACE_OFFSET_WORDS, StackTrace};
+
+    let mut trace =
+        crate::raw::tmp::TmpBuf::<u64>::with_capacity(STACKTRACE_TRACE_OFFSET_WORDS + depth);
+    let trace = StackTrace::initialize_temporary(&mut trace, depth);
+    // Behind the largest trace frame that `fixup_cp_before_trace` can have changed.
+    let frames_from = (c_p.heap().abi.stop as *const u64)
+        .wrapping_add(arinsal_term::erts_cp_size() + crate::trace::BEAM_RETURN_TRACE_FRAME_SZ);
+    gather_stacktrace(c_p.process(), trace, frames_from);
+    let mut stk = crate::raw::tmp::TmpBuf::with_capacity(trace.depth());
+    let mut heap_size = 0;
+    let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
+    if frames.is_empty() {
+        return Term::NIL;
+    }
+    let mut hp = build_proc.heap_mut().halloc_with_extra(heap_size, extra);
+    build_stacktrace_frames(&mut hp, frames)
 }
 
 /// Build `erts_build_stacktrace` terms in the caller's temporary factory,
@@ -446,7 +462,7 @@ pub(super) fn build_tmp(c_p: &mut crate::CP<'_>, depth: usize) -> (HeapFactory, 
         0,
         arinsal_alloc::typed::ErtsAlcType::TMP,
     );
-    let trace = erts_build_stacktrace(c_p, depth, true, None, None, Some(&mut heap), None);
+    let trace = erts_build_stacktrace(c_p, depth, true, None, None, Some(&mut heap));
     (heap, trace)
 }
 
@@ -459,15 +475,7 @@ pub(super) fn build_for_process_info(
     include_i: bool,
     reserve: &mut usize,
 ) -> Term {
-    erts_build_stacktrace(
-        c_p,
-        depth,
-        include_i,
-        Some(factory),
-        Some(reserve),
-        None,
-        None,
-    )
+    erts_build_stacktrace(c_p, depth, include_i, Some(factory), Some(reserve), None)
 }
 
 /// Handler address of a stack word that is a catch tag of native code.

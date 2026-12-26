@@ -16,7 +16,7 @@ use arinsal_term::message::NodeFragment;
 use arinsal_term::raw::Tuple;
 use arinsal_term::raw::heap_frag::MbufList;
 use arinsal_term::stack::WStack;
-use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, global_atoms};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, flat_key_cmp, global_atoms};
 
 /// `DCOMP_TABLE`: ETS and dets.
 pub(super) const DCOMP_TABLE: u32 = 1;
@@ -389,6 +389,26 @@ fn map_pairs(term: Term) -> DmcResult<Vec<(Term, Term)>> {
     arinsal_maps::to_list(term).map_err(|_| DmcFail::Fail)
 }
 
+/// Whether a constant expression is the term it stands for. Only tuples are written in another way,
+/// as `{const, T}` and `{{...}}`. The caller has compiled `t`, which bounds its depth.
+fn is_its_own_value(mut t: Term) -> bool {
+    while let Some((head, tail)) = super::cons(t) {
+        if !is_its_own_value(head) {
+            return false;
+        }
+        t = tail;
+    }
+    match t.classify() {
+        TermKind::Tuple => false,
+        TermKind::Map => arinsal_maps::to_list(t).is_ok_and(|pairs| {
+            pairs
+                .iter()
+                .all(|&(key, value)| is_its_own_value(key) && is_its_own_value(value))
+        }),
+        _ => true,
+    }
+}
+
 impl Dmc<'_> {
     #[inline]
     fn emit0(&mut self, op: u64) {
@@ -534,16 +554,35 @@ impl Dmc<'_> {
     // Port of erts/emulator/beam/erl_db_util.c:4200 (do_emit_constant), OTP-29.1.1.
     fn emit_constant(&mut self, t: Term) -> DmcResult<()> {
         let value = super::raw::do_emit_constant(&mut self.save, t);
-        self.emit_term(MATCH_PUSH_C, value);
-        self.stack_used += 1;
-        self.bump_need();
+        self.push_constant(value);
         Ok(())
     }
 
-    /// Emit `elements` as the constant tuple `{{...}}` would produce.
-    fn emit_constant_tuple(&mut self, elements: Tuple<'_>) {
-        let tuple = super::raw::emit_constant_keys(&mut self.save, elements);
-        self.emit_term(MATCH_PUSH_C, tuple);
+    /// Emit the constant keys of a map expression. `matchMkFlatMap` brings the keys and values of
+    /// the new map into the order of a map in place, so the keys lie in the program only when they
+    /// are in that order: evaluation can change it, as in `#{b => V, {const, a} => W}`, or make
+    /// two keys equal. Else each run builds a key tuple of its own.
+    ///
+    /// OTP always emits the tuple of the program. Unless `matchPushC` copies it, as in the body of
+    /// `ets:select/2`, the first run changes it, and the next run finds other keys for its values.
+    fn emit_constant_keys(&mut self, elements: Tuple<'_>) {
+        let keys = super::raw::emit_constant_keys(&mut self.save, elements);
+        let sorted = Tuple::try_from(keys).unwrap();
+        let sorted = sorted.elements_slice();
+        if sorted.is_sorted_by(|a, b| flat_key_cmp(*a, *b) < 0) {
+            self.push_constant(keys);
+            return;
+        }
+        for &key in sorted.iter().rev() {
+            self.push_constant(key);
+        }
+        self.emit1(MATCH_MK_TUPLE, sorted.len() as u64);
+        self.stack_used -= sorted.len() as isize - 1;
+    }
+
+    /// `matchPushC` of a constant the program holds.
+    fn push_constant(&mut self, value: Term) {
+        self.emit_term(MATCH_PUSH_C, value);
         self.stack_used += 1;
         self.bump_need();
     }
@@ -660,7 +699,7 @@ impl Dmc<'_> {
                 self.rearrange_constants(textpos, &values)?;
             } else if constant_keys {
                 let keys = Tuple::try_from(t.flatmap_keys_tuple().unwrap()).unwrap();
-                self.emit_constant_tuple(keys);
+                self.emit_constant_keys(keys);
             }
             self.emit1(MATCH_MK_FLATMAP, nelems as u64);
             self.stack_used -= nelems as isize;
@@ -690,7 +729,19 @@ impl Dmc<'_> {
         self.stack_used -= preventive_bumps;
         if c {
             debug_assert_eq!(self.text.len(), textpos);
-            return Ok(true);
+            if pairs.iter().all(|&(key, _)| is_its_own_value(key)) {
+                return Ok(true);
+            }
+            // A key that evaluation changes, as in `#{{const, {a}} => V, ...}`, has another hash
+            // than its expression, so the map cannot be copied node by node. OTP does that
+            // (`my_copy_struct`), and `map_get/2` does not find such a key in the result.
+            for &(key, value) in pairs.iter().rev() {
+                self.emit_constant(key)?;
+                self.emit_constant(value)?;
+            }
+            self.emit1(MATCH_MK_HASHMAP, nelems as u64);
+            self.stack_used -= 2 * nelems as isize - 1;
+            return Ok(false);
         }
         if preventive_bumps != 0 {
             // Save the instructions of the non-constant, re-emit the constants before it.
@@ -833,9 +884,13 @@ impl Dmc<'_> {
             );
         }
         let mut lbl: Option<usize> = None;
+        let mut always_copied = Vec::new();
         for (i, &element) in p.iter().enumerate().skip(1) {
             if self.expr(element)? {
                 self.emit_constant(element)?;
+            }
+            if i == 1 {
+                always_copied = self.vars[..self.vars_used].to_vec();
             }
             let op = if i == a - 1 {
                 MATCH_JUMP
@@ -861,6 +916,11 @@ impl Dmc<'_> {
             self.text[index + 1] = (lbl_val - index - 2) as u64;
             lbl = (next != usize::MAX).then_some(next);
         }
+        // Only the first operand is always evaluated. A variable that `matchPushVResult` copies in
+        // a later one may still be a term of the table here, so its next use copies it as well.
+        // OTP takes it as copied: `{V, K > 5 andalso is_list(V)}`, whose last element comes first,
+        // then returns a pointer into the table for V.
+        self.vars[..self.vars_used].copy_from_slice(&always_copied);
         self.stack_used += 1;
         self.bump_need();
         Ok(false)
@@ -1136,7 +1196,7 @@ impl Dmc<'_> {
                     return Ok(false);
                 }
                 let depth = match a {
-                    1 => MAX_BACKTRACE_SIZE,
+                    1 => crate::erl_init::erts_backtrace_depth() as usize,
                     2 => {
                         let Some(depth) = p[1].as_small() else {
                             return self.return_error(
@@ -1148,7 +1208,7 @@ impl Dmc<'_> {
                                 "Special form 'current_stacktrace' called with negative integer argument.",
                             );
                         }
-                        (depth as usize).min(MAX_BACKTRACE_SIZE)
+                        (depth as usize).min(crate::erl_init::erts_backtrace_depth() as usize)
                     }
                     _ => {
                         return self.return_term_error(
@@ -1368,9 +1428,6 @@ impl Dmc<'_> {
         Ok(())
     }
 }
-
-/// `MAX_BACKTRACE_SIZE` (error.h:206).
-const MAX_BACKTRACE_SIZE: usize = 64;
 
 /// Port of erts/emulator/beam/erl_db_util.c:1717 (db_match_compile), OTP-29.1.1.
 ///

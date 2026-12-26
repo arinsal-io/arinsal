@@ -184,8 +184,7 @@ pub(crate) fn match_caller(c_p: &Process) -> Option<MatchCaller> {
     let cp_offset = arinsal_term::erts_cp_size() - 1;
     let word = c_p.stack_get(cp_offset)?.tagged_word() as usize;
     let mut native = std::mem::MaybeUninit::uninit();
-    let native =
-        crate::beam_ranges::erts_lookup_function_info(&mut native, word.saturating_sub(1), true);
+    let native = crate::beam_ranges::erts_lookup_function_info(&mut native, word, true);
     if !native.present() {
         return None;
     }

@@ -4,12 +4,13 @@
 
 use super::boxed::{boxed_header, boxed_word, boxed_words_at};
 use super::{WrongShape, load_at, store_at, write_tagged};
-use crate::{ARITY, Term};
+use crate::{ARITY, POS_BIG, Term};
 
 /// Sorts evaluated flatmap keys and their values in place, keeping the last duplicate.
 ///
-/// The map and its key tuple must belong to the current exclusive heap allocation, as in
-/// `matchMkFlatMap` immediately before OTP calls `erts_usort_flatmap`.
+/// The map must belong to the current exclusive heap allocation, as in `matchMkFlatMap`
+/// immediately before OTP calls `erts_usort_flatmap`, and its key tuple as well unless its keys
+/// are in order: nothing is written then, so many maps and schedulers can share such a tuple.
 // Port of erts/emulator/beam/erl_map.c:3218-3252 (erts_usort_flatmap), OTP-29.1.1.
 pub fn usort_flatmap_in_place(map: Term) {
     // SAFETY: the caller passes a newly allocated flatmap and its owned key tuple; the heap
@@ -21,6 +22,7 @@ pub fn usort_flatmap_in_place(map: Term) {
     let keys_ptr = unsafe { keys_term.raw_ptr() }.cast_mut();
     let keys = keys_ptr.wrapping_add(1);
     let values = map_ptr.wrapping_add(3);
+    let built = size;
     let mut ix = 1;
     while ix < size {
         let mut jx = ix;
@@ -34,10 +36,12 @@ pub fn usort_flatmap_in_place(map: Term) {
             let value = values.wrapping_add(jx);
             let previous_value = values.wrapping_add(jx - 1);
             if ordering == 0 {
+                // OTP moves `size - ix` words. With the equal key further down that is too few: erl
+                // 29.1.1 then returns a map that has one key twice and has lost another.
                 // SAFETY: both possibly overlapping ranges lie in the exclusive key tuple.
-                unsafe { std::ptr::copy(key, previous_key, size - ix) };
+                unsafe { std::ptr::copy(key, previous_key, size - jx) };
                 // SAFETY: both possibly overlapping ranges lie in the exclusive values array.
-                unsafe { std::ptr::copy(value, previous_value, size - ix) };
+                unsafe { std::ptr::copy(value, previous_value, size - jx) };
                 size -= 1;
                 ix -= 1;
                 break;
@@ -50,8 +54,17 @@ pub fn usort_flatmap_in_place(map: Term) {
         }
         ix += 1;
     }
+    if size == built {
+        return;
+    }
     store_at(map_ptr.wrapping_add(1), size as u64);
     store_at(keys_ptr, ((size as u64) << 6) | ARITY);
+    // OTP leaves the words behind both arrays as they are. A collection that goes through a heap
+    // fragment object by object then takes them for a list cell, together with the header of the
+    // next object, and crashes, as erl 29.1.1 does. Here they become one object without terms.
+    let hole = (((built - size - 1) as u64) << 6) | POS_BIG;
+    store_at(keys.wrapping_add(size), hole);
+    store_at(values.wrapping_add(size), hole);
 }
 
 /// A flatmap's key tuple and parallel value array.

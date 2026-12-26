@@ -168,13 +168,12 @@ impl HeapAlloc for BlockHeap<'_> {
         link_node_thing(&mut self.off_heap.first, thing, node);
     }
 
+    fn add_bin_vheap(&mut self, words: u64) {
+        self.off_heap.overhead += words;
+    }
+
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(
-            &mut self.off_heap.first,
-            &mut self.off_heap.overhead,
-            thing,
-            owner,
-        );
+        link_magic_thing(&mut self.off_heap.first, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {

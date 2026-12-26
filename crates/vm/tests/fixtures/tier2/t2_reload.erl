@@ -42,9 +42,14 @@ reload() ->
     Held = ?M:held_fun(),
     P1 = [probe(X) || X <- [L, R, B]],
     false = erlang:check_old_code(?M),
+    %% The remote loop leaves the old code with its first step after the load, which may come before
+    %% the check below.
+    {RP, _} = R,
+    true = erlang:suspend_process(RP),
     ok = load("v2"),
     Old = erlang:check_old_code(?M),
     InOld = [erlang:check_process_code(P, ?M) || {P, _} <- [L, R, B]],
+    true = erlang:resume_process(RP),
     %% The first probe after the load may still be served by the old loop; the second shows
     %% where each loop is.
     _ = [probe(X) || X <- [L, R, B]],

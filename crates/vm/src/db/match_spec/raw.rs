@@ -496,7 +496,9 @@ pub(super) fn match_mk_hashmap(heap: &mut ProcessHeap, pairs: &[[Term; 2]]) -> T
     if pairs.is_empty() {
         return arinsal_maps::erts_empty_map();
     }
-    let leaves = heap.alloc_halloc(2 * pairs.len()).cast::<[Term; 2]>();
+    let leaves = heap
+        .alloc_halloc_with_extra(2 * pairs.len(), super::pam::HEAP_XTRA)
+        .cast::<[Term; 2]>();
     let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
     // SAFETY: the live PAM arguments and the HAlloc block are disjoint. The committed
     // leaf words stay live while the factory allocates the map nodes.
@@ -646,9 +648,7 @@ fn destroy_match_pseudo_process() {
 unsafe fn cleanup_match_pseudo_process(mpsp: *mut ErtsMatchPseudoProcess, keep_heap: bool) {
     // SAFETY: the caller owns `mpsp` on this thread.
     let mpsp = unsafe { &mut *mpsp };
-    if mpsp.process.heap.has_mbuf_or_off_heap() {
-        mpsp.process.heap.erts_cleanup_empty_process();
-    }
+    mpsp.cleanup();
     if !keep_heap {
         let default_heap = mpsp.default_heap.as_mut_ptr().cast::<u64>();
         if mpsp.heap != default_heap {
@@ -752,7 +752,9 @@ pub(super) fn get_match_pseudo_process(
     MatchPseudoProcessPtr { mpsp }
 }
 
-/// The `mpsp` [`get_match_pseudo_process`] returned for one match on this thread.
+/// The `mpsp` [`get_match_pseudo_process`] returned for the runs of one program on this thread. A
+/// run of another program takes the pseudo process over, with its run heap, so none may begin
+/// before the last run through this handle.
 pub(super) struct MatchPseudoProcessPtr {
     mpsp: NonNull<ErtsMatchPseudoProcess>,
 }
@@ -761,9 +763,10 @@ impl MatchPseudoProcessPtr {
     /// The pseudo process, for one run of the program.
     #[inline(always)]
     pub(super) fn get_mut(&mut self) -> &mut ErtsMatchPseudoProcess {
-        // SAFETY: the pseudo process belongs to this thread and lives until the thread exits;
-        // db_prog_match does not nest on a thread, so this is its only borrow while the
-        // handle is mutably borrowed.
+        // SAFETY: the pseudo process belongs to this thread and lives until the thread exits. A
+        // match program calls guard BIFs only, and a scan of a table does no more between two
+        // rows than locking, unpacking a row and building on the caller's heap. None of them
+        // runs a match program, so this is the only borrow while the handle is borrowed.
         unsafe { self.mpsp.as_mut() }
     }
 }
@@ -788,18 +791,35 @@ impl MatchBindings<'_> {
 }
 
 impl ErtsMatchPseudoProcess {
+    /// `cleanup_match_pseudo_process(mpsp, true)`: free what a run of the program built.
+    // Port of erts/emulator/beam/erl_db_util.c:455 (cleanup_match_pseudo_process), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn cleanup(&mut self) {
+        if self.process.heap.has_mbuf_or_off_heap() {
+            self.process.heap.erts_cleanup_empty_process();
+        }
+    }
+
     /// The local pseudo process (`psp`), the `num_bindings` variables
     /// (`u.variables`) and the stack after them (`u.heap + stack_offset`), of a program whose
-    /// `heap_size` [`get_match_pseudo_process`] was given.
+    /// `heap_size` [`get_match_pseudo_process`] was given. The last run has been cleaned up.
     #[inline(always)]
     pub(super) fn parts(
         &mut self,
         prog: &MatchProg,
     ) -> (crate::erl_process::ProcPtr, MatchBindings<'_>, *mut u64) {
         let heap = self.heap;
-        // SAFETY: `u.heap` holds at least `num_bindings + stack_need` words (sized by
-        // get_match_pseudo_process) and is disjoint from the process struct; `Term` is a
-        // transparent word. The stack is reached through the raw pointer only.
+        // `erts_debug_verify_clean_empty_process`.
+        debug_assert!(!self.process.heap.has_mbuf_or_off_heap());
+        debug_assert!(
+            prog.heap_size <= size_of_val(&self.default_heap)
+                || !ptr::eq(heap, self.default_heap.as_ptr().cast()),
+            "the run heap was given to another program"
+        );
+        // SAFETY: `u.heap` holds at least `num_bindings + stack_need` words: it was sized by
+        // get_match_pseudo_process for this program, and no other has run since. It is disjoint
+        // from the process struct; `Term` is a transparent word. The stack is reached through the
+        // raw pointer only.
         let variables =
             unsafe { std::slice::from_raw_parts_mut(heap.cast(), prog.num_bindings as usize) };
         (
