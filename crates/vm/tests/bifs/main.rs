@@ -47,6 +47,7 @@ mod list_halloc_differential;
 mod list_to_id_differential;
 mod list_traps;
 mod list_tuple_construction_differential;
+mod list_walks_differential;
 mod lists_bifs_differential;
 mod lists_error_info;
 mod lists_reverse_differential;

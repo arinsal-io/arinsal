@@ -71,7 +71,7 @@ pub(crate) use signal_node::{
 mod cons;
 pub use cons::{Cons, ListIter, list_to_tuple, proper_list_len};
 mod tuple;
-pub use tuple::{Tuple, Tuple2, term_at_pointer};
+pub use tuple::{Tuple, Tuple2, TuplePosition, term_at_pointer};
 mod bin_ref;
 use bin_ref::HEADER_BIN_REF;
 pub use bin_ref::{BinRef, erts_bin_bytes_to_list};
@@ -180,8 +180,10 @@ pub use copy::{
     copy_ets_element_shared, copy_struct_at, copy_struct_litopt_at, copy_struct_one_pass,
     for_each_off_heap_binary, for_each_off_heap_binary_comp, header_is_thing,
 };
+mod byte_cells;
 pub mod byte_stage;
 pub mod cons_run;
+pub mod cons_walk;
 pub mod estack;
 pub mod heap_frag;
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h), the `live_hf_end` of a collection no BIF epilogue started.

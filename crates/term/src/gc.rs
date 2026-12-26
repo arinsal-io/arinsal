@@ -13,8 +13,9 @@ use crate::raw::heap_frag::{ErlHeapFragment, HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{OffHeapHeader, OffHeapSlot, copy_words};
 use crate::{
-    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, HEAP_BITS, Header, HeapAlloc, MagicBin, Node,
-    ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
+    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, FLOAT, HEAP_BITS, Header, HeapAlloc, MagicBin,
+    NEG_BIG, Node, POS_BIG, ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout,
+    s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -64,6 +65,8 @@ pub struct GcStats {
     pub words_copied: u64,
     /// Words promoted into the old heap.
     pub words_promoted: u64,
+    /// Whether the collection resized the young heap, which moves its words once more.
+    pub resized: bool,
     /// Words reclaimed from the collected young generation, or both generations on a full sweep.
     pub words_reclaimed: u64,
     /// Time spent in collection, in nanoseconds.
@@ -72,10 +75,47 @@ pub struct GcStats {
     pub reductions: i32,
 }
 
+/// What `garbage_collect` passes on to the minor and the major collection.
+#[derive(Clone, Copy)]
+pub struct GcArgs {
+    /// The heap fragments in front of this one are live.
+    pub live_hf_end: usize,
+    /// The words of the young generation, an upper bound.
+    pub ygen_usage: usize,
+    /// The words of the binaries in [`Incoming`], zero otherwise.
+    pub incoming_binaries: u64,
+}
+
+/// What a BIF is about to copy to the heap of a process that collects before the copy. The heaps are
+/// sized and limited as if it were there already (docs/runtime/ets-collect-first.md).
+#[derive(Clone, Copy, Default)]
+pub struct Incoming {
+    /// The words of the terms.
+    pub words: usize,
+    /// The words of the binaries that the terms refer to. They are in the overhead of the process
+    /// during the collection.
+    pub binaries: u64,
+}
+
+impl GcStats {
+    /// The reductions of a collection that has also moved `incoming` words, which in OTP are in a
+    /// heap fragment and which the caller copies to the heap after the collection. A minor
+    /// collection counts what it tenured as well, and a resized heap adds its used words.
+    // Port of erts/emulator/beam/erl_gc.c (`minor_collection`, `major_collection`)
+    // `gc_cost(size_after, adjust_size)`, OTP-29.1.1.
+    pub fn cost(&self, incoming: usize) -> i32 {
+        let used = self.words_copied + incoming as u64;
+        gc_cost(
+            used + self.words_promoted,
+            if self.resized { used } else { 0 },
+        )
+    }
+}
+
 /// Reductions charged for a collection that moved `moved_live_words` live words and, when the
 /// young heap was resized, `resize_moved_words` more.
 // Port of erts/emulator/beam/erl_gc.c, gc_cost, OTP-29.1.1.
-pub fn gc_cost(moved_live_words: usize, resize_moved_words: usize) -> i32 {
+pub fn gc_cost(moved_live_words: u64, resize_moved_words: u64) -> i32 {
     let reds = moved_live_words / 10 + resize_moved_words / 100;
     i32::try_from(reds.max(1)).unwrap_or(i32::MAX)
 }
@@ -360,12 +400,69 @@ impl Copier<'_> {
         true
     }
 
-    /// Move every object of the area `start..start + words` (a heap fragment) to `n_htop` in
-    /// address order and leave move markers behind.
+    /// Move the objects of `area` (a heap fragment) in address order to `n_htop`, up to the first
+    /// one that refers to something outside of the area. The whole area is going to be moved as it
+    /// lies, so references within it are set to the new place at once, and the sweep has nothing
+    /// to do with these objects. Move markers are left behind. Returns the first object not moved.
+    // Speed deviation from erts/emulator/beam/erl_gc.c (move_one_area), which leaves all
+    // references to the sweep.
+    fn move_closed_objects(n_htop: &mut HeapTop, area: Area) -> HeapAddr {
+        let mut at = HeapAddr::from_addr(area.start);
+        let distance = n_htop.at.addr().wrapping_sub(area.start) as u64;
+        // The word in the new place, or `None` for a reference to something outside.
+        let moved = |word: u64| {
+            if word & 3 == 3 {
+                Some(word)
+            } else {
+                area.contains(usize::try_from(word).unwrap())
+                    .then(|| word.wrapping_add(distance))
+            }
+        };
+        let mut dummy_ref = 0;
+        let orig = HeapAddr::from_ptr(&mut dummy_ref);
+        while at.addr() != area.end {
+            debug_assert!(at.addr() < area.end);
+            let val = at.read();
+            if val & 3 != 0 {
+                let (Some(car), Some(cdr)) = (moved(val), moved(at.add(1).read())) else {
+                    break;
+                };
+                let to = n_htop.at;
+                move_cons(at, car, n_htop, orig);
+                to.add(1).write(cdr);
+                at = at.add(2);
+                continue;
+            }
+            let header = Header::from_bits(val);
+            match val & 63 {
+                ARITY => {
+                    // Nothing is taken back when an element refers to something outside: the tuple
+                    // has not moved then, and its place is written again.
+                    let to = n_htop.at;
+                    let words = 1 + header.header_arity();
+                    debug_assert!(to.add(words).addr() <= n_htop.end.addr());
+                    for i in 1..words {
+                        let Some(element) = moved(at.add(i).read()) else {
+                            return at;
+                        };
+                        to.add(i).write(element);
+                    }
+                    to.write(val);
+                    at.write(to.addr() as u64 + 2);
+                    n_htop.at = to.add(words);
+                    at = at.add(words);
+                }
+                FLOAT | HEAP_BITS | POS_BIG | NEG_BIG => at = move_boxed(at, header, n_htop, orig),
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// Move every object of the area `at..end` (a heap fragment) to `n_htop` in address order and
+    /// leave move markers behind.
     // Port of erts/emulator/beam/erl_gc.c:2459 (`move_one_area`), OTP-29.1.1.
-    fn move_one_area(mut n_htop: HeapTop, start: HeapAddr, words: usize) -> HeapTop {
-        let mut at = start;
-        let end = start.add(words).addr();
+    fn move_one_area(mut n_htop: HeapTop, mut at: HeapAddr, end: usize) -> HeapTop {
         let mut dummy_ref = 0;
         let orig = HeapAddr::from_ptr(&mut dummy_ref);
         // The area is a live fragment holding complete objects (`used_size`); the destination
@@ -384,20 +481,59 @@ impl Copier<'_> {
     }
 
     /// Move the fragments of `mbuf` in front of `live_hf_end`, which are completely live, to
-    /// `n_htop` by a linear walk, garbage included.
+    /// `n_htop` by a linear walk, garbage included. Also returns the first moved object the sweep
+    /// has to look at.
     // Port of erts/emulator/beam/erl_gc.c:2489 (`collect_live_heap_frags`), OTP-29.1.1.
     fn collect_live_heap_frags(
         mbuf: &MbufList,
         live_hf_end: *mut ErlHeapFragment,
         mut n_htop: HeapTop,
-    ) -> HeapTop {
+    ) -> (HeapTop, HeapAddr) {
+        let mut unswept = n_htop.at;
         let mut qb = mbuf.as_ptr();
         while qb != live_hf_end {
             let frag = HeapFrag::from_ptr(qb).expect("live_hf_end is on the mbuf list");
-            n_htop = Self::move_one_area(n_htop, HeapAddr::from_ptr(frag.mem()), frag.used_size());
+            let mut start = HeapAddr::from_ptr(frag.mem());
+            let end = start.add(frag.used_size()).addr();
+            if unswept.addr() == n_htop.at.addr() {
+                let area = Area {
+                    start: start.addr(),
+                    end,
+                };
+                start = Self::move_closed_objects(&mut n_htop, area);
+                unswept = n_htop.at;
+            }
+            n_htop = Self::move_one_area(n_htop, start, end);
             qb = frag.next();
         }
-        n_htop
+        (n_htop, unswept)
+    }
+
+    /// The objects in front of `unswept`, which the sweep leaves out, refer to nothing but the
+    /// fragments moved to `start..top`.
+    #[cfg(debug_assertions)]
+    fn check_closed(start: HeapAddr, unswept: HeapAddr, top: HeapAddr) {
+        let moved = Area {
+            start: start.addr(),
+            end: top.addr(),
+        };
+        let mut at = start;
+        while at.addr() < unswept.addr() {
+            let word = at.read();
+            match word & 3 {
+                0 if word & 63 != ARITY => at = at.add(Header::from_bits(word).header_arity()),
+                1 | 2 => assert!(
+                    moved.contains(usize::try_from(word).unwrap()),
+                    "unswept reference {word:#x} at {:#x}, moved to {:#x}..{:#x}",
+                    at.addr(),
+                    moved.start,
+                    moved.end,
+                ),
+                _ => {}
+            }
+            at = at.add(1);
+        }
+        assert_eq!(at.addr(), unswept.addr());
     }
 
     /// Sweep the objects copied to `n_htop` (or, with `INTO_OLD`, to `old_htop`) from
@@ -573,10 +709,11 @@ impl Copier<'_> {
     /// pinned it, `intern.flags == 0`) moves onto the refc list. `MSO(p).overhead` becomes
     /// the young overhead counted here and `bin_vheap_sz` is resized from it; a full sweep
     /// also resets `bin_old_vheap` and resizes `bin_old_vheap_sz` from the overhead before it.
+    /// `incoming_binaries` words of the overhead are not on the lists yet and are live.
     // Port of erts/emulator/beam/erl_gc.c:2996-3289 (sweep_off_heap), OTP-29.1.1.
-    fn sweep_off_heap(&mut self, to: &mut ProcessHeap) {
+    fn sweep_off_heap(&mut self, to: &mut ProcessHeap, incoming_binaries: u64) {
         use crate::bits::{BINARY_FLAG_ACTIVE_WRITER, BINARY_FLAG_WRITABLE};
-        let mut bin_vheap = 0u64;
+        let mut bin_vheap = incoming_binaries;
         let oheap = if self.major {
             Area::EMPTY
         } else {
@@ -1373,15 +1510,18 @@ impl ProcessHeap {
         self.collect_with_root_slots(
             &mut [roots, GcRootRange::from_slice(extra)],
             min_free,
-            (live_hf_end, ygen_usage),
+            GcArgs {
+                live_hf_end,
+                ygen_usage,
+                incoming_binaries: 0,
+            },
         )
     }
 
     /// Collect using roots that remain in their owning structures while they are rewritten.
     /// The private signal queues (`sig_qs`) are roots as erl_gc.c setup_rootset makes them;
     /// with `FS_ON_HEAP_MSGQ` their attached data moves onto the heap after the copy
-    /// (erl_gc.c:1500-1501, 1947-1948). The last argument
-    /// is `(live_hf_end, ygen_usage)`, two arguments of `garbage_collect`: `live_hf_end` is
+    /// (erl_gc.c:1500-1501, 1947-1948). `gc_args` has arguments of `garbage_collect`: `live_hf_end` is
     /// `ERTS_INVALID_HFRAG_PTR` unless a BIF epilogue collects, and `ygen_usage` is
     /// `young_gen_usage` (with the attached data of an on-heap message queue) as
     /// `garbage_collect` took it when it started, before any `trace_gc`.
@@ -1394,7 +1534,7 @@ impl ProcessHeap {
         &mut self,
         objv: &mut [GcRootRange<'_>],
         min_free: usize,
-        gc_args: (usize, usize),
+        gc_args: GcArgs,
     ) -> GcStats {
         if !self.collection_is_major() {
             if let Some(stats) = self.minor_collection(objv, min_free, gc_args) {
@@ -1409,19 +1549,19 @@ impl ProcessHeap {
     /// mature region, then tenures the mature region into it. Returns `None` (erts `-1`) when
     /// the old heap has no room for the mature region or its binary vheap is full: the caller
     /// continues with a major collection. The max heap size check stays with the caller.
-    /// `gc_args` is `(live_hf_end, ygen_usage)` as for [`ProcessHeap::collect_with_root_slots`].
+    /// `gc_args` is as for [`ProcessHeap::collect_with_root_slots`].
     // Port of erts/emulator/beam/erl_gc.c:1398-1577 (minor_collection), OTP-29.1.1.
     pub fn minor_collection(
         &mut self,
         objv: &mut [GcRootRange<'_>],
         need: usize,
-        gc_args: (usize, usize),
+        gc_args: GcArgs,
     ) -> Option<GcStats> {
         let mature_size = self.mature_words();
         // erl_gc.c:1461-1477: `erts_next_heap_size(size_before, 1)`, one table step beyond the
         // young usage, which reduces the number of full sweeps.
         if self.abi.old_heap.is_null() && mature_size != 0 {
-            self.init_old_heap(erts_next_heap_size(gc_args.1, 1));
+            self.init_old_heap(erts_next_heap_size(gc_args.ygen_usage, 1));
         }
         // erl_gc.c:1483-1485.
         if !self.abi.old_heap.is_null()
@@ -1441,7 +1581,7 @@ impl ProcessHeap {
         &mut self,
         objv: &mut [GcRootRange<'_>],
         need: usize,
-        gc_args: (usize, usize),
+        gc_args: GcArgs,
     ) -> GcStats {
         let move_msgs = self.abi.sig_qs.flags & ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0;
         self.collect_roots(objv, need, move_msgs, gc_args, true)
@@ -1568,6 +1708,7 @@ impl ProcessHeap {
         to: HeapTop,
         objv: &mut [GcRootRange<'_>],
         live_hf_end: Option<*mut ErlHeapFragment>,
+        incoming_binaries: u64,
     ) -> (*mut u64, usize) {
         let (mature, old) = if MAJOR {
             (Area::EMPTY, Area::EMPTY)
@@ -1582,6 +1723,7 @@ impl ProcessHeap {
         };
         #[cfg(debug_assertions)]
         let fragment_ranges = self.fragment_ranges(&from.mbuf);
+        #[cfg(debug_assertions)]
         let n_heap = to.at.addr();
         let (tenured_from, old_end) = if MAJOR {
             (0, 0)
@@ -1631,9 +1773,13 @@ impl ProcessHeap {
         let mut n_htop = copier.n_htop;
         let mut old_htop = copier.old_htop;
         let mut rootset = setup_rootset(&mut self.abi, objv);
+        let mut unswept = n_htop.at;
         if let Some(live_hf_end) = live_hf_end {
             // Port of erl_gc.c:1672-1675, before any root is looked at.
-            n_htop = Copier::collect_live_heap_frags(&copier.from.mbuf, live_hf_end, n_htop);
+            (n_htop, unswept) =
+                Copier::collect_live_heap_frags(&copier.from.mbuf, live_hf_end, n_htop);
+            #[cfg(debug_assertions)]
+            Copier::check_closed(copier.n_htop.at, unswept, n_htop.at);
         }
         // Port of erts/emulator/beam/erl_gc.c:1661-1720 (do_minor: `setup_rootset` and the
         // root loop), OTP-29.1.1.
@@ -1651,9 +1797,9 @@ impl ProcessHeap {
         // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
         // new heap, then the tenured objects, whose young referents are tenured as well.
         if mature.is_empty() {
-            copier.sweep::<false, false>(n_heap);
+            copier.sweep::<false, false>(unswept.addr());
         } else {
-            copier.sweep::<true, false>(n_heap);
+            copier.sweep::<true, false>(unswept.addr());
         }
         if tenured_from < copier.old_htop.at.addr() {
             copier.sweep::<false, true>(tenured_from);
@@ -1664,9 +1810,10 @@ impl ProcessHeap {
             self.abi.high_water = to_htop;
         }
         // Port of erl_gc.c:1812 (`do_minor`) and :2047 (`full_sweep_heaps`):
-        // `if (MSO(p).first || p->wrt_bins) sweep_off_heap(p, ...)`.
-        if self.abi.off_heap.first != 0 || self.abi.wrt_bins != 0 {
-            copier.sweep_off_heap(self);
+        // `if (MSO(p).first || p->wrt_bins) sweep_off_heap(p, ...)`. Incoming binaries would be on
+        // the first list.
+        if self.abi.off_heap.first != 0 || self.abi.wrt_bins != 0 || incoming_binaries != 0 {
+            copier.sweep_off_heap(self, incoming_binaries);
         }
         if MAJOR {
             // Port of erl_gc.c:2051-2057 (full_sweep_heaps): old space can be returned
@@ -1686,7 +1833,11 @@ impl ProcessHeap {
         objv: &mut [GcRootRange<'_>],
         min_free: usize,
         move_msgs: bool,
-        (live_hf_end, ygen_usage): (usize, usize),
+        GcArgs {
+            live_hf_end,
+            ygen_usage,
+            incoming_binaries,
+        }: GcArgs,
         major: bool,
     ) -> GcStats {
         crate::validate::check_heap_bits_if_active(self, "before collection");
@@ -1729,9 +1880,9 @@ impl ProcessHeap {
             end: HeapAddr::from_ptr(to_heap.wrapping_add(capacity - self.stack_words())),
         };
         let (to_htop, promoted) = if major {
-            self.copy_live_data::<true>(&mut from, to, objv, live_hf_end)
+            self.copy_live_data::<true>(&mut from, to, objv, live_hf_end, incoming_binaries)
         } else {
-            self.copy_live_data::<false>(&mut from, to, objv, live_hf_end)
+            self.copy_live_data::<false>(&mut from, to, objv, live_hf_end, incoming_binaries)
         };
         self.abi.abandoned_heap = std::ptr::null_mut();
         self.set_flag(crate::pflags::F_ABANDONED_HEAP_USE, false);
@@ -1764,24 +1915,20 @@ impl ProcessHeap {
                 &[],
             );
         }
-        let stats = GcStats {
+        let mut stats = GcStats {
             collections: 1,
             minor_collections: u64::from(!major),
             major_collections: u64::from(major),
             words_copied: copied as u64,
             words_promoted: promoted as u64,
+            resized: adjusted,
             words_reclaimed: size_before.saturating_sub(copied + promoted) as u64,
             nanoseconds: start.map_or(0, |start| {
                 u64::try_from(start.elapsed().as_nanos()).unwrap()
             }),
-            // Port of erl_gc.c (`minor_collection`, `major_collection`) `gc_cost(size_after,
-            // adjust_size)`, OTP-29.1.1: a minor collection counts what it tenured as well,
-            // and a resized heap adds its used words.
-            reductions: gc_cost(
-                copied + if major { 0 } else { promoted },
-                if adjusted { copied } else { 0 },
-            ),
+            reductions: 0,
         };
+        stats.reductions = stats.cost(0);
         crate::validate::check_heap_bits_if_active(self, "after collection");
         stats
     }
@@ -1870,7 +2017,11 @@ impl ProcessHeap {
             objv,
             0,
             false,
-            (crate::raw::heap_frag::INVALID_HFRAG_PTR, ygen_usage),
+            GcArgs {
+                live_hf_end: crate::raw::heap_frag::INVALID_HFRAG_PTR,
+                ygen_usage,
+                incoming_binaries: 0,
+            },
             true,
         );
         let exact = self
@@ -1883,7 +2034,7 @@ impl ProcessHeap {
         self.set_flag(crate::pflags::F_HEAP_GROW, false);
         // Port of erts/emulator/beam/erl_gc.c:1065,1125 (garbage_collect_hibernate:
         // `return gc_cost(final_size, final_size)`), OTP-29.1.1.
-        stats.reductions = gc_cost(exact, exact);
+        stats.reductions = gc_cost(exact as u64, exact as u64);
         stats
     }
 

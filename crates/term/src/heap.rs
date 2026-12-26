@@ -402,6 +402,10 @@ impl ProcessHeap {
     pub(crate) fn set_high_water_index(&mut self, index: usize) {
         self.abi.high_water = self.abi.heap.wrapping_add(index);
     }
+    /// Everything on the young heap counts as moved by the last collection from now on.
+    pub fn raise_high_water(&mut self) {
+        self.abi.high_water = self.abi.htop;
+    }
     /// Return the address of the young-heap high-water boundary.
     pub fn high_water_ptr(&self) -> *mut u64 {
         self.abi.high_water
@@ -727,6 +731,21 @@ impl ProcessHeap {
     #[inline(always)]
     pub fn bin_vheap_gc_due(&self) -> bool {
         self.abi.off_heap.overhead > self.abi.bin_vheap_sz
+    }
+
+    /// Whether the code after a light BIF collects because of the heap fragments, if the BIF puts
+    /// `words` more words there. The code for x86-64 compares the words with the free bytes.
+    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp and jit/arm/instr_bif.cpp
+    // (emit_call_light_bif_shared: ERTS_IS_GC_DESIRED_INTERNAL), OTP-29.1.1.
+    #[inline]
+    pub fn fragments_gc_due(&self, words: usize) -> bool {
+        let free = self.abi.stop.addr() as isize - self.abi.htop.addr() as isize;
+        let fragments = (self.abi.mbuf_sz + words) as isize;
+        if cfg!(target_arch = "x86_64") {
+            free < fragments + 3
+        } else {
+            free >> 3 < fragments
+        }
     }
 
     /// A BIF disables collection to trap: keep its `live_hf_end` as `c_p->live_hf_end`.

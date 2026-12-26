@@ -25,9 +25,10 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 
 - [In-place map updates](runtime/maps-in-place-update.md): the map is reused when it is proved that nobody holds the old version; everybody else keeps seeing the old values
 - [ETS lookups that do not wait for each other](runtime/ets-lock-free-reads.md): a version in each row shows that a lookup got a whole row; writers lock as in OTP
+- [ETS lookups that collect first](runtime/ets-collect-first.md): a row that does not fit on the heap is copied once, after the collection it would cause
 - [Short ETS rows](runtime/ets-flat-copy.md): a row whose values fit in words is copied as one block
 - [The hash and the comparison of a table key](runtime/table-key-hash.md): the hash values of OTP, computed in registers
-- [Finding a key in a small map](runtime/map-lookup.md): four keys per turn
+- [Finding a key in a map](runtime/map-lookup.md): the maps of OTP, searched so that the processor has less to guess
 - [Merging large maps word by word](runtime/map-merge.md): the merge of OTP, with loads that do not wait for the stores before them
 - [The empty map literal](runtime/empty-map-literal.md): one empty map per node, shared by everybody
 
@@ -50,7 +51,8 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 
 ### Binaries, lists and text
 
-- [Lists to binaries, `lists:reverse` and moving lists](runtime/byte-list-building.md): adjacent cells in blocks of eight, one walk over iodata
+- [Lists to binaries, binaries to lists, `lists:reverse` and moving lists](runtime/byte-list-building.md): adjacent cells in blocks of eight, one walk over iodata
+- [Searching and subtracting lists](runtime/list-walks.md): the results of OTP; a cell is read only after the link that leads to it was checked
 - [Searching a binary for a short pattern](runtime/binary-search.md): 32 positions at once
 - [UTF-8 binaries to lists](runtime/utf8-to-list.md): check and build in one walk
 - [Large integers to decimal text](runtime/integer-to-text.md): multiplication by a reciprocal, eight digits at once

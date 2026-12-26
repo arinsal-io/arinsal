@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 mod executor;
 pub(crate) mod executor_run;
 mod exit;
-mod gc;
+pub(crate) mod gc;
 mod gc_roots;
 #[cfg(test)]
 mod layout_tests;

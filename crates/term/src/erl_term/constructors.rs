@@ -574,16 +574,18 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
 
     /// Prepend the byte values of `bytes` to `tail` in one heap reservation.
     // Port of erts/emulator/beam/utils.c:3040 (buf_to_intlist), OTP-29.1.1.
-    pub fn bytes_to_list_with_tail(&mut self, bytes: &[u8], mut tail: Term) -> Term {
+    pub fn bytes_to_list_with_tail(&mut self, bytes: &[u8], tail: Term) -> Term {
         if bytes.is_empty() {
             return tail;
         }
-        let mut hp = self.words(bytes.len() * 2);
-        for &byte in bytes.iter().rev() {
-            tail = crate::raw::cons_at(hp, Term::make_small(i64::from(byte)), tail);
-            hp = hp.wrapping_add(2);
-        }
-        tail
+        let hp = self.words(bytes.len() * 2);
+        crate::raw::erts_bin_bytes_to_list(
+            tail,
+            hp as usize,
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            0,
+        )
     }
     /// Build a list of Unicode scalar values.
     pub fn string_to_list(&mut self, text: &str) -> Term {

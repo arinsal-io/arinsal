@@ -327,8 +327,13 @@ macro_rules! db_bif_lookup_table {
             return db_bif_fail($c_p, freason__, $bif_ix);
         };
         let pid = $p.process().id();
-        if let Some(ret) = tb.lockless(pid, name, |$tb| $lookup) {
-            return ret;
+        if let Some(changes) = tb.begin_lockless(pid, name) {
+            let $tb = tb;
+            if let Some(ret) = $lookup
+                && tb.end_lockless(changes)
+            {
+                return ret;
+            }
         }
         match db_lock_table($p, tb, name, DB_READ, DbLockKind::Read, &mut freason__) {
             Some(tb) => tb,

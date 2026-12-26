@@ -6,6 +6,7 @@ use super::{
     HashDbTerm, HashWriter, RowCursor, StoredTerm, copy_row_element, copy_set_row, held,
     store_in_place,
 };
+use crate::db::LocklessHeap;
 use crate::db::hash::HashNode;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{ProcessHeap, VecHeap, exact_eq};
@@ -65,9 +66,9 @@ fn copies_beside_a_writer(kind: Fields) {
         let row = RowCursor(node as *const HashNode).row().unwrap();
         let mut copies = 0;
         while copies == 0 || !done.load(Ordering::Relaxed) {
-            let mut heap = ProcessHeap::new();
-            let mut heap = ProcessHeapHandle(&mut heap);
-            if let Some(list) = copy_set_row(row, &mut heap) {
+            let mut heap = ProcessHeap::with_words(512);
+            let ret = LocklessHeap::new(ProcessHeapHandle(&mut heap), None);
+            if let Some(list) = copy_set_row(row, ret) {
                 let copy = Cons::try_from(list).unwrap().head();
                 let n = Tuple::try_from(copy).unwrap().get(1).unwrap();
                 let mut expected = VecHeap::new();
@@ -77,7 +78,9 @@ fn copies_beside_a_writer(kind: Fields) {
             }
             // The last field with words of its own, and one without.
             for index in [9, 11] {
-                if let Some(element) = copy_row_element(row, index, &mut heap) {
+                if let Some(element) =
+                    copy_row_element(row, index, &mut ProcessHeapHandle(&mut heap))
+                {
                     assert!(arinsal_term::to_owned(element.unwrap()).is_ok());
                 }
             }

@@ -11,11 +11,11 @@ use crate::common::args::{
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 
 use super::beam_asm::register::{
-    ARG1, ARG2, ARG2D, ARG3, ARG4, ARG4D, ARG5, ARG5D, ARG6, ARG6D, C_P, E, HTOP, RET, RETB, RETD,
+    ARG1, ARG2, ARG3, ARG4, ARG5, ARG6, C_P, E, HTOP, RET, RETB, RETD,
 };
 use super::beam_asm::{
-    BeamAssembler, CpuFeature, TAG_PRIMARY_LIST, TAG_PRIMARY_MASK, Update, emit_boxed_val,
-    get_car_ref, get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
+    BeamAssembler, CpuFeature, Update, emit_boxed_val, get_x_ref_at, process, process_ref,
+    tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
@@ -38,118 +38,8 @@ const FLATMAP_SIZE_OFFSET: i32 = 8;
 const FLATMAP_KEYS_OFFSET: i32 = 16;
 const FLATMAP_VALUES_OFFSET: i32 = 24;
 const SCRATCH_X_REG: u32 = 1023;
-const HAMT_HEADER_SHIFT: i64 = 16;
-const HAMT_MAX_LEVEL: i64 = 16;
 
 impl BeamGlobalAssembler {
-    /// Hashes a key with the same two multiply/xor rounds used by `erts_internal_hash`.
-    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:41-103 (emit_internal_hash_helper),
-    // OTP-29.1.1.
-    pub(crate) fn emit_internal_hash_helper(&mut self) {
-        let key = ARG2;
-        let key_hash = ARG3;
-        if key == enc::RDX {
-            self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), enc::RDX));
-        } else {
-            assert_eq!(key_hash, enc::RDX);
-        }
-
-        self.asm.emit(|e| e.mov_rr(ARG4, ARG2));
-        self.asm.emit(|e| e.shr_ri(ARG4, 33));
-        self.asm.emit(|e| e.mov_rr(enc::RDX, ARG2));
-        self.asm.emit(|e| e.xor_rr(enc::RDX, ARG4));
-        self.asm.mov_imm(ARG6, 0xFF51AFD7ED558CCD);
-        self.asm.emit(|e| e.mulx_rrr(ARG4, enc::RDX, ARG6));
-
-        self.asm.emit(|e| e.mov_rr(ARG4, enc::RDX));
-        self.asm.emit(|e| e.shr_ri(ARG4, 33));
-        self.asm.emit(|e| e.xor_rr(enc::RDX, ARG4));
-        self.asm.mov_imm(ARG6, 0xC4CEB9FE1A85EC53);
-        self.asm.emit(|e| e.mulx_rrr(ARG4, enc::RDX, ARG6));
-
-        self.asm.emit(|e| e.mov_rr(ARG4, enc::RDX));
-        self.asm.emit(|e| e.shr_ri(ARG4, 33));
-        self.asm.emit(|e| e.xor_rr(enc::RDX, ARG4));
-
-        if key == enc::RDX {
-            self.asm.emit(|e| e.mov_rr(key_hash, enc::RDX));
-            self.asm.emit(|e| e.mov_rm(key, tmp_mem_q(0)));
-        }
-    }
-
-    /// Searches a hash-trie node and its collision tuple, returning the value in RET and the
-    /// match status in ZF.
-    // Port of erts/emulator/beam/jit/x86/instr_map.cpp:106-212 (emit_hashmap_get_element),
-    // OTP-29.1.1.
-    pub(crate) fn emit_hashmap_get_element(&mut self) {
-        let node_loop = self.asm.new_label();
-        let node = ARG1;
-        let key = ARG2;
-        let key_hash = ARG3;
-        let header_val = RETD;
-        let index = ARG4D;
-        let depth = ARG5D;
-
-        self.asm.emit(|e| e.add_ri(node, 8));
-        self.asm.mov_imm(depth, 0);
-        self.asm.bind(node_loop);
-
-        let done = self.asm.new_label();
-        let leaf_node = self.asm.new_label();
-        let skip_index_adjustment = self.asm.new_label();
-        let collision_node = self.asm.new_label();
-
-        self.asm.emit(|e| e.mov_rr(index, key_hash.r32()));
-        self.asm.emit(|e| e.and_ri(index, 0xF));
-        self.asm.emit(|e| e.shr_ri(key_hash, 4));
-        self.asm.emit(|e| e.inc_r(depth));
-        self.asm.emit(|e| e.sar_ri(header_val, HAMT_HEADER_SHIFT));
-        self.asm.emit(|e| e.cmp_ri(header_val, -1));
-        self.asm.short_jcc(CondCode::E, skip_index_adjustment);
-        self.asm.emit(|e| e.bt_rr(header_val, index));
-        self.asm.short_jcc(CondCode::AE, done);
-        self.asm.emit(|e| e.bzhi_rrr(header_val, header_val, index));
-        self.asm.emit(|e| e.popcnt_rr(index, header_val));
-        self.asm.bind(skip_index_adjustment);
-
-        let child = Mem::base_index(node, ARG4, 3, 8 - TAG_PRIMARY_BOXED as i32, 8);
-        self.asm.emit(|e| e.mov_rm(node, child));
-        self.asm.emit_ptr_val(node, node);
-        self.asm
-            .emit(|e| e.test_ri(node.r8(), i64::from(TAG_PRIMARY_MASK - TAG_PRIMARY_LIST)));
-        self.asm.short_jcc(CondCode::E, leaf_node);
-        self.asm
-            .emit(|e| e.mov_rm(header_val, emit_boxed_val(node, 0, 4)));
-        self.asm.emit(|e| e.test_ri(depth, HAMT_MAX_LEVEL - 1));
-        self.asm.short_jcc(CondCode::NE, node_loop);
-        self.asm.short_jmp(collision_node);
-
-        self.asm.bind(leaf_node);
-        self.asm.emit(|e| e.cmp_mr(get_car_ref(node, 8), key));
-        self.asm.emit(|e| e.mov_rm(RET, get_cdr_ref(node, 8)));
-        self.asm.bind(done);
-        self.asm.emit(|e| e.ret());
-
-        self.asm.bind(collision_node);
-        self.asm.emit(|e| e.shr_ri(header_val, 6));
-        self.asm.emit(|e| {
-            // Asmjit infers address-size 32 from RETd for this qword memory operand.
-            e.bytes.push(0x67);
-            e.lea(ARG6D, qword_ptr(header_val.r64(), -1))
-        });
-        let linear_loop = self.asm.new_label();
-        self.asm.bind(linear_loop);
-        let leaf = Mem::base_index(node, ARG6, 3, 8 - TAG_PRIMARY_BOXED as i32, 8);
-        self.asm.emit(|e| e.mov_rm(ARG3, leaf));
-        self.asm.emit_ptr_val(ARG3, ARG3);
-        self.asm.emit(|e| e.cmp_rm(key, get_car_ref(ARG3, 8)));
-        self.asm.emit(|e| e.mov_rm(RET, get_cdr_ref(ARG3, 8)));
-        self.asm.short_jcc(CondCode::E, done);
-        self.asm.emit(|e| e.dec_r(ARG6D));
-        self.asm.short_jcc(CondCode::NS, linear_loop);
-        self.asm.emit(|e| e.ret());
-    }
-
     /// Looks up a key in a flatmap, returning the value in RET and match status in ZF.
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:215-238 (emit_flatmap_get_element),
     // OTP-29.1.1.
@@ -191,17 +81,16 @@ impl BeamGlobalAssembler {
         let generic = self.asm.new_label();
         let hashmap = self.asm.new_label();
 
-        self.asm.emit(|e| e.mov_rr(RETD, ARG2D));
-        self.asm.emit(|e| e.and_ri(RETB, 0x3));
-        self.asm.emit(|e| e.cmp_ri(RETB, 0x3));
+        // An immediate has both bits of its primary tag set.
+        self.asm.emit(|e| e.lea(RETD, byte_ptr(ARG2, 1)));
+        self.asm.emit(|e| e.test_ri(RETB, 0x3));
         self.asm.short_jcc(CondCode::NE, generic);
 
         self.asm.emit_ptr_val(ARG1, ARG1);
         self.asm
             .emit(|e| e.mov_rm(RETD, emit_boxed_val(ARG1, 0, 4)));
-        self.asm.emit(|e| e.mov_rr(ARG4D, RETD));
-        self.asm.emit(|e| e.and_ri(ARG4D, HEADER_MAP_SUBTAG_MASK));
-        self.asm.emit(|e| e.cmp_ri(ARG4D, HAMT_SUBTAG_HEAD_FLATMAP));
+        // The rest of the byte, the primary tag, is zero in every header.
+        self.asm.emit(|e| e.cmp_ri(RETB, HAMT_SUBTAG_HEAD_FLATMAP));
         self.asm.short_jcc(CondCode::NE, hashmap);
         self.emit_flatmap_get_element();
 
@@ -218,6 +107,8 @@ impl BeamGlobalAssembler {
 
         self.asm.bind(hashmap);
         self.emit_internal_hash_helper();
+        let walk = self.label(GlobalLabels::HashmapGetElement);
+        self.asm.bind(walk);
         self.emit_hashmap_get_element()
     }
 
@@ -225,19 +116,15 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_map.cpp:520-535
     // (emit_i_get_map_element_hash_shared), OTP-29.1.1.
     pub(crate) fn emit_i_get_map_element_hash_shared(&mut self) {
-        let hashmap = self.asm.new_label();
+        let hashmap = self.label(GlobalLabels::HashmapGetElement);
 
         self.asm.emit_ptr_val(ARG1, ARG1);
         self.asm
             .emit(|e| e.mov_rm(RETD, emit_boxed_val(ARG1, 0, 4)));
-        self.asm.emit(|e| e.mov_rr(ARG4D, RETD));
-        self.asm.emit(|e| e.and_ri(ARG4D, HEADER_MAP_SUBTAG_MASK));
-        self.asm.emit(|e| e.cmp_ri(ARG4D, HAMT_SUBTAG_HEAD_FLATMAP));
-        self.asm.short_jcc(CondCode::NE, hashmap);
+        // The rest of the byte, the primary tag, is zero in every header.
+        self.asm.emit(|e| e.cmp_ri(RETB, HAMT_SUBTAG_HEAD_FLATMAP));
+        self.asm.jcc(CondCode::NE, hashmap);
         self.emit_flatmap_get_element();
-
-        self.asm.bind(hashmap);
-        self.emit_hashmap_get_element()
     }
 
     /// `new_map_shared`: calls the GC-aware map constructor with the live X register array.
@@ -1211,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_hash_and_flatmap_helpers_match_erts_dump() {
+    fn flatmap_helper_matches_erts_dump() {
         let Some(dump) = erts_dump("beam_asm_global") else {
             eprintln!("skipping: `erl +JDdump true` unavailable");
             return;
@@ -1221,30 +1108,6 @@ mod tests {
             .iter()
             .position(|line| *line == "global::i_get_map_element_shared:")
             .unwrap();
-        let hash_start = lines[start..]
-            .iter()
-            .position(|line| *line == "mov rcx, rsi")
-            .unwrap()
-            + start;
-        let hash_end = lines[hash_start..]
-            .iter()
-            .position(|line| *line == "add rdi, 8")
-            .unwrap()
-            + hash_start;
-        let hash_lines: Vec<String> = lines[hash_start..hash_end]
-            .iter()
-            .filter(|line| !line.is_empty())
-            .map(|line| erts_to_arinsal(line))
-            .collect();
-
-        let mut ga = BeamGlobalAssembler::declare_labels(
-            crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
-            false,
-        );
-        ga.emit_internal_hash_helper();
-        let hash_expected = gnu_as(&hash_lines).expect("GNU binutils required for JIT dump tests");
-        assert_eq!(ga.asm.a.bytes(Section::Code), hash_expected);
-
         let flatmap_start = lines[start..]
             .iter()
             .position(|line| *line == "mov eax, dword ptr [rdi+6]")

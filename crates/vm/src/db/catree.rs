@@ -13,7 +13,7 @@ use crate::db::dbterm::{
 use crate::db::match_spec::cmp_partly_bound;
 use crate::db::tree::{InsertResult, Node, db_foreach_offheap_tree_common, put_tree_term};
 use crate::db::{
-    DbUpdateHandle, DbUpdateU, NITEMS_COUNTER_ID, SavedKey, SelectModify, TableGuard,
+    DbUpdateHandle, DbUpdateU, LockedHeap, NITEMS_COUNTER_ID, SavedKey, SelectModify, TableGuard,
     TableReadGuard, TreeModifyEnd, key_of,
 };
 use arinsal_erts_process::sched_random::erts_sched_local_random;
@@ -928,16 +928,16 @@ impl DbTableCATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_get_catree), OTP-29.1.1.
-    pub(in crate::db) fn lookup_list<H: arinsal_term::HeapWithOffHeap>(
+    pub(in crate::db) fn lookup_list(
         &self,
         common: &DbTableCommon,
         key: Term,
-        dst: &mut H,
+        dst: LockedHeap<'_>,
     ) -> Term {
         let node = self.find_rlock_valid_base_node(key);
         let result = Node::get(base_root(node), key, common.keypos as usize)
             .map_or(Term::NIL, |object| {
-                object.copy_cons(common.keypos as usize, TREE_DBTERM_OFFSET, dst)
+                object.look_up(common.keypos as usize, TREE_DBTERM_OFFSET, dst)
             });
         self.runlock_base_node(common, node);
         result
@@ -1587,12 +1587,8 @@ pub(super) fn db_finalize_dbterm_catree(ok: bool, handle: &mut DbUpdateHandle<'_
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_get_catree), OTP-29.1.1.
-pub(super) fn db_get_catree(
-    tb: &TableReadGuard<'_>,
-    key: Term,
-    mut ret: ProcessHeapHandle<'_>,
-) -> Term {
-    tb.catree().lookup_list(tb.common(), key, &mut ret)
+pub(super) fn db_get_catree(tb: &TableReadGuard<'_>, key: Term, ret: LockedHeap<'_>) -> Term {
+    tb.catree().lookup_list(tb.common(), key, ret)
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_get_element_catree), OTP-29.1.1.

@@ -25,7 +25,7 @@ use crate::exc::{EXC_BADARG, EXC_BADKEY, EXC_BADMAP};
 
 /// erts `BeamGlobalAssembler::GlobalLabels`: one label per global fragment, in the order of
 /// `beam_global_funcs` (the order the fragments are emitted in), then the labels bound inside
-/// `process_main` and `i_line_breakpoint_trampoline_shared`.
+/// `process_main`, `i_line_breakpoint_trampoline_shared` and `i_get_map_element_shared`.
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (beam_global_funcs,
 // internal_labels, decl_enums), OTP-29.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -268,13 +268,15 @@ pub enum GlobalLabels {
     DoSchedule,
     /// `i_line_breakpoint_cleanup`.
     ILineBreakpointCleanup,
+    /// Beyond erts: `hashmap_get_element`, the walk both map lookup fragments share.
+    HashmapGetElement,
 }
 
 /// Number of global fragments (`emitPtrs.size()`).
 pub const GLOBAL_FRAGMENT_COUNT: usize = 111;
 
 /// Every label, in enum order.
-pub const GLOBAL_LABELS: [GlobalLabels; 115] = [
+pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
     GlobalLabels::ApplyFunShared,
     GlobalLabels::ArithCompareShared,
     GlobalLabels::ArithEqShared,
@@ -390,11 +392,12 @@ pub const GLOBAL_LABELS: [GlobalLabels; 115] = [
     GlobalLabels::ContextSwitchSimplified,
     GlobalLabels::DoSchedule,
     GlobalLabels::ILineBreakpointCleanup,
+    GlobalLabels::HashmapGetElement,
 ];
 
 /// erts `BeamGlobalAssembler::labelNames`, indexed by [`GlobalLabels`].
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (decl_label_names), OTP-29.1.1.
-pub const LABEL_NAMES: [&str; 115] = [
+pub const LABEL_NAMES: [&str; 116] = [
     "apply_fun_shared",
     "arith_compare_shared",
     "arith_eq_shared",
@@ -510,6 +513,7 @@ pub const LABEL_NAMES: [&str; 115] = [
     "context_switch_simplified",
     "do_schedule",
     "i_line_breakpoint_cleanup",
+    "hashmap_get_element",
 ];
 
 impl GlobalLabels {
@@ -1314,6 +1318,14 @@ mod tests {
             ) {
                 // Beyond erts (docs/runtime/nif-call.md); the `nif_call_differential` tests of
                 // arinsal_vm compare what NIFs do with erl.
+                continue;
+            }
+            if matches!(
+                label,
+                GlobalLabels::IGetMapElementShared | GlobalLabels::IGetMapElementHashShared
+            ) {
+                // Beyond erts (docs/runtime/map-lookup.md); the `map_lookup_differential` tests
+                // of arinsal_vm compare lookups with those of erl.
                 continue;
             }
             if label == GlobalLabels::ProcessMain {

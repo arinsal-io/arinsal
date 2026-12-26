@@ -5,12 +5,46 @@ use super::{
     DbLockKind, db_bif_fail, db_bif_get_table, db_bif_lookup_table, db_find_table, db_get_table,
     db_lock_table, db_switch_cret, db_unlock,
 };
-use crate::bif_table::bif_args;
-use crate::db::{DB_INFO, DB_READ, DB_WRITE, EtsError};
+use crate::bif_table::{bif_args, set_bif_arg};
+use crate::db::{DB_INFO, DB_READ, DB_WRITE, EtsError, LockedHeap, LocklessHeap};
 use crate::natives::ets;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{ErtsCodePtr, Term, atoms};
+use arinsal_term::{ErtsCodePtr, Incoming, ProcessHeapHandle, Term, VecHeap, atoms, copy_term};
+
+/// The arguments of a lookup, copied from the heap of the process.
+struct KeptArgs {
+    args: [Term; 2],
+    /// What `args` point to.
+    _heap: VecHeap,
+}
+
+impl KeptArgs {
+    fn copy(reg: *mut Term) -> Self {
+        let mut heap = VecHeap::with_initial_chunk_words(16);
+        let args = bif_args::<2>(reg).map(|arg| copy_term(arg, &mut heap));
+        Self { args, _heap: heap }
+    }
+}
+
+/// Collect to make room for `incoming`, the rows that a lookup has found, so that it copies them
+/// once: a heap fragment is copied again by the collection after the BIF
+/// (docs/runtime/ets-collect-first.md). The lookup holds nothing of the table any more; it is made
+/// again with the arguments that this returns, and uses whatever it finds then, also when the table
+/// or the rows changed meanwhile. `None` if there was no collection, see
+/// `erts_garbage_collect_for_copy`; the registers are as before then.
+///
+/// The arguments are no roots of the collection: they are dead when the caller of the BIF collects
+/// in OTP, and would make the heap larger here.
+// Port of the collection inside a BIF in erts/emulator/beam/erl_process_dict.c (pd_hash_put),
+// OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn make_room(c_p: *mut ProcessHeader, reg: *mut Term, incoming: Incoming) -> Option<KeptArgs> {
+    let kept = KeptArgs::copy(reg);
+    crate::CP::bif_p(c_p)
+        .erts_garbage_collect_for_copy(incoming)
+        .then_some(kept)
+}
 
 /// `ets:lookup/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_lookup_2), OTP-29.1.1.
@@ -19,17 +53,82 @@ pub(crate) extern "C" fn ets_lookup_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
+    let mut no_room = Incoming::default();
+    let ret = ets_lookup(c_p, reg, Some(&mut no_room));
+    if ret.is_non_value() {
+        return ets_lookup_without_value(c_p, reg, &no_room);
+    }
+    ret
+}
+
+/// The first lookup has failed, or there is no room for its rows.
+#[cold]
+#[inline(never)]
+fn ets_lookup_without_value(c_p: *mut ProcessHeader, reg: *mut Term, no_room: &Incoming) -> Term {
+    if no_room.words == 0 {
+        return Term::NON_VALUE;
+    }
+    if let Some(kept) = make_room(c_p, reg, *no_room) {
+        return ets_lookup_collected(c_p, reg, kept);
+    }
+    if crate::CP::bif_p(c_p).process().erts_c_p_state_exiting() {
+        // `freason` of the exit is set, and an error of the lookup would replace it.
+        return Term::NON_VALUE;
+    }
+    // The collection waits for a dirty scheduler. The rows go to a fragment, as in OTP.
+    ets_lookup(c_p, reg, None)
+}
+
+/// The lookup after the collection of [`make_room`].
+fn ets_lookup_collected(c_p: *mut ProcessHeader, reg: *mut Term, mut kept: KeptArgs) -> Term {
+    let ret = ets_lookup(c_p, kept.args.as_mut_ptr(), None);
+    let p = &mut crate::CP::bif_p(c_p);
+    if ret.is_non_value() {
+        // handle_error reads the arguments from the registers.
+        for (index, arg) in kept.args.into_iter().enumerate() {
+            let arg = copy_term(arg, &mut ProcessHeapHandle(p.heap_mut()));
+            set_bif_arg(reg, index, arg);
+        }
+        return ret;
+    }
+    if p.heap().abi.mbuf.is_empty() {
+        p.copied_by_collection();
+    }
+    // The rows have grown. The caller of the BIF cannot collect them: the first collection freed the
+    // fragment that the caller takes for `live_hf_end`. All that is on `mbuf` now is of this BIF.
+    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
+        return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(c_p, 0, ret, reg, 2);
+    }
+    ret
+}
+
+/// One lookup. The non-value with `no_room` set is not an error: the caller has to collect.
+#[inline(always)]
+fn ets_lookup(c_p: *mut ProcessHeader, reg: *mut Term, mut no_room: Option<&mut Incoming>) -> Term {
     const BIF_IX: usize = crate::bif_table::BIF_ETS_LOOKUP_2;
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
-    let tb = db_bif_lookup_table!(c_p, p, tid, BIF_IX, |tb| tb
-        .lookup_lockless(key, ProcessHeapHandle(p.heap_mut())));
-    let ret = (tb.common().meth.db_get)(&tb, key, ProcessHeapHandle(p.heap_mut()));
+    let tb = db_bif_lookup_table!(c_p, p, tid, BIF_IX, |tb| tb.lookup_lockless(
+        key,
+        LocklessHeap::new(ProcessHeapHandle(p.heap_mut()), no_room.as_deref_mut())
+    ));
+    let heap = LockedHeap::new(ProcessHeapHandle(p.heap_mut()), no_room.as_deref_mut());
+    let ret = (tb.common().meth.db_get)(&tb, key, heap);
     db_unlock(tb);
     if ret.is_non_value() {
-        return crate::natives::bif::bif_badarg(c_p);
+        return db_get_without_value(c_p, no_room);
     }
     ret
+}
+
+/// `db_get` has failed, unless it has reported that there is no room.
+#[cold]
+#[inline(never)]
+fn db_get_without_value(c_p: *mut ProcessHeader, no_room: Option<&mut Incoming>) -> Term {
+    if no_room.is_some_and(|rows| rows.words != 0) {
+        return Term::NON_VALUE;
+    }
+    crate::natives::bif::bif_badarg(c_p)
 }
 
 /// `ets:member/2`.
@@ -270,3 +369,6 @@ pub(crate) extern "C" fn ets_super_user_1(
         .set_flag(arinsal_term::pflags::F_ETS_SUPER_USER, enabled);
     Term::atom(atoms::OK)
 }
+
+#[cfg(test)]
+mod tests;

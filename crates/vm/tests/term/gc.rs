@@ -79,6 +79,26 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
     assert_eq!(to_owned(roots[0]).unwrap(), expected);
 }
 
+/// A collection that leaves nothing on the heap can shrink it too. The words that are to follow are
+/// moved by both steps in OTP: one reduction for 10 words, and one for 100 when the heap is resized.
+#[test]
+fn incoming_words_pay_for_the_resize_of_an_empty_heap() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    for (garbage, resized, cost) in [(1000, false, 60), (10_000, true, 66)] {
+        for full_sweep in [false, true] {
+            let mut heap = ProcessHeap::with_words(garbage + 100);
+            let _ = heap.alloc_halloc(garbage);
+            if full_sweep {
+                heap.request_full_sweep();
+            }
+            let stats = heap.collect(&mut [], &mut [], 600);
+            assert_eq!(stats.words_copied, 0);
+            assert_eq!(stats.resized, resized);
+            assert_eq!((stats.reductions, stats.cost(600)), (1, cost));
+        }
+    }
+}
+
 /// A node value without host structures.
 struct NoHost;
 

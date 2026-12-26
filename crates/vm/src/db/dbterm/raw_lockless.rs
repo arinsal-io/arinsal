@@ -12,7 +12,7 @@
 
 use super::super::hash::HashNode;
 use super::super::raw::hash_table::free_segment_nt;
-use super::super::{DbTableCommon, EtsError};
+use super::super::{DbTableCommon, EtsError, LocklessHeap};
 use super::{
     FLAT_IMMED_BIT, HASH_DBTERM_OFFSET, HashDbTerm, StoredTerm, VERSION_MASK, VERSION_ONE,
 };
@@ -670,13 +670,15 @@ fn copy_part(
 /// `[Object]` of a set row; `None` when a writer changed it meanwhile.
 // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
 #[inline(always)]
-pub(in crate::db) fn copy_set_row(row: &HashNode, dst: &mut ProcessHeapHandle<'_>) -> Option<Term> {
+pub(in crate::db) fn copy_set_row(row: &HashNode, mut dst: LocklessHeap<'_>) -> Option<Term> {
     let version = version(row)?;
     let part = row_words(row, version);
     let words = part.len();
-    let hp = dst.alloc_halloc(words + 2);
+    let Some(hp) = dst.halloc(words + 2, std::iter::once(&**row)) else {
+        return Some(Term::NON_VALUE);
+    };
     let block = (hp, hp.wrapping_add(words + 2));
-    if !copy_part(row, version, part, block, dst) {
+    if !copy_part(row, version, part, block, &mut dst.heap) {
         return None;
     }
     // SAFETY: the allocation has two more words after the copied tuple.
@@ -693,14 +695,16 @@ pub(in crate::db) fn copy_set_row(row: &HashNode, dst: &mut ProcessHeapHandle<'_
 pub(in crate::db) fn copy_bag_rows(
     rows: &[&HashNode],
     keypos: usize,
-    dst: &mut ProcessHeapHandle<'_>,
+    mut dst: LocklessHeap<'_>,
 ) -> Term {
     let size = rows.iter().map(|row| row.term_size_words() + 2).sum();
-    let start = dst.alloc_halloc(size);
+    let Some(start) = dst.halloc(size, rows.iter().map(|row| &***row)) else {
+        return Term::NON_VALUE;
+    };
     let mut hp = start;
     let mut list = Term::NIL;
     for row in rows {
-        let (copied, next) = row.copy_cons_at(keypos, HASH_DBTERM_OFFSET, hp, dst, list);
+        let (copied, next) = row.copy_cons_at(keypos, HASH_DBTERM_OFFSET, hp, &mut dst.heap, list);
         list = copied.expect("an uncompressed row");
         hp = next;
     }

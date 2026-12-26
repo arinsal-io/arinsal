@@ -34,6 +34,12 @@ CASE_GRACE = 60.0
 CASE_START = re.compile(r"^ARINSAL_CASE_START (\S+) (\d+)$")
 CASE_END = re.compile(r"^ARINSAL_CASE_END (\S+)$")
 
+# A port closes only when its output is written. Two ends of one connection in one node, both with
+# full queues and nobody left to read (gen_tcp_misc:bidirectional_traffic), never get there, not in
+# erl either, and halt/0 waits for them without a limit. After this one, in milliseconds, the node
+# exits with 255; the results are read from the logs, which are complete by then.
+HALT = "halt(0, [{flush_timeout, 20000}])."
+
 
 def run(cmd: list[str], timeout: int, **kwargs: object) -> subprocess.CompletedProcess[str]:
     """Run cmd in its own process group and kill the whole group at the time limit.
@@ -293,12 +299,12 @@ def run_one(exe: str, name: str, logdir: pathlib.Path, build: pathlib.Path, limi
             expr = (
                 "R=ct:run_testspec([{suites,\"" + str(directory) + "\"," + name + "_SUITE},"
                 + "{skip_cases,\"" + str(directory) + "\"," + name + "_SUITE,[" + cases + "],\"hangs on Arinsal\"},"
-                + "{logdir,\"" + str(logdir) + "\"}" + extra + "]), io:format(\"OTP_SUITE_RESULT=~p~n\",[R]), halt()."
+                + "{logdir,\"" + str(logdir) + "\"}" + extra + "]), io:format(\"OTP_SUITE_RESULT=~p~n\",[R]), " + HALT
             )
         else:
             expr = (
                 "R=ct:run_test([{dir,\"" + str(directory) + "\"},{suite," + name
-                + "_SUITE},{logdir,\"" + str(logdir) + "\"}" + extra + "]), io:format(\"OTP_SUITE_RESULT=~p~n\",[R]), halt()."
+                + "_SUITE},{logdir,\"" + str(logdir) + "\"}" + extra + "]), io:format(\"OTP_SUITE_RESULT=~p~n\",[R]), " + HALT
             )
         # `-noinput` must follow `-noshell`: user_sup applies repeated user
         # configuration flags in order, and a later `-noshell` restores cooked input.

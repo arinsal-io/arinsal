@@ -11,7 +11,7 @@ use similar_asserts::assert_eq;
 use std::collections::HashSet;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 #[test]
@@ -136,15 +136,19 @@ fn random_use_of_a_pool() {
             }
         }
     };
+    // Blocks come back after thread progress. Schedulers that have nothing but this work, as in
+    // OTP, move it only when all are idle for a moment: they begin each round together.
+    let round = Barrier::new(SCHEDULERS);
     let run_threads = || {
         std::thread::scope(|scope| {
             for thread in 0..SCHEDULERS + 2 {
-                let (pool, passed, taken) = (&pool, &passed, &taken);
+                let (pool, passed, taken, round) = (&pool, &passed, &taken, &round);
                 scope.spawn(move || {
                     let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(thread as u64 + 1);
                     for _ in 0..800 {
                         if thread < SCHEDULERS {
                             let shared = (Arc::clone(pool), Arc::clone(passed), Arc::clone(taken));
+                            round.wait();
                             state = run_on_scheduler(thread + 1, move || {
                                 run(
                                     thread as isize,

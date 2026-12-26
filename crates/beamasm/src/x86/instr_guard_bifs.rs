@@ -556,9 +556,11 @@ impl BeamModuleAssembler {
         self.mov_arg_from_reg(dst.into(), ARG2)
     }
 
-    /// Emits `is_map_key/2`, specializing a known map argument.
+    /// Emits `is_map_key/2`: the test for a map as in `map_get/2`, then the lookup. Any other
+    /// source fails the guard, or raises through the BIF.
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:554-586
-    // (emit_bif_is_map_key), OTP-29.1.1.
+    // (emit_bif_is_map_key), OTP-29.1.1, which calls the BIF for every source that is not known
+    // to be a map.
     pub fn emit_bif_is_map_key(
         &mut self,
         bif: ArgWord,
@@ -567,26 +569,52 @@ impl BeamModuleAssembler {
         src: ArgSource,
         dst: ArgRegister,
     ) {
-        use super::beam_asm::register::{ARG1, ARG2, RET};
-        if !self.exact_type(src.into(), type_id::MAP) {
+        use super::beam_asm::register::{ARG1, ARG2, RET, RETB};
+        let map = ArgVal::from(src);
+        if self.masked_types(map, type_id::MAP) == type_id::NONE {
             return self.emit_i_bif2(key, src, fail, bif, dst);
         }
-        let key = ArgVal::from(key);
-        self.mov_arg_to_reg(ARG1, src.into());
-        self.mov_arg_to_reg(ARG2, key);
-        if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE)
+        let not_map = (!self.exact_type(map, type_id::MAP)).then(|| {
+            fail_label(self, fail)
+                .map_or_else(|| (self.asm.new_label(), true), |fail| (fail, false))
+        });
+        self.mov_arg_to_reg(ARG1, map);
+        self.mov_arg_to_reg(ARG2, key.into());
+        if let Some((not_map, _)) = not_map {
+            self.emit_is_boxed_source(not_map, map, ARG1, Distance::Long);
+            if self.masked_types(map, type_id::MAYBE_BOXED) != type_id::MAP {
+                let boxed = self.asm.emit_ptr_val(RET, ARG1);
+                self.asm
+                    .emit(|e| e.mov_rm(RET, emit_boxed_val(boxed, 0, 8)));
+                self.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK));
+                self.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_MAP));
+                self.asm.jcc(CondCode::NE, not_map);
+            }
+        }
+        let absent = if self.maybe_one_of(key.into(), type_id::MAYBE_IMMEDIATE)
             && BeamAssembler::has_cpu_feature(CpuFeature::Bmi2)
         {
             let fragment = self.ga_get(GlobalLabels::IGetMapElementShared);
             self.safe_fragment_call(fragment);
-            self.emit_cond_to_bool(CondCode::NE, dst)
+            CondCode::NE
         } else {
             self.asm.emit_enter_runtime(Update::NONE);
             self.asm.runtime_call(addr(get_map_element as *const ()));
             self.asm.emit_leave_runtime(Update::NONE);
             self.asm.emit_test_the_non_value(RET);
-            self.emit_cond_to_bool(CondCode::E, dst)
+            CondCode::E
+        };
+        self.asm.mov_imm(RET, Term::atom(atoms::TRUE).word());
+        self.asm.mov_imm(ARG1, Term::atom(atoms::FALSE).word());
+        self.asm.emit(|e| e.cmovcc_rr(absent, RET, ARG1));
+        if let Some((not_map, true)) = not_map {
+            let done = self.asm.new_label();
+            self.asm.short_jmp(done);
+            self.asm.bind(not_map);
+            self.emit_i_bif_call(&[key.into(), map], bif);
+            self.asm.bind(done);
         }
+        self.mov_arg_from_reg(dst.into(), RET)
     }
 
     /// Emits `map_get/2`, including the body and guard error paths.
