@@ -8,7 +8,7 @@ use arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES;
 use arinsal_beamasm::common::beam_code::BeamCodeHeader;
 use arinsal_beamasm::common::types::ArgType;
 use arinsal_beamops::beam_opcodes::{
-    op_aligned_label_Lt, op_i_func_label_L, op_int_code_end, op_label_L,
+    op_aligned_label_Lt, op_i_func_label_L, op_int_code_end, op_label_L, op_nif_start,
 };
 use arinsal_beamops::{BeamOpArg, LoaderState, ReadStep, TAG_F};
 use arinsal_beamops::{BeamReplaySource, ModuleLiteral};
@@ -563,13 +563,11 @@ impl arinsal_beamjit::Replay for Recorder<'_> {
         }
     }
 
-    fn emit(
-        &mut self,
-        // Only a replay that skips functions positions the loader.
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] stp: &mut LoaderState,
-        specific: u16,
-    ) -> bool {
+    fn emit(&mut self, stp: &mut LoaderState, specific: u16) -> bool {
         if specific != op_i_func_label_L {
+            if self.emitting.is_none() && specific == op_nif_start {
+                stp.mark_nif();
+            }
             return self.emitting.is_some();
         }
         let function = self.selected;
@@ -585,6 +583,10 @@ impl arinsal_beamjit::Replay for Recorder<'_> {
             return true;
         }
         self.emitting = None;
+        // The generators follow the emitted instructions of the functions before: `gen.func_end`
+        // pads a function by the count of functions and by which of them started with
+        // `nif_start` (`stp->function_number`, `stp->load_hdr->are_nifs`).
+        stp.seek_function(function + 1);
         // The label of the function after an emitted one ends that function's code.
         after_emitted
     }

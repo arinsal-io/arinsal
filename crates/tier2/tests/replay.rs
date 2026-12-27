@@ -316,3 +316,32 @@ fn partial_replay_matches_full_compiler() {
     let covered = check_app("compiler", &modules);
     assert!(covered.trampolines > 0);
 }
+
+/// Modules with a `-nifs()` attribute: whether the load pads a function follows from the
+/// `nif_start` of the functions before it, which a partial replay may skip.
+#[test]
+fn partial_replay_matches_full_modules_with_nifs() {
+    check_app("crypto", &["crypto"]);
+    check_app("kernel", &["prim_tty"]);
+    check_app("stdlib", &["zstd"]);
+}
+
+/// The other modules of OTP with native functions: those that mark them from the first function
+/// on, in the middle, or only once, and the preloaded ones.
+#[test]
+fn partial_replay_matches_full_other_modules_with_nifs() {
+    check_app(
+        "erts",
+        &[
+            "erl_tracer",
+            "prim_buffer",
+            "prim_file",
+            "prim_net",
+            "prim_socket",
+            "zlib",
+        ],
+    );
+    check_app("asn1", &["asn1rt_nif"]);
+    check_app("public_key", &["pubkey_os_cacerts"]);
+    check_app("runtime_tools", &["dyntrace"]);
+}

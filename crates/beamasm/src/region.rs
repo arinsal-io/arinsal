@@ -172,23 +172,21 @@ impl RegionMemory {
         self.memory.read(offset, bytes)
     }
 
-    /// Unseals the sealed region for writing, as `erts_unseal_module` unseals module code
-    /// before a patch.
-    pub fn unseal(&mut self) {
-        beamasm_unseal_module(
-            self.memory.as_ptr(),
-            self.memory.as_rw_ptr().cast_mut(),
-            self.len,
-        );
-    }
-
     /// Seals the region for execution and flushes the instruction cache.
     pub fn seal(&mut self) {
         let rx = self.memory.as_ptr();
         let rw = self.memory.as_rw_ptr().cast_mut();
         beamasm_seal_module(rx, rw, self.len);
+        self.flush_icache();
+    }
+
+    /// Flushes the instruction cache of the region after stores through [`Self::writable`], and
+    /// leaves the access of this thread to code memory as it is. For stores made while the caller
+    /// has module code unsealed: where the access is one switch per thread (MAP_JIT on Apple
+    /// Silicon), [`Self::seal`] would end the caller's access to the module too.
+    pub fn flush_icache(&self) {
         #[cfg(target_arch = "x86_64")]
-        beamasm_flush_icache(rx, self.len);
+        beamasm_flush_icache(self.memory.as_ptr(), self.len);
         #[cfg(target_arch = "aarch64")]
         self.memory.flush(0, self.len).expect("flush region icache");
     }
@@ -234,8 +232,14 @@ mod tests {
 
         region.writable(0, 4).unwrap().copy_from_slice(&[0x90; 4]);
         region.seal();
-        region.unseal();
-        assert_eq!(region.writable(0, 4).unwrap(), &[0x90; 4]);
+        let mut bytes = [0; 4];
+        region.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x90; 4]);
+        // A store into the sealed region, as an unlink makes it inside the unseal of the module.
+        region.writable(0, 4).unwrap().copy_from_slice(&[0xCC; 4]);
+        region.flush_icache();
+        region.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xCC; 4]);
         region.seal();
 
         drop(region);

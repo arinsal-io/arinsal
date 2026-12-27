@@ -1129,9 +1129,10 @@ pub(crate) fn erts_tier2_unlink_unsealed(
         });
     } else {
         // A process scheduled out at a resume point continues in the baseline from now on: each
-        // point becomes a jump to the instruction it stands for. The region is unsealed and sealed
-        // around the stores as module code is around a patch.
-        memory.unseal();
+        // point becomes a jump to the instruction it stands for. The stores are made in the
+        // caller's unseal of `instance`, which is the access of this thread to all code memory
+        // where that is one switch per thread: the caller still stores its own flag into the
+        // module after this, and seals then.
         for point in &entry.resume_points {
             let at = memory.rx_addr() + point.region_offset as usize;
             let word = arinsal_beamasm::tier2_exit::tier2_resume_patch(
@@ -1141,7 +1142,7 @@ pub(crate) fn erts_tier2_unlink_unsealed(
             .expect("region placed in its module's window");
             super::raw::store_region_word(&mut memory, point.region_offset as usize, word);
         }
-        memory.seal();
+        memory.flush_icache();
         retire_region_memory(arinsal_tier2_rt::Retired::Resumable {
             memory,
             trap: entry.trap,
