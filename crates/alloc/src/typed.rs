@@ -1,7 +1,7 @@
 //! Typed ERTS allocations with pointer-stable ownership.
 // Port of erts/emulator/beam/erl_alloc.c and erl_alloc.h, OTP-29.1.1.
 
-use crate::alloc_util::{AllocError, CarrierPool};
+use crate::alloc_util::{AllocError, CarrierPool, FreePagesLook};
 use crate::instances::{InstanceAllocation, NOT_FIX, ThreadSpecificAllocators};
 use crate::raw::{BinaryView, OwnedBinaryRef, WordView};
 use arinsal_thr_progress::InitOnceStatic;
@@ -2078,25 +2078,41 @@ pub fn erts_alloc_fix_alloc_shrink(ix: usize, flgs: u32) -> u32 {
         .unwrap_or_default()
 }
 
-/// `ERTS_SSI_AUX_WORK_FREE_PAGES` of the scheduler with allocator index `ix`: one look at the
-/// free blocks of its instances.
+/// The thread-specific allocator instances of the scheduler with allocator index `ix`.
+fn instances_of_scheduler(ix: usize) -> impl Iterator<Item = usize> {
+    (crate::raw::ERTS_ALC_A_MIN..=crate::raw::ERTS_ALC_A_MAX)
+        .filter(|&alloc_no| crate::raw::allocator_info_entry(alloc_no).thr_spec != 0)
+        .filter_map(move |alloc_no| allocator_instance(alloc_no, ix))
+}
+
+/// Starts a look at the free blocks of the instances of the scheduler with allocator index `ix`.
 // Beyond erts (docs/runtime/resident-memory.md).
-pub fn erts_alloc_give_back_free_pages(ix: usize) {
-    let mut more = false;
-    for alloc_no in crate::raw::ERTS_ALC_A_MIN..=crate::raw::ERTS_ALC_A_MAX {
-        if crate::raw::allocator_info_entry(alloc_no).thr_spec != 0
-            && let Some(owner) = allocator_instance(alloc_no, ix)
-        {
-            more |= ThreadSpecificAllocators::give_back_free_pages(owner);
+pub fn erts_alloc_begin_free_pages_look(ix: usize) {
+    instances_of_scheduler(ix).for_each(ThreadSpecificAllocators::begin_free_pages_look);
+}
+
+/// One step of that look; returns where the look of the scheduler stands. At its end the
+/// periodic request for `ERTS_SSI_AUX_WORK_FREE_PAGES` ends too, unless an instance is due for
+/// another look.
+// Beyond erts (docs/runtime/resident-memory.md).
+pub fn erts_alloc_give_back_free_pages(ix: usize) -> FreePagesLook {
+    let mut left = crate::alloc_util::FREE_PAGES_STEP;
+    let mut look = FreePagesLook::Done;
+    for owner in instances_of_scheduler(ix) {
+        match ThreadSpecificAllocators::give_back_free_pages(owner, &mut left) {
+            FreePagesLook::Unfinished => return FreePagesLook::Unfinished,
+            FreePagesLook::Again => look = FreePagesLook::Again,
+            FreePagesLook::Done => {}
         }
     }
-    if !more {
+    if look == FreePagesLook::Done {
         arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout(
             ix,
             crate::alloc_util::ERTS_SSI_AUX_WORK_FREE_PAGES,
             false,
         );
     }
+    look
 }
 
 /// Bytes of the fixed-size type `allocation_type` allocated and in use on `instance`

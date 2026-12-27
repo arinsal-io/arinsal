@@ -579,7 +579,7 @@ pub(super) fn handle_aux_work(
     }
     ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK;
     if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK != 0 {
-        aux_work = handle_mseg_cache_check(tid, aux_work);
+        aux_work = handle_mseg_cache_check(esdp, tid, aux_work);
         if aux_work & !ignore == 0 {
             return aux_work;
         }
@@ -618,7 +618,7 @@ pub(super) fn handle_aux_work(
     ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES;
     if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES != 0 {
         ssi::unset_aux_work_flags_mb(ssi, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES);
-        arinsal_alloc::typed::erts_alloc_give_back_free_pages(tid);
+        handle_free_pages(esdp.expect("only schedulers ask for looks at their free blocks"));
         aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FREE_PAGES;
         if aux_work & !ignore == 0 {
             return aux_work;
@@ -641,6 +641,49 @@ pub(super) fn handle_aux_work(
         }
     }
     aux_work
+}
+
+/// Milliseconds between two steps of a look at the free blocks of a scheduler.
+const FREE_PAGES_PAUSE: u64 = 1;
+/// Milliseconds from the end of a look to the start of the next one: a free block that has
+/// its pages given back was the same free block for at least that long.
+const FREE_PAGES_AGE: u64 = 1000;
+
+/// The periodic request for a look at the free blocks of the scheduler's allocators. It starts
+/// the first look; the steps and the looks that follow are timed by the look itself.
+// Beyond erts (docs/runtime/resident-memory.md).
+fn handle_free_pages(esdp: &ErtsSchedulerData) {
+    if !esdp.free_pages_look.get() {
+        free_pages_look(esdp);
+    }
+}
+
+/// Start a look and make its first step.
+fn free_pages_look(esdp: &ErtsSchedulerData) {
+    arinsal_alloc::typed::erts_alloc_begin_free_pages_look(esdp.aux_work_data.sched_id);
+    free_pages_step(esdp);
+}
+
+/// One step of the look, and the timer for what follows: the next step, with processes running
+/// in between, or the next look.
+fn free_pages_step(esdp: &ErtsSchedulerData) {
+    use arinsal_alloc::alloc_util::FreePagesLook;
+    let look = arinsal_alloc::typed::erts_alloc_give_back_free_pages(esdp.aux_work_data.sched_id);
+    esdp.free_pages_look.set(look != FreePagesLook::Done);
+    let (pause, timeout): (_, fn(*mut std::ffi::c_void)) = match look {
+        FreePagesLook::Unfinished => (FREE_PAGES_PAUSE, free_pages_step_timeout),
+        FreePagesLook::Again => (FREE_PAGES_AGE, free_pages_look_timeout),
+        FreePagesLook::Done => return,
+    };
+    super::timer::erts_start_timer_callback(pause, timeout, std::ptr::null_mut());
+}
+
+fn free_pages_step_timeout(_arg: *mut std::ffi::c_void) {
+    erts_get_scheduler_data(free_pages_step).expect("timers expire on schedulers");
+}
+
+fn free_pages_look_timeout(_arg: *mut std::ffi::c_void) {
+    erts_get_scheduler_data(free_pages_look).expect("timers expire on schedulers");
 }
 
 /// Signal that the current aux-work thread has more yielded aux work to run.
@@ -802,13 +845,15 @@ fn handle_async_ready_clean(aux_work_data: &ErtsAuxWorkData, tid: usize, aux_wor
     }
 }
 
-// Port of erts/emulator/beam/erl_process.c:2057 (handle_fix_alloc), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c:2057 (handle_fix_alloc), OTP-29.1.1. erts clears the two
+// flags first and passes the rest: 0, which frees every unused block, or the flags of other work,
+// which free none for as long as there is other work.
 fn handle_fix_alloc(tid: usize, mut aux_work: u32) -> u32 {
     let fix_alloc = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM
         | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC;
     ssi::unset_aux_work_flags_mb(&ssi::aligned_sched_sleep_info()[tid], fix_alloc);
+    let res = arinsal_alloc::typed::erts_alloc_fix_alloc_shrink(tid, aux_work & fix_alloc);
     aux_work &= !fix_alloc;
-    let res = arinsal_alloc::typed::erts_alloc_fix_alloc_shrink(tid, aux_work);
     if res != 0 {
         set_aux_work_flags_tid(tid, res);
         aux_work |= res;
@@ -817,11 +862,36 @@ fn handle_fix_alloc(tid: usize, mut aux_work: u32) -> u32 {
 }
 
 // Port of erts/emulator/beam/erl_process.c (handle_mseg_cache_check), OTP-29.1.1.
-fn handle_mseg_cache_check(tid: usize, aux_work: u32) -> u32 {
+fn handle_mseg_cache_check(esdp: Option<&ErtsSchedulerData>, tid: usize, aux_work: u32) -> u32 {
     let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK;
     ssi::unset_aux_work_flags_mb(&ssi::aligned_sched_sleep_info()[tid], flag);
-    arinsal_alloc::mseg::erts_mseg_cache_check();
+    if arinsal_alloc::mseg::erts_mseg_cache_check() {
+        if esdp.is_some() {
+            start_mseg_cache_check_timer();
+        } else {
+            // The aux thread runs no processes that would wait.
+            while arinsal_alloc::mseg::erts_mseg_cache_check_step() {}
+        }
+    }
     aux_work & !flag
+}
+
+/// Milliseconds between two steps of a check of the segment cache, in which processes run.
+const MSEG_CACHE_CHECK_PAUSE: u64 = 1;
+
+// Beyond erts (docs/runtime/segment-cache.md).
+fn start_mseg_cache_check_timer() {
+    super::timer::erts_start_timer_callback(
+        MSEG_CACHE_CHECK_PAUSE,
+        mseg_cache_check_timeout,
+        std::ptr::null_mut(),
+    );
+}
+
+fn mseg_cache_check_timeout(_arg: *mut std::ffi::c_void) {
+    if arinsal_alloc::mseg::erts_mseg_cache_check_step() {
+        start_mseg_cache_check_timer();
+    }
 }
 
 // Port of erts/emulator/beam/erl_process.c:2200-2230 (handle_canceled_timers), OTP-29.1.1.

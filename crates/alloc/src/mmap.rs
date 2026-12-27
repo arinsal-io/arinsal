@@ -303,6 +303,21 @@ fn in_superaligned_area(mm: &ErtsMemMapper, l: &ErtsMemMapperLocked, ptr: usize)
     ptr.wrapping_sub(sa_bot) < l.sa_top.wrapping_sub(sa_bot)
 }
 
+/// Whether the mapped pages at `a` and at `b` can be parts of one segment: both outside of the
+/// supercarrier or in the same of its areas.
+pub fn erts_mmap_same_area(mm: &'static ErtsMemMapper, a: usize, b: usize) -> bool {
+    if !mm.fixed().supercarrier {
+        return true;
+    }
+    match (in_supercarrier(mm, a), in_supercarrier(mm, b)) {
+        (true, true) => {
+            let l = mm.lock();
+            in_superaligned_area(mm, &l, a) == in_superaligned_area(mm, &l, b)
+        }
+        (a, b) => a == b,
+    }
+}
+
 // Port of erl_mmap.c (alloc_desc_insert_free_seg), OTP-29.1.1.
 fn alloc_desc_insert_free_seg(
     mm: &ErtsMemMapper,
@@ -487,7 +502,14 @@ fn supercarrier_mmap(
             let desc_end = desc.end();
             l.sa_map.resize(desc, end, desc_end);
             if start != seg {
-                start += alloc_desc_insert_free_seg(mm, l, false, start, seg);
+                // erl_mmap.c gives these pages to `sua.map`, here and where `sa.top` moves
+                // below, though they lie in the superaligned area (the branch above keeps them
+                // in `sa.map`). erts_munmap picks the map by the address, so they never met
+                // their free neighbours again, `sa.top` could not go below them, a segment made
+                // of them was counted by one area when mapped and by the other when unmapped,
+                // and a free segment lay before `sua.bot` (ERTS_MMAP_ASSERT(!prev)). Here they
+                // stay in the map of their area.
+                start += alloc_desc_insert_free_seg(mm, l, true, start, seg);
                 if start != seg {
                     (fixed.unreserve_physical)(start, seg - start);
                 }
@@ -508,7 +530,7 @@ fn supercarrier_mmap(
             l.sa_top = end;
             l.size_sc_inc(true, asize);
             if start != seg {
-                start += alloc_desc_insert_free_seg(mm, l, false, start, seg);
+                start += alloc_desc_insert_free_seg(mm, l, true, start, seg);
                 if start != seg {
                     (fixed.unreserve_physical)(start, seg - start);
                 }
@@ -711,7 +733,9 @@ pub fn erts_mremap(
             }
             let new_ptr = crate::raw::mmap::os_mremap(ptr, old_size, asize);
             if new_ptr == 0 {
-                return 0;
+                // The kernel resizes one mapping only. A segment from the cache of erl_mseg.c can
+                // lie in two that it mapped side by side (docs/runtime/segment-cache.md).
+                return remap_move(mm, flags, ptr, old_size, sizep);
             }
             if asize > old_size {
                 mm.os_used.fetch_add(asize - old_size, Relaxed);

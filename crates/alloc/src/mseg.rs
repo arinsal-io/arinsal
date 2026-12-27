@@ -1,14 +1,20 @@
 //! Port of erts/emulator/sys/common/erl_mseg.c and erl_mseg.h, OTP-29.1.1.
 
+mod cache;
+
 use crate::instances::thread_alloc_ix;
 use crate::mmap::{
-    ERTS_DFLT_MMAPPER, ERTS_MMAPFLG_SUPERALIGNED, erts_mmap, erts_mremap, erts_munmap,
+    ERTS_DFLT_MMAPPER, ERTS_MMAPFLG_SUPERALIGNED, erts_mmap, erts_mmap_same_area, erts_mremap,
+    erts_munmap,
 };
-use crate::raw::mseg::{aligned_mseg_allctr_init, erts_mseg_allctr_ix, with_mseg_allctr};
+use crate::raw::mseg::{
+    aligned_mseg_allctr_init, erts_mseg_allctr_ix, mseg_allctrs_checked_by, with_mseg_allctr,
+};
 use crate::raw::{ERTS_MMAP_SUPERALIGNED_BITS, page_size};
 use arinsal_erts_process::aux_work_tmo::{
     ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, erts_set_aux_work_timeout,
 };
+use cache::{FreeRange, FreeRanges};
 
 /// `ERTS_MSEG_FLG_NONE` (erl_mseg.h).
 pub const ERTS_MSEG_FLG_NONE: u32 = 0;
@@ -20,8 +26,12 @@ const MSEG_ALIGN_BITS: u32 = ERTS_MMAP_SUPERALIGNED_BITS;
 /// `MSEG_ALIGNED_SIZE` (erl_mseg.h).
 pub const MSEG_ALIGNED_SIZE: usize = 1 << MSEG_ALIGN_BITS;
 
-const CACHE_AREAS: usize = 32 - MSEG_ALIGN_BITS as usize;
 const MAX_CACHE_SIZE: usize = 30;
+
+/// Bytes a step of a cache check destroys, a multiple of the size of every kind of segment.
+/// Unmapping them takes the system some 0.1 ms.
+const CHECK_STEP: usize = 1 << 20;
+const _: () = assert!(CHECK_STEP.is_multiple_of(MSEG_ALIGNED_SIZE));
 
 /// `ALIGNED_CEILING(X)` (erl_mseg.c).
 const fn aligned_ceiling(x: usize) -> usize {
@@ -48,14 +58,6 @@ const fn ceil_2pow(x: usize) -> usize {
         i >>= 1;
     }
     x + 1
-}
-
-/// `SIZE_TO_CACHE_AREA_IDX(S)` (erl_mseg.c): `LSB(S) - MSEG_ALIGN_BITS` for a power of two.
-fn size_to_cache_area_idx(size: usize) -> isize {
-    // `LSB` is the de Bruijn lookup of the lowest set bit of the low 32 bits.
-    let low = size as u32;
-    let lsb = if low == 0 { 0 } else { low.trailing_zeros() };
-    lsb as isize - MSEG_ALIGN_BITS as isize
 }
 
 /// `MSEG_FLG_IS_2POW(X)` (erl_mseg.c).
@@ -212,30 +214,6 @@ pub struct InstanceInfo {
     pub calls: MsegCalls,
 }
 
-/// `cache_t` (erl_mseg.c): a node of a circular queue, its links being indexes into
-/// [`ErtsMsegAllctrState::cache`].
-#[derive(Clone, Copy)]
-struct CacheT {
-    size: usize,
-    seg: usize,
-    next: u8,
-    prev: u8,
-}
-
-/// Index of `cache_unpowered_node` in [`ErtsMsegAllctrState::cache`].
-const CACHE_UNPOWERED_NODE: usize = MAX_CACHE_SIZE;
-/// Index of `cache_powered_node[i]`.
-const fn cache_powered_node(i: usize) -> usize {
-    MAX_CACHE_SIZE + 1 + i
-}
-/// Index of `cache_free`.
-const CACHE_FREE: usize = MAX_CACHE_SIZE + 1 + CACHE_AREAS;
-/// `cache[]`, `cache_unpowered_node`, `cache_powered_node[]` and `cache_free`, in the order of
-/// `ErtsMsegAllctr_t`.
-const CACHE_NODES: usize = CACHE_FREE + 1;
-
-const _: () = assert!(CACHE_NODES <= u8::MAX as usize);
-
 #[derive(Clone, Copy, Default)]
 struct SegmentsCurrent {
     watermark: usize,
@@ -262,10 +240,19 @@ struct Segments {
 // Port of erts/emulator/sys/common/erl_mseg.c (ErtsMsegAllctr_t), OTP-29.1.1.
 pub(crate) struct ErtsMsegAllctrState {
     ix: usize,
+    /// The aux work thread that checks the cache: the scheduler of the instance, or the aux
+    /// thread (0) for an instance that belongs to none.
+    check_ix: usize,
     is_init_done: bool,
     is_cache_check_scheduled: bool,
-    cache: [CacheT; CACHE_NODES],
-    cache_size: isize,
+    /// A check has not yet destroyed all it is to destroy; its next step will come.
+    is_check_unfinished: bool,
+    /// `cache_unpowered_node` and `cache_powered_node`, by [`mseg_flg_is_2pow`]; together at most
+    /// `max_cache_size` ranges.
+    cache: [FreeRanges; 2],
+    /// The most bytes in use at one time (`segments.current.sz`), in this period between two
+    /// checks of the cache and in the one before.
+    peak: [usize; 2],
     cache_hits: usize,
     segments: Segments,
     max_cache_size: usize,
@@ -311,6 +298,7 @@ impl ErtsMsegAllctrState {
         if s.max.sz < s.current.sz {
             s.max.sz = s.current.sz;
         }
+        self.peak[0] = self.peak[0].max(self.segments.current.sz);
     }
 
     // Port of erl_mseg.c (ERTS_MSEG_DEALLOC_STAT), OTP-29.1.1.
@@ -324,13 +312,16 @@ impl ErtsMsegAllctrState {
     fn realloc_stat(&mut self, osz: usize, nsz: usize) {
         debug_assert!(self.segments.current.sz >= osz);
         self.segments.current.sz = self.segments.current.sz - osz + nsz;
+        self.peak[0] = self.peak[0].max(self.segments.current.sz);
     }
 
     // Port of erl_mseg.c (schedule_cache_check), OTP-29.1.1.
     fn schedule_cache_check(&mut self) {
         if !self.is_cache_check_scheduled && self.is_init_done {
-            erts_set_aux_work_timeout(self.ix, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, true);
+            erts_set_aux_work_timeout(self.check_ix, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, true);
             self.is_cache_check_scheduled = true;
+            // No period has ended since the cache was empty.
+            self.peak = [self.segments.current.sz + self.cached_bytes(), 0];
         }
     }
 
@@ -372,236 +363,177 @@ impl ErtsMsegAllctrState {
         new_seg
     }
 
-    // Port of erl_util_queue.h (erts_circleq_*) on the index links of `cache`.
-    fn circleq_is_empty(&self, q: usize) -> bool {
-        self.cache[q].next as usize == q
-    }
-    fn circleq_head(&self, q: usize) -> usize {
-        self.cache[q].next as usize
-    }
-    fn circleq_tail(&self, q: usize) -> usize {
-        self.cache[q].prev as usize
-    }
-    fn circleq_remove(&mut self, n: usize) {
-        let CacheT { next, prev, .. } = self.cache[n];
-        self.cache[next as usize].prev = prev;
-        self.cache[prev as usize].next = next;
-        self.cache[n].next = n as u8;
-        self.cache[n].prev = n as u8;
-    }
-    fn circleq_push_head(&mut self, q: usize, n: usize) {
-        let head = self.cache[q].next;
-        self.cache[n].next = head;
-        self.cache[n].prev = q as u8;
-        self.cache[head as usize].prev = n as u8;
-        self.cache[q].next = n as u8;
+    /// Segments in the cache (`cache_size`).
+    fn cache_size(&self) -> usize {
+        self.cache.iter().map(FreeRanges::no).sum()
     }
 
-    // Port of erl_mseg.c (mseg_cache_clear_node), OTP-29.1.1.
-    fn mseg_cache_clear_node(&mut self, c: usize) {
-        self.cache[c] = CacheT {
-            size: 0,
-            seg: 0,
-            next: c as u8,
-            prev: c as u8,
-        };
+    fn cached_bytes(&self) -> usize {
+        self.cache.iter().map(FreeRanges::size).sum()
     }
 
-    // Port of erl_mseg.c (cache_bless_segment), OTP-29.1.1.
-    fn cache_bless_segment(&mut self, seg: usize, size: usize, flags: u32) -> bool {
-        debug_assert!(
-            !mseg_flg_is_2pow(flags) || (seg.is_multiple_of(MSEG_ALIGNED_SIZE) && is_2pow(size))
-        );
-        if !self.circleq_is_empty(CACHE_FREE) {
-            // We have free slots, use one to cache the segment.
-            let c = self.circleq_head(CACHE_FREE);
-            self.circleq_remove(c);
-            self.cache[c].seg = seg;
-            self.cache[c].size = size;
-            if mseg_flg_is_2pow(flags) {
-                let ix = size_to_cache_area_idx(size);
-                if ix < 0 {
-                    return false;
-                }
-                let ix = ix as usize;
-                debug_assert!(ix < CACHE_AREAS);
-                self.circleq_push_head(cache_powered_node(ix), c);
+    /// Memory was mapped although the cache holds some, in pieces that did not fit. The instance
+    /// is to hold no more than twice its peak use: destroys what is above it, the smallest ranges
+    /// first, but not much more than the `new` bytes, so that the work is in proportion to the
+    /// request.
+    ///
+    /// Why twice: n segments of evenly spread sizes up to L are n * L / 2 bytes. By the
+    /// fifty-percent rule (Knuth, TAOCP 2.5) there are n / 2 free ranges between them, and each is
+    /// shorter than L, or it would have fitted: together less than what is in use.
+    fn keep_within_peak(&mut self, new: usize) {
+        let peak = self.peak[0].max(self.peak[1]);
+        let mut above = (self.segments.current.sz + self.cached_bytes())
+            .saturating_sub(2 * peak)
+            .min(new);
+        while above != 0
+            && let Some((_, kind)) = self.smallest_cached()
+        {
+            let unit = if kind == 0 {
+                page_size()
             } else {
-                self.circleq_push_head(CACHE_UNPOWERED_NODE, c);
-            }
-            self.cache_size += 1;
-            return true;
-        } else if !mseg_flg_is_2pow(flags) && !self.circleq_is_empty(CACHE_UNPOWERED_NODE) {
-            // Evict the oldest unpowered slot to cache an unpowered (sbc) segment.
-            let c = self.circleq_tail(CACHE_UNPOWERED_NODE);
-            self.circleq_remove(c);
-            let (cseg, csize) = (self.cache[c].seg, self.cache[c].size);
-            self.mseg_destroy(ERTS_MSEG_FLG_NONE, cseg, csize);
-            self.mseg_cache_clear_node(c);
-            self.cache[c].seg = seg;
-            self.cache[c].size = size;
-            self.circleq_push_head(CACHE_UNPOWERED_NODE, c);
-            return true;
-        } else if !mseg_flg_is_2pow(flags) {
-            // Evict the smallest powered slot to cache an unpowered (sbc) segment.
-            for i in 0..CACHE_AREAS {
-                if self.circleq_is_empty(cache_powered_node(i)) {
-                    continue;
+                MSEG_ALIGNED_SIZE
+            };
+            let dropped = self.mseg_drop(kind, above.next_multiple_of(unit));
+            above = above.saturating_sub(dropped);
+        }
+    }
+
+    /// Size and kind of the smallest range in the cache.
+    fn smallest_cached(&self) -> Option<(usize, usize)> {
+        (0..self.cache.len())
+            .filter_map(|kind| Some((self.cache[kind].smallest_size()?, kind)))
+            .min()
+    }
+
+    /// Puts a free segment into the cache, merged with its free neighbours. If that would make
+    /// more than `max_cache_size` of them, the smallest is destroyed; false if that is `seg`.
+    // In the place of erl_mseg.c (cache_bless_segment), OTP-29.1.1.
+    fn cache_bless_segment(&mut self, seg: usize, size: usize, flags: u32) -> bool {
+        let kind = usize::from(mseg_flg_is_2pow(flags));
+        if self.cache_size() >= self.max_cache_size && !self.cache[kind].has_neighbour(seg, size) {
+            match self.smallest_cached() {
+                Some((least, kind)) if least < size => {
+                    self.mseg_drop(kind, least);
                 }
-                let c = self.circleq_tail(cache_powered_node(i));
-                self.circleq_remove(c);
-                let (cseg, csize) = (self.cache[c].seg, self.cache[c].size);
-                self.mseg_destroy(ERTS_MSEG_FLG_2POW, cseg, csize);
-                self.mseg_cache_clear_node(c);
-                self.cache[c].seg = seg;
-                self.cache[c].size = size;
-                self.circleq_push_head(CACHE_UNPOWERED_NODE, c);
-                return true;
+                _ => return false,
             }
         }
-        false
+        self.cache[kind].put(seg, size);
+        true
     }
 
-    // Port of erl_mseg.c (cache_get_segment), OTP-29.1.1.
+    /// A segment from the cache, or 0. What a request leaves of a range stays in the cache,
+    /// except the rest of a segment that is not a power of two if it is within the limits for a
+    /// bad fit: it goes with the segment.
+    // In the place of erl_mseg.c (cache_get_segment), OTP-29.1.1.
     fn cache_get_segment(&mut self, size_p: &mut usize, flags: u32) -> usize {
         let size = *size_p;
-        if mseg_flg_is_2pow(flags) {
-            debug_assert!(is_2pow(size));
-            let ix = size_to_cache_area_idx(size);
-            if ix < 0 {
-                return 0;
-            }
-            for i in ix as usize..CACHE_AREAS {
-                if self.circleq_is_empty(cache_powered_node(i)) {
-                    continue;
-                }
-                let c = self.circleq_head(cache_powered_node(i));
-                self.circleq_remove(c);
-                let (csize, seg) = (self.cache[c].size, self.cache[c].seg);
-                self.cache_size -= 1;
+        let is_2pow = mseg_flg_is_2pow(flags);
+        let bad_max_abs = self.abs_max_cache_bad_fit;
+        let bad_max_rel = self.rel_max_cache_bad_fit;
+        let keep_rest = |rest: usize| {
+            is_2pow
+                || rest.wrapping_mul(100) >= bad_max_rel.wrapping_mul(size)
+                || rest >= bad_max_abs
+        };
+        match self.cache[usize::from(is_2pow)].take(size, keep_rest) {
+            Some(range) => {
                 self.cache_hits += 1;
-                // Link to the free cache list.
-                self.mseg_cache_clear_node(c);
-                self.circleq_push_head(CACHE_FREE, c);
-                debug_assert!(self.cache_size >= 0);
-                if csize != size {
-                    self.mseg_destroy(ERTS_MSEG_FLG_2POW, seg + size, csize - size);
-                }
-                return seg;
+                *size_p = range.size;
+                range.seg
             }
-        } else if !self.circleq_is_empty(CACHE_UNPOWERED_NODE) {
-            let mut best = None;
-            let mut bdiff = 0;
-            let bad_max_abs = self.abs_max_cache_bad_fit;
-            let bad_max_rel = self.rel_max_cache_bad_fit;
-            let mut c = self.circleq_head(CACHE_UNPOWERED_NODE);
-            while c != CACHE_UNPOWERED_NODE {
-                let next = self.cache[c].next as usize;
-                let csize = self.cache[c].size;
-                if csize >= size {
-                    if (csize - size).wrapping_mul(100) < bad_max_rel.wrapping_mul(size)
-                        && csize - size < bad_max_abs
-                    {
-                        let seg = self.cache[c].seg;
-                        self.circleq_remove(c);
-                        self.cache_size -= 1;
-                        self.cache_hits += 1;
-                        self.mseg_cache_clear_node(c);
-                        self.circleq_push_head(CACHE_FREE, c);
-                        *size_p = csize;
-                        return seg;
-                    } else if best.is_none() || csize - size < bdiff {
-                        best = Some(c);
-                        bdiff = csize - size;
-                    }
-                }
-                c = next;
-            }
-            // No cached segment met our criteria, use the best one found and trim it.
-            if let Some(best) = best {
-                let (seg, csize) = (self.cache[best].seg, self.cache[best].size);
-                debug_assert!(seg != 0 && csize > 0);
-                self.cache_hits += 1;
-                // Use the current cache placement for the remaining segment space.
-                self.cache[best].seg = seg + size;
-                self.cache[best].size = csize - size;
-                *size_p = size;
-                return seg;
-            }
+            None => 0,
         }
-        0
     }
 
-    // Port of erl_mseg.c (mseg_drop_one_cache_size), OTP-29.1.1.
-    fn mseg_drop_one_cache_size(&mut self, flags: u32, head: usize) -> usize {
-        let c = self.circleq_tail(head);
-        self.circleq_remove(c);
-        let (seg, size) = (self.cache[c].seg, self.cache[c].size);
+    /// Whether the free segment behind `seg` could be added to it, to make `new_size` bytes.
+    fn cache_extend_segment(
+        &mut self,
+        seg: usize,
+        old_size: usize,
+        new_size: usize,
+        flags: u32,
+    ) -> bool {
+        let end = seg + old_size;
+        erts_mmap_same_area(&ERTS_DFLT_MMAPPER, seg, end)
+            && self.cache[usize::from(mseg_flg_is_2pow(flags))].take_at(end, new_size - old_size)
+    }
+
+    /// Destroys the smallest range of `kind`, or its last `most` bytes. Returns how many it were;
+    /// 0 if there is none.
+    // In the place of erl_mseg.c (mseg_drop_one_cache_size), OTP-29.1.1.
+    fn mseg_drop(&mut self, kind: usize, most: usize) -> usize {
+        let Some(FreeRange { seg, size }) = self.cache[kind].give_up(most) else {
+            return 0;
+        };
+        let flags = if kind == 0 {
+            ERTS_MSEG_FLG_NONE
+        } else {
+            ERTS_MSEG_FLG_2POW
+        };
         self.mseg_destroy(flags, seg, size);
-        self.mseg_cache_clear_node(c);
-        self.circleq_push_head(CACHE_FREE, c);
-        self.segments.current.watermark = self.segments.current.watermark.wrapping_sub(1);
-        self.cache_size -= 1;
-        debug_assert!(self.cache_size >= 0);
-        self.cache_size as usize
+        let current = &mut self.segments.current;
+        current.watermark = current.watermark.saturating_sub(1).max(current.no);
+        size
     }
 
-    // Port of erl_mseg.c (mseg_drop_cache_size), OTP-29.1.1.
-    fn mseg_drop_cache_size(&mut self, flags: u32, head: usize) -> usize {
-        while !self.circleq_is_empty(head) {
-            let c = self.circleq_tail(head);
-            self.circleq_remove(c);
-            let (seg, size) = (self.cache[c].seg, self.cache[c].size);
-            self.mseg_destroy(flags, seg, size);
-            self.mseg_cache_clear_node(c);
-            self.circleq_push_head(CACHE_FREE, c);
-            self.segments.current.watermark = self.segments.current.watermark.wrapping_sub(1);
-            self.cache_size -= 1;
-        }
-        debug_assert!(self.cache_size >= 0);
-        self.cache_size as usize
+    /// From now on what no request needed since the last check is to be destroyed. Returns
+    /// whether that is all the cache holds.
+    // In the place of erl_mseg.c (mseg_check_cache), which destroys one segment, OTP-29.1.1.
+    fn mseg_check_cache(&mut self) -> bool {
+        self.cache.iter_mut().for_each(FreeRanges::begin_period);
+        self.peak = [self.segments.current.sz, self.peak[0]];
+        self.cache.iter().all(|cache| cache.due() == cache.size())
     }
 
-    // Port of erl_mseg.c (mseg_check_cache), OTP-29.1.1.
-    fn mseg_check_cache(&mut self) -> usize {
-        for i in 0..CACHE_AREAS {
-            if !self.circleq_is_empty(cache_powered_node(i)) {
-                return self.mseg_drop_one_cache_size(ERTS_MSEG_FLG_2POW, cache_powered_node(i));
+    /// Destroys [`CHECK_STEP`] bytes of what is due. Returns whether some is left.
+    fn mseg_check_step(&mut self) -> bool {
+        let mut step = CHECK_STEP;
+        // Segments that are powers of two first: what they leave of the step is a multiple of
+        // their unit.
+        for kind in (0..self.cache.len()).rev() {
+            while step != 0 && self.cache[kind].due() != 0 {
+                step -= self.mseg_drop(kind, self.cache[kind].due().min(step));
             }
         }
-        if !self.circleq_is_empty(CACHE_UNPOWERED_NODE) {
-            return self.mseg_drop_one_cache_size(ERTS_MSEG_FLG_NONE, CACHE_UNPOWERED_NODE);
-        }
-        0
+        self.is_check_unfinished = self.cache.iter().any(|cache| cache.due() != 0);
+        self.is_check_unfinished
     }
 
-    // Port of erl_mseg.c (mseg_cache_check), the part under ERTS_MSEG_LOCK, OTP-29.1.1.
-    fn mseg_cache_check(&mut self) {
-        let empty_cache = self.mseg_check_cache() == 0;
-        // If all caches are empty, remove the aux-work callback.
-        if empty_cache {
+    /// Returns whether the caller is to go on with [`Self::mseg_check_step`]; false also if the
+    /// steps of the check before are not done, which then go on for this one.
+    // Port of erl_mseg.c (mseg_cache_check), the part under ERTS_MSEG_LOCK, OTP-29.1.1. The
+    // aux-work callback is removed by the caller, for all the instances of its thread.
+    fn mseg_cache_check(&mut self) -> bool {
+        if self.mseg_check_cache() {
             self.is_cache_check_scheduled = false;
-            erts_set_aux_work_timeout(self.ix, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, false);
         }
         self.calls.check_cache.inc();
+        !self.is_check_unfinished && self.mseg_check_step()
+    }
+
+    /// The aux-work callback was removed while this instance still needs it.
+    fn keep_cache_check(&self) {
+        if self.is_cache_check_scheduled {
+            erts_set_aux_work_timeout(self.check_ix, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, true);
+        }
+    }
+
+    // Port of erl_mseg.c (erts_mseg_late_init), the part under ERTS_MSEG_LOCK, OTP-29.1.1.
+    fn late_init(&mut self) {
+        self.is_init_done = true;
+        // tot_cache_size(ma)
+        if self.cache_size() != 0 {
+            self.schedule_cache_check();
+        }
     }
 
     // Port of erl_mseg.c (mseg_clear_cache), the part under ERTS_MSEG_LOCK, OTP-29.1.1.
     fn mseg_clear_cache(&mut self) {
-        // Drop pow2 caches.
-        for i in 0..CACHE_AREAS {
-            if self.circleq_is_empty(cache_powered_node(i)) {
-                continue;
-            }
-            self.mseg_drop_cache_size(ERTS_MSEG_FLG_2POW, cache_powered_node(i));
-            debug_assert!(self.circleq_is_empty(cache_powered_node(i)));
+        for kind in 0..self.cache.len() {
+            while self.mseg_drop(kind, usize::MAX) != 0 {}
         }
-        // Drop varied caches.
-        if !self.circleq_is_empty(CACHE_UNPOWERED_NODE) {
-            self.mseg_drop_cache_size(ERTS_MSEG_FLG_NONE, CACHE_UNPOWERED_NODE);
-        }
-        debug_assert!(self.circleq_is_empty(CACHE_UNPOWERED_NODE));
-        debug_assert_eq!(self.cache_size, 0);
+        debug_assert_eq!(self.cache_size(), 0);
         self.calls.clear_cache.inc();
     }
 
@@ -616,10 +548,11 @@ impl ErtsMsegAllctrState {
             if is_2pow(size) { size } else { ceil_2pow(size) }
         };
         let mut seg = 0;
-        if opt.cache && self.cache_size > 0 {
+        if opt.cache {
             seg = self.cache_get_segment(&mut size, flags);
         }
-        if seg == 0 {
+        let is_cached = seg != 0;
+        if !is_cached {
             seg = self.mseg_create(flags, &mut size);
         }
         if seg == 0 {
@@ -627,6 +560,9 @@ impl ErtsMsegAllctrState {
         } else {
             *size_p = size;
             self.alloc_stat(size);
+            if !is_cached {
+                self.keep_within_peak(size);
+            }
         }
         seg
     }
@@ -634,12 +570,17 @@ impl ErtsMsegAllctrState {
     // Port of erl_mseg.c (mseg_dealloc), OTP-29.1.1.
     fn mseg_dealloc(&mut self, seg: usize, size: usize, flags: u32, opt: &ErtsMsegOpt) {
         self.dealloc_stat(size);
+        self.mseg_free(seg, size, flags, opt);
+        self.calls.dealloc.inc();
+    }
+
+    /// `[seg, seg + size)` is no longer used: cached, or destroyed.
+    fn mseg_free(&mut self, seg: usize, size: usize, flags: u32, opt: &ErtsMsegOpt) {
         if opt.cache && self.cache_bless_segment(seg, size, flags) {
             self.schedule_cache_check();
         } else {
             self.mseg_destroy(flags, seg, size);
         }
-        self.calls.dealloc.inc();
     }
 
     // Port of erl_mseg.c (mseg_realloc), OTP-29.1.1.
@@ -664,6 +605,7 @@ impl ErtsMsegAllctrState {
             return 0;
         }
         let mut new_seg = seg;
+        let mut is_mapped = false;
         let mut new_size = if !mseg_flg_is_2pow(flags) {
             pagealigned_ceiling(*new_size_p)
         } else {
@@ -672,9 +614,14 @@ impl ErtsMsegAllctrState {
         };
         if new_size > old_size {
             if opt.preserv {
-                new_seg = self.mseg_recreate(flags, seg, old_size, &mut new_size);
-                if new_seg == 0 {
-                    new_size = old_size;
+                if opt.cache && self.cache_extend_segment(seg, old_size, new_size, flags) {
+                    self.cache_hits += 1;
+                } else {
+                    new_seg = self.mseg_recreate(flags, seg, old_size, &mut new_size);
+                    if new_seg == 0 {
+                        new_size = old_size;
+                    }
+                    is_mapped = true;
                 }
             } else {
                 self.mseg_dealloc(seg, old_size, flags, opt);
@@ -691,16 +638,17 @@ impl ErtsMsegAllctrState {
             {
                 new_size = old_size;
             } else {
-                new_seg = self.mseg_recreate(flags, seg, old_size, &mut new_size);
-                if new_seg == 0 {
-                    new_size = old_size;
-                }
+                // erts unmaps the end; here it is a free segment like any other.
+                self.mseg_free(seg + new_size, shrink_sz, flags, opt);
             }
         }
         self.calls.realloc.inc();
         debug_assert!(!mseg_flg_is_2pow(flags) || is_2pow(new_size));
         *new_size_p = new_size;
         self.realloc_stat(old_size, new_size);
+        if is_mapped {
+            self.keep_within_peak(new_size - old_size);
+        }
         new_seg
     }
 
@@ -708,6 +656,7 @@ impl ErtsMsegAllctrState {
     // the options of info_options and the calls of info_calls, OTP-29.1.1.
     fn info(&mut self, begin_new_max_period: bool) -> InstanceInfo {
         let config = self.options();
+        let cached_segments = self.cache_size();
         let s = &mut self.segments;
         if s.max_ever.no < s.max.no {
             s.max_ever.no = s.max.no;
@@ -720,7 +669,7 @@ impl ErtsMsegAllctrState {
             version: ERTS_MSEG_VSN_STR,
             config,
             status: SegmentStatus {
-                cached_segments: self.cache_size as usize,
+                cached_segments,
                 cache_hits: self.cache_hits as u64,
                 segments_current: s.current.no,
                 segments_max: s.max.no,
@@ -747,25 +696,6 @@ impl ErtsMsegAllctrState {
             max_cache_size: self.max_cache_size,
         }
     }
-
-    // Port of erl_mseg.c (mem_cache_init), OTP-29.1.1.
-    fn mem_cache_init(&mut self) {
-        // Clear all cache headers.
-        self.mseg_cache_clear_node(CACHE_FREE);
-        self.mseg_cache_clear_node(CACHE_UNPOWERED_NODE);
-        for i in 0..CACHE_AREAS {
-            self.mseg_cache_clear_node(cache_powered_node(i));
-        }
-        // Populate the cache free list.
-        debug_assert!(self.max_cache_size <= MAX_CACHE_SIZE);
-        for i in 0..self.max_cache_size {
-            self.mseg_cache_clear_node(i);
-            self.circleq_push_head(CACHE_FREE, i);
-        }
-        self.cache_size = 0;
-        self.cache_hits = 0;
-        self.segments = Segments::default();
-    }
 }
 
 /// `ERTS_MSEG_VSN_STR` (erl_mseg.c).
@@ -787,17 +717,15 @@ pub(crate) fn erts_mseg_init(init: &ErtsMsegInit) {
     debug_assert!(MSEG_ALIGNED_SIZE.is_multiple_of(page) || page.is_multiple_of(MSEG_ALIGNED_SIZE));
     aligned_mseg_allctr_init(no_mseg_allocators, |i| {
         let is_thread_safe = !(i != 0 && i <= init.nos);
-        let mut ma = ErtsMsegAllctrState {
+        // Port of erl_mseg.c (mem_cache_init), OTP-29.1.1.
+        let ma = ErtsMsegAllctrState {
             ix: i,
+            check_ix: if is_thread_safe { 0 } else { i },
             is_init_done: false,
             is_cache_check_scheduled: false,
-            cache: [CacheT {
-                size: 0,
-                seg: 0,
-                next: 0,
-                prev: 0,
-            }; CACHE_NODES],
-            cache_size: 0,
+            is_check_unfinished: false,
+            cache: [FreeRanges::EMPTY; 2],
+            peak: [0; 2],
             cache_hits: 0,
             segments: Segments::default(),
             abs_max_cache_bad_fit: init.cache.absolute_bad_fit,
@@ -805,7 +733,6 @@ pub(crate) fn erts_mseg_init(init: &ErtsMsegInit) {
             max_cache_size: init.cache.max_cache_size.min(MAX_CACHE_SIZE),
             calls: MsegCalls::default(),
         };
-        ma.mem_cache_init();
         (is_thread_safe, ma)
     });
 }
@@ -879,23 +806,54 @@ pub fn erts_mseg_clear_cache() {
     );
 }
 
-/// `erts_mseg_cache_check`: the aux-work callback dropping one cached segment of the calling
-/// scheduler's instance.
-// Port of erl_mseg.c (erts_mseg_cache_check, mseg_cache_check), OTP-29.1.1.
-pub fn erts_mseg_cache_check() {
-    mseg_locked(erts_mseg_allctr_ss(), ErtsMsegAllctrState::mseg_cache_check);
+/// `erts_mseg_cache_check`: the aux-work callback that destroys what the instances of the calling
+/// thread keep in their caches without need: the instance of a scheduler, and on the aux thread
+/// every instance that belongs to no scheduler. Returns whether [`erts_mseg_cache_check_step`] is
+/// to go on with it.
+// Port of erl_mseg.c (erts_mseg_cache_check, mseg_cache_check), OTP-29.1.1, which checks the
+// instance of the thread only: the dirty alloc instances are never checked there
+// (docs/runtime/segment-cache.md).
+pub fn erts_mseg_cache_check() -> bool {
+    let ix = thread_alloc_ix();
+    let mut more = false;
+    let mut ended = false;
+    for ma in mseg_allctrs_checked_by(ix) {
+        mseg_locked(ma, |ma| {
+            let was_scheduled = ma.is_cache_check_scheduled;
+            more |= ma.mseg_cache_check();
+            ended |= was_scheduled && !ma.is_cache_check_scheduled;
+        });
+    }
+    if ended {
+        // If all caches will be empty, remove the aux-work callback. Another thread can free a
+        // segment of an instance without a scheduler meanwhile: the callback is removed first,
+        // and set again under the lock of each instance that needs it, as that thread does.
+        erts_set_aux_work_timeout(ix, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, false);
+        for ma in mseg_allctrs_checked_by(ix) {
+            mseg_locked(ma, |ma| ma.keep_cache_check());
+        }
+    }
+    more
 }
 
-/// `erts_mseg_late_init`: enables cache checks for the instance of the initializing thread.
+/// One more step of the check of the calling thread's instances; returns whether another one is
+/// to follow.
+// Beyond erts (docs/runtime/segment-cache.md).
+pub fn erts_mseg_cache_check_step() -> bool {
+    let mut more = false;
+    for ma in mseg_allctrs_checked_by(thread_alloc_ix()) {
+        more |= mseg_locked(ma, ErtsMsegAllctrState::mseg_check_step);
+    }
+    more
+}
+
+/// `erts_mseg_late_init`: enables cache checks for the instances that the initializing thread
+/// checks (the main thread initializes for the aux thread).
 // Port of erl_mseg.c (erts_mseg_late_init), OTP-29.1.1.
 pub fn erts_mseg_late_init() {
-    mseg_locked(erts_mseg_allctr_ss(), |ma| {
-        ma.is_init_done = true;
-        // tot_cache_size(ma)
-        if ma.cache_size != 0 {
-            ma.schedule_cache_check();
-        }
-    });
+    for ma in mseg_allctrs_checked_by(thread_alloc_ix()) {
+        mseg_locked(ma, ErtsMsegAllctrState::late_init);
+    }
 }
 
 /// `erts_mseg_info(ix, ..., begin_max_per, ...)`: version, options, status and calls of
@@ -941,7 +899,7 @@ pub fn erts_mseg_test(op: usize, a1: usize, a2: usize, a3: usize) -> usize {
         }
         0x405 => erts_mseg_no(&ERTS_MSEG_DEFAULT_OPT),
         // `tot_cache_size(ERTS_MSEG_ALLCTR_IX(0))` under its lock.
-        0x406 => mseg_locked(erts_mseg_allctr_ix(0), |ma| ma.cache_size as usize),
+        0x406 => mseg_locked(erts_mseg_allctr_ix(0), |ma| ma.cache_size()),
         _ => panic!("erts_mseg_test: op {op:#x} is not supported"),
     }
 }

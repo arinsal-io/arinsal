@@ -32,6 +32,14 @@ impl AllctrState {
                 allocator_abort("Invalid carrier list tail");
             }
         }
+        if self.look_at != 0
+            && !self
+                .carriers_of(self.mbc_list)
+                .iter()
+                .any(|c| c.start() == self.look_at && c.size() != 0)
+        {
+            allocator_abort("Invalid carrier of the look at free pages");
+        }
         for c in self.all_carriers() {
             let sbc = c.is_sbc();
             let base = c.start();

@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::interrupt::{Interrupted, with_interruptions};
+use arinsal_alloc::alloc_util::{FREE_PAGES_STEP, FreePagesLook};
 use arinsal_alloc::instances::{
     ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC, ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM,
 };
@@ -70,8 +71,7 @@ impl Block {
     }
 
     fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the block is in use and holds `size` bytes, and only its owner names it.
-        unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.size) }
+        crate::bytes_in_use(self.address, self.size)
     }
 
     fn fill(&mut self) {
@@ -123,6 +123,7 @@ struct Seen {
     pooled_carriers: usize,
     fetched_carriers: usize,
     looks_for_cold_pages: usize,
+    looks_interrupted: usize,
 }
 
 impl Seen {
@@ -136,6 +137,7 @@ impl Seen {
         self.pooled_carriers += other.pooled_carriers;
         self.fetched_carriers += other.fetched_carriers;
         self.looks_for_cold_pages += other.looks_for_cold_pages;
+        self.looks_interrupted += other.looks_interrupted;
     }
 }
 
@@ -148,6 +150,8 @@ struct Worker {
     seen: Seen,
     fixed_sizes: bool,
     largest: usize,
+    /// A look at the free blocks of the instance is under way.
+    looking: bool,
 }
 
 /// Blocks on their way to another thread.
@@ -271,7 +275,15 @@ impl Worker {
         match self.random.below(8) {
             0..=2 => a.handle_owner_work(self.own, &mut DdStatus::default()),
             3 if self.own != 0 => {
-                self.seen.looks_for_cold_pages += usize::from(a.give_back_free_pages_at(self.own));
+                // A step of any size that gets on; the look goes on in a later round.
+                if !self.looking {
+                    a.begin_free_pages_look_at(self.own);
+                }
+                let mut left = self.random.pick(&[250, FREE_PAGES_STEP]);
+                let state = a.give_back_free_pages_at(self.own, &mut left);
+                self.looking = state == FreePagesLook::Unfinished;
+                self.seen.looks_for_cold_pages += usize::from(state == FreePagesLook::Again);
+                self.seen.looks_interrupted += usize::from(self.looking);
             }
             4 => a.validate(self.own),
             5 if self.fixed_sizes => {
@@ -406,6 +418,7 @@ fn random_round(seed: u64) -> Seen {
             seen: Seen::default(),
             fixed_sizes,
             largest,
+            looking: false,
         })
         .collect();
     for phase in 0..6 {
@@ -499,6 +512,7 @@ fn random_use_of_every_instance() {
         pooled_carriers,
         fetched_carriers,
         looks_for_cold_pages,
+        looks_interrupted,
     } = seen;
     for (mechanism, times) in [
         ("reused at once", reused_at_once),
@@ -510,6 +524,7 @@ fn random_use_of_every_instance() {
         ("pooled carriers", pooled_carriers),
         ("fetched carriers", fetched_carriers),
         ("looks for cold pages", looks_for_cold_pages),
+        ("looks interrupted", looks_interrupted),
         ("threads stopped", stops),
     ] {
         assert!(times > 10, "{mechanism}: {times}");

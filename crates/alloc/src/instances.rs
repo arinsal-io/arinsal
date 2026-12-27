@@ -3,7 +3,7 @@
 use crate::alloc_util::StatWord;
 use crate::alloc_util::{
     AllctrState, AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
-    BlockscanCursor, CarrierPool, SBC_BLK_SZ_MASK, Strategy, get_used_allctr_cpool,
+    BlockscanCursor, CarrierPool, FreePagesLook, SBC_BLK_SZ_MASK, Strategy, get_used_allctr_cpool,
     homecoming_carrier, is_sbc_blk_hdr, set_alloc_tag,
 };
 use crate::ddq::{DdStatus, node_info, set_node_info};
@@ -987,17 +987,35 @@ impl ThreadSpecificAllocators {
         erts_alcu_fix_alloc_shrink(&mut state, flgs)
     }
 
-    /// One look at the free blocks of the calling thread's instance (allocator index `ix`), run
-    /// from the owner's aux work; returns whether another one is to follow.
+    /// Starts a look at the free blocks of the calling thread's instance (allocator index `ix`)
+    /// if one is due.
     // Beyond erts (docs/runtime/resident-memory.md).
-    pub fn give_back_free_pages_at(&self, ix: usize) -> bool {
-        Self::give_back_free_pages(self.allctr(self.instance_for(ix)))
+    pub fn begin_free_pages_look_at(&self, ix: usize) {
+        Self::begin_free_pages_look(self.allctr(self.instance_for(ix)));
+    }
+
+    /// Goes on with the look of the calling thread's instance (allocator index `ix`) until its
+    /// end or until `left`, the work of the step, is used up.
+    // Beyond erts (docs/runtime/resident-memory.md).
+    pub fn give_back_free_pages_at(&self, ix: usize, left: &mut isize) -> FreePagesLook {
+        Self::give_back_free_pages(self.allctr(self.instance_for(ix)), left)
+    }
+
+    /// [`AllctrState::begin_free_pages_look`] of the instance at `owner`, on the thread it
+    /// belongs to.
+    pub(crate) fn begin_free_pages_look(owner: usize) {
+        if !crate::raw::allctr_thread_safe(owner) {
+            lock_allctr(owner).begin_free_pages_look();
+        }
     }
 
     /// [`AllctrState::give_back_free_pages`] of the instance at `owner`, on the thread it
     /// belongs to.
-    pub(crate) fn give_back_free_pages(owner: usize) -> bool {
-        !crate::raw::allctr_thread_safe(owner) && lock_allctr(owner).give_back_free_pages()
+    pub(crate) fn give_back_free_pages(owner: usize, left: &mut isize) -> FreePagesLook {
+        if crate::raw::allctr_thread_safe(owner) {
+            return FreePagesLook::Done;
+        }
+        lock_allctr(owner).give_back_free_pages(left)
     }
 
     /// Blocks of fixed-size type `fix_ix` in use and allocated (in use or on the free list) on

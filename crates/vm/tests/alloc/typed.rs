@@ -8,7 +8,7 @@ use arinsal_alloc::typed::{
 use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
 use std::os::unix::process::ExitStatusExt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(C)]
 struct MonitorPayload {
@@ -690,6 +690,38 @@ fn dd_blocks(ix: usize) -> Vec<usize> {
 
 fn dd_blocks_on_1() -> Vec<usize> {
     dd_blocks(1)
+}
+
+/// The free blocks of a fixed-size type go back to their carrier some seconds after their last use,
+/// also while the scheduler always has other aux work (`handle_fix_alloc`, erl_process.c).
+#[test]
+fn a_busy_scheduler_gives_back_free_fixed_size_blocks() {
+    let before = run_on_scheduler(1, || dd_blocks(1));
+    run_on_scheduler(1, || {
+        let size = dd_block_size(ErtsAlcType::PROC);
+        let blocks = [(); 40].map(|()| erts_alloc_fnf(ErtsAlcType::PROC, size).unwrap());
+        for block in blocks {
+            erts_free(ErtsAlcType::PROC, block);
+        }
+    });
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    run_on_scheduler(1, || ());
+                }
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut now = run_on_scheduler(1, dd_blocks_on_1);
+        while now != before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            now = run_on_scheduler(1, dd_blocks_on_1);
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(now, before);
+    });
 }
 
 /// Port of `erts_alloc_register_scheduler` / `erts_alloc_register_delayed_dealloc_handler_thread`

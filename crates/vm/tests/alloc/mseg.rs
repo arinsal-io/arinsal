@@ -1,7 +1,8 @@
 //! Tests of `arinsal_alloc::mseg` (erl_mseg.h segment allocator).
 
+use crate::bytes_in_use;
 use arinsal_alloc::mseg::*;
-use arinsal_alloc::raw::page_size;
+use arinsal_alloc::raw::{ERTS_MMAP_SUPERALIGNED_SIZE, page_size};
 use arinsal_test_child::CommandExt;
 use arinsal_vm::nif_test_support::run_on_scheduler;
 use proptest::prelude::*;
@@ -77,30 +78,369 @@ fn mseg_cache_hit_counts() {
     });
 }
 
+/// A segment can be freed in parts, but the instance counts segments: `parts` one-page segments
+/// that stay, one for each part that is freed on its own.
+fn count_parts(parts: usize) {
+    for _ in 0..parts {
+        alloc(page_size(), ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+    }
+}
+
+/// `n` segments of the given pages that cannot merge: the pages between them stay in use. Returns
+/// the segments and the ones between them.
+fn apart(pages: &[usize]) -> (Segments, Segments) {
+    let page = page_size();
+    count_parts(pages.len());
+    pages
+        .iter()
+        .map(|&pages| {
+            let (seg, size) = alloc((pages + 1) * page, ERTS_MSEG_FLG_NONE, &SS);
+            ((seg, size - page), (seg + size - page, page))
+        })
+        .unzip()
+}
+
+type Segments = Vec<(usize, usize)>;
+
+fn dealloc_all(segments: impl IntoIterator<Item = (usize, usize)>, opt: &ErtsMsegOpt) {
+    for (seg, size) in segments {
+        erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, opt);
+    }
+}
+
+fn cached() -> usize {
+    erts_mseg_info(1, false).status.cached_segments
+}
+
+/// More than `mcs` ranges: the smallest is destroyed, whether it is new or not.
 #[test]
 fn mseg_cache_capacity_obeys_mcs() {
     on_instance_1(|| {
         let mcs = erts_mseg_info_options(0).max_cache_size;
-        let segments: Vec<_> = (0..mcs + 2)
-            .map(|_| alloc(page_size(), ERTS_MSEG_FLG_NONE, &SS))
-            .collect();
-        for (seg, size) in segments {
-            erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, &SS);
+        let sizes: Vec<_> = (2..mcs + 4).collect();
+        let (segments, between) = apart(&sizes);
+        let mut largest: Vec<_> = segments.iter().map(|&(seg, _)| seg as *mut u8).collect();
+        dealloc_all(segments, &SS);
+        assert_eq!(cached(), mcs);
+        for smallest in largest.drain(..2) {
+            assert!(!mapped(smallest));
         }
-        assert_eq!(erts_mseg_info(1, false).status.cached_segments, mcs);
+        assert!(largest.iter().all(|&seg| mapped(seg)));
+        let (one_page, rest) = apart(&[1]);
+        dealloc_all(one_page.iter().copied(), &SS);
+        assert!(!mapped(one_page[0].0 as *mut u8));
+        assert_eq!(cached(), mcs);
         erts_mseg_clear_cache();
-        assert_eq!(erts_mseg_info(1, false).status.cached_segments, 0);
+        assert_eq!(cached(), 0);
+        assert!(largest.iter().all(|&seg| !mapped(seg)));
+        dealloc_all(between.into_iter().chain(rest), &SS_NO_CACHE);
     });
 }
 
+/// A segment that is cut, as after a garbage collection, and freed later serves the next request
+/// for a whole one, in whatever order its parts came back.
 #[test]
-fn mseg_check_cache_drops_one() {
+fn a_cut_segment_becomes_whole_again() {
     on_instance_1(|| {
-        let (seg, size) = alloc(4096, ERTS_MSEG_FLG_NONE, &SS);
+        let page = page_size();
+        let base = erts_mseg_info(1, false);
+        let (seg, size) = alloc(140 * page, ERTS_MSEG_FLG_NONE, &SS);
+        let mut cut = 30 * page;
+        assert_eq!(
+            erts_mseg_realloc_opt(seg, size, &mut cut, ERTS_MSEG_FLG_NONE, &SS),
+            seg
+        );
+        assert_eq!((cut, cached()), (30 * page, 1));
+        assert!(mapped((seg + size - page) as *mut u8));
+        // Three parts, the one in the middle last.
+        let mut end = 10 * page;
+        erts_mseg_realloc_opt(seg, cut, &mut end, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+        assert!(!mapped((seg + end) as *mut u8));
+        assert_eq!(erts_mseg_info(1, false).calls.create, {
+            let mut create = base.calls.create;
+            create.count += 1;
+            create
+        });
+        erts_mseg_clear_cache();
+        erts_mseg_dealloc_opt(seg, end, ERTS_MSEG_FLG_NONE, &SS);
+
+        erts_mseg_clear_cache();
+        let (seg, size) = alloc(140 * page, ERTS_MSEG_FLG_NONE, &SS);
+        let third = 40 * page;
+        count_parts(2);
+        for (from, to) in [(0, third), (2 * third, size), (third, 2 * third)] {
+            erts_mseg_dealloc_opt(seg + from, to - from, ERTS_MSEG_FLG_NONE, &SS);
+        }
+        assert_eq!(cached(), 1);
+        assert_eq!(alloc(size, ERTS_MSEG_FLG_NONE, &SS), (seg, size));
+        assert_eq!(cached(), 0);
+        erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+    });
+}
+
+/// `+MMrmcbf` (20 %): a rest below it goes with the segment, a larger one stays in the cache. A
+/// power of two is never exceeded.
+#[test]
+fn the_rest_of_a_cached_segment() {
+    on_instance_1(|| {
+        let page = page_size();
+        for (request, size, left) in [(100, 100, 0), (90, 100, 0), (80, 80, 1), (10, 10, 1)] {
+            let (seg, whole) = alloc(100 * page, ERTS_MSEG_FLG_NONE, &SS);
+            erts_mseg_dealloc_opt(seg, whole, ERTS_MSEG_FLG_NONE, &SS);
+            assert_eq!(
+                alloc(request * page, ERTS_MSEG_FLG_NONE, &SS),
+                (seg, size * page)
+            );
+            assert_eq!(cached(), left);
+            erts_mseg_dealloc_opt(seg, size * page, ERTS_MSEG_FLG_NONE, &SS);
+            assert_eq!(cached(), 1);
+            erts_mseg_clear_cache();
+        }
+        let unit = erts_mseg_unit_size();
+        let (seg, size) = alloc(8 * unit, ERTS_MSEG_FLG_2POW, &SS);
+        erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_2POW, &SS);
+        assert_eq!(alloc(2 * unit, ERTS_MSEG_FLG_2POW, &SS), (seg, 2 * unit));
+        assert_eq!(cached(), 1);
+        assert_eq!(
+            alloc(4 * unit, ERTS_MSEG_FLG_2POW, &SS),
+            (seg + 2 * unit, 4 * unit)
+        );
+        // The kinds do not mix: this one is not served from the units left.
+        let (other, one) = alloc(page, ERTS_MSEG_FLG_NONE, &SS);
+        assert!(!(seg..seg + size).contains(&other));
+        erts_mseg_dealloc_opt(other, one, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+        erts_mseg_dealloc_opt(seg, 2 * unit, ERTS_MSEG_FLG_2POW, &SS);
+        erts_mseg_dealloc_opt(seg + 2 * unit, 4 * unit, ERTS_MSEG_FLG_2POW, &SS);
+        assert_eq!(cached(), 1);
+        assert_eq!(alloc(size, ERTS_MSEG_FLG_2POW, &SS), (seg, size));
+        erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_2POW, &SS_NO_CACHE);
+    });
+}
+
+/// A segment grows into the free pages behind it, where it lies. If they are too few it moves.
+#[test]
+fn a_segment_grows_into_the_free_one_behind_it() {
+    on_instance_1(|| {
+        let page = page_size();
+        let (seg, size) = alloc(100 * page, ERTS_MSEG_FLG_NONE, &SS);
+        let mut now = 10 * page;
+        let resize = |old: usize, new: usize| {
+            let mut size = new;
+            let at = erts_mseg_realloc_opt(seg, old, &mut size, ERTS_MSEG_FLG_NONE, &SS);
+            assert_eq!(size, new);
+            at
+        };
+        assert_eq!(resize(size, now), seg);
+        let base = erts_mseg_info(1, false);
+        for pages in [11, 40, 99] {
+            assert_eq!(resize(now, pages * page), seg);
+            now = pages * page;
+            assert_eq!(cached(), 1);
+        }
+        bytes_in_use(seg, now).fill(7);
+        assert_eq!(resize(now, size), seg);
+        assert_eq!(cached(), 0);
+        let info = erts_mseg_info(1, false);
+        assert_eq!(info.calls.recreate, base.calls.recreate);
+        assert_eq!(info.status.cache_hits, base.status.cache_hits + 4);
+        assert_eq!(
+            info.status.size_current,
+            base.status.size_current + 90 * page
+        );
+
+        assert_eq!(resize(size, 90 * page), seg);
+        let grown = resize(90 * page, 101 * page);
+        assert_eq!(
+            erts_mseg_info(1, false).calls.recreate.count,
+            base.calls.recreate.count + 1
+        );
+        assert!(bytes_in_use(grown, 90 * page).iter().all(|&byte| byte == 7));
+        erts_mseg_dealloc_opt(grown, 101 * page, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+    });
+}
+
+/// Bytes mapped by `erts_dflt_mmapper` (`size.os.used`).
+fn os_used() -> usize {
+    let mut info = arinsal_alloc::mmap::ErtsMmapInfoStruct::default();
+    arinsal_alloc::mmap::erts_mmap_info(&arinsal_alloc::mmap::ERTS_DFLT_MMAPPER, &mut info);
+    info.os_used
+}
+
+/// Free segments that fit no request do not add up: an instance holds at most twice what it used
+/// at its peak.
+#[test]
+fn the_cache_stays_within_the_peak_use() {
+    on_instance_1(|| {
+        let page = page_size();
+        let (keep, _) = alloc(page, ERTS_MSEG_FLG_NONE, &SS);
+        let others = os_used() - erts_mseg_info(1, false).status.size_current;
+        let mut peak = 0;
+        // Each request is larger than what is free.
+        for pages in (100..400).step_by(20) {
+            let (seg, size) = alloc(pages * page, ERTS_MSEG_FLG_NONE, &SS);
+            // The page behind stays in use: the free segments do not merge.
+            let (last, _) = alloc(page, ERTS_MSEG_FLG_NONE, &SS);
+            let status = erts_mseg_info(1, false).status;
+            peak = peak.max(status.size_current);
+            let held = os_used() - others;
+            assert!(held <= 2 * peak + page, "{pages}: {held} held, peak {peak}");
+            assert_ne!(last, seg);
+            erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, &SS);
+        }
+        assert!(cached() >= 1);
+        erts_mseg_clear_cache();
+        erts_mseg_dealloc_opt(keep, page, ERTS_MSEG_FLG_NONE, &SS);
+    });
+}
+
+/// `erts_mseg_cache_check` destroys what no request needed since the check before.
+#[test]
+fn mseg_check_cache_gives_back_what_was_not_needed() {
+    on_instance_1(|| {
+        let page = page_size();
+        let (seg, size) = alloc(100 * page, ERTS_MSEG_FLG_NONE, &SS);
         erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, &SS);
-        assert_eq!(erts_mseg_info(1, false).status.cached_segments, 1);
         erts_mseg_cache_check();
-        assert_eq!(erts_mseg_info(1, false).status.cached_segments, 0);
+        assert_eq!(cached(), 1, "freed in this period");
+        for _ in 0..3 {
+            let (again, half) = alloc(60 * page, ERTS_MSEG_FLG_NONE, &SS);
+            assert_eq!((again, half), (seg, 60 * page));
+            erts_mseg_dealloc_opt(again, half, ERTS_MSEG_FLG_NONE, &SS);
+            erts_mseg_cache_check();
+            assert!(mapped((seg + 59 * page) as *mut u8), "in use");
+            assert!(!mapped((seg + 60 * page) as *mut u8), "never needed");
+        }
+        erts_mseg_cache_check();
+        assert_eq!(cached(), 0);
+        assert!(!mapped(seg as *mut u8));
+
+        // The smallest first, and of both kinds.
+        let (segments, between) = apart(&[4, 2, 3]);
+        let addresses: Vec<_> = segments.iter().map(|&(seg, _)| seg as *mut u8).collect();
+        dealloc_all(segments, &SS);
+        let unit = erts_mseg_unit_size();
+        let (powered, size) = alloc(unit, ERTS_MSEG_FLG_2POW, &SS);
+        erts_mseg_dealloc_opt(powered, size, ERTS_MSEG_FLG_2POW, &SS);
+        erts_mseg_cache_check();
+        assert_eq!(cached(), 4);
+        let four = alloc(4 * page, ERTS_MSEG_FLG_NONE, &SS);
+        erts_mseg_cache_check();
+        assert_eq!(cached(), 0);
+        assert!(!mapped(powered as *mut u8));
+        assert_eq!(
+            addresses.iter().map(|&seg| mapped(seg)).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        dealloc_all(between.into_iter().chain([four]), &SS_NO_CACHE);
+    });
+}
+
+/// A check destroys a lot of memory in steps, and leaves what is needed again meanwhile.
+#[test]
+fn a_check_gives_memory_back_in_steps() {
+    const MIB: usize = 1 << 20;
+    on_instance_1(|| {
+        let base = os_used();
+        let powered = alloc(2 * MIB, ERTS_MSEG_FLG_2POW, &SS);
+        let (seg, size) = alloc(6 * MIB + page_size(), ERTS_MSEG_FLG_NONE, &SS);
+        erts_mseg_dealloc_opt(powered.0, powered.1, ERTS_MSEG_FLG_2POW, &SS);
+        erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, &SS);
+        let held = || os_used() - base;
+        let all = powered.1 + size;
+        assert!(!erts_mseg_cache_check(), "freed in this period");
+        assert_eq!(held(), all);
+        for step in 1..=4 {
+            let more = if step == 1 {
+                erts_mseg_cache_check()
+            } else {
+                erts_mseg_cache_check_step()
+            };
+            assert!(more);
+            assert_eq!(held(), all - step * MIB);
+        }
+        assert!(!mapped(powered.0 as *mut u8));
+        // 4 MiB and a page are left, all of it due.
+        assert!(
+            !erts_mseg_cache_check(),
+            "the steps go on for the next check"
+        );
+        assert_eq!(held(), all - 4 * MIB);
+        let again = alloc(3 * MIB, ERTS_MSEG_FLG_NONE, &SS);
+        assert_eq!(again, (seg, 3 * MIB));
+        assert!(erts_mseg_cache_check_step());
+        erts_mseg_dealloc_opt(again.0, again.1, ERTS_MSEG_FLG_NONE, &SS);
+        assert!(!erts_mseg_cache_check_step());
+        assert_eq!(held(), 3 * MIB, "needed since the check");
+        assert_eq!(cached(), 1);
+        assert!(!erts_mseg_cache_check_step());
+        erts_mseg_clear_cache();
+        assert_eq!(held(), 0);
+    });
+}
+
+/// A request that maps memory destroys in proportion to its size, whatever is cached.
+#[test]
+fn a_new_segment_replaces_no_more_than_its_size() {
+    const MIB: usize = 1 << 20;
+    on_instance_1(|| {
+        let base = os_used();
+        let (seg, size) = alloc(16 * MIB, ERTS_MSEG_FLG_2POW, &SS);
+        erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_2POW, &SS);
+        // The peak is forgotten after two checks; the memory of it was needed until the last.
+        for _ in 0..2 {
+            let whole = alloc(16 * MIB, ERTS_MSEG_FLG_2POW, &SS);
+            assert_eq!(whole, (seg, size));
+            erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_2POW, &SS);
+            erts_mseg_cache_check();
+        }
+        erts_mseg_cache_check();
+        assert_eq!(os_used() - base, 15 * MIB, "one step of the check");
+        let new = alloc(MIB, ERTS_MSEG_FLG_NONE, &SS);
+        assert_eq!(os_used() - base, 15 * MIB, "1 MiB for 1 MiB");
+        erts_mseg_dealloc_opt(new.0, new.1, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+        erts_mseg_clear_cache();
+        assert_eq!(os_used(), base);
+    });
+}
+
+/// Two mappings side by side are one segment to the cache. The kernel does not resize two: the
+/// segment moves.
+#[test]
+fn a_segment_of_two_mappings_grows() {
+    on_instance_1(|| {
+        let page = page_size();
+        let half = 8 * page;
+        let (seg, size) = alloc(2 * half, ERTS_MSEG_FLG_NONE, &SS);
+        // A mapping with other flags does not join its neighbour.
+        let second = (seg + half) as *mut libc::c_void;
+        // SAFETY: the segment is owned by this test; its second half is mapped anew.
+        let mapped_anew = unsafe {
+            libc::mmap(
+                second,
+                half,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(mapped_anew, second);
+        bytes_in_use(seg, half).fill(1);
+        bytes_in_use(seg + half, half).fill(2);
+        count_parts(1);
+        erts_mseg_dealloc_opt(seg, half, ERTS_MSEG_FLG_NONE, &SS);
+        erts_mseg_dealloc_opt(seg + half, half, ERTS_MSEG_FLG_NONE, &SS);
+        assert_eq!(alloc(size, ERTS_MSEG_FLG_NONE, &SS), (seg, size));
+        let mut grown_size = 2 * size;
+        let grown = erts_mseg_realloc_opt(seg, size, &mut grown_size, ERTS_MSEG_FLG_NONE, &SS);
+        assert_ne!(grown, 0);
+        assert_eq!(grown_size, 2 * size);
+        let bytes = bytes_in_use(grown, grown_size);
+        assert!(bytes[..half].iter().all(|&byte| byte == 1));
+        assert!(bytes[half..size].iter().all(|&byte| byte == 2));
+        bytes[size..].fill(3);
+        assert!(grown == seg || !mapped(seg as *mut u8));
+        erts_mseg_dealloc_opt(grown, grown_size, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
     });
 }
 
@@ -227,29 +567,312 @@ fn realloc_respects_preserve_and_shrink_thresholds() {
     });
 }
 
-#[test]
-fn cache_policy_matches_fifo_model() {
-    on_instance_1(|| {
+struct Live {
+    seg: usize,
+    size: usize,
+    flags: u32,
+    fill: u8,
+}
+
+impl Live {
+    fn bytes(&self) -> &'static mut [u8] {
+        bytes_in_use(self.seg, self.size)
+    }
+
+    fn is_intact(&self) -> bool {
+        self.bytes()
+            .iter()
+            .step_by(512)
+            .all(|&byte| byte == self.fill)
+    }
+}
+
+/// Bytes that `erts_dflt_mmapper` counts as mapped by the system and as used in its super carrier.
+fn mapper_use() -> (usize, usize) {
+    let mut info = arinsal_alloc::mmap::ErtsMmapInfoStruct::default();
+    arinsal_alloc::mmap::erts_mmap_info(&arinsal_alloc::mmap::ERTS_DFLT_MMAPPER, &mut info);
+    (info.os_used, info.sizes[3])
+}
+
+/// Random requests of both kinds, each segment filled with a value of its own: no segment is
+/// handed out twice, resizing keeps the contents, the counters follow, the cache empties, and the
+/// mapper has all its memory back. With `refusals` the mapper may refuse a request: the segments
+/// stay as they are.
+fn random_requests(cases: u32, refusals: bool) {
+    on_instance_1(move || {
         let mcs = erts_mseg_info_options(0).max_cache_size;
-        let mut runner = proptest::test_runner::TestRunner::default();
+        let mut runner = proptest::test_runner::TestRunner::new(
+            proptest::test_runner::Config::with_cases(cases),
+        );
+        let op = (0u8..18, 1usize..200, any::<prop::sample::Index>());
+        let refused = std::cell::Cell::new(0);
         runner
-            .run(&prop::collection::vec(1u16..32, 1..40), |sizes| {
-                erts_mseg_clear_cache();
-                let segments: Vec<_> = sizes
-                    .iter()
-                    .map(|size| alloc(*size as usize * page_size(), ERTS_MSEG_FLG_NONE, &SS))
-                    .collect();
-                let mut model_count = 0usize;
-                for (seg, size) in segments {
-                    erts_mseg_dealloc_opt(seg, size, ERTS_MSEG_FLG_NONE, &SS);
-                    model_count = (model_count + 1).min(mcs);
-                    prop_assert_eq!(erts_mseg_info(1, false).status.cached_segments, model_count);
+            .run(&prop::collection::vec(op, 1..150), |ops| {
+                let page = page_size();
+                let base = erts_mseg_info(1, false).status;
+                let mapped_before = mapper_use();
+                let mut live: Vec<Live> = Vec::new();
+                for (i, (op, pages, which)) in ops.into_iter().enumerate() {
+                    let at = (!live.is_empty()).then(|| which.index(live.len()));
+                    match (op, at) {
+                        (0..6, _) | (_, None) => {
+                            let flags = if op % 3 == 0 {
+                                ERTS_MSEG_FLG_2POW
+                            } else {
+                                ERTS_MSEG_FLG_NONE
+                            };
+                            let mut size = pages * page;
+                            let seg = erts_mseg_alloc_opt(&mut size, flags, &SS);
+                            if seg == 0 {
+                                prop_assert!(refusals);
+                                prop_assert_eq!(size, 0);
+                                refused.set(refused.get() + 1);
+                            } else {
+                                prop_assert!(size >= pages * page);
+                                let new = Live {
+                                    seg,
+                                    size,
+                                    flags,
+                                    fill: i as u8,
+                                };
+                                new.bytes().fill(new.fill);
+                                live.push(new);
+                            }
+                        }
+                        (6..11, Some(at)) => {
+                            let old = live.swap_remove(at);
+                            prop_assert!(old.is_intact());
+                            erts_mseg_dealloc_opt(old.seg, old.size, old.flags, &SS);
+                        }
+                        (11..15, Some(at)) => {
+                            let segment = &mut live[at];
+                            let mut size = pages * page;
+                            let seg = erts_mseg_realloc_opt(
+                                segment.seg,
+                                segment.size,
+                                &mut size,
+                                segment.flags,
+                                &SS,
+                            );
+                            if seg == 0 {
+                                prop_assert!(refusals);
+                                prop_assert_eq!(size, segment.size);
+                                prop_assert!(segment.is_intact());
+                                refused.set(refused.get() + 1);
+                            } else {
+                                let kept = size.min(segment.size);
+                                (segment.seg, segment.size) = (seg, size);
+                                prop_assert!(
+                                    segment.bytes()[..kept]
+                                        .iter()
+                                        .step_by(512)
+                                        .all(|&byte| byte == segment.fill)
+                                );
+                                segment.bytes().fill(segment.fill);
+                            }
+                        }
+                        (15, _) => {
+                            erts_mseg_cache_check();
+                        }
+                        _ => {
+                            erts_mseg_cache_check_step();
+                        }
+                    }
+                    let now = erts_mseg_info(1, false).status;
+                    prop_assert!(now.cached_segments <= mcs);
+                    prop_assert_eq!(now.segments_current, base.segments_current + live.len());
+                    prop_assert_eq!(
+                        now.size_current,
+                        base.size_current + live.iter().map(|segment| segment.size).sum::<usize>()
+                    );
                 }
+                prop_assert!(live.iter().all(Live::is_intact));
+                for Live {
+                    seg, size, flags, ..
+                } in live
+                {
+                    erts_mseg_dealloc_opt(seg, size, flags, &SS);
+                }
+                erts_mseg_cache_check();
+                erts_mseg_cache_check();
+                while erts_mseg_cache_check_step() {}
+                prop_assert_eq!(cached(), 0);
+                prop_assert_eq!(mapper_use(), mapped_before);
                 Ok(())
             })
             .unwrap();
-        erts_mseg_clear_cache();
+        let refused = refused.get();
+        assert_eq!(refused != 0, refusals, "{refused} requests were refused");
     });
+}
+
+/// The test runtime with these emulator flags; called before the first use of a scheduler.
+fn with_flags(flags: &[&str]) {
+    arinsal_vm::nif_test_support::start_test_schedulers_with(1, flags);
+}
+
+#[test]
+fn random_requests_keep_segments_apart() {
+    random_requests(200, false);
+}
+
+/// A super carrier of 4 MB (2 MB without the room for 1,024 descriptors of free segments) is
+/// full at once: segments of its two areas and segments mapped by the system lie in one cache.
+#[test]
+fn random_requests_with_a_super_carrier() {
+    with_flags(&["-MMscs", "4", "-MMscrfsd", "1024", "-MMsco", "false"]);
+    assert!(arinsal_alloc::mmap::erts_mmap_supercarrier(
+        &arinsal_alloc::mmap::ERTS_DFLT_MMAPPER
+    ));
+    random_requests(200, false);
+}
+
+/// `+MMscrpm false`: the pages of the super carrier are reserved when a segment gets them and
+/// given up when it is destroyed, also for a part of a cached segment.
+#[test]
+fn random_requests_with_a_super_carrier_reserved_on_demand() {
+    with_flags(&[
+        "-MMscs",
+        "4",
+        "-MMscrfsd",
+        "1024",
+        "-MMsco",
+        "false",
+        "-MMscrpm",
+        "false",
+    ]);
+    random_requests(200, false);
+}
+
+/// `+MMsco true`, the default with a super carrier: nothing but its 16 MB, so requests are
+/// refused when it is full.
+#[test]
+fn random_requests_with_a_super_carrier_only() {
+    with_flags(&["-MMscs", "16", "-MMscrfsd", "1024"]);
+    assert!(arinsal_alloc::mmap::erts_mmap_no_os_mmap(
+        &arinsal_alloc::mmap::ERTS_DFLT_MMAPPER
+    ));
+    random_requests(200, true);
+}
+
+/// The super carrier with nothing free in it, and at the top of its lower area two superaligned
+/// segments that lie side by side. Returns what was mapped to fill it, and the lower of the two.
+fn fill_super_carrier(mm: &'static arinsal_alloc::mmap::ErtsMemMapper) -> (Segments, usize) {
+    use arinsal_alloc::mmap::*;
+    let unit = ERTS_MMAP_SUPERALIGNED_SIZE;
+    let only = ERTS_MMAPFLG_SUPERCARRIER_ONLY;
+    let lower_area = || {
+        let mut info = ErtsMmapInfoStruct::default();
+        erts_mmap_info(mm, &mut info);
+        info.sizes[1]
+    };
+    let mut fill = Segments::new();
+    // Superaligned segments go into what is free in the lower area first; the two that made
+    // the area grow one after the other are at its top.
+    let mut at_top = 0;
+    while at_top < 2 {
+        let below = lower_area();
+        let mut size = unit;
+        let seg = erts_mmap(mm, only | ERTS_MMAPFLG_SUPERALIGNED, &mut size);
+        assert!(seg != 0, "the super carrier is too small for this test");
+        fill.push((seg, size));
+        at_top = if lower_area() == below + unit {
+            at_top + 1
+        } else {
+            0
+        };
+    }
+    let lower = fill[fill.len() - 2].0;
+    assert_eq!(fill[fill.len() - 1].0, lower + unit);
+    // Then all that is left: in the upper area, and between the two.
+    for request in [unit, page_size()] {
+        loop {
+            let mut size = request;
+            let seg = erts_mmap(mm, only, &mut size);
+            if seg == 0 {
+                break;
+            }
+            fill.push((seg, size));
+        }
+    }
+    (fill, lower)
+}
+
+/// A segment at the top of the lower area of the super carrier and one at the bottom of the upper
+/// area lie side by side. Each is given back to its own area: free, they stay two segments, and
+/// the lower one does not grow into the other.
+#[test]
+fn segments_of_two_areas_stay_two() {
+    use arinsal_alloc::mmap::*;
+    with_flags(&["-MMscs", "4", "-MMscrfsd", "1024", "-MMsco", "false"]);
+    on_instance_1(|| {
+        let mm = &ERTS_DFLT_MMAPPER;
+        let unit = ERTS_MMAP_SUPERALIGNED_SIZE;
+        let base = mapper_use();
+        let (fill, lower) = fill_super_carrier(mm);
+        // A segment that is not superaligned finds room only where `lower` was, in the lower
+        // area. What is above it goes, and the upper area gets that room.
+        erts_munmap(mm, ERTS_MMAPFLG_SUPERALIGNED, lower, unit);
+        let (low, _) = alloc(unit, ERTS_MSEG_FLG_NONE, &SS);
+        assert_eq!(low, lower);
+        erts_munmap(mm, ERTS_MMAPFLG_SUPERALIGNED, lower + unit, unit);
+        let (high, _) = alloc(unit, ERTS_MSEG_FLG_NONE, &SS);
+        assert_eq!(high, low + unit);
+        assert!(!erts_mmap_same_area(mm, low, high));
+
+        erts_mseg_dealloc_opt(low, unit, ERTS_MSEG_FLG_NONE, &SS);
+        erts_mseg_dealloc_opt(high, unit, ERTS_MSEG_FLG_NONE, &SS);
+        assert_eq!(cached(), 2);
+        let again = [(); 2].map(|()| alloc(unit, ERTS_MSEG_FLG_NONE, &SS));
+        assert_eq!(again, [(low, unit), (high, unit)]);
+
+        erts_mseg_dealloc_opt(high, unit, ERTS_MSEG_FLG_NONE, &SS);
+        bytes_in_use(low, unit).fill(7);
+        let hits = erts_mseg_info(1, false).status.cache_hits;
+        let mut size = 2 * unit;
+        let grown = erts_mseg_realloc_opt(low, unit, &mut size, ERTS_MSEG_FLG_NONE, &SS);
+        assert!(grown != 0 && grown != low && size == 2 * unit);
+        assert_eq!(erts_mseg_info(1, false).status.cache_hits, hits);
+        assert_eq!(cached(), 1);
+        assert!(bytes_in_use(grown, unit).iter().all(|&byte| byte == 7));
+
+        erts_mseg_dealloc_opt(grown, size, ERTS_MSEG_FLG_NONE, &SS_NO_CACHE);
+        erts_mseg_clear_cache();
+        for (seg, size) in fill {
+            if seg != lower && seg != lower + unit {
+                erts_munmap(mm, 0, seg, size);
+            }
+        }
+        assert_eq!(mapper_use(), base);
+    });
+}
+
+#[test]
+fn random_requests_without_a_cache() {
+    with_flags(&["-MMmcs", "0"]);
+    random_requests(100, false);
+}
+
+#[test]
+fn random_requests_with_a_cache_of_one_segment() {
+    with_flags(&["-MMmcs", "1"]);
+    random_requests(100, false);
+}
+
+#[test]
+fn random_requests_with_the_largest_cache() {
+    with_flags(&["-MMmcs", "30"]);
+    random_requests(100, false);
+}
+
+/// The system refuses to map, to move and (without debug assertions, which stop at it as a debug
+/// build of erts does) to unmap at random: a request fails or takes its other way, and no segment
+/// in use is lost or changed.
+#[cfg(target_os = "linux")]
+#[test]
+fn random_requests_when_the_system_refuses() {
+    let munmap = if cfg!(debug_assertions) { 0 } else { 20 };
+    crate::os_faults::refuse([40, 128, munmap], || random_requests(100, true));
 }
 
 /// `erts_mseg_test` ops 0x400-0x406 on instance 0, as alloc_SUITE's `allocator_test.h` uses them.
@@ -279,41 +902,4 @@ fn mapped(address: *mut u8) -> bool {
     // as an error, not touched.
     let result = unsafe { libc::msync(address.cast(), page_size(), libc::MS_ASYNC) };
     result == 0
-}
-
-/// `erts_mseg_cache_check` on a scheduler's instance destroys the oldest cached segment of the
-/// smallest powered cache class first, then of the unpowered class (erl_mseg.c
-/// `mseg_check_cache`).
-#[test]
-fn mseg_check_cache_evicts_oldest_in_smallest_powered_class_first() {
-    on_instance_1(|| {
-        let base = erts_mseg_info(1, false);
-        assert_eq!(base.status.cached_segments, 0);
-        let small = erts_mseg_unit_size();
-        let segments = [
-            (
-                alloc(small * 2, ERTS_MSEG_FLG_2POW, &SS),
-                ERTS_MSEG_FLG_2POW,
-            ),
-            (alloc(small, ERTS_MSEG_FLG_2POW, &SS), ERTS_MSEG_FLG_2POW),
-            (alloc(small, ERTS_MSEG_FLG_2POW, &SS), ERTS_MSEG_FLG_2POW),
-            (alloc(small, ERTS_MSEG_FLG_NONE, &SS), ERTS_MSEG_FLG_NONE),
-        ];
-        let addresses = segments.map(|((seg, _), _)| seg as *mut u8);
-        for ((seg, size), flags) in segments {
-            erts_mseg_dealloc_opt(seg, size, flags, &SS);
-        }
-        assert_eq!(erts_mseg_info(1, false).status.cached_segments, 4);
-        let mut evicted = Vec::new();
-        for victim in [addresses[1], addresses[2], addresses[0], addresses[3]] {
-            erts_mseg_cache_check();
-            evicted.push(victim);
-            for address in addresses {
-                assert_eq!(mapped(address), !evicted.contains(&address));
-            }
-        }
-        let info = erts_mseg_info(1, false);
-        assert_eq!(info.calls.destroy.count, base.calls.destroy.count + 4);
-        assert_eq!(info.status.cached_segments, 0);
-    });
 }

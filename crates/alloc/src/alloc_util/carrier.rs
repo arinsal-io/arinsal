@@ -139,6 +139,7 @@ impl AllctrState {
         let list = if sbc {
             &mut self.sbc_list
         } else {
+            self.free_pages_unlink(crr);
             &mut self.mbc_list
         };
         carrier_list_unlink(list, crr);

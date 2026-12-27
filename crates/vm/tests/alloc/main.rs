@@ -18,7 +18,16 @@ mod layer_bench;
 mod magic_ref;
 mod mmap;
 mod mseg;
+#[cfg(target_os = "linux")]
+mod os_faults;
 mod registry;
 mod sspa;
 mod typed;
 mod types;
+
+/// The bytes of a block or segment that the calling test holds.
+fn bytes_in_use(address: usize, size: usize) -> &'static mut [u8] {
+    // SAFETY: the test got these bytes from an allocator, has not given them back, and looks at
+    // them in one place at a time.
+    unsafe { std::slice::from_raw_parts_mut(address as *mut u8, size) }
+}

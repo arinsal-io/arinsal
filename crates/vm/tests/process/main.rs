@@ -19,6 +19,8 @@ mod exit_demonitor_differential;
 mod exit_links_monitors_differential;
 mod exit_priority_queue_yield;
 mod exit_reductions_differential;
+#[cfg(target_os = "linux")]
+mod free_block_age;
 mod fun_loop_preempt;
 mod gc_reductions_differential;
 mod group_leader_priority;
@@ -26,6 +28,8 @@ mod initial_call;
 mod link_exit_bif_differential;
 mod link_exit_race;
 mod link_state_differential;
+#[cfg(target_os = "linux")]
+mod longest_wait_differential;
 mod match_spec_stack;
 mod monitor_bif_differential;
 mod monitor_link_race_differential;

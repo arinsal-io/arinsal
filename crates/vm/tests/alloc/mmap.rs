@@ -4,7 +4,8 @@
 use arinsal_alloc::mmap::{
     ERTS_DFLT_MMAPPER, ERTS_LITERAL_MMAPPER, ERTS_MMAPFLG_SUPERALIGNED,
     ERTS_MMAPFLG_SUPERCARRIER_ONLY, ErtsMemMapper, ErtsMmapInfoStruct, erts_mmap, erts_mmap_info,
-    erts_mmap_info_options, erts_mmap_no_os_mmap, erts_mmap_supercarrier, erts_mremap, erts_munmap,
+    erts_mmap_info_options, erts_mmap_no_os_mmap, erts_mmap_same_area, erts_mmap_supercarrier,
+    erts_mremap, erts_munmap,
 };
 use arinsal_alloc::raw::{ERTS_MMAP_SUPERALIGNED_SIZE, page_size};
 use similar_asserts::assert_eq;
@@ -121,6 +122,125 @@ fn mmap_supercarrier_reuses_and_coalesces_free_segments() {
         // `no.free_segs.max`: the most descriptors ever in use.
         assert_eq!(now.segs[1], base.segs[1].max(base.segs[0] + 7));
     }
+}
+
+/// The two areas of a supercarrier and the mappings outside of it never make one segment.
+#[test]
+fn segments_of_different_areas_do_not_join() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mm = &ERTS_LITERAL_MMAPPER;
+    let unit = ERTS_MMAP_SUPERALIGNED_SIZE.max(page_size());
+    let mut size = 2 * unit;
+    let sa = erts_mmap(mm, ERTS_MMAPFLG_SUPERALIGNED, &mut size);
+    let sua = erts_mmap(mm, 0, &mut size);
+    let os = erts_mmap(&ERTS_DFLT_MMAPPER, 0, &mut size);
+    assert!(sa != 0 && sua != 0 && os != 0);
+    for (a, b, same) in [
+        (sa, sa + unit, true),
+        (sua, sua + unit, true),
+        (sa, sua, false),
+        (sua, sa, false),
+        (sa, os, false),
+        (os, sua, false),
+        (os, os + unit, true),
+    ] {
+        assert_eq!(erts_mmap_same_area(mm, a, b), same);
+    }
+    assert!(erts_mmap_same_area(&ERTS_DFLT_MMAPPER, os, os + unit));
+    erts_munmap(mm, ERTS_MMAPFLG_SUPERALIGNED, sa, size);
+    erts_munmap(mm, 0, sua, size);
+    erts_munmap(&ERTS_DFLT_MMAPPER, 0, os, size);
+}
+
+/// A segment of whole pages in the superaligned area shrinks (erl_mmap.c handles this segment "in
+/// wrong area"), and what it leaves is free from an address that is not superaligned. A
+/// superaligned request takes the aligned part. The pages before it stay free in the area they
+/// lie in: when the area above later begins right behind them, its lowest segment is unmapped
+/// like any other, the two areas count what they hold, and the lower area ends where its last
+/// segment ends.
+#[test]
+fn free_pages_before_an_aligned_segment_stay_in_their_area() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mm = &ERTS_LITERAL_MMAPPER;
+    let page = page_size();
+    let unit = ERTS_MMAP_SUPERALIGNED_SIZE.max(page);
+    let only = ERTS_MMAPFLG_SUPERCARRIER_ONLY;
+    let aligned = only | ERTS_MMAPFLG_SUPERALIGNED;
+    let base = info(mm);
+
+    // `low` and `above` at the top of the superaligned area.
+    let mut size = 4 * unit;
+    let low = erts_mmap(mm, aligned, &mut size);
+    let mut size = unit;
+    let above = erts_mmap(mm, aligned, &mut size);
+    assert!(low != 0 && above == low + 4 * unit);
+    assert_eq!(info(mm).sizes[1], base.sizes[1] + 5 * unit);
+    let mut kept = unit + page;
+    assert_eq!(erts_mremap(mm, only, low, 4 * unit, &mut kept), low);
+    assert_eq!(kept, unit + page);
+
+    // The free pages from `low + unit + page` on: the request gets the second of the two whole
+    // units in them.
+    let mut size = unit;
+    let mid = erts_mmap(mm, aligned, &mut size);
+    assert_eq!(mid, low + 2 * unit);
+    let now = info(mm);
+    assert_eq!(now.sizes[4], base.sizes[4] + 3 * unit + page);
+    assert_eq!(now.sizes[5], base.sizes[5]);
+
+    // The area ends at `mid`, and the other area gets all that is between the two.
+    erts_munmap(mm, aligned, above, unit);
+    erts_munmap(mm, aligned, mid, unit);
+    let now = info(mm);
+    assert_eq!(now.sizes[1], base.sizes[1] + unit + page);
+    let mut gap = erts_mmap_info_options(mm).scs - now.sizes[1] - now.sizes[2];
+    let high = erts_mmap(mm, only, &mut gap);
+    assert_eq!(high, low + unit + page);
+    erts_munmap(mm, only, high, gap);
+    erts_munmap(mm, only, low, kept);
+    let end = info(mm);
+    assert_eq!(end.sizes, base.sizes);
+    assert_eq!(end.segs[4..], base.segs[4..]);
+}
+
+/// The same where the superaligned area ends at an address that is not superaligned: the pages
+/// between its end and the next aligned segment are free in that area, and it ends before them
+/// again when the segment is unmapped.
+#[test]
+fn free_pages_below_a_new_top_segment_stay_in_their_area() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mm = &ERTS_LITERAL_MMAPPER;
+    let page = page_size();
+    let unit = ERTS_MMAP_SUPERALIGNED_SIZE.max(page);
+    let only = ERTS_MMAPFLG_SUPERCARRIER_ONLY;
+    let aligned = only | ERTS_MMAPFLG_SUPERALIGNED;
+    let base = info(mm);
+
+    // The end of `low` is given back, then the segment above it: the area ends with `low`.
+    let mut size = 2 * unit;
+    let low = erts_mmap(mm, aligned, &mut size);
+    let mut size = unit;
+    let above = erts_mmap(mm, aligned, &mut size);
+    assert!(low != 0 && above == low + 2 * unit);
+    assert_eq!(info(mm).sizes[1], base.sizes[1] + 3 * unit);
+    let mut kept = unit + page;
+    assert_eq!(erts_mremap(mm, only, low, 2 * unit, &mut kept), low);
+    erts_munmap(mm, aligned, above, unit);
+    assert_eq!(info(mm).sizes[1], base.sizes[1] + unit + page);
+
+    let mut size = unit;
+    let top = erts_mmap(mm, aligned, &mut size);
+    assert_eq!(top, low + 2 * unit);
+    let now = info(mm);
+    assert_eq!(now.sizes[1], base.sizes[1] + 3 * unit);
+    assert_eq!(now.segs[4..], [base.segs[4] + 1, base.segs[5]]);
+
+    erts_munmap(mm, aligned, top, unit);
+    assert_eq!(info(mm).sizes[1], base.sizes[1] + unit + page);
+    erts_munmap(mm, only, low, kept);
+    let end = info(mm);
+    assert_eq!(end.sizes, base.sizes);
+    assert_eq!(end.segs[4..], base.segs[4..]);
 }
 
 /// `erts_mremap` in the supercarrier: a segment at the top of the superaligned area grows and

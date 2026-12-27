@@ -93,6 +93,10 @@ pub struct ErtsSchedulerData {
     // Port of erts/emulator/beam/erl_process.h:600 (`ErtsAuxWorkData.yield.alcu_blockscan`),
     // OTP-29.1.1.
     pub(super) alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData,
+    /// Whether a look at the free blocks of the scheduler's allocators is under way or timed:
+    /// its next step, or the look after it, is on the timer wheel.
+    // Beyond erts (docs/runtime/resident-memory.md).
+    pub(super) free_pages_look: Cell<bool>,
     /// `esdp->last_monotonic_time`, in the native nanosecond unit.
     pub last_monotonic_time: Cell<u64>,
     /// `esdp->last_os_monotonic_time`, in raw OS monotonic nanoseconds (`ERTS_CHECK_MONOTONIC_TIME`).
@@ -493,6 +497,7 @@ pub(super) fn build_normal_scheduler_data(
         timer_wheel: Cell::new(None),
         next_tmo_ref: Cell::new(None),
         alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData::new(),
+        free_pages_look: Cell::new(false),
         timer_service: Cell::new(None),
         gc_info: Cell::default(),
         match_pseudo_process: Cell::new(std::ptr::null_mut()),
@@ -558,6 +563,7 @@ pub(super) fn build_dirty_scheduler_data(
         timer_wheel: Cell::new(None),
         next_tmo_ref: Cell::new(None),
         alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData::new(),
+        free_pages_look: Cell::new(false),
         timer_service: Cell::new(None),
         gc_info: Cell::default(),
         match_pseudo_process: Cell::new(std::ptr::null_mut()),

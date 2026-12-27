@@ -43,7 +43,7 @@ pub use blockscan::{BLOCKSCAN_REDUCTIONS, BlockscanOp, CarrierInfoNode};
 pub use cpool::CarrierPool;
 pub(crate) use cpool::{CpoolStat, get_used_allctr_cpool, homecoming_carrier};
 pub(crate) use cpool::{ERTS_ALC_COMMON_CPOOL_IX, ERTS_ALC_TEST_CPOOL_IX};
-pub use free_pages::ERTS_SSI_AUX_WORK_FREE_PAGES;
+pub use free_pages::{ERTS_SSI_AUX_WORK_FREE_PAGES, FREE_PAGES_STEP, FreePagesLook};
 use goodfit::{
     BucketMask, NO_OF_BKTS, bkt_min_sz, goodfit_bucket, goodfit_interval_d, update_last_aux_mbc,
 };
@@ -286,6 +286,10 @@ pub struct AllctrState {
     pub(crate) fix_shrink_scheduled: bool,
     /// Whether the owner is due to look for free pages (`free_pages.rs`).
     free_pages: FreePages,
+    /// Whether the look under way, or the last one, has an odd number.
+    look_odd: bool,
+    /// The carrier in `mbc_list` where the look under way goes on, 0 at its end.
+    look_at: usize,
 }
 
 /// The state of `AllctrState::free_pages`.
@@ -293,7 +297,9 @@ pub struct AllctrState {
 enum FreePages {
     /// An instance that is not a scheduler's, or whose strategy cannot walk one carrier.
     Never,
+    /// Nothing asks for a look; one may be under way.
     Idle,
+    /// A look is to start, also after the one under way.
     Scheduled,
 }
 
@@ -647,6 +653,8 @@ impl AllctrState {
             } else {
                 FreePages::Never
             },
+            look_odd: false,
+            look_at: 0,
         }
     }
 

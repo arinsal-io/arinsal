@@ -66,6 +66,23 @@ pub(crate) fn aligned_mseg_allctr_init(
     ALIGNED_MSEG_ALLCTR.store(x, Relaxed);
 }
 
+/// The instances whose cache the aux work thread `ix` checks: its own if it is a scheduler. The
+/// aux thread (0) checks all that belong to no scheduler: instance 0 and those of the dirty
+/// schedulers, which follow the instances of the schedulers.
+// Beyond erts, which never checks the caches of the dirty alloc instances
+// (docs/runtime/segment-cache.md).
+pub(crate) fn mseg_allctrs_checked_by(ix: usize) -> impl Iterator<Item = &'static ErtsMsegAllctr> {
+    let others = if ix == 0 {
+        1..NO_MSEG_ALLOCATORS.load(Relaxed)
+    } else {
+        0..0
+    };
+    std::iter::once(ix)
+        .chain(others)
+        .map(erts_mseg_allctr_ix)
+        .filter(move |ma| ix != 0 || ma.is_thread_safe)
+}
+
 /// `ERTS_MSEG_ALLCTR_IX(IX)`.
 #[inline]
 pub(crate) fn erts_mseg_allctr_ix(ix: usize) -> &'static ErtsMsegAllctr {

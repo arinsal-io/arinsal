@@ -76,6 +76,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Mutexes](runtime/mutexes.md): one futex word, a short spin before sleeping
 - [Thread-specific pointers](runtime/thread-local-words.md): one load instead of a library call
 - [Freed blocks kept for the next allocation](runtime/block-cache.md): up to 16 KB of small blocks by exact size, free in all statistics
+- [Large blocks reuse the same memory](runtime/segment-cache.md): free segments that lie side by side become one, so a large heap finds its pages again
 - [Memory a node does not use](runtime/resident-memory.md): tables at full size whose pages take memory when they are used
 - [Rare branches out of the way](runtime/cold-paths.md): the same code, laid out for the instruction cache; the loop of the match interpreter and match specifications that fail in OTP; how the packaged build uses a profile
 
