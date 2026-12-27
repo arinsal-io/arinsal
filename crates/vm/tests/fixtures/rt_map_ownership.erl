@@ -783,7 +783,26 @@ nif_reads_map() ->
     Put = rt_corpus_nif:map_put(M0, new, 1),
     [{r, layout(R)}, {seen, Seen}, {rh, layout(RH)}, {seen_h, SeenH},
      {put, layout(Put)}, {m0, layout(M0)}, {put_same, erts_debug:same(Put, M0)},
-     {missing, rt_corpus_nif:map_get(M0, absent)}].
+     {missing, rt_corpus_nif:map_get(M0, absent)},
+     {walks, [nif_walk(maps:from_list([{K, {K}} || K <- lists:seq(1, N)]))
+              || N <- [0, 1, 2, 3, 31, 32, 33, 34, 100, 1000, 5000]]},
+     {no_map, try rt_corpus_nif:map_walk([]) catch error:badarg -> badarg end},
+     {walks_env, [nif_walk_env(maps:from_list([{K, {K}} || K <- lists:seq(1, N)]))
+                  || N <- [0, 1, 32, 33, 1000]]},
+     {no_map_env, try rt_corpus_nif:map_walk_env([]) catch error:badarg -> badarg end}].
+
+%% The iterator over a map in an environment of the NIF's own, and the words beside the iterator.
+nif_walk_env(M) ->
+    {Pairs, Guards} = rt_corpus_nif:map_walk_env(M),
+    {map_size(M), Pairs =:= maps:to_list(M), Guards}.
+
+%% The iterator of a NIF in both directions. The order of a large map is the node's own, so the
+%% walks are compared with maps:to_list/1.
+nif_walk(M) ->
+    {Up, Down, Last, Ends} = rt_corpus_nif:map_walk(M),
+    L = case maps:to_list(M) of [] -> [none]; L0 -> L0 end,
+    Again = [case length(L) of N when N >= I -> lists:nth(I, L); _ -> none end || I <- [2, 1]],
+    {map_size(M), lists:reverse(Up) =:= L, Down =:= Again ++ L, Last =:= L, Ends}.
 
 nif_loop(N, N, M, Acc) -> {M, lists:reverse(Acc)};
 nif_loop(I, N, M, Acc) ->

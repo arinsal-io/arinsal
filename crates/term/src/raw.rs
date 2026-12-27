@@ -132,7 +132,9 @@ pub use erl_bits::{
     writable_bytes_mut,
 };
 pub use erl_map::boxed_object_words;
-pub use erl_map::{HashMapNode, HxNodeArray, hashmap_from_array, hashmap_subtree_size};
+pub use erl_map::{
+    HashMapIterator, HashMapNode, HxNodeArray, hashmap_from_array, hashmap_subtree_size,
+};
 pub(crate) use erl_map::{boxed_term_range, produce_heap};
 pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
 pub(crate) use erl_map::{hxnode, node_cmp_hash, node_cmp_key, swap_nodes};

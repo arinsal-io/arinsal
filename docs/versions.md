@@ -3,12 +3,12 @@
 An Arinsal version is the Erlang/OTP version it runs, then the Arinsal revision:
 
 ```text
-29.1.1-2
+29.1.1-3
 │      └─ Arinsal revision: counts the Arinsal releases on this OTP
 └──────── Erlang/OTP release whose libraries Arinsal runs
 ```
 
-`29.1.1-3` would be the next Arinsal release on the same OTP. When Arinsal moves
+`29.1.1-4` would be the next Arinsal release on the same OTP. When Arinsal moves
 to a newer OTP, the revision starts again at 1: `29.2-1`.
 
 ## Why the OTP version comes first
@@ -26,17 +26,17 @@ version starts with it.
 |---|---|---|
 | Erlang/OTP release | 29.1.1 | first part of the Arinsal version; `erlang:system_info(otp_release)` returns `"29"` |
 | ERTS version that Arinsal replaces | 17.1 | `erlang:system_info(version)`; it stays as in OTP so tools that check it keep working |
-| Arinsal release | 29.1.1-2 | `arinsal --version`, the `erl` banner (`[arinsal 29.1.1-2]`), release names |
+| Arinsal release | 29.1.1-3 | `arinsal --version`, the `erl` banner (`[arinsal 29.1.1-3]`), release names |
 
 Each OTP library also has its own version (for example `lib/stdlib-<vsn>`).
 Those are the versions of the OTP release and do not change in Arinsal.
 
 ## Where versions appear
 
-- Git tags: `v29.1.1-2`.
-- Release files: `arinsal-29.1.1-2-<target>.tar.gz` and
-  `arinsal-29.1.1-2-<target>-wx.tar.gz`.
-- asdf and mise: `arinsal 29.1.1-2` (server build) or `arinsal 29.1.1-2-wx`
+- Git tags: `v29.1.1-3`.
+- Release files: `arinsal-29.1.1-3-<target>.tar.gz` and
+  `arinsal-29.1.1-3-<target>-wx.tar.gz`.
+- asdf and mise: `arinsal 29.1.1-3` (server build) or `arinsal 29.1.1-3-wx`
   (with wx and observer for desktop use). In `.tool-versions` it takes the place
   of the `erlang 29.1.1` line.
 
@@ -52,7 +52,7 @@ Each release has two builds for each platform:
 
 - `29.1.1.1`: Erlang/OTP patch releases already use four parts
   (`OTP-26.2.5.1`), so this would read as an OTP patch.
-- `otp-29.1.1-2`: the tool is already named `arinsal`, so the prefix adds
+- `otp-29.1.1-3`: the tool is already named `arinsal`, so the prefix adds
   length and no information.
 - A separate Arinsal version such as `0.1.0` with the OTP version on the
   side: then the OTP version is not visible where people choose a version

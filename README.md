@@ -2,15 +2,11 @@
 
 # Arinsal
 
-Arinsal is an experimental research project and a drop-in replacement for the
-Erlang Run-Time System (ERTS). It runs the same `.beam` files and OTP libraries
-without changes, so Erlang and Elixir code runs as is. The Erlang/OTP release
-it targets is listed in [versioning](docs/versions.md).
+Arinsal is an experimental research project and a drop-in replacement for the Erlang runtime system (ERTS). It runs the same `.beam` files and OTP libraries without changes, so Erlang and Elixir code runs as is.
 
-**Status: alpha.** Many OTP test cases pass, but it is not yet a complete
-replacement for ERTS; see [compatibility status](docs/status.md). Security
-reports: [SECURITY.md](SECURITY.md). More: [documentation](docs/README.md),
-[versioning](docs/versions.md), [installation](docs/install.md).
+**Status: alpha.** Every change is checked with test suites of OTP itself.
+
+[Documentation](docs/README.md) · [Installation](docs/install.md) · [Versions](docs/versions.md) · [Compatibility](docs/status.md) · [Security](SECURITY.md)
 
 ## Try it
 
@@ -18,7 +14,7 @@ One archive holds everything; nothing else has to be installed, and an Erlang
 that is already there is not touched:
 
 ```sh
-VERSION=29.1.1-2
+VERSION=29.1.1-3
 TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 mkdir arinsal-$VERSION
 curl -fL https://github.com/arinsal-io/arinsal/releases/download/v$VERSION/arinsal-$VERSION-$TARGET.tar.gz | tar -xz -C arinsal-$VERSION
@@ -26,7 +22,7 @@ curl -fL https://github.com/arinsal-io/arinsal/releases/download/v$VERSION/arins
 ```
 
 ```text
-Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-2] [64-bit] ...
+Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-3] [64-bit] ...
 ```
 
 ### In your project
@@ -41,7 +37,7 @@ Put Arinsal into `.tool-versions` in place of `erlang`, next to an Elixir built
 for the same OTP release:
 
 ```text
-arinsal 29.1.1-2
+arinsal 29.1.1-3
 elixir 1.20.4-otp-29
 ```
 
@@ -56,12 +52,14 @@ Arinsal provides `erl`, `erlc` and `escript`, so Erlang and Elixir tools use it
 as is, and `mix release` packs it into your release. To go back to ERTS, put the
 `erlang 29.1.1` line back; both read the same `.beam` files.
 
-The version `29.1.1-2-wx` also has wx and observer for desktop use.
+The version `29.1.1-3-wx` also has wx and observer for desktop use.
 [Installation](docs/install.md) lists the system libraries each platform needs.
 
 ## Performance
 
-Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library functions](docs/benchmarks/results.md) 126 are faster, and the geometric mean of their time is 33 % lower. [The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
+Arinsal is already faster than ERTS and uses less memory and CPU: see the [benchmarks](docs/benchmarks/results.md). The main goal of the project is to widen this lead with every release.
+
+[The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
 
 ## Platforms
 
@@ -71,7 +69,7 @@ Arinsal gives the same results as ERTS with less CPU and memory. Of 128 [library
 
 ## The name
 
-ERTS is the Erlang Run-Time System. Erts is also a village in Andorra,
+ERTS is the Erlang runtime system. Erts is also a village in Andorra,
 right next to Arinsal. The village of Arinsal is bigger and sits higher up the
 mountain—so this runtime takes its name from the neighbor next door.
 

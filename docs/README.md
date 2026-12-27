@@ -11,6 +11,7 @@ Reference documentation for Arinsal, for users and contributors.
 - [What Arinsal replaces](scope.md)
 - [Versioning](versions.md)
 - [Compatibility status](status.md)
+- [29.1.1-3](releases/29.1.1-3.md)
 - [29.1.1-2](releases/29.1.1-2.md)
 
 ## Benchmarks

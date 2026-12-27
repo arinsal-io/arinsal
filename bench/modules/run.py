@@ -49,10 +49,15 @@ SMOKE_K = 100
 SMOKE_SAMPLES = 5
 FLAGS = ["+S", "1:1"]
 CPUS = "4,12"
-# The 1-min load allowed from other work. The benchmark's own VM keeps one
+# The 1-min load allowed from other work. Each VM of the benchmark keeps one
 # CPU busy and adds OWN_LOAD to the 1-min load while a run is in progress.
 LOAD_LIMIT = 1.0
 OWN_LOAD = 1.0
+# The part of the pinned CPUs that other work may use, in percent of the run.
+OTHER_LIMIT = 2.0
+# Cases whose data does not fit in the L2 cache of a core use the shared L3
+# cache and memory, so with several lanes they run alone, after the others.
+SHARED_CACHE_BYTES = 512 * 1024
 TIMEOUT_S = 900
 
 SECTIONS = [
@@ -84,19 +89,19 @@ def vm_env():
     return env
 
 
-def vm_cmd(args, erl, mode_args):
+def vm_cmd(args, erl, mode_args, module="libbench"):
     cmd = []
     if LINUX and shutil.which("taskset") and args.cpus:
         cmd += ["taskset", "-c", args.cpus]
     cmd += [erl] + FLAGS + ["-noshell", "-pa", args.ebin, "-pa", args.elixir_ebin,
-                            "-run", "libbench", "main"] + mode_args
+                            "-run", module, "main"] + mode_args
     return cmd
 
 
-def run_vm(args, erl, mode_args):
+def run_vm(args, erl, mode_args, module="libbench"):
     """Run one VM; return (ok, stdout lines, error text)."""
     try:
-        p = subprocess.run(vm_cmd(args, erl, mode_args), stdout=subprocess.PIPE,
+        p = subprocess.run(vm_cmd(args, erl, mode_args, module), stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                            errors="replace", env=vm_env(), timeout=TIMEOUT_S)
     except subprocess.TimeoutExpired:
@@ -204,7 +209,8 @@ def compile_bench(args):
     if not os.path.exists(erlc):
         erlc = "erlc"
     os.makedirs(args.ebin, exist_ok=True)
-    subprocess.run([erlc, "-o", args.ebin, os.path.join(HERE, "libbench.erl")], check=True)
+    subprocess.run([erlc, "-o", args.ebin, os.path.join(HERE, "libbench.erl"),
+                    os.path.join(HERE, "libbench_size.erl")], check=True)
 
 
 def list_cases(args):
@@ -221,6 +227,15 @@ def list_cases(args):
         want = set(args.cases.split(","))
         cases = [c for c in cases if c["id"] in want]
     return cases
+
+
+def data_bytes(args, cases):
+    """The memory of the terms and tables each case works on."""
+    ok, lines, err = run_vm(args, args.erts, [c["id"] for c in cases], "libbench_size")
+    if not ok:
+        die(f"sizes of the cases failed: {err}")
+    return {cid: int(n) for cid, n in (ln[5:].split("\t") for ln in lines
+                                       if ln.startswith("SIZE "))}
 
 
 def read_iterations():
@@ -271,6 +286,26 @@ def read_counters(path):
     return vals if {"instructions", "cycles"} <= vals.keys() else None
 
 
+def cpu_seconds(args):
+    """Seconds the pinned CPUs have been busy since boot, or None."""
+    if not LINUX or not args.cpus:
+        return None
+    want = {f"cpu{n}" for n in re.split("[,;]", args.cpus)}
+    ticks = 0
+    for ln in read("/proc/stat").splitlines():
+        f = ln.split()
+        if f and f[0] in want:
+            user, nice, system, _idle, _iowait, irq, softirq, steal = map(int, f[1:9])
+            ticks += user + nice + system + irq + softirq + steal
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def own_seconds():
+    """CPU seconds of the VMs that have ended."""
+    t = os.times()
+    return t.children_user + t.children_system
+
+
 def loadavg():
     try:
         return float(open("/proc/loadavg").read().split()[0])
@@ -305,55 +340,109 @@ def parse_run(lines, k, samples):
     return r
 
 
+def lanes(args):
+    """The CPU lists that run cases at the same time, one VM on each: `--cpus 0,8;1,9`."""
+    return args.cpus.split(";")
+
+
+def own_load(args):
+    return OWN_LOAD * len(lanes(args))
+
+
 def measure(args, cases, ks, starts, warmup, samples, smoke):
     """Run every case `starts` times per runtime, each in a fresh VM; the runtimes alternate.
 
-    With `perf` the instructions and cycles are counted only while the measured
-    samples run (see run_measured).
+    With several lanes, each takes the next case of the round and runs both runtimes of it on
+    its CPUs, one after the other, so that a neighbour disturbs both alike. With `perf` the
+    instructions and cycles are counted only while the measured samples run (see run_measured).
     """
     runtimes = [("erts", args.erts), ("arinsal", args.arinsal)]
     runs = {c["id"]: {"erts": [], "arinsal": []} for c in cases}
     errors = {c["id"]: {} for c in cases}
     max_load = 0.0
-    counters = None
-    if not smoke and perf_works():
-        fd, counters = tempfile.mkstemp(prefix="libbench_perf_")
-        os.close(fd)
+    counting = not smoke and perf_works()
     clk = str(os.sysconf("SC_CLK_TCK"))
-    for rnd in range(1, starts + 1):
-        for i, c in enumerate(cases, 1):
-            k = SMOKE_K if smoke else ks.get(c["id"])
-            if k is None:
-                die(f"no K for {c['id']} in {ITERATIONS}: run --calibrate")
-            load = loadavg()
+    talk = threading.Lock()
+
+    def run_case(lane, counters, rnd, i, c):
+        nonlocal max_load
+        k = SMOKE_K if smoke else ks[c["id"]]
+        load = loadavg()
+        with talk:
             if load is not None:
-                if load > LOAD_LIMIT + OWN_LOAD and max_load <= LOAD_LIMIT + OWN_LOAD:
-                    print(f"warning: 1-min load {load:.2f} > {LOAD_LIMIT + OWN_LOAD:.2f}"
-                          " (limit plus the benchmark's own VM)", flush=True)
                 max_load = max(max_load, load)
-            for name, erl in runtimes:
-                ok, lines, err, n = run_measured(args, erl, ["run", c["id"], str(k), str(warmup),
-                                                             str(samples), clk], counters)
-                if ok:
-                    try:
-                        r = parse_run(lines, k, samples)
-                    except (KeyError, ValueError, IndexError) as e:
-                        errors[c["id"]][name] = f"bad output: {e!r}"
-                        continue
-                    if n:
-                        r["instructions"] = n["instructions"] / (samples * k)
-                        r["cycles"] = n["cycles"] / (samples * k)
-                    runs[c["id"]][name].append(r)
-                else:
-                    errors[c["id"]][name] = err
-            e = runs[c["id"]]["erts"][-1]["p50"] if runs[c["id"]]["erts"] else None
-            a = runs[c["id"]]["arinsal"][-1]["p50"] if runs[c["id"]]["arinsal"] else None
+        for name, erl in runtimes:
+            ok, lines, err, n = run_measured(lane, erl, ["run", c["id"], str(k), str(warmup),
+                                                         str(samples), clk], counters)
+            if ok:
+                try:
+                    r = parse_run(lines, k, samples)
+                except (KeyError, ValueError, IndexError) as e:
+                    errors[c["id"]][name] = f"bad output: {e!r}"
+                    continue
+                if n:
+                    r["instructions"] = n["instructions"] / (samples * k)
+                    r["cycles"] = n["cycles"] / (samples * k)
+                runs[c["id"]][name].append(r)
+            else:
+                errors[c["id"]][name] = err
+        e = runs[c["id"]]["erts"][-1]["p50"] if runs[c["id"]]["erts"] else None
+        a = runs[c["id"]]["arinsal"][-1]["p50"] if runs[c["id"]]["arinsal"] else None
+        with talk:
             print(f"[start {rnd}/{starts} {i}/{len(cases)}] {c['id']:36} "
                   f"erts {fmt(e):>12} arinsal {fmt(a):>12}"
-                  + "".join(f"  {n} FAIL: {m}" for n, m in errors[c['id']].items()), flush=True)
-    if counters:
-        os.unlink(counters)
-    return runs, errors, max_load
+                  + "".join(f"  {n} FAIL: {m}" for n, m in errors[c["id"]].items()), flush=True)
+
+    def work(cpus, rnd, todo, failed):
+        lane = argparse.Namespace(**{**vars(args), "cpus": cpus})
+        counters = None
+        if counting:
+            fd, counters = tempfile.mkstemp(prefix="libbench_perf_")
+            os.close(fd)
+        try:
+            while not failed:
+                try:
+                    i, c = todo.get_nowait()
+                except queue.Empty:
+                    return
+                run_case(lane, counters, rnd, i, c)
+        except BaseException as e:  # noqa: BLE001 (raised again by the main thread)
+            failed.append(e)
+        finally:
+            if counters:
+                os.unlink(counters)
+
+    if not smoke:
+        for c in cases:
+            if c["id"] not in ks:
+                die(f"no K for {c['id']} in {ITERATIONS}: run --calibrate")
+    numbered = list(enumerate(cases, 1))
+    groups = [(lanes(args), numbered)]
+    if len(lanes(args)) > 1:
+        size = data_bytes(args, cases)
+        alone = [(i, c) for i, c in numbered if size[c["id"]] > SHARED_CACHE_BYTES]
+        beside = [(i, c) for i, c in numbered if size[c["id"]] <= SHARED_CACHE_BYTES]
+        groups = [(lanes(args), beside), (lanes(args)[:1], alone)]
+    busy0, own0, t0 = cpu_seconds(args), own_seconds(), time.monotonic()
+    for rnd in range(1, starts + 1):
+        for cpu_lists, group in groups:
+            todo, failed = queue.Queue(), []
+            for item in group:
+                todo.put(item)
+            threads = [threading.Thread(target=work, args=(cpus, rnd, todo, failed))
+                       for cpus in cpu_lists]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            if failed:
+                raise failed[0]
+    other = None
+    if busy0 is not None:
+        cpus = len(re.split("[,;]", args.cpus))
+        used = (cpu_seconds(args) - busy0) - (own_seconds() - own0)
+        other = 100 * max(0.0, used) / (cpus * (time.monotonic() - t0))
+    return runs, errors, {"max_load": max_load, "other": other}
 
 
 def fmt(v, digits=2):
@@ -507,7 +596,20 @@ def read(path):
         return ""
 
 
-def machine_header(args, max_load, date):
+def disturbed(noise, own):
+    """Why the numbers of a run cannot be published, or None. What other work did on the pinned
+    CPUs decides; without pinning, the load of the machine."""
+    if noise["other"] is not None:
+        if noise["other"] > OTHER_LIMIT:
+            return (f"other work used {noise['other']:.1f} % of the benchmark's CPUs "
+                    f"(limit {OTHER_LIMIT:.0f} %)")
+    elif noise["max_load"] > LOAD_LIMIT + own:
+        return (f"the 1-min load reached {noise['max_load']:.2f} (limit {LOAD_LIMIT:.2f} plus "
+                f"{own:.2f} for the benchmark's own VMs)")
+    return None
+
+
+def machine_header(args, noise, date):
     parts = []
     if LINUX:
         cpuinfo = read("/proc/cpuinfo")
@@ -515,7 +617,7 @@ def machine_header(args, max_load, date):
         cores = {(p, c) for p, c in re.findall(
             r"^physical id\s*:\s*(\d+)$\n(?:.*\n)*?^core id\s*:\s*(\d+)$", cpuinfo, re.M)}
         threads = len(re.findall(r"^processor\s*:", cpuinfo, re.M))
-        cpu0 = args.cpus.split(",")[0] if args.cpus else "0"
+        cpu0 = re.split("[,;]", args.cpus)[0] if args.cpus else "0"
         maxf = read(f"/sys/devices/system/cpu/cpu{cpu0}/cpufreq/cpuinfo_max_freq").strip()
         gov = read(f"/sys/devices/system/cpu/cpu{cpu0}/cpufreq/scaling_governor").strip()
         mem = re.search(r"^MemTotal:\s*(\d+)", read("/proc/meminfo"), re.M)
@@ -534,9 +636,17 @@ def machine_header(args, max_load, date):
     parts.append(f"OTP {args.otp_version}")
     parts.append(f"Elixir {args.elixir_version}")
     parts.append(f"schedulers {FLAGS[1]} ({' '.join(FLAGS)})")
-    parts.append(f"pinned to CPUs {args.cpus}" if LINUX and args.cpus else "not pinned")
+    if LINUX and args.cpus:
+        n = len(lanes(args))
+        parts.append(f"{n} cases at a time, " * (n > 1) + f"pinned to CPUs {args.cpus}")
+    else:
+        parts.append("not pinned")
     parts.append(date)
-    parts.append(f"max 1-min load {max_load:.2f} (including the benchmark's own VM)")
+    if noise["other"] is not None:
+        parts.append(f"{noise['other']:.1f} % of these CPUs used by other work")
+    else:
+        parts.append(f"max 1-min load {noise['max_load']:.2f} "
+                     "(including the benchmark's own VMs)")
     return ", ".join(parts)
 
 
@@ -565,18 +675,18 @@ def strip_samples(v):
     return v
 
 
-def write_results(args, rows, header, max_load):
+def write_results(args, rows, header, noise):
     os.makedirs(DOCS, exist_ok=True)
     params = {"target_sample_ns": TARGET_NS, "warmup_samples": WARMUP,
               "samples": SAMPLES, "starts": STARTS, "fdr": FDR,
               "flags": FLAGS, "cpus": args.cpus, "walk_inputs": 10000}
     os.makedirs(os.path.dirname(RAW), exist_ok=True)
     with open(RAW, "w") as f:
-        json.dump({"header": header, "max_load": max_load, "params": params,
+        json.dump({"header": header, "noise": noise, "params": params,
                    "cases": strip_samples(rows)}, f, indent=1)
         f.write("\n")
 
-    render_md(rows, header, max_load)
+    render_md(rows, header, noise, own_load(args))
 
 
 def pct(e, a):
@@ -603,16 +713,14 @@ def signed(v):
 VERDICT = {"faster": "🟢", "slower": "🔴", "same": "⚪"}
 
 
-def render_md(rows, header, max_load):
+def render_md(rows, header, noise, own):
     ok = [r for r in rows if r["status"] == "ok" and r["speedup"]]
     count = {v: sum(1 for r in ok if r.get("verdict") == v) for v in VERDICT}
     instr = any(r["erts"].get("instructions") is not None for r in ok)
     md = ["# Library function benchmarks: results", "",
           f"{header}.", ""]
-    if max_load > LOAD_LIMIT + OWN_LOAD:
-        md += [f"**Warning: the 1-min load reached {max_load:.2f} (limit {LOAD_LIMIT:.2f} plus "
-               f"{OWN_LOAD:.2f} for the benchmark's own VM) during this run; the numbers are "
-               "not publishable.**", ""]
+    if (why := disturbed(noise, own)):
+        md += [f"**Warning: {why}; the numbers are not publishable.**", ""]
     md += ["Generated by `bench/modules/run.py`; method in [README.md](README.md).",
            "",
            f"ns = wall-clock nanoseconds per loop iteration: one call plus the loop step, the "
@@ -688,10 +796,11 @@ def main():
     ap.add_argument("--arinsal", required=True, help="Arinsal erl launcher")
     ap.add_argument("--elixir-ebin", help="Elixir's lib/elixir/ebin (default: ask `elixir`)")
     ap.add_argument("--cpus", default=CPUS if LINUX else "",
-                    help=f"taskset CPU list (default {CPUS}; empty: no pinning)")
+                    help=f"taskset CPU list (default {CPUS}; empty: no pinning); several lists "
+                    "separated by `;` run that many cases at a time")
     ap.add_argument("--cases", help="comma-separated case ids (default: all)")
     ap.add_argument("--ebin", default=os.path.join(REPO, "tmp", "bench_modules_ebin"),
-                    help="where libbench.beam is compiled")
+                    help="where the benchmark modules are compiled")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--calibrate", action="store_true", help="write iterations.term on ERTS")
     mode.add_argument("--smoke", action="store_true", help=f"K = {SMOKE_K}, {SMOKE_SAMPLES} "
@@ -703,7 +812,8 @@ def main():
     if args.render:
         with open(RAW) as f:
             raw = json.load(f)
-        render_md(raw["cases"], raw["header"], raw["max_load"])
+        render_md(raw["cases"], raw["header"], raw["noise"],
+                  OWN_LOAD * len(raw["params"]["cpus"].split(";")))
         return
 
     args.erts = os.path.abspath(args.erts)
@@ -733,12 +843,11 @@ def main():
     args.elixir_version = elixir_version(args.elixir_ebin)
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     ks = read_iterations()
-    runs, errors, max_load = measure(args, cases, ks, STARTS, WARMUP, SAMPLES, False)
-    if max_load > LOAD_LIMIT + OWN_LOAD:
-        print(f"warning: max 1-min load {max_load:.2f} > {LOAD_LIMIT + OWN_LOAD:.2f}: "
-              "not publishable")
+    runs, errors, noise = measure(args, cases, ks, STARTS, WARMUP, SAMPLES, False)
+    if (why := disturbed(noise, own_load(args))):
+        print(f"warning: {why}: not publishable")
     rows = summarize(cases, runs, errors)
-    write_results(args, rows, machine_header(args, max_load, date), max_load)
+    write_results(args, rows, machine_header(args, noise, date), noise)
 
 
 if __name__ == "__main__":

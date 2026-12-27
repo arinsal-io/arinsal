@@ -93,15 +93,19 @@ JSON document whose encoding is at least 1024 bytes. The exact inputs are the
 | 🟢 🔴 ⚪ | the Mann-Whitney U test (two-sided; exact, or the normal approximation when values repeat) compares the 10 per-start p50s of ERTS with those of Arinsal; the p-values of all cases are adjusted by the Benjamini-Hochberg procedure, and a case is 🟢 (faster) or 🔴 (slower) when its adjusted value is below 0.05, otherwise ⚪ (no difference) |
 | instructions per call | when `perf stat` works (Linux), every VM runs under `perf stat -e instructions:u,cycles:u` with the counters off; they are switched on after the warm-up and off after the last measured sample, so they count only the measured samples. Divided by 30 × K, this is the user-space instructions (and cycles, in the raw file) of one loop iteration. The median over the starts is shown |
 | flags | `+S 1:1` (one scheduler, one dirty CPU scheduler) on both runtimes, `-noshell`; nothing else |
-| pinning | both runtimes run under `taskset -c 4,12` (the two hardware threads of one physical core) |
-| machine load | `run.py` reads `/proc/loadavg` before each case and records the maximum 1-min load. The benchmark's own VM keeps one CPU busy and adds 1.0 to the 1-min load, so the limit is 2.0: 1.0 for other work plus 1.0 for the benchmark. Above it `run.py` warns and `results.md` says the numbers are not publishable. Published tables are taken within the limit |
+| pinning | both runtimes run under `taskset -c 4,12` (the two hardware threads of one physical core); `--cpus` names other CPUs |
+| several cases at a time | `--cpus '0,8;1,9;2,10;3,11'` runs four cases at a time, each on a core of its own. Both runtimes of a case run on the same core, one after the other, so what a neighbour does to the clock and to the shared cache happens to both. Cases that work on more than 512 KB of data run alone after the others. The nanoseconds of both runtimes are higher than in a run of one case at a time, because the clock is lower when more cores work; the percentages are the same within the difference of two runs. Compare nanoseconds only between runs with the same `--cpus` |
+| other work | `run.py` adds up how long the pinned CPUs were busy during the run (`/proc/stat`) and takes away the CPU time of its own VMs. If other work used more than 2 % of these CPUs, it warns and `results.md` says the numbers are not publishable. Without pinning the 1-min load of the machine decides, with a limit of 1.0 above the benchmark's own |
 | one run at a time | `run.py` takes an exclusive lock (`arinsal_bench_modules.lock` in the system temp directory) before it starts any VM; a second `run.py` on the same machine waits until the first one exits, so two runs never share CPUs |
 
 CPU time and RSS are read from Linux `/proc` files; on other operating systems
 those columns are empty and no pinning is applied.
 
 Both runtimes load the same `libbench.beam`, compiled by ERTS's `erlc`, and
-the same Elixir `ebin` directory.
+the same Elixir `ebin` directory. The place of a function in this module changes
+its time on both runtimes: one function added before the measured ones moved
+`lists:map/2` by 11 % and `lists:foldl/3` by 6 to 13 %. Numbers of two versions of
+`libbench.erl` are therefore not compared.
 
 ## Noise: where it comes from and why the method looks like this
 
@@ -200,7 +204,8 @@ python3 bench/modules/run.py --erts <path>/bin/erl --arinsal <path>/bin/erl --ca
 ```
 
 Other options: `--elixir-ebin <dir>` (default: asks `elixir` for its library
-directory), `--cpus <list>` (taskset CPU list, empty for no pinning),
+directory), `--cpus <list>` (taskset CPU list, empty for no pinning; several lists separated
+by `;` run that many cases at a time),
 `--cases <id,id>` (a subset; ids are the first element of each entry in
 `cases()` in `libbench.erl`), `--cases-md` (print the cases table below).
 
@@ -230,7 +235,7 @@ directory), `--cpus <list>` (taskset CPU list, empty for no pinning),
   the runtimes; the reason is listed under the section's table.
 
 The header line of `results.md` names the machine, OS, OTP and Elixir
-versions, the flags, the date and the maximum load during the run. The table
+versions, the flags, the CPUs, the date and what other work did on them. The table
 belongs to the commit it is stored in: it measures Arinsal built from that
 commit.
 

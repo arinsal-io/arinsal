@@ -260,6 +260,74 @@ pub(crate) fn hashmap_iterator_next(stack: &mut WStack<u64, 16>) -> Term {
     }
 }
 
+/// `ErtsDynamicWStack` of a map iterator that a NIF holds: `hashmap_iterator_init`,
+/// `hashmap_iterator_next` and `hashmap_iterator_prev` on a stack of its own.
+pub struct HashMapIterator {
+    stack: WStack<u64, 16>,
+}
+
+impl HashMapIterator {
+    /// `WSTACK_INIT(wstack, ERTS_ALC_T_NIF)`: an empty stack, to be started by [`Self::init`].
+    pub fn new() -> Self {
+        Self {
+            stack: WStack::with_allocator(ErtsAlcType::NIF),
+        }
+    }
+
+    /// Start before the first pair of the hashmap `map`, or after its last one (`reverse`).
+    // Port of erts/emulator/beam/erl_map.c:2337-2344 (hashmap_iterator_init), OTP-29.1.1.
+    pub fn init(&mut self, map: Term, reverse: bool) {
+        let index = if reverse {
+            HashMapNode::from_header(map, Header::from_bits(boxed_word(map, 0))).len + 1
+        } else {
+            0
+        };
+        self.stack
+            .push_words([Term::NON_VALUE.bits(), index as u64, map.bits()]);
+    }
+
+    /// The next leaf, `None` after the last one.
+    pub fn next_leaf(&mut self) -> Option<Term> {
+        let leaf = hashmap_iterator_next(&mut self.stack);
+        (!leaf.is_non_value()).then_some(leaf)
+    }
+
+    /// The previous leaf, `None` before the first one.
+    // Port of erts/emulator/beam/erl_map.c:2383-2420 (hashmap_iterator_prev), OTP-29.1.1.
+    pub fn prev_leaf(&mut self) -> Option<Term> {
+        loop {
+            let mut node = Term(self.stack.pop().expect("hashmap iterator node"));
+            if node.is_non_value() {
+                return None;
+            }
+            let index = self.stack.pop().expect("hashmap iterator index");
+            let mut index = usize::try_from(index).expect("hashmap iterator index is Uint");
+            loop {
+                let header = Header::from_bits(boxed_word(node, 0));
+                let view = HashMapNode::from_header(node, header);
+                let words = view.words();
+                index = index.min(words.len() + 1) - 1;
+                if index == 0 {
+                    break;
+                }
+                let child = Term(words[index - 1]);
+                self.stack.push_words([index as u64, node.bits()]);
+                if child.bits() & 3 == 1 {
+                    return Some(child);
+                }
+                node = child;
+                index = usize::MAX;
+            }
+        }
+    }
+}
+
+impl Default for HashMapIterator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Count the leaves under a live boxed HAMT node.
 // Port of erts/emulator/beam/erl_map.c (hashmap_subtree_size), OTP-29.1.1.
 pub fn hashmap_subtree_size(node: Term) -> usize {
