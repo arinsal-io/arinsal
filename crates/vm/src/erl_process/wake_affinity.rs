@@ -125,6 +125,23 @@ fn starting_run_queue(
     }
 }
 
+/// The unbound process `p`, about to join `runq`, runs next on the scheduler that wakes it: the
+/// queue is this scheduler's and empty, the process it runs has no more messages, and the last
+/// run of `p` was short. The two take turns, so a second scheduler has nothing to do for them:
+/// the balancing of `+sub true` would move `p` to an idle one, and this scheduler, out of work
+/// when its process waits, would steal it back.
+#[inline(never)]
+pub(super) fn takes_turns_with_waker(p: &Process, runq: &run_queue::ErtsRunQueue) -> bool {
+    sched_data_key::erts_get_scheduler_data_ref().is_some_and(|esdp| {
+        std::ptr::eq(esdp.runq(), runq)
+            && waker_run_queue(esdp).is_some()
+            && runq.total_len() == 0
+            && p.heap.abi.last_run.load(Ordering::Relaxed) < SHORT_RUN_REDS
+            && esdp.current_process().is_some()
+            && !waker_keeps_running(esdp)
+    })
+}
+
 /// The run queue a port starts from when a process makes it runnable
 /// (`erts_port_task_schedule` for a scheduled signal), if not its own (`home`): the one of the
 /// process's scheduler, unless the port's scheduler is idle or the process keeps running. A

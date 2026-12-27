@@ -42,6 +42,8 @@ A run lasts from a wake to the next wait. A run that used up a time slice, or th
 
 The short run rule serves small servers: a process that takes a message and answers or stores it. Moving it to another core costs more than the work it does. A `gen_server:call/2` client uses more than 14 reductions between two waits, so the other rules place it.
 
+With `+sub true` the balancing may still move the process on. It does not when the process will run next on the scheduler of its waker, see [Processes that take turns](sleeping-schedulers.md#processes-that-take-turns).
+
 The queue length rule serves processes that hand out work. The first wake may go to the waker's queue. After that this queue is no longer the shorter one, and the rest spread as in OTP.
 
 Ports follow the process that drives them:

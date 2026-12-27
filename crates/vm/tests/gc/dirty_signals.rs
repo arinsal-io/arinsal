@@ -178,13 +178,15 @@ info(Sleep) ->
     Fast = fast(T0),
     {Info, Fast, slept(P)}.
 
-%% Every dirty CPU scheduler sleeps in a NIF, so the next NIF call waits in the dirty queue:
+%% Every dirty CPU scheduler that is online sleeps in a NIF (with fewer CPUs than schedulers some
+%% are offline, and a process that waits for its turn would outlive the sleep of the others), so
+%% the next NIF call waits in the dirty queue:
 %% that process is queued for a dirty scheduler and not executing, which erts reports as
 %% `runnable` (ERTS_PSFLG_DIRTY_ACTIVE_SYS, erl_process.c:9305).
 queued_status(Sleep) ->
     Me = self(),
     Busy = [spawn(fun() -> Me ! {busy_started, self()}, Sleep(sleep_ms()), Me ! {busy_done, self()} end)
-            || _ <- lists:seq(1, erlang:system_info(dirty_cpu_schedulers))],
+            || _ <- lists:seq(1, erlang:system_info(dirty_cpu_schedulers_online))],
     [receive {busy_started, B} -> ok end || B <- Busy],
     [wait_dirty(B) || B <- Busy],
     Q = spawn(fun() -> Sleep(sleep_ms()), Me ! {queued_done, self()} end),

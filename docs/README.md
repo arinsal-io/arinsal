@@ -39,6 +39,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Copying a message in one pass](runtime/one-pass-message-copy.md): the size is counted while the message is copied to the receiver's heap
 - [Receiving and switching on one state word](runtime/process-locks.md): one atomic word tells whether there is a new signal, so none is missed
 - [Waking a process next to its waker](runtime/wake-affinity.md): processes that wake each other in turn gather on one core, the rest spread as in OTP
+- [Schedulers that sleep beside waiting work](runtime/sleeping-schedulers.md): a scheduler that goes to sleep can always be found and woken, also with `+sub true`
 - [Timers of `receive ... after`](runtime/receive-timers.md): a process uses its timer again; no timeout is early
 - [Leaving a `receive` with an empty queue](runtime/receive-returns.md): calls and returns in balance for the processor
 - [Calling a NIF](runtime/nif-call.md): the environment stays in place, and only what a NIF used is cleaned up

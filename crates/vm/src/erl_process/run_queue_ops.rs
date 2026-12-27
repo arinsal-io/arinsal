@@ -328,7 +328,12 @@ impl Process {
             return home;
         }
         let runq = super::wake_affinity::wake_run_queue(self, home);
-        match balance::erts_check_emigration_need(runq, enq_prio) {
+        // Beyond erts: the balancing of `+sub true` does not separate two processes that take
+        // turns. The forced moves (evacuation, an inactive queue) are not asked.
+        let target = balance::erts_check_emigration_need_unless(runq, enq_prio, || {
+            super::wake_affinity::takes_turns_with_waker(self, runq)
+        });
+        match target {
             Some(target) if self.try_change_runq_proc(target) => target,
             None if std::ptr::eq(runq, home) || self.try_change_runq_proc(runq) => runq,
             _ => run_queue::raw::runq_from_ptr(self.get_runq_proc().0),
@@ -408,8 +413,7 @@ pub(super) fn try_steal_task(own_rq: &mut run_queue::RqHold<'_>) -> Option<Stole
     // Port of erts/emulator/beam/erl_process.c:4658-4662, OTP-29.1.1: no victim when every
     // run queue is out of work or this queue is inactive.
     if balance::no_empty_run_queues() >= used as i32 || id >= active {
-        own_rq.lock();
-        return rq.has_runnable_work().then_some(Stolen::Work);
+        return end_try_steal_task(own_rq);
     }
     // Victims skipped because their scheduler was in schedule() (erts: trylock EBUSY).
     let mut contended = ContendedRunQueues::new();
@@ -451,9 +455,27 @@ pub(super) fn try_steal_task(own_rq: &mut run_queue::RqHold<'_>) -> Option<Stole
             return Some(found);
         }
     }
-    // `end_try_steal_task`: relock `rq` and return `runq_got_work_to_execute(rq)`.
+    end_try_steal_task(own_rq)
+}
+
+/// `end_try_steal_task`: relock `rq` and return `runq_got_work_to_execute(rq)`.
+///
+/// Beyond erts, a queue without work is declared empty again. While its lock was released another
+/// scheduler may have queued a process here, which marks the queue non-empty and wakes nobody
+/// (this scheduler is awake), and a third one may have stolen it, which leaves the mark. erts then
+/// sleeps with `ERTS_RUNQ_FLG_NONEMPTY` set: `chk_wake_sched` takes the scheduler for a working
+/// one, and with `+sub true` so does `erts_check_emigration_need`, so it sleeps on beside full run
+/// queues. Under the lock that `scheduler_wait` releases after it has published the sleep, the
+/// mark cannot come back without a wakeup.
+// Port of erts/emulator/beam/erl_process.c:4711-4714 (try_steal_task), OTP-29.1.1.
+fn end_try_steal_task(own_rq: &mut run_queue::RqHold<'_>) -> Option<Stolen> {
+    let rq = own_rq.run_queue();
     own_rq.lock();
-    rq.has_runnable_work().then_some(Stolen::Work)
+    if rq.has_runnable_work() {
+        return Some(Stolen::Work);
+    }
+    rq.empty_runq();
+    None
 }
 
 /// Port of erts/emulator/beam/erl_process.c:4623-4637 (check_possible_steal_victim),

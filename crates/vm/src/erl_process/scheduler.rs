@@ -1016,6 +1016,17 @@ fn erts_schedule(
                         esdp.duties.set_due();
                         continue 'check_activities_to_run;
                     }
+                    // Whoever queued the first entry marked the queue non-empty under this lock
+                    // (erts_add_runq_len, erts_schedule_misc_op), and only this scheduler clears
+                    // the mark, under the same lock and without work. A halting queue does not
+                    // count its processes as work.
+                    debug_assert_ne!(
+                        own_rq.flags.load(Ordering::Relaxed)
+                            & (balance::FLG_NONEMPTY | balance::FLG_HALTING),
+                        0,
+                        "run queue {} has work and is marked empty",
+                        own_rq.ix
+                    );
                     // Port of erts/emulator/beam/erl_process.c:9946-9949 (`is_normal_sched && fcalls >
                     // (2 * context_reds) && prepare_for_sys_schedule(esdp)`), OTP-29.1.1.
                     if is_normal_sched && fcalls > 2 * context_reds() && prepare_for_sys_schedule()
@@ -1153,6 +1164,20 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
         run_queue.sleepers.insert(ssi);
         dirty_active(kind, -1);
     }
+    // The sleep is published under the lock that the last look at the queue was made with: there
+    // is no work, and the queue is marked empty (erts_schedule, end_try_steal_task), so the ones
+    // that look for a sleeper find this scheduler.
+    debug_assert!(
+        !run_queue.has_runnable_work(),
+        "scheduler of run queue {} waits beside its own work",
+        run_queue.ix
+    );
+    debug_assert_eq!(
+        run_queue.flags.load(Ordering::Relaxed) & balance::FLG_NONEMPTY,
+        0,
+        "scheduler of run queue {} waits with the queue marked non-empty",
+        run_queue.ix
+    );
     sched_waiting(no, run_queue);
     rq.unlock();
     // Beyond erts: before the timers are looked at and progress is reported.

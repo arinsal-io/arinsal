@@ -1006,7 +1006,40 @@ pub(crate) fn erts_check_emigration_need(
     current: &'static ErtsRunQueue,
     prio: usize,
 ) -> Option<&'static ErtsRunQueue> {
-    let path = &erts_get_migration_paths()?[current.ix];
+    emigration_need(
+        &erts_get_migration_paths()?[current.ix],
+        current,
+        prio,
+        || false,
+    )
+}
+
+/// [`erts_check_emigration_need`] for an entry that `stays()` when only the balance of use
+/// (`+sub true`) would move it. Beyond erts.
+#[inline]
+pub(crate) fn erts_check_emigration_need_unless(
+    current: &'static ErtsRunQueue,
+    prio: usize,
+    stays: impl FnOnce() -> bool,
+) -> Option<&'static ErtsRunQueue> {
+    emigration_need(
+        &erts_get_migration_paths()?[current.ix],
+        current,
+        prio,
+        stays,
+    )
+}
+
+/// The decision of `erts_check_emigration_need` on the published `path` of `current`. `stays` is
+/// asked where the balance of use decides: after the forced moves (evacuation, an inactive
+/// queue), which it cannot cancel, and before the utilization of both queues is read.
+#[inline]
+fn emigration_need(
+    path: &MigrationPath,
+    current: &'static ErtsRunQueue,
+    prio: usize,
+    stays: impl FnOnce() -> bool,
+) -> Option<&'static ErtsRunQueue> {
     let flags = path.flags;
     if flags & flg_emigrate(prio) == 0 {
         return None;
@@ -1019,6 +1052,9 @@ pub(crate) fn erts_check_emigration_need(
         return migration.runq.map(|rq| runq_from_ptr(rq.as_ptr()));
     }
     if path.sched_util != 0 {
+        if stays() {
+            return None;
+        }
         let target = runq_from_ptr(migration.runq.expect("utilization migration peer").as_ptr());
         if target.flags.load(Ordering::Acquire) & FLG_NONEMPTY == 0
             && target.get_sched_util(false, true) < migration.limit_other
@@ -1718,6 +1754,21 @@ mod tests {
         assert!(erts_check_emigration_need(runq(3), 1).is_none());
         assert!(erts_check_emigration_need(runq(1), 1).is_none());
         assert!(std::ptr::eq(misc_op_run_queue(runq(3)), runq(0)));
+    }
+
+    /// An entry that would stay for the balance of use is still evacuated from a queue that goes
+    /// out of use: its path is published before the queue is marked as suspended.
+    #[test]
+    fn evacuation_is_not_asked_whether_the_entry_stays() {
+        let _scheduler = unstarted_scheduler(4);
+        change_no_used_runqs(2);
+        let evacuated =
+            emigration_need(migration_path_managed(3), runq(3), PRIORITY_NORMAL, || {
+                panic!("asked for a forced move")
+            });
+        assert!(evacuated.is_some_and(|target| std::ptr::eq(target, runq(1))));
+        let in_use = emigration_need(migration_path_managed(1), runq(1), PRIORITY_NORMAL, || true);
+        assert!(in_use.is_none());
     }
 
     #[test]

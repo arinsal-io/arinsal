@@ -70,6 +70,8 @@ mod rt_corpus_driver;
 mod rt_map_ownership;
 mod rt_map_token;
 mod rt_map_token_fuzz;
+mod sched_asleep;
+mod sched_mark_stress;
 mod select_close_hang;
 mod select_val_differential;
 mod selective_receive_differential;
