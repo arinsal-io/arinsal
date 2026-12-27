@@ -257,17 +257,15 @@ pub extern "C" fn enif_map_iterator_get_pair(
     if iter.idx == 0 || iter.idx > iter.size {
         return 0;
     }
-    let (k, v) = if iter.map.is_hashmap() {
-        hashmap_leaf_pair(iter.hash().kv).expect("a leaf at 1..=size")
-    } else {
-        let flat = iter.flat();
-        // SAFETY: `idx` is in 1..=size, so both pointers are at a live element of the map.
-        unsafe { (*flat.ks, *flat.vs) }
-    };
-    // SAFETY: the caller provides both results.
+    // SAFETY: the caller provides both results. In a flatmap both pointers are at a live element,
+    // since `idx` is in 1..=size.
     unsafe {
-        *key = k;
-        *value = v;
+        (*key, *value) = if iter.map.is_hashmap() {
+            hashmap_leaf_pair(iter.hash().kv).expect("a leaf at 1..=size")
+        } else {
+            let flat = iter.flat();
+            (*flat.ks, *flat.vs)
+        };
     }
     1
 }
