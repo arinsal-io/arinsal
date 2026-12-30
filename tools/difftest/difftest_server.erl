@@ -95,7 +95,7 @@ dispatch({call_chunk, Id, M, F, ArgLists}, State) ->
         false ->
             Each = fun(Args) -> run(fun() -> apply(M, F, Args) end, []) end,
             submit(Id, fun() -> [Each(Args) || Args <- ArgLists] end,
-                   [{timeout, 5000 * max(1, length(ArgLists))}], State)
+                   [{timeout, call_limit() * max(1, length(ArgLists))}], State)
     end;
 dispatch(Other, State = #state{port = Port}) ->
     reply(Port, {protocol_error, {bad_request, Other}}), State.
@@ -135,10 +135,14 @@ start_worker(Id, Fun, Opts, State = #state{active = Active}) ->
     %% The worker needs its own monitor reference for the response. Send it
     %% explicitly after spawn; this also prevents completion before registration.
     Pid ! {request_ref, Ref},
-    Timeout = proplists:get_value(timeout, Opts, 5000),
-    Ms = case Timeout of N when is_integer(N), N >= 0 -> N; _ -> 5000 end,
+    Timeout = proplists:get_value(timeout, Opts, call_limit()),
+    Ms = case Timeout of N when is_integer(N), N >= 0 -> N; _ -> call_limit() end,
     Timer = erlang:send_after(Ms * timeout_scale(), self(), {call_timeout, Ref}),
     State#state{active = Active#{Ref => {Id, Pid, Timer}}}.
+
+%% The time in ms after which a call counts as hung. It says nothing about speed, so it lies far above what the
+%% longest fixture needs on a slow machine.
+call_limit() -> 60000.
 
 %% The tests stretch their own hang limits by DIFFTEST_TIMEOUT_SCALE (crates/difftest
 %% timeout_scale: set when the reference erl is emulated under qemu-user); call deadlines

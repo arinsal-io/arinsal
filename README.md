@@ -90,8 +90,7 @@ Single library functions, from the largest gain to the largest loss:
 Of [128 such cases](docs/benchmarks/results.md), 125 are faster. The other 3 are folds and take 1 to 3 % longer in this
 table, which measures the first process of a node; over 12 processes the same folds are 2 and 7 % faster than in ERTS.
 The geometric mean of the time is 34 % lower. These are small loops on one scheduler, without messages, sockets or
-timers. They say little about your service, so measure that yourself. On an Apple M4 Pro the mean over the same cases is
-44.5 % lower on macOS and 32.0 % lower on Linux.
+timers. They say little about your service, so measure that yourself.
 
 Some things cost more than in ERTS. Under load a node can [hold more memory](docs/runtime/segment-cache.md): with heaps
 of mixed sizes on 16 schedulers the peak was 323 MB instead of 254 MB. It goes back to the system two to three seconds
