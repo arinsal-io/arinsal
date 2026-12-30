@@ -56,6 +56,10 @@ files([Prefix]) ->
              true = filelib:is_regular(filename:join([code:lib_dir(list_to_atom(App)) | Rest])),
              F
          end || F <- ["lib/kernel/include/file.hrl", "lib/kernel/src/inet_dns.hrl"]],
+    %% A module names its source as a build of OTP does; IEx and Mix look for the file under `lib`.
+    [] = [M || {M, Path} <- [{lists, "/lib/stdlib/src/lists.erl"},
+                             {snmp_pdus_basic, "/lib/snmp/src/misc/snmp_pdus_basic.erl"}],
+               not lists:suffix(Path, proplists:get_value(source, M:module_info(compile), ""))],
     halt().
 
 app(Dir) -> hd(string:split(filename:basename(Dir), "-", trailing)).
