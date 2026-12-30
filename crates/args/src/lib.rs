@@ -506,6 +506,13 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
             i += 1;
             continue;
         }
+        if token == "-configfd" {
+            // Port of erts/etc/common/erlexec.c:688 (-configfd), OTP-29.1.1: a configuration on
+            // standard input leaves none for the shell to read.
+            if require_erl_value(&args, i, token)? == "0" {
+                init_tokens.extend(["-noshell".into(), "-noinput".into()]);
+            }
+        }
         if token == "++S" {
             init_tokens.extend(["-noshell".into(), "-S".into()]);
             init_tokens.extend(args[i + 1..].iter().cloned());

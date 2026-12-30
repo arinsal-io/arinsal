@@ -398,6 +398,31 @@ fn detached_adds_noshell_and_noinput() {
     assert!(launch.init.get_argument("noinput").is_some());
 }
 
+/// A configuration read from standard input leaves none for the shell, as in erlexec.
+#[test]
+fn configfd_of_standard_input_adds_noshell_and_noinput() {
+    let launch = parse(&["erl", "-configfd", "0"], &environment()).unwrap();
+    assert!(launch.noshell);
+    assert!(launch.init.get_argument("noinput").is_some());
+    assert_eq!(
+        launch.init.get_argument("configfd"),
+        Some(vec![&["0".to_owned()][..]])
+    );
+
+    let launch = parse(&["erl", "-configfd", "3"], &environment()).unwrap();
+    assert!(!launch.noshell);
+    assert!(launch.init.get_argument("noinput").is_none());
+
+    let error = parse(&["erl", "-configfd"], &environment()).unwrap_err();
+    assert!(
+        error
+            .exit_report()
+            .1
+            .starts_with("Missing argument(s) for '-configfd'."),
+        "{error:?}"
+    );
+}
+
 /// erlexec starts `"$BINDIR/epmd" -daemon` for a distributed node unless `-start_epmd false`
 /// or `-no_epmd` says not to; `-epmd` replaces the command and is not passed on.
 #[test]
