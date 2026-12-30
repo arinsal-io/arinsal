@@ -277,6 +277,23 @@ def write_substituted(src: pathlib.Path, dst: pathlib.Path, subs: dict[str, str]
     dst.write_text(text)
 
 
+# Where the modules of an OTP release say they were compiled (`Mod:module_info(compile)`). OTP is
+# compiled with `deterministic`, which leaves the path of this build out, but tools find the source
+# of a module by the part of its path after the application: IEx, Mix and debuggers do.
+SOURCE_ROOT = pathlib.PurePosixPath("/buildroot/otp")
+
+# Generated sources (a directory of `gen`, or one module in it) that OTP does not have in
+# `lib/<app>/src`.
+GENERATED_SOURCE_DIRS = {
+    "diameter": "src/gen",
+    "eldap": "src/../ebin",
+    "megaco/binary": "src/binary",
+    "megaco/text": "src/text",
+    "snmp/snmp_pdus_basic": "src/misc",
+    "snmp/snmpc_mib_gram": "src/compile",
+}
+
+
 # Files of the source tree that OTP's release targets do not install.
 NOT_INSTALLED = shutil.ignore_patterns(
     ".gitignore", "Makefile", "Makefile.in", "*.mk", "*.license", "vendor.info", "*.bat"
@@ -382,6 +399,30 @@ class OtpBuilder:
         if proc.returncode != 0:
             raise RuntimeError(f"arinsal failed (exit {proc.returncode}): {' '.join(cmd[:12])} ...")
 
+    def source_in_release(self, src: pathlib.Path, app: str) -> str:
+        """The path a module compiled from `src` has in the build of an OTP release."""
+        if src.is_relative_to(self.otp_src):
+            return str(SOURCE_ROOT / src.relative_to(self.otp_src))
+        generated = src.relative_to(self.work_dir / "gen")
+        directory = GENERATED_SOURCE_DIRS.get(
+            str(generated.with_suffix("")), GENERATED_SOURCE_DIRS.get(str(generated.parent), "src")
+        )
+        return str(SOURCE_ROOT / "lib" / app / directory / src.name)
+
+    def with_source_paths(self, step: object) -> object:
+        """Record the source path of each module a compile step writes to an installed directory."""
+        if not isinstance(step, tuple) or step[0].name not in ("compile_batch", "compile_seq"):
+            return step
+        items = []
+        for src, opts in step[1]:
+            outdir = next(pathlib.Path(o[1]) for o in opts if isinstance(o, tuple) and o[0].name == "outdir")
+            if outdir.name in ("ebin", "proper_ext"):
+                app = outdir.parent.name.split("-")[0]
+                source = self.source_in_release(pathlib.Path(src), app)
+                opts = [*opts, (A("compile_info"), [(A("source"), source)])]
+            items.append((src, opts))
+        return (step[0], items)
+
     def run_manifest(
         self,
         root_dir: pathlib.Path,
@@ -393,7 +434,7 @@ class OtpBuilder:
         self.manifest_idx += 1
         manifest = self.work_dir / f"manifest_{self.manifest_idx:02d}_{label}.terms"
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        lines = [erl_term(step) + "." for step in steps]
+        lines = [erl_term(self.with_source_paths(step)) + "." for step in steps]
         manifest.write_text("\n".join(lines) + "\n")
         self.run_arinsal(
             root_dir=root_dir,
@@ -733,7 +774,10 @@ class OtpBuilder:
                 str(pre_src / "prim_eval.erl"),
                 str(erts_ebin),
                 str(self.work_dir / "gen/prim_eval"),
-                self.std_opts(erts_ebin, includes=inc),
+                [
+                    *self.std_opts(erts_ebin, includes=inc),
+                    (A("compile_info"), [(A("source"), self.source_in_release(pre_src / "prim_eval.S", "erts"))]),
+                ],
             ),
         ]
         write_substituted(
@@ -1850,6 +1894,8 @@ class OtpBuilder:
             ("megaco", "megaco/binary", "*.[eh]rl", "src/binary"),
             ("megaco", "megaco/text", "*.erl", "src/text"),
             ("public_key", "public_key", "*.erl", "src"),
+            ("snmp", "snmp", "snmpc_mib_gram.erl", "src/compile"),
+            ("snmp", "snmp", "snmp_pdus_basic.erl", "src/misc"),
             ("stdlib", "stdlib", "*.erl", "src"),
             ("stdlib", "stdlib_uc/src", "*.erl", "src"),
             ("tools", "tools", "*.erl", "src"),
