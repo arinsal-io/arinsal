@@ -1,6 +1,6 @@
 # Compatibility status
 
-Arinsal is alpha software. It runs unmodified `.beam` files, but it is not yet
+Arinsal is in alpha. It runs unmodified `.beam` files, but it is not yet
 a complete drop-in replacement for the reference runtime. See
 [Versioning](versions.md) for the Erlang/OTP release a build targets.
 

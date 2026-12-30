@@ -54,7 +54,17 @@ elixir 1.20.4-otp-29
 
 ```sh
 mise plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
-mise use arinsal@29.1.1-4
+mise install arinsal@29.1.1-4
+```
+
+In a project, put Arinsal in place of Erlang, in `.tool-versions` as above or in `mise.toml`. If both are listed, the
+first one is used.
+
+mise tests a new Elixir with the `erl` that it finds, and does not look for Arinsal there. An Elixir that is installed
+already just works. To install one without Erlang, put Arinsal on `PATH` for that command:
+
+```sh
+PATH="$(mise where arinsal@29.1.1-4)/bin:$PATH" mise install
 ```
 
 ## Release archive
