@@ -201,7 +201,7 @@ def build_native(name: str, source_dir: pathlib.Path) -> None:
         "WSL": "",
         "dll": ".so", "obj": ".o", "exe": "", "EMULATOR": "beam",
         "erl_name": "erl",
-        "SHLIB_RULES": ".SUFFIXES: .so .o .c\n.c.so:\n\t" + cc + " " + shlib_ldflags + " -fPIC " + defs + " -DUSE_THREADS -D_THREAD_SAFE -D_REENTRANT -DPOSIX_THREADS -I" + str(erts_internal) + " -I" + str(root / "usr/include") + (" -I" + str(ei) if ei else "") + (" -L" + str(ei_lib) + " -lei" if ei_lib and name == "binary" else "") + " -o $@ $<",
+        "SHLIB_RULES": ".SUFFIXES: .so .o .c\n.c.so:\n\t" + cc + " " + shlib_ldflags + " -fPIC " + defs + " $(SHLIB_EXTRA_CFLAGS) -DUSE_THREADS -D_THREAD_SAFE -D_REENTRANT -DPOSIX_THREADS -I" + str(erts_internal) + " -I" + str(root / "usr/include") + (" -I" + str(ei) if ei else "") + (" -L" + str(ei_lib) + " -lei" if ei_lib and name == "binary" else "") + " -o $@ $<",
     }
     makefile = source.read_text(encoding="utf-8")
     for key, value in values.items():
