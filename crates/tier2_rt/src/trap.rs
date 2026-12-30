@@ -12,14 +12,14 @@
 //! The decision is taken off the hot path, when a schedule-out sample of the function reaches
 //! the scheduler's tier-2 aux work: over a window of [`TRAP_WINDOW`] entries, a region whose
 //! traps exceed one in [`TRAP_RATIO`] entries, or whose exits rebuilt more elided frames than
-//! its loop completed, is a storm. The first storm of a function unlinks
-//! its region and recompiles it once without speculation; a storm of that recompiled region
-//! unlinks it for good.
+//! its loop completed, is a storm. A storm unlinks the region and recompiles the function with
+//! the next lower [`Speculation`]; a storm of a region that assumes nothing unlinks it for good.
 // Anchors: HotSpot `share/runtime/deoptimization.cpp` (Deoptimization::uncommon_trap_inner:
 // per-site trap counts in the MDO, PerBytecodeTrapLimit / PerMethodTrapLimit, make_not_entrant
 // and recompile without the failing speculation), `share/opto/compile.cpp`
 // (Compile::too_many_recompiles: a method recompiled past its limit stays in the interpreter);
-// Graal `OptimisticOptimizations.java` (speculation disabled per method after deopts).
+// Graal `OptimisticOptimizations.java` (each kind of speculation disabled per method after
+// deopts).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -97,6 +97,32 @@ impl TrapCounters {
     /// Traps so far, all points.
     pub fn total_exits(&self) -> u64 {
         self.exits().sum()
+    }
+}
+
+/// What a region assumes and tests once at its entry, from nothing to all. An assumption that
+/// fails too often costs only itself and those above it: a wrong range does not take the types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Speculation {
+    /// Nothing.
+    #[default]
+    Off,
+    /// The types of loop phis, and that a loop that builds a list ends inside the region.
+    Types,
+    /// Also the ranges in which the loop's own uses of a phi need no check, and that a phi is
+    /// small that only an `element/2` reads.
+    Ranges,
+}
+
+impl Speculation {
+    /// The level of the compile that replaces a region of this one after an exit storm; none
+    /// where the function stays in baseline code.
+    pub fn after_storm(self) -> Option<Self> {
+        match self {
+            Self::Ranges => Some(Self::Types),
+            Self::Types => Some(Self::Off),
+            Self::Off => None,
+        }
     }
 }
 

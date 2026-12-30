@@ -9,6 +9,7 @@ use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_external::dist::{DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, ErtsDistOutputQueue};
 pub(crate) use arinsal_term::raw::node_table::DeOwned;
 use arinsal_term::{Atom, DistEntryHead, HashEntry, HashFunctions, HashValue, Term};
+use arinsal_thr_progress::erts_cache_aligned;
 pub(crate) use raw::{DeReadLock, DeWriteLock, DistTables, erts_dist_table_info};
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -450,7 +451,9 @@ pub(crate) enum NodeKind {
 
 /// `ERTS_NODE_TAB_DELAY_GC_INFINITY` (erl_node_tables.h): `ERTS_NODE_TAB_DELAY_GC_MAX + 1`.
 pub(crate) const NODE_TAB_DELAY_GC_INFINITY: u64 = 100 * 1000 * 1000 + 1;
-static NEXT_CONN_SEED: AtomicU32 = AtomicU32::new(1);
+erts_cache_aligned! {
+    static NEXT_CONN_SEED: AtomicU32 = AtomicU32::new(1);
+}
 
 /// Initializes `erts_dist_table`, which owns each allocation until `try_delete_dist_entry`.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
@@ -694,9 +697,11 @@ fn report_gc_active_dist_entry(sysname: Atom, state: ConnState) {
 /// `erts_is_alive`: set by `setnode/2` and `set_node_not_alive` under the thread-progress block.
 static IS_ALIVE: AtomicBool = AtomicBool::new(false);
 
-/// `no_nodes` (dist.c): the net_kernel plus every connected distribution controller; the node
-/// goes not-alive when it drops to zero.
-static NO_NODES: AtomicI64 = AtomicI64::new(0);
+erts_cache_aligned! {
+    /// `no_nodes` (dist.c): the net_kernel plus every connected distribution controller; the node
+    /// goes not-alive when it drops to zero.
+    static NO_NODES: AtomicI64 = AtomicI64::new(0);
+}
 
 /// `nodedown` (dist.c): the reason and backing heap fragment `erts_do_net_exits` of `net_kernel`
 /// leaves for `set_node_not_alive`, which reports it with the nodedown message of this node.

@@ -15,6 +15,7 @@ use super::{
     TAG_IMMED1_MASK, TAG_IMMED1_SIZE, TAG_IMMED1_SMALL, Tier2Clobber, Tier2EmitStats, Tier2Fact,
 };
 use super::{Tier2ArithBadarith, Tier2IntOp, Tier2IntUnaryOp, Tier2Loc, Tier2Operand, fits_i32};
+use crate::common::tier2::{tier2_known_small, tier2_shift_limit};
 use crate::common::types::type_id;
 use crate::exc::EXC_BADARITH;
 use crate::x86::beam_asm::register::{ARG1, ARG2, HTOP, RET, TMP1};
@@ -100,12 +101,16 @@ fn never_zero(fact: Tier2Fact) -> bool {
         || matches!((fact.min, fact.max), (_, Some(hi)) if hi < 0)
 }
 
-/// Whether `fact` proves a shift count in `0..=63`.
+/// Whether `fact` proves a shift count in `0..=limit`.
 #[inline]
-fn count_in_range(fact: Tier2Fact) -> bool {
+fn count_within(fact: Tier2Fact, limit: i64) -> bool {
     fact.always_small()
-        && matches!((fact.min, fact.max), (Some(lo), Some(hi)) if lo >= 0 && hi <= 63)
+        && matches!((fact.min, fact.max), (Some(lo), Some(hi)) if lo >= 0 && hi <= limit)
 }
+
+/// The largest count by which a checked `bsl` multiplies: the tag bits that the product carries
+/// up, `15 * 2^c - 15`, still fit the displacement that takes them away.
+pub(super) const PRODUCT_COUNT_MAX: i64 = 27;
 
 impl BeamModuleAssembler {
     /// Emits the small tag test of the operands in `regs` that `facts` do not prove small,
@@ -113,7 +118,7 @@ impl BeamModuleAssembler {
     /// tested; an operand proved small costs nothing (counted in `stats`).
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:39-121 (emit_is_small,
     // emit_are_both_small), OTP-29.1.1.
-    fn tier2_small_test(
+    pub(super) fn tier2_small_test(
         &mut self,
         regs: &[(Gp, Tier2Fact)],
         exit: Label,
@@ -427,26 +432,40 @@ impl BeamModuleAssembler {
                 }
             }
             Tier2IntOp::Bsr | Tier2IntOp::Bsl => {
-                self.tier2_arith_load(ARG1, lop);
                 let count_const = rconst.filter(|&c| (0..=63).contains(&c));
                 if let Some(c) = count_const {
-                    tests = self.tier2_small_test(&[(ARG1, lf)], tag_fail, stats);
+                    let l = self.tier2_read_reg(lop, ARG1);
+                    tests = self.tier2_small_test(&[(l, lf)], tag_fail, stats);
                     stats.subchecks_omitted += 1;
-                    self.tier2_shift(op, Some(c), result_small, exit, stats);
+                    self.tier2_shift_const(op, l, c, result_small, exit, stats);
                 } else {
+                    // A known left operand is an immediate, and bounds the count itself.
+                    let known = tier2_known_small(lf).filter(|_| op == Tier2IntOp::Bsl);
+                    if known.is_none() {
+                        self.tier2_arith_load(ARG1, lop);
+                    }
                     self.tier2_arith_load(ARG2, rop);
                     tests = self.tier2_small_test(&[(ARG1, lf), (ARG2, rf)], tag_fail, stats);
                     self.asm.emit(|e| e.mov_rr(enc::RCX, ARG2));
                     self.asm.emit(|e| e.sar_ri(enc::RCX, TAG_IMMED1_SIZE));
-                    if count_in_range(rf) {
+                    let limit = known.map_or(63, tier2_shift_limit);
+                    if count_within(rf, limit) {
                         stats.subchecks_omitted += 1;
                     } else {
-                        // Negative counts reverse the shift, counts above 63 need the
+                        // Negative counts reverse the shift, larger counts need the
                         // baseline's bignum (or sign) result: both re-execute in baseline.
-                        self.asm.emit(|e| e.cmp_ri(enc::RCX, 63));
+                        self.asm.emit(|e| e.cmp_ri(enc::RCX, limit));
                         self.asm.jcc(CondCode::A, exit);
                     }
-                    self.tier2_shift(op, None, result_small, exit, stats);
+                    match known {
+                        Some(k) => {
+                            stats.subchecks_omitted += 1;
+                            self.asm.mov_imm(RET, (k << TAG_IMMED1_SIZE) as u64);
+                            self.asm.emit(|e| e.shl_rr(RET, enc::CL));
+                            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
+                        }
+                        None => self.tier2_shift(op, result_small, exit, stats),
+                    }
                 }
             }
         }
@@ -716,47 +735,71 @@ impl BeamModuleAssembler {
         tests
     }
 
-    /// Shift of the tagged small in `ARG1` by `count` (or `cl`), result in `RET`.
+    /// Shift of the tagged small in `l` by the constant `c`, result in `RET`.
+    fn tier2_shift_const(
+        &mut self,
+        op: Tier2IntOp,
+        l: Gp,
+        c: i64,
+        result_small: bool,
+        exit: Label,
+        stats: &mut Tier2EmitStats,
+    ) {
+        if op == Tier2IntOp::Bsr {
+            // (x << 4 | 15) >> n keeps floor(x / 2^n) above the tag bits.
+            self.asm.emit(|e| e.mov_rr(RET, l));
+            self.asm.emit(|e| e.sar_ri(RET, c));
+            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
+            return;
+        }
+        if result_small {
+            stats.subchecks_omitted += 1;
+            self.asm
+                .emit(|e| e.lea(RET, Mem::base_disp(l, -TAG_IMMED1_SMALL as i32, 8)));
+            self.asm.emit(|e| e.shl_ri(RET, c));
+            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
+            return;
+        }
+        if c > PRODUCT_COUNT_MAX {
+            self.asm.emit(|e| e.mov_rr(ARG1, l));
+            self.asm.emit(|e| e.mov_ri(enc::RCX.r32(), c));
+            self.tier2_shift(op, false, exit, stats);
+            return;
+        }
+        let tags = (TAG_IMMED1_SMALL << c) - TAG_IMMED1_SMALL;
+        // The product of the tagged word and 2^c overflows exactly when the shift loses value
+        // bits (the tag is below them on either side of zero), and unlike `shl` it sets the
+        // overflow flag then: no shift back to compare.
+        self.asm.emit(|e| e.imul_rri(RET, l, 1 << c));
+        self.asm.jcc(CondCode::O, exit);
+        self.asm
+            .emit(|e| e.lea(RET, Mem::base_disp(RET, -tags as i32, 8)));
+    }
+
+    /// Shift of the tagged small in `ARG1` by `cl`, result in `RET`.
     fn tier2_shift(
         &mut self,
         op: Tier2IntOp,
-        count: Option<i64>,
         result_small: bool,
         exit: Label,
         stats: &mut Tier2EmitStats,
     ) {
         self.asm.emit(|e| e.mov_rr(RET, ARG1));
         if op == Tier2IntOp::Bsr {
-            // (x << 4 | 15) >> n keeps floor(x / 2^n) above the tag bits.
-            match count {
-                Some(c) => self.asm.emit(|e| e.sar_ri(RET, c)),
-                None => self.asm.emit(|e| e.sar_rr(RET, enc::CL)),
-            }
+            self.asm.emit(|e| e.sar_rr(RET, enc::CL));
             self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
             return;
         }
         self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK));
         if result_small {
             stats.subchecks_omitted += 1;
-            match count {
-                Some(c) => self.asm.emit(|e| e.shl_ri(RET, c)),
-                None => self.asm.emit(|e| e.shl_rr(RET, enc::CL)),
-            }
+            self.asm.emit(|e| e.shl_rr(RET, enc::CL));
         } else {
             // The result is small iff shifting back restores the operand.
             self.asm.emit(|e| e.mov_rr(ARG2, RET));
-            match count {
-                Some(c) => {
-                    self.asm.emit(|e| e.shl_ri(RET, c));
-                    self.asm.emit(|e| e.mov_rr(TMP1, RET));
-                    self.asm.emit(|e| e.sar_ri(TMP1, c));
-                }
-                None => {
-                    self.asm.emit(|e| e.shl_rr(RET, enc::CL));
-                    self.asm.emit(|e| e.mov_rr(TMP1, RET));
-                    self.asm.emit(|e| e.sar_rr(TMP1, enc::CL));
-                }
-            }
+            self.asm.emit(|e| e.shl_rr(RET, enc::CL));
+            self.asm.emit(|e| e.mov_rr(TMP1, RET));
+            self.asm.emit(|e| e.sar_rr(TMP1, enc::CL));
             self.asm.emit(|e| e.cmp_rr(TMP1, ARG2));
             self.asm.jcc(CondCode::NE, exit);
         }

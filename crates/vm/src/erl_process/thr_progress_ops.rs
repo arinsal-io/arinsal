@@ -97,17 +97,19 @@ pub(crate) fn erts_info_dump_blocked(c_p: &mut CP<'_>, op: impl FnOnce()) {
     esdp.set_current_process(Some(c_p.proc_ptr()));
 }
 
-/// Run `op` with thread progress blocked and the caller's main lock held: released before
-/// the block and retaken once every other managed thread is blocked.
+/// Run `op` with thread progress blocked and the main lock of the process this thread runs held,
+/// if it runs one: released before the block and retaken once every other managed thread is
+/// blocked.
 // Port of erts/emulator/beam/beam_bif_load.c:465-469 (finish_loading: unlock MAIN,
 // erts_thr_progress_block, lock MAIN) and :516 (erts_thr_progress_unblock), OTP-29.1.1.
-fn erts_thr_progress_block_during(esdp: &ErtsSchedulerData, op: &mut dyn FnMut()) {
-    let c_p = current_main_holder(esdp);
+pub(crate) fn erts_with_thr_progress_blocked<R>(op: impl FnOnce() -> R) -> R {
+    let c_p = sched_data_key::erts_get_scheduler_data(current_main_holder).flatten();
     unlock_current_main(c_p.as_ref().map(ProcPtr::process));
     thr_progress::erts_thr_progress_block();
     relock_current_main(c_p.as_ref().map(ProcPtr::process));
-    op();
+    let result = op();
     thr_progress::erts_thr_progress_unblock();
+    result
 }
 
 impl Process {
@@ -128,8 +130,7 @@ impl ErtsSchedulerData {
     /// Runs `op` with every other managed thread blocked (`erts_thr_progress_block`).
     // Port of erts/emulator/beam/erl_process.c (erts_sched_stat_modify), OTP-29.1.1.
     pub fn with_thread_progress_blocked(&self, op: impl FnOnce()) {
-        let mut op = Some(op);
-        erts_thr_progress_block_during(self, &mut || op.take().expect("operation runs once")());
+        erts_with_thr_progress_blocked(op);
     }
 }
 
@@ -141,12 +142,7 @@ impl Scheduler {
     // Port of erts/emulator/beam/erl_thr_progress.c:1386,1441 and erl_bif_info.c:4454-4460
     // (unlock MAIN, erts_thr_progress_block, lock MAIN), OTP-29.1.1.
     pub fn with_thread_progress_blocked(&self, op: impl FnOnce()) {
-        let c_p = sched_data_key::erts_get_scheduler_data(current_main_holder).flatten();
-        unlock_current_main(c_p.as_ref().map(ProcPtr::process));
-        thr_progress::erts_thr_progress_block();
-        relock_current_main(c_p.as_ref().map(ProcPtr::process));
-        op();
-        thr_progress::erts_thr_progress_unblock();
+        erts_with_thr_progress_blocked(op);
     }
 }
 

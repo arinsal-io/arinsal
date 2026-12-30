@@ -13,7 +13,7 @@ use arinsal_a64::{
 use super::beam_asm::SUPER_TMP;
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, runtime_call};
 use crate::bif::{ELEMENT_MFA, ErtsCodeMfa};
-use crate::common::beam_asm_h::{BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY};
+use crate::common::beam_asm_h::{BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_BP};
 use crate::common::process;
 use crate::rt::{self, addr};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -41,7 +41,6 @@ impl BeamGlobalAssembler {
         let raise_exception_shared = self.label(GlobalLabels::RaiseExceptionShared);
         let raise_exception = self.label(GlobalLabels::RaiseException);
         let nif = NifFragmentLabels {
-            call_nif_early: self.label(GlobalLabels::CallNifEarly),
             call_nif_shared: self.label(GlobalLabels::CallNifShared),
             dispatch_nif: self.label(GlobalLabels::DispatchNif),
             call_nif_yield_helper: self.label(GlobalLabels::CallNifYieldHelper),
@@ -75,7 +74,6 @@ impl BeamGlobalAssembler {
         emit_breakpoint_shared(
             &mut self.code,
             raise_exception_shared,
-            nif.call_nif_early,
             generic_bp_local,
             debug_bp,
         );
@@ -146,12 +144,6 @@ impl BeamGlobalAssembler {
     /// argument registers. `call_light_bif_shared` does not read those.
     pub fn breakpoint(&self) -> usize {
         self.get(GlobalLabels::IBreakpointTrampolineShared)
-    }
-
-    /// Entry of `call_nif_early`, branched to by the breakpoint trampoline of a function
-    /// whose `ERTS_ASM_BP_FLAG_CALL_NIF_EARLY` is set.
-    pub fn call_nif_early(&self) -> usize {
-        self.get(GlobalLabels::CallNifEarly)
     }
 
     /// Entry of `call_nif_shared`: ARG3 points just past an `ErtsCodeInfo` laid out as an
@@ -1006,7 +998,8 @@ pub(super) fn emit_light_bif_result(code: &mut CodeBuffer) {
 /// `i_breakpoint_trampoline_shared`, `generic_bp_local` and `debug_bp`.
 ///
 /// The trampoline is entered by `bl` from the function prologue, after
-/// `emit_enter_erlang_frame`, so `x30` is the address behind it.
+/// `emit_enter_erlang_frame`, so `x30` is the address behind it. There is no `call_nif_early`:
+/// `load_nif` replaces the function itself.
 // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:174-229
 // (emit_i_breakpoint_trampoline_shared) and instr_trace.cpp:60-131 (emit_generic_bp_local,
 // emit_debug_bp), OTP-29.1.1.
@@ -1014,7 +1007,6 @@ pub(super) fn emit_light_bif_result(code: &mut CodeBuffer) {
 fn emit_breakpoint_shared(
     code: &mut CodeBuffer,
     raise_exception_shared: Label,
-    call_nif_early: arinsal_a64::buf::Label,
     generic_bp_local: Label,
     debug_bp: Label,
 ) {
@@ -1030,8 +1022,6 @@ fn emit_breakpoint_shared(
     const TO_CODE_MFA: u16 = (crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE
         + std::mem::size_of::<arinsal_term::ErtsCodeMfa>()) as u16;
     let tmp_mem1 = crate::arm::beam_asm::tmp_mem_ref(0);
-    let bp_and_nif = code.new_label();
-    let nif_only = code.new_label();
     let bp_only = code.new_label();
     let enter_runtime_frame = |code: &mut CodeBuffer| {
         code.emit(|encoder| {
@@ -1048,25 +1038,10 @@ fn emit_breakpoint_shared(
 
     code.emit(|encoder| {
         encoder.ldurb(Gpr::w(0), Gpr::x(30), -FLAG_OFFSET)?;
-        encoder.cmp_imm(
-            Gpr::x(0),
-            u16::from(ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY),
-            false,
-        )
+        encoder.cmp_imm(Gpr::x(0), u16::from(ERTS_ASM_BP_FLAG_BP), false)
     });
-    code.b_cond(Cond::Eq, bp_and_nif);
-    code.tbnz(Gpr::x(0), 0, nif_only);
-    code.tbnz(Gpr::x(0), 1, bp_only);
+    code.b_cond(Cond::Eq, bp_only);
     code.emit(|encoder| encoder.ret(Gpr::x(30)));
-
-    code.bind(bp_and_nif);
-    enter_runtime_frame(code);
-    code.bl(generic_bp_local);
-    leave_runtime_frame(code);
-    // !! FALL THROUGH !!
-    code.bind(nif_only);
-    // call_nif_early returns on its own, unlike generic_bp_local.
-    code.b(call_nif_early);
 
     code.bind(bp_only);
     enter_runtime_frame(code);
@@ -1121,8 +1096,7 @@ fn emit_breakpoint_shared(
         encoder.blr(Gpr::x(17))
     });
     emit_leave_runtime(code, 6, UPDATE);
-    // Skip both runtime frames (ours and the trampoline's) so that the error handler's code
-    // runs instead of `call_nif_early`.
+    // Skip both runtime frames, ours and the trampoline's: the error handler's code runs next.
     leave_runtime_frame(code);
     leave_runtime_frame(code);
     code.cbz(Gpr::x(0), error);
@@ -1162,7 +1136,6 @@ fn emit_bif_export_trap(code: &mut CodeBuffer) {
 /// Labels of the BIF and NIF call fragments.
 #[derive(Clone, Copy)]
 struct NifFragmentLabels {
-    call_nif_early: arinsal_a64::buf::Label,
     call_nif_shared: arinsal_a64::buf::Label,
     dispatch_nif: arinsal_a64::buf::Label,
     call_nif_yield_helper: arinsal_a64::buf::Label,
@@ -1181,10 +1154,10 @@ struct BifNifRuntime {
     raise_exception_shared: Label,
 }
 
-/// Emits `call_nif_early`, `call_nif_shared`, `call_bif_shared` (each with
+/// Emits `call_nif_shared`, `call_bif_shared` (each with
 /// `emit_bif_nif_epilogue`), `dispatch_bif`, `dispatch_nif` and `call_nif_yield_helper`.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:721-811 (emit_call_bif_shared,
-// emit_dispatch_bif), 840-952 (emit_call_nif_early, emit_call_nif_shared, emit_dispatch_nif,
+// emit_dispatch_bif), 840-952 (emit_call_nif_shared, emit_dispatch_nif,
 // emit_call_nif_yield_helper) and 630-719 (emit_bif_nif_epilogue), OTP-29.1.1.
 fn emit_nif_fragments(code: &mut CodeBuffer, labels: NifFragmentLabels, runtime: BifNifRuntime) {
     const ARG3: Gpr = Gpr::x(2);
@@ -1207,32 +1180,6 @@ fn emit_nif_fragments(code: &mut CodeBuffer, labels: NifFragmentLabels, runtime:
         do_schedule,
         raise_exception_shared,
     };
-    let prologue = crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE;
-
-    // call_nif_early: ARG2 = the ErtsCodeInfo behind the trampoline's `bl`; the stub's code
-    // from erts_call_nif_early is the phony I. The frame pushed by the trampoline is kept.
-    code.bind(labels.call_nif_early);
-    code.emit(|encoder| {
-        encoder.mov_reg(Gpr::x(1), Gpr::x(30))?;
-        encoder.sub_imm(
-            Gpr::x(1),
-            Gpr::x(1),
-            (prologue + crate::common::beam_asm_h::FUNC_INFO_BYTES) as u16,
-            false,
-        )
-    });
-    emit_enter_runtime(code, 6, Update::NONE);
-    code.emit(|encoder| {
-        encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        encoder.mov_const(
-            Gpr::x(17),
-            addr(rt::erts_call_nif_early as *const ()) as u64,
-        )?;
-        encoder.blr(Gpr::x(17))
-    });
-    emit_leave_runtime(code, 6, Update::NONE);
-    code.emit(|encoder| encoder.mov_reg(ARG3, Gpr::x(0)));
-    code.b(labels.call_nif_shared);
 
     // call_nif_shared: ARG3 = I, just past an ErtsCodeInfo; reductions are checked in module
     // code, not here.

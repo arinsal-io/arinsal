@@ -130,6 +130,7 @@ impl AllctrState {
             }
             actual
         };
+        self.free_pages_taken(crr, actual);
         self.cpool_alloc_op();
         self.stat_mbc_blk_alloc(crr, used);
     }

@@ -19,6 +19,21 @@ pub(crate) enum RegId {
     Port(Term),
 }
 
+impl From<RegId> for Term {
+    fn from(id: RegId) -> Self {
+        match id {
+            RegId::Proc(pid) => pid.into(),
+            RegId::Port(port) => port,
+        }
+    }
+}
+
+/// The identifier of whatever holds `name`, a process or a port, or `undefined`.
+// Port of erts/emulator/beam/register.c (erts_whereis_name_to_id, the Eterm result), OTP-29.1.1.
+pub(crate) fn whereis_name_to_term(c_p: &ErtsProcess, name: Atom) -> Term {
+    erts_whereis_name_to_id(Some(c_p), name).map_or(Term::atom(atoms::UNDEFINED), Term::from)
+}
+
 /// Fetch an identifier under the registry read lock. A process caller has MAIN.
 // Port of erts/emulator/beam/register.c (erts_whereis_name_to_id, reg_safe_read_lock).
 pub(crate) fn erts_whereis_name_to_id(caller: Option<&ErtsProcess>, name: Atom) -> Option<RegId> {

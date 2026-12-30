@@ -95,6 +95,31 @@ fn walks_through_full_levels_match_otp() {
     walk_fixture_matches_otp("levels");
 }
 
+/// The raw batches of an iterator at every length: pairs, paths and reductions.
+#[test]
+fn iterator_batches_of_every_length_match_otp() {
+    walk_fixture_matches_otp("batches");
+}
+
+/// Batches on heaps with room for a part of them.
+#[test]
+fn iterator_batches_on_full_heaps_match_otp() {
+    walk_fixture_matches_otp("full_heaps");
+}
+
+/// The path to the next batch is a well-formed integer at every depth of the tree.
+#[test]
+fn iterators_of_deep_maps_survive_an_external_term() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference
+        .compile_named(WALK_MODULE, WALK_SOURCE, &[])
+        .expect("compile map walk fixture");
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    vm.eval_scheduled(WALK_MODULE, "paths", &[], 1)
+        .expect("the paths of deep maps");
+}
+
 /// Chains of random updates.
 #[test]
 fn updates_of_large_maps_match_otp() {
@@ -117,4 +142,43 @@ fn large_maps_in_every_place_match_otp() {
 #[test]
 fn is_map_key_of_every_kind_of_term_matches_otp() {
     walk_fixture_matches_otp("membership");
+}
+
+const FALSE_MAP_MODULE: &str = "map_key_false_type";
+/// `-17 bor 16` is -1 and the compiler says "at most -15", so `{V}` and `{W}` are never equal for
+/// it and `P` is "foo or a map" where they are.
+const FALSE_MAP_SOURCE: &str = r#"
+-module(map_key_false_type).
+-export([run/0]).
+run() -> [{X, C, K, go(X, C, K)} || X <- [-17, -15], C <- [1, 2, 3], K <- [a, 1, {a}, <<"a">>]].
+go(X, C, K) when is_integer(X, -17, -15) ->
+    V = X bor 16, W = X rem 8,
+    P = case C of 1 -> {V}; 2 -> foo; _ -> #{a => X, {a} => X} end,
+    Q = case C of 1 -> {W}; 2 -> foo; _ -> #{a => X, {a} => X} end,
+    case P =:= Q of true -> {guard(P, K), body(P, K)}; false -> unequal end.
+guard(P, K) when is_map_key(K, P) -> yes;
+guard(_, _) -> no.
+body(P, K) -> try is_map_key(K, P) catch C:R -> {C, R} end.
+"#;
+
+/// A tuple that the file calls "an atom or a map" is no map for `is_map_key/2`.
+#[test]
+fn is_map_key_of_a_tuple_with_a_wrong_type_matches_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping is_map_key wrong type test");
+        return;
+    };
+    let beam = reference
+        .compile_named(FALSE_MAP_MODULE, FALSE_MAP_SOURCE, &[])
+        .expect("compile the wrong type fixture");
+    reference.load(FALSE_MAP_MODULE, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(FALSE_MAP_MODULE, "run", &[]) else {
+        panic!("OTP wrong type fixture failed");
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled(FALSE_MAP_MODULE, "run", &[], 1)
+        .expect("run the wrong type fixture");
+    similar_asserts::assert_eq!(expected, actual.term);
 }

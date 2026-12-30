@@ -45,8 +45,8 @@ pub fn tier2_linked_prologue(code: usize, region_entry: usize) -> Option<Tier2Pa
 /// byte this many bytes away from any byte of the word's code.
 pub const TIER2_BRANCH_REACH: usize = 1 << 31;
 
-/// A word the tier links or unlinks with one aligned store: the 8-byte prologue word, or a
-/// resume point's word.
+/// A word the tier stores to link or unlink a region: the 8-byte prologue word, or a resume point's
+/// word.
 pub type Tier2PatchWord = [u8; 8];
 
 /// Bytes from a function's `ErtsCodeInfo` to its prologue word ([`tier2_linked_prologue`]).
@@ -59,8 +59,8 @@ pub const TIER2_RESUME_PAD: [u8; 3] = [0x0F, 0x1F, 0x00];
 /// baseline, the instruction the point stands for. A process the scheduler resumes there after the
 /// unlink continues in the baseline with the state the point already left exact, as erts' would at
 /// the continuation.
-// Anchor: erts/emulator/beam/jit/beam_asm.h:185-202 (erts_asm_bp_enable: one aligned word
-// store patches running code), OTP-29.1.1.
+// Anchor: erts/emulator/beam/jit/beam_asm.h:185-202 (erts_asm_bp_enable: a store over a branch
+// of loaded code), OTP-29.1.1.
 pub fn tier2_resume_patch(resume: usize, continuation: usize) -> Option<Tier2PatchWord> {
     let rel = i32::try_from(continuation.wrapping_sub(resume + 5) as isize).ok()?;
     let mut word = [0xE9, 0, 0, 0, 0, 0, 0, 0];

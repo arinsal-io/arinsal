@@ -30,8 +30,8 @@ pub use encode_size::{erts_encode_ext_size, erts_encode_ext_size_2, erts_encode_
 pub use ext_format::erts_parse_t2b_opts_flags;
 pub(crate) use ext_format::{
     ATOM_INTERNAL_REF2, ATOM_INTERNAL_REF3, BIN_REF_BYTES, BINARY_INTERNAL_REF,
-    BITSTRING_INTERNAL_REF, DFLAG_ETS_COMPRESSED, MAGIC_REF_BYTES, MAGIC_REF_INTERNAL_REF,
-    MAX_SYSIOVEC_IOVLEN, SUB_BITS_BYTES, TERM_TO_BINARY_DFLAGS,
+    BITSTRING_INTERNAL_REF, DFLAG_ETS_COMPRESSED, EMPTY_MAP_INTERNAL_REF, MAGIC_REF_BYTES,
+    MAGIC_REF_INTERNAL_REF, MAX_SYSIOVEC_IOVLEN, SUB_BITS_BYTES, TERM_TO_BINARY_DFLAGS,
 };
 pub use external_dec_term::ErtsActiveExportEntryFn;
 pub use local_hash::{BlockHashWalk, erts_late_init_external, local_term_hash};

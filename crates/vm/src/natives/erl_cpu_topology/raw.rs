@@ -5,11 +5,14 @@ use arinsal_alloc::ethread::{
     ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
 };
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 
-static CPUINFO_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static CPUINFO_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 static CPU_TOPOLOGY: InitOnceStatic<TopologyData> = InitOnceStatic::new();
 
 /// The erl_cpu_topology.c statics: the counts `erts_early_init_cpu_topology` sets once and

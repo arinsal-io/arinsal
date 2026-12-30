@@ -98,32 +98,6 @@ pub(crate) fn wake_handle_signals(proc_: &mut crate::CP<'_>) {
     arinsal_thr_progress::ethread::erts_tse_set(event);
 }
 
-/// The alias transition of an origin monitor whose DOWN was delivered: an
-/// `ERTS_ML_STATE_ALIAS_UNALIAS` monitor leaves an alias of the same reference behind, which
-/// takes over the alias state and `ERTS_ML_FLG_PRIO_ALIAS`; the other states end the alias
-/// with the monitor.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:6466-6492 (erts_proc_sig_handle_incoming,
-// ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
-pub(crate) fn finish_origin_monitor_down(
-    p: &mut crate::CP<'_>,
-    omon: &crate::proc_create::ProcessMonitor,
-) {
-    use crate::monitor_link::node_flag;
-    let flags = omon.view().flags();
-    if flags & (node_flag::STATE_ALIAS_MASK | node_flag::SPAWN_PENDING)
-        == node_flag::STATE_ALIAS_UNALIAS
-    {
-        let add_flags = flags & (node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS);
-        let creator = p.process().self_pid().map_or(Term::NIL, Term::from);
-        let alias = crate::proc_create::ProcessMonitor::create_alias(
-            omon.view().reference_term(),
-            add_flags,
-            creator,
-        );
-        p.monitors_mut().insert(alias);
-    }
-}
-
 /// Send a local demonitor using its origin half, releasing it if there is no receiver.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2930 (erts_proc_sig_send_demonitor), OTP-29.1.1.
 #[inline]
@@ -134,7 +108,10 @@ pub(crate) fn erts_proc_sig_send_demonitor(
     origin: crate::proc_create::ProcessMonitor,
 ) {
     let other = origin.view().other();
-    debug_assert!(other.is_pid() || other == Term::atom(arinsal_term::atoms::UNDEFINED));
+    // A port when the name the monitor was made by was the name of one.
+    debug_assert!(
+        other.is_pid() || other.is_port() || other == Term::atom(arinsal_term::atoms::UNDEFINED)
+    );
     let Some(to) = Pid::from_term(other) else {
         drop(origin);
         return;
@@ -275,25 +252,6 @@ pub(crate) fn reply_request_failure(c_p: &crate::Process, request: &crate::Proce
         drop(hp);
     });
 }
-/// Send `am_noproc` using the target half returned by a rejected monitor signal.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-pub(crate) fn send_noproc_down_half(
-    p: &mut crate::CP<'_>,
-    target: Pid,
-    half: crate::proc_create::ProcessMonitor,
-) {
-    let priority = half.view().flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
-    if priority {
-        p.prio_item_added(crate::receive::PrioItemType::Monitor);
-    }
-    crate::process::erts_proc_sig_send_monitor_down(
-        None,
-        target.into(),
-        half,
-        Term::atom(arinsal_term::atoms::NOPROC),
-    );
-}
-
 /// The target's answer to an `ERTS_SIG_Q_OP_IS_ALIVE` signal: `{Ref, Alive}` as an ordinary
 /// message to the requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3625 (is_alive_response), OTP-29.1.1.

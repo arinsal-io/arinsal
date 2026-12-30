@@ -2,8 +2,10 @@
 //! runtime crate so the thread library, the allocators and the emulator reach it without a
 //! callback, as they all call erl_init.c's functions in erts.
 // Port of erts/emulator/beam/erl_init.c (erts_initialized, erts_exit, erts_exit_vv,
-// erts_exit_epilogue, erts_thr_fatal_error, erts_writing_erl_crash_dump), OTP-29.1.1.
+// erts_exit_epilogue, erts_thr_fatal_error, erts_writing_erl_crash_dump,
+// erts_is_crash_dumping_key), OTP-29.1.1.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -31,18 +33,32 @@ pub fn erts_set_no_crash_dump() {
     ERTS_NO_CRASH_DUMP.store(true, Ordering::Relaxed);
 }
 
-/// `erts_writing_erl_crash_dump` (sys.h `ERTS_IS_CRASH_DUMPING`): set once the dumping thread
-/// owns the node, so the dump may pass locks (atom.c, register.c, erl_node_tables.c, ...).
+/// `erts_writing_erl_crash_dump`: set once the dumping thread owns the node.
 static ERTS_WRITING_ERL_CRASH_DUMP: AtomicBool = AtomicBool::new(false);
 
-/// `ERTS_IS_CRASH_DUMPING`.
+thread_local! {
+    /// `erts_is_crash_dumping_key`: set in the thread that writes the dump.
+    static ERTS_IS_CRASH_DUMPING_KEY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `ERTS_IS_CRASH_DUMPING` (sys.h): whether the calling thread writes the crash dump, and so may
+/// pass locks (atom.c, register.c, erl_node_tables.c, ...). Every other thread still takes them:
+/// schedulers run until they reach the block of the dump, dirty ones all through it.
+#[inline]
 pub fn erts_is_crash_dumping() -> bool {
+    ERTS_IS_CRASH_DUMPING_KEY.get()
+}
+
+/// `ERTS_SOMEONE_IS_CRASH_DUMPING` (sys.h).
+pub fn erts_someone_is_crash_dumping() -> bool {
     ERTS_WRITING_ERL_CRASH_DUMP.load(Ordering::SeqCst)
 }
 
-/// `erts_atomic32_set_mb(&erts_writing_erl_crash_dump, 1)` (erl_crash_dump.c).
+/// `erts_atomic32_set_mb(&erts_writing_erl_crash_dump, 1)` and
+/// `erts_tsd_set(erts_is_crash_dumping_key, 1)` (erl_crash_dump.c).
 pub fn erts_set_writing_erl_crash_dump() {
     ERTS_WRITING_ERL_CRASH_DUMP.store(true, Ordering::SeqCst);
+    ERTS_IS_CRASH_DUMPING_KEY.set(true);
 }
 
 /// `erts_exit_code`: the mode `erts_exit_vv` stored for `erts_exit_epilogue`.
@@ -122,4 +138,22 @@ pub fn erts_thr_fatal_error(err: i32, what: &str) -> ! {
     drop(writeln!(stderr, "{slogan}"));
     drop(stderr.flush());
     std::process::abort()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the thread that writes the dump passes locks; the others know that someone does.
+    #[test]
+    fn a_crash_dump_is_written_by_one_thread() {
+        assert!(!erts_is_crash_dumping() && !erts_someone_is_crash_dumping());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                erts_set_writing_erl_crash_dump();
+                assert!(erts_is_crash_dumping() && erts_someone_is_crash_dumping());
+            });
+        });
+        assert!(!erts_is_crash_dumping() && erts_someone_is_crash_dumping());
+    }
 }

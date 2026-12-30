@@ -1,109 +1,235 @@
 # Memory a node does not use
 
-A node can hold a million processes from its first second. OTP 29.1.1 sets up the tables for them at their full size when it starts, so that no table has to grow while schedulers use it. It also maps generated code twice, once to run it and once to write it. All of this counts as resident memory, whether it is used or not.
+Start a node, run nothing on it, and look at its resident memory. With OTP 29.1.1 it is 57 MiB. A good part of that
+has never been read by anybody. There is a table for a million processes, although a fresh node runs only a few.
+There is generated code that the node counts twice. And if the node was busy yesterday, the memory of yesterday's
+peak may still be there today.
 
-In Arinsal the tables have the same size and the same limits, and the address space for them is reserved at start. A page takes memory when something is stored in it, and pages that hold nothing any more are given back.
+An operating system can do better if it is told what is not needed. It gives a page of 4 KB only when something is
+written to it, and it takes a page back when a program says so. This page explains how Arinsal uses this in five
+places. The idle node then needs 27 MiB. The limits, the identifiers of processes and all statistics stay as they
+are.
 
-## What stays the same
+## What was replaced
 
-Process and port identifiers and their order, limits, the order of `processes/0` and `ports/0`, timers, breakpoints and tracing, `erlang:memory/0,1`, `erlang:system_info/1` and the allocator statistics. A crash dump names one more kind of scheduler work, `FREE_PAGES`. A table is still one block of its full size to the allocators.
+| | OTP 29.1.1 | Arinsal |
+|---|---|---|
+| Tables of processes, ports and timers | written in full at start | address space reserved, pages on first use (*demand paging*); pages that are empty again are given back |
+| Free process identifiers | ring of 8 bytes for each of a million positions | the same ring in blocks of 8,192 positions; blocks that only wait are *delta encoded*, 1 to 9 bytes for each |
+| Free blocks inside carriers | keep their pages, except in a carrier that a scheduler gives up | lose their pages when nobody used them for a second |
+| Finding those blocks | | a list of the carriers in which something became free, and a mark in each free block (*second chance*) |
+| Writable view of generated code | stays resident | dropped from the process after a load |
+| Unused blocks of a fixed size | given back only when the scheduler has no other work | given back also under load |
+| Idle node, RSS and PSS | 56.9 and 46.6 MiB | 27.3 and 20.9 MiB |
+| Cost | | a process and its exit take 1.013 times the instructions; the memory of a peak needs 2 to 3 seconds to come back |
 
-## Tables
+## Tables for a million processes
 
-| Table | Size | Contents of an unused slot |
+A node can hold 1,048,576 processes from its first second. OTP sets up the table for them at its full size when it
+starts. That is a sound decision: a table that never grows needs no lock for a lookup, and no scheduler ever has to
+wait until it has been moved. But OTP also writes every word of it at the start, so all of its pages become
+resident.
+
+| Table | Size | What an unused slot holds |
 |---|---:|---|
-| processes, at the default limit of 1,048,576 | 8 MiB of slots, 8 MiB of free identifiers | empty; the identifier the position starts with |
-| ports, at the same limit (taken from the file descriptor limit) | 8 MiB | empty |
-| timer wheel, one per scheduler | 256 KiB | empty |
+| processes, at the default limit | 8 MiB of slots | nothing |
+| | 8 MiB of free identifiers | the identifier that its position starts with |
+| ports, at the same limit (it follows the limit of open files) | 8 MiB | nothing |
+| timer wheel, one per scheduler | 256 KiB | nothing |
 
-OTP writes every word of these tables at start. In Arinsal they begin as pages of zeros, which the operating system provides when a page is first written. An empty slot is zero already, so nothing has to be written. Reading an unused page, as `processes/0` does, takes no memory either.
+An empty slot is a zero, and a fresh page from the operating system is full of zeros. So there is nothing to write.
+In Arinsal the tables have the same size, but their pages come into being when a slot is first used. Even
+`processes/0`, which reads the whole table, takes no memory, because the system shows the same page of zeros
+wherever nothing was written.
 
-A node that has run for some time has used every slot once: consecutive identifiers lie in different cache lines, as in OTP, so that schedulers creating processes do not disturb each other, and 131,072 of them touch every page of slots. Arinsal therefore gives the parts of a table that hold nothing back again.
+### They do not stay empty
 
-### Slots
+That is half of the solution. New processes do not take the slots one after the other. Eight slots share a cache
+line, and schedulers that create processes at the same time would disturb each other there. So consecutive
+identifiers lie in different cache lines, in OTP as in Arinsal. After 131,072 processes every page of the slots has
+been used once, even if there were never more than a hundred at a time.
 
-One in 8,192 returned identifiers asks for a release pass, which starts a second later unless one is due already. The pass goes over the table in steps of 32,768 slots, one step a millisecond, on a scheduler. A page whose slots are all empty goes back to the operating system. Inserting and deleting an element hold the table's lock as readers, as in OTP; the pass holds it as the writer for 16,384 slots at a time, so no slot changes between the look at a page and its return. A lookup takes no lock and finds the slot empty before and after.
+So the pages have to be given back as well. One in 8,192 exits starts a pass over the table, a second later. The
+pass goes in steps of 32,768 slots with a pause of a millisecond, and returns each page on which all slots are
+empty. To insert or remove a process, a scheduler holds the lock of the table as a reader, as in OTP. The pass
+takes it as the writer, for 16,384 slots at a time, so no slot changes between the look at a page and its return. A
+lookup takes no lock. It finds the slot empty before, and empty after.
 
 ### The ring of free identifiers
 
-The free identifiers of the process table lie in a ring: a new process takes the identifier at one end, an exiting one puts its next identifier at the other. Every word of it means something, also in the large part that only waits, so its pages cannot be given back as they are.
+The free identifiers are harder. They lie in a ring: a new process takes the identifier at one end, and a process
+that exits puts its next identifier at the other. So an identifier is used again as late as possible. In this ring
+no word is empty. Each says which identifier comes at this position, even where nobody will ask for it for a long
+time.
 
-The ring is divided into blocks of 8,192 positions (64 KiB), each in one of three forms:
+What cannot be left out can perhaps be written shorter. Neighbours in the ring are often similar: if processes end
+in the order in which they started, each identifier is the one before plus one. So Arinsal stores the differences,
+small ones in one byte and large ones in up to nine. This is *delta encoding*, well known from the indexes of
+search engines. The ring is divided into blocks of 8,192 positions, and each block has one of three forms:
 
 | Form | Meaning | Memory |
 |---|---|---|
 | unused | no position was ever used; position *n* stands for identifier *n* | none |
 | open | one word for each position, as in OTP | 64 KiB |
-| short | every position holds an identifier; each is stored as its distance from the one before, in one to nine bytes | about 8 KiB when processes end in the order they started, 24 to 32 KiB when the order is random |
+| short | the differences | about 8 KiB if processes end in the order they started, 24 to 32 KiB if the order is random |
 
-A release pass puts open blocks into the short form when all of their positions hold identifiers. A block whose short form would take more than half of its size stays open. A new process that finds its block unused or short opens it, under the table's lock as the writer, once in 8,192 processes. Returning an identifier never opens a block: the position it needs was taken before, so its block is open; if it is not, all its positions are taken and the search goes on, as in OTP.
+The pass described above turns open blocks into short ones, if every position holds an identifier and the short
+form takes at most half of the space. A new process that comes to a block which is not open opens it, once in 8,192
+processes. A process that exits never has to: the position it needs was taken before, so its block is open.
 
-Consecutive positions lie in different cache lines within a block; in OTP they are spread over the whole ring. The identifiers and their order are those of OTP.
+The identifiers and their order are those of OTP.
 
 ## Free memory of the allocators
 
-Memory carriers hold free blocks between blocks in use. OTP keeps their pages, except in a carrier that a scheduler gives up. In Supavisor under load that is 10 to 13 MiB of process heap carriers.
+A node that had a peak keeps the memory of it for a reason that has nothing to do with tables. The allocators get
+memory in large pieces, the carriers, and cut them into blocks. A carrier can be returned only when its last block
+is freed, and there is nearly always one that stays. Between the blocks in use lie free ones, some of them many
+pages long. In a connection pooler under load this is 10 to 13 MiB in the carriers for process heaps alone.
 
-Giving pages back at each release of a block would cost page faults, since most free blocks are used again at once. Arinsal gives back only what lies unused:
+The pages of a free block could be given back at once, but this would be a bad bargain. Most free blocks are used
+again a moment later, and then each page costs a page fault and has to be filled with zeros. OTP gives such pages
+back only in a carrier that a scheduler gives up, and lets the system keep them there until memory runs short
+(`MADV_FREE`; with `+Mumadtn true` they go at once). What we want is to tell the free blocks that are about to be
+used from those that are forgotten.
 
-- When a scheduler frees a block of 8 KiB or more, it asks for a look at its free blocks within the next second (the periodic timer that OTP uses for its segment cache).
-- The look goes over the largest 100 free blocks of each carrier and marks each with its size. (With blocks ordered by address, `+M<S>as aoff`, they are the 100 at the highest addresses, as when OTP gives up a carrier.)
-- The next look starts a second after this one has ended. If it finds the block with the same mark, nobody has used it for a second, and its whole pages go back. A block that was used, split or merged meanwhile starts anew.
-- When a look finds nothing new to mark, the looks stop until a block is freed again. An idle node does no work.
+Nobody knows the future, but there is a proven way to guess it. Look twice, and take what did not change in
+between. Operating systems choose the pages they swap out in this way, under the name *second chance*. When a block
+of 8 KiB or more has been freed, the scheduler goes over the free blocks of its carriers within the next second,
+and writes a mark with the size of the block into each that contains a whole page. A second later it looks again.
+If it finds the same mark with the same size, nobody has touched the block for a second, and its pages go back. On
+Linux they go at once. On macOS the system takes them when memory runs short. A block that was used, split or
+merged in the meantime has no valid mark and begins anew.
 
-A node with 100,000 connections has thousands of carriers per scheduler, and giving pages back is a system call for each block. A look is therefore made in steps, so that no process waits for the whole of it:
+The mark needs no memory, since it lies in the free block. It is only a hint. Whatever a former user of the block
+has left there, nothing but the pages of free blocks is given back.
 
-- A step ends when it has done a fixed amount of work, which takes about 0.1 ms: some 50 small blocks given back, or 1,000 pages, or 500 carriers or blocks looked at. Only the system call under way is finished, and one call gives back at most 1,000 pages, so a step does at most twice that work: a free block of any size, and any number of carriers without free blocks, take as many steps as they need. The next step follows one to two milliseconds later, on the scheduler's timer wheel. In between the scheduler runs processes and ports as usual.
-- The allocator remembers the carrier where the look stands. When that carrier is released or given up to the pool, the look goes on with the one after it. A step that ends inside a carrier starts with that carrier again.
-- Looks are numbered odd and even, and a mark names the kind of look that made it. A step that goes on in the middle of a carrier can so tell the blocks marked a moment ago from those marked by the look before.
-- A block that is larger than one call gives back notes how far its pages are gone, in the word after its mark.
-- A block freed while a look is under way asks for another one after it. That one starts a second after the end of the look under way, however long it took: the periodic timer only starts the first look, since it could come a moment after a long look has ended, and the blocks marked at its end would lose their pages at once.
+When a look finds nothing new to mark, the looks stop until a block is freed again. An idle node does no work for
+this.
 
-The mark lies in the free block itself, behind the part the allocator uses. It is a hint: whatever a former user of the block left there, only pages of free blocks are given back.
+### Only where something changed
 
-This covers the instances that belong to one scheduler. The shared instances and the carriers given up to the pool behave as in OTP.
+A node may hold gigabytes in thousands of carriers, and change little in a second. To look at all of them each time
+would be the larger part of its work. So the carriers to visit are in a list. A carrier joins it when 4 KiB or more
+become free in it, and leaves it when the look finds nothing to mark there. The cost follows the memory that is
+freed, and not the memory that is held. The list needs three words in the header of a carrier.
 
-### Blocks of a fixed size
+A look goes over the 100 largest free blocks of a carrier. (With `+M<S>as aoff`, where blocks are ordered by
+address, it takes the 100 at the highest addresses.) If there are more, the others keep their pages until an
+allocation takes a large one and another moves up. The carrier joins the list again then.
 
-Some types, such as process structures, monitors and links, have one size. A scheduler keeps their freed blocks in a list for the next request, and once a second gives back those that were not needed since the last look. OTP 29.1.1 passes the wrong set of flags to that step (`handle_fix_alloc` in `erl_process.c`): with no other work of the scheduler pending it gives back every block of the list, and with any other pending it gives back none. On a busy scheduler, which always has some, the blocks can stay for as long as the load lasts. Arinsal passes the flags that ask for the work, so the rule holds under load too.
+What this saves can be seen on a node that holds 2.2 GB after a peak of 3.0 GB, where one process builds and drops
+a small list ten times a second. OTP wakes up 10 times a second there. Arinsal wakes up 13 times, and 23 times when
+each look went over all carriers. The CPU time per second is 1.4 to 2.6 ms, 1.9 to 3.2 ms and 4.4 to 5.7 ms (three
+runs each, four schedulers).
+
+### Looks in steps
+
+After a peak there is much to give back, and each block takes a system call. Done in one go, a look lets a process
+that is ready to run wait for 23 ms in the test below. In a node under load it was up to 45 ms, and for all
+processes, because one timer asks all schedulers at the same moment. So a look is made in steps of about 0.1 ms:
+some 50 small blocks given back, or 1,000 pages, or 500 carriers or blocks looked at. The next step follows one to
+two milliseconds later, and processes and ports run in between. A free block of any size takes as many steps as it
+needs.
+
+This is harder than it sounds, because the world changes between two steps. Carriers vanish, blocks are freed and
+merged, and new ones are marked. Two simple means keep order. The look always stands at the first carrier of its
+list; if that one goes away, the next is the first. And looks are numbered odd and even. A mark says which kind of
+look has made it, so a step can tell a mark made a moment ago from one that is a second old. The next look starts a
+second after the last one has *ended*, however long it took. If it came earlier, the blocks marked last would lose
+their pages at once.
+
+The table shows the longest time that a process waits while the pages of 33,000 free blocks go back (one
+scheduler), and a chat server ([Supabase Realtime](https://github.com/supabase/realtime)) on 4 cores with clients
+in channels of six and 100,000 messages a second.
+
+| | OTP | In one go | In steps |
+|---|---:|---:|---:|
+| longest wait of a process, ms | 0.04 | 23.2 | 0.09 |
+| 50,000 connections: 99th percentile of the latency, ms | 1.25 | 2.75 | 0.75 |
+| slowest message, ms | 5.50 | 19.25 | 6.25 |
+| 100,000 connections: 99th percentile of the latency, ms | 1.50 | 10.50 | 1.25 |
+| slowest message, ms | 11.50 | 29.75 | 15.13 |
+
+The memory comes back more slowly in exchange. After a peak of 4.3 GiB in 60,000 processes, of which a third stays,
+the RSS reached its final 2.7 to 2.8 GiB after 2.0 to 3.2 seconds, instead of 1.0 to 1.5 in one go (four
+schedulers, three rounds). OTP stays at 4.3 GiB.
+
+All this is done for the allocators that belong to one scheduler. Those that several threads share, and carriers in
+the pool of all schedulers, behave as in OTP.
+
+## Blocks of a fixed size
+
+Process structures, monitors, links and some other types always have the same size. A scheduler keeps their freed
+blocks in a list for the next request, in OTP as in Arinsal. Once a second it notes how many blocks nobody needed
+since the last look, and gives that many back. It is the same rule as for [the cache of large
+segments](segment-cache.md#how-much-may-a-cache-hold).
+
+In OTP 29.1.1 the rule is not followed, because of a small mistake: the step that gives blocks back gets the wrong
+flags (`handle_fix_alloc` in `erl_process.c`). If the scheduler has no other housekeeping to do at this moment, all
+blocks of the list are given back, needed or not. If it has some, none are. A busy scheduler always has some, so
+the blocks can stay for as long as the load lasts. Arinsal passes the right flags, and the rule holds under load
+too.
 
 ## The writable view of generated code
 
-The memory with generated code is mapped twice on Linux: one view can be executed, the other can be written. Both views show the same pages, but the resident size of the process counts them twice. OTP keeps both.
+Memory that can be written and executed at the same time is an invitation to attackers. So on Linux the memory of
+the JIT compiler is mapped twice. One view can be executed, the other can be written, and both show the same pages.
 
-Loading a module writes all of its code. When the load is finished, Arinsal removes the pages of the writable view from the process. The code itself stays where it is. A later change, such as setting a breakpoint, writes a few words: it maps the pages it needs again, and they stay.
+The machine has these pages once, but the resident size (RSS) counts them for each view. When a module is loaded,
+all of its code is written, so all of it is counted twice. OTP leaves it so. Arinsal removes the pages of the
+writable view from the process when the load is finished. The code stays where it is. If a breakpoint is set later,
+a few words are written, and only the pages of these words come back.
 
-This lowers the resident size (RSS). It does not change the memory the machine has to provide: the proportional size (PSS) counts such pages once in either case. Where code is mapped once, as on Apple silicon, there is nothing to remove.
+This is a gain in RSS and not in memory. The proportional size (PSS) counts such a page once in either case, and it
+is the number to look at when you ask how much memory a machine has to provide. Where code is mapped once, as on
+Apple silicon, there is nothing to remove.
 
 ## Loader input kept for the second JIT tier
 
-The [tier-2 JIT](tier2-jit.md) needs parts of the BEAM file of a module when one of its functions becomes hot. They are kept compressed with Zstandard at its fastest regular level, at about 0.6 of their size, and unpacked by the compiler thread when they are needed.
+One thing is resident in Arinsal that OTP does not have. The [tier-2 JIT](tier2-jit.md) compiles a function again
+when it becomes hot, and needs parts of the BEAM file of its module for that. They are kept compressed with
+Zstandard at its fastest regular level, at about 0.6 of their size, and the compiler thread unpacks them when it
+needs them. For a program of about 800 modules this is 5.4 MiB, and it was 8.1 without compression.
 
-## Measured effect
+## What a program can notice
 
-Ryzen 7 9700X, Linux 7.0, MiB. "Before" is the same runtime without these changes.
+Process and port identifiers, the order of `processes/0` and `ports/0`, the limits, timers, breakpoints and tracing
+are the same. So are `erlang:memory/0,1`, `erlang:system_info/1` and the statistics of the allocators, for which a
+table is still one block of its full size and a free block is a free block, with or without pages. Only the
+operating system sees a smaller process. A crash dump can name one more kind of scheduler work, `FREE_PAGES`.
 
-| | OTP | Before | After |
-|---|---:|---:|---:|
-| idle node, RSS | 56.9 | 55.1 | 27.3 |
-| idle node, PSS | 46.6 | 48.7 | 20.9 |
-| idle node after 2.2 million short processes, RSS | 57.3 | 57.5 | 42.8 |
-| idle node after 2.2 million short processes, PSS | 46.9 | 51.1 | 36.4 |
-| input kept for tier 2 in Supavisor, about 800 modules | – | 8.1 | 5.4 |
-| Supavisor, session mode, 64 clients under load, RSS | 152.5 | 153.2 | 106.2 |
-| the same, PSS | 125.8 | 127.0 | 100.3 |
-| the same after 300,000 processes and 140,000 ports, RSS | 183.8 | 185.3 | 160.3 |
-| the same, PSS | 157.6 | 159.5 | 154.9 |
-| Supavisor, transaction mode, 64 clients under load, RSS | 152.4 | 156.9 | 112.5 |
-| the same, PSS | 125.7 | 130.7 | 106.5 |
-| the same after 300,000 processes and 140,000 ports, RSS | 182.1 | 190.5 | 165.9 |
-| the same, PSS | 155.9 | 164.7 | 160.4 |
+A multi-block carrier has room for 24 bytes less, of 128 KiB or more.
 
-The Supavisor rows are medians of three rounds in rotation with release builds, taken before unused table memory and free blocks were given back. Throughput and the time per transaction are the same as before.
+## Measurements
 
-What giving that memory back adds, measured with release builds; "before" already has everything else on this page. PSS, MiB, medians of three rounds in rotation:
+AMD Ryzen 7 9700X (x86-64), Linux 7.0, MiB. "Before" is Arinsal without what is described here.
 
-| Supavisor, 64 clients | OTP | Before | After |
+| Idle node | | OTP | Before | After |
+|---|---|---:|---:|---:|
+| after the start | RSS | 56.9 | 55.1 | 27.3 |
+| | PSS | 46.6 | 48.7 | 20.9 |
+| after 2.2 million short processes | RSS | 57.3 | 57.5 | 42.8 |
+| | PSS | 46.9 | 51.1 | 36.4 |
+
+The other measurements use Supavisor, a PostgreSQL connection pooler, with 64 clients. The changes came in two
+parts. The first table has the tables on demand, the single view of the code and the compressed loader input, but
+gives nothing back yet (medians of three rounds):
+
+| Supavisor | | OTP | Before | After |
+|---|---|---:|---:|---:|
+| session mode, under load | RSS | 152.5 | 153.2 | 106.2 |
+| | PSS | 125.8 | 127.0 | 100.3 |
+| after 300,000 processes and 140,000 ports | RSS | 183.8 | 185.3 | 160.3 |
+| | PSS | 157.6 | 159.5 | 154.9 |
+| transaction mode, under load | RSS | 152.4 | 156.9 | 112.5 |
+| | PSS | 125.7 | 130.7 | 106.5 |
+| after 300,000 processes and 140,000 ports | RSS | 182.1 | 190.5 | 165.9 |
+| | PSS | 155.9 | 164.7 | 160.4 |
+
+The second table shows what it adds to give back empty parts of the tables and unused free blocks. Its "before" is
+the "after" of the first, measured again. PSS, medians of three rounds:
+
+| Supavisor | OTP | Before | After |
 |---|---:|---:|---:|
 | session mode, under load | 128.3 | 102.4 | 98.8 |
 | right after 300,000 processes and 140,000 ports | 158.7 | 159.6 | 135.4 |
@@ -112,26 +238,48 @@ What giving that memory back adds, measured with release builds; "before" alread
 | right after 300,000 processes and 140,000 ports | 154.7 | 157.3 | 129.7 |
 | eight seconds later | 127.5 | 132.2 | 98.6 |
 
-The process that makes the 300,000 processes and 140,000 ports keeps lists of them. That is most of the memory in the "right after" rows, in every runtime, and it goes within seconds. What stayed in Arinsal was the tables.
+The process that creates all these processes and ports keeps lists of them. They are most of the memory in the rows
+"right after", in every runtime, and they are gone within seconds. What stayed in Arinsal before were the tables.
 
-Throughput and the time per transaction are the same as before. The cost: creating a process and its exit run 1.013 times the instructions of the version before, a `gen_server` call the same number.
+Throughput and the time per transaction are the same in all of these runs. Creating a process and its exit take
+1.013 times the instructions since empty parts are given back, and 1.003 times for the first part. Loading code
+takes 1.013 times the instructions. Looks in steps cost nothing that could be measured: a `gen_server` call, a
+timer, an ETS row and a send over TCP are at 0.998 to 1.003, and the median of 128 library functions is at 1.0000.
 
-The earlier changes on this page: `code_load` runs 1.013 times the instructions of the version before them, and creating a process 1.003 times.
+## Summary
 
-### Looks in steps
+- Tables have their full size and limits from the start, but a page takes memory only while something is stored in
+  it.
+- The free process identifiers, which always mean something, are stored as differences while they wait.
+- A free block that nobody used for a second loses its pages. Two looks a second apart find such blocks, in the
+  carriers where something changed, in steps of about 0.1 ms.
+- Generated code is resident once, and the unused blocks of a fixed size are given back under load too.
+- The price is a little more work for each new process, and 2 to 3 seconds until the memory of a large peak is
+  back.
 
-"Before" is the same runtime with a look in one go. Packaged builds of both, in rotation with OTP. The first row is the longest time a process that is ready to run waits while the pages of 33,000 free blocks go back (one scheduler, medians of 12 to 18 rounds). The others are [Supabase Realtime](https://github.com/supabase/realtime) on 4 cores with the VM flags of its release, clients in channels of six, 100,000 messages a second to all of them together; medians of nine steps of four seconds in three rounds for OTP and "before", of three steps at 50,000 connections and six at 100,000 for "after".
+## For those who change this code: limits and tests
 
-| | OTP | Before | After |
-|---|---:|---:|---:|
-| longest wait of a process, ms | 0.04 | 23.2 | 0.09 |
-| Realtime, 50,000 connections: 99th percentile of the latency, ms | 1.25 | 2.75 | 0.75 |
-| the same, slowest message, ms | 5.50 | 19.25 | 6.25 |
-| Realtime, 100,000 connections: 99th percentile of the latency, ms | 1.50 | 10.50 | 1.25 |
-| the same, slowest message, ms | 11.50 | 29.75 | 15.13 |
+**Work of a step.** One system call gives back at most 1,000 pages, and only the call under way is finished when
+the work of a step is used up. So a step does at most twice its work, and gives back at most 8 MiB. A block that is
+larger notes in the word after its mark how far its pages are gone. A step that ends inside a carrier starts with
+that carrier again and passes the blocks that are done.
 
-All schedulers look at their free blocks at the same time, since one timer asks for it. In one go that held up every process of the node for up to 45 ms, once a second while blocks are freed. In steps each scheduler goes on by its own timer, and a step takes 0.1 to 0.2 ms.
+**The list of carriers.** A carrier in the list has the number of the look after which, or during which, it was
+listed. The look under way ends at the first one that has its own number. The periodic timer starts only the first
+look; the look itself sets the timer for the next one. A carrier that is released or given to the pool leaves the
+list at once, and the look goes on with the one after it. The three words lie behind the fields of OTP in the
+header, and only carriers whose free blocks are ordered by address or fit within the carrier have looks.
 
-The cost: the memory of a peak comes back later, since a step gives back at most 8 MiB and a look waits a second for the one before. After a peak of 4.3 GiB in 60,000 processes, of which a third stays, RSS reached its final 2.7 to 2.8 GiB after 2.0 to 3.2 seconds; in one go it took 1.0 to 1.5 (four schedulers, three rounds in rotation). OTP stays at 4.3 GiB. The library functions run the same number of instructions as before (median of 128 cases 1.0000), and so do creating a process, a `gen_server` call, a timer, an ETS row and a send over TCP (0.998 to 1.003).
+**Tables:** `crates/vm/tests/term/unit_ptab.rs`, and `crates/vm/tests/misc/pid_layout_differential.rs`, which
+compares the identifiers over four laps of a small table, with release passes between them, with OTP 29.1.1, and
+checks the memory of a node after many processes.
 
-Tests: `crates/vm/tests/term/unit_ptab.rs`, `crates/vm/tests/misc/pid_layout_differential.rs` (identifiers over four laps of a small table, with release passes between them, compared with OTP 29.1.1; the memory of a node after many processes), `crates/vm/tests/alloc/instances/free_pages.rs` (free blocks: what is given back and what never is, the work of a step for small blocks, large blocks and carriers without free blocks, changes between two steps, several allocators in one step), `crates/vm/tests/alloc/instances/random.rs` (random use of every instance from several threads, with looks in steps of random size; every block is checked against its pattern), `crates/vm/tests/process/longest_wait_differential.rs` (how long a process waits meanwhile, compared with OTP 29.1.1), `crates/vm/tests/process/free_block_age.rs` (a free block keeps its pages for a second), and unit tests in `crates/alloc/src/raw/mmap.rs` and `crates/asmjit/src/jitallocator/raw.rs`.
+**Free blocks:** `free_pages.rs` in `crates/vm/tests/alloc/instances/` has what is given back and what never is,
+the work of a step, changes between two steps, and which carriers a look visits under every strategy. `random.rs`
+beside it uses every allocator from several threads, with looks in steps of random size, and checks each block
+against its pattern. In `crates/vm/tests/process/`, `longest_wait_differential.rs` and `idle_wakeups.rs` compare
+the waiting time of a process and the wake-ups of a quiet node with OTP, and `free_block_age.rs` checks that a free
+block keeps its pages for a second.
+
+**Fixed sizes:** `a_busy_scheduler_gives_back_free_fixed_size_blocks` in `crates/vm/tests/alloc/typed.rs`. **Pages
+and code views:** unit tests in `crates/alloc/src/raw/mmap.rs` and `crates/asmjit/src/jitallocator/raw.rs`.

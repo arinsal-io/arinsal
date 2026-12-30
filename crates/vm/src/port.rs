@@ -861,25 +861,27 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
             None => return Some(Term::NIL),
         },
         "memory" => {
-            // link_size and monitor_size assign the size of the last element visited.
-            const LINK_SIZE: u64 = 48;
-            const MONITOR_HALF_SIZE: u64 = 72;
-            let mut memory = if handle
-                .lt_monitors()
-                .with(handle, |monitors| monitors.iter().next().is_some())
-                || handle
+            // link_size and monitor_size assign: the size of the last element visited counts.
+            let mut memory = handle.links().with(handle, |links| {
+                links.iter().last().map_or(0, |link| link.size())
+            });
+            let last = |monitors: &mut dyn Iterator<
+                Item = crate::proc_create::ProcessMonitorRef<'_>,
+            >| { monitors.last().map(|monitor| monitor.size()) };
+            for size in [
+                handle
                     .monitors()
-                    .with(handle, |monitors| monitors.iter().next().is_some())
+                    .with(handle, |monitors| last(&mut monitors.iter())),
+                handle
+                    .lt_monitors()
+                    .with(handle, |monitors| last(&mut monitors.iter())),
+            ]
+            .into_iter()
+            .flatten()
             {
-                MONITOR_HALF_SIZE
-            } else if handle
-                .links()
-                .with(handle, |links| links.iter().next().is_some())
-            {
-                LINK_SIZE
-            } else {
-                0
-            };
+                memory = size;
+            }
+            let mut memory = memory as u64;
             memory += handle.f_data().data_size();
             memory += handle.linebuf_memory();
             bld_port_info_uint(heap.as_deref_mut(), words, memory)

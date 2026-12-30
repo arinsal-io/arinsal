@@ -232,6 +232,11 @@ impl TmpDbTerm {
         let mut hp = dest.words_mut_ptr();
         row.copy_from_comp(keypos, offset, &mut hp, &mut factory)?;
         dest.first_oh = factory.into_off_heap();
+        // `matchPushExpr` copies the row word by word.
+        debug_assert!(
+            arinsal_term::shallow_copyable(dest.term(), dest.words()),
+            "the expanded row is one block"
+        );
         Ok(temporary)
     }
 
@@ -286,6 +291,24 @@ pub(in crate::db) fn get_term_list(
     build_term_list(first, next, end, size, keypos, dst)
 }
 
+/// The live rows of a bucket as a list.
+// Port of erts/emulator/beam/erl_db_hash.c (db_slot_hash: build_term_list with `sz` 0),
+// OTP-29.1.1.
+pub(in crate::db) fn bucket_term_list(
+    bucket: Option<&HashNode>,
+    keypos: usize,
+    dst: LockedHeap<'_>,
+) -> Term {
+    let mut live = std::iter::successors(bucket, |node| node.prefix.next.as_deref())
+        .filter(|node| !node.prefix.pseudo_deleted());
+    let Some(first) = live.next() else {
+        return Term::NIL;
+    };
+    let size = first.alloc_words() + 2 + live.map(|node| node.alloc_words() + 2).sum::<usize>();
+    let next = first.prefix.next.as_deref();
+    build_term_list(first, next, None, size, keypos, dst)
+}
+
 // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
 #[inline(always)]
 fn build_term_list(
@@ -310,7 +333,7 @@ fn build_term_list(
     // SAFETY: HAlloc reserved exactly `size` words starting at hp.
     let hend = unsafe { hp.add(size) };
     let mut list = Term::NIL;
-    // db_get_hash supplies the first live row. Advance across tombstones after each copy.
+    // The caller supplies the first live row. Advance across tombstones after each copy.
     'copy: loop {
         let (copied, cursor) = node.copy_cons_at(keypos, HASH_DBTERM_OFFSET, hp, dst, list);
         hp = cursor;

@@ -6,6 +6,7 @@
 
 use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
+use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(spawn_alias_bif).
@@ -105,6 +106,7 @@ run1() ->
         {opt_min_heap_neg, opt([{min_heap_size, -1}])},
         {opt_min_heap_bad, opt([{min_heap_size, big}])},
         {opt_min_vheap_alone, opt([{min_bin_vheap_size, 100000}])},
+        {opt_min_vheap_beside, opt([{min_bin_vheap_size, 100000}, {priority, normal}])},
         {opt_min_vheap_with_gc, opt([{min_bin_vheap_size, 100000}, {fullsweep_after, 3}])},
         {opt_max_heap, opt([{max_heap_size, 100000}])},
         {opt_max_heap_map, opt([{max_heap_size, #{size => 100000, kill => false}}])},
@@ -257,6 +259,26 @@ run1() ->
     {Spawns, Opts, Requests, Aliases, msgs()}.
 "#;
 
+/// What the option row `name` of `run/0` says: `{result, {Spawns, [{Name, What}], ...}}`.
+fn row<'a>(result: &'a mut OwnedTerm, name: &str) -> &'a mut OwnedTerm {
+    let OwnedTerm::Tuple(result) = result else {
+        panic!("not a result");
+    };
+    let OwnedTerm::Tuple(parts) = &mut result[1] else {
+        panic!("no result");
+    };
+    let OwnedTerm::List { elems, .. } = &mut parts[1] else {
+        panic!("no option rows");
+    };
+    elems
+        .iter_mut()
+        .find_map(|row| match row {
+            OwnedTerm::Tuple(row) if row[0] == OwnedTerm::Atom(name.into()) => Some(&mut row[1]),
+            _ => None,
+        })
+        .expect(name)
+}
+
 #[test]
 fn spawn_and_alias_bifs_match_otp() {
     let reference = RefErl::start().expect("OTP 29.1.1");
@@ -266,7 +288,16 @@ fn spawn_and_alias_bifs_match_otp() {
     reference
         .load("spawn_alias_bif", &beam)
         .expect("load reference module");
-    let expected = reference.call("spawn_alias_bif", "run", &[]);
+    let mut expected = reference.call("spawn_alias_bif", "run", &[]);
+    // erl 29.1.1 ignores `min_bin_vheap_size` without another heap option (`SPO_USE_ARGS` lacks
+    // it). Arinsal takes it, with the result that erl has for it beside `{priority, normal}`.
+    let CallResult::Ok(rows) = &mut expected else {
+        panic!("erl fails: {expected:?}");
+    };
+    let beside = row(rows, "opt_min_vheap_beside").clone();
+    let alone = row(rows, "opt_min_vheap_alone");
+    assert_ne!(*alone, beside, "erl takes the option");
+    *alone = beside;
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     let actual = match vm.eval_scheduled("spawn_alias_bif", "run", &[], 2) {

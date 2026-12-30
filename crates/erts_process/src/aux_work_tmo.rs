@@ -3,6 +3,7 @@
 
 pub use crate::raw::timer_wheel::AuxWorkTimer;
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 /// `ERTS_SSI_AUX_WORK_SET_TMO` from erl_process.h.
@@ -12,7 +13,6 @@ pub const ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK: u32 = 1 << 13;
 
 /// `aux_work_tmo`: the shared timer that sets periodic aux work on threads that asked for it.
 // Port of erts/emulator/beam/erl_process.c (ErtsAuxWorkTmo), OTP-29.1.1.
-#[repr(align(128))]
 pub struct ErtsAuxWorkTmo {
     /// `aux_work_tmo->timer`, armed on scheduler 1's wheel.
     pub timer: AuxWorkTimer,
@@ -24,7 +24,9 @@ pub struct ErtsAuxWorkTmo {
     pub types: Box<[AtomicU32]>,
 }
 
-static AUX_WORK_TMO: InitOnceStatic<ErtsAuxWorkTmo> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static AUX_WORK_TMO: InitOnceStatic<ErtsAuxWorkTmo> = InitOnceStatic::new();
+}
 
 /// `aux_work_timeout_early_init`: the timeout storage, set up before the emulator allocators
 /// start. erl_process.c's `erts_early_init_scheduling` calls it first.

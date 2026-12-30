@@ -4,7 +4,7 @@
 use super::HashStorage;
 use crate::db::EtsError;
 use crate::db::dbterm::raw_lockless::HashWriter;
-use crate::db::raw::hash_table::{EXT_SEGSZ as EXT_SEGMENT, HashLocks, RESIZE_NORMAL};
+use crate::db::raw::hash_table::{EXT_SEGSZ as EXT_SEGMENT, RESIZE_NORMAL};
 use arinsal_term::Term;
 use arinsal_term::{ProcessHeapHandle, TermBuilder};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -94,7 +94,7 @@ impl HashStorage {
                 return;
             }
         }
-        std::mem::replace(&mut self.locks, HashLocks::none()).free(&counters);
+        self.locks.free(&counters);
     }
 
     // Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash), OTP-29.1.1.

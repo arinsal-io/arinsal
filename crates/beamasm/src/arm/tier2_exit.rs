@@ -69,8 +69,8 @@ pub fn tier2_linked_prologue(branch: usize, region_entry: usize) -> Option<Tier2
     branch_word(branch, region_entry)
 }
 
-/// A word the tier links or unlinks with one aligned store: the prologue's branch word, or a
-/// resume point's word.
+/// A word the tier stores to link or unlink a region: the prologue's branch word, or a resume point's
+/// word.
 pub type Tier2PatchWord = u32;
 
 /// Bytes from a function's `ErtsCodeInfo` to its prologue branch word: the `ErtsCodeInfo`,
@@ -82,8 +82,8 @@ pub const TIER2_PROLOGUE_WORD_OFFSET: usize = FUNC_INFO_BYTES + 4;
 /// The word an unlink stores over a region resume point at `resume`: `b <continuation>` into the
 /// baseline, the instruction the point stands for. `None` beyond the branch's reach; a region whose
 /// resume points cannot reach the baseline is never linked.
-// Anchor: erts/emulator/beam/jit/beam_asm.h:185-202 (erts_asm_bp_enable: one aligned word
-// store patches running code), OTP-29.1.1.
+// Anchor: erts/emulator/beam/jit/beam_asm.h:185-202 (erts_asm_bp_enable: a store over a branch
+// of loaded code), OTP-29.1.1.
 pub fn tier2_resume_patch(resume: usize, continuation: usize) -> Option<Tier2PatchWord> {
     branch_word(resume, continuation)
 }

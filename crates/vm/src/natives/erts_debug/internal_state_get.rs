@@ -3,9 +3,6 @@
 //!
 //! Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1), OTP-29.1.1.
 
-use super::relations::{
-    current_relations, internal_link_list_from, internal_monitor_list_from, remote_relations,
-};
 use super::stack_check::{
     erts_check_stack_recursion_downwards, erts_check_stack_recursion_upwards,
     erts_is_above_stack_limit,
@@ -151,42 +148,8 @@ fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Ter
             let pid = crate::Pid::from_term(value)?;
             Some(crate::process::erts_process_status(pid))
         }
-        // Port of erts/emulator/beam/erl_bif_info.c:4626-4664 ({link_list, Pid}), OTP-29.1.1.
-        "link_list" => {
-            let pid = crate::Pid::from_term(value)?;
-            if Some(pid) != p.process().self_pid() {
-                return match remote_relations(p, pid) {
-                    Some(relations) => Some(internal_link_list_from(p, &relations.links)),
-                    None => Some(Term::atom(atoms::UNDEFINED)),
-                };
-            }
-            match current_relations(p) {
-                Some(relations) => Some(internal_link_list_from(p, &relations.links)),
-                None => Some(p.erts_bif_exited()),
-            }
-        }
-        // Port of erts/emulator/beam/erl_bif_info.c:4692-4735 ({monitor_list, Pid}), OTP-29.1.1.
-        "monitor_list" => {
-            let pid = crate::Pid::from_term(value)?;
-            if Some(pid) != p.process().self_pid() {
-                return match remote_relations(p, pid) {
-                    Some(relations) => Some(internal_monitor_list_from(
-                        p,
-                        &relations.monitors,
-                        &relations.monitored_by,
-                    )),
-                    None => Some(Term::atom(atoms::UNDEFINED)),
-                };
-            }
-            match current_relations(p) {
-                Some(relations) => Some(internal_monitor_list_from(
-                    p,
-                    &relations.monitors,
-                    &relations.monitored_by,
-                )),
-                None => Some(p.erts_bif_exited()),
-            }
-        }
+        "link_list" => super::relations::link_list(p, value),
+        "monitor_list" => super::relations::monitor_list(p, value),
         // Port of erts/emulator/beam/erl_bif_info.c:4751-4761 ({channel_number, Node}), OTP-29.1.1.
         "channel_number" => {
             let channel = value

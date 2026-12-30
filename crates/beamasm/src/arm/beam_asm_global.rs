@@ -102,6 +102,7 @@ global_labels! {
     DoSchedule = "do_schedule",
     DispatchReturn = "dispatch_return",
     ITestYieldShared = "i_test_yield_shared",
+    ITestYieldNifableShared = "i_test_yield_nifable_shared",
     ContextSwitchSimplified = "context_switch_simplified",
     Raise = "raise_shared",
     RaiseException = "raise_exception",
@@ -147,7 +148,6 @@ global_labels! {
     UnloadedFun = "unloaded_fun",
     HandleCallFunError = "handle_call_fun_error",
     SaveCallsFun = "dispatch_save_calls_fun",
-    CallNifEarly = "call_nif_early",
     CallNifShared = "call_nif_shared",
     DispatchNif = "dispatch_nif",
     CallNifYieldHelper = "call_nif_yield_helper",
@@ -282,6 +282,7 @@ impl BeamGlobalAssembler {
         ga.emit_bs_get_utf8_short_shared();
         ga.emit_dispatch_return();
         ga.emit_i_test_yield_shared();
+        ga.emit_i_test_yield_nifable_shared();
         ga.emit_raise_fragments();
         ga.emit_check_float_error();
         ga.emit_fconv_shared();
@@ -829,11 +830,25 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3086-3095 (emit_i_test_yield_shared),
     // OTP-29.1.1.
     fn emit_i_test_yield_shared(&mut self) {
+        self.emit_yield_at_entry(GlobalLabels::ITestYieldShared, test_yield_return_offset());
+    }
+
+    /// Beyond erts: `i_test_yield_shared` of a function whose body starts at
+    /// `NIFABLE_BODY_OFFSET`.
+    fn emit_i_test_yield_nifable_shared(&mut self) {
+        self.emit_yield_at_entry(
+            GlobalLabels::ITestYieldNifableShared,
+            crate::common::beam_asm_h::NIFABLE_BODY_OFFSET,
+        );
+    }
+
+    /// Switches out a process that resumes `return_offset` bytes after the function entry x2.
+    fn emit_yield_at_entry(&mut self, fragment: GlobalLabels, return_offset: usize) {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
-        self.bind(GlobalLabels::ITestYieldShared);
+        self.bind(fragment);
         self.code.emit(|e| {
             e.sub_imm(ARG2, ARG3, CODE_MFA_BYTES, false)?;
-            e.add_imm(ARG3, ARG3, test_yield_return_offset() as u16, false)?;
+            e.add_imm(ARG3, ARG3, return_offset as u16, false)?;
             e.str_uoff(ARG2, C_P, PROCESS_CURRENT)?;
             e.ldr_uoff(Gpr::w(9), ARG2, CODE_MFA_ARITY)?;
             e.strb_uoff(TMP2, C_P, PROCESS_ARITY)

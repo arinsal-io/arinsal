@@ -7,8 +7,9 @@ mod ptab_list;
 pub(crate) use ets::erts_sched_ets_tables;
 pub(crate) use ptab_list::{PtabListArray, proc_tab_with_slot_range_inner};
 
-use super::{ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};
+use super::{ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend, SchedulerTypeCounts};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
@@ -23,13 +24,15 @@ struct DirtyGc {
 // SAFETY: every access to `info` holds `mtx`.
 unsafe impl Sync for DirtyGc {}
 
-static DIRTY_GC: DirtyGc = DirtyGc {
-    mtx: ErtsMtx::new(),
-    info: UnsafeCell::new(ErtsGcInfo {
-        reclaimed: 0,
-        garbage_cols: 0,
-    }),
-};
+erts_cache_aligned! {
+    static DIRTY_GC: DirtyGc = DirtyGc {
+        mtx: ErtsMtx::new(),
+        info: UnsafeCell::new(ErtsGcInfo {
+            reclaimed: 0,
+            garbage_cols: 0,
+        }),
+    };
+}
 
 /// Runs `f` on `dirty_gc.info` under `dirty_gc.mtx`.
 // Port of erts/emulator/beam/erl_gc.c:922-927 (garbage_collect) and 3571-3576
@@ -73,6 +76,24 @@ impl SchdlrSspndMtx {
             state: self.state.get(),
         }
     }
+
+    /// `schdlr_sspnd.online`, `.curr_online` and `.active`, under the mutex except while this
+    /// thread writes the crash dump: a scheduler it suspended may own the mutex.
+    // Port of erts/emulator/beam/erl_process.c (erts_schedulers_state: `lock =
+    // !ERTS_IS_CRASH_DUMPING`), OTP-29.1.1.
+    pub(super) fn nscheds(&'static self) -> [SchedulerTypeCounts; 3] {
+        let _held = (!crate::erl_crash_dump::erts_is_crash_dumping()).then(|| self.lock());
+        let state = self.state.get();
+        // SAFETY: the counts are plain numbers in a static. With the mutex nobody writes them;
+        // without it their owner stands suspended, and a half-made change is dumped as in erts.
+        unsafe {
+            [
+                (&raw const (*state).online).read_volatile(),
+                (&raw const (*state).current_online).read_volatile(),
+                (&raw const (*state).active).read_volatile(),
+            ]
+        }
+    }
 }
 
 impl Deref for SchdlrSspndLocked {
@@ -92,7 +113,9 @@ impl DerefMut for SchdlrSspndLocked {
 }
 
 // Port of erts/emulator/beam/erl_process.c:196 (schdlr_sspnd), OTP-29.1.1.
-static SCHDLR_SSPND: ErtsSchedSuspend = ErtsSchedSuspend::new();
+erts_cache_aligned! {
+    static SCHDLR_SSPND: ErtsSchedSuspend = ErtsSchedSuspend::new();
+}
 
 pub(super) fn schdlr_sspnd() -> &'static ErtsSchedSuspend {
     &SCHDLR_SSPND

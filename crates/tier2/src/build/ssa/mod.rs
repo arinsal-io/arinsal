@@ -1,5 +1,6 @@
 //! Phase 2 forward RPO SSA construction with minimal Graal-style [`ReexecPoint`] placement.
 
+mod claims;
 mod lower_bs;
 mod lower_data;
 mod lower_ops;
@@ -8,8 +9,8 @@ use super::cfg::{CfgInfo, add_x_range};
 use super::decode::{Decoded, DecodedOp, Src};
 use super::{BuildError, FuncHeader};
 use crate::facts::{
-    BlockFacts, FactStats, OperandHint, apply_op_operand_facts, cleanup_cfg, eval_op_result,
-    run_fixpoint_and_simplify, type_fact_from_arg_type,
+    BlockFacts, FactStats, apply_op_operand_facts, cleanup_cfg, eval_op_result,
+    run_fixpoint_and_simplify,
 };
 use crate::image::ModuleImage;
 use arinsal_opt_ir::{
@@ -127,7 +128,6 @@ pub(super) struct IrBuilder<'a> {
     const_map: HashMap<Const, ValueId>,
     pub reexec_frame_sizes: Vec<u16>,
     pub stats: FactStats,
-    pub hints: Vec<OperandHint>,
 }
 
 impl<'a> IrBuilder<'a> {
@@ -152,17 +152,12 @@ impl<'a> IrBuilder<'a> {
             const_map: HashMap::new(),
             reexec_frame_sizes: Vec::new(),
             stats: FactStats::default(),
-            hints: Vec::new(),
         }
     }
 
-    pub fn fresh_val(&mut self, kind: ValueKind, type_index: u32, ty: TypeFact) -> ValueId {
+    pub fn fresh_val(&mut self, kind: ValueKind, ty: TypeFact) -> ValueId {
         let id = ValueId(self.func.values.len() as u32);
-        self.func.values.push(ValueInfo {
-            kind,
-            type_index,
-            ty,
-        });
+        self.func.values.push(ValueInfo { kind, ty });
         id
     }
 
@@ -174,109 +169,17 @@ impl<'a> IrBuilder<'a> {
             Const::Literal(idx) => self.image.literal_type(idx),
             other => TypeFact::from_const(other),
         };
-        let v = self.fresh_val(ValueKind::Tagged, 0, ty);
+        let v = self.fresh_val(ValueKind::Tagged, ty);
         self.func.consts.push((v, c));
         self.const_map.insert(c, v);
         v
     }
 
-    fn apply_type_hint(
-        &mut self,
-        state: &mut RegState,
-        v: ValueId,
-        type_index: u32,
-        cur_b: BlockId,
-    ) {
-        if type_index == 0 {
-            return;
-        }
-        let tf = type_fact_from_arg_type(&self.image.type_entry(type_index));
-        if tf.is_any() {
-            return;
-        }
-        self.stats.type_chunk_facts += 1;
-        let blk = &self.func.blocks[cur_b.index()];
-        let inst_idx = blk.insts.len();
-        let in_infallible_prefix = blk.insts.iter().all(|inst| {
-            !matches!(inst.op, IrOp::Guard { .. })
-                && (inst.op.reexec_ref().is_none() || matches!(inst.op, IrOp::CheckYield { .. }))
-                && !inst.op.is_impure()
-        });
-        self.hints.push(OperandHint {
-            block: cur_b,
-            inst_idx,
-            value: v,
-            fact: tf,
-        });
-        // If `cur_b` is the entry block (before any guard/fallible/impure op), this Type-chunk
-        // fact dominates the entire function: refine `ValueInfo` directly.
-        if cur_b == BlockId(0) && in_infallible_prefix {
-            let info = &mut self.func.values[v.index()];
-            info.ty = info.ty.meet(tf);
-            if info.type_index == 0 {
-                info.type_index = type_index;
-            }
-        } else if in_infallible_prefix {
-            // Every entry to `cur_b` unconditionally reaches this instruction, so the fact
-            // holds at `cur_b` entry too.
-            let values = &self.func.values;
-            let base = values[v.index()].ty;
-            let narrowed = state.facts.get(v, |id| values[id.index()].ty).meet(tf);
-            if narrowed != base {
-                let bf = &mut self.func.blocks[cur_b.index()].facts;
-                match bf.binary_search_by_key(&v, |&(id, _)| id) {
-                    Ok(pos) => bf[pos].1 = bf[pos].1.meet(narrowed),
-                    Err(pos) => bf.insert(pos, (v, narrowed)),
-                }
-            }
-        }
-        let values = &self.func.values;
-        state.facts.narrow(v, tf, |id| values[id.index()].ty);
-    }
-
-    pub fn read_src(
-        &mut self,
-        state: &mut RegState,
-        src: Src,
-        cur_b: BlockId,
-    ) -> Result<ValueId, BuildError> {
+    pub fn read_src(&mut self, state: &RegState, src: Src) -> Result<ValueId, BuildError> {
         match src {
             Src::Const(c) => Ok(self.const_val(c)),
-            Src::Reg(reg, type_index) => self.read_typed_reg(state, reg, type_index, cur_b),
+            Src::Reg(reg, _) => state.defined_reg(reg),
         }
-    }
-
-    /// The addend of a fused multiply and add. The loader joins the two `gc_bif`s into one
-    /// `i_mul_add`, but the type erlc annotates the addend with holds at the addition: when the
-    /// addend is also a factor, the annotation says what the multiplication proved by not
-    /// raising. The fused operation has yet to prove it, so it is no fact before it.
-    // Anchors: lib/compiler/src/beam_ssa_type.erl (infer_success_type),
-    // erts/emulator/beam/jit/x86/ops.tab (i_mul_add), OTP-29.1.1.
-    pub fn read_addend(
-        &mut self,
-        state: &mut RegState,
-        src: Src,
-        factors: [ValueId; 2],
-        cur_b: BlockId,
-    ) -> Result<ValueId, BuildError> {
-        match src {
-            Src::Reg(reg, _) if factors.contains(&state.defined_reg(reg)?) => {
-                state.defined_reg(reg)
-            }
-            src => self.read_src(state, src, cur_b),
-        }
-    }
-
-    pub fn read_typed_reg(
-        &mut self,
-        state: &mut RegState,
-        reg: Reg,
-        type_index: u32,
-        cur_b: BlockId,
-    ) -> Result<ValueId, BuildError> {
-        let v = state.defined_reg(reg)?;
-        self.apply_type_hint(state, v, type_index, cur_b);
-        Ok(v)
     }
 
     pub fn new_block(&mut self, beam_label: Option<u32>, is_loop_header: bool) -> BlockId {
@@ -416,7 +319,7 @@ pub(super) fn build_ssa(
     decoded: &[Decoded],
     cfg: &CfgInfo,
     image: &ModuleImage,
-) -> Result<(FunctionIr, FactStats, Vec<OperandHint>), BuildError> {
+) -> Result<(FunctionIr, FactStats), BuildError> {
     let nb = cfg.cfg_blocks.len();
     let n = cfg.n_ops;
     let has_self_loop = cfg.has_self_loop;
@@ -425,7 +328,7 @@ pub(super) fn build_ssa(
     // Create entry parameters.
     let mut entry_state = RegState::new(0, ReexecId(0), BlockFacts::default());
     for r in 0..hdr.arity {
-        let v = b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+        let v = b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
         b.func.params.push((r, v));
         entry_state.set_reg(r, v);
     }
@@ -524,7 +427,7 @@ pub(super) fn build_ssa(
             let mut st = RegState::new(0, ReexecId(0), BlockFacts::default());
             let pre = preheader_id.expect("preheader");
             for r in 0..hdr.arity {
-                let phi_val = ctx.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let phi_val = ctx.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 let init_val = entry_state.get_reg(r).expect("param");
                 let phi_idx = ctx.b.func.blocks[ir_b.index()].phis.len();
                 ctx.b.func.blocks[ir_b.index()].phis.push(Phi {
@@ -565,7 +468,7 @@ pub(super) fn build_ssa(
             let preds = std::mem::take(&mut ctx.incoming[cfg_k]);
             let mut st = RegState::new(preds[0].1.frame_size, ReexecId(0), BlockFacts::default());
             for r in cfg.live[start].iter() {
-                let phi_val = ctx.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let phi_val = ctx.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 let mut inputs = SmallVec::with_capacity(preds.len() + 1);
                 for (pb, ps) in &preds {
                     inputs.push((*pb, ps.defined_reg(r)?));
@@ -630,7 +533,7 @@ pub(super) fn build_ssa(
                         if phi_ty.is_none() {
                             phi_ty = TypeFact::ANY;
                         }
-                        let phi_val = ctx.b.fresh_val(ValueKind::Tagged, 0, phi_ty);
+                        let phi_val = ctx.b.fresh_val(ValueKind::Tagged, phi_ty);
                         ctx.b.func.blocks[ir_b.index()].phis.push(Phi {
                             dst: phi_val,
                             reg: Some(r),
@@ -704,12 +607,8 @@ pub(super) fn build_ssa(
     // success step, a split exit), out of the reverse postorder every later pass relies on
     // (the fact fixpoint visits blocks in index order, `FunctionIr::dominators`).
     let mut func = ctx.b.func;
-    let mut hints = ctx.b.hints;
-    let new_of = func.renumber_rpo();
-    for hint in &mut hints {
-        hint.block = new_of[hint.block.index()];
-    }
-    Ok((func, ctx.b.stats, hints))
+    func.renumber_rpo();
+    Ok((func, ctx.b.stats))
 }
 
 // OTP 29.1.1 lib/compiler/src/beam_ssa_type.erl (opt_bs) operates on the SSA blocks.
@@ -718,18 +617,12 @@ pub(super) fn build_ssa(
 pub(super) fn finish_ssa(
     mut func: FunctionIr,
     mut stats: FactStats,
-    hints: &[OperandHint],
     image: &ModuleImage,
 ) -> (FunctionIr, FactStats) {
     let has_loops = func.blocks.iter().any(|blk| blk.is_loop_header);
     if has_loops {
         // Converge loop-header phis and propagate loop facts to a fixed point, then clean up.
-        run_fixpoint_and_simplify(
-            &mut func,
-            hints,
-            Some(&|idx| image.literal_type(idx)),
-            &mut stats,
-        );
+        run_fixpoint_and_simplify(&mut func, Some(&|idx| image.literal_type(idx)), &mut stats);
     } else {
         cleanup_cfg(&mut func);
         stats.guards_after = func

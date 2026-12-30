@@ -30,6 +30,7 @@ use crate::arm::bif::{
 };
 use crate::arm::module::BeamModuleAssembler;
 use crate::common::process;
+use crate::common::tier2::{tier2_known_small, tier2_shift_limit};
 use crate::common::types::type_id;
 use crate::exc::EXC_BADARITH;
 use arinsal_a64::buf::Label;
@@ -110,11 +111,11 @@ fn never_zero(fact: Tier2Fact) -> bool {
         || matches!((fact.min, fact.max), (_, Some(hi)) if hi < 0)
 }
 
-/// Whether `fact` proves a shift count in `0..=63`.
+/// Whether `fact` proves a shift count in `0..=limit`.
 #[inline]
-fn count_in_range(fact: Tier2Fact) -> bool {
+fn count_within(fact: Tier2Fact, limit: i64) -> bool {
     fact.always_small()
-        && matches!((fact.min, fact.max), (Some(lo), Some(hi)) if lo >= 0 && hi <= 63)
+        && matches!((fact.min, fact.max), (Some(lo), Some(hi)) if lo >= 0 && hi <= limit)
 }
 
 /// The `add`/`sub` immediate that adds `value`: `(imm12, lsl #12, subtract)`.
@@ -167,7 +168,7 @@ impl BeamModuleAssembler {
     /// `TMP1`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:62-112 (emit_are_both_small),
     // OTP-29.1.1.
-    fn tier2_small_test(
+    pub(super) fn tier2_small_test(
         &mut self,
         regs: &[(Gpr, Tier2Fact)],
         exit: Label,
@@ -535,27 +536,44 @@ impl BeamModuleAssembler {
                 });
             }
             Tier2IntOp::Bsr | Tier2IntOp::Bsl => {
-                let l = self.tier2_read_reg(lop, ARG2);
                 match rconst.filter(|&c| (0..=63).contains(&c)) {
                     Some(c) => {
+                        let l = self.tier2_read_reg(lop, ARG2);
                         tests = self.tier2_small_test(&[(l, lf)], tag_fail, stats);
                         stats.subchecks_omitted += 1;
                         self.tier2_shift(op, l, Some(c), result_small, exit, stats);
                     }
                     None => {
+                        // A known left operand is a constant, and bounds the count itself.
+                        let known = tier2_known_small(lf).filter(|_| op == Tier2IntOp::Bsl);
+                        let l = match known {
+                            Some(_) => ARG2,
+                            None => self.tier2_read_reg(lop, ARG2),
+                        };
                         let r = self.tier2_read_reg(rop, ARG3);
                         tests = self.tier2_small_test(&[(l, lf), (r, rf)], tag_fail, stats);
                         self.code
                             .emit(|e| e.asr_imm(TMP2, r, TAG_IMMED1_SIZE as u8));
-                        if count_in_range(rf) {
+                        let limit = known.map_or(63, tier2_shift_limit);
+                        if count_within(rf, limit) {
                             stats.subchecks_omitted += 1;
                         } else {
-                            // Negative counts reverse the shift, counts above 63 need the
+                            // Negative counts reverse the shift, larger counts need the
                             // baseline's bignum (or sign) result: both re-execute in baseline.
-                            self.code.emit(|e| e.cmp_imm(TMP2, 63, false));
+                            self.code.emit(|e| e.cmp_imm(TMP2, limit as u16, false));
                             self.code.b_cond(Cond::Hi, exit);
                         }
-                        self.tier2_shift(op, l, None, result_small, exit, stats);
+                        match known {
+                            Some(k) => {
+                                stats.subchecks_omitted += 1;
+                                self.code.emit(|e| {
+                                    e.mov_const(TMP1, (k << TAG_IMMED1_SIZE) as u64)?;
+                                    e.lsl_reg(ARG1, TMP1, TMP2)?;
+                                    e.orr_imm(ARG1, ARG1, TAG_IMMED1_SMALL)
+                                });
+                            }
+                            None => self.tier2_shift(op, l, None, result_small, exit, stats),
+                        }
                     }
                 }
             }
@@ -746,10 +764,12 @@ impl BeamModuleAssembler {
             self.code.emit(|e| {
                 shl(e)?;
                 match count {
-                    Some(c) => e.asr_imm(ARG3, ARG1, c as u8)?,
-                    None => e.asr_reg(ARG3, ARG1, TMP2)?,
+                    Some(c) => e.cmp_reg(TMP1, ARG1, Shift::Asr, c as u8),
+                    None => {
+                        e.asr_reg(ARG3, ARG1, TMP2)?;
+                        e.cmp_reg(ARG3, TMP1, Shift::Lsl, 0)
+                    }
                 }
-                e.cmp_reg(ARG3, TMP1, Shift::Lsl, 0)
             });
             self.code.b_cond(Cond::Ne, exit);
         }
@@ -1229,12 +1249,51 @@ mod tests {
         let want = expect(|e| {
             e.and_imm(TMP1, Gpr::x(10), !TAG_IMMED1_MASK)?;
             e.lsl_imm(ARG1, TMP1, 3)?;
-            e.asr_imm(ARG3, ARG1, 3)?;
-            e.cmp_reg(ARG3, TMP1, Shift::Lsl, 0)?;
+            e.cmp_reg(TMP1, ARG1, Shift::Asr, 3)?;
             e.b_cond(Cond::Ne, 3)?;
             e.orr_imm(ARG1, ARG1, TAG_IMMED1_SMALL)?;
             e.mov_reg(Gpr::x(12), ARG1)
         });
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn shift_left_of_a_known_integer_only_compares_the_count() {
+        let shift = |max| {
+            words(|ba| {
+                let exit = ba.tier2_new_label();
+                let count = Tier2Fact {
+                    min: Some(0),
+                    max: Some(max),
+                    ..SMALL
+                };
+                ba.emit_tier2_int_arith(
+                    Tier2IntOp::Bsl,
+                    Tier2Loc::Reg(Gpr::x(12)),
+                    (Tier2Operand::Immed(tagged(1) as u64), Tier2Fact::small(1)),
+                    (reg(10), count),
+                    false,
+                    false,
+                    exit,
+                    &mut Tier2EmitStats::default(),
+                );
+                ba.tier2_bind(exit);
+            })
+        };
+        let want = |compare: bool| {
+            expect(|e| {
+                e.asr_imm(TMP2, Gpr::x(10), 4)?;
+                if compare {
+                    e.cmp_imm(TMP2, 58, false)?;
+                    e.b_cond(Cond::Hi, 5)?;
+                }
+                e.mov_const(TMP1, 16)?;
+                e.lsl_reg(ARG1, TMP1, TMP2)?;
+                e.orr_imm(ARG1, ARG1, TAG_IMMED1_SMALL)?;
+                e.mov_reg(Gpr::x(12), ARG1)
+            })
+        };
+        assert_eq!(shift(59), want(true));
+        assert_eq!(shift(58), want(false));
     }
 }

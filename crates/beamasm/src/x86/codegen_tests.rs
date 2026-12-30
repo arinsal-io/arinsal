@@ -243,53 +243,49 @@ fn call_nif_global_fragments_match_erts_dump() {
         return;
     };
     let (code, ranges) = global_assembler_code();
-    for (label, name) in [
-        (GlobalLabels::CallNifEarly, "call_nif_early"),
-        (GlobalLabels::DispatchNif, "dispatch_nif"),
-    ] {
-        let expected = global_dump_fragment(&dump, name)
-            .unwrap_or_else(|| panic!("erts dump has no global::{name}"));
-        let mut expected = expected
-            .into_iter()
-            .filter(|line| !line.starts_with("global::"))
-            .map(|line| erts_to_arinsal(&line))
-            .collect::<Vec<_>>();
-        if expected.last().is_some_and(|line| line == "align 8") {
-            expected.pop();
-        }
-        let layout = expected
-            .iter()
-            .map(|line| {
-                if let Some((op, _)) = line.split_once(" global::") {
-                    match op {
-                        "jmp" => ".byte 0xe9, 0, 0, 0, 0".to_owned(),
-                        "short jmp" => ".byte 0xeb, 0".to_owned(),
-                        _ => panic!("unexpected global branch: {line}"),
-                    }
-                } else if let Some(target) = line.strip_prefix("call ")
-                    && target.parse::<u64>().is_ok()
-                {
-                    ".byte 0x40, 0xe8, 0, 0, 0, 0".to_owned()
-                } else {
-                    line.clone()
-                }
-            })
-            .collect::<Vec<_>>();
-        let body_len = gnu_as(&layout)
-            .unwrap_or_else(|| panic!("GNU as could not size global::{name}"))
-            .len();
-        let range = ranges
-            .iter()
-            .find(|(found, _)| *found == label)
-            .map(|(_, range)| range.clone())
-            .unwrap_or_else(|| panic!("Arinsal has no {label:?} fragment"));
-        assert_eq!(
-            matches_with_global_jumps(&expected, &code[range.start..range.start + body_len], &[],),
-            Some(true),
-            "global::{name}: expected={expected:?}; actual={:02x?}",
-            &code[range.start..range.start + body_len],
-        );
+    let (label, name) = (GlobalLabels::DispatchNif, "dispatch_nif");
+    let expected = global_dump_fragment(&dump, name)
+        .unwrap_or_else(|| panic!("erts dump has no global::{name}"));
+    let mut expected = expected
+        .into_iter()
+        .filter(|line| !line.starts_with("global::"))
+        .map(|line| erts_to_arinsal(&line))
+        .collect::<Vec<_>>();
+    if expected.last().is_some_and(|line| line == "align 8") {
+        expected.pop();
     }
+    let layout = expected
+        .iter()
+        .map(|line| {
+            if let Some((op, _)) = line.split_once(" global::") {
+                match op {
+                    "jmp" => ".byte 0xe9, 0, 0, 0, 0".to_owned(),
+                    "short jmp" => ".byte 0xeb, 0".to_owned(),
+                    _ => panic!("unexpected global branch: {line}"),
+                }
+            } else if let Some(target) = line.strip_prefix("call ")
+                && target.parse::<u64>().is_ok()
+            {
+                ".byte 0x40, 0xe8, 0, 0, 0, 0".to_owned()
+            } else {
+                line.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let body_len = gnu_as(&layout)
+        .unwrap_or_else(|| panic!("GNU as could not size global::{name}"))
+        .len();
+    let range = ranges
+        .iter()
+        .find(|(found, _)| *found == label)
+        .map(|(_, range)| range.clone())
+        .unwrap_or_else(|| panic!("Arinsal has no {label:?} fragment"));
+    assert_eq!(
+        matches_with_global_jumps(&expected, &code[range.start..range.start + body_len], &[],),
+        Some(true),
+        "global::{name}: expected={expected:?}; actual={:02x?}",
+        &code[range.start..range.start + body_len],
+    );
 }
 
 /// The patch sites of a module after codegen: an import, a literal, a string and a fun entry

@@ -888,7 +888,7 @@ pub(crate) fn erts_run_queues_len(include_active: bool, include_dirty_io: bool) 
     {
         let len = dirty_run_queue(kind).total_len().max(0) as u64;
         let active = if include_active {
-            DIRTY_COUNT[kind.index()].active.load(Ordering::Relaxed) as u64
+            DIRTY_COUNT[kind.index()].load(Ordering::Relaxed) as u64
         } else {
             0
         };

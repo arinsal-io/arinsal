@@ -347,24 +347,6 @@ impl BeamGlobalAssembler {
         a.jmp(target);
     }
 
-    /// Calls the NIF or BIF addressed by a native-function trampoline.
-    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:929-976 (emit_call_nif_early), OTP-29.1.1.
-    pub(crate) fn emit_call_nif_early(&mut self) {
-        let call_nif = self.label(GlobalLabels::CallNifShared);
-        let a = &mut self.asm;
-        let info_size = core::mem::size_of::<crate::common::beam_asm_h::ErtsCodeInfo>() as i64;
-        a.emit(|e| e.mov_rm(ARG2, qword_ptr(enc::RSP, 0)));
-        a.emit(|e| e.sub_ri(ARG2, 8 + info_size));
-        a.emit_enter_runtime(Update::NONE);
-        a.emit(|e| e.mov_rr(ARG1, C_P));
-        a.runtime_call(addr(super::rt::erts_call_nif_early as *const ()));
-        a.emit_leave_runtime(Update::NONE);
-        a.emit(|e| e.add_ri(enc::RSP, 8));
-        a.emit_enter_frame();
-        a.emit(|e| e.mov_rr(ARG3, RET));
-        a.jmp(call_nif);
-    }
-
     /// Calls the NIF described by the native-function trampoline at `ARG3`.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:978-1013
     // (emit_call_nif_shared), OTP-29.1.1.

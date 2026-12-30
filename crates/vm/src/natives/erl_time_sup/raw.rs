@@ -8,6 +8,7 @@ use crate::erl_time_sup::{ErtsMonotonicTime, lock_get_time_mtx};
 use crate::proc_create::{ProcessMonitor, TargetMonitorList};
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_term::Term;
+use arinsal_thr_progress::erts_cache_aligned;
 use libc::{time_t, tm};
 use std::cell::UnsafeCell;
 use std::pin::Pin;
@@ -24,11 +25,13 @@ struct TimeOffsetMonitorsCell(UnsafeCell<TimeOffsetMonitors>);
 // SAFETY: every access to `TIME_OFFSET_MONITORS` holds `erts_get_time_mtx` (`lock_get_time_mtx`).
 unsafe impl Sync for TimeOffsetMonitorsCell {}
 
-static TIME_OFFSET_MONITORS: TimeOffsetMonitorsCell =
-    TimeOffsetMonitorsCell(UnsafeCell::new(TimeOffsetMonitors {
-        list: TargetMonitorList::new(),
-        count: 0,
-    }));
+erts_cache_aligned! {
+    static TIME_OFFSET_MONITORS: TimeOffsetMonitorsCell =
+        TimeOffsetMonitorsCell(UnsafeCell::new(TimeOffsetMonitors {
+            list: TargetMonitorList::new(),
+            count: 0,
+        }));
+}
 
 /// `ErtsTimeOffsetMonitorInfo` from `erl_time_sup.c:1993-1997`.
 pub(super) struct TimeOffsetMonitorInfo {
@@ -156,7 +159,6 @@ pub(super) fn resolve_callback_esdp<'a>(vesdp: *mut ()) -> Option<&'a ErtsSchedu
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (runtime_prev, init_time), OTP-29.1.1.
-#[repr(C, align(64))]
 struct RuntimePrev {
     mtx: ErtsMtx,
     times: UnsafeCell<(i64, i64)>,
@@ -165,10 +167,12 @@ struct RuntimePrev {
 // SAFETY: all access to the samples holds the embedded mutex.
 unsafe impl Sync for RuntimePrev {}
 
-static RUNTIME_PREV: RuntimePrev = RuntimePrev {
-    mtx: ErtsMtx::new(),
-    times: UnsafeCell::new((0, 0)),
-};
+erts_cache_aligned! {
+    static RUNTIME_PREV: RuntimePrev = RuntimePrev {
+        mtx: ErtsMtx::new(),
+        times: UnsafeCell::new((0, 0)),
+    };
+}
 
 // Port of erts/emulator/beam/erl_time_sup.c (erts_runtime_elapsed_both), OTP-29.1.1.
 pub(super) fn replace_runtime_sample(sample: (i64, i64)) -> (i64, i64) {

@@ -22,7 +22,8 @@ use std::sync::atomic::Ordering;
 mod raw;
 use raw::Path;
 pub(in crate::db) use raw::{
-    DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, get_term_list, getkey, store_term, store_term_comp,
+    DbTreeStackGuard, TmpDbTerm, bucket_term_list, copy_ets_tuple, get_term_list, getkey,
+    store_term, store_term_comp,
 };
 pub(in crate::db) mod raw_lockless;
 use raw_lockless::{ChainLink, RowWord};
@@ -213,6 +214,11 @@ impl DbUpdateTerm {
 }
 
 const PSEUDO_DELETED_BIT: u64 = 1 << 63;
+
+/// What a debug build fills a freed row with. A word of it is the hash value of a live row and
+/// a list at no address, so a lookup that is still in the row follows it and stops there.
+#[cfg(debug_assertions)]
+const FREE_PATTERN: u8 = 0x59;
 
 const COMPRESSED_BIT: u64 = 1 << 63;
 
@@ -471,10 +477,19 @@ impl<P> Drop for DbTerm<P> {
     // Port of erts/emulator/beam/erl_db_util.c (db_free_term_no_tab), OTP-29.1.1.
     fn drop(&mut self) {
         let base = self.ptr;
+        #[cfg(debug_assertions)]
+        let bytes = self.db_size_bytes();
         self.data.clear_payload();
         // SAFETY: the block is live and owned; its fields are dropped once, then its memory is
-        // returned to `ets_alloc`.
-        unsafe { std::ptr::drop_in_place(base.as_ptr()) };
+        // returned to `ets_alloc`. A debug build first fills its `bytes`, so that a lookup
+        // without a lock that is still in the row stops there (ets_foreign_info tests).
+        // Port of erts/emulator/beam/erl_alloc.c (debug_free: `sys_memset(dptr, free_pattern,
+        // size)`), OTP-29.1.1.
+        unsafe {
+            std::ptr::drop_in_place(base.as_ptr());
+            #[cfg(debug_assertions)]
+            base.as_ptr().cast::<u8>().write_bytes(FREE_PATTERN, bytes);
+        }
         erts_free(ErtsAlcType::DB_TERM, base.cast());
     }
 }

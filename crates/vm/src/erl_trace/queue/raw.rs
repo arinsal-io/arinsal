@@ -4,6 +4,7 @@ use super::super::SysMsgQ;
 use crate::trace::{ErtsTraceSession, raw::reference};
 use arinsal_alloc::ethread::{ErtsCnd, ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::mem::{MaybeUninit, size_of};
 use std::pin::Pin;
@@ -38,19 +39,21 @@ pub(in crate::erl_trace) struct SysMessageQueue {
 // its detached entries cannot be reached by any producer before the dispatcher reclaims them.
 unsafe impl Sync for SysMessageQueue {}
 
-pub(in crate::erl_trace) static SYS_MESSAGE_QUEUE: SysMessageQueue = SysMessageQueue {
-    mtx: ErtsMtx::new(),
-    cnd: ErtsCnd::new(),
-    state: UnsafeCell::new(State {
-        first: ptr::null_mut(),
-        last: ptr::null_mut(),
-        local: ptr::null_mut(),
-        free: ptr::null_mut(),
-        wait: false,
-        active_sched: 0,
-    }),
-    pool: UnsafeCell::new([const { MaybeUninit::uninit() }; PRE_ALLOCATED]),
-};
+erts_cache_aligned! {
+    pub(in crate::erl_trace) static SYS_MESSAGE_QUEUE: SysMessageQueue = SysMessageQueue {
+        mtx: ErtsMtx::new(),
+        cnd: ErtsCnd::new(),
+        state: UnsafeCell::new(State {
+            first: ptr::null_mut(),
+            last: ptr::null_mut(),
+            local: ptr::null_mut(),
+            free: ptr::null_mut(),
+            wait: false,
+            active_sched: 0,
+        }),
+        pool: UnsafeCell::new([const { MaybeUninit::uninit() }; PRE_ALLOCATED]),
+    };
+}
 
 impl SysMessageQueue {
     // Port of erts/emulator/beam/erl_trace.c:2902 (init_sys_msg_dispatcher), OTP-29.1.1.

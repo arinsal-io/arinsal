@@ -22,7 +22,7 @@ mod error;
 mod ssa;
 
 // The region lowering sizes its heap bytes with the decoder's erts size.
-pub(crate) use decode::{arith_operand_args, extracted_bitstring_size};
+pub(crate) use decode::{arith_operand_args, extracted_bitstring_size, range_checked_args};
 pub use error::BuildError;
 
 use crate::facts::FactStats;
@@ -149,8 +149,8 @@ fn build_ops(
     index: &ModuleIndex,
     image: &ModuleImage,
 ) -> Result<(FunctionIr, FactStats), BuildError> {
-    let (func, stats, hints) = build_unoptimized(ops, index, image)?;
-    Ok(ssa::finish_ssa(func, stats, &hints, image))
+    let (func, stats) = build_unoptimized(ops, index, image)?;
+    Ok(ssa::finish_ssa(func, stats, image))
 }
 
 /// The SSA IR as the baseline code reads, before any pass runs over it.
@@ -158,7 +158,7 @@ fn build_unoptimized(
     ops: &[ImageOp],
     index: &ModuleIndex,
     image: &ModuleImage,
-) -> Result<(FunctionIr, FactStats, Vec<crate::facts::OperandHint>), BuildError> {
+) -> Result<(FunctionIr, FactStats), BuildError> {
     let mut hdr = parse_header(ops)?;
     hdr.recursive_tail_targets = index.recursive_tail_targets(image, hdr.entry_label);
     // `call_ext_only`/`call_ext_last` naming this function: a self tail call through its export.

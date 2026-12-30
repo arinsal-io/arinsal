@@ -6,11 +6,14 @@ use arinsal_alloc::ethread::{
     ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
 };
 use arinsal_term::Term;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-static DEBUGGER_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static DEBUGGER_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 // erl_debugger_whereis_0 and erts_internal_notify_breakpoint_hit_3 read this tagged word
 // outside the lock. A relaxed atomic preserves that access in Rust.
 static DEBUGGER_PID: AtomicU64 = AtomicU64::new(Term::NIL.word());

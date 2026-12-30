@@ -107,8 +107,8 @@ pub use term_builder::{decode_ets_binary, decode_ets_magic_ref};
 mod external;
 pub use external::{InlineExternalPid, external_dist_entry, pid_node_name};
 pub(crate) use external::{
-    compare_external_pid_keys, compare_monitor_ref_keys, external_pid_number,
-    external_ref_from_header, external_ref_identity, external_ref_number, external_thing_data,
+    compare_external_link_keys, compare_monitor_ref_keys, external_pid_number,
+    external_ref_identity, external_ref_number, external_ref_numbers, external_thing_data,
     external_thing_node, internal_ref_number, node_entry,
 };
 mod eq_hash;
@@ -132,12 +132,12 @@ pub use erl_bits::{
     writable_bytes_mut,
 };
 pub use erl_map::boxed_object_words;
+pub(crate) use erl_map::hxnode;
 pub use erl_map::{
     HashMapIterator, HashMapNode, HxNodeArray, hashmap_from_array, hashmap_subtree_size,
 };
 pub(crate) use erl_map::{boxed_term_range, produce_heap};
 pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
-pub(crate) use erl_map::{hxnode, node_cmp_hash, node_cmp_key, swap_nodes};
 pub(crate) use off_heap::{OffHeapHeader, OffHeapSlot};
 
 // SAFETY: The pointers address the process's own blocks and immutable code. Scheduler ownership

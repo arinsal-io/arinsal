@@ -227,6 +227,7 @@ impl AllctrState {
                 crr.store(tail, tail_size | FREE | last);
                 crr.store(tail + WORD, crr.start());
                 self.link_free_in(crr, tail, tail_size);
+                self.schedule_free_pages(crr, tail_size);
                 self.check_abandon_carrier(crr);
                 return Ok(blk);
             }
@@ -262,6 +263,7 @@ impl AllctrState {
                         }
                         self.link_free_in(crr, tail, remainder);
                     }
+                    self.free_pages_taken(crr, next_size);
                     self.cpool_realloc_op();
                     self.stat_mbc_blk_free(crr, self.alloc_no(), false, old_block_size);
                     self.stat_mbc_blk_alloc(crr, used_size);
@@ -352,6 +354,8 @@ impl AllctrState {
         self.mbc_alloc_finalize(crr, candidate, new_size, new_header, block_size, false);
         self.cpool_free_op();
         self.stat_mbc_blk_free(crr, self.alloc_no(), false, old_block_size);
+        // What is left behind the moved block was part of it.
+        self.schedule_free_pages(crr, new_size - block_size);
         Ok(candidate)
     }
 

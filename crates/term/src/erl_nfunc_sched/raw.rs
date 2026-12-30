@@ -62,8 +62,7 @@ pub fn container_func(current: usize) -> usize {
     let mfa_offset = std::mem::offset_of!(ErtsNativeFunc, trampoline.info.mfa);
     let func_offset = std::mem::offset_of!(ErtsNativeFunc, func);
     // SAFETY: `current` is the MFA of a function whose body is `call_nif` code
-    // (load_nif_1st_finisher), of its `ErtsNifBeamStub`, or of a live wrapper; all hold the
-    // `func` word at this offset.
+    // (load_nif) or of a live wrapper; both hold the `func` word at this offset.
     unsafe { *((current - mfa_offset + func_offset) as *const usize) }
 }
 

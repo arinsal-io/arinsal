@@ -9,6 +9,7 @@ use arinsal_term::{
     ErtsCodePtr, ExportEntry, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder,
     TermError, atoms, exc,
 };
+use arinsal_thr_progress::erts_cache_aligned;
 use raw::UpdatePermission;
 use std::task::Poll;
 
@@ -18,11 +19,16 @@ static PUT_COMMON_EXPORT: crate::export::ExportStatic = crate::export::ExportSta
 
 // Port of erts/emulator/beam/erl_bif_persistent.c (update_table_permission_mtx, update_queue,
 // updater_process and thr_prog_op), OTP-29.1.1.
-static UPDATE_TABLE_PERMISSION: UpdatePermission = UpdatePermission::new(UpdatePermissionState {
-    updater: None,
-    queue: None,
-});
-static THR_PROG_OP: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+erts_cache_aligned! {
+    static UPDATE_TABLE_PERMISSION: UpdatePermission =
+        UpdatePermission::new(UpdatePermissionState {
+            updater: None,
+            queue: None,
+        });
+}
+erts_cache_aligned! {
+    static THR_PROG_OP: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+}
 
 /// `sizeof(TrapData)`, the magic binary payload of `alloc_trap_data`.
 const TRAP_DATA_SIZE: usize = 40;

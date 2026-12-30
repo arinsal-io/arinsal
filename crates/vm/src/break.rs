@@ -70,10 +70,10 @@ pub(crate) fn loaded(to: &mut impl Write) {
         if code_length(modp.curr()) == 0 && code_length(modp.old()) == 0 {
             continue;
         }
-        let name = crate::erl_printf::printf_t(arinsal_term::Term::atom(modp.module), -1);
+        let name = arinsal_term::Term::atom(modp.module);
         if !crash_dumping {
             // "Interactive dump; keep it brief."
-            erts_printf_buf(to, &name);
+            crate::erl_printf::erts_print_term(to, name, -1);
             erts_print!(to, " {}", code_size(modp.curr()));
             if code_length(modp.old()) != 0 {
                 erts_print!(to, " ({} old)", code_size(modp.old()));
@@ -82,7 +82,7 @@ pub(crate) fn loaded(to: &mut impl Write) {
         } else {
             // "To crash dump; make it parseable."
             erts_printf_buf(to, b"=mod:");
-            erts_printf_buf(to, &name);
+            crate::erl_printf::erts_print_term(to, name, -1);
             erts_printf_buf(to, b"\n");
             erts_println!(to, "Current size: {}", code_size(modp.curr()));
             if let Some(curr) = modp.curr().filter(|curr| curr.code_hdr() != 0) {
@@ -152,7 +152,7 @@ pub(crate) fn erts_print_base64(to: &mut impl Write, src: &[u8]) {
 
 /// `%T` with the default print budget of `erts_print`.
 fn print_t(to: &mut (impl Write + ?Sized), term: arinsal_term::Term) {
-    erts_printf_buf(to, &crate::erl_printf::printf_t(term, -1));
+    crate::erl_printf::erts_print_term(to, term, -1);
 }
 
 /// `port_info(to, to_arg)`: every port of the port table.
@@ -348,12 +348,16 @@ pub(crate) fn print_process_info(
         print_t(to, function);
         erts_println!(to, "/{arity}");
     };
-    let initial = process.initial_mfa();
-    erts_printf_buf(to, b"Spawned as: ");
-    print_mfa(to, initial.module, initial.function, initial.arity);
+    // An exiting process has the data of its exit in the word of the module (`p->u.terminate`),
+    // as `p->common.u` has no name any more. erts prints the word as a term.
+    if !exiting {
+        let initial = process.initial_mfa();
+        erts_printf_buf(to, b"Spawned as: ");
+        print_mfa(to, initial.module, initial.function, initial.arity);
+    }
 
     let current = process.heap.abi.current;
-    if !current.is_null() {
+    if !current.is_null() && !(exiting && process.current_is_initial()) {
         let current = crate::natives::raw::code_mfa(current);
         erts_printf_buf(
             to,

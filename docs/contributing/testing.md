@@ -49,6 +49,12 @@ Many tests run the same code on Arinsal and on the Erlang/OTP release Arinsal
 targets, and compare the results, so that release's `erl` (the `erlang`
 version in `.tool-versions`) must be on `PATH`.
 
+The argument-parser tests (`cargo nextest run -p arinsal_args`) start `erlexec`
+of the installed OTP directly, with `PROGNAME=erl`, so that the script name of a
+package wrapper cannot change the launch arguments. They take the OTP root from
+`ARINSAL_OTP_ROOT` (the directory `code:root_dir()` reports) or from `erl` on
+`PATH`.
+
 Tests that open sockets use only the loopback interface (`127.0.0.1`, `::1`).
 
 Tests start `erl`, `erlc` and the `arinsal` CLI from temporary directories,

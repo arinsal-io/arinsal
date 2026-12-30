@@ -85,7 +85,11 @@ pub fn beam_load_prepare_emit(
 ) -> Result<(), LoadCodeError> {
     let ba = beamasm_new_assembler(ga, stp, logger_file);
     crate::raw::set_ba(stp, ba);
-    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
+    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)?;
+    let may_load_nif = stp.may_load_nif();
+    let ba = crate::raw::beamasm_ba_mut(stp).expect("stp->ba set above");
+    ba.may_load_nif = may_load_nif;
+    Ok(())
 }
 
 /// `beamfile_read` and `beam_load_prepare_emit` of a module, then `load_code` and the

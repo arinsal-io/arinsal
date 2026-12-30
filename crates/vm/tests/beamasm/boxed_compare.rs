@@ -78,3 +78,23 @@ fn boxed_relational_guard_and_body_match_otp() {
         assert_eq!(CallResult::Ok(actual.term), expected, "input {value}");
     }
 }
+
+/// erl finds two equal integers beyond the small ones, external pids and ports unequal when the
+/// file says "a list or such a term" of one side.
+#[test]
+fn equal_boxed_words_are_equal_with_a_type_of_a_list_or_an_integer() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    let mut vm = crate::common::node();
+    let beam = reference
+        .compile_named(
+            "equal_boxed_words",
+            include_str!("../fixtures/equal_boxed_words.erl"),
+            &[],
+        )
+        .unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let wrong = vm
+        .eval_scheduled("equal_boxed_words", "run", &[], 1)
+        .unwrap();
+    assert_eq!(wrong.term, OwnedTerm::Nil);
+}

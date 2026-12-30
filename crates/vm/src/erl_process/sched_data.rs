@@ -105,6 +105,8 @@ pub struct ErtsSchedulerData {
     pub check_time_reds: Cell<u32>,
     /// Beyond erts: when the periodic part of `erts_schedule` is due.
     pub(crate) duties: super::sched_duties::SchedDuties,
+    /// Beyond erts: how the scheduler's waits in the pollset ended.
+    pub(super) poll_wakes: super::poll_spin::PollWakes,
     /// Beyond erts: the receive timers armed here since the clock was read for them.
     pub(crate) unread_deadlines: super::timer::UnreadDeadlines,
     /// `esdp->thr_id`, `esdp->unique` and `esdp->ref`.
@@ -491,6 +493,7 @@ pub(super) fn build_normal_scheduler_data(
         last_os_monotonic_time: Cell::new(i64::MIN),
         check_time_reds: Cell::new(0),
         duties: Default::default(),
+        poll_wakes: Default::default(),
         unread_deadlines: super::timer::UnreadDeadlines::new(),
         ssi,
         aux_work_data,
@@ -557,6 +560,7 @@ pub(super) fn build_dirty_scheduler_data(
         last_os_monotonic_time: Cell::new(i64::MIN),
         check_time_reds: Cell::new(0),
         duties: Default::default(),
+        poll_wakes: Default::default(),
         unread_deadlines: super::timer::UnreadDeadlines::new(),
         ssi,
         aux_work_data: ErtsAuxWorkData::new(thr_id as usize, ssi, 0),

@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/export.c and erl_code_staged.h, OTP-29.1.1. The export table of
 //! a code index links the per-index entries of shared `Export` blobs.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,7 +23,9 @@ type Mfa = (Atom, Atom, u32);
 
 pub(crate) struct Export;
 
-static TOTAL_ENTRIES_BYTES: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    static TOTAL_ENTRIES_BYTES: AtomicUsize = AtomicUsize::new(0);
+}
 
 impl StagedObject for Export {
     type Object = ExportEntry;

@@ -443,7 +443,7 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             dst,
         } => {
             fall.remove(*dst);
-            uses.add(src.0);
+            uses.add(*src);
             add_x_range(&mut uses, *live);
         }
         DecodedOp::BsEnsureAtLeast { ctx, .. }
@@ -452,7 +452,7 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
         | DecodedOp::BsMatchString { ctx, .. }
         | DecodedOp::BsSkipUtf8 { ctx, .. }
         | DecodedOp::BsSkipUtf16 { ctx, .. } => {
-            uses.add(ctx.0);
+            uses.add(*ctx);
         }
         DecodedOp::BsGetInteger {
             ctx,
@@ -471,7 +471,7 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             ..
         } => {
             fall.remove(*dst);
-            uses.add(ctx.0);
+            uses.add(*ctx);
             // The heap test of a `bs_match` is an operation of its own.
             if !in_bs_match {
                 add_x_range(&mut uses, *live);
@@ -488,7 +488,7 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             ..
         } => {
             fall.remove(*dst);
-            uses.add(ctx.0);
+            uses.add(*ctx);
             add_x_range(&mut uses, *live);
             if let DecodedBsSize::Dynamic { size: sz, .. } = size {
                 add_src(&mut uses, *sz);
@@ -497,28 +497,28 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
         DecodedOp::BsGetBinaryAll { ctx, live, dst, .. }
         | DecodedOp::BsGetTail { ctx, live, dst } => {
             fall.remove(*dst);
-            uses.add(ctx.0);
+            uses.add(*ctx);
             add_x_range(&mut uses, *live);
         }
         DecodedOp::BsGetPosition { ctx, dst }
         | DecodedOp::BsGetUtf8 { ctx, dst, .. }
         | DecodedOp::BsGetUtf16 { ctx, dst, .. } => {
             fall.remove(*dst);
-            uses.add(ctx.0);
+            uses.add(*ctx);
         }
         DecodedOp::BsSkip { ctx, size, .. } => {
-            uses.add(ctx.0);
+            uses.add(*ctx);
             if let DecodedBsSize::Dynamic { size: sz, .. } = size {
                 add_src(&mut uses, *sz);
             }
         }
         DecodedOp::BsSetPosition { ctx, pos } => {
-            uses.add(ctx.0);
-            uses.add(pos.0);
+            uses.add(*ctx);
+            uses.add(*pos);
         }
         DecodedOp::BsValidateUnicodeRetract { val, ctx, .. } => {
             add_src(&mut uses, *val);
-            uses.add(ctx.0);
+            uses.add(*ctx);
         }
         DecodedOp::BsCreateBin {
             live,
@@ -570,7 +570,7 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             fall.clear_x();
             add_x_range(&mut uses, *arity);
             match fun_reg {
-                Some((r, _)) => uses.add(*r),
+                Some(r) => uses.add(*r),
                 None => uses.add(*arity),
             }
             if let Some(slot) = linear_slot {
@@ -581,7 +581,7 @@ fn dec_live_in(op: &DecodedOp, mut fall: Regs, branch: Regs) -> Regs {
             fall = Regs::EMPTY;
             add_x_range(&mut uses, *arity);
             match fun_reg {
-                Some((r, _)) => uses.add(*r),
+                Some(r) => uses.add(*r),
                 None => uses.add(*arity),
             }
         }

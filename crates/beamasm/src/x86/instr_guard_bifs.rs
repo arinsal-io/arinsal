@@ -581,15 +581,15 @@ impl BeamModuleAssembler {
         self.mov_arg_to_reg(ARG1, map);
         self.mov_arg_to_reg(ARG2, key.into());
         if let Some((not_map, _)) = not_map {
-            self.emit_is_boxed_source(not_map, map, ARG1, Distance::Long);
-            if self.masked_types(map, type_id::MAYBE_BOXED) != type_id::MAP {
-                let boxed = self.asm.emit_ptr_val(RET, ARG1);
-                self.asm
-                    .emit(|e| e.mov_rm(RET, emit_boxed_val(boxed, 0, 8)));
-                self.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK));
-                self.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_MAP));
-                self.asm.jcc(CondCode::NE, not_map);
-            }
+            // The BIF that erts calls here reads no claim, and a claim can be wrong: both tests
+            // stand whatever the other types are.
+            self.asm.emit_is_boxed(not_map, ARG1, Distance::Long);
+            let boxed = self.asm.emit_ptr_val(RET, ARG1);
+            self.asm
+                .emit(|e| e.mov_rm(RET, emit_boxed_val(boxed, 0, 8)));
+            self.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK));
+            self.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_MAP));
+            self.asm.jcc(CondCode::NE, not_map);
         }
         let absent = if self.maybe_one_of(key.into(), type_id::MAYBE_IMMEDIATE)
             && BeamAssembler::has_cpu_feature(CpuFeature::Bmi2)

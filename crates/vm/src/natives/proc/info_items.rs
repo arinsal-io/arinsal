@@ -9,7 +9,7 @@ use super::info_args::ERTS_PI_FLAG_REQUEST_FOR_OTHER;
 use crate::beam_ranges::{erts_lookup_function_info, erts_set_current_function};
 use crate::natives::erl_process_dict;
 use crate::{Pid, Process};
-use arinsal_term::{HeapAlloc, HeapFactory, Term, TermError};
+use arinsal_term::{HeapAlloc, HeapFactory, HeapFactoryBuilder, Term, TermBuilder, TermError};
 
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c:1689 (ERTS_PI_IX_MESSAGES), OTP-29.1.1.
@@ -67,79 +67,126 @@ pub(super) fn process_info_item_dictionary(
     result
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ProcessInfoLinkInfo {
-    entity: Term,
-    named: i32,
-    kind: u32,
-    node: Term,
-    pid: Term,
+/// `NC_HEAP_SIZE(term)`, 0 for an immediate.
+fn nc_heap_size(term: Term) -> usize {
+    if term.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(term)
+    }
 }
 
+/// `STORE_NC(&hp, hfact->off_heap, term)`; an immediate is its own copy.
+fn store_nc(block: &mut TermBuilder<'_, HeapFactoryBuilder<'_>>, term: Term) -> Term {
+    match nc_heap_size(term) {
+        0 => term,
+        words => block.copy_struct(term, words),
+    }
+}
+
+/// `MI_INC`: the records `EXTEND_MONITOR_INFOS` adds at a time.
+const MI_INC: usize = 50;
+
 #[inline(never)]
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, ERTS_PI_IX_LINKS, and
+// collect_one_link), OTP-29.1.1.
 pub(super) fn process_info_item_links(
     factory: &mut HeapFactory,
     p: &mut crate::CP<'_>,
     reserve: &mut usize,
     info_reds: &mut i32,
 ) -> Term {
-    // Port of MonitorInfoCollection and collect_one_link in
-    // erts/emulator/beam/erl_bif_info.c:528-590, OTP-29.1.1. The link arm uses the same 32-byte
-    // records and grows its scratch array by MI_INC (50) only when the first eligible link arrives.
-    const MI_INC: usize = 50;
-    let mut links = Vec::<ProcessInfoLinkInfo>::new();
-    let mut heap_words = 0usize;
-    let mut external = Vec::new();
-    for node in p.process().links().iter() {
-        if node.unlinking() != 0 {
+    let mut links = Vec::<Term>::new();
+    for link in p.process().links().iter() {
+        if link.unlinking() != 0 {
             continue;
         }
-        if let Some(pid) = node.external_pid() {
-            // collect_one_link: `2 + NC_HEAP_SIZE(entity)` for the external pid.
-            external.push(pid);
-            heap_words += 2 + 4;
-            continue;
+        if links.len() == links.capacity() {
+            links.reserve_exact(MI_INC);
         }
-        let entity = Some(node.other());
-        if let Some(entity) = entity {
-            if links.len() == links.capacity() {
-                links.reserve_exact(MI_INC);
-            }
-            links.push(ProcessInfoLinkInfo {
-                entity,
-                named: 0,
-                kind: node.kind(),
-                node: Term::NIL,
-                pid: Term::NIL,
-            });
-            // collect_one_link adds `2 + NC_HEAP_SIZE(entity)`; pid and port terms are
-            // immediate in Arinsal, so NC_HEAP_SIZE is zero.
-            heap_words += 2;
-        }
+        links.push(link.other());
+        *reserve += 2 + nc_heap_size(link.other());
     }
-
     *info_reds = info_reds.saturating_add((links.len() / 4) as i32);
-    *reserve += heap_words;
-    *info_reds = info_reds.saturating_add((external.len() / 4) as i32);
     let mut result = Term::NIL;
     for link in links {
-        info_unreserve(reserve, 2);
-        result = info_produce(factory, p, *reserve, 2, |block| {
-            block.cons(link.entity, result)
-        });
-    }
-    for pid in external {
-        info_unreserve(reserve, 6);
-        result = info_produce(factory, p, *reserve, 6, |block| {
-            let entity = block.copy_struct(pid, 4);
-            block.cons(entity, result)
+        let words = 2 + nc_heap_size(link);
+        info_unreserve(reserve, words);
+        result = info_produce(factory, p, *reserve, words, |block| {
+            let item = store_nc(block, link);
+            block.cons(item, result)
         });
     }
     result
 }
 
+/// What `process_info(P, monitors)` shows of one origin.
+struct OriginInfo {
+    kind: Term,
+    /// `other.item`, or the name for a monitor made by name.
+    entity: Term,
+    /// The node of a monitor made by name.
+    node: Option<Term>,
+}
+
+impl OriginInfo {
+    /// `None` for a target, an origin of another type (alias, node, suspend) and the monitor of a
+    /// spawn that has not been answered.
+    // Port of erts/emulator/beam/erl_bif_info.c (collect_one_origin_monitor and the `m_type` of
+    // process_info_aux, ERTS_PI_IX_MONITORS), OTP-29.1.1.
+    fn of(mon: crate::proc_create::ProcessMonitorRef<'_>) -> Option<Self> {
+        use crate::monitor_link::node_type;
+        use arinsal_term::atoms;
+        let kind = mon.kind();
+        if mon.is_target()
+            || mon.spawn_pending()
+            || !matches!(
+                kind,
+                node_type::MONITOR_PROC
+                    | node_type::MONITOR_PORT
+                    | node_type::MONITOR_DIST_PROC
+                    | node_type::MONITOR_DIST_PORT
+                    | node_type::MONITOR_TIME_OFFSET
+            )
+        {
+            return None;
+        }
+        let other = mon.other();
+        Some(match mon.port_name() {
+            Some(name) => Self {
+                // A name that nothing had is shown as one of a process.
+                kind: Term::atom(if other.is_port() {
+                    atoms::PORT
+                } else {
+                    atoms::PROCESS
+                }),
+                entity: Term::atom(name),
+                node: Some(if kind == node_type::MONITOR_DIST_PROC {
+                    Term::atom(arinsal_term::Atom(mon.dist().nodename()))
+                } else {
+                    crate::atom_cache::put(crate::node_tables::this_node().0)
+                }),
+            },
+            None => Self {
+                kind: Term::atom(match kind {
+                    node_type::MONITOR_PORT => atoms::PORT,
+                    node_type::MONITOR_TIME_OFFSET => atoms::TIME_OFFSET,
+                    _ => atoms::PROCESS,
+                }),
+                entity: other,
+                node: None,
+            },
+        })
+    }
+
+    /// The cons, `{Kind, Object}` and the object.
+    fn words(&self) -> usize {
+        2 + 3 + self.node.map_or_else(|| nc_heap_size(self.entity), |_| 3)
+    }
+}
+
 #[inline(never)]
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, ERTS_PI_IX_MONITORS), OTP-29.1.1.
 pub(super) fn process_info_item_monitors(
     factory: &mut HeapFactory,
     p: &mut crate::CP<'_>,
@@ -147,93 +194,24 @@ pub(super) fn process_info_item_monitors(
     _pid: Pid,
     info_reds: &mut i32,
 ) -> Term {
-    enum Object {
-        Term(Term),
-        Remote(crate::dist::RemoteObject),
-        NameNode(Term, Term),
-    }
-    let mut process_objects = p
-        .monitors_mut()
+    let entries = p
+        .process()
+        .monitors()
         .iter()
-        .filter_map(|monitor| match monitor.origin_state() {
-            Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                Some(Object::Term(monitor.other()))
-            }
-            Some(crate::proc_create::OriginMonitor::Distributed) if !monitor.spawn_pending() => {
-                crate::dist::remote_object(monitor.info()).map(Object::Remote)
-            }
-            _ => None,
-        })
+        .filter_map(OriginInfo::of)
         .collect::<Vec<_>>();
-    process_objects.reverse();
-    let mut entries = process_objects
-        .into_iter()
-        .map(|object| (Term::atom(arinsal_term::atoms::PROCESS), object))
-        .collect::<Vec<_>>();
-    let mut port_objects = p
-        .monitors_mut()
-        .iter()
-        .filter_map(|monitor| match monitor.origin_state() {
-            Some(crate::proc_create::OriginMonitor::Port {
-                name: Some(name), ..
-            }) => Some(Object::NameNode(
-                Term::atom(name),
-                crate::atom_cache::put(crate::node_tables::this_node().0),
-            )),
-            Some(crate::proc_create::OriginMonitor::Port {
-                port_id: Some(id), ..
-            }) => Some(Object::Term(id)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    port_objects.reverse();
-    entries.extend(
-        port_objects
-            .into_iter()
-            .map(|object| (Term::atom(arinsal_term::atoms::PORT), object)),
-    );
-    // Port of erts/emulator/beam/erl_bif_info.c:608,1836 (ERTS_MON_TYPE_TIME_OFFSET), OTP-29.1.1.
-    let mut time_offset_objects = p
-        .monitors_mut()
-        .iter()
-        .filter_map(|monitor| match monitor.origin_state() {
-            Some(crate::proc_create::OriginMonitor::TimeOffset) => {
-                Some(Object::Term(monitor.other()))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    time_offset_objects.reverse();
-    entries.extend(
-        time_offset_objects
-            .into_iter()
-            .map(|object| (Term::atom(arinsal_term::atoms::TIME_OFFSET), object)),
-    );
     *info_reds = info_reds.saturating_add((entries.len() / 4) as i32);
-
-    let words_of = |object: &Object| {
-        let object_words = match object {
-            Object::Term(_) => 0,
-            Object::Remote(remote) => remote.heap_words(),
-            Object::NameNode(..) => 3,
-        };
-        object_words + 5
-    };
-    // `reserve_size += mic.sz` (collect_one_origin_monitor sums each entry's words).
-    for (_, object) in &entries {
-        *reserve += words_of(object);
-    }
+    *reserve += entries.iter().map(OriginInfo::words).sum::<usize>();
     let mut result = Term::NIL;
-    for (kind, object) in entries.into_iter().rev() {
-        let words = words_of(&object);
+    for entry in entries {
+        let words = entry.words();
         info_unreserve(reserve, words);
         result = info_produce(factory, p, *reserve, words, |block| {
-            let object = match &object {
-                Object::Term(term) => *term,
-                Object::Remote(remote) => remote.build(block.heap_alloc()),
-                Object::NameNode(name, node) => block.tuple2(*name, *node),
+            let object = match entry.node {
+                Some(node) => block.tuple2(entry.entity, node),
+                None => store_nc(block, entry.entity),
             };
-            let pair = block.tuple2(kind, object);
+            let pair = block.tuple2(entry.kind, object);
             block.cons(pair, result)
         });
     }

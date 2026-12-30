@@ -59,6 +59,20 @@ fn scene(name: &str) {
 }
 
 pub(super) fn compare_module(module: &str, source: &str, function: &str, calls: &[Vec<OwnedTerm>]) {
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|args| [args.clone(), args.clone()])
+        .collect();
+    compare_calls(module, source, function, &calls);
+}
+
+/// Each call is the arguments of the run on `erl` and those of the run on arinsal.
+pub(super) fn compare_calls(
+    module: &str,
+    source: &str,
+    function: &str,
+    calls: &[[Vec<OwnedTerm>; 2]],
+) {
     crate::common::Vm::request_eval_plus_s(SCHEDULERS);
     let erl = RefErl::start_with_erl_args(&["+S", "4"]).expect("OTP 29 reference runtime");
     let beam = erl.compile_named(module, source, &[]).unwrap();
@@ -69,8 +83,8 @@ pub(super) fn compare_module(module: &str, source: &str, function: &str, calls: 
         timeout_ms: Some(120_000 * timeout_scale()),
         ..CallOptions::default()
     };
-    for args in calls {
-        let expected = erl.call_opts(module, function, args, &limit).result;
+    for [erl_args, args] in calls {
+        let expected = erl.call_opts(module, function, erl_args, &limit).result;
         let mut heap = VecHeap::new();
         let terms: Vec<_> = args
             .iter()

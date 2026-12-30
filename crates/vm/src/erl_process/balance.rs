@@ -10,6 +10,7 @@
 
 mod raw;
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ptr::NonNull;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
@@ -24,19 +25,35 @@ use raw::{BalanceArray, sort_run_queue_compare};
 
 // Port of erts/emulator/beam/erl_process.c:304-350 (`balance_info`, `no_empty_run_queues`,
 // `no_waiting_scheds`, `erts_no_run_queues`, `erts_runq_supervision_*`), OTP-29.1.1.
-static BALANCE_INFO: BalanceInfo = BalanceInfo {
-    checking_balance: AtomicBool::new(false),
-    halftime: AtomicBool::new(true),
-    state: raw::BalanceUpdate::new(BalanceState::INIT),
-    n: AtomicU64::new(0),
-    no_runqs: AtomicU32::new(0),
-};
-static NO_EMPTY_RUN_QUEUES: AtomicI32 = AtomicI32::new(0);
-static NO_WAITING_SCHEDS: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    static BALANCE_INFO: BalanceInfo = BalanceInfo {
+        checking_balance: AtomicBool::new(false),
+        halftime: AtomicBool::new(true),
+        state: raw::BalanceUpdate::new(BalanceState::INIT),
+        n: AtomicU64::new(0),
+        no_runqs: AtomicU32::new(0),
+    };
+}
+/// `no_empty_run_queues` and `no_waiting_scheds`, neighbours in erl_process.c: a scheduler that
+/// goes to wait or wakes up writes both, so they share a line, and only with each other.
+struct WaitCounts {
+    no_empty_run_queues: AtomicI32,
+    no_waiting_scheds: AtomicUsize,
+}
+erts_cache_aligned! {
+    static WAIT_COUNTS: WaitCounts = WaitCounts {
+        no_empty_run_queues: AtomicI32::new(0),
+        no_waiting_scheds: AtomicUsize::new(0),
+    };
+}
 static ERTS_NO_RUN_QUEUES: AtomicUsize = AtomicUsize::new(0);
 static RUNQ_SUPERVISION_INTERVAL: AtomicU64 = AtomicU64::new(0);
-static RUNQ_SUPERVISOR_SLEEPING: AtomicBool = AtomicBool::new(false);
-static RUNQ_SUPERVISION_EVENT: EthrEvent = EthrEvent::new();
+erts_cache_aligned! {
+    static RUNQ_SUPERVISOR_SLEEPING: AtomicBool = AtomicBool::new(false);
+}
+erts_cache_aligned! {
+    static RUNQ_SUPERVISION_EVENT: EthrEvent = EthrEvent::new();
+}
 
 #[inline(always)]
 fn balance_info() -> &'static BalanceInfo {
@@ -46,17 +63,21 @@ fn balance_info() -> &'static BalanceInfo {
 /// Port of erts/emulator/beam/erl_process.c:342 (`no_waiting_scheds`), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn no_waiting_scheds() -> usize {
-    NO_WAITING_SCHEDS.load(Ordering::Relaxed)
+    WAIT_COUNTS.no_waiting_scheds.load(Ordering::Relaxed)
 }
 
 #[inline(always)]
 pub(crate) fn inc_waiting_scheds() {
-    NO_WAITING_SCHEDS.fetch_add(1, Ordering::Relaxed);
+    WAIT_COUNTS
+        .no_waiting_scheds
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline(always)]
 pub(crate) fn dec_waiting_scheds() {
-    NO_WAITING_SCHEDS.fetch_sub(1, Ordering::Relaxed);
+    WAIT_COUNTS
+        .no_waiting_scheds
+        .fetch_sub(1, Ordering::Relaxed);
 }
 
 // Port of erts/emulator/beam/erl_process.c:3778 (ERTS_NO_*_RUNQS_*), OTP-29.1.1.
@@ -78,8 +99,8 @@ pub(super) fn no_run_queues() -> usize {
 /// Initialize the run queue counters before initializing the entries.
 // Port of erts/emulator/beam/erl_process.c (erts_init_scheduling), OTP-29.1.1.
 pub(super) fn init_run_queue_counts(normal: usize, supervision: u64) {
-    NO_EMPTY_RUN_QUEUES.store(0, Ordering::Relaxed);
-    NO_WAITING_SCHEDS.store(0, Ordering::Relaxed);
+    WAIT_COUNTS.no_empty_run_queues.store(0, Ordering::Relaxed);
+    WAIT_COUNTS.no_waiting_scheds.store(0, Ordering::Relaxed);
     ERTS_NO_RUN_QUEUES.store(normal, Ordering::Relaxed);
     RUNQ_SUPERVISION_INTERVAL.store(supervision, Ordering::Relaxed);
 }
@@ -340,13 +361,17 @@ impl ErtsRunQueue {
         let old = self.flags.fetch_and(!FLG_NONEMPTY, Ordering::Release);
         if !runq_ix_is_dirty(self.ix) && old & FLG_NONEMPTY != 0 {
             debug_assert!({
-                let empty = NO_EMPTY_RUN_QUEUES.load(Ordering::Relaxed);
+                let empty = WAIT_COUNTS.no_empty_run_queues.load(Ordering::Relaxed);
                 0 <= empty && empty < 2 * ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed) as i32
             });
             if RUNQ_SUPERVISION_INTERVAL.load(Ordering::Relaxed) == 0 {
-                NO_EMPTY_RUN_QUEUES.fetch_add(1, Ordering::Release);
+                WAIT_COUNTS
+                    .no_empty_run_queues
+                    .fetch_add(1, Ordering::Release);
             } else {
-                NO_EMPTY_RUN_QUEUES.fetch_add(1, Ordering::SeqCst);
+                WAIT_COUNTS
+                    .no_empty_run_queues
+                    .fetch_add(1, Ordering::SeqCst);
                 if RUNQ_SUPERVISOR_SLEEPING.load(Ordering::Relaxed) {
                     RUNQ_SUPERVISION_EVENT.signal();
                 }
@@ -360,13 +385,18 @@ impl ErtsRunQueue {
         let old = self.flags.fetch_or(FLG_NONEMPTY, Ordering::Release);
         if !runq_ix_is_dirty(self.ix) && old & FLG_NONEMPTY == 0 {
             debug_assert!({
-                let empty = NO_EMPTY_RUN_QUEUES.load(Ordering::Relaxed);
+                let empty = WAIT_COUNTS.no_empty_run_queues.load(Ordering::Relaxed);
                 0 < empty && empty <= 2 * ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed) as i32
             });
             if RUNQ_SUPERVISION_INTERVAL.load(Ordering::Relaxed) == 0 {
-                NO_EMPTY_RUN_QUEUES.fetch_sub(1, Ordering::Release);
+                WAIT_COUNTS
+                    .no_empty_run_queues
+                    .fetch_sub(1, Ordering::Release);
             } else {
-                let no = NO_EMPTY_RUN_QUEUES.fetch_sub(1, Ordering::SeqCst) - 1;
+                let no = WAIT_COUNTS
+                    .no_empty_run_queues
+                    .fetch_sub(1, Ordering::SeqCst)
+                    - 1;
                 if no > 0 && RUNQ_SUPERVISOR_SLEEPING.load(Ordering::Relaxed) {
                     RUNQ_SUPERVISION_EVENT.signal();
                 }
@@ -701,7 +731,7 @@ pub(crate) fn utilization_balancing() -> bool {
 
 /// `erts_atomic32_read_acqb(&no_empty_run_queues)`.
 pub(crate) fn no_empty_run_queues() -> i32 {
-    NO_EMPTY_RUN_QUEUES.load(Ordering::Acquire)
+    WAIT_COUNTS.no_empty_run_queues.load(Ordering::Acquire)
 }
 
 /// `no_runqs_to_supervise`: the used run queues when some but not all are empty, else 0.

@@ -325,3 +325,53 @@ fn maps_iterator_reductions_and_edge_cases_match_otp() {
         .unwrap_or_else(|diff| panic!("map_next reductions/edge cases: {diff}"));
     assert!(matches!(expected, CallResult::Ok(_)));
 }
+
+/// A whole walk costs what it costs in OTP: for every way to walk, wherever in its time slice the
+/// process starts.
+#[test]
+fn whole_walks_charge_as_otp() {
+    let source = "-module(vm_map_walk_reds).\n\
+        -export([run/0]).\n\
+        ways() -> [fun(M) -> maps:fold(fun(_, _, A) -> A end, 0, M) end,\n\
+                   fun(M) -> maps:fold(fun(_, _, A) -> A end, 0, maps:iterator(M)) end,\n\
+                   fun(M) -> maps:foreach(fun(_, _) -> ok end, M) end,\n\
+                   fun(M) -> maps:to_list(maps:iterator(M)) end,\n\
+                   fun(M) -> next(maps:next(maps:iterator(M))) end,\n\
+                   fun(M) -> [K || K := _ <- M] end,\n\
+                   fun(M) -> [ok || _ := V <- M, V < 0] end,\n\
+                   fun(M) -> [ok || _ := V <- maps:iterator(M), V < 0] end,\n\
+                   fun(M) -> << <<1>> || _ := _ <- M >> end].\n\
+        next({_, _, I}) -> next(maps:next(I));\n\
+        next(none) -> ok.\n\
+        run() -> [begin\n\
+                      M = maps:from_list([{I, I} || I <- lists:seq(1, N)]),\n\
+                      {N, [[reds(Way, M, Left) || Left <- [3990, 3000, 1500, 600, 300, 130, 20]] || Way <- ways()]}\n\
+                  end || N <- [32, 33, 127, 128, 129, 130, 160, 161, 1000, 4000, 8191, 8192, 8193, 20000]].\n\
+        %% On a heap that is never collected, since a collection costs reductions.\n\
+        reds(Way, M, Left) ->\n\
+            S = self(),\n\
+            P = spawn_opt(fun() ->\n\
+                receive go -> ok end,\n\
+                erlang:yield(),\n\
+                erlang:bump_reductions(3990 - Left),\n\
+                {_, R0} = process_info(self(), reductions),\n\
+                Way(M),\n\
+                {_, R1} = process_info(self(), reductions),\n\
+                S ! {self(), R1 - R0}\n\
+            end, [link, {min_heap_size, 2000000}]),\n\
+            P ! go,\n\
+            receive {P, R} -> R end.\n";
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference
+        .compile_named("vm_map_walk_reds", source, &[])
+        .unwrap();
+    reference.load("vm_map_walk_reds", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let expected = reference.call("vm_map_walk_reds", "run", &[]);
+    assert!(matches!(expected, CallResult::Ok(_)), "OTP: {expected:?}");
+    let actual = vm
+        .eval_scheduled("vm_map_walk_reds", "run", &[], 1)
+        .unwrap();
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}

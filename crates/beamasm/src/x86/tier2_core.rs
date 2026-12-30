@@ -491,11 +491,9 @@ impl BeamModuleAssembler {
     ) {
         match test {
             Tier2Test::IsSmall => {
-                let (src, _) = args[0];
-                self.tier2_load_reg(TMP1, src);
-                self.asm.emit(|e| e.and_ri(TMP1.r8(), TAG_IMMED1_MASK));
-                self.asm.emit(|e| e.cmp_ri(TMP1.r8(), TAG_IMMED1_SMALL));
-                self.asm.jcc(CondCode::NE, fail);
+                let (src, fact) = args[0];
+                let r = self.tier2_read_reg(src, TMP1);
+                self.tier2_small_test(&[(r, fact)], fail, stats);
             }
             Tier2Test::IsNil => {
                 let (src, _) = args[0];
@@ -899,13 +897,26 @@ impl BeamModuleAssembler {
             }
             Tier2Test::IsIntInRange { min, max } => {
                 let (src, fact) = args[0];
-                self.tier2_load_reg(RET, src);
-                self.tier2_sub_reg_imm(RET, min, ARG1);
+                match (src, i32::try_from((min as i64).wrapping_neg())) {
+                    (Tier2Operand::Reg(r), Ok(less)) => {
+                        self.asm.emit(|e| e.lea(RET, Mem::base_disp(r, less, 8)));
+                    }
+                    _ => {
+                        self.tier2_load_reg(RET, src);
+                        self.tier2_sub_reg_imm(RET, min, ARG1);
+                    }
+                }
                 if fact.always_small() {
                     stats.subchecks_omitted += 1;
                 } else {
                     self.asm.emit(|e| e.test_ri(RETB, TAG_IMMED1_MASK));
                     self.asm.jcc(CondCode::NE, fail);
+                }
+                if (min, max) == TIER2_FROM_ZERO {
+                    // Of the smalls only the negative ones are left to find.
+                    self.asm.emit(|e| e.test_rr(RET, RET));
+                    self.asm.jcc(CondCode::S, fail);
+                    return;
                 }
                 self.tier2_cmp_reg_imm(RET, max.wrapping_sub(min), ARG1);
                 self.asm.jcc(CondCode::A, fail);

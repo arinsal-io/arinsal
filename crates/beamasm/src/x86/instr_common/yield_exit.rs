@@ -15,12 +15,15 @@ impl BeamModuleAssembler {
     /// `emit_i_test_yield()`: the reduction test of a function prologue, right after the
     /// breakpoint trampoline. `ARG3` is the return address `i_test_yield_shared` resumes at
     /// (`current_label + TEST_YIELD_RETURN_OFFSET`, the end of this instruction).
+    ///
+    /// Beyond erts: in a module that can load NIFs the test ends at `NIFABLE_BODY_OFFSET`. It
+    /// branches to the body instead of the yield, so it runs as many instructions.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3217-3252 (emit_i_test_yield),
     // OTP-29.1.1.
     pub fn emit_i_test_yield(&mut self) {
         use super::beam_asm::register::FCALLS;
         use super::beam_asm_global::test_yield_return_offset;
-        use crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE;
+        use crate::common::beam_asm_h::{BEAM_ASM_FUNC_PROLOGUE_SIZE, NIFABLE_BODY_OFFSET};
         let current = self
             .current_label()
             .expect("i_test_yield outside a function");
@@ -28,7 +31,11 @@ impl BeamModuleAssembler {
             self.current_label_offset(),
             Some(self.asm.a.offset() - BEAM_ASM_FUNC_PROLOGUE_SIZE)
         );
-        let return_offset = test_yield_return_offset();
+        let return_offset = if self.may_load_nif {
+            NIFABLE_BODY_OFFSET as u32
+        } else {
+            test_yield_return_offset()
+        };
         self.asm.emit_enter_frame();
         self.asm
             .a
@@ -38,10 +45,22 @@ impl BeamModuleAssembler {
                 .emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3));
         }
         self.asm.emit(|e| e.dec_r(FCALLS));
-        let fragment = self.ga_get(GlobalLabels::ITestYieldShared);
-        let target = self.resolve_fragment(fragment);
-        self.asm.a.jcc_near(CondCode::LE as u8, target);
-        self.asm.align_code(4);
+        if self.may_load_nif {
+            // The body starts behind the stub `load_nif` copies here (`NIFABLE_BODY_OFFSET`).
+            let body = self.asm.new_label();
+            self.asm.short_jcc(CondCode::G, body);
+            let fragment = self.ga_get(GlobalLabels::ITestYieldNifableShared);
+            let target = self.resolve_fragment(fragment);
+            self.asm.jmp(target);
+            let emitted = self.asm.a.offset() - self.current_label_offset().expect("entry");
+            self.asm.embed_zeros(NIFABLE_BODY_OFFSET - emitted);
+            self.asm.bind(body);
+        } else {
+            let fragment = self.ga_get(GlobalLabels::ITestYieldShared);
+            let target = self.resolve_fragment(fragment);
+            self.asm.a.jcc_near(CondCode::LE as u8, target);
+            self.asm.align_code(4);
+        }
         debug_assert_eq!(
             self.current_label_offset(),
             Some(self.asm.a.offset() - return_offset as usize)

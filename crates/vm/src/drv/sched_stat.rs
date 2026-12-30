@@ -3,6 +3,7 @@
 #[allow(unsafe_code)]
 mod raw;
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const PRIORITY_COUNT: usize = 5;
@@ -21,41 +22,43 @@ struct SchedStat {
     lock: raw::LockedValue<[PriorityStat; PRIORITY_COUNT]>,
 }
 
-static SCHED_STAT: SchedStat = SchedStat {
-    enabled: AtomicBool::new(false),
-    lock: raw::LockedValue::new([
-        PriorityStat {
-            total_executed: 0,
-            executed: 0,
-            total_migrated: 0,
-            migrated: 0,
-        },
-        PriorityStat {
-            total_executed: 0,
-            executed: 0,
-            total_migrated: 0,
-            migrated: 0,
-        },
-        PriorityStat {
-            total_executed: 0,
-            executed: 0,
-            total_migrated: 0,
-            migrated: 0,
-        },
-        PriorityStat {
-            total_executed: 0,
-            executed: 0,
-            total_migrated: 0,
-            migrated: 0,
-        },
-        PriorityStat {
-            total_executed: 0,
-            executed: 0,
-            total_migrated: 0,
-            migrated: 0,
-        },
-    ]),
-};
+erts_cache_aligned! {
+    static SCHED_STAT: SchedStat = SchedStat {
+        enabled: AtomicBool::new(false),
+        lock: raw::LockedValue::new([
+            PriorityStat {
+                total_executed: 0,
+                executed: 0,
+                total_migrated: 0,
+                migrated: 0,
+            },
+            PriorityStat {
+                total_executed: 0,
+                executed: 0,
+                total_migrated: 0,
+                migrated: 0,
+            },
+            PriorityStat {
+                total_executed: 0,
+                executed: 0,
+                total_migrated: 0,
+                migrated: 0,
+            },
+            PriorityStat {
+                total_executed: 0,
+                executed: 0,
+                total_migrated: 0,
+                migrated: 0,
+            },
+            PriorityStat {
+                total_executed: 0,
+                executed: 0,
+                total_migrated: 0,
+                migrated: 0,
+            },
+        ]),
+    };
+}
 
 /// Whether scheduler statistics are enabled.
 // Port of erts/emulator/beam/erl_process.c:10208 (schedule), OTP-29.1.1.

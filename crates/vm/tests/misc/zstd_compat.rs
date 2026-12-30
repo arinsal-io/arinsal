@@ -360,8 +360,8 @@ external() ->
     Owner = [attempt(F) || F <- Calls],
     io:format("~w~n", [Owner]).
 
-%% load_nif publishes the stubs in the background: until its two finishers ran, each behind a
-%% code barrier, a call enters through call_nif_early and costs one reduction less, in erl too.
+%% In erl load_nif goes on in the background: until its two finishers ran, each behind a code
+%% barrier, a call enters through call_nif_early and costs one reduction less.
 %% Enabling the internal state logs a warning, which would be part of the output.
 nif_published() ->
     ok = logger:set_primary_config(level, error),

@@ -7,6 +7,7 @@ use super::{
     normal_run_queue_counts, normal_run_queues, relock_current_main, run_queue, run_queue_lengths,
     thr_progress, unlock_current_main,
 };
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
@@ -349,8 +350,12 @@ impl ErtsSchedulerData {
 }
 
 // Port of erts/emulator/beam/erl_process.c (last_reductions, last_exact_reductions), OTP-29.1.1.
-static LAST_REDUCTIONS: AtomicU64 = AtomicU64::new(0);
-static LAST_EXACT_REDUCTIONS: AtomicU64 = AtomicU64::new(0);
+erts_cache_aligned! {
+    static LAST_REDUCTIONS: AtomicU64 = AtomicU64::new(0);
+}
+erts_cache_aligned! {
+    static LAST_EXACT_REDUCTIONS: AtomicU64 = AtomicU64::new(0);
+}
 
 /// Sum normal and dirty context switches under the ascending run queue locks.
 // Port of erts/emulator/beam/erl_process.c (erts_get_total_context_switches), OTP-29.1.1.

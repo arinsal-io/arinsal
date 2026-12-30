@@ -36,6 +36,7 @@ mod fun;
 mod gc;
 mod global_literals;
 mod hamt;
+mod hamt_sort;
 mod hamt_yield;
 mod hash;
 mod heap;

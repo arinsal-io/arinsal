@@ -9,14 +9,19 @@ use arinsal_alloc::ethread::{
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{Atom, Hash, HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 
 // register.c: process_reg and regtab_rwmtx have independent static addresses.
-static PROCESS_REG: InitOnceStatic<RegisterHash> = InitOnceStatic::new();
-static REGTAB_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static PROCESS_REG: InitOnceStatic<RegisterHash> = InitOnceStatic::new();
+}
+erts_cache_aligned! {
+    static REGTAB_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 
 struct RegisterHash(UnsafeCell<Hash<RegHashFunctions>>);
 

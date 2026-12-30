@@ -1,9 +1,21 @@
 //! Beyond erts: per-value type facts, branch narrowing, check elimination, and constant folding
 //! during IR construction and loop-phi fixpoint propagation.
 //!
-//! Every removed guard or folded branch is strictly exact: facts come only from dominating
-//! definitions, dominating tests/guards, and the module's verified BEAM `Type` chunk — never
-//! from runtime profiles or speculation.
+//! A guard is removed and a branch folded only on what is certain. Facts come from dominating
+//! definitions and dominating tests, never from runtime profiles or speculation, and never from
+//! the module's `Type` chunk, which OTP 29.1.1 writes wrong:
+//!
+//! * an integer range: `beam_bounds:bounds('bor', {-17,-15}, {16,16})` is `{'-inf',-15}`, but
+//!   `-17 bor 16` is -1; sums, products and negations of such a value inherit the error;
+//! * a type: behind `V =:= W` both have the meet of their types (`beam_types:meet/2`). When V is a
+//!   tuple or that integer and W a tuple or an integer above -15, the meet of the ranges is empty
+//!   and the file says "a tuple" of an integer. The ranges of the elements of tuples and lists do
+//!   the same: when V is `{-1}` or an atom, the file can say "an atom" of the tuple.
+//!
+//! The file does not say which entries are concerned. erts leaves out checks by them, and some
+//! results and answers of its code follow from them. There the region leaves for the baseline if
+//! an entry is wrong (`leaves_below_zero` in `build/ssa/lower_ops.rs`, `build/ssa/claims.rs`):
+//! every value of a region is the baseline's, and it goes no way that the baseline does not go.
 //!
 //! Loop headers: during initial SSA construction (`build_ssa`), loop phis start conservatively
 //! at [`TypeFact::ANY`] so no guard inside a loop is dropped before the back-edge is known.
@@ -17,10 +29,7 @@
 // `lib/compiler/src/beam_bounds.erl`; erts `erts/emulator/beam/jit/beam_jit_types.hpp` and
 // `beam_jit_common.hpp`, OTP-29.1.1.
 
-use arinsal_beamasm::common::types::ArgType;
-use arinsal_opt_ir::{
-    AtomInfo, BsCtxInfo, ConsTail, IntRange, TupleInfo, TypeFact, ValueId, type_bits,
-};
+use arinsal_opt_ir::{BsCtxInfo, TypeFact, ValueId};
 use smallvec::SmallVec;
 
 mod bif_types;
@@ -34,7 +43,6 @@ pub(crate) use bif_types::ubif2mfa;
 pub use eval::{eval_test, narrow_test};
 pub use fixpoint::optimize_ir;
 pub(crate) use fixpoint::{cleanup_cfg, run_fixpoint_and_simplify};
-pub(crate) use fold::OperandHint;
 pub use fold::{
     apply_op_operand_facts, eval_op_result, narrow_switch_default, switch_case_fact,
     try_fold_arith, try_fold_mul_add, try_fold_pure_bif, try_fold_switch, try_fold_unary_arith,
@@ -56,8 +64,6 @@ pub struct FactStats {
     pub switches_folded: usize,
     /// Arithmetic/bitwise/comparison/BIF instructions folded to constants.
     pub constants_folded: usize,
-    /// Non-trivial `Type` chunk operand facts applied from `ModuleImage::types`.
-    pub type_chunk_facts: usize,
     /// Number of loop-fixpoint iterations executed.
     pub loop_fixpoint_iters: usize,
 }
@@ -178,40 +184,4 @@ impl BlockFacts {
         facts.dedup_by_key(|&mut (v, _)| v);
         facts
     }
-}
-
-/// Converts a BEAM `Type` chunk entry (`ArgType`, ported from `BeamArgType`) to [`TypeFact`].
-// Anchor: `erts/emulator/beam/jit/beam_jit_types.hpp` (BeamArgType) and
-// `lib/compiler/src/beam_types.erl` (`encode_ext`), OTP-29.1.1.
-pub fn type_fact_from_arg_type(entry: &ArgType) -> TypeFact {
-    let mut bits = entry.union_bits & type_bits::ANY;
-    if bits == 0 {
-        return TypeFact::NONE;
-    }
-    let int_range = if bits & type_bits::INTEGER != 0 {
-        match IntRange::new(entry.min, entry.max) {
-            Some(r) => r,
-            None => {
-                bits &= !type_bits::INTEGER;
-                IntRange::ANY
-            }
-        }
-    } else {
-        IntRange::ANY
-    };
-    let bitstring_unit = if bits & type_bits::BITSTRING != 0 {
-        entry.unit.max(1)
-    } else {
-        1
-    };
-    TypeFact {
-        bits,
-        int_range,
-        atom: AtomInfo::Any,
-        tuple: TupleInfo::ANY,
-        cons_tail: ConsTail::Any,
-        bitstring_unit,
-        fun_arity: None,
-    }
-    .normalize()
 }

@@ -2,6 +2,8 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_asm_module.cpp, OTP-29.1.1.
 
+use super::raw::{erts_write_code, erts_write_code_data};
+use crate::code_ix::CodeChange;
 use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
 use arinsal_beamasm::module::ArgVal;
 use arinsal_term::{Term, global_atoms};
@@ -186,11 +188,6 @@ const BP_BRANCH_ENABLED: u32 = 0x1400_0001;
 const BP_BRANCH_DISABLED: u32 = 0x1400_0002;
 
 impl crate::module::ModuleInstance {
-    /// `*erts_writable_code_ptr(inst, address) = bytes`.
-    fn write_code(&self, address: usize, bytes: &[u8]) {
-        super::raw::erts_write_code(self, address, bytes);
-    }
-
     /// `erts_is_line_breakpoint_code(p)`: `None` for `IS_NOT_LINE_BP`, else whether the
     /// breakpoint is enabled.
     // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
@@ -201,7 +198,7 @@ impl crate::module::ModuleInstance {
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
     // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
-    pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
+    pub(crate) fn set_line_breakpoint(&self, change: &CodeChange, line: u32, enabled: bool) {
         let expected_target = bga().line_breakpoint();
         let mut index = 0;
         while let Some(address) =
@@ -218,7 +215,7 @@ impl crate::module::ModuleInstance {
                 };
                 // erts_install_line_breakpoint / erts_uninstall_line_breakpoint.
                 self.erts_unseal_module();
-                self.write_code(address, &instruction.to_le_bytes());
+                erts_write_code(change, self, address, &instruction.to_le_bytes());
                 self.erts_seal_module();
             }
         }
@@ -237,7 +234,7 @@ impl crate::module::ModuleInstance {
     // OTP-29.1.1.
     pub(crate) fn write_gen_bp(&self, ci: usize, value: usize) {
         let at = ci + std::mem::offset_of!(arinsal_term::ErtsCodeInfo, gen_bp);
-        self.write_code(at, &value.to_ne_bytes());
+        erts_write_code_data(self, at, value.to_ne_bytes());
     }
 
     /// `code_hdr->functions[index]`: the `ErtsCodeInfo` of the function with number `index`.
@@ -258,26 +255,30 @@ impl crate::module::ModuleInstance {
     /// shared breakpoint fragment.
     // Port of erts/emulator/beam/jit/beam_asm.h:227-242 (erts_asm_bp_set_flag) and 186-197
     // (erts_asm_bp_enable), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_set_flag(&self, ci: usize, flag: u8) {
+    pub(crate) fn erts_asm_bp_set_flag(&self, change: &CodeChange, ci: usize, flag: u8) {
         let flags = self.erts_asm_bp_get_flags(ci);
         if flags == 0 {
-            self.write_code(
+            erts_write_code(
+                change,
+                self,
                 ci + TRAMPOLINE_BRANCH_OFFSET,
                 &BP_BRANCH_ENABLED.to_le_bytes(),
             );
         }
-        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[flags | flag]);
+        erts_write_code_data(self, ci + BREAKPOINT_FLAG_OFFSET, [flags | flag]);
     }
 
     /// `erts_asm_bp_unset_flag(ci_rw, ci_exec, flag)`: clears `flag`; when no flag is left,
     /// the trampoline branch goes back to `disabled`, the branch past the prologue.
     // Port of erts/emulator/beam/jit/beam_asm.h:244-262 (erts_asm_bp_unset_flag) and 199-210
     // (erts_asm_bp_disable), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_unset_flag(&self, ci: usize, flag: u8) {
+    pub(crate) fn erts_asm_bp_unset_flag(&self, change: &CodeChange, ci: usize, flag: u8) {
         let flags = super::raw::read_code_u8(ci + BREAKPOINT_FLAG_OFFSET) & !flag;
-        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[flags]);
+        erts_write_code_data(self, ci + BREAKPOINT_FLAG_OFFSET, [flags]);
         if flags == 0 {
-            self.write_code(
+            erts_write_code(
+                change,
+                self,
                 ci + TRAMPOLINE_BRANCH_OFFSET,
                 &BP_BRANCH_DISABLED.to_le_bytes(),
             );
@@ -286,24 +287,29 @@ impl crate::module::ModuleInstance {
 
     /// Beyond erts: links the tier-2 region at `region_entry` to the function whose
     /// `ErtsCodeInfo` is at `ci`, which has no flag: sets `ERTS_ASM_BP_FLAG_TIER2` and replaces
-    /// the trampoline branch `b .next` with `b region` in one aligned 4-byte store, where
-    /// `erts_asm_bp_enable` stores `b .enabled`. The caller holds the code modification
-    /// permission, kept the erts word ([`Self::erts_asm_bp_prologue`]) for
-    /// [`Self::erts_asm_bp_unlink_region`], and published the region's bytes and PC span
-    /// behind a code barrier.
+    /// the trampoline branch `b .next` with `b region`, where `erts_asm_bp_enable` stores
+    /// `b .enabled`. The caller holds the code modification permission, kept the erts word
+    /// ([`Self::erts_asm_bp_prologue`]) for [`Self::erts_asm_bp_unlink_region`], and published
+    /// the region's PC span.
     // Port of erts/emulator/beam/jit/beam_asm.h:185-242 (erts_asm_bp_enable,
     // erts_asm_bp_set_flag), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_link_region(&self, ci: usize, region_entry: usize) {
+    pub(crate) fn erts_asm_bp_link_region(
+        &self,
+        change: &CodeChange,
+        ci: usize,
+        region_entry: usize,
+    ) {
         let branch = ci + TRAMPOLINE_BRANCH_OFFSET;
         debug_assert_eq!(self.erts_asm_bp_get_flags(ci), 0);
         debug_assert_eq!(self.erts_asm_bp_prologue(ci), u64::from(BP_BRANCH_DISABLED));
         let linked = arinsal_beamasm::tier2_exit::tier2_linked_prologue(branch, region_entry)
             .expect("region placed in its module's window");
-        self.write_code(
+        erts_write_code_data(
+            self,
             ci + BREAKPOINT_FLAG_OFFSET,
-            &[arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_TIER2],
+            [arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_TIER2],
         );
-        self.write_code(branch, &linked.to_le_bytes());
+        erts_write_code(change, self, branch, &linked.to_le_bytes());
     }
 
     /// The trampoline branch word of the function whose `ErtsCodeInfo` is at `ci`.
@@ -314,28 +320,38 @@ impl crate::module::ModuleInstance {
     }
 
     /// Beyond erts: undoes [`Self::erts_asm_bp_link_region`], storing the erts branch word
-    /// back in one aligned 4-byte store, then clearing `ERTS_ASM_BP_FLAG_TIER2`. A core that
-    /// fetched the linked word still enters the region, which stays allocated until thread
-    /// progress; any other runs the baseline body.
+    /// back, then clearing `ERTS_ASM_BP_FLAG_TIER2`. The region stays allocated until thread
+    /// progress: a process may have stopped in it.
     // Port of erts/emulator/beam/jit/beam_asm.h:199-262 (erts_asm_bp_disable,
     // erts_asm_bp_unset_flag), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_unlink_region(&self, ci: usize, prologue: u64) {
+    pub(crate) fn erts_asm_bp_unlink_region(&self, change: &CodeChange, ci: usize, prologue: u64) {
         debug_assert_eq!(
             self.erts_asm_bp_get_flags(ci),
             arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_TIER2
         );
         let word = u32::try_from(prologue).expect("a 4-byte branch word");
-        self.write_code(ci + TRAMPOLINE_BRANCH_OFFSET, &word.to_le_bytes());
-        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[0]);
+        erts_write_code(
+            change,
+            self,
+            ci + TRAMPOLINE_BRANCH_OFFSET,
+            &word.to_le_bytes(),
+        );
+        erts_write_code_data(self, ci + BREAKPOINT_FLAG_OFFSET, [0]);
     }
 
     /// Copies `call_nif` code over the function whose `ErtsCodeInfo` is at `ci`, from
     /// `prologue` bytes into its code on.
     // Port of erts/emulator/beam/erl_nif.c:5149-5160 (load_nif_1st_finisher: sys_memcpy behind
     // BEAM_ASM_FUNC_PROLOGUE_SIZE), OTP-29.1.1.
-    pub(crate) fn copy_call_nif(&self, ci: usize, code: &[u8], prologue: usize) {
+    pub(crate) fn copy_call_nif(
+        &self,
+        change: &CodeChange,
+        ci: usize,
+        code: &[u8],
+        prologue: usize,
+    ) {
         let code_exec = ci + arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES;
-        self.write_code(code_exec + prologue, &code[prologue..]);
+        erts_write_code(change, self, code_exec + prologue, &code[prologue..]);
     }
 
     /// `hdr->coverage_mode`.

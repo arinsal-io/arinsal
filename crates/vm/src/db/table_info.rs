@@ -301,17 +301,15 @@ impl TableReadGuard<'_> {
         if tb.is_tree_table() {
             Ok(Term::atom(arinsal_term::atoms::FALSE))
         } else if tb.is_catree_table() {
-            {
-                let (bases, depth) = self.catree().stats();
-                let routes = Term::small((bases - 1) as i64).ok_or(EtsError::BadArg)?;
-                let bases = Term::small(bases as i64).ok_or(EtsError::BadArg)?;
-                let depth = Term::small(depth as i64).ok_or(EtsError::BadArg)?;
-                Ok(TermBuilder::new(dst).tuple3(routes, bases, depth))
-            }
+            let stats = self.catree().calc_stats();
+            let routes = Term::small(stats.route_nodes as i64).ok_or(EtsError::BadArg)?;
+            let bases = Term::small(stats.base_nodes as i64).ok_or(EtsError::BadArg)?;
+            let depth = Term::small(stats.max_depth as i64).ok_or(EtsError::BadArg)?;
+            Ok(TermBuilder::new(dst).tuple3(routes, bases, depth))
         } else {
             {
                 let storage = self.hash();
-                let stats = storage.db_calc_stats_hash();
+                let stats = super::hash::db_calc_stats_hash(self);
                 let mut builder = TermBuilder::new(dst);
                 let avg = builder.float(f64::from(stats.avg_chain_len));
                 let standard = builder.float(f64::from(stats.std_dev_chain_len));

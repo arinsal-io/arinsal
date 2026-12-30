@@ -5,6 +5,7 @@
 // erts_continue_exit_process), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
+use arinsal_erts_process::erts_system_monitor_long_schedule;
 use arinsal_term::Term;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -119,18 +120,6 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::CheckMonitorLongScheduleFn =
     check_monitor_long_schedule;
-
-/// `Uint erts_system_monitor_long_schedule`: the lowest `long_schedule` limit (ms) of the
-/// system monitor sessions, 0 when none monitors it. The generated `schedule_next` reads it
-/// by address to decide whether to take `start_time`.
-// Port of erts/emulator/beam/erl_process.c:433 (erts_system_monitor_long_schedule),
-// OTP-29.1.1.
-#[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
-pub static erts_system_monitor_long_schedule: AtomicU64 = AtomicU64::new(0);
-const _: fn()
-    -> *const arinsal_beamasm::common::beam_jit_common_hpp::ErtsSystemMonitorLongSchedule =
-    || &raw const erts_system_monitor_long_schedule;
 
 /// `Uint erts_system_monitor_long_msgq_on`: the lowest `long_message_queue` upper limit of
 /// the system monitor sessions, 0 when none monitors it.

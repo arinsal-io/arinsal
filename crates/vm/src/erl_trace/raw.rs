@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_trace.c (system message dispatcher callbacks), OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -13,12 +14,14 @@ mod queue;
 
 pub(super) use queue::{SYS_MESSAGE_QUEUE, SysMessageQueue, erts_debug_foreach_sys_msg_in_q};
 
-/// `static erts_rwmtx_t sys_trace_rwmtx` and the globals it guards.
-// Port of erts/emulator/beam/erl_trace.c (sys_trace_rwmtx), OTP-29.1.1.
-static SYS_TRACE: StaticRwMtx<SystemTraceGlobals> = StaticRwMtx::new(SystemTraceGlobals {
-    system_seq_tracer: crate::trace::ErtsTracer::nil(),
-    system_profile: arinsal_term::Term::NIL,
-});
+erts_cache_aligned! {
+    /// `static erts_rwmtx_t sys_trace_rwmtx` and the globals it guards.
+    // Port of erts/emulator/beam/erl_trace.c (sys_trace_rwmtx), OTP-29.1.1.
+    static SYS_TRACE: StaticRwMtx<SystemTraceGlobals> = StaticRwMtx::new(SystemTraceGlobals {
+        system_seq_tracer: crate::trace::ErtsTracer::nil(),
+        system_profile: arinsal_term::Term::NIL,
+    });
+}
 
 /// `erts_rwmtx_init_opt(&sys_trace_rwmtx, ...)`.
 // Port of erl_trace.c (erts_init_trace), OTP-29.1.1.

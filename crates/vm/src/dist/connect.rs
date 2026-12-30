@@ -16,6 +16,7 @@ use super::{badarg, boolean, integer, tuple};
 use crate::natives::bif::{bump_reds, erts_bif_yield_ret};
 use crate::{Pid, Process, node_tables};
 use arinsal_term::{Atom, Term, TermBuilder, global_atoms};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::Ordering;
 
 /// Build the `erts_dflags` global literal.
@@ -68,7 +69,7 @@ pub(super) fn get_creation() -> Term {
 
 /// `is_node_name_atom(a)`: returns `Some(atom)` when `a` is an atom naming `name@host`.
 // Port of erts/emulator/beam/dist.c:815-851 (is_node_name, is_node_name_atom), OTP-29.1.1.
-fn is_node_name_atom(term: Term) -> Option<Atom> {
+pub(crate) fn is_node_name_atom(term: Term) -> Option<Atom> {
     let atom = term.as_atom()?;
     let text = global_atoms().text(atom);
     let bytes = text.as_bytes();
@@ -328,9 +329,11 @@ fn suspend_nodeup(
     )
 }
 
-/// `no_caches`: the atom caches allocated by `create_cache`, for `erts_dist_cache_size`.
-// Port of erts/emulator/beam/dist.c:210 (no_caches), OTP-29.1.1.
-static NO_CACHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+erts_cache_aligned! {
+    /// `no_caches`: the atom caches allocated by `create_cache`, for `erts_dist_cache_size`.
+    // Port of erts/emulator/beam/dist.c:210 (no_caches), OTP-29.1.1.
+    static NO_CACHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+}
 
 /// `dep->cache`: a fresh atom cache for the connection being set up.
 // Port of erts/emulator/beam/dist.c (create_cache), OTP-29.1.1.

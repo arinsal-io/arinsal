@@ -1012,6 +1012,9 @@ impl BeamModuleAssembler {
     /// `i_test_yield`: the reduction test of a function prologue, right after its breakpoint
     /// trampoline; out of reductions, `i_test_yield_shared` switches out with the function's
     /// entry in ARG3.
+    ///
+    /// Beyond erts: in a module that can load NIFs the test ends at `NIFABLE_BODY_OFFSET`. It
+    /// branches to the body instead of the yield, so it runs as many instructions.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3097-3119 (emit_i_test_yield),
     // OTP-29.1.1.
     pub fn emit_i_test_yield(&mut self) {
@@ -1029,7 +1032,26 @@ impl BeamModuleAssembler {
                 .emit(|e| e.str_uoff(Gpr::x(2), C_P, process::I as u32));
         }
         self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false));
-        self.fragment_branch_cond(Cond::Le, self.ga(GlobalLabels::ITestYieldShared))
+        if self.may_load_nif {
+            // The body starts behind the stub `load_nif` copies here (`NIFABLE_BODY_OFFSET`).
+            let body = self.code.new_label();
+            self.code.b_cond(Cond::Gt, body);
+            self.fragment_branch(self.ga(GlobalLabels::ITestYieldNifableShared));
+            let entry = self.code.label_offset(current).expect("function entry");
+            while self.code.offset() - entry < crate::common::beam_asm_h::NIFABLE_BODY_OFFSET {
+                self.code.emit(|e| {
+                    e.nop();
+                    Ok(())
+                });
+            }
+            debug_assert_eq!(
+                self.code.offset() - entry,
+                crate::common::beam_asm_h::NIFABLE_BODY_OFFSET
+            );
+            self.code.bind(body);
+        } else {
+            self.fragment_branch_cond(Cond::Le, self.ga(GlobalLabels::ITestYieldShared))
+        }
     }
 
     /// `emit_error(SYSTEM_LIMIT)`: `c_p->freason`, then the shared raise.

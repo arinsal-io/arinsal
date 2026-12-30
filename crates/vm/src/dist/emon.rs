@@ -512,46 +512,6 @@ pub(crate) fn dist_demonitor_origin(c_p: &crate::Process, origin: ProcessMonitor
     connected
 }
 
-/// The monitored object of a DOWN or `process_info(monitors)` entry of a monitor of a remote
-/// process: the external pid in the monitor's heap, or `{Name, Node}` for a monitor by name.
-/// It refers to the monitor's heap: build it while the monitor is held.
-#[derive(Clone, Copy)]
-pub(crate) struct RemoteObject {
-    name: Option<arinsal_term::Atom>,
-    target: Term,
-}
-
-impl RemoteObject {
-    /// The object on `heap`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message: copy of
-    // `mdep->md.origin.other.item` / TUPLE2(name, node)), OTP-29.1.1.
-    pub(crate) fn build(self, heap: &mut impl arinsal_term::HeapAlloc) -> Term {
-        match self.name {
-            Some(name) => {
-                arinsal_term::TermBuilder::new(heap).tuple2(Term::atom(name), self.target)
-            }
-            None => arinsal_term::copy_term(self.target, heap),
-        }
-    }
-
-    pub(crate) fn heap_words(self) -> usize {
-        self.name
-            .map_or_else(|| arinsal_term::size_object(self.target), |_| 3)
-    }
-}
-
-/// The [`RemoteObject`] of a monitor of a remote process.
-pub(crate) fn remote_object(
-    info: crate::proc_create::ProcessMonitorRef<'_>,
-) -> Option<RemoteObject> {
-    let target = info.dist_target()?;
-    let name = info.port_name();
-    Some(RemoteObject {
-        name,
-        target: target.target(),
-    })
-}
-
 /// The monitor of a child spawned by a remote `spawn_request` with `monitor`: the origin half
 /// (the remote parent) goes into the connection, the target half into the child's monitor
 /// tree; both are released when the connection is gone.

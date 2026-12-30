@@ -20,13 +20,16 @@ use std::task::Poll;
 
 use arinsal_term::{LiteralAreaOwner, Term, TermError, exact_eq, internal_hash};
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 pub use raw::{AccessedLiteralAreas, Bucket, TableRef};
 use raw::{
     CopyTableCtx, CopyType, DeleteOp, DeleteQueue, FastUpdate, HashTable, ReleaseLiteralAreaQueue,
     Stored, Table,
 };
 
-static GLOBAL: InitOnceStatic<Store> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static GLOBAL: InitOnceStatic<Store> = InitOnceStatic::new();
+}
 
 /// The persistent-term table of the node: one per OS process, as in erts.
 // Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_bif_persistent_term), OTP-29.1.1.

@@ -436,11 +436,6 @@ unsafe extern "C" {
     ) -> arinsal_term::Term;
     /// `ErtsCodeMFA *ubif2mfa(void *)`.
     pub safe fn ubif2mfa(function: *const core::ffi::c_void) -> *const arinsal_term::ErtsCodeMfa;
-    /// `ErtsCodePtr erts_call_nif_early(Process *, const ErtsCodeInfo *)`.
-    pub safe fn erts_call_nif_early(
-        c_p: *mut crate::ProcessHeader,
-        code_info: *const crate::common::beam_asm_h::ErtsCodeInfo,
-    ) -> usize;
     /// `ErtsCodePtr erts_printable_return_address(const Process *, const Eterm *)`.
     pub safe fn erts_printable_return_address(
         c_p: *const crate::ProcessHeader,
@@ -475,7 +470,6 @@ unsafe extern "C" {
 }
 const _: crate::common::beam_jit_common_hpp::ErtsTrappingLength1Fn = erts_trapping_length_1;
 const _: crate::common::beam_jit_common_hpp::Ubif2mfaFn = ubif2mfa;
-const _: crate::common::beam_jit_common_hpp::ErtsCallNifEarlyFn = erts_call_nif_early;
 const _: crate::common::beam_jit_common_hpp::ErtsPrintableReturnAddressFn =
     erts_printable_return_address;
 const _: crate::common::beam_jit_common_hpp::BeamJitCallBifFn = beam_jit_call_bif;
@@ -813,13 +807,7 @@ unsafe extern "C" {
     );
     /// `Uint64 erts_timestamp_millis(void)` (global.h).
     pub safe fn erts_timestamp_millis() -> u64;
-    /// `Uint erts_system_monitor_long_schedule` (erl_process.h): the lowest long_schedule
-    /// limit, 0 when off.
-    pub safe static erts_system_monitor_long_schedule:
-        crate::common::beam_jit_common_hpp::ErtsSystemMonitorLongSchedule;
 }
-const _: fn() -> *const crate::common::beam_jit_common_hpp::ErtsSystemMonitorLongSchedule =
-    || &raw const erts_system_monitor_long_schedule;
 const _: crate::common::beam_jit_common_hpp::ErtsProcSigReceiveHelperFn =
     erts_proc_sig_receive_helper;
 const _: crate::common::beam_jit_common_hpp::BeamJitDecodeDistFn = beam_jit_decode_dist;

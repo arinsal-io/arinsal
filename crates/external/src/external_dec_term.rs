@@ -12,7 +12,7 @@ use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::erl_term::BIG_ARITY_MAX;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
-use arinsal_term::raw::{copy_to_binary_payload, term_from_bits};
+use arinsal_term::raw::{HxNodeArray, copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
     Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HxNode, MAX_SMALL, MIN_SMALL, Node,
     OwnedBinaryRef, RecordLayout, RefcBinary, Term, TermError, TermKind, export_lambda,
@@ -115,6 +115,18 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The atom of an `ATOM_INTERNAL_REF2`/`3` tag in `dec_term`, which asks
+    /// `erts_is_atom_index_ok(n)` without the atom table lock.
+    // Port of erts/emulator/beam/external.c (dec_term, ATOM_INTERNAL_REF2/3), OTP-29.1.1.
+    #[inline(always)]
+    fn dec_atom_internal_ref(&mut self, tag: u8) -> Result<Term, TermError> {
+        let n = self.get_atom_internal_ref(tag);
+        if !global_atoms().erts_is_atom_index_ok(n as usize) {
+            return Err(TermError::BadArg);
+        }
+        Ok(Term::atom(Atom(n)))
+    }
+
     // Port of erts/emulator/beam/external.c (dec_term, STRING_EXT and B2TDecodeString),
     // OTP-29.1.1. The last cdr is NIL until a resumed slice extends the string.
     #[inline]
@@ -140,9 +152,7 @@ impl<'a> Reader<'a> {
             118 => (self.cur.u16() as usize, AtomEncoding::Utf8),
             119 => (self.cur.u8() as usize, AtomEncoding::Utf8),
             ATOM_CACHE_REF => return self.dec_atom_cache_ref(flags),
-            crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3
-                if self.validated.internal_tags() =>
-            {
+            crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3 => {
                 // dec_atom: the index is checked against `atom_table_size()`, read under the
                 // atom table lock.
                 let n = self.get_atom_internal_ref(tag);
@@ -375,7 +385,7 @@ impl DecCtx<'_> {
         // `&ctx->u.dc.factory`: the factory lives in the context across yields; its `p` is
         // the process this slice runs on (GC is disabled while the BIF traps).
         let mut reds = *self.reds;
-        let result = dec_term_body(
+        let result = dec_term_body::<false>(
             fac,
             validated,
             self.dc.ep,
@@ -405,7 +415,11 @@ pub fn dec_term(
     flags: &mut DecFlags<'_>,
 ) -> Result<Option<usize>, TermError> {
     let mut reds = i64::MAX;
-    dec_term_body(fac, validated, ep, objp, None, flags, &mut reds)
+    if validated.internal_tags() {
+        dec_term_body::<true>(fac, validated, ep, objp, None, flags, &mut reds)
+    } else {
+        dec_term_body::<false>(fac, validated, ep, objp, None, flags, &mut reds)
+    }
 }
 
 /// `ERTS_DIST_EXT_BTT_SAFE`: `dec_term` rejects atoms and exports that do not exist yet.
@@ -458,28 +472,12 @@ fn dec_rare(
             // Port of erts/emulator/beam/external.c (dec_term BIG cases), OTP-29.1.1.
             objp.write(dec_big(&mut hp, digits, neg != 0)?);
         }
-        99 | 70 => {
-            let value = if tag == 70 {
-                let value = f64::from_bits(r.cur.u64());
-                if !value.is_finite() {
-                    return Err(TermError::BadArg);
-                }
-                value
-            } else {
-                // sys_chars_to_double
-                let raw = r.cur.take(31);
-                let end = raw.iter().position(|byte| *byte == 0).unwrap_or(31);
-                let value = std::str::from_utf8(&raw[..end])
-                    .map_err(|_| TermError::BadArg)?
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| TermError::BadArg)?;
-                if !value.is_finite() {
-                    return Err(TermError::BadArg);
-                }
-                value
-            };
-            // Port of erts/emulator/beam/external.c (FLOAT_EXT / NEW_FLOAT_EXT), OTP-29.1.1.
+        99 => {
+            // Port of erts/emulator/beam/external.c (FLOAT_EXT), OTP-29.1.1.
+            // `sys_chars_to_double`. The number ends with the 31 bytes; without a NUL among them
+            // erts goes on to the bytes behind.
+            let value =
+                arinsal_float::list_to_float(r.cur.take(31)).map_err(|_| TermError::BadArg)?;
             let fp = hp.bump(2);
             fp.write(HEADER_FLONUM);
             fp.offset(1).write(value.to_bits());
@@ -506,7 +504,13 @@ fn dec_rare(
             if flags.safe && !raw::active_export_exists(mfa) {
                 return Err(TermError::BadArg);
             }
-            objp.write(export_lambda(module, name, arity).word());
+            let mut lambda = export_lambda(module, name, arity);
+            if r.validated.internal_tags() {
+                fac.set_cursor(hp.as_ptr());
+                lambda = arinsal_term::copy_struct(lambda, fac, ERL_FUN_SIZE);
+                hp = WordPtr::from_ptr(fac.cursor());
+            }
+            objp.write(lambda.word());
         }
         112 => {
             r.cur.skip(4); // Skip total size in bytes
@@ -555,12 +559,7 @@ fn dec_rare(
             }
         }
         crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3 => {
-            // dec_term: `erts_is_atom_index_ok(n)`, read without the atom table lock.
-            let n = r.get_atom_internal_ref(tag);
-            if !global_atoms().erts_is_atom_index_ok(n as usize) {
-                return Err(TermError::BadArg);
-            }
-            objp.write(Term::atom(Atom(n)).word());
+            objp.write(r.dec_atom_internal_ref(tag)?.word());
         }
         crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF
             if r.validated.internal_tags() =>
@@ -599,7 +598,11 @@ fn dec_rare(
             // erl_record.c (erts_canonical_record_def), OTP-29.1.1.
             let layout = RecordLayout::new(module, name, exported, keys.iter().copied())
                 .map_err(map_term_build_error)?;
-            let definition = match layout.canonical_definition() {
+            // The row of a table is copied as one block, so its definition lies in it.
+            let canonical = layout
+                .canonical_definition()
+                .filter(|_| !r.validated.internal_tags());
+            let definition = match canonical {
                 Some(canonical) => canonical.word(),
                 None => {
                     let order = if num_fields == 0 {
@@ -643,8 +646,11 @@ fn dec_rare(
     Ok((r.at(), hp, next))
 }
 
+/// `INTERNAL_TAGS`: the input is a field of a table row. Its atoms are indices, and an empty map has
+/// a tag of its own. The external format has a loop without these two cases: there they only take
+/// registers from the others, and an atom by its index is a case of [`dec_rare`].
 #[allow(clippy::too_many_arguments)]
-fn dec_term_body(
+fn dec_term_body<const INTERNAL_TAGS: bool>(
     fac: &mut HeapFactory,
     validated: ValidatedBytes<'_>,
     ep: usize,
@@ -793,6 +799,10 @@ fn dec_term_body(
                         try_dec!(r.dec_atom_text(len, AtomEncoding::Utf8, flags.safe)).word(),
                     );
                 }
+                // Every atom of a table row; in external bytes a case of `dec_rare`.
+                crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3 if INTERNAL_TAGS => {
+                    objp.write(try_dec!(r.dec_atom_internal_ref(tag)).word());
+                }
                 ATOM_CACHE_REF => objp.write(try_dec!(r.dec_atom_cache_ref(flags)).word()),
                 104 | 105 => {
                     let mut n = if tag == 104 {
@@ -824,6 +834,16 @@ fn dec_term_body(
                     }
                 }
                 106 => objp.write(Term::NIL.word()),
+                70 => {
+                    let value = f64::from_bits(r.cur.u64());
+                    if !value.is_finite() {
+                        fail!(TermError::BadArg);
+                    }
+                    let fp = hp.bump(2);
+                    fp.write(HEADER_FLONUM);
+                    fp.offset(1).write(value.to_bits());
+                    objp.write(fp.make_boxed());
+                }
                 108 => {
                     let mut nu = r.cur.u32() as i64;
                     if nu == 0 {
@@ -989,6 +1009,16 @@ fn dec_term_body(
                         }
                     }
                 }
+                // Only in a table row: `decoded_size` rejects the tag in external bytes.
+                crate::EMPTY_MAP_INTERNAL_REF if INTERNAL_TAGS => {
+                    r.cur.skip(4);
+                    let mp = hp.bump(MAP_HEADER_FLATMAP_SZ);
+                    mp.write(MAP_HEADER_FLATMAP);
+                    mp.offset(1).write(0);
+                    mp.offset(2)
+                        .write(arinsal_term::global_empty_tuple().word());
+                    objp.write(mp.make_boxed());
+                }
                 121 => {
                     flags.internal_nc = true;
                     r.cur.skip(4); // 32-bit hash (verified in decoded_size())
@@ -1029,22 +1059,7 @@ fn dec_term_body(
     // may produce heap fragments.
     while let Some(map) = map_array.top_mut().copied() {
         if !map.objp.is_null() {
-            let mut hxns: Vec<HxNode> = (0..map.size)
-                .map(|i| {
-                    let leaf = map.ptr.offset(2 * i);
-                    let key = term_from_bits(leaf.read());
-                    HxNode {
-                        hx: hashmap_key_hash(key),
-                        skip: 1,
-                        i,
-                        val: term_from_bits(leaf.make_list()),
-                    }
-                })
-                .collect();
-            let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-            let Some(built) =
-                hashmap_from_unsorted_array_with_random(&mut hxns, true, &mut *fac, &mut random)
-            else {
+            let Some(built) = large_map(map, fac) else {
                 fail_map_fixup!(TermError::BadArg);
             };
             map.objp.write(built.word());
@@ -1058,6 +1073,23 @@ fn dec_term_body(
 
     *reds_out = reds;
     Ok(Some(r.at()))
+}
+
+/// The tree of the large map whose pairs were decoded to `map`; `None` if a key comes twice. Not
+/// inline, or the decoder has fewer registers for terms without such a map.
+// Port of erts/emulator/beam/external.c (dec_term: the maps with `objp`), OTP-29.1.1.
+#[inline(never)]
+fn large_map(map: DecTermMap, fac: &mut HeapFactory) -> Option<Term> {
+    let mut hxns = HxNodeArray::new(map.size, ErtsAlcType::TMP);
+    for i in 0..map.size {
+        let leaf = map.ptr.offset(2 * i);
+        hxns.push(HxNode {
+            hx: hashmap_key_hash(term_from_bits(leaf.read())),
+            val: term_from_bits(leaf.make_list()),
+        });
+    }
+    let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
+    hashmap_from_unsorted_array_with_random(&mut hxns, true, fac, &mut random)
 }
 
 /// `dec_term(edep, factory, ep, &temp, NULL, flags)`: a nested decode into a local word.
@@ -1228,9 +1260,6 @@ fn dec_port_or_ref(
         *slot = r.u32()?;
     }
     if !dec_is_this_node(sysname, cre) {
-        if ref_words == 0 {
-            return Err(TermError::BadArg);
-        }
         let node = Node::new(sysname.as_atom().ok_or(TermError::BadArg)?, cre);
         let words = 3 + ref_words / 2 + 1;
         let etp = hp.bump(words);
@@ -1335,6 +1364,25 @@ mod tests {
         ] {
             assert!(erts_decode_ext_size(bad).is_none(), "{bad:?}");
         }
+        // The tags that hold addresses, and those a table row alone has, never come from outside.
+        for tag in [
+            crate::BINARY_INTERNAL_REF,
+            crate::BITSTRING_INTERNAL_REF,
+            crate::MAGIC_REF_INTERNAL_REF,
+            crate::EMPTY_MAP_INTERNAL_REF,
+        ] {
+            let mut bytes = [0; 66];
+            bytes[..2].copy_from_slice(&[131, tag]);
+            assert!(erts_decode_ext_size(&bytes).is_none(), "{tag}");
+        }
+        // A reference without an id word: `dec_term` would read one behind the bytes, as erts does.
+        for tag in [90, 114] {
+            let bytes = [131, tag, 0, 0, 119, 1, 97, 0, 0, 0, 0];
+            assert!(erts_decode_ext_size(&bytes).is_none(), "{tag}");
+        }
+        // `erts_encode_ext_ets` writes no `LOCAL_EXT`, and no size pass of a table row takes one.
+        let local = [crate::ext_format::LOCAL_EXT, 0, 0, 0, 0, 97, 1];
+        assert!(crate::external_dec_size::erts_decode_ext_size_ets(&local).is_err());
         assert_eq!(erts_decode_ext_size(&[131, 97, 1, 97, 2]).unwrap().0, 0);
         // `LARGE_BIG_EXT` is limited to `BIG_ARITY_MAX` words, leading zeroes included.
         let big = |n: u32| {
@@ -1390,6 +1438,24 @@ mod tests {
         assert_eq!(value, arinsal_maps::erts_empty_map());
         assert_eq!(crate::encode_term_to_binary(value).unwrap(), empty);
         assert_eq!(arinsal_term::size_object(value), 3);
+    }
+
+    /// Without a NUL among the 31 bytes of a text float erts reads what lies behind them.
+    #[test]
+    fn a_text_float_ends_with_its_31_bytes() {
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
+        let mut bytes = b"\x83\x681\x63".to_vec();
+        bytes[2] = 2;
+        bytes.extend(b"2.50000000000000000000000000000");
+        bytes.extend([97, b'7']);
+        let (words, body) = crate::external_dec_size::erts_decode_ext_size(&bytes).unwrap();
+        let mut heap = ProcessHeap::with_words(words);
+        let mut factory = HeapFactory::proc_prealloc_init(&mut heap, words);
+        let (value, _) = erts_decode_ext(&mut factory, body, 0).unwrap();
+        factory.erts_factory_close();
+        let expected = TermBuilder::new(&mut heap).float(2.5);
+        let expected = TermBuilder::new(&mut heap).tuple2(expected, Term::make_small(55));
+        assert!(arinsal_term::exact_eq(value, expected));
     }
 
     #[test]

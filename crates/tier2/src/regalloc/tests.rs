@@ -91,7 +91,6 @@ fn ir_with_values(arity: u16, n: u32) -> FunctionIr {
         values: (0..n)
             .map(|_| ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             })
             .collect(),
@@ -154,6 +153,7 @@ fn sum_ir() -> FunctionIr {
                     test: TestOp::IsNil,
                     args: smallvec![v(2)],
                     reexec: ReexecId(1),
+                    reason: arinsal_opt_ir::ExitReason::FunctionClause,
                 },
             )],
             Terminator::Return(v(3)),
@@ -280,6 +280,7 @@ fn straight_ir(test: TestOp, extra_args: &[ValueId], n: u32) -> FunctionIr {
                     test,
                     args,
                     reexec: ReexecId(0),
+                    reason: arinsal_opt_ir::ExitReason::FunctionClause,
                 },
             ),
         ],

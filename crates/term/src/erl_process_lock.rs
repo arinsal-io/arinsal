@@ -9,6 +9,7 @@
 
 use crate::NativeAbi;
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_thr_progress::ethread::{
     ErtsTse, erts_tse_fetch, erts_tse_reset, erts_tse_return, erts_tse_set, erts_tse_wait, tse_load,
 };
@@ -54,11 +55,13 @@ const ERTS_PROC_LOCK_SPIN_UNTIL_YIELD: i32 = 25;
 #[repr(align(64))]
 struct ErtsPixLock(ErtsMtx);
 
-/// `erts_pix_locks[ERTS_NO_OF_PIX_LOCKS]`: the mutexes guarding the waiter queues and waiter
-/// bits of the processes whose pid data hashes to each; a global array in erts as here.
-// Port of erts/emulator/beam/erl_process_lock.c:113 (erts_pix_locks), OTP-29.1.1.
-static ERTS_PIX_LOCKS: [ErtsPixLock; ERTS_NO_OF_PIX_LOCKS] =
-    [const { ErtsPixLock(ErtsMtx::new()) }; ERTS_NO_OF_PIX_LOCKS];
+erts_cache_aligned! {
+    /// `erts_pix_locks[ERTS_NO_OF_PIX_LOCKS]`: the mutexes guarding the waiter queues and waiter
+    /// bits of the processes whose pid data hashes to each; a global array in erts as here.
+    // Port of erts/emulator/beam/erl_process_lock.c:113 (erts_pix_locks), OTP-29.1.1.
+    static ERTS_PIX_LOCKS: [ErtsPixLock; ERTS_NO_OF_PIX_LOCKS] =
+        [const { ErtsPixLock(ErtsMtx::new()) }; ERTS_NO_OF_PIX_LOCKS];
+}
 
 /// erl_process_lock.c `proc_lock_spin_count` / `aux_thr_proc_lock_spin_count`.
 static PROC_LOCK_SPIN_COUNT: AtomicI32 = AtomicI32::new(0);

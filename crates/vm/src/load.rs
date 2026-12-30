@@ -7,6 +7,7 @@ use crate::module::{erts_put_module, module_table_sz};
 use arinsal_beam::BeamFile;
 use arinsal_beamops::PLEASE_RECOMPILE;
 use arinsal_term::{Term, atoms};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
@@ -41,7 +42,9 @@ impl PrepareLoadingError {
 }
 
 // Port of beam_load.c (erts_total_code_size), OTP-29.1.1.
-static ERTS_TOTAL_CODE_SIZE: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    static ERTS_TOTAL_CODE_SIZE: AtomicUsize = AtomicUsize::new(0);
+}
 
 /// Subtracts the old instance's code length when purge frees it.
 pub(crate) fn remove_code_size(length: usize) {

@@ -19,24 +19,32 @@ fn instances(carrier: usize) -> Arc<ThreadSpecificAllocators> {
 
 /// The same with a main carrier, which never leaves, of `main` bytes, or without one.
 fn instances_with(carrier: usize, main: usize) -> Arc<ThreadSpecificAllocators> {
+    instances_of(Strategy::AoffCbf, options(carrier, main))
+}
+
+fn instances_of(strategy: Strategy, options: AllocUtilOptions) -> Arc<ThreadSpecificAllocators> {
     start();
     Arc::new(ThreadSpecificAllocators::new_for_type(
         2,
-        Strategy::AoffCbf,
-        AllocUtilOptions {
-            atags: 1,
-            sbct: 32 * 1024 * 1024,
-            mmbcs: main,
-            smbcs: carrier,
-            lmbcs: carrier,
-            acul: 1,
-            acful: 0,
-            acnl: 1000,
-            cpool: Some('H'),
-            ..AllocUtilOptions::default()
-        },
+        strategy,
+        options,
         "test_alloc",
     ))
+}
+
+fn options(carrier: usize, main: usize) -> AllocUtilOptions {
+    AllocUtilOptions {
+        atags: 1,
+        sbct: 32 * 1024 * 1024,
+        mmbcs: main,
+        smbcs: carrier,
+        lmbcs: carrier,
+        acul: 1,
+        acful: 0,
+        acnl: 1000,
+        cpool: Some('H'),
+        ..AllocUtilOptions::default()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -679,5 +687,445 @@ fn a_step_is_shared_by_the_allocators_of_a_scheduler() {
                 a.free(block.handle);
             }
         }
+    });
+}
+
+/// A look of one step that has all the work it wants: the work it did.
+fn work_of_a_look(a: &ThreadSpecificAllocators) -> isize {
+    const ENOUGH: isize = 1 << 40;
+    a.begin_free_pages_look_at(1);
+    let mut left = ENOUGH;
+    assert_ne!(
+        a.give_back_free_pages_at(1, &mut left),
+        FreePagesLook::Unfinished
+    );
+    ENOUGH - left
+}
+
+/// A look costs what became free since the one before, not what the instance holds: with one new
+/// hole among 200 carriers that have five old ones each, two looks visit one carrier. The other
+/// holes, whose pages are back, are not looked at again.
+#[test]
+fn a_look_visits_only_carriers_with_something_new() {
+    const SIZE: usize = 5 * PAGE;
+    const HOLES: usize = 5;
+    let allocators = instances(256 * 1024);
+    on_owner(&allocators, 1, |a| {
+        let (holes, kept) = holes(a, 200 * 3 * HOLES, SIZE);
+        while look(a) {}
+        assert_eq!(gone(&holes), holes.len());
+        assert_eq!(work_of_a_look(a), 0);
+        let carriers: std::collections::HashSet<_> =
+            holes.iter().map(|hole| hole.carrier).collect();
+        assert!(carriers.len() > 100, "{} carriers", carriers.len());
+        // One carrier, its holes and what is left at its end, one of them with a new block.
+        let most = 2 + 2 * (2 * HOLES as isize + 2);
+        for round in 0..3 {
+            let new = kept[round * kept.len() / 3];
+            a.free(new.handle);
+            let first = work_of_a_look(a);
+            assert!((4..=most).contains(&first), "{first} units of work");
+            assert_eq!(new.gone(), false);
+            let second = work_of_a_look(a);
+            let pages = (SIZE * 3 / PAGE) as isize;
+            assert!(second > first && second <= most + 10 + pages, "{second}");
+            assert_eq!(new.gone(), true);
+            assert_eq!(work_of_a_look(a), 0);
+        }
+        assert_eq!(gone(&kept), 3);
+        a.validate(1);
+    });
+}
+
+/// A carrier that many looks passed by follows the same rule when a block of it is freed: used
+/// again before the next look the block keeps its pages, unused for two looks it loses them.
+/// So it does whether an even or an odd number of looks went by.
+#[test]
+fn a_carrier_not_visited_for_long_keeps_the_rule() {
+    const SIZE: usize = 5 * PAGE;
+    let allocators = instances(256 * 1024);
+    on_owner(&allocators, 1, |a| {
+        let (_, kept) = holes(a, 1200, SIZE);
+        while look(a) {}
+        let quiet = kept[0].carrier;
+        let (quiet, busy): (Vec<_>, Vec<_>) =
+            kept.into_iter().partition(|block| block.carrier == quiet);
+        for (n, &cold) in quiet[..4].iter().enumerate() {
+            // Looks at other carriers.
+            for &other in &busy[n * 8..][..4 + n] {
+                a.free(other.handle);
+                assert_eq!(look(a), true);
+                assert_eq!(cold.gone(), false);
+            }
+            a.free(cold.handle);
+            assert_eq!(look(a), true);
+            assert_eq!(cold.gone(), false, "after {} looks", 4 + n);
+            // Used again, with every word written, and left again, once the holes that are
+            // taken before it are.
+            let mut taken = Vec::new();
+            let used = loop {
+                let block = Block::new(a, SIZE);
+                if block.ptr == cold.ptr {
+                    break block;
+                }
+                taken.push(block.handle);
+            };
+            a.free(used.handle);
+            assert_eq!(look(a), true);
+            assert_eq!(used.gone(), false);
+            while look(a) {}
+            assert_eq!(cold.gone(), true);
+            taken.into_iter().for_each(|block| a.free(block));
+            while look(a) {}
+        }
+        a.validate(1);
+    });
+}
+
+/// A carrier given up to the pool leaves the looks, with a block that waits for its second one,
+/// also in the middle of a look. When it is fetched back its free blocks are looked at like new
+/// ones, whether anything of it is freed after that or not.
+#[test]
+fn a_carrier_that_was_in_the_pool_is_looked_at_again() {
+    const SIZE: usize = 64 * 1024;
+    const PER_CARRIER: usize = 14;
+    let pooled = |at| erts_crr_allctr(at) & CRR_ALCTR_FLG_IN_POOL != 0;
+    for before_the_pool in [0, 1, 2] {
+        let allocators = instances_of(
+            Strategy::AoffCbf,
+            AllocUtilOptions {
+                // A carrier is given up with less than 70 % of it in use, and of the instance. Its
+                // free blocks are not discarded then.
+                acul: 70,
+                acfml: 0,
+                ..options(1024 * 1024, 0)
+            },
+        );
+        on_owner(&allocators, 1, move |a| {
+            let mut carriers = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for _ in 0..3 * PER_CARRIER {
+                let block = Block::new(a, SIZE);
+                carriers.entry(block.carrier).or_default().push(block);
+            }
+            let (&at, blocks) = carriers
+                .iter()
+                .find(|(_, blocks)| blocks.len() >= PER_CARRIER - 1)
+                .expect("a full carrier");
+            let blocks = blocks.clone();
+            // A carrier was made: none is given up before so many frees.
+            let small: Vec<_> = (0..200).map(|_| a.alloc_with_ptr(64).unwrap().0).collect();
+            small.into_iter().for_each(|block| a.free(block));
+            while look(a) {}
+            // The first hole, seen by a look or not, and in one round with a look under way.
+            a.free(blocks[1].handle);
+            if before_the_pool > 0 {
+                assert_eq!(look(a), true);
+            }
+            if before_the_pool == 2 {
+                a.begin_free_pages_look_at(1);
+            }
+            let mut freed = vec![blocks[1]];
+            for block in blocks[2..].iter().step_by(2) {
+                if pooled(at) {
+                    break;
+                }
+                a.free(block.handle);
+                freed.push(*block);
+            }
+            for block in blocks[3..].iter().step_by(2) {
+                if pooled(at) {
+                    break;
+                }
+                a.free(block.handle);
+                freed.push(*block);
+            }
+            assert!(pooled(at), "{} blocks freed", freed.len());
+            a.validate(1);
+            // No look goes there.
+            while look(a) {}
+            assert_eq!(gone(&freed), 0);
+            // Blocks that fit nowhere else fetch it back; none of them is freed.
+            let mut more = Vec::new();
+            while pooled(at) {
+                more.push(Block::new(a, SIZE));
+                assert!(more.len() < 100);
+            }
+            let used: Vec<_> = more.iter().map(|block| block.ptr).collect();
+            let left: Vec<_> = freed
+                .iter()
+                .copied()
+                .filter(|block| !used.contains(&block.ptr))
+                .collect();
+            assert!(!left.is_empty());
+            a.validate(1);
+            // A block freed elsewhere asks for the looks.
+            let spare = carriers
+                .iter()
+                .find_map(|(&other, blocks)| (other != at && !pooled(other)).then(|| blocks[0]))
+                .expect("another carrier");
+            a.free(spare.handle);
+            assert_eq!(look(a), true);
+            while look(a) {}
+            assert_eq!(gone(&left), left.len(), "round {before_the_pool}");
+            assert_eq!(gone(&more), 0);
+            a.validate(1);
+            let given: std::collections::HashSet<_> = freed
+                .iter()
+                .chain([&spare])
+                .map(|block| block.ptr)
+                .collect();
+            for block in carriers.into_values().flatten() {
+                if !given.contains(&block.ptr) {
+                    a.free(block.handle);
+                }
+            }
+            for block in more {
+                a.free(block.handle);
+            }
+            while look(a) {}
+        });
+    }
+}
+
+/// Memory becomes free in other ways than by a free of a large block: the end of a block that
+/// shrinks, what a block leaves behind that moves into the hole before it, and small blocks that
+/// are cached and merge later. Each asks for a look at the carrier that nothing else visits.
+#[test]
+fn every_way_a_block_becomes_free_asks_for_a_look() {
+    let allocators = instances(1024 * 1024);
+    on_owner(&allocators, 1, |a| {
+        let quiet = |a: &ThreadSpecificAllocators| {
+            while look(a) {}
+            assert_eq!(work_of_a_look(a), 0);
+        };
+        // The end of a block.
+        let block = Block::new(a, 256 * 1024);
+        let _fence = Block::new(a, 1024);
+        quiet(a);
+        let (handle, ptr) = a.realloc_with_ptr(block.handle, 160 * 1024).unwrap();
+        assert_eq!(ptr, block.ptr);
+        let end = |from: usize, upto: usize| {
+            block
+                .pages()
+                .filter(|&word| word * 8 >= from && word * 8 < upto)
+                .filter(|&word| block.read(word) == 0)
+                .count()
+        };
+        const GONE: usize = 200 * 1024;
+        assert_eq!(look(a), true);
+        assert_eq!(end(GONE, block.size), 0);
+        assert_eq!(look(a), false);
+        assert!(end(GONE, block.size) >= (block.size - GONE) / PAGE - 1);
+
+        // A block that moves into the hole before it, which is too small for it.
+        let first = [handle, Block::new(a, 94 * 1024).handle];
+        let hole = Block::new(a, 64 * 1024);
+        let block = Block::new(a, 256 * 1024);
+        let between = block.ptr as usize - hole.ptr as usize - hole.size;
+        assert!(between <= 32, "{between} bytes between hole and block");
+        let _fence = Block::new(a, 1024);
+        a.free(hole.handle);
+        quiet(a);
+        let (handle, ptr) = a.realloc_with_ptr(block.handle, 100 * 1024).unwrap();
+        assert_eq!(ptr, hole.ptr);
+        assert_eq!(look(a), true);
+        assert_eq!(block.gone(), false);
+        assert_eq!(look(a), false);
+        assert_eq!(block.gone(), true);
+        a.free(handle);
+        first.into_iter().for_each(|block| a.free(block));
+
+        // Small blocks side by side, 12 KB in all: they are cached until a request that finds
+        // no free block empties the cache.
+        let fences = [Block::new(a, 8000), Block::new(a, 8000)];
+        let small: Vec<_> = (0..12).map(|_| Block::new(a, 1000)).collect();
+        let _fence = Block::new(a, 8000);
+        assert!(small.windows(2).all(|two| two[0].ptr < two[1].ptr));
+        assert!(small.iter().all(|block| block.carrier == small[0].carrier));
+        quiet(a);
+        for block in &small {
+            a.free(block.handle);
+        }
+        assert_eq!(work_of_a_look(a), 0);
+        let new = Block::new(a, 1000 * 1024);
+        assert_ne!(new.carrier, small[0].carrier);
+        a.validate(1);
+        assert_eq!(look(a), true);
+        let together = Block {
+            size: small[11].ptr as usize + 1000 - small[0].ptr as usize,
+            ..small[0]
+        };
+        assert_eq!(pages_gone(together), 0);
+        look(a);
+        assert!(pages_gone(together) > 0);
+        assert_eq!(gone(&fences), 0);
+    });
+}
+
+/// A free block of less than 8 KiB asks for no look, but can hold a whole page: the look that a
+/// larger block in another carrier asks for comes to it too.
+#[test]
+fn small_blocks_with_a_whole_page_wait_for_the_look_of_a_larger_one() {
+    let allocators = instances(256 * 1024);
+    on_owner(&allocators, 1, |a| {
+        let blocks: Vec<_> = (0..300).map(|_| Block::new(a, 8000)).collect();
+        let more: Vec<_> = (0..9).map(|_| Block::new(a, 100 * 1024)).collect();
+        // Two whose carriers stay when they are freed.
+        let mut large = more
+            .windows(2)
+            .filter(|two| two[0].carrier == two[1].carrier)
+            .map(|two| two[0]);
+        let [first, large] = [large.next().unwrap(), large.next().unwrap()];
+        assert_ne!(first.carrier, large.carrier);
+        // The new carriers have been looked at.
+        a.free(first.handle);
+        while look(a) {}
+        assert_eq!(first.gone(), true);
+        // Between two blocks in use, so that they do not merge into a larger one.
+        let small: Vec<_> = blocks
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|three| {
+                three[0].carrier != large.carrier
+                    && three
+                        .windows(2)
+                        .all(|two| two[0].ptr as usize + 8000 + 32 >= two[1].ptr as usize)
+                    && three[0].ptr < three[1].ptr
+                    && three[1].ptr < three[2].ptr
+            })
+            .map(|three| three[1])
+            .collect();
+        assert!(small.len() > 50, "{} holes", small.len());
+        for block in &small {
+            a.free(block.handle);
+        }
+        let pages: usize = small.iter().map(|block| block.pages().count()).sum();
+        assert!(pages > small.len() / 2, "{pages} whole pages");
+        let pages_gone = || small.iter().map(|&block| pages_gone(block)).sum::<usize>();
+        for _ in 0..3 {
+            assert_eq!(look(a), false);
+        }
+        assert_eq!(pages_gone(), 0);
+        a.free(large.handle);
+        assert_eq!(look(a), true);
+        assert_eq!(pages_gone(), 0);
+        look(a);
+        // The words of the allocator at the start of a block can reach into its first page.
+        let gone = pages_gone();
+        assert!(gone * 10 >= pages * 9, "{gone} of {pages} pages");
+        assert_eq!(work_of_a_look(a), 0);
+        a.validate(1);
+    });
+}
+
+/// The rule under every strategy. Those that order free blocks by address or fit within a
+/// carrier have looks; best fit, good fit and "a fit" keep all free blocks of an instance
+/// together, have none, and their carriers no place for the list of those to visit.
+#[test]
+fn every_strategy_keeps_the_rule() {
+    const SIZE: usize = 5 * PAGE;
+    for (strategy, looks) in [
+        (Strategy::Aoff, true),
+        (Strategy::AoffCbf, true),
+        (Strategy::AoffCaobf, true),
+        (Strategy::AgeffCaoff, true),
+        (Strategy::AgeffCbf, true),
+        (Strategy::AgeffCaobf, true),
+        (Strategy::BestFit, false),
+        (Strategy::AddressOrderBestFit, false),
+        (Strategy::GoodFit, false),
+        (Strategy::Afit, false),
+    ] {
+        let allocators = instances_of(strategy, options(512 * 1024, 512 * 1024));
+        on_owner(&allocators, 1, move |a| {
+            let (holes, kept) = holes(a, 300, SIZE);
+            assert_eq!(look(a), looks, "{strategy:?}");
+            assert_eq!(gone(&holes), 0, "{strategy:?}");
+            // One hole is used again between two looks.
+            let used = Block::new(a, SIZE);
+            a.free(used.handle);
+            look(a);
+            assert_eq!(used.gone(), false, "{strategy:?}");
+            while look(a) {}
+            let expected = if looks { holes.len() } else { 0 };
+            assert_eq!(gone(&holes), expected, "{strategy:?}");
+            // A second time, in carriers without anything new.
+            a.free(kept[0].handle);
+            assert_eq!(look(a), looks, "{strategy:?}");
+            assert_eq!(kept[0].gone(), false, "{strategy:?}");
+            look(a);
+            assert_eq!(kept[0].gone(), looks, "{strategy:?}");
+            assert_eq!(gone(&kept[1..]), 0, "{strategy:?}");
+            a.validate(1);
+            for block in &kept[1..] {
+                a.free(block.handle);
+            }
+            while look(a) {}
+        });
+    }
+}
+
+/// A look goes over the 100 largest free blocks of a carrier. When allocations use some of these up,
+/// it comes back for the next ones, although nothing is freed in that carrier.
+#[test]
+fn blocks_behind_the_largest_are_looked_at_when_these_are_used() {
+    const LARGE: usize = 5 * PAGE;
+    const SMALL: usize = 3 * PAGE;
+    const EACH: usize = 120;
+    // The free end of the carrier can be one of the 100.
+    const LOOKED_AT: std::ops::RangeInclusive<usize> = 99..=100;
+    let allocators = instances(8 * 1024 * 1024);
+    on_owner(&allocators, 1, |a| {
+        let mut fences = Vec::new();
+        let mut hole = |size| {
+            fences.push(Block::new(a, 1024));
+            Block::new(a, size)
+        };
+        let (large, small): (Vec<_>, Vec<_>) =
+            (0..EACH).map(|_| (hole(LARGE), hole(SMALL))).unzip();
+        let carrier = large[0].carrier;
+        // Blocks of other carriers, whose frees ask for looks.
+        let mut spare = Vec::new();
+        while spare.len() < 4 {
+            let block = Block::new(a, 256 * 1024);
+            if block.carrier != carrier {
+                spare.push(block);
+            }
+        }
+        for block in large.iter().chain(&small) {
+            assert_eq!(block.carrier, carrier);
+            a.free(block.handle);
+        }
+        while look(a) {}
+        assert!(LOOKED_AT.contains(&gone(&large)), "{}", gone(&large));
+        assert_eq!(gone(&small), 0);
+        // All large holes are used, whichever carrier is asked first.
+        let mut left: std::collections::HashSet<_> = large.iter().map(|hole| hole.ptr).collect();
+        while !left.is_empty() {
+            left.remove(&Block::new(a, LARGE).ptr);
+        }
+        a.free(spare[0].handle);
+        assert_eq!(look(a), true);
+        while look(a) {}
+        let before = gone(&small);
+        assert!(LOOKED_AT.contains(&before), "{before}");
+        assert_eq!(work_of_a_look(a), 0);
+        a.validate(1);
+        // A block that grows into the hole behind it uses one up as well.
+        let (hole, fence) = small
+            .iter()
+            .zip(fences.iter().skip(1).step_by(2))
+            .find(|(hole, _)| hole.gone())
+            .expect("a hole without pages");
+        let (_, ptr) = a.realloc_with_ptr(fence.handle, SMALL).unwrap();
+        assert_eq!(ptr, fence.ptr);
+        assert!(ptr < hole.ptr);
+        a.free(spare[2].handle);
+        assert_eq!(look(a), true);
+        while look(a) {}
+        assert_eq!(gone(&small), before + 1);
+        assert_eq!(gone(&fences), 0);
+        a.validate(1);
     });
 }

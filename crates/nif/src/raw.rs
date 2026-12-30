@@ -23,6 +23,7 @@ use arinsal_term::raw::{BinRef, Cons, ERTS_REF_THING_SIZE};
 use arinsal_term::{
     ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder, ZeroCountMagicBin,
 };
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::mem::MaybeUninit;
 use std::path::Path;
@@ -257,24 +258,8 @@ pub(crate) fn send_resource_demonitor(origin: ResourceMonitor) {
     c_erts_proc_sig_send_demonitor(origin)
 }
 
-/// The callback a word stored from `type->fn.*` stands for: a C function pointer of type `F`, or
-/// null for a type without it.
-pub(crate) fn callback_from_word<F: Copy>(word: usize) -> Option<F> {
-    const { assert!(size_of::<Option<F>>() == size_of::<usize>()) };
-    // SAFETY: the word is a function pointer of type `F` stored from `ErlNifResourceTypeInit`,
-    // or null; `Option<fn>` is one word with null for `None`.
-    unsafe { std::mem::transmute_copy(&word) }
-}
-
-/// The resource callbacks `resource_*_during_takeover` forward to `fn_real`, called with the
-/// arguments the resource machinery passed. The caller holds the read lock of
-/// `erts_nif_call_tab_lock`, so the callback's library stays loaded for the call.
-pub(crate) fn call_dtor(dtor: crate::DtorFn, env: *mut ErlNifEnv, obj: *mut c_void) {
-    // SAFETY: the callback and its resource are live under the call table lock.
-    unsafe { dtor(env, obj) }
-}
-
-/// See [`call_dtor`].
+/// A `stop` callback of a resource. The caller holds `ResourceType::in_effect`, so its library
+/// stays loaded for the call.
 pub(crate) fn call_stop(
     stop: crate::StopFn,
     env: *mut ErlNifEnv,
@@ -282,11 +267,11 @@ pub(crate) fn call_stop(
     event: c_int,
     is_direct_call: c_int,
 ) {
-    // SAFETY: the callback and its resource are live under the call table lock.
+    // SAFETY: the callback and its resource are live, see above.
     unsafe { stop(env, obj, event, is_direct_call) }
 }
 
-/// See [`call_dtor`].
+/// See [`call_stop`].
 pub(crate) fn call_down(
     down: crate::DownFn,
     env: *mut ErlNifEnv,
@@ -294,18 +279,18 @@ pub(crate) fn call_down(
     pid: *mut c_void,
     mon: *mut c_void,
 ) {
-    // SAFETY: the callback and its resource are live under the call table lock.
+    // SAFETY: the callback and its resource are live, see above.
     unsafe { down(env, obj, pid, mon) }
 }
 
-/// See [`call_dtor`].
+/// See [`call_stop`].
 pub(crate) fn call_dyncall(
     dyncall: crate::DyncallFn,
     env: *mut ErlNifEnv,
     obj: *mut c_void,
     call_data: *mut c_void,
 ) {
-    // SAFETY: the callback and its resource are live under the call table lock.
+    // SAFETY: the callback and its resource are live, see above.
     unsafe { dyncall(env, obj, call_data) }
 }
 
@@ -580,31 +565,14 @@ impl ErtsModuleNif {
     /// This library is in its final NIF allocation and the caller holds code modification permission.
     // Port of erts/emulator/beam/erl_nif.c:2807 (prepare_opened_rt), OTP-29.1.1.
     pub unsafe fn prepare_opened_rt(&self) {
-        crate::resources::prepare_opened_rt(&self.opened_rt_list.lock().unwrap(), self);
+        crate::resources::prepare_opened_rt(&mut self.opened_rt_list.lock().unwrap(), self);
     }
 
-    /// Acquire `lib->load_mtx` while using `lib->finish`.
-    ///
-    /// # Safety
-    /// The caller must borrow the library at its permanent address.
-    // Port of erts/emulator/beam/erl_nif.c:5288-5291 (release_beam_stubs), OTP-29.1.1.
-    pub unsafe fn lock_load(&self) -> arinsal_alloc::ethread::EthrMutexGuard<'_> {
-        // SAFETY: the library has reached its permanent address, which keeps the mutex pinned.
-        unsafe { std::pin::Pin::new_unchecked(&self.load_mtx) }.lock()
-    }
-
-    /// Switch taken-over types to the new callbacks. The caller holds the write lock of
-    /// `erts_nif_call_tab_lock`.
+    /// Switch the opened types to this library and its callbacks. No normal scheduler runs.
     // Port of erts/emulator/beam/erl_nif.c:2848 (commit_opened_rt), OTP-29.1.1.
-    pub fn commit_opened_rt(&self) {
-        crate::resources::commit_opened_rt(&self.opened_rt_list.lock().unwrap());
-    }
-
-    /// Let callbacks be called directly again and drop the opened list.
-    // Port of erts/emulator/beam/erl_nif.c:2865 (cleanup_opened_rt), OTP-29.1.1.
-    pub fn cleanup_opened_rt(&self) {
+    pub fn commit_opened_rt(&self) -> crate::resources::RetiredOwners {
         let opened = std::mem::take(&mut *self.opened_rt_list.lock().unwrap());
-        crate::resources::cleanup_opened_rt(opened);
+        crate::resources::commit_opened_rt(opened)
     }
 
     /// Set or clear `ERTS_MOD_NIF_FLG_LOADING` around a load or upgrade.
@@ -628,6 +596,12 @@ unsafe extern "Rust" {
     safe fn erts_try_seize_code_mod_permission_aux(func: AuxFn, arg: usize) -> bool;
     safe fn erts_release_code_mod_permission();
     safe fn erts_no_schedulers() -> usize;
+    safe fn erts_schedule_thr_prgr_later_cleanup_op(
+        later_func: fn(*mut ()),
+        later_data: *mut (),
+        lop: *mut arinsal_thr_progress::ErtsThrPrgrLaterOp,
+        size: usize,
+    );
 }
 
 /// Signature of `erts_try_seize_code_mod_permission_aux`.
@@ -639,6 +613,8 @@ pub type ErtsNoSchedulersFn = fn() -> usize;
 const _: ErtsTrySeizeCodeModPermissionAuxFn = erts_try_seize_code_mod_permission_aux;
 const _: ErtsReleaseCodeModPermissionFn = erts_release_code_mod_permission;
 const _: ErtsNoSchedulersFn = erts_no_schedulers;
+const _: arinsal_term::monitor_link::ErtsScheduleThrPrgrLaterCleanupOpFn =
+    erts_schedule_thr_prgr_later_cleanup_op;
 
 impl ErtsModuleNif {
     /// Release one reference from the module instance, load finisher or native code.
@@ -648,7 +624,7 @@ impl ErtsModuleNif {
     // Port of erts/emulator/beam/erl_nif.c:2528-2535 (deref_nifmod), OTP-29.1.1.
     pub unsafe fn deref_nifmod(lib: *mut Self) {
         // SAFETY: the caller holds one live reference which this operation consumes.
-        let last = unsafe { (*lib).refc.fetch_sub(1, Ordering::Relaxed) == 1 };
+        let last = unsafe { (*lib).refc.fetch_sub(1, Ordering::AcqRel) == 1 };
         if last {
             // SAFETY: no other reference can access the library after the last decrement.
             unsafe {
@@ -666,7 +642,7 @@ impl ErtsModuleNif {
     // Port of erts/emulator/beam/erl_nif.c:2624-2628,3365-3366,5369-5370, OTP-29.1.1.
     pub unsafe fn deref_dynlib(lib: *mut Self) {
         // SAFETY: native code retains the structure until really_close_dynlib.
-        let last = unsafe { (*lib).dynlib_refc.fetch_sub(1, Ordering::Relaxed) == 1 };
+        let last = unsafe { (*lib).dynlib_refc.fetch_sub(1, Ordering::AcqRel) == 1 };
         if last {
             close_dynlib(lib);
         }
@@ -824,6 +800,23 @@ pub(crate) fn steal_resource_type(lib: *mut ErtsModuleNif, callbacks: bool) {
     }
 }
 
+/// Free what a type or its takeover owned: `steal_resource_type`.
+pub(crate) fn free_type_owner(real: *mut crate::resources::TypeOwner) {
+    // SAFETY: the pointer comes from `Box::into_raw` and has left its type, once; the caller knows
+    // that no thread reads it any more.
+    drop(unsafe { Box::from_raw(real) });
+}
+
+/// [`free_type_owner`] when no thread can read the owner any more.
+pub(crate) fn free_type_owner_later(real: *mut crate::resources::TypeOwner) {
+    erts_schedule_thr_prgr_later_cleanup_op(
+        |real| free_type_owner(real.cast()),
+        real.cast(),
+        deref(real).lop.get(),
+        size_of::<crate::resources::TypeOwner>(),
+    );
+}
+
 // Port of erts/emulator/beam/erl_nif.c:2542-2557 (close_dynlib), OTP-29.1.1.
 fn close_dynlib(lib: *mut ErtsModuleNif) {
     let sched_id = arinsal_erts_process::erts_get_scheduler_id().max(1);
@@ -953,7 +946,9 @@ struct OnHaltRequests(*mut ErtsNifOnHaltData);
 unsafe impl Send for OnHaltRequests {}
 
 // Port of erts/emulator/beam/erl_nif.c (on_halt_mtx, on_halt_requests), OTP-29.1.1.
-static ON_HALT_MTX: Mutex<OnHaltRequests> = Mutex::new(OnHaltRequests(ptr::null_mut()));
+erts_cache_aligned! {
+    static ON_HALT_MTX: Mutex<OnHaltRequests> = Mutex::new(OnHaltRequests(ptr::null_mut()));
+}
 
 fn on_halt_node(lib: &ErtsModuleNif) -> *mut ErtsNifOnHaltData {
     let lib = ptr::from_ref(lib);
@@ -1145,16 +1140,12 @@ fn load_standalone_callbacks(
     result
 }
 
-// Port of erts/emulator/beam/erl_nif.c (erts_load_nif: prepare_opened_rt, commit_opened_rt under
-// the call table lock, cleanup_opened_rt), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif: prepare_opened_rt, commit_opened_rt),
+// OTP-29.1.1.
 pub(crate) fn commit_standalone_types(lib: &ErtsModuleNif) {
     // SAFETY: the standalone caller keeps this NIF allocation live and owns publication.
     unsafe { lib.prepare_opened_rt() };
-    {
-        let _tab = crate::resources::erts_nif_call_tab_lock().write();
-        lib.commit_opened_rt();
-    }
-    lib.cleanup_opened_rt();
+    lib.commit_opened_rt().release();
 }
 
 // SAFETY: the standalone owner retains the same immutable and synchronized fields as a

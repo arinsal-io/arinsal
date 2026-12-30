@@ -270,6 +270,7 @@ pub(crate) use crate::db::TableGuard;
 pub(crate) fn handle_lacking_permission(
     table: &TableReadGuard<'_>,
     process: &Process,
+    what: u32,
 ) -> Result<(), EtsError> {
     if table.is_busy() {
         return Err(EtsError::Busy);
@@ -282,7 +283,11 @@ pub(crate) fn handle_lacking_permission(
         if !ets_super_user(process) {
             return Err(EtsError::BadArgCause(arinsal_term::atoms::ACCESS));
         }
-        table.common().open_private_lookups();
+        // One that only reads changes nothing under a lookup of the owner, except where it ends
+        // a fixation (`HashWriter::unfixing`).
+        if what == crate::db::DB_WRITE {
+            table.common().open_private_lookups();
+        }
     }
     Ok(())
 }

@@ -286,7 +286,21 @@ fn adopt_chain(object: &mut HashDbTerm, link: &Option<HashDbTerm>) {
 impl<'a> HashWriter<'a> {
     #[inline(always)]
     pub(in crate::db) fn new(common: &'a DbTableCommon) -> Self {
-        let concurrent = common.lookups_run_beside();
+        Self::beside(common, common.lookups_run_beside())
+    }
+
+    /// The writer that removes the objects deleted under a fixation. The one who ends it last may
+    /// be another process than the owner of a private table (`ets:info(Tab, binary)`), whose
+    /// lookups take no lock.
+    pub(in crate::db) fn unfixing(common: &'a DbTableCommon) -> Self {
+        Self::beside(
+            common,
+            common.lookups_run_beside() || common.owner_looks_up_elsewhere(),
+        )
+    }
+
+    #[inline(always)]
+    fn beside(common: &'a DbTableCommon, concurrent: bool) -> Self {
         Self {
             counters: &common.counters,
             beside: match concurrent {

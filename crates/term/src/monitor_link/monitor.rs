@@ -4,7 +4,7 @@
 //! Port of erts/emulator/beam/erl_monitor_link.h and erl_monitor_link.c (`ErtsMonitor`,
 //! `erts_monitor_*`), OTP-29.1.1.
 
-use super::raw::{list_links, node_flags, node_to_main, set_node_flags};
+use super::raw::{list_links, node_flags, node_key, node_to_main, set_node_flags};
 use super::{
     ContainedNode, MonLnkDistPtr, MonLnkTree, MonLnkTreeYieldState, MonitorData,
     MonitorDataExtended, MonitorDataHeap, MonitorDataPart, MonitorOther, MonitorSuspend,
@@ -799,6 +799,58 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         self.remove_origin_node(node)
     }
 
+    /// Take the origin of a delivered DOWN out of the tree of its process ([`Self::end_origin`]).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
+    // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+    pub fn end_down_origin(
+        &mut self,
+        target: &Monitor<I, O, S>,
+        creator: Term,
+    ) -> Monitor<I, O, S> {
+        let node = target.down_origin().expect("active DOWN origin").node;
+        self.end_origin(node, creator)
+    }
+
+    /// [`Self::end_down_origin`] for a DOWN that names the monitor by its reference.
+    pub fn end_origin_by_ref(
+        &mut self,
+        reference: Term,
+        creator: Term,
+    ) -> Option<Monitor<I, O, S>> {
+        let node = self.lookup_node(reference)?;
+        Some(self.end_origin(node, creator))
+    }
+
+    /// Take an origin out of the tree. In the state `ERTS_ML_STATE_ALIAS_UNALIAS` an alias of the
+    /// same reference takes its place in the tree, with the state and `ERTS_ML_FLG_PRIO_ALIAS`;
+    /// the other states end with the monitor.
+    // Port of erts/emulator/beam/bif.c (demonitor) and erl_proc_sig_queue.c
+    // (erts_proc_sig_handle_incoming): erts_monitor_tree_replace or erts_monitor_tree_delete.
+    #[inline]
+    fn end_origin(&mut self, node: NodePtr, creator: Term) -> Monitor<I, O, S> {
+        if node_flags(node) & (node_flag::STATE_ALIAS_MASK | node_flag::SPAWN_PENDING)
+            == node_flag::STATE_ALIAS_UNALIAS
+        {
+            return self.replace_by_alias(node, creator);
+        }
+        self.remove_origin_node(node)
+    }
+
+    #[inline(never)]
+    fn replace_by_alias(&mut self, node: NodePtr, creator: Term) -> Monitor<I, O, S> {
+        let moved = node_flags(node) & (node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS);
+        let alias = Monitor::<I, O, S>::create_alias(node_key(node), moved, creator).into_node();
+        raw::init_tree_links(alias);
+        self.replace_node(node, alias);
+        set_node_flags(alias, node_flags(alias) | node_flag::IN_TABLE);
+        set_node_flags(node, node_flags(node) & !(moved | node_flag::IN_TABLE));
+        Monitor::from_node(ContainedNode {
+            node,
+            _handle: PhantomData,
+        })
+    }
+
+    #[inline]
     fn remove_origin_node(&mut self, node: NodePtr) -> Monitor<I, O, S> {
         self.delete_node(node);
         set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
@@ -830,19 +882,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         {
             return Err(Term::atom(arinsal_term::atoms::FALSE));
         }
-        self.delete_node(node);
-        if flags & node_flag::STATE_ALIAS_MASK == node_flag::STATE_ALIAS_UNALIAS {
-            let add_flags = flags & (node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS);
-            let alias = Monitor::create_alias(reference, add_flags, creator);
-            set_node_flags(node, flags & !(add_flags | node_flag::IN_TABLE));
-            self.insert(alias);
-        } else {
-            set_node_flags(node, flags & !node_flag::IN_TABLE);
-        }
-        Ok(Monitor::from_node(ContainedNode {
-            node,
-            _handle: PhantomData,
-        }))
+        Ok(self.end_origin(node, creator))
     }
 
     /// Take the target half of `origin`'s monitor out of this tree, if it is here: the

@@ -1,5 +1,6 @@
 -module(map_walk_differential).
--export([sizes/0, prefixes/0, collisions/0, levels/0, updates/0, roots/0, projections/0, places/0, membership/0]).
+-export([sizes/0, prefixes/0, collisions/0, levels/0, updates/0, roots/0, projections/0, places/0, membership/0,
+         batches/0, paths/0, full_heaps/0]).
 -export([in_body/2, in_guard/2]).
 
 %% Large maps of every shape the walk down the tree treats in its own way, compared with erl by
@@ -116,6 +117,107 @@ mix({alpha, X}, {A, B}) ->
     {((rotate(A bxor (rotate(X * c1(), 31) * c2()), 27) + B) * 5 + 16#52DCE729) band 16#FFFFFFFFFFFFFFFF, B};
 mix({beta, X}, {A, B}) ->
     {A, ((rotate(B bxor (rotate(X * c2(), 33) * c1()), 31) + A) * 5 + 16#38495AB5) band 16#FFFFFFFFFFFFFFFF}.
+
+%% The batches of an iterator, link by link, for every number of pairs up to 129 and some more that
+%% the reductions left allow: through nodes for keys with one hash, which are never cut, and nodes on 16
+%% levels, whose paths take two words. On a heap that is never collected, since a collection costs
+%% reductions.
+batches() ->
+    S = self(),
+    Pid = spawn_opt(fun() -> S ! {self(), all_batches()} end, [link, {min_heap_size, 10000000}]),
+    receive {Pid, All} -> All end.
+all_batches() ->
+    [begin
+         M = maps:from_list([{K, V} || {V, K} <- lists:enumerate(Keys)]),
+         L = maps:to_list(M),
+         [begin
+              {Pairs, Batches} = batches(0, M, 4 * Length, [], []),
+              true = L =:= lists:append(lists:reverse(Pairs)),
+              {Length, map_size(M), lists:reverse(Batches)}
+          end || Length <- lists:seq(1, 129) ++ [200, 300, 500, 990]]
+     end || Keys <- deep_and_same()].
+
+%% Walks on small heaps that are filled to every level. A batch that meets a node for keys with one
+%% hash gives the rest of its block back and takes another, which lies elsewhere when the heap is
+%% full. The map is a literal, so the heap holds the batches only.
+full_heaps() ->
+    [begin
+         M0 = maps:from_list([{K, V} || {V, K} <- lists:enumerate(Keys)]),
+         persistent_term:put(map_walk_differential, M0),
+         L = maps:to_list(M0),
+         [begin
+              {Pid, Ref} = spawn_monitor(fun() ->
+                  M = persistent_term:get(map_walk_differential),
+                  Filled = lists:seq(1, Fill),
+                  exit({walked, full_heap(0, M, 4 * Length, []) =:= erlang:phash2(L), length(Filled)})
+              end),
+              receive {'DOWN', Ref, process, Pid, Reason} -> {walked, true, Fill} = Reason end
+          end || Length <- lists:seq(1, 60, 3), Fill <- lists:seq(0, 114, 2)],
+         persistent_term:erase(map_walk_differential),
+         length(L)
+     end || Keys <- deep_and_same()].
+full_heap(Path, M, Reds, Pairs) ->
+    erlang:yield(),
+    erlang:bump_reductions(3990 - Reds),
+    {Ps, Next} = batch(erts_internal:map_next(Path, M, iterator), []),
+    case Next of
+        [NextPath | M] -> full_heap(NextPath, M, Reds, [Ps | Pairs]);
+        none -> erlang:phash2(lists:append(lists:reverse([Ps | Pairs])))
+    end.
+
+%% The path in an iterator is an integer like any other, and the iterator can be sent as an
+%% external term. For Arinsal alone: erl 29.1.1 crashes.
+paths() ->
+    [begin
+         M = maps:from_list([{K, V} || {V, K} <- lists:enumerate(Keys)]),
+         path(M, {0, Length}, maps:to_list(M))
+     end || Keys <- deep_and_same(), Length <- [1, 2, 3, 20]].
+path(M, {Path, Length}, L) ->
+    erlang:yield(),
+    erlang:bump_reductions(3990 - 4 * Length),
+    {Ps, Next} = batch(erts_internal:map_next(Path, M, iterator), []),
+    Rest = lists:nthtail(length(Ps), L),
+    case Next of
+        [P | M] ->
+            true = P =:= binary_to_integer(integer_to_binary(P)),
+            true = P =:= P + 1 - 1,
+            true = #{P => 1} =:= #{binary_to_integer(integer_to_binary(P)) => 1},
+            Next1 = binary_to_term(term_to_binary(Next)),
+            true = Next1 =:= Next,
+            true = Rest =:= maps:to_list(Next1),
+            path(M, {P, Length}, Rest);
+        none ->
+            [] = Rest
+    end.
+
+deep_and_same() ->
+    Hash = hash(3 bsl 4 bor 15),
+    Same = [3, {colliding(Hash, [{alpha, 6}, {beta, 1}], 1)} | [colliding(Hash, [], S) || S <- lists:seq(1, 7)]],
+    Deep = lists:append([with_prefix(4 * D, P * 16#9E3779B97F4A7C15 band (1 bsl (4 * D) - 1), 9, 1, [])
+                         || D <- [2, 13, 14, 15], P <- [1, 2, 3]]),
+    [Same ++ lists:seq(1000, 1200),
+     Deep ++ Same ++ lists:seq(1000, 1030),
+     Deep ++ lists:seq(1000, 1400)].
+
+batches(Path, M, Reds, Pairs, Batches) ->
+    erlang:yield(),
+    {reductions, R0} = process_info(self(), reductions),
+    erlang:bump_reductions(3990 - Reds),
+    Batch = erts_internal:map_next(Path, M, iterator),
+    {reductions, R1} = process_info(self(), reductions),
+    {Ps, Next} = batch(Batch, []),
+    case Next of
+        [NextPath | M] ->
+            %% As text: the highest word of a path of 16 levels is zero in erl 29.1.1, and
+            %% term_to_binary/1 crashes on such an integer.
+            Seen = {length(Ps), integer_to_binary(NextPath), R1 - R0},
+            batches(NextPath, M, Reds, [Ps | Pairs], [Seen | Batches]);
+        none ->
+            {[Ps | Pairs], [{length(Ps), none, R1 - R0} | Batches]}
+    end.
+
+batch({K, V, Next}, Acc) -> batch(Next, [{K, V} | Acc]);
+batch(Next, Acc) -> {lists:reverse(Acc), Next}.
 
 rotate(X0, N) ->
     X = X0 band 16#FFFFFFFFFFFFFFFF,

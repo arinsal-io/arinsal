@@ -36,6 +36,7 @@ members = [
     "crates/args",
     "crates/erts_etc",
     "crates/erts_process",
+    "crates/orders",
     "crates/opt_ir",
     "crates/tier2",
     "crates/tier2_rt",
@@ -116,6 +117,10 @@ inherits = "release"
 codegen-units = 16
 lto = false
 incremental = true
+
+# Its tests are loops over many thousand orders of threads.
+[profile.dev.package.arinsal_orders]
+opt-level = 2
 
 [profile.dev.package."*"]
 opt-level = 2

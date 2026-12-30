@@ -141,7 +141,7 @@ pub(in crate::port) fn dump_port_task_flags(to: &mut impl std::io::Write, p: Por
 pub(crate) fn print_port_info(p: Port, to: &mut impl std::io::Write) {
     use crate::monitor_link::node_type::MONITOR_RESOURCE;
     let print = |to: &mut dyn std::io::Write, term: Term| {
-        erts_printf_buf(to, &crate::erl_printf::printf_t(term, -1));
+        crate::erl_printf::erts_print_term(to, term, -1);
     };
     let state = p.port_state();
     if state & crate::drv::SFLGS_DEAD != 0 {

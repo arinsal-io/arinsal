@@ -5,7 +5,9 @@
 
 %% `Module:main(N)` in each mode of tracing: the hash of its value, its reductions, minor
 %% collections, heap size and the peak of it, the number and the hash of its trace events, and
-%% what the counters of its functions say.
+%% what the counters of its functions say. The stacks that a match specification asks for are apart
+%% from the events: erl has entries too many in them if trace frames are on the stack, as in
+%% `stacktrace` and not in `stacktrace_alone` (`traced_programs.rs`).
 run(Module, N) ->
     {module, Module} = code:ensure_loaded(Module),
     [{Name, run(Module, N, Flags, Sessions)}
@@ -29,6 +31,7 @@ modes() ->
      {caller, [call], Local([{return_trace}, {message, {caller}}])},
      {caller_line, [call, return_to], Local([{message, {caller_line}}])},
      {stacktrace, [call], Local([{exception_trace}, {message, {current_stacktrace, 3}}])},
+     {stacktrace_alone, [call], Local([{message, {current_stacktrace, 3}}])},
      {message_args, [call], Local([{message, {{'$_', [{'self'}, '$_'], #{a => '$_'}}}}])},
      {message_false, [call, return_to], Local([{return_trace}, {message, false}])},
      {no_match, [call], [[{[{['_', '$1', '_'], [{is_tuple, '$1'}], [{return_trace}]}], [local]}]]},
@@ -70,8 +73,12 @@ run(Module, N, Flags, Patterns) ->
     [receive {trace_delivered, Pid, D} -> ok end || {S, _} <- Sessions, D <- [trace:delivered(S, Pid)]],
     Counters = [counters(S, Module) || {S, _} <- Sessions],
     [trace:session_destroy(S) || {S, _} <- Sessions],
-    Events = events(Pid),
-    {Result, length(Events), erlang:phash2(Events), Counters}.
+    {Events, Stacks} = lists:mapfoldr(fun stack/2, [], events(Pid)),
+    {Result, length(Events), erlang:phash2(Events), Counters, Stacks}.
+
+stack({call, MFA, Stack}, Stacks) when is_list(Stack) ->
+    {{call, MFA, stack}, [[erlang:phash2(Entry) || Entry <- Stack] | Stacks]};
+stack(Event, Stacks) -> {Event, Stacks}.
 
 %% The program starts with a new time slice: how a process waits for `go` costs reductions of its
 %% own (docs/runtime/direct-signals.md).

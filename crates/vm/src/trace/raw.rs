@@ -14,6 +14,7 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::message::NodeFragment;
 use arinsal_term::raw::{Cons, Uninit};
 use arinsal_term::{Atom, MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin, atoms};
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
 use std::cell::UnsafeCell;
 use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
@@ -492,11 +493,13 @@ pub(crate) struct TraceSessionList {
     lock: StaticRwMtx<()>,
 }
 
-/// `erts_rwmtx_t erts_trace_session_list_lock`.
-// Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_list_lock), OTP-29.1.1.
-pub(crate) static ERTS_TRACE_SESSION_LIST_LOCK: TraceSessionList = TraceSessionList {
-    lock: StaticRwMtx::new(()),
-};
+erts_cache_aligned! {
+    /// `erts_rwmtx_t erts_trace_session_list_lock`.
+    // Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_list_lock), OTP-29.1.1.
+    pub(crate) static ERTS_TRACE_SESSION_LIST_LOCK: TraceSessionList = TraceSessionList {
+        lock: StaticRwMtx::new(()),
+    };
+}
 
 pub(crate) struct TraceSessionIter<'a> {
     next: Option<NonNull<ErtsTraceSession>>,
@@ -1207,9 +1210,11 @@ impl<T> StaticRwMtx<T> {
     }
 }
 
-/// `static Hash *tracer_hash` (`None` is `NULL`) under `static erts_rwmtx_t tracer_mtx`.
-// Port of erts/emulator/beam/erl_trace.c (tracer_hash, tracer_mtx), OTP-29.1.1.
-static TRACER: StaticRwMtx<Option<Hash<TracerHashFunctions>>> = StaticRwMtx::new(None);
+erts_cache_aligned! {
+    /// `static Hash *tracer_hash` (`None` is `NULL`) under `static erts_rwmtx_t tracer_mtx`.
+    // Port of erts/emulator/beam/erl_trace.c (tracer_hash, tracer_mtx), OTP-29.1.1.
+    static TRACER: StaticRwMtx<Option<Hash<TracerHashFunctions>>> = StaticRwMtx::new(None);
+}
 
 /// `erts_rwmtx_init_opt(&tracer_mtx, ...)`.
 // Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.

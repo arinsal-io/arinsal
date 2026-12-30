@@ -9,6 +9,7 @@ use arinsal_term::Term;
 use arinsal_test_child::CommandExt as _;
 use arinsal_tier2::build::ModuleIndex;
 use arinsal_tier2::codegen::emit_ir_into_assembler;
+use arinsal_tier2_rt::Speculation;
 use similar_asserts::assert_eq;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -123,7 +124,7 @@ fn otp_corpus_lowers_with_small_int_arith() {
                         build_stats,
                         &HashMap::new(),
                         replayed.image.function_ops(fi),
-                        true,
+                        Speculation::Ranges,
                     )
                     .map(|(stats, pc_entries, ..)| (stats, pc_entries))?;
                     ba.emit_dispatch_table();
@@ -284,7 +285,7 @@ fn bool_and_tl_bifs_lower_on_every_target() {
                 build_stats,
                 &HashMap::new(),
                 replayed.image.function_ops(fi),
-                true,
+                Speculation::Ranges,
             )
             .map(|(stats, pc_entries, ..)| (stats, pc_entries))?;
             ba.emit_dispatch_table();

@@ -1,0 +1,17 @@
+C c11_scheduler_poke-no_sleeper_fence
+(* expect: Sometimes
+scheduler_poke as it is shipped. The language model allows what no supported processor does: there
+a SeqCst read-modify-write is ordered before an acquire load that follows it (scheduler_poke,
+scheduler_poke_rcpc, scheduler_poke_llsc). *)
+{ f=0; a=0; }
+P0(atomic_int* f, atomic_int* a) {
+  int r2 = atomic_exchange_explicit(a, 1, memory_order_relaxed);
+  atomic_thread_fence(memory_order_seq_cst);
+  int r3 = atomic_load_explicit(f, memory_order_relaxed);
+}
+P1(atomic_int* f, atomic_int* a) {
+  int r2 = atomic_exchange_explicit(f, 1, memory_order_seq_cst);
+  int r3 = atomic_load_explicit(a, memory_order_acquire);
+}
+exists
+(0:r3=0 /\ 1:r3=0)

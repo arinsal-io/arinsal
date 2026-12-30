@@ -9,6 +9,7 @@
 //! separately holds the enqueuer's reference until the dirty scheduler runs
 //! or discards the process.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
@@ -97,16 +98,21 @@ pub(crate) struct MigrationPaths {
 
 // Port of erts/emulator/beam/erl_process.c:4785 (erts_migration_paths) and 4787 (mpaths),
 // OTP-29.1.1.
-static ERTS_MIGRATION_PATHS: AtomicPtr<MigrationPathBlock> = AtomicPtr::new(std::ptr::null_mut());
-static MPATHS: MigrationPaths = MigrationPaths {
-    pool: UnsafeCell::new(MigrationPathPool {
-        size: 0,
-        len: 0,
-        free: std::ptr::null_mut(),
-        retired_first: std::ptr::null_mut(),
-        retired_last: std::ptr::null_mut(),
-    }),
-};
+erts_cache_aligned! {
+    static ERTS_MIGRATION_PATHS: AtomicPtr<MigrationPathBlock> =
+        AtomicPtr::new(std::ptr::null_mut());
+}
+erts_cache_aligned! {
+    static MPATHS: MigrationPaths = MigrationPaths {
+        pool: UnsafeCell::new(MigrationPathPool {
+            size: 0,
+            len: 0,
+            free: std::ptr::null_mut(),
+            retired_first: std::ptr::null_mut(),
+            retired_last: std::ptr::null_mut(),
+        }),
+    };
+}
 
 /// Port of erts/emulator/beam/erl_process.c:4797 (init_migration_paths), OTP-29.1.1.
 pub(crate) fn init_migration_paths() {

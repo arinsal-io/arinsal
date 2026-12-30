@@ -193,7 +193,8 @@ pub(crate) fn process_link(pid: crate::Pid, priority: bool) -> crate::monitor_li
     crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PROC, pid.into(), flags)
 }
 
-/// A port's link half to `pid` (`erts_link_internal_create(ERTS_LNK_TYPE_PORT, ...)`).
+/// A port's link half to the process it is opened for or connected to
+/// (`erts_link_internal_create(ERTS_LNK_TYPE_PORT, ...)`); `link/1` makes a [`process_link`].
 pub(crate) fn port_peer_link(pid: crate::Pid) -> crate::monitor_link::Link {
     crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, pid.into(), 0)
 }
@@ -278,6 +279,11 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.h:1116 (struct process.u), OTP-29.1.1.
     pub(crate) fn initial_mfa(&self) -> arinsal_term::ErtsCodeMfa {
         raw::initial_mfa(self)
+    }
+    /// Whether `p->current` is `&p->u.initial`, as in a process that has not been scheduled yet.
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process, `p->current`), OTP-29.1.1.
+    pub(crate) fn current_is_initial(&self) -> bool {
+        std::ptr::addr_eq(self.heap.abi.current, self.heap.abi.u.get())
     }
     /// The middle signal queue.
     #[inline(always)]
@@ -396,6 +402,13 @@ pub(crate) enum EtsInsert {
     Copy {
         cursor: Term,
         prepared: Vec<crate::db::PreparedObject>,
+    },
+    /// The table was gone when the copies were made: what is left of them to release, and the
+    /// error the call then ends with. In erts a process killed here loses them: `destroy_list` is
+    /// already NULL.
+    Destroy {
+        copied: std::collections::VecDeque<crate::db::PreparedObject>,
+        error: crate::db::EtsError,
     },
     /// The busy table holds the continuation and can finish it on behalf of this process.
     Global,

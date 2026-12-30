@@ -169,8 +169,7 @@ fn long_schedule_message(
 /// Emit a long-schedule event for a port task that exceeded the monitor limit.
 // Port of erts/emulator/beam/erl_trace.c (monitor_long_schedule_port), OTP-29.1.1.
 pub(crate) fn after_port_task(port: Term, operation: &str, elapsed_nanoseconds: u64) {
-    let limit =
-        crate::raw::erl_process_ffi::erts_system_monitor_long_schedule.load(Ordering::Relaxed);
+    let limit = arinsal_erts_process::erts_system_monitor_long_schedule.load(Ordering::Relaxed);
     let elapsed_ms = elapsed_nanoseconds / 1_000_000;
     if limit == 0 || elapsed_ms <= limit {
         return;

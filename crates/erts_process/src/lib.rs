@@ -28,6 +28,7 @@ pub use aux_work::{
     erts_alloc_ensure_handle_delayed_dealloc_call, erts_alloc_notify_delayed_dealloc,
 };
 
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 /// `ERTS_CONTEXT_REDS`.
@@ -43,6 +44,14 @@ pub fn erts_time2reds(elapsed: Duration) -> u64 {
     }
     microseconds.saturating_mul(u64::from((CONTEXT_REDS_SYS - 1) / 1000 + 1))
 }
+
+/// `Uint erts_system_monitor_long_schedule`: the lowest `long_schedule` limit (ms) of the
+/// system monitor sessions, 0 when none monitors it. The scheduler reads it before each port
+/// task, the generated `schedule_next` by its address before each slice. A Rust item, not an
+/// exported C symbol, so the VM and BeamAsm reach it with direct loads.
+// Port of erts/emulator/beam/erl_process.c:433 (erts_system_monitor_long_schedule), OTP-29.1.1.
+#[allow(non_upper_case_globals)]
+pub static erts_system_monitor_long_schedule: AtomicU64 = AtomicU64::new(0);
 
 /// `ErtsSchedType` from erl_process.h.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

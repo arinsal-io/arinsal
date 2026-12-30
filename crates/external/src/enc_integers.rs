@@ -8,8 +8,6 @@ use arinsal_term::Term;
 use arinsal_term::raw::with_bignum_digits;
 
 use crate::encode_error::EncodeError;
-use crate::ext_format::DFLAG_LOCAL_EXT;
-use crate::local_hash::local_term_hash;
 use crate::raw::Ep;
 
 // Port of erts/emulator/beam/external.c (enc_term_int, BIG_DEF) and big.c (big_bytes,
@@ -70,16 +68,12 @@ pub(super) fn enc_small(n: i64, ep: Ep) -> Ep {
     }
 }
 
-/// The nested `enc_term(acmp, make_small(n), ep, dflags, off_heap)` of funs, which has a
-/// `LOCAL_EXT` header of its own.
+/// The nested `enc_term(acmp, make_small(n), ep, dflags, off_heap)` of a fun, a call as in erts, so
+/// that the walk has one place for its integers. erts passes `DFLAG_LOCAL_EXT` on, and the integer
+/// gets a header of its own, which `encode_size_struct_int` does not count and the decoder does not
+/// take; the header belongs to the outermost term.
 // Port of erts/emulator/beam/external.c (enc_term_int, FUN_DEF), OTP-29.1.1.
-pub(super) fn enc_term_small(n: i64, ep: Ep, dflags: u64) -> Ep {
-    if dflags & DFLAG_LOCAL_EXT == 0 {
-        return enc_small(n, ep);
-    }
-    let lext_hash = ep.put_int8(121);
-    let start = lext_hash.add(4);
-    let end = enc_small(n, start);
-    lext_hash.put_int32(local_term_hash(start.bytes(end.offset_from(start))));
-    end
+#[inline(never)]
+pub(super) fn enc_term_small(n: i64, ep: Ep) -> Ep {
+    enc_small(n, ep)
 }

@@ -240,6 +240,62 @@ impl MonLnkDist {
     }
 }
 
+/// The monitors and links of a connection while its `mtx` is held.
+pub struct MonLnkDistLocked<'a> {
+    dist: &'a MonLnkDist,
+    alive: raw::MonLnkDistGuard<'a>,
+}
+
+impl MonLnkDist {
+    /// `erts_mtx_lock(&mld->mtx)` around a walk; `None` once the connection is dead, whose lists
+    /// belong to its cleanup.
+    pub fn locked(&self) -> Option<MonLnkDistLocked<'_>> {
+        let alive = self.lock();
+        alive
+            .is_alive()
+            .then_some(MonLnkDistLocked { dist: self, alive })
+    }
+}
+
+impl MonLnkDistLocked<'_> {
+    /// `orig_name_monitors`, then `monitors`.
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
+    // {monitor_list, Node}), OTP-29.1.1.
+    pub fn monitors_foreach<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &self,
+        mut f: impl FnMut(MonitorRef<'_, I, O, S>),
+    ) {
+        let mut each = |node| {
+            f(MonitorRef {
+                node,
+                _monitor: PhantomData,
+            })
+        };
+        self.dist.roots.with_live(&self.alive, |roots| {
+            let mut node = roots.orig_name_monitors.map(first_postorder);
+            while let Some(current) = node {
+                node = next_postorder(current);
+                each(current);
+            }
+            list_foreach(roots.monitors, each);
+        });
+    }
+
+    /// `erts_link_list_foreach(mld->links, ...)`.
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
+    // {link_list, Node}), OTP-29.1.1.
+    pub fn links_foreach(&self, mut f: impl FnMut(LinkRef<'_>)) {
+        self.dist.roots.with_live(&self.alive, |roots| {
+            list_foreach(roots.links, |node| {
+                f(LinkRef {
+                    node,
+                    _link: PhantomData,
+                })
+            });
+        });
+    }
+}
+
 impl MonLnkDistCleanup {
     /// Release the detached entry's reference after draining the four roots.
     // Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.

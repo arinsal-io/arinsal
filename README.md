@@ -1,132 +1,138 @@
 <p align="center"><img src="assets/banner.svg" alt="Arinsal" width="100%"></p>
 
-# Arinsal
+Arinsal is a performance-focused Erlang runtime. It runs your existing Erlang, Elixir and Gleam code, and aims to run it
+faster, with more operations per second and less memory.
 
-Arinsal is an experimental research project and a drop-in replacement for the Erlang runtime system (ERTS). It runs the same `.beam` files and OTP libraries without changes, so Erlang and Elixir code runs as is.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="docs/benchmarks/results.md">Benchmarks</a> ·
+  <a href="docs/status.md">Compatibility</a> ·
+  <a href="https://github.com/arinsal-io/arinsal/releases">Releases</a>
+</p>
 
-**Status: alpha.** Every change is checked with test suites of OTP itself.
+> [!IMPORTANT]
+> Arinsal is alpha software and not yet a complete replacement for the runtime of Erlang/OTP. Run your own tests on it
+> before you rely on it.
 
-[Documentation](docs/README.md) · [Installation](docs/install.md) · [Versions](docs/versions.md) · [Compatibility](docs/status.md) · [Security](SECURITY.md)
+## Why
 
-## Try it
+Erlang makes the hard parts of a service easy to think about: a million processes, a crash that stays where it
+happened, an upgrade without downtime. CPU time is another matter. As long as a service waits for databases and sockets,
+nobody notices. Once it spends its time on JSON, maps and ETS tables, each of the usual ways out has a price: more
+servers, a NIF that can take the whole node down, or a service in another language with a network in between.
 
-One archive holds everything; nothing else has to be installed, and an Erlang
-that is already there is not touched:
+Arinsal is another way out: a faster runtime for the same code. It loads the same `.beam` files and saves work while it
+runs them, so that you need the others later, or not at all. It does not replace a good NIF for heavy number crunching.
+
+## Install
+
+With [asdf](https://asdf-vm.com):
 
 ```sh
-VERSION=29.1.1-3
-TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
-mkdir arinsal-$VERSION
-curl -fL https://github.com/arinsal-io/arinsal/releases/download/v$VERSION/arinsal-$VERSION-$TARGET.tar.gz | tar -xz -C arinsal-$VERSION
-./arinsal-$VERSION/bin/erl
+asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
+asdf install arinsal 29.1.1-3
 ```
+
+[mise](https://mise.jdx.dev) takes [the same plugin](docs/install.md#mise). The version is that of Erlang/OTP, followed by
+[the number of the Arinsal release](docs/versions.md).
+
+The installation contains the Erlang/OTP libraries and does not touch an Erlang that is already there. It runs on Linux
+(x86-64 and arm64, glibc 2.39 or later) and on macOS 15 (Apple silicon). [Installation](docs/install.md) lists the
+system libraries, the `-wx` build with observer, and the archives for a manual installation.
+
+## Switch a project
+
+Change one line in `.tool-versions`:
+
+```diff
+-erlang 29.1.1
++arinsal 29.1.1-3
+ elixir 1.20.4-otp-29
+```
+
+If your project is on an older OTP release, move it to 29.1.1 first. Then work as before:
+
+```sh
+mix test
+```
+
+`erl`, `erlc` and `escript` now come from Arinsal, and so does the runtime that `mix release` packs into a release. The
+first line of `erl` shows which runtime you are on:
 
 ```text
 Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-3] [64-bit] ...
 ```
 
-### In your project
-
-With [asdf](https://asdf-vm.com) (or [mise](docs/install.md#mise)), add the plugin:
-
-```sh
-asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
-```
-
-Put Arinsal into `.tool-versions` in place of `erlang`, next to an Elixir built
-for the same OTP release:
-
-```text
-arinsal 29.1.1-3
-elixir 1.20.4-otp-29
-```
-
-Then work as before:
-
-```sh
-asdf install
-mix test
-```
-
-Arinsal provides `erl`, `erlc` and `escript`, so Erlang and Elixir tools use it
-as is, and `mix release` packs it into your release. To go back to ERTS, put the
-`erlang 29.1.1` line back; both read the same `.beam` files.
-
-The version `29.1.1-3-wx` also has wx and observer for desktop use.
-[Installation](docs/install.md) lists the system libraries each platform needs.
+To go back, restore the old line. Both runtimes read the same `.beam` files, so nothing has to be compiled again.
 
 ## Performance
 
-Arinsal is already faster than ERTS and uses less memory and CPU: see the [benchmarks](docs/benchmarks/results.md). The main goal of the project is to widen this lead with every release.
+A runtime can save work that no program can see. Take a fold that counts requests in a map of eight counters. A map
+never changes in Erlang, so each step copies it to change one number. Arinsal
+[writes into the old map](docs/runtime/maps-in-place-update.md) when it can prove that nobody else holds it, and copies
+when it cannot.
 
-[The documentation](docs/README.md) describes each optimisation: what OTP does, what Arinsal does instead, and what stays the same.
+Single library functions, from the largest gain to none:
 
-## Platforms
+| | Input | ERTS | Arinsal | |
+|---|---|--:|--:|--:|
+| `lists:foldl/3` | 1,000 elements, map of 8 counters | 53.5 µs | 7.0 µs | −87 % |
+| `binary:match/2` | 1 KB | 166 ns | 56 ns | −67 % |
+| `ets:select/2` | 100 rows | 2.71 µs | 1.26 µs | −54 % |
+| `Enum.map/2` | 100 elements | 737 ns | 453 ns | −39 % |
+| `ets:lookup/2` | 1,000 rows | 20.7 ns | 14.9 ns | −28 % |
+| `json:decode/1` | 1 KB | 5.78 µs | 4.39 µs | −24 % |
+| `lists:foldl/3` | 1,000 elements, map of 4 statistics | 11.0 µs | 10.4 µs | −6 % |
+| `lists:foldl/3` | 100 integers | 192 ns | 194 ns | no difference |
 
-- Linux on x86-64
-- Linux on arm64 (aarch64)
-- macOS on Apple Silicon (arm64)
+Of [128 such cases](docs/benchmarks/results.md), 122 are faster, and in the other 6 the measurement shows no difference.
+The geometric mean of the time is 33 % lower. These are small loops on one scheduler, without messages, sockets or
+timers. They say little about your service, so measure that yourself.
+
+Some things cost more than in ERTS. Under load a node can [hold more memory](docs/runtime/segment-cache.md): with heaps
+of mixed sizes on 16 schedulers the peak was 323 MB instead of 254 MB. It goes back to the system two to three seconds
+after the load. When there are more runnable threads than cores, a waiting process can be
+[overtaken](docs/runtime/wake-affinity.md) for longer. Each [page about an optimisation](docs/README.md#optimisations)
+names its price.
+
+<sub>Arinsal 29.1.1-3 and Erlang/OTP 29.1.1, 27 December 2026, AMD Ryzen 7 9700X, Ubuntu 26.04.1. Median of 10 starts of
+the runtime. [How it is measured, and how to repeat it](docs/benchmarks/README.md).</sub>
+
+## Compatibility
+
+The target is Erlang/OTP 29.1.1. Only its runtime system, ERTS, is replaced. `kernel`, `stdlib`, the compiler and all
+other applications are those of OTP, and NIFs and drivers load without changes.
+[What Arinsal replaces](docs/scope.md) has the details.
+
+Results, messages and errors should be those of ERTS 29.1.1. If yours differ, that is a bug in Arinsal:
+[open an issue](https://github.com/arinsal-io/arinsal/issues). Two things differ on purpose. Numbers that describe the
+runtime itself, such as reductions and the memory of a process, can be different. And where we found that ERTS crashes
+or returns a wrong result, Arinsal usually does not repeat it.
+
+On 25 December 2026 we compiled 67 open-source projects, among them Phoenix, Ecto and Oban, and ran their tests on both
+runtimes: about 56,000 tests on x86-64 Linux, with a development build. No test failed every time on one runtime and
+never on the other. [The table](tools/eco/README.md#result) has each project.
+
+## Status
+
+**Works today:** Erlang, Elixir and Gleam projects, releases, distribution, tracing, hot code loading, NIFs and
+drivers, on the three platforms above.
+
+**Not there yet:** Windows, Intel Macs, and OTP versions other than 29.1.1. The package has no `jinterface` and no ODBC
+driver. Some cases of the OTP test suites still fail: CI runs 21 of these suites, and
+[the recorded results](tools/otp_suites/baseline) show each case on both runtimes.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build Arinsal from source and run its tests. Please report
+vulnerabilities [privately](SECURITY.md).
 
 ## The name
 
-ERTS is the Erlang runtime system. Erts is also a village in Andorra,
-right next to Arinsal. The village of Arinsal is bigger and sits higher up the
-mountain—so this runtime takes its name from the neighbor next door.
-
-## What is in the repository
-
-Arinsal includes a BEAM virtual machine and bytecode loader, runtime support
-such as terms, processes, scheduling, and ETS, plus a command-line executable.
-The workspace also contains compatibility tests, examples, and benchmarks
-comparing Arinsal with ERTS.
-
-## Build from source
-
-Requires the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml)
-and a C compiler (no installed Erlang/OTP is needed). Packaging the full OTP
-libraries also requires OpenSSL development headers.
-
-Clone the repository and initialize the pinned Erlang/OTP submodule:
-
-```sh
-git clone https://github.com/arinsal-io/arinsal.git
-cd arinsal
-./tools/otp_sources.sh build
-cargo build --release --bin arinsal
-```
-
-A plain `git clone --recursive` also works (shallow checkout of `third_party/otp`);
-`./tools/otp_sources.sh build` keeps the checkout minimal by omitting ERTS C
-sources and OTP test suites. Contributors who need the ERTS C sources or OTP
-test suites should run `./tools/otp_sources.sh dev` (see
-[CONTRIBUTING.md](CONTRIBUTING.md)).
-
-The executable is named `arinsal`. For example, to print its version:
-
-```sh
-cargo run --bin arinsal -- --version
-```
-
-See [`arinsal-io/arinsal-demo`](https://github.com/arinsal-io/arinsal-demo) for an Elixir
-application used to compare workloads on Arinsal and ERTS.
-
-## Tests
-
-The argument-parser differential tests use the installed OTP emulator as a
-reference. They resolve the OTP root from `ARINSAL_OTP_ROOT` or from `erl` on
-`PATH`. They launch `erlexec` directly and set `PROGNAME=erl`. This avoids
-changes in a package wrapper's script name from changing Erlang launch
-arguments.
-
-Run the argument-parser differential tests with:
-
-```sh
-cargo nextest run -p arinsal_args
-```
-
-Set `ARINSAL_OTP_ROOT` to the directory reported by `code:root_dir()` to select
-an OTP installation explicitly.
+ERTS is the Erlang runtime system. Erts is also a village in Andorra, right next to Arinsal. Arinsal is bigger and
+sits higher up the mountain.
 
 ## License
 
-Arinsal is licensed under Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE).

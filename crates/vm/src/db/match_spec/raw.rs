@@ -491,7 +491,11 @@ pub(super) fn terms<'a>(pointer: *const u64, n: usize) -> &'a [Term] {
     unsafe { std::slice::from_raw_parts(pointer.cast::<Term>(), n) }
 }
 
+/// A map of more than 32 pairs for an expression of a match program. Out of line, whatever a profile
+/// says: the build and the sort behind it are larger than the instruction loop of `db_prog_match`,
+/// and inside it they take the registers of a scan that builds no map.
 // Port of erts/emulator/beam/erl_db_util.c (db_prog_match: matchMkHashMap), OTP-29.1.1.
+#[inline(never)]
 pub(super) fn match_mk_hashmap(heap: &mut ProcessHeap, pairs: &[[Term; 2]]) -> Term {
     if pairs.is_empty() {
         return arinsal_maps::erts_empty_map();

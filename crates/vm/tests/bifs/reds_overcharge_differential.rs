@@ -437,8 +437,8 @@ const LIST_CASES: &[Case] = &[
 
 const MAPS: &[usize] = &[1, 32, 33, 1_000, 100_000];
 /// Above 128 keys, `erts_qsort` seeds its pivot from scheduler-local random state (up to 128 the
-/// seed is fixed and only addresses vary), so constructor charges vary
-/// between runs on both sides: both are sampled and their distributions compared.
+/// seed is fixed and only addresses vary), so constructor charges vary between runs of OTP: it is
+/// sampled, and Arinsal must charge no more than the lowest sample.
 const MAP_BUILD_SIZES: &[usize] = &[1, 32, 33, 1_000, 100_000];
 const MAP_BUILD_REFERENCE_SAMPLES: usize = 20;
 /// erl_map.c: the YCF-yielding constructors and projections, flat and hashmap.
@@ -936,10 +936,6 @@ impl Range {
             max: values[values.len() - 1],
         }
     }
-
-    fn contains(&self, value: i64) -> bool {
-        (self.min..=self.max).contains(&value)
-    }
 }
 
 impl std::fmt::Display for Range {
@@ -1019,7 +1015,7 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
                 continue;
             }
             let function = function_name(case, size);
-            let random_pivot = size > 128
+            let places_records = size > 32
                 && matches!(
                     case.name,
                     "from_list"
@@ -1029,7 +1025,8 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
                         | "from_list_prefix"
                         | "from_keys_prefix"
                 );
-            let sample_count = if random_pivot {
+            // OTP draws the pivot of its quicksort at random.
+            let sample_count = if places_records {
                 MAP_BUILD_REFERENCE_SAMPLES
             } else {
                 1
@@ -1058,12 +1055,14 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
                 actual.ins,
                 actual_samples[0].2
             );
-            let passed = if random_pivot {
-                // Both runtimes draw the qsort pivot at random: compare the distributions.
-                expected.reds.contains(actual.reds.median)
-                    && actual.reds.contains(expected.reds.median)
-                    && expected.ins.contains(actual.ins.median)
-                    && actual.ins.contains(expected.ins.median)
+            let passed = if places_records {
+                // The records of a large map are placed by their hash, not compared until they
+                // are sorted (docs/runtime/map-building.md): less work, fewer reductions. The
+                // two loops over the list stay, with 40 turns for one reduction.
+                let loops = 2 * size as i64 / 40;
+                actual.reds.max <= expected.reds.min
+                    && actual.ins.max <= expected.ins.min
+                    && actual.reds.min >= loops
             } else {
                 // A call-traced case has no slack: its reduction count is exact.
                 let tolerance = if case.exact {

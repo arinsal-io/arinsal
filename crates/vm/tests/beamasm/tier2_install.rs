@@ -291,7 +291,7 @@ fn breakpoint_and_call_count_exclusion() {
     );
 }
 
-/// NIF exclusion: `erlang:load_nif/2` sets `ERTS_ASM_BP_FLAG_CALL_NIF_EARLY`, unlinking the
+/// NIF exclusion: `erlang:load_nif/2` unlinks the
 /// region of the NIF function (`unlinks.nif`) while the other function keeps its region; after
 /// `load_nif` finishes, a compile of the NIF function installs nothing (`excluded`).
 #[test]
@@ -329,6 +329,92 @@ fn load_nif_exclusion_and_unlink() {
         actual,
         OwnedTerm::Tuple(vec![OwnedTerm::Int(1), OwnedTerm::Int(1)])
     );
+}
+
+const NIF_RUNNING_ERL_SOURCE: &str = r#"
+-module(tier2_nif_running).
+-nifs([count/2]).
+-export([load/1, count/2, run/2]).
+
+load(Path) -> erlang:load_nif(Path, 0).
+
+count(0, Acc) -> {erl, Acc};
+count(N, Acc) -> count(N - 1, Acc + 1).
+
+%% `Workers` processes count inside the region of `count/2` while the library replaces it.
+run(Path, Workers) ->
+    Total = 1 bsl 40,
+    Self = self(),
+    Pids = [spawn(fun() -> Self ! {self(), count(Total, 0)} end) || _ <- lists:seq(1, Workers)],
+    receive after 100 -> ok end,
+    Running = [process_info(P, current_function) || P <- Pids],
+    ok = load(Path),
+    Results = [receive {P, R} -> R after 60000 -> timeout end || P <- Pids],
+    {lists:usort(Running),
+     lists:usort([case R of
+                      {nif, N, A} when N + A =:= Total, A > 0 -> ok;
+                      Other -> Other
+                  end || R <- Results])}.
+"#;
+
+const NIF_RUNNING_C_SOURCE: &str = r#"
+#include "erl_nif.h"
+
+static ERL_NIF_TERM count(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return enif_make_tuple3(env, enif_make_atom(env, "nif"), argv[0], argv[1]);
+}
+
+static ErlNifFunc nif_funcs[] = {
+    {"count", 2, count, 0}
+};
+
+ERL_NIF_INIT(tier2_nif_running, nif_funcs, NULL, NULL, NULL, NULL)
+"#;
+
+/// `load_nif` replaces a function while processes run inside its region: some are scheduled
+/// out at a yield of the region, some run it on another scheduler until the stop. Every one of
+/// them leaves the region through the baseline body behind the native stub and makes its next
+/// call into the library, so each result is `{nif, N, Acc}` with nothing counted twice or lost.
+fn load_nif_with_processes_inside_the_region(flags: &[&str]) {
+    let dir = arinsal_difftest::ScratchDir::new("arinsal-tier2-nif-running");
+    let beam = crate::common::erl_beam("tier2_nif_running", NIF_RUNNING_ERL_SOURCE)
+        .expect("erlc compiles the test module");
+    let so_base = compile_nif_so(dir.path(), "tier2_nif_running", NIF_RUNNING_C_SOURCE);
+    let actual = eval(
+        flags,
+        &[&beam],
+        &format!(
+            "M = tier2_nif_running, \
+             {{module, M}} = code:ensure_loaded(M), \
+             true = tier2_probe:install(M, count, 2), \
+             {{erl, 1000}} = M:count(1000, 0), \
+             Nif0 = tier2_probe:unlinks(nif), \
+             {{Running, Results}} = M:run(\"{}\", 12), \
+             {{case Running of [{{current_function, {{M, count, 2}}}}] -> in_count; _ -> Running end, \
+               case Results of [ok] -> ok; _ -> Results end, \
+               tier2_probe:installed(M, count, 2), tier2_probe:unlinks(nif) - Nif0}}",
+            so_base.display()
+        ),
+    );
+    similar_asserts::assert_eq!(
+        actual,
+        OwnedTerm::Tuple(vec![
+            OwnedTerm::Atom("in_count".into()),
+            OwnedTerm::Atom("ok".into()),
+            OwnedTerm::Atom("false".into()),
+            OwnedTerm::Int(1),
+        ])
+    );
+}
+
+#[test]
+fn load_nif_with_processes_inside_the_region_on_one_scheduler() {
+    load_nif_with_processes_inside_the_region(&["+S", "1:1"]);
+}
+
+#[test]
+fn load_nif_with_processes_inside_the_region_on_many_schedulers() {
+    load_nif_with_processes_inside_the_region(&["+S", "8:8"]);
 }
 
 /// Module purge removes every installed region of the purged instance from `RegionTable`,

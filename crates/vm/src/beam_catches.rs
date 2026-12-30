@@ -3,6 +3,7 @@
 
 mod raw;
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::code_ix::{erts_active_code_ix, erts_staging_code_ix};
@@ -34,14 +35,16 @@ const DEFAULT_TABSIZE: u32 = 1024;
 /// End of a module's catch list (`(unsigned)-1`).
 pub(crate) const BEAM_CATCHES_NIL: u32 = u32::MAX;
 
-/// `static struct bc_pool bccix[ERTS_NUM_CODE_IX]`.
-static BCCIX: [BcPool; ERTS_NUM_CODE_IX] = [const { BcPool::empty() }; ERTS_NUM_CODE_IX];
+erts_cache_aligned! {
+    /// `static struct bc_pool bccix[ERTS_NUM_CODE_IX]`.
+    static BCCIX: [BcPool; ERTS_NUM_CODE_IX] = [const { BcPool::empty() }; ERTS_NUM_CODE_IX];
+}
 
 /// Installs the initial catch area shared by each code index, before schedulers start.
 // Port of erts/emulator/beam/beam_catches.c:59-75 (beam_catches_init), OTP-29.1.1.
 pub(crate) fn beam_catches_init() {
     let table = raw::alloc(DEFAULT_TABSIZE);
-    for pool in &BCCIX {
+    for pool in BCCIX.iter() {
         pool.free_list.store(-1, Relaxed);
         pool.high_mark.store(0, Relaxed);
         pool.tabsize.store(DEFAULT_TABSIZE, Relaxed);

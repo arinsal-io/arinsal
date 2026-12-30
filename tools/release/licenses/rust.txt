@@ -1,0 +1,56 @@
+Libraries in it, under the MIT licence below:
+
+  addr2line 0.25.1, Copyright (c) 2016-2018 The gimli Developers
+  adler2 2.0.1
+  backtrace, Copyright (c) 2014 Alex Crichton
+  compiler_builtins, Copyright (c) 2009-2016 by the contributors listed in CREDITS.TXT
+    (https://github.com/llvm/llvm-project/blob/main/compiler-rt/CREDITS.TXT)
+  crossbeam (std::sync::mpmc), Copyright (c) 2019 The Crossbeam Project Developers
+  gimli 0.32.3, Copyright (c) 2015 The Rust Project Developers
+  hashbrown 0.17.1, Copyright (c) 2016 Amanieu d'Antras
+  libm, Copyright (c) 2018 Jorge Aparicio
+  memchr 2.7.6, Copyright (c) 2015 Andrew Gallant
+  miniz_oxide 0.8.9,
+    Copyright 2013-2014 RAD Game Tools and Valve Software
+    Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+    Copyright (c) 2017 Frommi
+    Copyright (c) 2017-2024 oyvindln
+  musl (parts of libm), Copyright (c) 2005-2020 Rich Felker, et al.
+    Much of the math library code (src/math/* and src/complex/*) is
+    Copyright (c) 1993,2004 Sun Microsystems or
+    Copyright (c) 2003-2011 David Schultz or
+    Copyright (c) 2003-2009 Steven G. Kargl or
+    Copyright (c) 2003-2009 Bruce D. Evans or
+    Copyright (c) 2008 Stephen L. Moshier or
+    Copyright (c) 2017-2018 Arm Limited
+  object 0.37.3, Copyright (c) 2015 The Gimli Developers
+  rustc-demangle 0.1.27, Copyright (c) 2014 Alex Crichton
+
+compiler_builtins is also under Apache-2.0 WITH LLVM-exception: the text of the STL's licence
+in this file. The Unicode tables of the standard library: see Unicode Character Database.
+
+Copyright (c) The Rust Project Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

@@ -350,23 +350,28 @@ impl IntRange {
 
     /// Interval bounds for `self bsl other` (`beam_bounds:bounds('bsl', ...)`).
     pub fn bsl(self, other: Self) -> Self {
-        let Some((c, d)) = other.min.zip(other.max) else {
+        let Some(c) = other.min.filter(|&c| c >= 0) else {
             return Self::ANY;
         };
-        if c < 0 || d >= 63 {
-            return Self::ANY;
-        }
         let shift_l = |v: i64, s: i64| -> Option<i64> {
-            let shifted = i128::from(v) << (s as u32);
-            i64::try_from(shifted).ok()
+            if v == 0 {
+                return Some(0);
+            }
+            let s = u32::try_from(s).ok().filter(|&s| s < 64)?;
+            i64::try_from(i128::from(v) << s).ok()
         };
-        let min = self
-            .min
-            .and_then(|a| Some(shift_l(a, c)?.min(shift_l(a, d)?)));
-        let max = self
-            .max
-            .and_then(|b| Some(shift_l(b, c)?.max(shift_l(b, d)?)));
-        Self { min, max }
+        // A shift moves an integer away from zero, by the smallest count the least. A bound that
+        // the largest count moves needs that count; one on the near side of zero holds without.
+        let away = |v: i64| other.max.and_then(|d| shift_l(v, d));
+        let near = |v: i64| shift_l(v, c).unwrap_or(v);
+        Self {
+            min: self
+                .min
+                .and_then(|a| if a >= 0 { Some(near(a)) } else { away(a) }),
+            max: self
+                .max
+                .and_then(|b| if b <= 0 { Some(near(b)) } else { away(b) }),
+        }
     }
 
     /// Tight interval bounds for `min(self, other)`.
@@ -411,98 +416,168 @@ fn next_pow2_mask(x: u64) -> u64 {
 mod tests {
     use super::IntRange;
 
-    /// Endpoints of the test domain; `None` is an unbounded side.
-    const ENDS: [Option<i64>; 12] = [
-        None,
-        Some(-5),
-        Some(-4),
-        Some(-3),
-        Some(-2),
-        Some(-1),
-        Some(0),
-        Some(1),
-        Some(2),
-        Some(3),
-        Some(4),
-        Some(5),
-    ];
+    /// `min..=max` for all `ends` and an unbounded side.
+    fn ranges(ends: &[i64]) -> Vec<IntRange> {
+        let ends: Vec<Option<i64>> = [None]
+            .into_iter()
+            .chain(ends.iter().copied().map(Some))
+            .collect();
+        let all = ends
+            .iter()
+            .flat_map(|&min| ends.iter().map(move |&max| (min, max)));
+        all.filter_map(|(min, max)| IntRange::new(min, max))
+            .collect()
+    }
 
-    fn ranges() -> Vec<IntRange> {
-        let mut out = Vec::new();
-        for min in ENDS {
-            for max in ENDS {
-                if let Some(r) = IntRange::new(min, max) {
-                    out.push(r);
-                }
-            }
+    /// Whether a result, a small integer or a large one, is in `r`.
+    fn holds(r: IntRange, v: i128) -> bool {
+        r.min.is_none_or(|lo| i128::from(lo) <= v) && r.max.is_none_or(|hi| v <= i128::from(hi))
+    }
+
+    /// `bsl`/`bsr` as BEAM computes them: a negative count shifts the other way. `None` when the
+    /// result does not fit the test's integers.
+    fn shift_left(x: i128, n: i128) -> Option<i128> {
+        match u32::try_from(n) {
+            Ok(n) if x == 0 || n < x.unsigned_abs().leading_zeros() => Some(x << n.min(127)),
+            // No integer of the test has the room for a count above `u32` either.
+            _ if n > 0 => (x == 0).then_some(0),
+            _ => Some(x >> n.unsigned_abs().min(127)),
         }
-        out
-    }
-
-    /// Members of `r`; an unbounded side reaches past every bounded endpoint.
-    fn members(r: IntRange) -> impl Iterator<Item = i64> {
-        r.min.unwrap_or(-12)..=r.max.unwrap_or(12)
-    }
-
-    fn holds(r: IntRange, v: i64) -> bool {
-        r.min.is_none_or(|lo| lo <= v) && r.max.is_none_or(|hi| v <= hi)
-    }
-
-    /// `bsl`/`bsr` as BEAM computes them: a negative count shifts the other way.
-    fn shift_left(x: i64, n: i64) -> i64 {
-        if n >= 0 { x << n } else { x >> -n }
     }
 
     type Binary = (
         &'static str,
         fn(IntRange, IntRange) -> IntRange,
-        fn(i64, i64) -> Option<i64>,
+        fn(i128, i128) -> Option<i128>,
     );
 
-    /// Every binary transfer function contains the result of every pair of members: a range
-    /// that misses one makes the compiler fold a test that can go the other way.
-    #[test]
-    fn binary_bounds_contain_every_result() {
-        let ops: [Binary; 12] = [
-            ("+", IntRange::bounds_add, |x, y| Some(x + y)),
-            ("-", IntRange::bounds_sub, |x, y| Some(x - y)),
-            ("*", IntRange::bounds_mul, |x, y| Some(x * y)),
-            ("div", IntRange::int_div, |x, y| (y != 0).then(|| x / y)),
-            ("rem", IntRange::bounds_rem, |x, y| (y != 0).then(|| x % y)),
-            ("band", IntRange::band, |x, y| Some(x & y)),
-            ("bor", IntRange::bor, |x, y| Some(x | y)),
-            ("bxor", IntRange::bxor, |x, y| Some(x ^ y)),
-            ("bsl", IntRange::bsl, |x, y| Some(shift_left(x, y))),
-            ("bsr", IntRange::bsr, |x, y| Some(shift_left(x, -y))),
-            ("min", IntRange::min_of, |x, y| Some(x.min(y))),
-            ("max", IntRange::max_of, |x, y| Some(x.max(y))),
-        ];
-        let ranges = ranges();
-        for (name, bounds, eval) in ops {
-            for &l in &ranges {
-                for &r in &ranges {
+    const BINARY: [Binary; 12] = [
+        ("+", IntRange::bounds_add, |x, y| Some(x + y)),
+        ("-", IntRange::bounds_sub, |x, y| Some(x - y)),
+        ("*", IntRange::bounds_mul, |x, y| Some(x * y)),
+        ("div", IntRange::int_div, |x, y| (y != 0).then(|| x / y)),
+        ("rem", IntRange::bounds_rem, |x, y| (y != 0).then(|| x % y)),
+        ("band", IntRange::band, |x, y| Some(x & y)),
+        ("bor", IntRange::bor, |x, y| Some(x | y)),
+        ("bxor", IntRange::bxor, |x, y| Some(x ^ y)),
+        ("bsl", IntRange::bsl, shift_left),
+        ("bsr", IntRange::bsr, |x, y| shift_left(x, -y)),
+        ("min", IntRange::min_of, |x, y| Some(x.min(y))),
+        ("max", IntRange::max_of, |x, y| Some(x.max(y))),
+    ];
+
+    /// Every transfer function contains the result of every pair of members: a range that misses
+    /// one makes the compiler fold a test that can go the other way.
+    fn assert_sound(lefts: &[IntRange], rights: &[IntRange], members: &[i128]) {
+        let of = |r: IntRange| members.iter().copied().filter(move |&v| holds(r, v));
+        for (name, bounds, eval) in BINARY {
+            for &l in lefts {
+                for &r in rights {
                     let out = bounds(l, r);
-                    for x in members(l) {
-                        for y in members(r) {
-                            if let Some(v) = eval(x, y) {
-                                assert!(
-                                    holds(out, v),
-                                    "{l:?} {name} {r:?} = {out:?} misses {x} {name} {y} = {v}"
-                                );
-                            }
+                    for x in of(l) {
+                        for v in of(r).filter_map(|y| eval(x, y)) {
+                            assert!(holds(out, v), "{l:?} {name} {r:?} = {out:?} misses {v}");
                         }
                     }
                 }
             }
         }
+        for &r in lefts.iter().chain(rights) {
+            for x in of(r) {
+                assert!(holds(r.bounds_neg(), -x), "- {r:?} misses {x}");
+                assert!(holds(r.bnot(), !x), "bnot {r:?} misses {x}");
+            }
+        }
+    }
+
+    /// A known positive integer shifted to the left by an unknown count stays at least itself: a
+    /// `1 bsl N` is no zero divisor.
+    #[test]
+    fn a_shift_to_the_left_moves_away_from_zero() {
+        let from = |min| IntRange {
+            min: Some(min),
+            max: None,
+        };
+        assert_eq!(IntRange::exact(1).bsl(from(0)), from(1));
+        assert_eq!(IntRange::exact(3).bsl(from(2)), from(12));
+        let below = IntRange {
+            min: None,
+            max: Some(-4),
+        };
+        assert_eq!(IntRange::exact(-1).bsl(from(2)), below);
+        assert_eq!(IntRange::exact(1).bsl(from(-1)), IntRange::ANY);
+    }
+
+    /// All ranges with ends in -9..=9 or none: both signs, a power of two and the numbers beside
+    /// it on each side of zero. An unbounded side has members past every end.
+    #[test]
+    fn bounds_of_small_ranges_contain_every_result() {
+        let ends: Vec<i64> = (-9..=9).collect();
+        let members: Vec<i128> = (-12..=12).chain([-33, -16, 16, 31]).collect();
+        let ranges = ranges(&ends);
+        assert_sound(&ranges, &ranges, &members);
+    }
+
+    /// Ranges that end where small integers, the bounds themselves and shift counts do.
+    #[test]
+    fn bounds_at_the_limits_contain_every_result() {
+        let ends = [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1 << 60),
+            -(1 << 59) - 1,
+            -(1 << 59),
+            -3,
+            -1,
+            0,
+            1,
+            5,
+            (1 << 59) - 1,
+            1 << 59,
+            1 << 60,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let past = [-(1 << 63) - 5, -7, 4, 7, (1 << 58) + 3, (1 << 63) + 5];
+        let members: Vec<i128> = ends.iter().map(|&e| e.into()).chain(past).collect();
+        let wide = ranges(&ends);
+        assert_sound(&wide, &wide, &members);
+
+        let counts = [-64, -1, 0, 1, 4, 59, 60, 62, 63, 64, 100];
+        let members: Vec<i128> = members
+            .into_iter()
+            .chain(counts.iter().map(|&n| n.into()))
+            .chain([-200, 126, 200])
+            .collect();
+        assert_sound(&wide, &ranges(&counts), &members);
     }
 
     #[test]
-    fn unary_bounds_contain_every_result() {
-        for r in ranges() {
-            for x in members(r) {
-                assert!(holds(r.bounds_neg(), -x), "- {r:?} misses {x}");
-                assert!(holds(r.bnot(), !x), "bnot {r:?} misses {x}");
+    fn set_operations_keep_every_member() {
+        let ends: Vec<i64> = (-5..=5).collect();
+        let ranges = ranges(&ends);
+        for &l in &ranges {
+            for &r in &ranges {
+                for v in -8..=8 {
+                    let (in_l, in_r) = (holds(l, v), holds(r, v));
+                    assert_eq!(
+                        l.meet(r).is_some_and(|m| holds(m, v)),
+                        in_l && in_r,
+                        "{l:?} meet {r:?}: {v}"
+                    );
+                    if in_l || in_r {
+                        assert!(holds(l.join(r), v), "{l:?} join {r:?} misses {v}");
+                        assert!(holds(l.widen(r), v), "{l:?} widen {r:?} misses {v}");
+                    }
+                }
+            }
+            for gone in -6..=6 {
+                for v in (-8..=8).filter(|&v| holds(l, v) && v != i128::from(gone)) {
+                    assert!(
+                        l.subtract_singleton(gone).is_some_and(|m| holds(m, v)),
+                        "{l:?} without {gone} misses {v}"
+                    );
+                }
             }
         }
     }

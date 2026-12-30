@@ -387,11 +387,13 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
     let (first, kept) = FINISH_LINE_BP.with_pending(|inner| {
         if inner.stage == 0 {
             inner.stage = 1;
-            inner
+            let instance = inner
                 .instance
                 .take()
-                .expect("pending line breakpoint module")
-                .set_line_breakpoint(inner.line, inner.enable);
+                .expect("pending line breakpoint module");
+            crate::code_ix::erts_change_running_code(|change| {
+                instance.set_line_breakpoint(change, inner.line, inner.enable);
+            });
             return (true, None);
         }
         (false, inner.process.take())

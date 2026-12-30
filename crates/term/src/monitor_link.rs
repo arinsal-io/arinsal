@@ -42,7 +42,7 @@ mod signal;
 mod tree;
 
 use dist::MonLnkDistRoots;
-pub use dist::{MonLnkDist, MonLnkDistCleanup};
+pub use dist::{MonLnkDist, MonLnkDistCleanup, MonLnkDistLocked};
 pub use key_order::{KeyOrder, PidOrder, ReferenceOrder};
 use link::{ELink, ILink, elink_of};
 pub use link::{Link, LinkMut, LinkRef};

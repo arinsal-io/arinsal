@@ -6,8 +6,6 @@
 
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
-use crate::raw;
-
 static LOCAL_NODE_HASH: AtomicU32 = AtomicU32::new(0);
 
 /// `erts_late_init_external`: the hash that identifies this node in `LOCAL_EXT`, from the host
@@ -177,16 +175,17 @@ impl IovBlockHashWalk {
     }
 
     /// `erts_iov_block_hash` with `*sizep = size` over `iov[first..vlen]` of the encoder's
-    /// I/O vector: the hash when done, and the bytes hashed.
-    pub(super) fn step(
+    /// I/O vector, whose element `ix` has the bytes `iov(ix)`: the hash when done, and the bytes
+    /// hashed.
+    pub(super) fn step<'a>(
         &mut self,
-        iov: &raw::ObufMeta<'_>,
+        iov: impl Fn(usize) -> &'a [u8],
         vlen: usize,
         size: usize,
     ) -> (Option<u32>, usize) {
         const N: usize = 12;
         let first = self.first;
-        let iov = |vix: usize| iov.iov_bytes(first + vix);
+        let iov = |vix: usize| iov(first + vix);
         let vlen = vlen - first;
         let mut buf = [0u8; N];
         let mut vix = self.vix;
@@ -229,10 +228,11 @@ impl IovBlockHashWalk {
                         }
                         vix += 1;
                         if vix == vlen {
-                            // `no_final_bytes = bsz`, as erts: only the last copy's bytes
-                            // are final (a buffer filled from several elements loses the
-                            // earlier ones; erl's own decoder then rejects the hash).
-                            final_len = bsz;
+                            // All bytes collected. erts has `no_final_bytes = bsz`, those of
+                            // the last element only: when several elements hold the last bytes,
+                            // the hash is not the one of the flat bytes, and the node refuses
+                            // the term that it wrote.
+                            final_len = bix;
                             break 'done;
                         }
                         ix = 0;
@@ -274,7 +274,7 @@ pub fn local_term_hash(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod block_hash_tests {
-    use super::{BlockHashWalk, block_hash};
+    use super::{BlockHashWalk, IovBlockHashWalk, LocalHash, block_hash};
 
     fn bytes(len: usize) -> Vec<u8> {
         (0..len).map(|ix| (ix * 37 + 11) as u8).collect()
@@ -311,6 +311,68 @@ mod block_hash_tests {
             assert!(seen.insert(block_hash(&longer, 7)));
             for seed in [0, 6, 8, 0x8000_0007] {
                 assert_ne!(block_hash(&block, seed), block_hash(&block, 7));
+            }
+        }
+    }
+    /// The hash of `iov[first..]`, `size` bytes in a step, after a check of the steps.
+    fn iov_hash(iov: &[&[u8]], first: usize, size: usize) -> u32 {
+        let total: usize = iov[first..].iter().map(|bytes| bytes.len()).sum();
+        let mut walk = IovBlockHashWalk {
+            state: LocalHash::new(7),
+            first,
+            tot_len: 0,
+            vix: 0,
+            ix: 0,
+        };
+        let mut hashed = 0;
+        loop {
+            let (hash, step) = walk.step(|ix| iov[ix], iov.len(), size);
+            hashed += step;
+            if let Some(hash) = hash {
+                assert_eq!(hashed, total);
+                return hash;
+            }
+            assert_eq!(step, size - size % LocalHash::BLOCK + LocalHash::BLOCK);
+        }
+    }
+
+    /// Every length up to 40 cut at every two places: elements of no byte, the last bytes in one,
+    /// two or three elements, and a step that ends at each of them.
+    #[test]
+    fn an_io_vector_has_the_hash_of_its_flat_bytes_for_every_cut() {
+        for len in 0..=40 {
+            let block = bytes(len);
+            let flat = block_hash(&block, 7);
+            for a in 0..=len {
+                for b in a..=len {
+                    let iov = [&[1, 2, 3][..], &block[..a], &block[a..b], &block[b..]];
+                    for size in [0, 11, 12, 13, 24, 1000] {
+                        assert_eq!(iov_hash(&iov, 1, size), flat, "{len} at {a}, {b} by {size}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The last bytes in up to 11 elements, with elements of no byte between them.
+    #[test]
+    fn an_io_vector_of_short_elements_has_the_hash_of_its_flat_bytes() {
+        for len in 1..=60 {
+            let block = bytes(len);
+            let flat = block_hash(&block, 7);
+            for piece in 1..=13 {
+                for empty in [false, true] {
+                    let mut iov: Vec<&[u8]> = Vec::new();
+                    for bytes in block.chunks(piece) {
+                        iov.push(bytes);
+                        if empty {
+                            iov.push(&[]);
+                        }
+                    }
+                    for size in [0, 12, 30, 1000] {
+                        assert_eq!(iov_hash(&iov, 0, size), flat, "{len} in {piece} by {size}");
+                    }
+                }
             }
         }
     }

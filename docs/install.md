@@ -81,6 +81,7 @@ The archive contains:
 | `bin/epmd`, `bin/erl_call`, `bin/run_erl`, `bin/to_erl` | the programs for distributed and embedded nodes |
 | `bin/arinsal` | another name of `bin/erl`; `arinsal --version` prints the release |
 | `lib/arinsal/otp` | the installation in the layout of Erlang/OTP: `bin`, `erts-17.1`, `lib`, `releases`, `usr` |
+| `LICENSE`, `NOTICE` | the licence of Arinsal, its origin, and the licences of the other code in the package |
 | `SHA256SUMS` | checksums of the files in the archive: `sha256sum -c SHA256SUMS` |
 
 On macOS use `shasum -a 256 -c` in place of `sha256sum -c`. The unpacked

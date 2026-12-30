@@ -27,7 +27,9 @@ pub const DB_TABLE_WORDS: usize = size_of::<DbTable>() / size_of::<u64>();
 pub const MEM_COUNTER_ID: usize = 1;
 
 // Port of erts/emulator/beam/erl_db.c (erts_ets_misc_mem_size), OTP-29.1.1.
-static ETS_MISC_MEM_SIZE: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    static ETS_MISC_MEM_SIZE: AtomicUsize = AtomicUsize::new(0);
+}
 
 // Port of erts/emulator/beam/erl_db.c (init_db), OTP-29.1.1.
 static ERTS_ETS_RWMTX_SPIN_COUNT: std::sync::atomic::AtomicI32 =
@@ -107,6 +109,7 @@ pub use self::table_ref::{DbTablePtr, NewTable, Tid};
 pub(in crate::db) use self::table_ref::{SharedTable, TableReference};
 pub(crate) use self::update_handle::DbUpdateHandle;
 pub(in crate::db) use self::update_handle::DbUpdateU;
+use arinsal_thr_progress::erts_cache_aligned;
 use db_alloc::erts_db_alc_mem_update;
 mod dbterm;
 pub mod flxctr;
@@ -140,8 +143,8 @@ pub use tree_select::{
 use arinsal_arith::{ArithError, big};
 use arinsal_term::raw::Tuple;
 use arinsal_term::{
-    Atom, HeapAlloc, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError,
-    VecHeap, atoms, cmp, copy_term, exact_eq,
+    Atom, HeapAlloc, HeapReservation, MagicBin, Term, TermBuilder, TermError, VecHeap, atoms, cmp,
+    copy_term, exact_eq,
 };
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -509,6 +512,8 @@ struct InsertListCtx {
     pending: std::collections::VecDeque<PreparedObject>,
     member_cursor: Option<usize>,
     destroy_copied: bool,
+    /// The loop stopped after it had paid for its next iteration (`ycf_consume_iteration`).
+    consumed: bool,
 }
 
 /// The magic payload retained by the trapped process and, while busy, the table.
@@ -538,7 +543,8 @@ impl DbTable {
     /// creation options: callers do it before taking the table's write lock.
     // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash: the term is copied by
     // `new_dbterm` before the bucket lock is taken for set tables), OTP-29.1.1.
-    pub fn prepare_object(
+    #[inline]
+    pub(crate) fn prepare_object(
         table_type: TableType,
         compressed: bool,
         keypos: usize,
@@ -575,26 +581,6 @@ impl TableReadGuard<'_> {
 pub struct Db;
 
 arinsal_term::magic_payload!(TableReference => db_table_tid_destructor, finalize_table_tid);
-
-/// `{Key, Objects}` for `db_*_lookup`, or `'$end_of_table'` without a key: the objects are the
-/// `db_get` result of the key, copied under the same table lock.
-// Port of erts/emulator/beam/erl_db_hash.c (db_copy_key_and_objects_hash) and erl_db_tree.c
-// (db_copy_key_and_objects_tree), OTP-29.1.1.
-fn db_key_and_objects(
-    tb: &TableReadGuard<'_>,
-    key: Option<Term>,
-    ret: &mut ProcessHeapHandle<'_>,
-) -> Result<Term, EtsError> {
-    let Some(key) = key else {
-        return Ok(Term::atom(atoms::EOT));
-    };
-    let heap = LockedHeap::new(ProcessHeapHandle(&mut *ret.0), None);
-    let objects = (tb.common().meth.db_get)(tb, key, heap);
-    if objects.is_non_value() {
-        return Err(EtsError::BadArg);
-    }
-    Ok(TermBuilder::new(ret).tuple2(key, objects))
-}
 
 /// A table that is completely freed costs what it did before anything was stored in it.
 // Port of the ASSERT in erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash) and
@@ -983,7 +969,7 @@ impl DbTable {
             self.common().r#type & DB_FREQ_READ != 0,
         );
         drop(table);
-        if let Some(old) = old {
+        if let Some(mut old) = old {
             // `erts_db_free` of the old lock array after the table lock is released.
             old.free(&self.common().counters);
         }
@@ -1053,7 +1039,7 @@ impl Db {
 #[cfg(test)]
 mod lookup_state_tests;
 
-mod busy;
+pub(crate) mod busy;
 mod guard_state;
 mod lockless;
 mod owned_tables;

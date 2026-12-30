@@ -16,11 +16,13 @@
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
+pub mod cache_line;
 pub mod erl_alloc_types;
 pub mod erl_init;
 pub mod ethread;
 /// Thread-event and later-operation pointer primitives.
 pub mod raw;
+pub use cache_line::ErtsCacheAligned;
 pub use raw::{
     ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, InitOnceStatic, LaterOpHandle,
     erts_thr_progress_register_managed_thread, erts_thr_progress_register_unmanaged_thread,
@@ -308,15 +310,19 @@ struct Misc {
 #[repr(C, align(64))]
 struct UnmanagedRefc(AtomicUsize);
 
-/// `ErtsThrPrgr.current` has the atomic's natural alignment in OTP-29.1.1.
-static CURRENT: AtomicU64 = AtomicU64::new(0);
+erts_cache_aligned! {
+    /// `ErtsThrPrgr.current` has the atomic's natural alignment in OTP-29.1.1.
+    static CURRENT: AtomicU64 = AtomicU64::new(0);
+}
 
-/// The furthest progress value any thread has asked for (`erts_thr_progress_later`, a wakeup
-/// request). Beyond erts: erts' leader advances `current` on every managed continuation; here
-/// an active leader steps only while `current` has not reached this value, a block is pending,
-/// or it took over. Values are only compared with [`has_reached_this`], so the wrapped
-/// sequence works as for `current`.
-static DEMAND: AtomicU64 = AtomicU64::new(0);
+erts_cache_aligned! {
+    /// The furthest progress value any thread has asked for (`erts_thr_progress_later`, a wakeup
+    /// request). Beyond erts: erts' leader advances `current` on every managed continuation; here
+    /// an active leader steps only while `current` has not reached this value, a block is pending,
+    /// or it took over. Values are only compared with [`has_reached_this`], so the wrapped
+    /// sequence works as for `current`.
+    static DEMAND: AtomicU64 = AtomicU64::new(0);
+}
 
 /// Ask the leader to advance progress until it reaches `value`.
 #[inline]
@@ -366,7 +372,7 @@ pub fn debug_print_state() {
     eprintln!("-----------------------");
 }
 
-/// The process-wide `erts_thr_progress_current()` value.
+/// The process-wide `current_value()` value.
 // Port of erts/emulator/beam/erl_thr_progress.h:183-187, OTP-29.1.1.
 #[inline]
 pub fn current_value() -> u64 {
@@ -458,6 +464,8 @@ pub struct ErtsThrPrgrData {
     leader_umrefc_waiting: Cell<i32>,
     /// `leader_state.umrefc_ix.current`.
     leader_umrefc_current: Cell<usize>,
+    /// Beyond erts: the value of [`CODE_CHANGES`] at this thread's last instruction barrier.
+    code_changes: Cell<u64>,
 }
 
 impl std::ops::Deref for UnmanagedThrPrgrData {
@@ -698,7 +706,7 @@ fn block_managed_thread(tpd: &ErtsThrPrgrData) -> u32 {
         }
     }
     // Port of erl_thr_progress.c:1327 (`erts_code_ix_finalize_wait` in `block_thread`).
-    erts_code_ix_finalize_wait();
+    erts_code_ix_finalize_wait(tpd);
     cbp.finalize_wait();
     lflgs
 }
@@ -747,24 +755,94 @@ fn wakeup_unmanaged_blockers() {
     }
 }
 
-/// `outstanding_blocking_code_barriers` (code_ix.c).
-static OUTSTANDING_BLOCKING_CODE_BARRIERS: AtomicI32 = AtomicI32::new(0);
+erts_cache_aligned! {
+    /// The threads that have asked for a block of thread progress and not released it yet.
+    ///
+    /// Beyond erts, whose scheduler finds `ERTS_THR_PRGR_LFLG_BLOCK` in `update()` at every pass of
+    /// `erts_schedule`. A scheduler here calls `update()` by the reductions it executed
+    /// (docs/runtime/scheduler-duties.md), which a process that stays long in native code does not
+    /// count, so it reads this word at every pass and calls `update()` when it is not zero. `lflgs`
+    /// is written at each change of activity of any thread; this word only by a block.
+    static BLOCK_REQUESTS: AtomicU32 = AtomicU32::new(0);
+}
+
+/// Whether a thread waits for all others to block, or holds them blocked: the pass of
+/// `erts_schedule` that begins then reports its progress whatever the reductions since the
+/// last report, as every pass does in erts.
+#[inline(always)]
+pub fn erts_thr_progress_block_requested() -> bool {
+    BLOCK_REQUESTS.load(Ordering::Relaxed) != 0
+}
+
+erts_cache_aligned! {
+    /// The blocking code barriers of this node so far. Written with thread progress blocked.
+    ///
+    /// Beyond erts, whose `outstanding_blocking_code_barriers` (code_ix.c) goes back to zero after one
+    /// thread-progress round. Such a round does not wait for a thread that sleeps, so one that slept
+    /// through it would go on without the barrier; it finds this count changed whenever it wakes.
+    static CODE_CHANGES: AtomicU64 = AtomicU64::new(0);
+}
+
+#[cfg(debug_assertions)]
+erts_cache_aligned! {
+    /// The blocker of thread progress stored into code and has not issued the barrier yet. Only a
+    /// debug build keeps it, for [`erts_debug_code_stored`].
+    static CODE_STORED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+}
+
+/// Checks in a debug build that this thread may store into code that schedulers run, i.e. that it
+/// blocks thread progress, and has the unblock check that a code barrier followed the store.
+pub fn erts_debug_code_stored() {
+    debug_assert!(
+        erts_thr_progress_is_blocking(),
+        "a store into code that schedulers may be running"
+    );
+    #[cfg(debug_assertions)]
+    CODE_STORED.store(true, Ordering::Relaxed);
+}
 
 /// Port of erts/emulator/beam/erl_threads.h (`ERTS_THR_INSTRUCTION_BARRIER`), OTP-29.1.1.
 pub fn erts_thr_instruction_barrier() {
     raw::instruction_barrier();
 }
 
-/// Port of erts/emulator/beam/code_ix.c:642 (`erts_code_ix_finalize_wait`), OTP-29.1.1.
-pub fn erts_code_ix_finalize_wait() {
-    if OUTSTANDING_BLOCKING_CODE_BARRIERS.load(Ordering::Relaxed) != 0 {
-        erts_thr_instruction_barrier();
+/// Issues an instruction barrier on this thread, and on every other managed thread before it goes
+/// on after the block of thread progress that the caller holds.
+// Port of erts/emulator/beam/code_ix.c:612-640 (schedule_blocking_code_barriers,
+// erts_blocking_code_barrier), OTP-29.1.1.
+pub fn erts_blocking_code_barrier() {
+    debug_assert!(erts_thr_progress_is_blocking());
+    let changes = CODE_CHANGES.load(Ordering::Relaxed) + 1;
+    // The unblock publishes the count together with the changed code.
+    CODE_CHANGES.store(changes, Ordering::Release);
+    #[cfg(debug_assertions)]
+    CODE_STORED.store(false, Ordering::Relaxed);
+    erts_thr_instruction_barrier();
+    if let Some(tpd) = perhaps_thr_prgr_data().and_then(|tpd| tpd.managed()) {
+        tpd.code_changes.set(changes);
     }
 }
 
-/// Port of erts/emulator/beam/code_ix.c:46 (`outstanding_blocking_code_barriers`).
-pub fn outstanding_blocking_code_barriers() -> &'static AtomicI32 {
-    &OUTSTANDING_BLOCKING_CODE_BARRIERS
+/// A managed thread that waited, or that a block of thread progress stopped, goes on: it issues
+/// the instruction barrier of the code changes made meanwhile.
+// Port of erts/emulator/beam/code_ix.c:642 (`erts_code_ix_finalize_wait`), OTP-29.1.1.
+fn erts_code_ix_finalize_wait(tpd: &ErtsThrPrgrData) {
+    let changes = CODE_CHANGES.load(Ordering::Acquire);
+    if tpd.code_changes.get() != changes {
+        erts_thr_instruction_barrier();
+        tpd.code_changes.set(changes);
+    }
+}
+
+/// Checks in a debug build that this managed thread has issued an instruction barrier since the
+/// last change of code: called before it runs the code of a module.
+pub fn erts_debug_check_code_barrier(tpd: &ErtsThrPrgrData) {
+    debug_assert_eq!(
+        tpd.code_changes.get(),
+        CODE_CHANGES.load(Ordering::Acquire),
+        "code changed without an instruction barrier on this thread"
+    );
 }
 
 // Port of erts/emulator/beam/erl_thr_progress.c (leader_update), OTP-29.1.1.
@@ -963,7 +1041,7 @@ fn finalize_wait(tpd: &ErtsThrPrgrData) {
     if block_count_inc() {
         block_managed_thread(tpd);
     } else {
-        erts_code_ix_finalize_wait();
+        erts_code_ix_finalize_wait(tpd);
     }
     if update(tpd) {
         leader_update(tpd);
@@ -1065,6 +1143,9 @@ fn thr_progress_block(tpdp: raw::TpdPtr, wait: bool) -> u32 {
     if tpd.is_blocking.get() > 1 {
         return 0;
     }
+    // Before the flag, and until the unblock: also while this thread waits for the block of
+    // another one to end.
+    BLOCK_REQUESTS.fetch_add(1, Ordering::Relaxed);
     while misc.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
         block_thread(tpdp);
     }
@@ -1102,6 +1183,11 @@ fn thr_progress_unblock(tpdp: raw::TpdPtr) {
     if tpd.is_blocking.get() != 0 {
         return;
     }
+    #[cfg(debug_assertions)]
+    assert!(
+        !CODE_STORED.load(Ordering::Relaxed),
+        "schedulers go on after a store into code without a code barrier"
+    );
     let misc = intrnl().misc();
     let size = managed_no();
     let mut wakeup = true;
@@ -1131,6 +1217,7 @@ fn thr_progress_unblock(tpdp: raw::TpdPtr) {
         .fetch_or(BC_FLG_NOT_BLOCKING, Ordering::Release);
     misc.lflgs.fetch_and(!LFLG_BLOCK, MB_WRITE_ORDER);
     mb_after_write();
+    BLOCK_REQUESTS.fetch_sub(1, Ordering::Relaxed);
     wakeup_unmanaged_blockers();
     if wakeup {
         loop {
@@ -1276,6 +1363,7 @@ impl ErtsThrPrgrData {
             chk_next_ix: Cell::new(0),
             leader_umrefc_waiting: Cell::new(-1),
             leader_umrefc_current: Cell::new(0),
+            code_changes: Cell::new(0),
         }
     }
 }
@@ -2552,5 +2640,113 @@ mod tests {
             woke,
             "the blocked aux thread missed thr_progress_unblock's wakeup"
         );
+    }
+
+    /// A change of code reaches a thread that sleeps through it, and through any number of
+    /// thread-progress rounds after it: it issues the instruction barrier when it wakes. The
+    /// thread that changes the code and one that stood still have issued theirs.
+    #[test]
+    fn a_thread_that_slept_through_a_code_change_issues_its_barrier() {
+        crate::ethread::ethr_ts_event_key_create();
+        init_progress(2);
+        let asleep = AtomicBool::new(false);
+        let wake = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sleeper = register_managed_thread(1);
+                erts_thr_progress_active(sleeper, false);
+                erts_thr_progress_prepare_wait(sleeper);
+                asleep.store(true, Ordering::SeqCst);
+                while !wake.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                assert_ne!(
+                    sleeper.code_changes.get(),
+                    CODE_CHANGES.load(Ordering::SeqCst)
+                );
+                erts_thr_progress_finalize_wait(sleeper);
+                erts_debug_check_code_barrier(sleeper);
+                erts_thr_progress_prepare_wait(sleeper);
+                unregister_managed_thread();
+            });
+            let managed = register_managed_thread(0);
+            while !asleep.load(Ordering::SeqCst) {
+                scheduler_progress(managed);
+            }
+            for _ in 0..3 {
+                erts_thr_progress_block();
+                erts_blocking_code_barrier();
+                erts_thr_progress_unblock();
+                erts_debug_check_code_barrier(managed);
+            }
+            // The round after which erts forgets a blocking code barrier.
+            let later = erts_thr_progress_later(managed);
+            while !has_reached_value(later) {
+                scheduler_progress(managed);
+            }
+            wake.store(true, Ordering::SeqCst);
+            erts_thr_progress_active(managed, false);
+            erts_thr_progress_prepare_wait(managed);
+            unregister_managed_thread();
+        });
+    }
+
+    /// The check that schedulers make before they run a process finds a missing barrier.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "code changed without an instruction barrier on this thread")]
+    fn the_check_finds_a_missing_instruction_barrier() {
+        init_progress(1);
+        let managed = register_managed_thread(0);
+        CODE_CHANGES.fetch_add(1, Ordering::SeqCst);
+        erts_debug_check_code_barrier(managed);
+    }
+
+    /// A code barrier without the block of thread progress would leave the others running.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "erts_thr_progress_is_blocking")]
+    fn a_blocking_code_barrier_needs_the_block() {
+        init_progress(1);
+        register_managed_thread(0);
+        erts_blocking_code_barrier();
+    }
+
+    /// A store into code while the schedulers run, and one that no code barrier followed.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a store into code that schedulers may be running")]
+    fn the_check_finds_a_store_without_the_block() {
+        init_progress(1);
+        register_managed_thread(0);
+        erts_debug_code_stored();
+    }
+
+    /// A block is on request from before its flag until its unblock, a nested one within it.
+    #[test]
+    fn a_block_is_on_request_until_its_unblock() {
+        crate::ethread::ethr_ts_event_key_create();
+        init_progress(1);
+        register_managed_thread(0);
+        assert!(!erts_thr_progress_block_requested());
+        erts_thr_progress_block();
+        erts_thr_progress_block();
+        assert!(erts_thr_progress_block_requested());
+        erts_thr_progress_unblock();
+        assert!(erts_thr_progress_block_requested());
+        erts_thr_progress_unblock();
+        assert!(!erts_thr_progress_block_requested());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "schedulers go on after a store into code without a code barrier")]
+    fn the_check_finds_a_store_without_a_code_barrier() {
+        crate::ethread::ethr_ts_event_key_create();
+        init_progress(1);
+        register_managed_thread(0);
+        erts_thr_progress_block();
+        erts_debug_code_stored();
+        erts_thr_progress_unblock();
     }
 }

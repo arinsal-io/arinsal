@@ -16,6 +16,7 @@ use crate::natives::bif::{
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP};
 use arinsal_term::{ErtsCodePtr, Term, atoms};
+use arinsal_thr_progress::erts_cache_aligned;
 
 static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: crate::export::ExportPtr =
     crate::export::ExportPtr::new();
@@ -23,7 +24,9 @@ static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: crate::export::ExportPtr =
 pub(crate) static ERTS_LITERAL_AREA_COLLECTOR: crate::erl_process::ProcStatic =
     crate::erl_process::ProcStatic::new();
 
-static LATER_LITERAL_AREA_SWITCH: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+erts_cache_aligned! {
+    static LATER_LITERAL_AREA_SWITCH: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+}
 
 /// Initialize the `erts_internal` continuation installed by `init_release_literal_areas`.
 // Port of erts/emulator/beam/beam_bif_load.c:1575,1604 (init_release_literal_areas), OTP-29.1.1.

@@ -5,7 +5,9 @@
 // erts/emulator/beam/jit/beam_asm.h (erts_asm_bp_set_flag, erts_asm_bp_unset_flag),
 // OTP-29.1.1.
 
+use super::raw::{erts_write_code, erts_write_code_data};
 use super::*;
+use crate::code_ix::CodeChange;
 use arinsal_beamasm::common::beam_asm_h::{
     BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_TIER2, ErtsCodeInfo,
 };
@@ -15,11 +17,6 @@ use arinsal_term::Term;
 mod tests;
 
 impl crate::module::ModuleInstance {
-    /// `*erts_writable_code_ptr(inst, address) = bytes`.
-    fn write_code(&self, address: usize, bytes: &[u8]) {
-        super::raw::erts_write_code(self, address, bytes);
-    }
-
     fn read_byte(&self, address: usize) -> u8 {
         debug_assert!(self.contains_code(address));
         super::raw::read_code_u8(address)
@@ -27,7 +24,7 @@ impl crate::module::ModuleInstance {
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
     // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
-    pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
+    pub(crate) fn set_line_breakpoint(&self, change: &CodeChange, line: u32, enabled: bool) {
         let mut index = 0;
         while let Some(address) =
             crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr(), line, &mut index)
@@ -37,7 +34,7 @@ impl crate::module::ModuleInstance {
             {
                 // erts_install_line_breakpoint / erts_uninstall_line_breakpoint.
                 self.erts_unseal_module();
-                self.erts_asm_bp_toggle(address, enabled);
+                self.erts_asm_bp_toggle(change, address, enabled);
                 self.erts_seal_module();
             }
         }
@@ -58,11 +55,11 @@ impl crate::module::ModuleInstance {
     /// `erts_asm_bp_enable` / `erts_asm_bp_disable`: retargets the short jump at `address`
     /// (`jmp short .next; nop; .enabled: call breakpoint_handler; .next:`).
     // Port of erts/emulator/beam/jit/beam_asm.h:185-225 (x86_64 branch), OTP-29.1.1.
-    fn erts_asm_bp_toggle(&self, address: usize, enable: bool) {
+    fn erts_asm_bp_toggle(&self, change: &CodeChange, address: usize, enable: bool) {
         let (from, to) = if enable { (0x06, 0x01) } else { (0x01, 0x06) };
         debug_assert_eq!(self.read_byte(address), 0xEB);
         debug_assert_eq!(self.read_byte(address + 1), from);
-        self.write_code(address + 1, &[to]);
+        erts_write_code(change, self, address + 1, &[to]);
     }
 
     /// `erts_asm_bp_get_flags(ci_exec)`: the `breakpoint_flag` of the `ErtsCodeInfo` at `ci`.
@@ -72,26 +69,26 @@ impl crate::module::ModuleInstance {
     }
 
     // Port of erts/emulator/beam/jit/beam_asm.h:227-242 (erts_asm_bp_set_flag), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_set_flag(&self, ci: usize, flag: u8) {
+    pub(crate) fn erts_asm_bp_set_flag(&self, change: &CodeChange, ci: usize, flag: u8) {
         let at = ci + BREAKPOINT_FLAG_OFFSET;
         let current = self.read_byte(at);
         if current == 0 {
-            self.erts_asm_bp_toggle(ci + std::mem::size_of::<ErtsCodeInfo>(), true);
+            self.erts_asm_bp_toggle(change, ci + std::mem::size_of::<ErtsCodeInfo>(), true);
         }
-        self.write_code(at, &[current | flag]);
+        erts_write_code_data(self, at, [current | flag]);
     }
 
     // Port of erts/emulator/beam/jit/beam_asm.h:244-262 (erts_asm_bp_unset_flag), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_unset_flag(&self, ci: usize, flag: u8) {
+    pub(crate) fn erts_asm_bp_unset_flag(&self, change: &CodeChange, ci: usize, flag: u8) {
         let at = ci + BREAKPOINT_FLAG_OFFSET;
         let current = self.read_byte(at);
         if current == 0 {
             return;
         }
         let next = current & !flag;
-        self.write_code(at, &[next]);
+        erts_write_code_data(self, at, [next]);
         if next == 0 {
-            self.erts_asm_bp_toggle(ci + std::mem::size_of::<ErtsCodeInfo>(), false);
+            self.erts_asm_bp_toggle(change, ci + std::mem::size_of::<ErtsCodeInfo>(), false);
         }
     }
 
@@ -99,15 +96,18 @@ impl crate::module::ModuleInstance {
     /// `ErtsCodeInfo` is at `ci`, which has no flag: sets `ERTS_ASM_BP_FLAG_TIER2` and replaces
     /// the prologue word `EB 06 90 E8 <trampoline>` (`jmp short .next; nop; call
     /// i_breakpoint_trampoline`) with `EB 01 90 E9 <region>` (`jmp short .enabled; nop; jmp
-    /// region`) in one aligned 8-byte store, where `erts_asm_bp_enable` stores the one
-    /// displacement byte. A core fetches either word whole, never a mix. The caller holds the
-    /// code modification permission, kept the erts word ([`Self::erts_asm_bp_prologue`]) for
-    /// [`Self::erts_asm_bp_unlink_region`], and published the region's bytes and PC span
-    /// behind a code barrier.
+    /// region`), where `erts_asm_bp_enable` stores the one displacement byte. The caller holds
+    /// the code modification permission, kept the erts word ([`Self::erts_asm_bp_prologue`]) for
+    /// [`Self::erts_asm_bp_unlink_region`], and published the region's PC span.
     // Port of erts/emulator/beam/jit/beam_asm.h:185-242 (erts_asm_bp_enable,
     // erts_asm_bp_set_flag) and erts/emulator/beam/jit/x86/beam_asm_module.cpp:207-231
     // (emit_i_breakpoint_trampoline: the prologue bytes), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_link_region(&self, ci: usize, region_entry: usize) {
+    pub(crate) fn erts_asm_bp_link_region(
+        &self,
+        change: &CodeChange,
+        ci: usize,
+        region_entry: usize,
+    ) {
         let code = ci + std::mem::size_of::<ErtsCodeInfo>();
         debug_assert_eq!(self.erts_asm_bp_get_flags(ci), 0);
         assert!(code.is_multiple_of(8), "an aligned prologue word");
@@ -117,8 +117,8 @@ impl crate::module::ModuleInstance {
         );
         let linked = arinsal_beamasm::tier2_exit::tier2_linked_prologue(code, region_entry)
             .expect("region placed in its module's window");
-        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[ERTS_ASM_BP_FLAG_TIER2]);
-        self.write_code(code, &linked);
+        erts_write_code_data(self, ci + BREAKPOINT_FLAG_OFFSET, [ERTS_ASM_BP_FLAG_TIER2]);
+        erts_write_code(change, self, code, &linked);
     }
 
     /// The 8-byte prologue word of the function whose `ErtsCodeInfo` is at `ci`.
@@ -127,17 +127,16 @@ impl crate::module::ModuleInstance {
     }
 
     /// Beyond erts: undoes [`Self::erts_asm_bp_link_region`], storing the erts prologue word
-    /// back in one aligned 8-byte store, then clearing `ERTS_ASM_BP_FLAG_TIER2`. A core that
-    /// fetched the linked word still enters the region, which stays allocated until thread
-    /// progress; any other runs the baseline body.
+    /// back, then clearing `ERTS_ASM_BP_FLAG_TIER2`. The region stays allocated until thread
+    /// progress: a process may have stopped in it.
     // Port of erts/emulator/beam/jit/beam_asm.h:203-262 (erts_asm_bp_disable,
     // erts_asm_bp_unset_flag), OTP-29.1.1.
-    pub(crate) fn erts_asm_bp_unlink_region(&self, ci: usize, prologue: u64) {
+    pub(crate) fn erts_asm_bp_unlink_region(&self, change: &CodeChange, ci: usize, prologue: u64) {
         let code = ci + std::mem::size_of::<ErtsCodeInfo>();
         debug_assert_eq!(self.erts_asm_bp_get_flags(ci), ERTS_ASM_BP_FLAG_TIER2);
         debug_assert_eq!(self.read_byte(code + 3), 0xE9);
-        self.write_code(code, &prologue.to_le_bytes());
-        self.write_code(ci + BREAKPOINT_FLAG_OFFSET, &[0]);
+        erts_write_code(change, self, code, &prologue.to_le_bytes());
+        erts_write_code_data(self, ci + BREAKPOINT_FLAG_OFFSET, [0]);
     }
 
     /// Address of the code entry for this version's `-on_load` function.
@@ -152,9 +151,15 @@ impl crate::module::ModuleInstance {
     /// `prologue` bytes into its code on.
     // Port of erts/emulator/beam/erl_nif.c:5149-5160 (load_nif_1st_finisher: sys_memcpy behind
     // BEAM_ASM_FUNC_PROLOGUE_SIZE), OTP-29.1.1.
-    pub(crate) fn copy_call_nif(&self, ci: usize, code: &[u8], prologue: usize) {
+    pub(crate) fn copy_call_nif(
+        &self,
+        change: &CodeChange,
+        ci: usize,
+        code: &[u8],
+        prologue: usize,
+    ) {
         let code_exec = ci + std::mem::size_of::<ErtsCodeInfo>();
-        self.write_code(code_exec + prologue, &code[prologue..]);
+        erts_write_code(change, self, code_exec + prologue, &code[prologue..]);
     }
 
     /// `ci_rw->gen_bp = value` through the writable alias of the code.
@@ -162,7 +167,7 @@ impl crate::module::ModuleInstance {
     // OTP-29.1.1.
     pub(crate) fn write_gen_bp(&self, ci: usize, value: usize) {
         let at = ci + std::mem::offset_of!(ErtsCodeInfo, gen_bp);
-        self.write_code(at, &value.to_ne_bytes());
+        erts_write_code_data(self, at, value.to_ne_bytes());
     }
 
     /// `code_hdr->functions[index]`: the `ErtsCodeInfo` of the function with number `index`.

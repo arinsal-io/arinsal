@@ -111,7 +111,7 @@ fn monitor(
     if kind == Term::atom(atoms::PROCESS) {
         // `is_internal_pid`, then `is_atom` (a local name).
         if let Some(pid) = Pid::from_term(target) {
-            return monitor_process(p, Some(pid), Term::NIL, target, add_oflags, tag);
+            return monitor_process(p, pid.into(), Term::NIL, add_oflags, tag);
         }
         return monitor_process_other(p, target, add_oflags, tag);
     }
@@ -127,8 +127,8 @@ fn monitor_process_other(
     tag: Option<Term>,
 ) -> Term {
     if let Some(name) = target.as_atom() {
-        let pid = crate::register::whereis_proc(Some(p.process()), name);
-        return monitor_process(p, pid, target, target, add_oflags, tag);
+        let id = crate::register::whereis_name_to_term(p.process(), name);
+        return monitor_process(p, id, target, add_oflags, tag);
     }
     // `is_external_pid` of another node: the distribution.
     if let Some(dep) = crate::dist::monitor_dist_entry(target) {
@@ -145,12 +145,12 @@ fn monitor_process_other(
             return crate::dist::monitor_remote(p, target, add_oflags, tag, &dep);
         }
         // This node: a local name.
-        let pid = crate::register::whereis_proc(Some(p.process()), name);
-        return monitor_process(p, pid, Term::atom(name), target, add_oflags, tag);
+        let id = crate::register::whereis_name_to_term(p.process(), name);
+        return monitor_process(p, id, Term::atom(name), add_oflags, tag);
     }
     // A pid of another incarnation of this node never matches a live process.
     if target.classify() == arinsal_term::TermKind::Pid {
-        return monitor_process(p, None, Term::NIL, target, add_oflags, tag);
+        return crate::signals::monitor_old_incarnation(p, target, add_oflags, tag);
     }
     erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
 }
@@ -200,15 +200,15 @@ fn monitor_non_process(
 
 /// The `local_process` arm of `monitor`: one `erts_monitor_create` for both halves, the origin
 /// into `ERTS_P_MONITORS(c_p)`, the target half sent by `erts_proc_sig_send_monitor`; a target
-/// that does not exist gets the `noproc` DOWN.
+/// that does not exist gets the `noproc` DOWN. `id` is the pid, or what `name` was registered
+/// for: a port or `undefined` is no process, and the origin half keeps it.
 // Port of erts/emulator/beam/bif.c:779 (monitor: local_process) and erl_proc_sig_queue.c:2954
 // (erts_proc_sig_send_monitor), OTP-29.1.1.
 #[inline]
 fn monitor_process(
     p: &mut crate::CP<'_>,
-    pid: Option<Pid>,
+    id: Term,
     name: Term,
-    target: Term,
     add_oflags: u32,
     tag: Option<Term>,
 ) -> Term {
@@ -219,37 +219,32 @@ fn monitor_process(
         crate::natives::erl_bif_unique::erts_make_ref(p)
     };
     // No monitoring of self.
-    if pid == Some(me) {
+    if id == Term::from(me) {
         return ref_term;
     }
     // `erts_proc_sig_send_monitor(c_p, ...)` keeps both `c_p` and its scheduler data at the
     // proc_queue_signal call, where a normal scheduler holds the monitor as pending_signal.
-    if let Some(pid) = pid {
-        let (origin, target_half) = ProcessMonitor::create_with_oflags(
-            node_type::MONITOR_PROC,
-            ref_term,
-            add_oflags,
-            me.into(),
-            pid.into(),
-            name,
-            crate::signals::monitor_tag(tag),
-        );
-        p.monitors_mut().insert(origin);
-        match crate::erts_proc_sig_send_monitor(Some(p.process()), me.into(), pid, target_half) {
-            Ok(()) => {
-                if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
-                    std::hint::cold_path();
-                    // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
-                    p.prio_item_added(crate::receive::PrioItemType::Monitor);
-                }
-            }
-            Err(half) => {
-                crate::erl_proc_sig_queue::send_noproc_down_half(p, pid, half);
-            }
+    let (origin, target_half) = ProcessMonitor::create_with_oflags(
+        node_type::MONITOR_PROC,
+        ref_term,
+        add_oflags,
+        me.into(),
+        id,
+        name,
+        crate::signals::monitor_tag(tag),
+    );
+    p.monitors_mut().insert(origin);
+    let sent = match Pid::from_term(id) {
+        Some(pid) => {
+            crate::erts_proc_sig_send_monitor(Some(p.process()), me.into(), pid, target_half)
         }
-    } else {
-        crate::signals::send_noproc_down(p, me, ref_term, name, pid, target, add_oflags, tag);
+        None => Err(target_half),
+    };
+    if let Err(half) = sent {
+        std::hint::cold_path();
+        crate::process::erts_proc_sig_send_monitor_down(None, id, half, Term::atom(atoms::NOPROC));
     }
+    crate::signals::monitor_done(p, add_oflags);
     ref_term
 }
 

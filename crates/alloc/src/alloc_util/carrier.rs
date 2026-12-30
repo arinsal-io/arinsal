@@ -132,6 +132,9 @@ impl AllctrState {
             &mut self.mbc_list
         };
         carrier_list_link(list, crr);
+        if !sbc {
+            self.free_pages_link(crr);
+        }
     }
 
     /// Port of unlink_carrier, erl_alloc_util.c, OTP-29.1.1.

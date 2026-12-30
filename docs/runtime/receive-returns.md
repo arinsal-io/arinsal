@@ -1,30 +1,112 @@
 # Leaving a `receive` with an empty queue
 
-A `receive` first looks for a message. The JIT does this in a shared piece of code that every `receive` calls. With a message it returns to the clause that follows. With an empty queue OTP 29.1.1 takes the return address off the stack and jumps straight to the instruction that makes the process wait.
+A processor does not wait until it knows where a `return` goes. It guesses, and it is almost always right, because
+every return belongs to a call that it has seen before. But in a loop of `gen_server:call/2`, in which nothing
+unusual happens, exactly two returns per call were guessed wrong. Each time the processor had to throw away the work
+it had begun and start again at the right place.
 
-Arinsal returns in both cases, and a branch after the call goes to the wait. The process does the same steps, and the processor sees a return for every call.
+The cause was a single jump, in the code that every `receive` runs when its queue is empty. This page explains what
+a jump has to do with returns that come much later, and how the two wrong guesses went to zero without one
+instruction more.
 
-## Why
+## What was replaced
 
-A processor predicts where a return goes from a small stack of its own. Each call pushes an address, each return pops one. A call that is never returned from leaves its address on that stack. From then on every return pops the address of the call before the right one, and each of them is predicted wrong until the stack runs empty.
+| | OTP 29.1.1 | Arinsal |
+|---|---|---|
+| Structure | one shared piece of code that looks for a message, called by every `receive` | the same |
+| Way out with a message | return to the `receive` | the same |
+| Way out with an empty queue | forget the return address, jump straight to the wait | return with a flag; a branch after the call goes to the wait |
+| Calls and returns, as the processor sees them | one return is missing for each wait | in balance |
+| Size of a `receive` | x86-64: 20 bytes; arm64: 3 instructions | x86-64: 22 bytes; arm64: 3 instructions |
+| Wrongly predicted returns per `gen_server:call/2` | | 0.0, and 2.0 with the jump |
+| Cost | | on x86-64 two bytes for each `receive` |
 
-A process that waits in a `receive` does so at the bottom of a few Erlang calls, for example `gen:do_call`, `gen:call` and the function that called the server. When the reply comes, it returns through all of them. Each of these returns was predicted wrong.
+## How a processor predicts a return
 
-## What stays the same
+A modern core works on many instructions at the same time, far ahead of the one that is just being finished. When it
+meets a `return`, it does not know yet where the program goes on, because the return address must first be read from
+memory. For this it has a small stack of its own, the *return stack buffer*. Each `call` pushes the address after
+it, and each `return` pops one. As long as calls and returns come in pairs, the prediction is perfect, and it costs
+nothing.
 
-The process is suspended at the same instruction with the same stack, reductions and flags. Yielding in a `receive`, and handling signals that end or suspend the process, does not go through this return.
+The stack holds only addresses, though. It does not know which call an address came from. If a program leaves a
+function in another way than by a return, the address stays on the stack, and from then on every return finds the
+address of the call *before* the right one.
 
-The code of a `receive` is two bytes longer: the branch replaces loading the address of the wait.
+## A shortcut that costs more than it saves
 
-## Measured effect
+The JIT compiler of OTP compiles a `receive` in a sensible way. To look for the next message takes a lot of steps,
+so the code for it exists only once, and each `receive` calls it. If there is a message, this code returns, and the
+clauses of the `receive` follow.
 
-Ryzen 7 9700X (Zen 5), one scheduler, "Before" and "After" differ only in this change. The machine was shared with other work, and the cycles of repeated runs differed by more than this change saves, so only counts are given.
+If the queue is empty, the process has to wait, and the instruction for that is somewhere else in the function. OTP
+hands its address to the shared code. When no message is found, the shared code drops its return address and jumps
+directly to the wait. Why return first, if one knows where to go? This saves a branch in the `receive`. But for the
+processor it is a call without a return.
 
-| Loop of `gen_server:call/2` | Before | After |
+The price comes later. A process that waits in a `receive` does so at the bottom of some Erlang calls. In a
+`gen_server:call/2` with a pid two of them are open: our program has called `gen_server:call/2`, which has called the
+module `gen`. (The calls inside `gen` are tail calls and leave nothing behind.) When the answer has come, the process
+returns through both:
+
+```
+ return stack buffer after the jump                   the returns that follow
+
+ top →  address after the look for a message      ←  predicted for the return into gen_server:call
+        address in gen_server:call                ←  predicted for the return into our program
+        address in our program                    ←  predicted for the next return after that
+```
+
+The one address too many shifts all predictions by one, until the stack is empty. The two returns of the call are the
+two wrong guesses.
+
+## Returning in both cases
+
+The remedy is to return always. The shared code tells the `receive` by a flag whether it has found a message, and
+the `receive` begins with a branch: without a message, go to the wait. The processor predicts this branch from its
+history, like any other, and the return is in its place.
+
+It costs no instruction more, because the address of the wait does not have to be handed over any more. On arm64 the
+code has the same length, and on x86-64 it is two bytes longer.
+
+There are other ways out of this code: the process has used up its time slice, or a signal ends or suspends it.
+These leave it as in OTP. They are rare compared with a wait.
+
+## What a program can notice
+
+Nothing but the time. The process is suspended at the same instruction with the same stack, reductions and flags.
+
+## Measurements
+
+AMD Ryzen 7 9700X (x86-64), one scheduler, a loop of `gen_server:call/2`. "Jump" is Arinsal with the way out that OTP
+uses.
+
+| Per call | Jump | Return |
 |---|---:|---:|
-| mispredicted returns per call | 2.0 | 0.0 |
-| instructions per call | 6,266 | 6,266 |
+| wrongly predicted returns | 2.0 | 0.0 |
+| instructions | 6,266 | 6,266 |
 
-In a TCP proxy the returns after a wait are about 2 of the 20 mispredicted returns per transaction. Most of the others follow a system call, which leaves the processor's stack in the same state, and stay.
+We give counts and no times. The cycles of repeated runs differed by more than this change saves.
 
-Tests: `crates/vm/tests/beamasm/native_sig_fetch.rs`, and the byte comparison with the code of OTP 29.1.1 in `crates/vm/tests/beamasm/x86_module_dump.rs`, where this branch is the only expected difference of the instruction.
+Not every return can be saved in this way. In a TCP proxy about 20 returns per transaction are predicted wrong, and
+only about 2 of them came from waiting. Most of the others follow a system call, which leaves the return stack
+buffer in the same state.
+
+## Summary
+
+- A processor predicts returns with a small stack of the calls it has seen. The prediction needs one return for each
+  call.
+- OTP leaves the look for a message by a jump when the queue is empty. This makes the returns that follow go wrong.
+- Arinsal returns with a flag and then branches. The number of instructions is the same.
+
+## For those who change this code: comparing with the code of OTP
+
+The generated code is compared with that of OTP 29.1.1, and this is an intended difference. On x86-64 the shared
+code returns with the zero flag set when the queue is empty, and `jz` follows the call; on arm64 it returns zero in
+the register of the result, and `cbz` follows. The code after a `receive` can move by the two bytes, so the padding
+before a later local call may differ as well.
+
+The tests are `crates/vm/tests/beamasm/x86_module_dump.rs`, which compares every byte of a function and knows this
+difference, the comparison of the shared code with that of OTP in `crates/beamasm`, and
+`crates/vm/tests/beamasm/native_sig_fetch.rs`, which runs a `receive` against OTP while messages, exits, links,
+monitors and timeouts arrive.

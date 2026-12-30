@@ -2,9 +2,9 @@
 // Anchors: V8 `maglev-known-node-aspects.h` and `lib/compiler/src/beam_ssa_type.erl`, OTP-29.1.1.
 
 use super::{
-    BlockFacts, FactStats, OperandHint, TestOutcome, apply_op_operand_facts, eval_op_result,
-    eval_test, narrow_switch_default, narrow_test, switch_case_fact, try_fold_arith,
-    try_fold_mul_add, try_fold_pure_bif, try_fold_switch, try_fold_unary_arith,
+    BlockFacts, FactStats, TestOutcome, apply_op_operand_facts, eval_op_result, eval_test,
+    narrow_switch_default, narrow_test, switch_case_fact, try_fold_arith, try_fold_mul_add,
+    try_fold_pure_bif, try_fold_switch, try_fold_unary_arith,
 };
 use crate::liveness::Reads;
 use arinsal_opt_ir::{
@@ -26,7 +26,7 @@ pub fn optimize_ir(func: &mut FunctionIr) -> FactStats {
             }
         }
     }
-    run_fixpoint_and_simplify(func, &[], None, &mut stats);
+    run_fixpoint_and_simplify(func, None, &mut stats);
     stats
 }
 
@@ -36,7 +36,6 @@ pub fn optimize_ir(func: &mut FunctionIr) -> FactStats {
 #[inline(never)]
 pub(crate) fn run_fixpoint_and_simplify(
     func: &mut FunctionIr,
-    hints: &[OperandHint],
     literal_ty: Option<&dyn Fn(i64) -> TypeFact>,
     stats: &mut FactStats,
 ) {
@@ -46,17 +45,8 @@ pub(crate) fn run_fixpoint_and_simplify(
         return;
     }
 
-    // Index operand hints by block for O(1) lookup during transfer.
-    let mut block_hints: Vec<SmallVec<[(usize, ValueId, TypeFact); 2]>> =
-        vec![SmallVec::new(); n_blocks];
-    for h in hints {
-        if h.block.index() < n_blocks {
-            block_hints[h.block.index()].push((h.inst_idx, h.value, h.fact));
-        }
-    }
-
     // Initialize base value types from existing `ValueInfo::ty` and `consts`.
-    // `seed_ty` holds the sound pre-existing facts (Type chunk seeds or hand-built IR
+    // `seed_ty` holds the sound pre-existing facts (hand-built IR
     // preconditions) so subsequent fixpoint rounds never lose them.
     let mut seed_ty: Vec<TypeFact> = func.values.iter().map(|v| v.ty).collect();
     for &(v, c) in &func.consts {
@@ -103,11 +93,7 @@ pub(crate) fn run_fixpoint_and_simplify(
         let mut changed = false;
         for bi in 0..n_blocks {
             let b = &func.blocks[bi];
-            // 1. Compute block-entry `BlockFacts` from incoming edges, with the Type-chunk
-            // operand hints of the block's infallible prefix: every entry to `bi`
-            // unconditionally reaches those instructions, so their facts hold at its entry.
-            // They are part of the entry state the pass compares, or a block whose hint
-            // narrows its merged facts would differ from them on every pass.
+            // 1. Compute block-entry `BlockFacts` from incoming edges.
             let mut next_in = block_in[bi].clone();
             if bi > 0 {
                 let mut merged: Option<BlockFacts> = None;
@@ -131,21 +117,6 @@ pub(crate) fn run_fixpoint_and_simplify(
                     } else {
                         m
                     };
-                }
-            }
-            let infallible_prefix_end = b
-                .insts
-                .iter()
-                .position(|inst| {
-                    matches!(inst.op, IrOp::Guard { .. })
-                        || (inst.op.reexec_ref().is_some()
-                            && !matches!(inst.op, IrOp::CheckYield { .. }))
-                        || inst.op.is_impure()
-                })
-                .unwrap_or(b.insts.len());
-            for &(hk, hv, htf) in &block_hints[bi] {
-                if hk <= infallible_prefix_end {
-                    next_in.narrow(hv, htf, |id| val_ty[id.index()]);
                 }
             }
             if next_in != block_in[bi] {
@@ -202,19 +173,10 @@ pub(crate) fn run_fixpoint_and_simplify(
             }
 
             // 3. Step through instructions in block `bi`.
-            let hints_b = &block_hints[bi];
-            let mut hint_cursor = 0usize;
             let is_guard_fail_term = matches!(b.term, Terminator::GuardFailBranch { .. });
             let last_idx = b.insts.len().saturating_sub(1);
             let mut fail_facts: Option<BlockFacts> = None;
             for (k, inst) in b.insts.iter().enumerate() {
-                while hint_cursor < hints_b.len() && hints_b[hint_cursor].0 <= k {
-                    if hints_b[hint_cursor].0 == k {
-                        let (_, hv, htf) = hints_b[hint_cursor];
-                        cur_facts.narrow(hv, htf, |id| val_ty[id.index()]);
-                    }
-                    hint_cursor += 1;
-                }
                 if is_guard_fail_term && k == last_idx {
                     fail_facts = Some(cur_facts.clone());
                 }
@@ -238,11 +200,6 @@ pub(crate) fn run_fixpoint_and_simplify(
                         apply_op_operand_facts(op, &mut cur_facts, |id| val_ty[id.index()]);
                     }
                 }
-            }
-            while hint_cursor < hints_b.len() {
-                let (_, hv, htf) = hints_b[hint_cursor];
-                cur_facts.narrow(hv, htf, |id| val_ty[id.index()]);
-                hint_cursor += 1;
             }
 
             // 4. Record outgoing edge facts for the block terminator.
@@ -360,41 +317,37 @@ pub(crate) fn run_fixpoint_and_simplify(
     let mut const_map: HashMap<Const, ValueId> = func.consts.iter().map(|&(v, c)| (c, v)).collect();
     let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
 
-    for bi in 0..n_blocks {
-        let mut cur_facts = block_in[bi].clone();
-        let hints_b = &block_hints[bi];
-        let mut hint_cursor = 0usize;
+    for (bi, mut cur_facts) in block_in.iter().cloned().enumerate() {
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len());
         let mut force_term: Option<Terminator> = None;
         let mut last_folded_ok = false;
 
-        for (k, mut inst) in old_insts.into_iter().enumerate() {
-            while hint_cursor < hints_b.len() && hints_b[hint_cursor].0 <= k {
-                if hints_b[hint_cursor].0 == k {
-                    let (_, hv, htf) = hints_b[hint_cursor];
-                    let hv = resolve_subst(&subst, hv);
-                    cur_facts.narrow(hv, htf, |id| val_ty[id.index()]);
-                }
-                hint_cursor += 1;
-            }
+        for mut inst in old_insts {
             inst.op.for_each_use_mut(|v| *v = resolve_subst(&subst, *v));
             last_folded_ok = false;
 
             match &mut inst.op {
-                IrOp::Guard { test, args, reexec } => {
+                IrOp::Guard {
+                    test,
+                    args,
+                    reexec,
+                    reason,
+                } => {
+                    // The baseline has no test of a claim to remove.
+                    let removed = u32::from(*reason == ExitReason::FunctionClause);
                     match eval_test(*test, args, &cur_facts, |id| val_ty[id.index()]) {
                         TestOutcome::AlwaysTrue => {
-                            stats.guards_eliminated += 1;
-                            func.blocks[bi].removed_checks += 1;
+                            stats.guards_eliminated += removed as usize;
+                            func.blocks[bi].removed_checks += removed;
                             continue;
                         }
                         TestOutcome::AlwaysFalse => {
-                            stats.guards_eliminated += 1;
-                            func.blocks[bi].removed_checks += 1;
+                            stats.guards_eliminated += removed as usize;
+                            func.blocks[bi].removed_checks += removed;
                             force_term = Some(Terminator::ExitToBaseline {
                                 reexec: *reexec,
-                                reason: ExitReason::FunctionClause,
+                                reason: *reason,
                             });
                             break;
                         }
@@ -530,13 +483,6 @@ pub(crate) fn run_fixpoint_and_simplify(
             continue;
         }
 
-        while hint_cursor < hints_b.len() {
-            let (_, hv, htf) = hints_b[hint_cursor];
-            let hv = resolve_subst(&subst, hv);
-            cur_facts.narrow(hv, htf, |id| val_ty[id.index()]);
-            hint_cursor += 1;
-        }
-
         func.blocks[bi]
             .term
             .for_each_use_mut(|v| *v = resolve_subst(&subst, *v));
@@ -605,11 +551,10 @@ pub(crate) fn run_fixpoint_and_simplify(
     for (vi, &ty) in val_ty.iter().enumerate() {
         func.values[vi].ty = ty;
     }
-    // A block keeps the facts of the values read from there on, and what it knows ahead of the
-    // values it computes (the hints of its infallible prefix).
+    // A block keeps the facts of the values read from there on.
     let live = facts_live_in(func, &preds, &block_in);
     for ((b, facts), live) in func.blocks.iter_mut().zip(&block_in).zip(live) {
-        b.facts = facts.of_values(live.into_iter().chain(b.insts.iter().filter_map(|i| i.dst)));
+        b.facts = facts.of_values(live);
         b.facts.retain(|(v, tf)| *tf != val_ty[v.index()]);
     }
 
@@ -697,7 +642,6 @@ fn get_or_add_const(
     let v = ValueId(func.values.len() as u32);
     func.values.push(ValueInfo {
         kind: ValueKind::Tagged,
-        type_index: 0,
         ty,
     });
     val_ty.push(ty);
@@ -939,7 +883,6 @@ mod tests {
             consts: Vec::new(),
             values: vec![ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             }],
             reexecs: vec![point(0, 1, 16), point(1, 0, 32)],

@@ -75,7 +75,21 @@ run() ->
     [receive hello -> received after 5000 -> lost end |
      [{Kind, numbers(ref_to_list(Ref)), numbers(io_lib:format("~p", [Ref])),
        numbers(io_lib:format("~w", [[Ref]])), list_to_ref(ref_to_list(Ref)) =:= Ref,
-       ref_to_list(list_to_ref(ref_to_list(Ref))) =:= ref_to_list(Ref)} || {Kind, Ref} <- Refs]].
+       ref_to_list(list_to_ref(ref_to_list(Ref))) =:= ref_to_list(Ref)} || {Kind, Ref} <- Refs]]
+    ++ printed().
+%% The term printer keeps a magic reference that it prints resolvable (erl_printf_term.c, REF_DEF,
+%% erts_magic_ref_save_bin): list_to_ref/1 of its text is the reference, not only its numbers.
+printed() ->
+    Counters = atomics:new(1, []),
+    ok = atomics:put(Counters, 1, 42),
+    Table = ets:new(t, []),
+    true = ets:insert(Table, {key, value}),
+    Text = fun(Ref) -> lists:flatten(erts_internal:term_to_string(Ref, undefined)) end,
+    Printed = [{printed, try atomics:get(list_to_ref(Text(Counters)), 1) catch error:A -> A end,
+                try ets:lookup(list_to_ref(Text(Table)), key) catch error:B -> B end}],
+    %% The text holds no reference: a garbage collection frees counters that nobody uses any more.
+    42 = atomics:get(Counters, 1),
+    Printed.
 "##;
     let beam = reference
         .compile_named("ref_to_list_differential", source, &[])

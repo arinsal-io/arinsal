@@ -288,8 +288,9 @@ pub struct AllctrState {
     free_pages: FreePages,
     /// Whether the look under way, or the last one, has an odd number.
     look_odd: bool,
-    /// The carrier in `mbc_list` where the look under way goes on, 0 at its end.
-    look_at: usize,
+    /// The carriers of `mbc_list` with a free block that a look has to see yet, linked through
+    /// words of their own.
+    look_list: CarrierList,
 }
 
 /// The state of `AllctrState::free_pages`.
@@ -654,7 +655,7 @@ impl AllctrState {
                 FreePages::Never
             },
             look_odd: false,
-            look_at: 0,
+            look_list: CarrierList::default(),
         }
     }
 

@@ -22,10 +22,9 @@ fn tier2_elixir_scanner_matches_erl() {
         expr: "'Elixir.Tier2SqlScan':run(200)",
     }
     .assert_matches_erl(&[
-        // Their hot paths remove x86-64 instructions and none on aarch64.
+        // Its hot paths remove x86-64 instructions and none on aarch64.
         #[cfg(target_arch = "x86_64")]
         "Elixir.Tier2SqlScan:line_comment/3",
-        #[cfg(target_arch = "x86_64")]
         "Elixir.Tier2SqlScan:quoted/5",
         "Elixir.Tier2SqlScan:scan/3",
         "Elixir.Tier2SqlScan:scan_info/2",

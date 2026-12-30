@@ -591,10 +591,11 @@ impl HashLocks {
         }
     }
 
-    /// The `erts_rwmtx_size` of every lock and the `erts_db_free` of the array.
+    /// The `erts_rwmtx_size` of every lock and the `erts_db_free` of the array. `tb->nlocks` stays:
+    /// `db_create_hash` makes a table whose objects were all deleted with as many locks again.
     // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash,
     // db_hash_adapt_number_of_locks), OTP-29.1.1.
-    pub(in crate::db) fn free(mut self, counters: &FlxCtr) {
+    pub(in crate::db) fn free(&mut self, counters: &FlxCtr) {
         if let Some(slots) = self.slots.take() {
             let entries = self.entries(slots);
             for entry in entries {

@@ -70,9 +70,8 @@ pub use res_monitor::{
 pub use resources::{
     enif_alloc_resource, enif_get_resource, enif_init_resource_type, enif_keep_resource,
     enif_make_resource, enif_open_resource_type, enif_open_resource_type_x, enif_release_resource,
-    enif_sizeof_resource, erts_nif_call_tab_lock, erts_nif_call_tab_lock_init,
-    resource_data_for_type, resource_magic_orig_size, resource_stop, resource_stop_data,
-    resource_term, resource_type_atoms,
+    enif_sizeof_resource, resource_data_for_type, resource_magic_orig_size, resource_stop,
+    resource_stop_data, resource_term, resource_type_atoms,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -864,12 +863,10 @@ pub const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
 pub struct ErtsModuleNif {
     /// Flags and halt callbacks set by `enif_set_option` during load.
     options: UnsafeCell<EnvOptions>,
-    /// References from the code instance, native code, load finisher and resource types.
+    /// References from the code instance, native code and resource types.
     refc: AtomicIsize,
     /// References to native code from the instance, resource callbacks and scheduled calls.
     dynlib_refc: AtomicIsize,
-    /// Serializes access to the pending load finisher.
-    load_mtx: arinsal_alloc::ethread::ErtsMtx,
     /// The `dlopen` handle is cleared by `really_close_dynlib` before dropping its reference.
     handle: AtomicPtr<c_void>,
     unload_thr_counter: AtomicIsize,
@@ -1037,7 +1034,6 @@ impl NifImage {
             options: UnsafeCell::new(EnvOptions::default()),
             refc: AtomicIsize::new(2),
             dynlib_refc: AtomicIsize::new(1),
-            load_mtx: arinsal_alloc::ethread::ErtsMtx::new(),
             handle: AtomicPtr::new(self.library.map_or(ptr::null_mut(), DdllHandle::into_raw)),
             unload_thr_counter: AtomicIsize::new(-1),
             r#mod: AtomicPtr::new(module.cast_mut()),
@@ -1247,13 +1243,8 @@ fn nif_image(entry: *const ErlNifEntry, module: &str) -> Result<NifImage, NifErr
         // SAFETY: entry function names are terminated strings.
         let fname = cstr(fname_ptr).to_string_lossy().into_owned();
         let fptr = fptr.ok_or_else(|| NifError::BadLibrary("null NIF function".into()))?;
-        // Port of erts/emulator/beam/erl_nif.c:4868 (erts_load_nif flag check), OTP-29.1.1.
-        if flags != 0 && flags != ERL_NIF_DIRTY_JOB_IO_BOUND && flags != ERL_NIF_DIRTY_JOB_CPU_BOUND
-        {
-            return Err(NifError::BadLibrary(format!(
-                "Illegal flags field value {flags} for NIF {module}:{fname}/{arity}"
-            )));
-        }
+        // The flags are checked where the entry is bound to its function, in the order of the
+        // table (erl_nif.c:4868, erts_load_nif): an entry before it may fail first.
         functions.push(NifFunction {
             name: fname,
             arity,

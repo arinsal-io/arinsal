@@ -12,6 +12,7 @@
 //! facts, the facts every instruction of the region is emitted with, and every bounds check the
 //! passes removed.
 
+mod false_ranges;
 mod machine;
 mod region;
 mod value;
@@ -24,11 +25,13 @@ use crate::codegen::bs_cursor::insert_cursors;
 use crate::codegen::bs_peel::peel_loop_start_match;
 use crate::codegen::bs_position::sink_positions;
 use crate::codegen::homes::HomePlan;
-use crate::codegen::{arith_operand_type_hints, region_candidate, with_cons_loop};
+use crate::codegen::{region_candidate, with_cons_loop};
 use crate::image::ReplayedModule;
+use arinsal_beamasm::common::types::ArgType;
 use arinsal_beamops::{CoverageMode, LoaderState};
 use arinsal_opt_ir::{BsSize, Const, FunctionIr, IrOp};
 use arinsal_test_child::CommandExt as _;
+use arinsal_tier2_rt::Speculation;
 use num_traits::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -211,17 +214,14 @@ fn stages(index: &ModuleIndex, replayed: &ReplayedModule, function: usize) -> Op
     let (built, stats) = index
         .build_function_with_stats(&replayed.image, function)
         .ok()?;
-    let looped = with_cons_loop(built.clone(), true);
+    let looped = with_cons_loop(built.clone(), Speculation::Ranges);
     let peeled = peel_loop_start_match(&looped);
     let (sunk, _) = sink_positions(&peeled);
     let (last, plan) = match insert_cursors(&sunk) {
         Ok((ir, exits)) => {
             let plan = HomePlan::build_with_cursor_exits(&ir, exits)
                 .ok()
-                .map(|homes| {
-                    let hints = arith_operand_type_hints(&replayed.image, function);
-                    Region::new(&ir, homes, &hints)
-                });
+                .map(|homes| Region::new(&ir, homes));
             (Some(ir), plan)
         }
         Err(_) => (None, None),
@@ -245,7 +245,8 @@ fn stages(index: &ModuleIndex, replayed: &ReplayedModule, function: usize) -> Op
     }
     Some(Stages {
         irs,
-        installed: plan.is_some() && region_candidate(replayed, function, index, true).is_ok(),
+        installed: plan.is_some()
+            && region_candidate(replayed, function, index, Speculation::Ranges).is_ok(),
         plan,
         rounds: stats.loop_fixpoint_iters,
     })
@@ -266,10 +267,24 @@ struct Coverage {
 }
 
 /// Runs every exported function of `beam` on `tries` argument lists through every stage; returns
-/// the first difference.
-fn compare_module(beam: &[u8], tries: usize, seed: u64, seen: &mut Coverage) -> Result<(), String> {
-    let (replayed, _area, strings) = replay(beam);
+/// the first difference. With `claim`, the stages are built with this type for every register and
+/// what they are compared with without a type.
+fn compare_module(
+    beam: &[u8],
+    claim: Option<ArgType>,
+    tries: usize,
+    seed: u64,
+    seen: &mut Coverage,
+) -> Result<(), String> {
+    let (mut replayed, _area, strings) = replay(beam);
+    let (mut claimed, _claimed_area, _) = replay(beam);
+    if let Some(ty) = claim {
+        // Entry 0 is the one of an operand without a type.
+        replayed.image.types[1..].fill(ArgType::ANY);
+        claimed.image.types[1..].fill(ty);
+    }
     let index = ModuleIndex::new(&replayed.image);
+    let claimed_index = ModuleIndex::new(&claimed.image);
     let functions = replayed.image.functions.len();
     let program = Program {
         reference: (0..functions)
@@ -295,7 +310,7 @@ fn compare_module(beam: &[u8], tries: usize, seed: u64, seen: &mut Coverage) -> 
         else {
             continue;
         };
-        let Some(stages) = stages(&index, &replayed, f) else {
+        let Some(stages) = stages(&claimed_index, &claimed, f) else {
             continue;
         };
         seen.rounds = seen.rounds.max(stages.rounds);
@@ -492,7 +507,7 @@ fn compare_all(beams: &[(String, Vec<u8>)], tries: usize) -> Coverage {
     let differences: Vec<String> = beams
         .iter()
         .filter_map(|(name, beam)| {
-            let difference = compare_module(beam, tries, 1, &mut seen).err()?;
+            let difference = compare_module(beam, None, tries, 1, &mut seen).err()?;
             Some(format!("{name}: {difference}"))
         })
         .collect();

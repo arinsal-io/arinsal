@@ -3,12 +3,11 @@
 //! tag tests and overflow checks its code leaves out.
 
 use crate::codegen::homes::HomePlan;
-use crate::codegen::lower::{
-    emission_order, facts_after, incoming_facts, narrow_by_op_hints, term_edge_facts,
-};
+use crate::codegen::lower::{emission_order, facts_after, incoming_facts, term_edge_facts};
 use crate::facts::{BlockFacts, IdSet};
 use crate::self_loop::LoopPlan;
-use arinsal_opt_ir::{FunctionIr, TypeFact, ValueId};
+use arinsal_opt_ir::{FunctionIr, ValueId};
+use arinsal_tier2_rt::Speculation;
 use std::collections::HashMap;
 
 pub(super) struct Region {
@@ -22,14 +21,10 @@ pub(super) struct Region {
 impl Region {
     /// The walk of [`emit_ir_into_assembler`](crate::codegen::emit_ir_into_assembler) over
     /// `ir` with the functions it takes its facts from.
-    pub(super) fn new(
-        ir: &FunctionIr,
-        homes: HomePlan,
-        op_hints: &HashMap<u32, [TypeFact; 2]>,
-    ) -> Self {
+    pub(super) fn new(ir: &FunctionIr, homes: HomePlan) -> Self {
         let base_ty = |v: ValueId| ir.values[v.index()].ty;
         let nb = ir.blocks.len();
-        let loop_plan = LoopPlan::build(ir, &homes, true);
+        let loop_plan = LoopPlan::build(ir, &homes, Speculation::Ranges);
         let mut facts = vec![Vec::new(); nb];
         let mut edges: HashMap<(usize, usize), (BlockFacts, IdSet)> = HashMap::new();
         let mut done = vec![false; nb];
@@ -54,7 +49,6 @@ impl Region {
             let limit = homes.block_stop[b].unwrap_or(blk.insts.len());
             let mut passes = true;
             for inst in &blk.insts[..limit] {
-                narrow_by_op_hints(inst, &mut cur, op_hints, base_ty);
                 facts[b].push(cur.clone());
                 passes = facts_after(inst, &mut cur, &mut small, base_ty);
                 if !passes {

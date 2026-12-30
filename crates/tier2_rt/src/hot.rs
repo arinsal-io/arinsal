@@ -8,6 +8,7 @@
 // `c_p->current`), erts/emulator/beam/erl_process.c (erts_schedule: the schedule-out of the
 // process that ran; handle_aux_work), OTP-29.1.1.
 
+use crate::Speculation;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -168,17 +169,26 @@ pub struct CompileRequest {
     pub functions: Box<[u32]>,
     /// The requested functions' indices.
     pub functions_to_compile: Vec<u32>,
-    /// Functions compiled without speculation: the one recompile after an exit storm.
-    pub unspeculated: Vec<u32>,
+    /// Functions compiled with less than all speculation: the recompiles after an exit storm.
+    pub lowered: Vec<(u32, Speculation)>,
 }
 
 impl CompileRequest {
+    /// What the compile of `function` may assume.
+    pub fn speculation(&self, function: u32) -> Speculation {
+        self.lowered
+            .iter()
+            .find(|&&(f, _)| f == function)
+            .map_or(Speculation::Ranges, |&(_, level)| level)
+    }
+
     /// Adds what `other`, a request for the same load, asks for.
     fn merge(&mut self, other: CompileRequest) {
         debug_assert!(Arc::ptr_eq(&self.source, &other.source));
-        for f in other.unspeculated {
-            if !self.unspeculated.contains(&f) {
-                self.unspeculated.push(f);
+        for (f, level) in other.lowered {
+            match self.lowered.iter_mut().find(|(g, _)| *g == f) {
+                Some((_, own)) => *own = level.min(*own),
+                None => self.lowered.push((f, level)),
             }
         }
         for f in other.functions_to_compile {
@@ -319,7 +329,7 @@ mod tests {
             coverage_mode: 0,
             functions: Box::new([0]),
             functions_to_compile,
-            unspeculated: Vec::new(),
+            lowered: Vec::new(),
         }
     }
 

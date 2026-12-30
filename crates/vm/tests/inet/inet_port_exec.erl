@@ -476,14 +476,16 @@ caller_profiled_lists() ->
      end || Opts <- [[runnable_procs], [runnable_procs, exclusive],
                      [runnable_ports, runnable_procs, exclusive]]].
 
-%% `term_to_binary(T, [local])` is read back, and refused after any change. OTP does not read
-%% every result of `term_to_iovec(T, [local])` back; the same ones are refused.
+%% `term_to_binary(T, [local])` is read back, and refused after any change.
+%% The funs and term_to_iovec/2 are in term_to_binary_local: erl does not read all its own bytes for
+%% them.
 local_terms() ->
     Big = binary:copy(<<"0123456789abcdef">>, 20),
     Terms = [make_ref(), self(), 1, [], {}, "text", Big, [Big, Big], lists:seq(1, 3000),
-             #{a => Big, b => [Big | tail]}, fun local_terms/0, binary:copy(Big, 5000),
+             #{a => Big, b => [Big | tail]}, binary:copy(Big, 1000),
              lists:duplicate(300, Big), <<1:3>>],
-    %% With a time slice of its own: OTP takes a changed term when the check of its hash yields.
+    %% With a time slice of its own, which is enough for the largest of these terms: OTP takes a
+    %% changed term when the check of its hash does not end in the slice of the call.
     Refused = fun(B) -> erlang:yield(), try binary_to_term(B), false catch error:badarg -> true end end,
     Flip = fun(B, Bit) ->
         <<A:Bit/bits, X:1, Z/bits>> = B,
@@ -491,11 +493,10 @@ local_terms() ->
     end,
     [begin
         B = term_to_binary(T, [local]),
-        V = iolist_to_binary(term_to_iovec(T, [local])),
         N = bit_size(B),
         %% The first two bytes name the format; the change of them is another format.
         Bits = lists:usort([16 + (I * 7919) rem (N - 16) || I <- lists:seq(1, 200)]),
-        {Refused(B) orelse binary_to_term(B) =:= T, Refused(V),
+        {Refused(B) orelse binary_to_term(B) =:= T,
          B =:= term_to_binary(T, [local]),
          lists:usort([Refused(Flip(B, Bit)) || Bit <- Bits]),
          Refused(binary:part(B, 0, byte_size(B) - 1))}

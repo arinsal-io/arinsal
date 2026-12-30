@@ -108,6 +108,8 @@ pub struct BeamModuleAssembler {
     /// `code_header`: the label of the module's `BeamCodeHeader` at the start of the text,
     /// with the room of `functions[0..=num_functions]` (absent in a NIF stub assembler).
     code_header: Option<(Label, usize)>,
+    /// `LoaderState::may_load_nif`: `load_nif` can replace the module's functions.
+    pub may_load_nif: bool,
     /// `beamasm_embed_rodata` / `beamasm_embed_bss`: the named sections of the `.rodata`
     /// section, after the vararg words, in embedding order (the line and debug tables, the
     /// string table, the attribute and compile chunks, the checksum).
@@ -558,6 +560,7 @@ impl BeamModuleAssembler {
             catch_patches: Vec::new(),
             dispatch_fragments: Vec::new(),
             code_header: None,
+            may_load_nif: false,
             rodata: Vec::new(),
             last_error_offset: 0,
             functions: Vec::new(),
@@ -898,8 +901,8 @@ impl BeamModuleAssembler {
 
     /// Emits `call_nif Func NifMod DirtyFunc`: a branch over the three words of an
     /// `ErtsNativeFunc` (`func`, `m`, `dfunc`), then the jump to `call_nif_yield_helper` with
-    /// the function's entry in ARG3. The sequence is copied over function bodies by
-    /// `load_nif_1st_finisher`, so it is position-independent.
+    /// the function's entry in ARG3. `load_nif` copies the sequence over function
+    /// bodies, so it is position-independent.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:956-992 (emit_call_nif), OTP-29.1.1.
     pub fn emit_call_nif(&mut self, func: ArgWord, nif_mod: ArgWord, dirty_func: ArgWord) {
         let current = self.current_label.expect("call_nif has no function entry");

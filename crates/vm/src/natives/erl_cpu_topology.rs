@@ -146,20 +146,20 @@ impl CpuGroupsMap {
         if logical < 0 {
             return Some((no - 1) % self.groups);
         }
+        // The map has every CPU a scheduler can be bound to here: a bind target is an available
+        // CPU of the topology the map was made from, and a scheduler without one is unbound,
+        // which cannot fail once a CPU was bound (`unbind_bound_thr`).
         let size = self.array.len();
-        let start = logical as usize % size;
-        let mut ix = start;
-        loop {
-            let (cpu, group) = self.array[ix];
-            if cpu == logical {
-                return Some(group as usize);
-            }
-            ix = (ix + 1) % size;
-            assert_ne!(
-                ix, start,
-                "logical CPU {logical} not found in CPU groups map"
+        let found = (0..size)
+            .map(|step| self.array[(logical as usize + step) % size])
+            .find(|&(cpu, _)| cpu == logical);
+        let Some((_, group)) = found else {
+            arinsal_term::erts_exit(
+                arinsal_term::ExitMode::Abort,
+                &format!("Logical cpu id {logical} not found\n"),
             );
-        }
+        };
+        Some(group as usize)
     }
 }
 
@@ -242,6 +242,10 @@ pub(crate) struct CpuTopologyData {
     cpu_bind_order: CpuBindOrder,
     /// `scheduler2cpu_map`, indexed by scheduler number - 1.
     pub(crate) scheduler2cpu_map: Vec<ErtsCpuRelation>,
+    /// Beyond erts: a scheduler was unbound while the kernel refused the affinity set of
+    /// `cpuinfo` (`Unbind::Released`). The next `erts_update_cpu_info` lets the schedulers look
+    /// at their binding even if the process has got that set back and nothing else changed.
+    pub(crate) recheck_binding: bool,
     /// `reader_groups_map`.
     pub(crate) reader_groups_map: CpuGroupsMap,
     /// `decentralized_counter_groups_map`.
@@ -353,6 +357,7 @@ pub(crate) fn erts_early_init_cpu_topology(
             system_cpudata,
             cpu_bind_order: CpuBindOrder::None,
             scheduler2cpu_map: Vec::new(),
+            recheck_binding: false,
             reader_groups_map: CpuGroupsMap::default(),
             decentralized_counter_groups_map: CpuGroupsMap::default(),
         },
@@ -399,7 +404,12 @@ pub(crate) fn erts_init_scheduler_bind_type_string(how: &str) -> Result<(), &'st
 pub(crate) fn erts_update_cpu_info() -> bool {
     let mut data = write_topology();
     let changed = data.cpuinfo.erts_cpu_info_update(false);
+    let recheck = std::mem::take(&mut data.recheck_binding);
     if !changed {
+        drop(data);
+        if recheck {
+            crate::erl_process::erts_scheduler().erts_sched_notify_check_cpu_bind();
+        }
         return false;
     }
     let mut system_cpudata = data.cpuinfo.erts_get_cpu_topology().to_vec();
@@ -408,15 +418,10 @@ pub(crate) fn erts_update_cpu_info() -> bool {
     }
     data.system_cpudata = system_cpudata;
     update_cpu_groups_maps(&mut data);
-    let scheduler = crate::erl_process::erts_scheduler_if_started();
-    if let Some(scheduler) = scheduler {
-        let bindings = scheduler_bindings(&data, scheduler.worker_count());
-        write_schedulers_bind_change(&mut data, &bindings);
-    }
+    let cpudata = create_tmp_cpu_topology_copy(&data);
+    write_schedulers_bind_change(&mut data, cpudata.as_deref().unwrap_or(&[]));
     drop(data);
-    if let Some(scheduler) = scheduler {
-        scheduler.erts_sched_notify_check_cpu_bind();
-    }
+    crate::erl_process::erts_scheduler().erts_sched_notify_check_cpu_bind();
     true
 }
 
@@ -447,18 +452,33 @@ pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) {
     if data.cpu_bind_order.is_unbound() {
         return;
     }
-    let bindings = scheduler_bindings(&data, scheduler.worker_count());
-    write_schedulers_bind_change(&mut data, &bindings);
+    let cpudata = create_tmp_cpu_topology_copy(&data);
+    write_schedulers_bind_change(&mut data, cpudata.as_deref().unwrap_or(&[]));
     drop(data);
     scheduler.erts_sched_notify_check_cpu_bind();
 }
 
-/// Stores each scheduler's new bind target under the write lock of `cpuinfo_rwmtx`.
+/// Gives the schedulers, in order, the available CPUs of `cpudata` in `cpu_bind_order`; a
+/// scheduler without a CPU left gets -1 (unbound), and that is every scheduler when the
+/// affinity set and `cpudata` have no CPU in common. The caller holds `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (write_schedulers_bind_change), OTP-29.1.1.
-fn write_schedulers_bind_change(data: &mut CpuTopologyData, bindings: &[Option<usize>]) {
-    debug_assert_eq!(bindings.len(), data.scheduler2cpu_map.len());
-    for (relation, &bind_id) in data.scheduler2cpu_map.iter_mut().zip(bindings) {
-        relation.bind_id = bind_id.map_or(-1, |cpu| cpu as i32);
+fn write_schedulers_bind_change(data: &mut CpuTopologyData, cpudata: &[CpuTopologyEntry]) {
+    let CpuTopologyData {
+        cpuinfo,
+        cpu_bind_order,
+        scheduler2cpu_map,
+        ..
+    } = data;
+    // ERTS_CPU_BIND_NONE has no sort order: no CPU is handed out.
+    let sorted =
+        arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(cpudata, cpu_bind_order.sort_name());
+    let mut cpus = sorted
+        .iter()
+        .flatten()
+        .map(|cpu| cpu.logical)
+        .filter(|&logical| cpuinfo.erts_is_cpu_available(logical));
+    for relation in scheduler2cpu_map {
+        relation.bind_id = cpus.next().unwrap_or(-1);
     }
 }
 
@@ -487,12 +507,12 @@ pub(super) fn erts_bound_schedulers_term() -> Term {
     crate::atom_cache::put(read_topology().cpu_bind_order.sort_name())
 }
 
+/// A copy of the used topology: the user's, else the detected one, `None` without either.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1481 (create_tmp_cpu_topology_copy), OTP-29.1.1.
-pub(super) fn used_cpudata() -> Vec<CpuTopologyEntry> {
-    let data = read_topology();
+fn create_tmp_cpu_topology_copy(data: &CpuTopologyData) -> Option<Vec<CpuTopologyEntry>> {
     data.user_cpudata
         .clone()
-        .unwrap_or_else(|| data.system_cpudata.clone())
+        .or_else(|| (!data.system_cpudata.is_empty()).then(|| data.system_cpudata.clone()))
 }
 
 /// `ErtsGetCpuTopology`: which of `user_cpudata` and `system_cpudata` a term is built from.
@@ -571,8 +591,9 @@ pub(crate) fn erts_get_cpu_topology_term(p: &mut crate::CP<'_>, which: Term) -> 
 pub(crate) fn erts_set_cpu_topology(p: &mut crate::CP<'_>, term: Term) -> Term {
     let mut data = write_topology();
     let res = get_cpu_topology_term(p, &data, ErtsGetCpuTopology::Used);
-    if term == Term::atom(atoms::UNDEFINED) {
+    let cpudata = if term == Term::atom(atoms::UNDEFINED) {
         data.user_cpudata = None;
+        data.system_cpudata.clone()
     } else {
         let Some(mut cpudata) = cpu_topology_from_internal_term(term) else {
             return Term::NON_VALUE;
@@ -580,21 +601,23 @@ pub(crate) fn erts_set_cpu_topology(p: &mut crate::CP<'_>, term: Term) -> Term {
         if verify_topology(&mut cpudata).is_err() {
             return Term::NON_VALUE;
         }
-        data.user_cpudata = Some(cpudata);
-    }
+        data.user_cpudata = Some(cpudata.clone());
+        cpudata
+    };
     update_cpu_groups_maps(&mut data);
-    let scheduler = crate::erl_process::erts_scheduler();
-    let bindings = scheduler_bindings(&data, scheduler.worker_count());
-    write_schedulers_bind_change(&mut data, &bindings);
+    write_schedulers_bind_change(&mut data, &cpudata);
     drop(data);
-    scheduler.erts_sched_notify_check_cpu_bind();
+    crate::erl_process::erts_scheduler().erts_sched_notify_check_cpu_bind();
     res
 }
 
 /// The list walk of `erts_set_cpu_topology`: each element a 7-tuple tagged `cpu` whose ids lie
-/// in `-1..=ERTS_MAX_CPU_TOPOLOGY_ID`, the list proper.
+/// in `-1..=ERTS_MAX_CPU_TOPOLOGY_ID`, the list proper and not empty (`is_not_list([])`).
 // Port of erts/emulator/beam/erl_cpu_topology.c:1380-1446 (erts_set_cpu_topology), OTP-29.1.1.
 fn cpu_topology_from_internal_term(term: Term) -> Option<Vec<CpuTopologyEntry>> {
+    if !term.is_list() {
+        return None;
+    }
     let am_cpu = crate::atom_cache::put("cpu");
     let mut cpudata = Vec::with_capacity(100);
     let mut list = term;
@@ -633,19 +656,15 @@ pub(crate) fn bind_schedulers(p: &mut crate::CP<'_>, value: Term) -> Term {
         let Some(order) = CpuBindOrder::from_system_flag(value) else {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
-        let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-        };
         let mut data = write_topology();
-        let old = data.cpu_bind_order;
-        let Some(bindings) = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
-        else {
+        // Without any topology every order is refused, `unbound` too.
+        let Some(cpudata) = create_tmp_cpu_topology_copy(&data) else {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
-        write_schedulers_bind_change(&mut data, &bindings);
-        data.cpu_bind_order = order;
+        let old = std::mem::replace(&mut data.cpu_bind_order, order);
+        write_schedulers_bind_change(&mut data, &cpudata);
         drop(data);
-        scheduler.erts_sched_notify_check_cpu_bind();
+        crate::erl_process::erts_scheduler().erts_sched_notify_check_cpu_bind();
         crate::atom_cache::put(old.sort_name())
     }
     #[cfg(not(target_os = "linux"))]
@@ -678,11 +697,6 @@ fn update_cpu_groups_maps(data: &mut CpuTopologyData) {
     );
 }
 
-fn scheduler_bindings(data: &CpuTopologyData, workers: usize) -> Vec<Option<usize>> {
-    scheduler_bindings_for_order(data, data.cpu_bind_order, workers)
-        .expect("stored cpu_bind_order and topology produce a scheduler map")
-}
-
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_avail_cput), OTP-29.1.1.
 struct AvailableCpu {
     level: [i32; 6],
@@ -701,7 +715,11 @@ fn make_cpu_groups_map(
     }
     let entries = user_cpudata.unwrap_or(system_cpudata);
     if entries.is_empty() {
-        return CpuGroupsMap::default();
+        // No topology: an empty map that still spreads unbound schedulers over `groups`.
+        return CpuGroupsMap {
+            groups,
+            ..CpuGroupsMap::default()
+        };
     }
     let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(entries, "no_spread")
         .expect("no_spread is a CPU bind order");
@@ -857,31 +875,6 @@ fn assign_cpu_groups(mut rows: Vec<AvailableCpu>, groups: usize) -> Vec<(i32, i3
         .zip(assigned)
         .map(|(row, group)| (row.level[5], group))
         .collect()
-}
-
-fn scheduler_bindings_for_order(
-    data: &CpuTopologyData,
-    order: CpuBindOrder,
-    workers: usize,
-) -> Option<Vec<Option<usize>>> {
-    if order.is_unbound() {
-        return Some(vec![None; workers]);
-    }
-    let entries = data.user_cpudata.as_deref().unwrap_or(&data.system_cpudata);
-    let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(entries, order.sort_name())?;
-    let cpus = sorted
-        .into_iter()
-        .filter(|entry| data.cpuinfo.erts_is_cpu_available(entry.logical))
-        .map(|entry| Some(entry.logical as usize))
-        .collect::<Vec<_>>();
-    if cpus.is_empty() {
-        return None;
-    }
-    Some(
-        (0..workers)
-            .map(|index| cpus.get(index).copied().flatten())
-            .collect(),
-    )
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (verify_topology, processor_order_cmp),
@@ -1185,11 +1178,12 @@ pub(crate) fn erts_fake_scheduler_bindings(p: &mut crate::CP<'_>, how: &str) -> 
     if how == "unbound" {
         return Term::atom(arinsal_term::atoms::FALSE);
     }
-    let entries = used_cpudata();
-    let Some(sorted) = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(&entries, how) else {
+    let cpudata = create_tmp_cpu_topology_copy(&read_topology());
+    let entries = cpudata.as_deref().unwrap_or(&[]);
+    let Some(sorted) = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(entries, how) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
-    if sorted.is_empty() {
+    if cpudata.is_none() {
         return Term::atom(arinsal_term::atoms::FALSE);
     }
     let hsz = 1 + sorted.len();
@@ -1202,4 +1196,23 @@ pub(crate) fn erts_fake_scheduler_bindings(p: &mut crate::CP<'_>, how: &str) -> 
     let res = block.finish();
     debug_assert_eq!(hp.cursor(), hp.limit());
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// make_cpu_groups_map leaves `groups` as it is without a topology, and cpu_groups_lookup
+    /// spreads the unbound schedulers over them.
+    #[test]
+    fn schedulers_spread_over_cpu_groups_without_a_topology() {
+        let cpuinfo = arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create();
+        let map = make_cpu_groups_map(3, None, &[], &cpuinfo, false);
+        let groups: Vec<_> = (1..=5).map(|no| map.lookup(no, -1)).collect();
+        assert_eq!(groups, [0, 1, 2, 0, 1].map(Some));
+        assert_eq!(
+            make_cpu_groups_map(0, None, &[], &cpuinfo, false).lookup(1, -1),
+            None
+        );
+    }
 }

@@ -6,9 +6,9 @@
 //! patches to enable `i_breakpoint_trampoline` (`erts_asm_bp_enable`): while
 //! `ERTS_ASM_BP_FLAG_TIER2` is the function's only flag, the prologue word
 //! `EB 06 90 E8 <trampoline>` (`jmp short .next; nop; call trampoline`) is replaced by
-//! `EB 01 90 E9 <region>` (`jmp short .enabled; nop; jmp region`), one aligned 8-byte store
-//! through the writable alias (`erts_asm_bp_link_region` in the VM). A call then costs one
-//! direct jump more than a call of the baseline body. Any other flag first restores the erts
+//! `EB 01 90 E9 <region>` (`jmp short .enabled; nop; jmp region`) through the writable alias
+//! (`erts_asm_bp_link_region` in the VM) while every scheduler stands still
+//! (docs/runtime/code-changes.md). A call then costs one direct jump more than a call of the baseline body. Any other flag first restores the erts
 //! word ([`InstalledRegion::prologue`]) and unlinks the region, so the shared trampoline
 //! dispatches exactly as in erts. Region memory is allocated within branch reach of its
 //! module (`RegionArea::alloc_within`).
@@ -16,7 +16,7 @@
 //! Publication waits for a code barrier after the region bytes were written (as
 //! `commit_code_ix` waits for one after the loader wrote module code), so every scheduler has
 //! serialized its instruction stream before any can jump into the region. Unlinking stores the
-//! erts prologue word back and clears the flag; the
+//! erts prologue word back, with the schedulers stopped again, and clears the flag; the
 //! unlinked region memory is queued in a two-generation retired list and freed only after
 //! `erts_schedule_thr_prgr_later_op` completes a full thread-progress round (or immediately
 //! during `erts_tier2_purge`, after `check_process_code` and the purge code barrier).
@@ -27,8 +27,8 @@
 // erts/emulator/beam/erl_process.c (erts_schedule_thr_prgr_later_op), OTP-29.1.1.
 
 use crate::{
-    ModuleLiteral, PcMapEntry, RegionMemory, RegionResumePoint, Tier2Function, TrapCounters,
-    TrapVerdict, TrapWindow,
+    ModuleLiteral, PcMapEntry, RegionMemory, RegionResumePoint, Speculation, Tier2Function,
+    TrapCounters, TrapVerdict, TrapWindow,
 };
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,9 +67,9 @@ pub struct InstalledRegion {
     pub trap: TrapCounters,
     /// The start of its current trap decision window.
     pub window: TrapWindow,
-    /// Whether the region uses guarded loop types or elides cons-recursion frames.
-    /// An exit storm in a region built without speculation leaves the function in baseline code.
-    pub speculative: bool,
+    /// What the region assumes: guarded loop ranges, guarded loop types or elided
+    /// cons-recursion frames. A storm lowers it ([`Speculation::after_storm`]).
+    pub speculation: Speculation,
 }
 
 /// One compiled region waiting to be installed under `CODE_MOD_PERMISSION`.
@@ -90,8 +90,8 @@ pub struct PendingInstall {
     pub resume_points: Box<[RegionResumePoint]>,
     /// The counters the region's code bumps.
     pub trap: TrapCounters,
-    /// Compiled with speculation (see [`InstalledRegion::speculative`]).
-    pub speculative: bool,
+    /// What it assumes (see [`InstalledRegion::speculation`]).
+    pub speculation: Speculation,
 }
 
 /// Compiler-thread request to snapshot an installed module's eligible function indices,
@@ -412,7 +412,7 @@ impl Tier2Regions {
 
     /// Removes the installed region of `function` and its queued work. The caller holds
     /// `CODE_MOD_PERMISSION`, which also serializes the storm job's dequeue and code reads.
-    // Port of erts/emulator/beam/erl_nif.c (erts_unload_nif, release_beam_stubs), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_nif.c (erts_unload_nif), OTP-29.1.1.
     pub fn remove(&self, function: &Tier2Function) -> Option<Box<InstalledRegion>> {
         if self.is_empty() {
             return None;
@@ -566,16 +566,16 @@ impl Tier2Regions {
     }
 
     /// Whether the region installed for `function` is the one at `region_entry`, and if so
-    /// whether its compile speculated. The caller holds `CODE_MOD_PERMISSION`, which keeps the
+    /// what its compile assumed. The caller holds `CODE_MOD_PERMISSION`, which keeps the
     /// instance and its region alive.
-    pub fn installed_speculative(
+    pub fn installed_speculation(
         &self,
         function: &Tier2Function,
         region_entry: usize,
-    ) -> Option<bool> {
+    ) -> Option<Speculation> {
         let region = function.region.lock().expect("tier2 function");
         let region = region.as_ref()?;
-        (region.region_entry == region_entry).then_some(region.speculative)
+        (region.region_entry == region_entry).then_some(region.speculation)
     }
 
     /// Removes the installed regions of the purged module instance's functions.
@@ -686,7 +686,7 @@ mod tests {
                 resume_points: Box::new([]),
                 trap: crate::TrapCounters::new(0),
                 window: crate::TrapWindow::default(),
-                speculative: true,
+                speculation: Speculation::Types,
             }
         };
 
@@ -700,8 +700,11 @@ mod tests {
         assert_eq!(AREA.allocations(), 3);
         assert!(table.contains(&first[0]));
         assert_eq!(table.get(&first[0]), Some((0x1220, 0x1122_3344_E890_06EB)));
-        assert_eq!(table.installed_speculative(&first[0], 0x1220), Some(true));
-        assert_eq!(table.installed_speculative(&first[0], 0x1320), None);
+        assert_eq!(
+            table.installed_speculation(&first[0], 0x1220),
+            Some(Speculation::Types)
+        );
+        assert_eq!(table.installed_speculation(&first[0], 0x1320), None);
         table.storms.lock().unwrap().queued = vec![(0x1100, 0x1220), (0x2100, 0x2220)];
 
         // Unlink 0x1100 and retire its memory: first retire requests scheduling.

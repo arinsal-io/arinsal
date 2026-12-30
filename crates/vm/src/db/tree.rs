@@ -502,10 +502,10 @@ impl Node {
 // The `db_tree` entries of `tb->common.meth`; an ordered set is never fine-locked, so every
 // change holds the exclusive table lock.
 use crate::db::{
-    DbUpdateHandle, DbUpdateU, LockedHeap, TREE_DBTERM_OFFSET, TableGuard, TableReadGuard,
-    db_key_and_objects, dbterm, key_of,
+    DbUpdateHandle, DbUpdateU, LockedHeap, TREE_DBTERM_OFFSET, TableGuard, TableReadGuard, dbterm,
+    key_of,
 };
-use arinsal_term::{ProcessHeapHandle, TermBuilder, copy_term};
+use arinsal_term::{ProcessHeapHandle, TermBuilder, atoms, copy_term};
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_first_tree, db_first_tree_common), OTP-29.1.1.
 pub(super) fn db_first_tree(
@@ -531,30 +531,44 @@ pub(super) fn db_last_tree(
         .map(|object| copy_term(object.key(keypos), ret)))
 }
 
-// Port of erts/emulator/beam/erl_db_tree.c (db_next_tree, db_next_tree_common), OTP-29.1.1.
+/// What `func` makes of the object behind `key`, or before it with `reverse`; `None` at the end.
+// Port of erts/emulator/beam/erl_db_tree.c (db_next_tree_common, db_prev_tree_common),
+// OTP-29.1.1.
+fn db_next_prev_tree_common<R>(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    reverse: bool,
+    func: impl FnOnce(&StoredTerm) -> R,
+) -> Result<Option<R>, EtsError> {
+    if key == Term::atom(atoms::EOT) {
+        return Err(EtsError::BadArg);
+    }
+    Ok(tb
+        .tree()
+        .find_next_prev(&tb.common().counters, key, reverse, tb.keypos())
+        .map(func))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_next_tree), OTP-29.1.1.
 pub(super) fn db_next_tree(
     tb: &TableReadGuard<'_>,
     key: Term,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Option<Term>, EtsError> {
-    let keypos = tb.keypos();
-    Ok(tb
-        .tree()
-        .find_next_prev(&tb.common().counters, key, false, keypos)
-        .map(|object| copy_term(object.key(keypos), ret)))
+    db_next_prev_tree_common(tb, key, false, |object| {
+        copy_term(object.key(tb.keypos()), ret)
+    })
 }
 
-// Port of erts/emulator/beam/erl_db_tree.c (db_prev_tree, db_prev_tree_common), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_db_tree.c (db_prev_tree), OTP-29.1.1.
 pub(super) fn db_prev_tree(
     tb: &TableReadGuard<'_>,
     key: Term,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Option<Term>, EtsError> {
-    let keypos = tb.keypos();
-    Ok(tb
-        .tree()
-        .find_next_prev(&tb.common().counters, key, true, keypos)
-        .map(|object| copy_term(object.key(keypos), ret)))
+    db_next_prev_tree_common(tb, key, true, |object| {
+        copy_term(object.key(tb.keypos()), ret)
+    })
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_put_tree, db_put_tree_common), OTP-29.1.1.
@@ -749,13 +763,30 @@ pub(super) fn db_get_binary_info_tree(
     Ok(TermBuilder::new(ret).list_from_iter(binaries))
 }
 
+// Port of erts/emulator/beam/erl_db_tree.c (db_copy_key_and_object_tree), OTP-29.1.1.
+pub(super) fn db_copy_key_and_object_tree<H: arinsal_term::HeapWithOffHeap>(
+    keypos: usize,
+    object: &StoredTerm,
+    ret: &mut H,
+) -> Result<Term, EtsError> {
+    let key = copy_term(object.key(keypos), ret);
+    let list = object.copy_cons(keypos, TREE_DBTERM_OFFSET, ret);
+    if list.is_non_value() {
+        return Err(EtsError::BadArg);
+    }
+    Ok(TermBuilder::new(ret).tuple2(key, list))
+}
+
 // Port of erts/emulator/beam/erl_db_tree.c (db_first_lookup_tree), OTP-29.1.1.
 pub(super) fn db_first_lookup_tree(
     tb: &TableReadGuard<'_>,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
-    let key = db_first_tree(tb, ret)?;
-    db_key_and_objects(tb, key, ret)
+    tb.tree()
+        .edge(&tb.common().counters, false)
+        .map_or(Ok(Term::atom(atoms::EOT)), |object| {
+            db_copy_key_and_object_tree(tb.keypos(), object, ret)
+        })
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_last_lookup_tree), OTP-29.1.1.
@@ -763,8 +794,11 @@ pub(super) fn db_last_lookup_tree(
     tb: &TableReadGuard<'_>,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
-    let key = db_last_tree(tb, ret)?;
-    db_key_and_objects(tb, key, ret)
+    tb.tree()
+        .edge(&tb.common().counters, true)
+        .map_or(Ok(Term::atom(atoms::EOT)), |object| {
+            db_copy_key_and_object_tree(tb.keypos(), object, ret)
+        })
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_next_lookup_tree), OTP-29.1.1.
@@ -773,8 +807,10 @@ pub(super) fn db_next_lookup_tree(
     key: Term,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
-    let next = db_next_tree(tb, key, ret)?;
-    db_key_and_objects(tb, next, ret)
+    db_next_prev_tree_common(tb, key, false, |object| {
+        db_copy_key_and_object_tree(tb.keypos(), object, ret)
+    })?
+    .unwrap_or(Ok(Term::atom(atoms::EOT)))
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_prev_lookup_tree), OTP-29.1.1.
@@ -783,8 +819,10 @@ pub(super) fn db_prev_lookup_tree(
     key: Term,
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
-    let prev = db_prev_tree(tb, key, ret)?;
-    db_key_and_objects(tb, prev, ret)
+    db_next_prev_tree_common(tb, key, true, |object| {
+        db_copy_key_and_object_tree(tb.keypos(), object, ret)
+    })?
+    .unwrap_or(Ok(Term::atom(atoms::EOT)))
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_put_dbterm_tree), OTP-29.1.1.

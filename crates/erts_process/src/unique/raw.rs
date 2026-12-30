@@ -2,28 +2,27 @@
 //!
 //! Port of erts/emulator/beam/erl_bif_unique.c (`unique_data`, `init_unique_integer`), OTP-29.1.1.
 
+use arinsal_thr_progress::{ErtsCacheAligned, erts_cache_aligned};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Read-only cache line of `unique_data.r.o`, written once in `init_unique_scheduler_count`
+/// `unique_data.r.o`, written once in `init_unique_scheduler_count`
 /// before scheduler threads start and read directly without atomics or branches afterwards.
 // Port of erts/emulator/beam/erl_bif_unique.c:442-456 (`unique_data`), OTP-29.1.1.
-#[repr(C, align(64))]
 pub(super) struct UniqueDataRead {
     pub(super) left_shift: u32,
     pub(super) right_shift: u32,
     pub(super) mask: u64,
 }
 
-#[repr(C, align(64))]
-struct UniqueDataWrite {
-    val1: AtomicU64,
+/// `r.o` and `w`, each on lines of its own.
+struct UniqueData {
+    r: ErtsCacheAligned<UnsafeCell<UniqueDataRead>>,
+    w: ErtsCacheAligned<UniqueDataWrite>,
 }
 
-#[repr(C, align(64))]
-struct UniqueData {
-    r: UnsafeCell<UniqueDataRead>,
-    w: UniqueDataWrite,
+struct UniqueDataWrite {
+    val1: AtomicU64,
 }
 
 // SAFETY: `r` is initialized at compile time and written once during single-threaded VM startup
@@ -31,12 +30,14 @@ struct UniqueData {
 // are read-only. `w.val1` is an `AtomicU64`.
 unsafe impl Sync for UniqueData {}
 
-static UNIQUE_DATA: UniqueData = UniqueData {
-    r: UnsafeCell::new(layout_for(5)),
-    w: UniqueDataWrite {
-        val1: AtomicU64::new(u64::MAX),
-    },
-};
+erts_cache_aligned! {
+    static UNIQUE_DATA: UniqueData = UniqueData {
+        r: ErtsCacheAligned::new(UnsafeCell::new(layout_for(5))),
+        w: ErtsCacheAligned::new(UniqueDataWrite {
+            val1: AtomicU64::new(u64::MAX),
+        }),
+    };
+}
 
 pub(super) const fn layout_for(bits: u32) -> UniqueDataRead {
     UniqueDataRead {

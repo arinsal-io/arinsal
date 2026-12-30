@@ -413,7 +413,6 @@ fn every_stdlib_and_kernel_function() {
     let mut total_branches_folded = 0usize;
     let mut total_switches_folded = 0usize;
     let mut total_constants_folded = 0usize;
-    let mut total_type_chunk_facts = 0usize;
     let mut total_type_chunk_entries = 0usize;
     let mut total_loop_fixpoint_iters = 0usize;
     let mut unsupported_ops: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -465,7 +464,6 @@ fn every_stdlib_and_kernel_function() {
                     total_branches_folded += stats.branches_folded;
                     total_switches_folded += stats.switches_folded;
                     total_constants_folded += stats.constants_folded;
-                    total_type_chunk_facts += stats.type_chunk_facts;
                     total_loop_fixpoint_iters += stats.loop_fixpoint_iters;
                 }
                 Err(BuildError::UnsupportedOp { name, .. }) => {
@@ -493,7 +491,7 @@ fn every_stdlib_and_kernel_function() {
          total re-execution points: {total_reexecs} (avg {:.2}/fn)\n\
          guards before: {total_guards_before}, after: {total_guards_after}, eliminated: {total_guards_eliminated}\n\
          branches folded: {total_branches_folded}, switches folded: {total_switches_folded}, constants folded: {total_constants_folded}\n\
-         type chunk entries: {total_type_chunk_entries}, type chunk facts applied: {total_type_chunk_facts}\n\
+         type chunk entries: {total_type_chunk_entries}\n\
          loop fixpoint iters: {total_loop_fixpoint_iters}\n\
          too_many_regs: {too_many_regs}, foreign_labels: {foreign_labels}, malformed: {malformed}\n\
          unsupported ops ({} functions across {} distinct ops):",

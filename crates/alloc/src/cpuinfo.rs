@@ -38,6 +38,10 @@ pub struct ErtsCpuInfo {
     /// `cpuset`: the process affinity mask (ERTS_HAVE_MISC_UTIL_AFFINITY_MASK__).
     #[cfg(target_os = "linux")]
     cpuset: rustix::thread::CpuSet,
+    /// `pid`: the thread whose mask is the process's. It is the main thread, never a scheduler;
+    /// the calling thread may be a scheduler bound to one CPU.
+    #[cfg(target_os = "linux")]
+    pid: rustix::process::Pid,
 }
 
 /// `EINVAL` of the `erts_*_cpu` functions.
@@ -61,6 +65,8 @@ impl ErtsCpuInfo {
             topology: Vec::new(),
             #[cfg(target_os = "linux")]
             cpuset: rustix::thread::CpuSet::new(),
+            #[cfg(target_os = "linux")]
+            pid: rustix::process::getpid(),
         };
         cpuinfo.erts_cpu_info_update(true);
         cpuinfo
@@ -71,9 +77,7 @@ impl ErtsCpuInfo {
     // Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update), OTP-29.1.1.
     pub fn erts_cpu_info_update(&mut self, skip_read_topology: bool) -> bool {
         let mut changed = false;
-        let (configured, online) = configured_and_online();
-        let configured = i32::try_from(configured).unwrap_or(i32::MAX);
-        let mut online = i32::try_from(online).unwrap_or(i32::MAX);
+        let (configured, mut online) = configured_and_online();
         if online > configured {
             online = configured;
         }
@@ -85,7 +89,7 @@ impl ErtsCpuInfo {
         }
         let mut available = 0;
         #[cfg(target_os = "linux")]
-        if let Ok(cpuset) = rustix::thread::sched_getaffinity(None) {
+        if let Ok(cpuset) = rustix::thread::sched_getaffinity(Some(self.pid)) {
             if !changed && cpuset != self.cpuset {
                 changed = true;
             }
@@ -214,6 +218,44 @@ impl ErtsCpuInfo {
             -ENOTSUP
         }
     }
+
+    /// Beyond erts: [`Self::erts_unbind_from_cpu`] for a thread that is bound to a CPU, or
+    /// inherited the binding of the thread that created it. It does not fail with `EINVAL`.
+    ///
+    /// The kernel refuses a set without a CPU of the thread's cpuset. The stored set becomes
+    /// such a set when the cpuset moves to other CPUs, until the next `erts_cpu_info_update`.
+    /// erts leaves the scheduler with the id of a CPU it is not bound to, and stops the node
+    /// when the CPU groups map does not have that id. The stored set stays as it is, so that
+    /// `erts_cpu_info_update` still reports the change and its caller rebuilds what depends on
+    /// the set.
+    pub fn unbind_bound_thr(&self) -> Unbind {
+        let res = self.erts_unbind_from_cpu();
+        #[cfg(target_os = "linux")]
+        if res == -EINVAL
+            && let Ok(process) = rustix::thread::sched_getaffinity(Some(self.pid))
+        {
+            return match release_thr(&self.cpuset, &process) {
+                0 => Unbind::Released,
+                res => Unbind::Failed(res),
+            };
+        }
+        match res {
+            0 => Unbind::Done,
+            res => Unbind::Failed(res),
+        }
+    }
+}
+
+/// The result of [`ErtsCpuInfo::unbind_bound_thr`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unbind {
+    /// The thread has the stored set.
+    Done,
+    /// The kernel refused the stored set. The thread has the CPUs of the process instead, and
+    /// needs the stored set, or a CPU of it, when the process has got that set back.
+    Released,
+    /// The negated errno; the thread is as it was.
+    Failed(i32),
 }
 
 /// `ERTS_MU_SET_THR_AFFINITY__`: `sched_setaffinity(0, ...)` on the calling thread.
@@ -222,6 +264,29 @@ fn set_thr_affinity(set: &rustix::thread::CpuSet) -> i32 {
     match rustix::thread::sched_setaffinity(None, set) {
         Ok(()) => 0,
         Err(errno) => -errno.raw_os_error(),
+    }
+}
+
+/// Lets the calling thread run on the CPUs of `stored`, which the process had at the last update,
+/// and of `process`, which it has now.
+///
+/// The kernel remembers the set a thread asked for and cuts it to the cpuset each time that
+/// changes. With both sets the thread follows the process to either cpuset, and never gets a CPU
+/// that was kept from the process (`taskset`). The kernel refuses them if the cpuset has moved
+/// since `process` was read. It never refuses the set of all CPUs.
+#[cfg(target_os = "linux")]
+fn release_thr(stored: &rustix::thread::CpuSet, process: &rustix::thread::CpuSet) -> i32 {
+    let mut both = *stored;
+    let mut all = *stored;
+    for cpu in 0..rustix::thread::CpuSet::MAX_CPU {
+        if process.is_set(cpu) {
+            both.set(cpu);
+        }
+        all.set(cpu);
+    }
+    match set_thr_affinity(&both) {
+        res if res == -EINVAL => set_thr_affinity(&all),
+        res => res,
     }
 }
 
@@ -239,10 +304,11 @@ fn read_topology(cpuinfo: &ErtsCpuInfo) -> Vec<CpuTopologyEntry> {
     }
     let configured = cpuinfo.configured as usize;
     let online = cpuinfo.online.max(0) as usize;
-    let node_root = std::fs::canonicalize("/sys/devices/system/node").ok();
-    let node_dirs = node_root.as_ref().and_then(|root| {
-        let mut dirs = std::fs::read_dir(root)
-            .ok()?
+    // got_nodes: the directory exists. One without `nodeN` entries gives no CPU, not the CPUs of
+    // ERTS_SYS_CPU_PATH.
+    let node_dir = std::fs::read_dir("/sys/devices/system/node").ok();
+    let sources = match node_dir {
+        Some(dir) => dir
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
@@ -251,16 +317,10 @@ fn read_topology(cpuinfo: &ErtsCpuInfo) -> Vec<CpuTopologyEntry> {
                     entry.path(),
                 ))
             })
-            .collect::<Vec<_>>();
-        dirs.sort_by_key(|(id, _)| *id);
-        Some(dirs)
-    });
-    let nodes_available = node_dirs.as_ref().is_some_and(|dirs| !dirs.is_empty());
-    let sources = if nodes_available {
-        node_dirs.unwrap_or_default()
-    } else {
-        vec![(-1, std::path::PathBuf::from("/sys/devices/system/cpu"))]
+            .collect(),
+        None => vec![(-1, std::path::PathBuf::from("/sys/devices/system/cpu"))],
     };
+    let no_nodes = sources.iter().filter(|(node, _)| *node >= 0).count();
     let mut entries = Vec::new();
     for (node, source) in sources {
         let Ok(cpus) = std::fs::read_dir(source) else {
@@ -301,24 +361,7 @@ fn read_topology(cpuinfo: &ErtsCpuInfo) -> Vec<CpuTopologyEntry> {
         return Vec::new();
     }
 
-    // Port of adjust_processor_nodes: move NUMA ids into processor_node when a package
-    // spans multiple NUMA nodes.
-    if nodes_available {
-        let mut package_nodes =
-            std::collections::BTreeMap::<i32, std::collections::BTreeSet<i32>>::new();
-        for entry in &entries {
-            package_nodes
-                .entry(entry.processor)
-                .or_default()
-                .insert(entry.node);
-        }
-        for entry in &mut entries {
-            if package_nodes[&entry.processor].len() > 1 {
-                entry.processor_node = entry.node;
-                entry.node = -1;
-            }
-        }
-    }
+    adjust_processor_nodes(&mut entries, no_nodes);
     entries.sort_by_key(topology_cpu_key);
     let mut prior: Option<CpuTopologyEntry> = None;
     let mut thread = 0;
@@ -337,6 +380,31 @@ fn read_topology(cpuinfo: &ErtsCpuInfo) -> Vec<CpuTopologyEntry> {
         prior = Some(*entry);
     }
     entries
+}
+
+/// Moves NUMA ids into `processor_node` when a package spans several NUMA nodes.
+// Port of erts/lib_src/common/erl_misc_utils.c (adjust_processor_nodes), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+fn adjust_processor_nodes(entries: &mut [CpuTopologyEntry], no_nodes: usize) {
+    if no_nodes <= 1 {
+        return;
+    }
+    let mut package_nodes =
+        std::collections::BTreeMap::<i32, std::collections::BTreeSet<i32>>::new();
+    for entry in &*entries {
+        package_nodes
+            .entry(entry.processor)
+            .or_default()
+            .insert(entry.node);
+    }
+    for entry in entries {
+        // The walk in C starts from package -1 on node -1, so an unknown package (-1) always
+        // counts as spanning nodes.
+        if entry.processor == -1 || package_nodes[&entry.processor].len() > 1 {
+            entry.processor_node = entry.node;
+            entry.node = -1;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -548,77 +616,14 @@ pub fn poll_max_fds() -> usize {
         .unwrap_or(24_576)
 }
 
-/// `(_SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN)`; glibc reads the same sysfs data.
-#[cfg(target_os = "linux")]
-fn configured_and_online() -> (usize, usize) {
-    let configured = std::fs::read_dir("/sys/devices/system/cpu")
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|name| name.strip_prefix("cpu"))
-                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    let fallback = std::thread::available_parallelism().map_or(1, usize::from);
-    let configured = if configured == 0 {
-        fallback
-    } else {
-        configured
-    };
-    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
-        .ok()
-        .and_then(|text| count_cpu_list(text.trim()))
-        .unwrap_or(configured);
-    (configured, online.min(configured))
-}
-
-/// Number of CPUs in a sysfs list such as `0-3,5,7-8`.
-#[cfg(target_os = "linux")]
-fn count_cpu_list(list: &str) -> Option<usize> {
-    let mut count = 0;
-    for part in list.split(',').filter(|part| !part.is_empty()) {
-        count += match part.split_once('-') {
-            Some((from, to)) => to.parse::<usize>().ok()? + 1 - from.parse::<usize>().ok()?,
-            None => {
-                part.parse::<usize>().ok()?;
-                1
-            }
-        };
-    }
-    (count > 0).then_some(count)
-}
-
-/// Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update): sysctl HW_NCPU
-/// and HW_AVAILCPU are the configured and online counts on macOS.
-#[cfg(target_os = "macos")]
-fn configured_and_online() -> (usize, usize) {
-    fn sysctl(name: &str) -> Option<usize> {
-        use sysctl::Sysctl;
-
-        if !matches!(name, "hw.ncpu" | "hw.availcpu") {
-            return None;
-        }
-        sysctl::Ctl::Name(name.to_owned(), sysctl::CtlType::Int, "I".to_owned())
-            .value()
-            .ok()?
-            .as_int()
-            .and_then(|value| usize::try_from(*value).ok())
-    }
-    let configured = sysctl("hw.ncpu").unwrap_or(0);
-    let online = sysctl("hw.availcpu").unwrap_or(configured);
-    (configured, online.min(configured))
-}
-
-/// Fallback for operating systems without an ERTS CPU count implementation.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn configured_and_online() -> (usize, usize) {
-    let count = std::thread::available_parallelism().map_or(1, usize::from);
-    (count, count)
+/// `(_SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN)`, 0 for an unknown count.
+// Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update), OTP-29.1.1.
+fn configured_and_online() -> (i32, i32) {
+    let count = |name| (crate::raw::sysconf(name) as i32).max(0);
+    (
+        count(libc::_SC_NPROCESSORS_CONF),
+        count(libc::_SC_NPROCESSORS_ONLN),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -628,8 +633,7 @@ fn read_cpu_quota(_limit: usize) -> usize {
 
 #[cfg(target_os = "linux")]
 fn read_cpu_quota(limit: usize) -> usize {
-    use std::fs;
-    let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
+    let read = read_file;
     let (version, group) = match cgroup_path("cpu", &read) {
         Some(found) => found,
         None => return 0,
@@ -681,6 +685,17 @@ fn calculate_cpu_quota(limit: usize, quota_us: i64, period_us: i64) -> usize {
 enum CgroupVersion {
     V1,
     V2,
+}
+
+/// The text of a `/proc` or cgroup file, empty when it cannot be read. C reads bytes: a mount
+/// point anywhere in mountinfo may have a name that is not UTF-8.
+// Port of erts/lib_src/common/erl_misc_utils.c (read_file), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+fn read_file(path: &str) -> String {
+    std::fs::read(path).map_or_else(
+        |_| String::new(),
+        |text| String::from_utf8_lossy(&text).into_owned(),
+    )
 }
 
 /// Directory of the cgroup holding `controller` for this process.
@@ -742,4 +757,112 @@ fn cgroup_path(controller: &str, read: &dyn Fn(&str) -> String) -> Option<(Cgrou
         }
     }
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use similar_asserts::assert_eq;
+
+    /// A bound thread whose stored set the kernel refuses gets the CPUs of the process. CPU 1023
+    /// stands for a CPU outside the cpuset: the kernel refuses a set of it alone in the same way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unbind_with_a_stale_set() {
+        use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+        let set = |cpus: &[usize]| {
+            let mut set = CpuSet::new();
+            for &cpu in cpus {
+                set.set(cpu);
+            }
+            set
+        };
+        let refused = set(&[1023]);
+        if sched_getaffinity(None).unwrap().is_set(1023) {
+            eprintln!("the machine has CPU 1023; skipping");
+            return;
+        }
+        let all: Vec<usize> = (0..CpuSet::MAX_CPU).collect();
+        sched_setaffinity(None, &set(&all)).unwrap();
+        let cpuset = sched_getaffinity(None).unwrap();
+        let mut cpus = (0..CpuSet::MAX_CPU).filter(|&cpu| cpuset.is_set(cpu));
+        let first = cpus.next().unwrap();
+        let last = cpus.next_back().unwrap_or(first);
+        let bind = || sched_setaffinity(None, &set(&[first])).unwrap();
+        let now = || sched_getaffinity(None).unwrap();
+        let mut cpuinfo = ErtsCpuInfo::erts_cpu_info_create();
+
+        bind();
+        cpuinfo.cpuset = set(&[last]);
+        assert_eq!(cpuinfo.unbind_bound_thr(), Unbind::Done);
+        assert!(now() == set(&[last]), "an accepted stored set is used");
+
+        bind();
+        cpuinfo.cpuset = refused;
+        assert_eq!(cpuinfo.erts_unbind_from_cpu(), -EINVAL);
+        assert!(now() == set(&[first]), "as in erts: still bound");
+        assert_eq!(cpuinfo.unbind_bound_thr(), Unbind::Released);
+        let process = sched_getaffinity(Some(cpuinfo.pid)).unwrap();
+        assert!(now() == process, "the CPUs of the process");
+        assert!(cpuinfo.cpuset == refused, "the stored set stays");
+
+        bind();
+        assert_eq!(release_thr(&refused, &set(&[last])), 0);
+        assert!(now() == set(&[last]), "a process with fewer CPUs");
+        assert_eq!(release_thr(&set(&[first]), &set(&[last])), 0);
+        assert!(now() == set(&[first, last]), "the CPUs before and after");
+        assert_eq!(release_thr(&refused, &refused), 0);
+        assert!(now() == cpuset, "a cpuset that moved again");
+    }
+
+    /// The rows are what `erl` 29.1.1 answers for `{internal_cpu_topology, detected}` on such a
+    /// `/sys`: package 0 on two nodes, package 1 on one, two CPUs without a package id.
+    #[test]
+    fn processor_nodes_of_packages_that_span_nodes() {
+        let cpu = |(node, processor, processor_node, core, logical)| CpuTopologyEntry {
+            node,
+            processor,
+            processor_node,
+            core,
+            thread: 0,
+            logical,
+        };
+        let read = [
+            (0, 0, -1, 0, 0),
+            (1, 0, -1, 0, 1),
+            (1, 1, -1, 2, 2),
+            (1, 1, -1, 2, 3),
+            (0, -1, -1, 3, 4),
+            (0, -1, -1, 3, 5),
+        ]
+        .map(cpu);
+        let mut two_nodes = read;
+        adjust_processor_nodes(&mut two_nodes, 2);
+        let expected = [
+            (-1, 0, 0, 0, 0),
+            (-1, 0, 1, 0, 1),
+            (1, 1, -1, 2, 2),
+            (1, 1, -1, 2, 3),
+            (-1, -1, 0, 3, 4),
+            (-1, -1, 0, 3, 5),
+        ]
+        .map(cpu);
+        assert_eq!(two_nodes, expected);
+        let mut one_node = read;
+        adjust_processor_nodes(&mut one_node, 1);
+        assert_eq!(one_node, read);
+    }
+
+    #[test]
+    fn mountinfo_with_a_name_that_is_not_utf8_is_read() {
+        let path = std::env::temp_dir().join(format!("arinsal_mountinfo_{}", std::process::id()));
+        std::fs::write(
+            &path,
+            b"1 0 0:1 / /m\xff rw - tmpfs x rw\n2 0 0:2 / /cg rw - cgroup2 c rw\n",
+        )
+        .unwrap();
+        let text = read_file(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text.lines().nth(1), Some("2 0 0:2 / /cg rw - cgroup2 c rw"));
+    }
 }

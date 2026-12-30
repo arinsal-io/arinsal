@@ -1,137 +1,266 @@
 # Finding a key in a map
 
-A map of up to 32 keys is a sorted tuple of keys beside a tuple of values. A larger map is a tree: each node has up to 16 children, the next four bits of the key's hash choose one, and a bitmap in the node's header tells which of the 16 are there. The leaves are `[Key | Value]` cells. In Arinsal both have the layout, the hash and the order of OTP 29.1.1.
+Look up a random key in a map with 1,000 keys. On OTP 29.1.1, `map_get/2` executes 109 instructions for this and takes
+59.6 processor cycles. Arinsal executes 107 instructions, practically the same number, and takes 23.7 cycles. The maps
+are the same, word for word, and they fit in the cache of the processor.
 
-A search through either asks many small questions: is this the key, is there a child, is it a leaf. A processor guesses the answers to go on working, and throws the work away when it guessed wrongly. Arinsal asks fewer questions whose answers cannot be guessed. It finds the same entries.
+So the difference is not the amount of work. It is the number of times the processor guesses wrong about what comes
+next. This page explains where a lookup makes it guess, and how to ask fewer questions whose answers cannot be known
+in advance.
 
-## What stays the same
+## What was replaced
 
-Results, the hash and the shape of the tree, the order of keys in `maps:to_list/1`, iterators and printing, exceptions with their `error_info`, the words that a new map takes on the heap, reductions, and trace events.
+A map of up to 32 keys is a sorted tuple of keys beside its values. A larger map is a *hash array mapped trie* (HAMT).
+In Arinsal both have the layout, the hash and the order of OTP. What differs is the way in which they are searched and
+rebuilt.
 
-## Contents
+| | OTP 29.1.1 | Arinsal |
+|---|---|---|
+| Small map, key of one word | linear search, O(n), one compare instruction in a loop | the same search with four compare instructions a turn, outside generated code |
+| Large map | HAMT with 16 children a node, O(log₁₆ n) levels | the same tree |
+| Questions at each node | full? child present? leaf or node? | only those whose answer is nearly certain from the number of keys in the map |
+| Last levels of the walk | one level at a time, a branch on "leaf or node" | two levels at a time, and a conditional move chooses |
+| Insert, path to the root | a stack of entries of several kinds; nodes copied word by word | an array with one entry for each level; nodes copied in blocks |
+| Memory of a map | | the same |
+| `is_map_key/2` | inline only if the argument is known to be a map | inline always |
+| `map_get/2`, 1,000 keys, random order: cycles | 59.6 | 23.7 |
+| Wrong guesses for each such lookup | 0.78, measured with this walk in Arinsal | 0.04 |
+| Cost | | 2 to 5 cycles more when the same key is looked up again and again |
 
-- [Small maps](#small-maps)
-- [Large maps](#large-maps)
-- [Adding and replacing a key in a large map](#adding-and-replacing-a-key-in-a-large-map)
-- [`is_map_key/2`](#is_map_key2)
-- [Tests](#tests)
+## What a question costs
+
+A modern processor works on hundreds of instructions at once. When it meets a branch, it cannot wait until the
+condition is known, so it *predicts* the outcome from the address of the branch and from what happened before, and
+goes on. If the prediction was right, the branch was almost free. If it was wrong, everything that was done since must
+be thrown away.
+
+In this measurement a wrong prediction costs about 45 cycles. That is more than the time needed to start over, because
+lookups that follow each other overlap: while one waits for a node, the processor already computes the hash for the
+next. That work is lost too.
+
+A question whose answer follows a pattern is therefore cheap, and one whose answer looks like a coin toss is
+expensive. The way through a HAMT is chosen by the hash of the key, and a good hash looks like chance.
+
+## The tree
+
+The hash of a key has 64 bits, read as 16 digits of four bits. Each digit chooses one of 16 children on its level. As
+most nodes near the leaves have only a few children, a node does not have 16 places. It stores the children it has,
+one after the other, and its header has a *bitmap* which tells which ones these are:
+
+```
+ header with the bitmap      children
+ 0000 0000 1001 0010         child of digit 1 │ child of digit 4 │ child of digit 7
+           ▲  ▲   ▲
+           7  4   1
+
+ digit 4: one bit is set below it, so its child is the second one
+```
+
+A child is either another node or a *leaf*, a `[Key | Value]` cell. Counting the bits below a digit is one instruction
+on today's processors, so this compact form costs little time. In a map of 1,000 keys the walk takes three or four
+levels.
+
+At every node OTP asks up to three questions. Are all 16 children there? Then the digit is the position and nothing
+must be counted. If not, is there a child for this digit? And is that child a leaf or a node? Each of them is
+sensible: the first saves work, the second finds out at once that a key is missing, and the third is needed to know
+when to stop. But near the leaves the answers depend on the hash alone. In our map of 1,000 keys, a lookup guessed
+wrong 0.8 times.
+
+## Knowing the answer from the size of the map
+
+The hash spreads the keys evenly. So without having seen a node we know roughly what it looks like: in a map of `n`
+keys there are about `n / 16^d` keys below a node at depth `d`. The number of keys is in the root. With 1,000 keys
+there are 62 below each node of the second level, and about 4 below one of the third.
+
+This estimate tells which questions are worth asking:
+
+1. **128 keys or more below the node.** With so many keys, 99.5 % of the nodes have all 16 children. The digit is the
+   position. The bitmap and the kind of the child are still checked, but the next node is already being loaded
+   meanwhile, and the answers are almost never a surprise.
+2. **48 keys or more.** Some children may be missing, so the bits are counted. For the key we look for, the child is a
+   node in 95 % of the cases. One branch asks, and it is right to guess "node".
+3. **Fewer.** Now the child may as well be a leaf as a node, and no prediction can be good. So the walk does not ask.
+
+How can one walk on without knowing whether there is anything to walk to? By computing both. The walk takes the child
+for the digit, treats it as a node, and computes the place of the next child in it. If the first child was a leaf,
+this second place is nonsense, but it is only an address so far. A *conditional move*, an instruction that picks one
+of two values without a prediction, then selects either the second place or the first one. In effect the walk takes
+two levels at once. What may still be left after that, deeper levels and nodes for keys with equal hashes, is done in
+an ordinary loop.
+
+The estimate only selects the cheaper way. Every step works for every tree, whatever the hashes of its keys are, so an
+unlucky map is slower but never wrong.
+
+## Not asking whether the key is there
+
+One question remains: is there a child for this digit at all? For keys that are looked up and not found, this is a
+coin toss as well.
+
+It need not be asked, since the answer can be had at the end for free. If the bit of our digit is not set, counting
+still gives a number, and it leads to the child before the place where ours would be. If there is none before it
+either, the walk takes the first child. Every node has at least one, so there is always something to walk to. The walk
+then arrives at a leaf with another key, and the comparison of the keys, which has to be made anyway, says "not
+found".
+
+This is what generated code does for keys of one word, where the comparison is one instruction. For a binary or a
+tuple it is a function call and can be long. The walk for such keys, which is also the one of `maps:find/2` and other
+functions outside generated code, therefore notes whether a bit was missing, and returns before it compares.
+
+Known alternatives go further and change the tree. The layout called CHAMP, for example, keeps leaves and nodes of a
+node apart, with a bitmap for each, so that a bitmap answers "leaf or node" too. Its iteration order would be another
+one, and so would the size of a map. Both can be seen by programs, so for us only the walk could change.
 
 ## Small maps
 
-`maps:is_key/2`, `maps:find/2` and the map patterns of match specifications look for a key in a small map by comparing it with one after the other. A small integer, an atom or another term that fits in a word is compared as a word, every other term with a comparison function.
+In a small map one branch does the harm: the one that ends the search. OTP has one loop with one compare instruction
+for all positions, in generated code as well as in the function behind `maps:find/2` and the map patterns of match
+specifications. Whether the key is at the third or the fifth position, the processor sees the same branch and must
+learn from the history alone when the loop ends.
 
-In OTP 29.1.1 one loop serves both kinds, with one compare instruction for all positions. In Arinsal
+In the functions outside generated code, Arinsal compares four keys in one turn of the loop, each with a branch of its
+own. As a prediction is made for the address of a branch, the processor now learns at which position a key was found
+the last time. There is also one check for the end of the map for four keys instead of four. The search for keys of
+one word is separate from that for other keys. It calls no function and so saves no registers.
 
-- word-sized keys have a loop of their own, which needs no function calls and so no saved registers;
-- this loop compares four keys per turn, each with a branch of its own. The processor predicts a branch by its address and what came before. With a single branch it often guesses wrong where the loop ends; with four it learns at which position a key was found last time. There is also one bound check for four keys instead of four.
+The order of the comparisons is that of OTP. Lookups that generated code makes in place keep OTP's loop. A key that
+does not fit in a word is searched in another way, by its first words, see [Term
+comparison](term-comparison.md#a-loop-for-each-shape-of-key).
 
-The keys are compared in the order of OTP. Lookups that the JIT compiles inline do not use this loop.
+A map with eight keys, cycles and instructions per call:
 
-Any other key is prepared once before the search. Its first and last elements, or its first bits, settle most comparisons without a call. This is told in [Term comparison](term-comparison.md#linear-search-of-a-small-map-precomputed-key-words).
+| Function | Cycles, OTP | Without | Own loop for words | Four keys a turn | Instructions, OTP | Without | Own loop for words | Four keys a turn |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `maps:is_key/2` as a function | 42.3 | 43.2 | 35.7 | 27.8 | 129 | 133 | 114 | 110 |
+| `maps:find/2` | 59.3 | 52.6 | 44.6 | 35.9 | 197 | not noted | 178 | 175 |
 
-Ryzen 7 9700X (Zen 5), one core, user-space cycles (instructions) per call, medians of five rotated runs of the plain release build, a map with eight keys.
+## Adding a key to a large map
 
-| Function | erts 29.1.1 | Before | Out of line | Four keys per turn |
-|---|---:|---:|---:|---:|
-| `maps:is_key/2` | 42.3 (129) | 43.2 (133) | 35.7 (114) | 27.8 (110) |
-| `maps:find/2` | 59.3 (197) | 52.6 | 44.6 (178) | 35.9 (175) |
+A map is never changed, so an update of a large map copies the nodes from the root to the leaf and shares all others
+with the old map. `M#{K => V}`, `M#{K := V}`, `maps:put/3`, `maps:update/3` and `sets:add_element/2` work in this way.
 
-## Large maps
+OTP goes down first and puts what it finds on a stack, whose entries are of several kinds: the root, an inner node, a
+leaf. The size of the new nodes is then known, so it reserves this many words at once, and comes back up. For each
+entry it asks for the kind and copies the node word by word. The kinds and the lengths change from node to node, so
+here again are questions that cannot be predicted.
 
-`map_get/2`, `maps:get/2,3`, a map pattern, `maps:find/2`, `sets:is_element/2` and Elixir's `Map.get/2` all walk the tree. They compute the hash of the key and go down the tree, three or four levels in a map of 1,000 keys.
+Arinsal keeps the path in an array with one entry for each level: the node, the place of the child and the number of
+children. All entries have the same form. What the walk has found at its end is a single value: nothing, the leaf of
+the key, the leaf of another key, or a node of keys with equal hashes. The memory is reserved once, as in OTP. Three
+things then avoid unpredictable branches:
 
-### What the time went to
+- A node is copied in two blocks of 1, 2, 4 or 8 words that may overlap. Seven words, for example, are two blocks of
+  four that share a word. This takes one branch for each node, and not a loop of varying length.
+- The node that gets one more child is copied in one loop that leaves a gap for the new child, instead of one loop
+  before the gap and one behind it. The length of the whole node is easier to predict than the place of a key in it.
+- If the way ends at the leaf of another key, the two hashes agree in some more digits. The first bit in which they
+  differ tells at once how many levels this makes.
 
-OTP asks three questions at every node: are all 16 children there, is there a child for this digit, and is the child a leaf or a node. Each one is a branch. The answers depend on the hash, which looks like chance to the processor, so near the leaves it guesses wrong. In a map of 1,000 keys a lookup took 0.8 wrong guesses.
-
-In this measurement a wrong guess costs about 45 cycles, more than the processor needs to start over. Lookups that follow each other overlap: while one waits for a node, the processor already computes the next hash. A wrong guess throws that work away. Cache misses play no part up to some 10,000 keys, where the tree fits in the second-level cache.
-
-### The walk
-
-The number of keys tells what a node looks like, since a good hash spreads them evenly: a node at depth `d` has about `size / 16^d` keys below it.
-
-1. **128 keys or more below the node.** All 16 children are there in 99.5 % of the nodes. The digit is then the position of the child, and no bits are counted. The bitmap is still checked, but the next node is loaded without waiting for it.
-2. **48 keys or more.** Some children may be missing. The position is the number of bitmap bits up to that of the digit. The child is a node in 95 % of the cases, and one branch asks.
-3. **Fewer.** Whether the child is a leaf can no longer be predicted, so nothing asks. The walk takes two levels at once. The second step computes the place of a child in the node that the first one found, and a conditional move goes back to the first place if that was a leaf.
-4. A loop takes the levels that are left, if any, and the nodes for keys with equal hashes.
-
-The estimate only chooses the cheaper way. Every step works for every tree, whatever its hashes are.
-
-No step asks whether there is a child for the digit. If there is none, the walk goes on to the child before it, or to the first child if there is none before it either. All leaves there have keys with another hash, so the comparison of the key at the end gives the right answer: not found. What a step reads is always a child: every node has at least one, and the word before the first child is never taken for one. In the root that word is the number of keys, which can look like a pointer. That comparison is one instruction for a key that fits in a word. For other keys, such as binaries, it is a function call, so the walk remembers whether a child was missing and returns before it.
-
-The hash is multiplied with an instruction that has one result instead of two. On arm64 the bits are counted with the vector instruction `cnt`, as OTP does, and full nodes are read in a loop instead of four copies of the step.
-
-The code of the walk exists once per node of the runtime. A lookup in a module's code is a call to it, as before, so modules do not grow.
-
-### Measured effect
-
-Ryzen 7 9700X (Zen 5), one core, user-space cycles (instructions) per operation, including the loop around it. Medians of five rotated runs. The keys are small integers unless the table says otherwise, looked up in a random order that does not repeat within 500,000 lookups.
-
-| Operation | erts 29.1.1 | Before | After | Wrong guesses before | after |
-|---|---:|---:|---:|---:|---:|
-| `map_get/2`, 40 keys | 28.8 (96) | 28.6 (96) | 25.8 (90) | 0.23 | 0.16 |
-| `map_get/2`, 1,000 keys | 59.6 (109) | 56.4 (109) | 23.7 (107) | 0.78 | 0.04 |
-| `map_get/2`, 10,000 keys | 53.4 (120) | 53.2 (120) | 37.1 (111) | 0.52 | 0.15 |
-| `map_get/2`, 1,000 atoms | 42.4 (108) | 42.5 (108) | 24.8 (107) | 0.47 | 0.04 |
-| `map_get/2`, 1,000 binaries | 139.7 (494) | 129.3 (456) | 112.3 (455) | 0.54 | 0.04 |
-| map pattern, key not among 1,000 | 57.5 (99) | 57.7 (99) | 26.6 (106) | 0.88 | 0.11 |
-| map pattern, binary not among 1,000 | 111.2 (367) | 97.9 (329) | 90.2 (346) | 0.68 | 0.32 |
-| `Map.get/2`, 1,000 keys | 78.8 (142) | 73.8 (147) | 36.1 (145) | 0.79 | 0.04 |
-| `sets:is_element/2`, 1,000 elements | 72.6 (144) | 76.0 (149) | 37.0 (147) | 0.79 | 0.05 |
-| `maps:find/2`, 1,000 keys | 90.5 (293) | 97.3 (276) | 50.2 (272) | 0.80 | 0.05 |
-| `is_map_key/2`, 1,000 keys | 79.8 (231) | 75.7 (212) | 25.1 (110) | 0.78 | 0.04 |
-
-In a map of 100,000 keys, where most of the time goes to waiting for memory, a lookup took between 61 and 74 cycles in different runs, and 74 to 75 before.
-
-### What costs more
-
-The walk depends on less guessing, so it also gains less where every guess is right:
-
-- The same key again and again in a map of 1,000 keys takes two to five cycles more, on top of 16 to 18. The guesses about this key's way are all right after a few lookups, and OTP's walk then waits for nothing. `maps:find/2` takes 6 % more instructions in this case.
-- If the key of a lookup is the value found by the one before, and the order repeats after 1,000 lookups, a lookup in 1,000 keys takes 61 cycles instead of 47, and 44 instead of 39.5 in 40 keys. The second of the two levels has to be computed before the walk knows that the first one was the end. With an order that does not repeat there is no difference.
-
-### In programs
-
-One scheduler, every lookup of the program counted. A large map has more than 32 keys:
-
-| Program | Lookups in large maps | Share of all lookups | Same key as the lookup before | Maps of fewer than 128 keys | Wrong guesses, whole program | Instructions |
-|---|---:|---:|---:|---:|---:|---:|
-| Compiler, every fourth module of `stdlib` | 11.9 million | 21 % | 23 % | 63 % | −5 % | −0.9 % |
-| Elixir compiler, `ecto` | 12.7 million | 34 % | 18 % | 69 % | −4 % | −0.9 % |
-| Dialyzer, `stdlib` | 32.5 million | 32 % | 9 % | 39 % | not measured | not measured |
-
-The case that costs more is the rare one. The programs spend most of their time elsewhere: the difference in their cycles is smaller than that between two runs of one binary, about 2 %.
-
-## Adding and replacing a key in a large map
-
-`M#{K => V}`, `M#{K := V}`, `maps:put/3`, `maps:update/3` and `sets:add_element/2` copy the nodes from the root to the leaf. OTP 29.1.1 goes down and pushes what it finds on a stack with entries of several kinds, allocates, and comes back up, where a branch asks for the kind of every entry and copies a node word by word.
-
-Arinsal keeps the path in an array with one entry per level: the node, the place of the child and the number of children. What the walk found at its end is one value: nothing, the leaf of the key, the leaf of another key, or a node of keys with equal hashes. The size of all new nodes is known at this point, so there is one allocation of exactly that size.
-
-- A node of the path is copied in two blocks of 1, 2, 4 or 8 words that may overlap. This takes one branch per node instead of a loop whose length differs from node to node.
-- The node that gets one more child is copied in one loop that skips the place of the new child, instead of one loop before it and one after it. The length of one loop is easier to predict than the place of a key.
-- If the way ends at the leaf of another key, the first bit in which the two hashes differ tells at once how many levels they share.
-
-The new map has the nodes, the size and the order that it has in OTP, and it uses as much heap.
-
-The keys are small integers and the times are taken as above, but include the garbage collections that the copies cause.
-
-| Operation | erts 29.1.1 | Before | After |
-|---|---:|---:|---:|
-| `sets:add_element/2`, new element, 40 elements | 200.0 (791) | 185.3 (656) | 135.3 (492) |
-| `sets:add_element/2`, new element, 1,000 elements | 384.3 (1327) | 391.1 (1210) | 299.2 (1021) |
-| `M#{K => V}`, key present, 1,000 keys | 392.5 (1358) | 407.5 (1239) | 273.5 (962) |
+The new map has the nodes, the size and the order that it has in OTP, and takes the same number of words on the heap.
 
 ## `is_map_key/2`
 
-OTP compiles `is_map_key/2` inline where the compiler knows that the argument is a map, and calls the function otherwise. The type is unknown in most programs. Arinsal tests for a map in place, as it and OTP do for `map_get/2`, and then looks the key up. An argument that is not a map fails the guard, or calls the function, which raises the exception with its usual error information. This also makes `maps:is_key/2` faster.
+The guard `is_map_key(K, M)` is compiled by OTP into code in place when the compiler knows that `M` is a map, and into
+a call otherwise. In most programs the type is unknown. For `map_get/2` both runtimes test in place whether the
+argument is a map, and Arinsal does the same here before it looks up the key. Only the claim "a map" saves the test:
+the types that the compiler writes can be wrong, and the function that OTP calls for every other type reads none. An
+argument that is not a map fails the guard, or calls the function, which raises the exception with its usual error
+information.
 
-In a map of eight keys a lookup takes 14.4 cycles (66 instructions) instead of 36.6 (107), and 42.3 (126) in OTP, when the order of the keys repeats after 10,000 lookups. If the order does not repeat, a wrong guess at the end of the search dominates: 45.9 cycles instead of 55.3.
+`maps:is_key/2` gains as well where it is called by name, because the compiler turns such a call into `is_map_key/2`.
 
-Each use in a module's code takes 44 bytes more on average. The modules `maps`, `sets` and `lists` keep their size, and `erl_lint` grows by 0.2 %.
+In a map of eight keys, a test takes 14.4 cycles (66 instructions) instead of 36.6 (107), and 42.3 (126) in OTP, if
+the order of the keys repeats after 10,000 lookups. If it does not repeat, the wrong guess at the end of the search
+dominates again, with 45.9 cycles instead of 55.3. The price is code: each use takes 44 bytes more on average. The
+modules `maps`, `sets` and `lists` keep their size, and `erl_lint` grows by 0.2 %.
 
-## Tests
+## Where it costs more
 
-The tests compare maps of 33 to 530,000 keys with OTP: small integers, atoms, binaries and other terms, keys that are there and keys that are not, chains of random updates, roots without children for the lowest digits, integers chosen so that up to 15 digits of their hashes are equal, and binaries and tuples chosen so that all 64 bits are.
+The walk was made for keys that come in no particular order. It gains less, or loses a little, where every guess would
+have been right:
 
-Another test, `crates/maps/tests/walk_shapes.rs`, does not need the hashes of real keys. It builds small trees word by word, passes hashes of its choice to the generated code and to the lookup outside it, and compares the answers with the list that the tree was made from. It writes any number of keys into the root, so that every step meets every shape of tree. The nodes lie between words that fault when they are followed, and in turn each of them lies against a page that cannot be read. New maps are compared with a tree built in the same way, node by node, with the count of their words.
+- The same key again and again in a map of 1,000 keys takes 2 to 5 cycles more, on top of 16 to 18. After a few
+  lookups the processor knows the way of this key by heart, and OTP's walk then waits for nothing. `maps:find/2`
+  executes 6 % more instructions in this case.
+- If each lookup needs the value that the lookup before has found, and the order repeats after 1,000 lookups, a lookup
+  in 1,000 keys takes 61 cycles instead of 47, and one in 40 keys 44 instead of 39.5. The second of the two levels has
+  to be computed before the walk knows that the first one was the end. With an order that does not repeat there is no
+  difference.
+
+How often does this happen? We counted every lookup of three programs on one scheduler:
+
+| Program | Lookups in maps of more than 32 keys | Share of all lookups | The same key as before | In maps of fewer than 128 keys | Wrong guesses, whole program | Instructions, whole program |
+|---|---:|---:|---:|---:|---:|---:|
+| compiler, every fourth module of `stdlib` | 11.9 million | 21 % | 23 % | 63 % | −5 % | −0.9 % |
+| Elixir compiler, `ecto` | 12.7 million | 34 % | 18 % | 69 % | −4 % | −0.9 % |
+| Dialyzer, `stdlib` | 32.5 million | 32 % | 9 % | 39 % | not measured | not measured |
+
+So the case that costs more is the rare one. But the table also shows that programs of this kind spend most of their
+time elsewhere. The difference in their cycles is smaller than that between two runs of the same binary, about 2 %.
+
+## What a program can notice
+
+Nothing but the time. Results, the order of the keys in `maps:to_list/1`, in iterators and in printed maps, exceptions
+with their `error_info`, the size of new maps on the heap, reductions and trace events are those of OTP 29.1.1.
+
+## Measurements
+
+AMD Ryzen 7 9700X (Zen 5), one core, user-space cycles and instructions per operation, with the loop around it,
+medians of five rotated runs. The keys are small integers unless the table says otherwise. They are looked up in a
+random order that does not repeat within 500,000 lookups. "Without" is Arinsal with the walk of OTP.
+
+| Operation | Cycles, OTP | Without | With | Instructions, OTP | Without | With | Wrong guesses without | With |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `map_get/2`, 40 keys | 28.8 | 28.6 | 25.8 | 96 | 96 | 90 | 0.23 | 0.16 |
+| `map_get/2`, 1,000 keys | 59.6 | 56.4 | 23.7 | 109 | 109 | 107 | 0.78 | 0.04 |
+| `map_get/2`, 10,000 keys | 53.4 | 53.2 | 37.1 | 120 | 120 | 111 | 0.52 | 0.15 |
+| `map_get/2`, 1,000 atoms | 42.4 | 42.5 | 24.8 | 108 | 108 | 107 | 0.47 | 0.04 |
+| `map_get/2`, 1,000 binaries | 139.7 | 129.3 | 112.3 | 494 | 456 | 455 | 0.54 | 0.04 |
+| map pattern, key not among 1,000 | 57.5 | 57.7 | 26.6 | 99 | 99 | 106 | 0.88 | 0.11 |
+| map pattern, binary not among 1,000 | 111.2 | 97.9 | 90.2 | 367 | 329 | 346 | 0.68 | 0.32 |
+| `Map.get/2`, 1,000 keys | 78.8 | 73.8 | 36.1 | 142 | 147 | 145 | 0.79 | 0.04 |
+| `sets:is_element/2`, 1,000 elements | 72.6 | 76.0 | 37.0 | 144 | 149 | 147 | 0.79 | 0.05 |
+| `maps:find/2`, 1,000 keys | 90.5 | 97.3 | 50.2 | 293 | 276 | 272 | 0.80 | 0.05 |
+| `is_map_key/2`, 1,000 keys | 79.8 | 75.7 | 25.1 | 231 | 212 | 110 | 0.78 | 0.04 |
+
+Up to some 10,000 keys the tree fits in the second-level cache. In a map of 100,000 keys most of the time goes to
+waiting for memory: a lookup took between 61 and 74 cycles in different runs, and 74 to 75 without the change.
+
+The updates are measured in the same way, but with the garbage collections that the copies cause:
+
+| Operation | Cycles, OTP | Without | With | Instructions, OTP | Without | With |
+|---|---:|---:|---:|---:|---:|---:|
+| `sets:add_element/2`, new element, 40 elements | 200.0 | 185.3 | 135.3 | 791 | 656 | 492 |
+| `sets:add_element/2`, new element, 1,000 elements | 384.3 | 391.1 | 299.2 | 1,327 | 1,210 | 1,021 |
+| `M#{K => V}`, key present, 1,000 keys | 392.5 | 407.5 | 273.5 | 1,358 | 1,239 | 962 |
+
+## Summary
+
+- A lookup in a large map spends most of its time on branches that the processor predicts wrongly, since the hash
+  decides about them.
+- The number of keys in the map tells what a node at each depth looks like. Where the answer to a question is nearly
+  certain, the walk asks. Where it is a coin toss, it computes both ways and selects one without a branch.
+- Whether a key is missing is found out by the comparison at the end, so there is no question for it on the way.
+- Updates keep the path in entries of one form and copy nodes in blocks, for the same reason.
+- When the same key is looked up again and again, the walk of OTP is a few cycles faster.
+
+## For those who change this code: safety of the walk, and tests
+
+A step may only read what is a child, also when the bit of its digit is not set. The word before the first child is
+never taken for one. In the root this word is the number of keys, which can look like a pointer.
+
+The hash is multiplied with an instruction that has one result instead of two. On arm64 the bits are counted with the
+vector instruction `cnt`, as in OTP, and full nodes are read in a loop. On x86-64 up to four full levels are written
+out one after the other. A processor without the needed bit instructions uses the function outside generated code.
+
+The code of the walk exists once for each running node. A lookup in the code of a module calls it, so modules do not
+grow.
+
+The tests compare maps of 33 to 530,000 keys with OTP: small integers, atoms, binaries and other terms, keys that are
+there and keys that are not, chains of random updates, roots without children for the lowest digits, integers chosen
+so that up to 15 digits of their hashes are equal, and binaries and tuples chosen so that all 64 bits are.
+
+`crates/maps/tests/walk_shapes.rs` does not need the hashes of real keys. It builds small trees word by word, passes
+hashes of its choice to the generated code and to the lookup outside it, and compares the answers with the list from
+which the tree was made. It writes any number of keys into the root, so that every step meets every shape of tree. The
+nodes lie between words that fault when they are followed, and in turn each of them lies against a page that cannot be
+read. New maps are compared with a tree built in the same way, node by node, with the count of their words.

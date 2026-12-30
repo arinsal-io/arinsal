@@ -85,6 +85,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::multiple_unsafe_ops_per_block
       - run: python3 tools/unsafe_census/census.py --check
+      - run: python3 tools/release/notice.py --check
 
   macos:
     name: macOS check

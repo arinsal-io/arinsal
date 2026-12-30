@@ -156,11 +156,23 @@ impl Clone for InlineExternalPid {
     }
 }
 
-/// Compare boxed PID keys with `ml_cmp_keys`'s node ordering and data byte order.
+/// Compare the boxed keys of two links, external pids or ports, as `ml_cmp_keys`: by the type,
+/// then the node, then the bytes of the data.
 // Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys), OTP-29.1.1.
-pub(crate) fn compare_external_pid_keys(left: Term, right: Term) -> std::cmp::Ordering {
-    let (_, left_node, [left_data]) = external_thing_identity(left).expect("external PID");
-    let (_, right_node, [right_data]) = external_thing_identity(right).expect("external PID");
+pub(crate) fn compare_external_link_keys(left: Term, right: Term) -> std::cmp::Ordering {
+    /// `_TAG_HEADER_MASK`
+    const TAG_HEADER_MASK: u64 = 0x3f;
+    let (left_header, left_node, [left_data]) =
+        external_thing_identity(left).expect("external link key");
+    let (right_header, right_node, [right_data]) =
+        external_thing_identity(right).expect("external link key");
+    let (left_tag, right_tag) = (
+        left_header & TAG_HEADER_MASK,
+        right_header & TAG_HEADER_MASK,
+    );
+    if left_tag != right_tag {
+        return left_tag.cmp(&right_tag);
+    }
     if std::ptr::eq(left_node, right_node) {
         return left_data.to_ne_bytes().cmp(&right_data.to_ne_bytes());
     }
@@ -231,20 +243,22 @@ pub(crate) fn external_ref_identity(term: Term) -> Option<(usize, [u32; 5], usiz
     if header & 63 != crate::EXTERNAL_REF {
         return None;
     }
-    Some(external_ref_from_header(term))
+    let (node, numbers) = external_ref_numbers(&term);
+    let mut ids = [0; 5];
+    ids[..numbers.len()].copy_from_slice(numbers);
+    Some((node, ids, numbers.len()))
 }
 
-// Port of erts/emulator/beam/erl_node_container_utils.h (external_thing_ref_numbers), OTP-29.1.1.
-#[inline]
-pub(crate) fn external_ref_from_header(term: Term) -> (usize, [u32; 5], usize) {
-    debug_assert!(boxed_header(term).is_some_and(|header| header & 63 == crate::EXTERNAL_REF));
-    let mut ids = [0; 5];
-    let data = external_thing_data32(term);
+/// The node and the numbers of a reference of another node.
+// Port of erts/emulator/beam/erl_node_container_utils.h (external_thing_ref_numbers,
+// external_thing_ref_no_numbers), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn external_ref_numbers(term: &Term) -> (usize, &[u32]) {
+    debug_assert!(boxed_header(*term).is_some_and(|header| header & 63 == crate::EXTERNAL_REF));
+    let data = external_thing_data32(*term);
     // SAFETY: the live ExternalThing starts its reference payload with a Uint32 count.
     let len = unsafe { *data } as usize;
-    let numbers = &mut ids[..len];
     // SAFETY: the count delimits the initialized numbers after it in this live reference.
-    let source = unsafe { std::slice::from_raw_parts(data.wrapping_add(1), len) };
-    numbers.copy_from_slice(source);
-    (usize::try_from(boxed_word(term, 1)).unwrap(), ids, len)
+    let numbers = unsafe { std::slice::from_raw_parts(data.wrapping_add(1), len) };
+    (usize::try_from(boxed_word(*term, 1)).unwrap(), numbers)
 }

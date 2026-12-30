@@ -122,7 +122,16 @@ impl DbTableCommon {
             && (lookups == LOOKUPS_ALL || usize::from(lookups) != crate::erts_get_scheduler_id())
     }
 
-    /// Other processes use a private table from now on, under the table lock: its protection
+    /// Whether the caller, who holds the lock, is not the owner of a table that only its owner
+    /// looks up in, so that such a lookup can run beside it.
+    pub(in crate::db) fn owner_looks_up_elsewhere(&self) -> bool {
+        self.lookups.load(AtomicOrdering::Relaxed) == LOOKUPS_OWNER
+            && !crate::erl_process::sched_data_key::erts_get_scheduler_data_ref()
+                .and_then(|esdp| esdp.current_process())
+                .is_some_and(|process| process.process().id() == self.owner.get())
+    }
+
+    /// Other processes write to a private table from now on, under the table lock: its protection
     /// changes, or a super user got access. A later `private` cannot stop a lookup that has
     /// already begun, so this is for good.
     pub(crate) fn open_private_lookups(&self) {

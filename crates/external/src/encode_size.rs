@@ -139,9 +139,8 @@ pub(super) fn encode_size_struct_int(
         }};
     }
     let mut r = 0;
-    // `int vlen = -1; ... vlen = ctx->vlen;`: a local of the walk, written back to the ctx at
-    // yield and at the end; `vlen < 0` is a size pass without an I/O vector.
-    let mut vlen: isize = -1;
+    // erts copies `ctx->vlen` to a local. Only a large binary changes it, so here it stays in the
+    // context and takes no register of the loop.
     match ctx.as_deref_mut() {
         None => {
             if dflags & DFLAG_LOCAL_EXT != 0 {
@@ -152,14 +151,13 @@ pub(super) fn encode_size_struct_int(
             // Port of erts/emulator/beam/external.c:5593 (encode_size_struct_int), OTP-29.1.1.
             stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
             r = reds;
-            vlen = context.vlen;
             match context.obj.take() {
                 None => {
                     context.last_result = result;
                     if dflags & DFLAG_LOCAL_EXT != 0 {
                         result += 5;
-                        if vlen >= 0 {
-                            vlen += 1;
+                        if context.vlen >= 0 {
+                            context.vlen += 1;
                         }
                     }
                 }
@@ -178,7 +176,6 @@ pub(super) fn encode_size_struct_int(
             if r <= 0 {
                 context.obj = Some(obj);
                 context.result = result;
-                context.vlen = vlen;
                 stack.save(&mut context.wstack);
                 return Ok(SizePass {
                     done: false,
@@ -240,8 +237,9 @@ pub(super) fn encode_size_struct_int(
                 // `copy_payload = size <= ERL_ONHEAP_BITS_LIMIT || BIT_OFFSET(offset) != 0 ||
                 // vlen < 0`: only a dist encode (`vlen >= 0`) references a large aligned refc
                 // payload in the I/O vector.
-                let copy_payload =
-                    size <= ERL_ONHEAP_BITS_LIMIT || !pinned.offset.is_multiple_of(8) || vlen < 0;
+                let copy_payload = size <= ERL_ONHEAP_BITS_LIMIT
+                    || !pinned.offset.is_multiple_of(8)
+                    || ctx.as_deref().is_none_or(|context| context.vlen < 0);
                 // `(dflags & DFLAG_ETS_COMPRESSED) && (br != NULL)`
                 if pinned.is_off_heap() && dflags & DFLAG_ETS_COMPRESSED != 0 {
                     result += 1 + BIN_REF_BYTES;
@@ -259,7 +257,7 @@ pub(super) fn encode_size_struct_int(
                         // Trailing bits, if any.
                         result += usize::from(tail_bits != 0);
                         let size = size / 8;
-                        vlen +=
+                        context.vlen +=
                             (2 + csz / MAX_SYSIOVEC_IOVLEN + size / MAX_SYSIOVEC_IOVLEN) as isize;
                         context.extra_size += size;
                     }
@@ -317,12 +315,6 @@ pub(super) fn encode_size_struct_int(
                                 + atom_size_in(table, entry.function(), dflags)?
                                 + small_size(i64::from(entry.arity()))
                         );
-                        // Port of external.c EXPORT_EXT: the arity is emitted by a nested enc_term.
-                        if dflags & DFLAG_LOCAL_EXT != 0
-                            && let Some(context) = ctx.as_deref_mut()
-                        {
-                            context.local_headers += 5;
-                        }
                     }
                     FunRef::Local { entry, free_vars } => {
                         add!(
@@ -335,12 +327,6 @@ pub(super) fn encode_size_struct_int(
                                 + small_size(i64::from(entry.old_index))
                                 + small_size(i64::from(entry.old_uniq))
                         );
-                        // Port of external.c FUN_DEF: old_index and old_uniq use nested enc_term.
-                        if dflags & DFLAG_LOCAL_EXT != 0
-                            && let Some(context) = ctx.as_deref_mut()
-                        {
-                            context.local_headers += 10;
-                        }
                         // Port of external.c FUN_DEF: `erts_init_process_id` is the creator pid.
                         result += encode_pid_size(
                             table,
@@ -401,12 +387,11 @@ pub(super) fn encode_size_struct_int(
     }
     if let Some(context) = ctx {
         r = r.max(0);
-        if vlen >= 0 {
+        if context.vlen >= 0 {
             let csz = result - context.last_result;
             if csz != 0 {
-                vlen += (csz / MAX_SYSIOVEC_IOVLEN + 1) as isize;
+                context.vlen += (csz / MAX_SYSIOVEC_IOVLEN + 1) as isize;
             }
-            context.vlen = vlen;
         }
     }
     Ok(SizePass {

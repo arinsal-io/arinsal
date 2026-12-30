@@ -45,14 +45,18 @@ encode(mixed, plain) -> term_to_binary(term(mixed));
 encode(mixed, compressed) -> term_to_binary(term(mixed), [{compressed, 1}]);
 encode(list, bad) -> B = term_to_binary(term(list)), binary:part(B, 0, byte_size(B) - 5);
 encode(T, plain) -> term_to_binary(term(T));
-encode(T, local) -> term_to_binary(term(T), [local]).
+%% With a term behind it: erl ends the check of the hash of the last term with the time slice, so that
+%% it counts fewer reductions there than for the work (test term_to_binary_local).
+encode(T, local) ->
+    <<131, Local/binary>> = term_to_binary(term(T), [local]),
+    <<131, 104, 2, Local/binary, 97, 42>>.
 cases(exact) ->
     [{list, plain, []}, {list, plain, [safe]}, {list, plain, [used]},
      {list, compressed, []}, {list, compressed, [used]}, {floats, plain, []},
      {tuple, plain, [safe]}, {binary, compressed, []}, {small, plain, []},
      {mixed, plain, [safe, used]}, {mixed, compressed, []}, {list, bad, [used]},
      {flat, plain, []}, {string, plain, []}, {nested, plain, []},
-     {{lkinds, 0}, local, []}, {bigbin, plain, []}, {hamt, local, [used]}];
+     {{lkinds, 0}, local, []}, {bigbin, plain, []}, {list, local, [used]}];
 %% The map size matrix. 32 and 33 keys only under LOCAL_EXT: the plain encodings hit the
 %% erts 29.1.1 DEBUG HRelease abort of `{hamt, plain, []}` (running trace HAllocs on the
 %% tracee while the trapped decode factory is open), which Arinsal keeps; 100 keys aborts
@@ -95,14 +99,14 @@ run(Set, Index) ->
             Ref = erlang:trace_delivered(Pid),
             Ins = count_in(Pid, Ref, 0),
             Check = case Res of
-                {ok, V} -> {ok, V =:= expected(T, Opts, Bin)};
+                {ok, V} -> {ok, V =:= expected(T, Enc, Opts, Bin)};
                 Other -> Other
             end,
             {Check, Delta, Ins}
     after 60000 -> exit(Pid, kill), timeout
     end.
-expected(T, Opts, Bin) ->
-    V = term(T),
+expected(T, Enc, Opts, Bin) ->
+    V = case Enc of local -> {term(T), 42}; _ -> term(T) end,
     case lists:member(used, Opts) of
         true -> {V, byte_size(Bin)};
         false -> V
@@ -263,12 +267,14 @@ bad_input(malformed) -> <<131, 255>>;
 bad_input(truncated) -> <<131, 109, 9:32, 1, 2>>;
 bad_input(oversized) -> <<131, 111, 16#ffffffff:32, 0, 1>>;
 bad_input(Kind) ->
-    %% The size pass accepts the layout. The nonfinite float or duplicate map keys fail
-    %% after the refc binary allocation. The large tuple traps before map fixup.
+    %% The size pass accepts the layout. The nonfinite float, the index of no atom or duplicate map
+    %% keys fail after the refc binary allocation. The large tuple traps before map fixup.
     Bin = <<109, 1024:32, (binary:copy(<<7>>, 1024))/binary>>,
     Map = <<116, 2:32, 97, 1, 97, 2, 97, 1, 97, 3>>,
     case Kind of
         nonfinite -> <<131, 104, 2, Bin/binary, 70, 16#7ff0000000000000:64>>;
+        atom_index2 -> <<131, 104, 2, Bin/binary, $I, 16#ffff:16>>;
+        atom_index3 -> <<131, 104, 2, Bin/binary, $K, 16#ffffff:24>>;
         direct -> <<131, 104, 2, Bin/binary, Map/binary>>;
         trapped ->
             Prefix = binary:copy(<<97, 0>>, 300000),
@@ -306,26 +312,47 @@ cases() ->
             <<130, 97, 1>>, <<131, 119, 3, 97, 98>>, <<131, 103, 119, 1, 97>>,
             <<131, 121, 0, 0, 0, 0, 97, 1>>, Rec, BadFlag,
             binary:part(Rec, 0, byte_size(Rec) - 1)],
-    [r(fun() -> binary_to_term(B, Opts) end) || B <- Bins, Opts <- [[], [safe], [used]]] ++
+    %% An atom by its index is read from outside too, also where only an atom may stand. The first
+    %% two are the same atoms on every node; an index of no atom, a cut index and a tag that holds
+    %% an address are errors.
+    Indexes = [<<$I, 0:16>>, <<$K, 1:24>>, <<$I, 16#ffff:16>>, <<$K, 16#ffffff:24>>, <<$K, 0, 0>>,
+               <<$J, 0:192>>, <<$N, 0:192>>, <<$O, 0:32>>],
+    Atoms = lists:append([[<<131, A/binary>>, <<131, 103, A/binary, 7:32, 1:32, 1>>,
+              <<131, 88, A/binary, 7:32, 1:32, 77:32>>, <<131, 102, A/binary, 7:32, 1>>,
+              <<131, 89, A/binary, 7:32, 77:32>>, <<131, 120, A/binary, 7:64, 77:32>>,
+              <<131, 101, A/binary, 7:32, 1>>, <<131, 114, 2:16, A/binary, 1, 7:32, 8:32>>,
+              <<131, 90, 3:16, A/binary, 77:32, 7:32, 8:32, 9:32>>, <<131, 113, A/binary, $I, 1:16, 97, 2>>,
+              <<131, 67, 1:32, 1, A/binary, A/binary, A/binary, 97, 1>>] || A <- Indexes]),
+    %% `sys_chars_to_double`: digits on both sides of the point, and nothing around the number.
+    Floats = [<<131, 99, F/binary, 0:((31 - byte_size(F)) * 8)>> || F <-
+              [<<"1.50000000000000000000e+00">>, <<"-1.5">>, <<"+1,5e3">>, <<"1">>, <<"1.">>, <<".5">>,
+               <<"1e5">>, <<"1.5e">>, <<" 1.5">>, <<"1.5 ">>, <<"1.5", 0, "x">>, <<"1.0e999">>,
+               <<"inf">>, <<"nan">>, <<255, "1.5">>, <<>>]],
+    [r(fun() -> binary_to_term(B, Opts) end)
+     || B <- Bins ++ Atoms ++ Floats, Opts <- [[], [safe], [used]]] ++
+    [last_index()] ++
     [r(fun() -> binary_to_term(B, [used]) end) ||
         Bin <- [<<131, 104, 2, 97, 1, 97, 2, 0:512>>, <<131, 104, 2, 97, 1, 0:512>>, <<>>],
         B <- [unaligned(Bin)]] ++
     %% LOCAL_EXT: the block hash of the wrapped term is checked in slices.
     [r(fun() -> binary_to_term(term_to_binary(lists:seq(1, N), [local])) =:= lists:seq(1, N) end)
      || N <- [10, 1000, 300000, 1500000]] ++
-    %% LOCAL_EXT with a wrong hash: the hash is the last term (`terms == 0`). erts rejects it when
-    %% the check finishes inside the slice, and accepts it when the block hash yields there.
-    [r(fun() -> <<_:2/binary, H:32, Rest/binary>> = term_to_binary(T, [local]),
-                Bad = <<131, 121, (H bxor 1):32, Rest/binary>>,
-                V = binary_to_term(Bad),
-                is_list(V) orelse is_binary(V)
-            end)
-     || T <- [[1, 2, 3], lists:seq(1, 1500000), binary:copy(<<7>>, 8000000)]] ++
+    %% LOCAL_EXT with a wrong hash. Where nothing follows the term and its check takes more than one
+    %% slice, erl takes it with its hash unchecked; `term_to_binary_local` has these.
+    [r(fun() -> <<_:2/binary, H:32, Rest/binary>> = term_to_binary([1, 2, 3], [local]),
+                binary_to_term(<<131, 121, (H bxor 1):32, Rest/binary>>)
+            end)] ++
     %% With a sibling still to decode, the same large hash resumes and must be checked.
     [r(fun() ->
            binary_to_term(<<131, 104, 2, 121, Hash:32, Body/binary, 97, 42>>)
                =:= {Payload, 42}
        end) || Hash <- [LocalHash, LocalHash bxor 1]].
+%% The last atom of the table is read, the index behind it is an error, as a term and in a pid.
+last_index() ->
+    N = erlang:system_info(atom_count),
+    Read = [r(fun() -> is_atom(binary_to_term(<<131, $K, I:24>>)) end) || I <- [N - 1, N]] ++
+           [r(fun() -> is_pid(binary_to_term(<<131, 88, $K, I:24, 7:32, 1:32, 77:32>>)) end) || I <- [N - 1, N]],
+    case erlang:system_info(atom_count) of N -> Read; _ -> last_index() end.
 unaligned(Bin) ->
     Size = byte_size(Bin),
     <<_:3, Part:Size/binary, _:5>> = <<5:3, Bin/binary, 19:5>>,
@@ -369,6 +396,8 @@ fn binary_to_term_failure_restores_heap_like_otp() {
         "truncated",
         "oversized",
         "nonfinite",
+        "atom_index2",
+        "atom_index3",
         "direct",
         "trapped",
     ] {

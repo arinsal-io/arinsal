@@ -7,6 +7,8 @@
 #[cfg(target_arch = "x86_64")]
 use arinsal_thr_progress::InitOnceStatic;
 #[cfg(target_os = "linux")]
+use arinsal_thr_progress::erts_cache_aligned;
+#[cfg(target_os = "linux")]
 use std::sync::Mutex;
 
 /// `ErtsSysTimeInfo` returned by `sys_init_time` for monotonic and system clocks.
@@ -129,7 +131,9 @@ fn posix_clock_gettime_times(
 }
 
 #[cfg(target_os = "linux")]
-static VERIFIED_LAST_DELIVERED: Mutex<i64> = Mutex::new(0);
+erts_cache_aligned! {
+    static VERIFIED_LAST_DELIVERED: Mutex<i64> = Mutex::new(0);
+}
 
 #[cfg(target_os = "linux")]
 extern "C" fn clock_gettime_monotonic() -> i64 {

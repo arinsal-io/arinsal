@@ -32,18 +32,12 @@ pub(crate) fn make_arglist(p: &mut crate::CP<'_>, registers: *const u64, arity: 
 
 /// The return addresses on the stack of `p`, as long as `trace` has room for them.
 ///
-/// This is a scan: each CP on the stack is taken for the start of a frame. That is so for a stack
-/// as the program left it, and asserted. While a match specification of a call trace runs, it is
-/// not so for the first words of the stack: `fixup_cp_before_trace` has replaced the return
-/// address of the trace frame on top, its data is scanned, and the `&mfa` in it is a CP. `erl`
-/// reports it as a frame of its own (a debug build of it stops at the assertion). `frames_from`
-/// is the address from which on each CP starts a frame.
+/// This is a scan: each CP on the stack is taken for the start of a frame, which is asserted. The
+/// data of a trace frame is passed over by its return address. While a match specification of a
+/// call trace runs, `fixup_cp_before_trace` has replaced the return address of the frame on top,
+/// so it has also hidden the CP in the data of that frame.
 // Port of erts/emulator/beam/beam_common.c:782-837 (gather_stacktrace), OTP-29.1.1.
-fn gather_stacktrace(
-    p: &Process,
-    trace: crate::raw::stacktrace::StackTrace,
-    frames_from: *const u64,
-) {
+fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
     use crate::beam_jit_main::{
         beam_call_trace_return, beam_exception_trace, beam_return_to_trace, beam_return_trace,
     };
@@ -74,10 +68,7 @@ fn gather_stacktrace(
     while ptr < stack_start && trace.depth() < max_depth {
         let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
         if arinsal_term::is_cp(word) {
-            if ptr >= frames_from {
-                crate::raw::beam_common_ffi::debug_assert_frame(ptr);
-            }
-            let (return_address, frame) = crate::raw::beam_common_ffi::frame_words(ptr);
+            let (return_address, frame) = crate::raw::beam_common_ffi::erts_inspect_frame(ptr);
             if return_address == return_trace || return_address == exception_trace {
                 ptr = frame.wrapping_add(BEAM_RETURN_TRACE_FRAME_SZ);
             } else if return_address == call_trace_return {
@@ -203,7 +194,7 @@ pub(super) fn save_stacktrace(
     let hp = p.heap_mut().halloc(package_words);
     let ftrace = crate::raw::stacktrace::package(hp, saved_trace.boxed(), args, error_info);
     p.heap_mut().abi.ftrace = ftrace;
-    gather_stacktrace(p.process(), saved_trace, std::ptr::null());
+    gather_stacktrace(p.process(), saved_trace);
 }
 
 /// The generic exit code of a class (`EXC_ERROR`, `EXC_EXIT`, `EXC_THROWN`), zero for none.
@@ -381,7 +372,7 @@ fn erts_build_stacktrace(
             trace.push(i);
         }
     }
-    gather_stacktrace(c_p.process(), trace, std::ptr::null());
+    gather_stacktrace(c_p.process(), trace);
     let depth = trace.depth();
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = 3;
@@ -439,10 +430,7 @@ pub(crate) fn match_current_stacktrace(
     let mut trace =
         crate::raw::tmp::TmpBuf::<u64>::with_capacity(STACKTRACE_TRACE_OFFSET_WORDS + depth);
     let trace = StackTrace::initialize_temporary(&mut trace, depth);
-    // Behind the largest trace frame that `fixup_cp_before_trace` can have changed.
-    let frames_from = (c_p.heap().abi.stop as *const u64)
-        .wrapping_add(arinsal_term::erts_cp_size() + crate::trace::BEAM_RETURN_TRACE_FRAME_SZ);
-    gather_stacktrace(c_p.process(), trace, frames_from);
+    gather_stacktrace(c_p.process(), trace);
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(trace.depth());
     let mut heap_size = 0;
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);

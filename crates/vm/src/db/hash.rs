@@ -7,7 +7,7 @@ pub(super) use self::free_table::{
     db_delete_all_objects_get_nitems_from_holder_hash, db_delete_all_objects_hash,
     db_free_empty_table_hash, db_free_table_continue_hash,
 };
-pub(super) use self::info::{db_foreach_offheap_hash, db_print_hash};
+pub(super) use self::info::{db_calc_stats_hash, db_foreach_offheap_hash, db_print_hash};
 pub(super) use self::insert::{db_put_dbterm_hash, db_put_hash};
 pub(super) use self::iterate::{
     db_first_hash, db_first_lookup_hash, db_next_hash, db_next_lookup_hash, db_raw_first_hash,
@@ -294,27 +294,6 @@ impl HashStorage {
     #[inline]
     fn segment_bucket_mut(&mut self, slot: usize) -> &mut HashBucket {
         self.segtab.bucket_exclusive(slot)
-    }
-
-    /// Hold the bucket's hash stripe while its borrowed terms are consumed.
-    // Port of erts/emulator/beam/erl_db_hash.c (RLOCK_HASH), OTP-29.1.1.
-    fn with_bucket<R>(&self, slot: usize, visit: impl FnOnce(&HashBucket) -> R) -> Option<R> {
-        let lock = self.locks.read(slot);
-        (slot < self.nactive()).then(|| visit(self.segtab.bucket(slot, &lock)))
-    }
-
-    /// [`Self::with_bucket`] of a table `is_thread_safe` exempts from `RLOCK_HASH`.
-    fn with_bucket_rlock<R>(
-        &self,
-        slot: usize,
-        thread_safe: bool,
-        visit: impl FnOnce(&HashBucket) -> R,
-    ) -> Option<R> {
-        if !thread_safe {
-            return self.with_bucket(slot, visit);
-        }
-        let lock = self.locks.read_thread_safe(slot);
-        (slot < self.nactive()).then(|| visit(self.segtab.bucket(slot, &lock)))
     }
 
     /// Keep the key's write stripe held through the complete bucket mutation.

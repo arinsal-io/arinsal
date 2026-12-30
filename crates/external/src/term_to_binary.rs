@@ -71,24 +71,22 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                     Ok(_) => return TtbStep::Yield,
                     Err(error) => return TtbStep::Failed(error, used_reds!()),
                 };
-                // The LOCAL_EXT headers of nested fun encodes come on top of the sized result.
-                let total = size + context.size.local_headers;
                 let level = context.level;
                 let vlen = context.size.vlen;
                 let fragment_size = context.size.fragment_size;
                 let mut fragments = 1;
                 if vlen >= 0 {
-                    let total_size = total + context.size.extra_size;
+                    let total_size = size + context.size.extra_size;
                     fragments = (total_size - 1) / fragment_size + 1;
                 } else if size <= ERL_ONHEAP_BINARY_LIMIT {
                     // Finish in one go, BUMP_REDS(p, 1).
-                    return match erts_term_to_binary_simple(heap, term, total, level, dflags) {
+                    return match erts_term_to_binary_simple(heap, term, size, level, dflags) {
                         Ok(value) => TtbStep::Done(value, 1),
                         Err(error) => TtbStep::Failed(error, used_reds!()),
                     };
                 }
                 // erts_bin_nrml_alloc(size): the encode pass writes into orig_bytes.
-                let mut result_bin = RefcBinary::new_uninit(total);
+                let mut result_bin = RefcBinary::new_uninit(size);
                 // `result_bin->orig_bytes[0] = (byte)VERSION_MAGIC`.
                 Ep::from_word(result_bin.orig_bytes() as u64).put_int8(VERSION_MAGIC);
                 if vlen >= 0 {

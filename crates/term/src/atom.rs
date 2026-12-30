@@ -5,6 +5,7 @@
 //! `atom_table_lock`. Lookups by name go through [`lookup`], which erts does not have: a managed
 //! thread reads it without the lock, other threads take the frequent-read side.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -146,9 +147,11 @@ struct AtomTemplate<'a> {
 /// `HashFunctions` of the atom table (atom.c: atom_hash, atom_cmp, atom_alloc, atom_free).
 struct AtomFns;
 
-/// `atom_space`: bytes of atom text, grown by `atom_alloc` under `atom_write_lock`.
-// Port of erts/emulator/beam/atom.c (`static Uint atom_space`), OTP-29.1.1.
-static ATOM_SPACE: AtomicU64 = AtomicU64::new(0);
+erts_cache_aligned! {
+    /// `atom_space`: bytes of atom text, grown by `atom_alloc` under `atom_write_lock`.
+    // Port of erts/emulator/beam/atom.c (`static Uint atom_space`), OTP-29.1.1.
+    static ATOM_SPACE: AtomicU64 = AtomicU64::new(0);
+}
 
 impl HashFunctions for AtomFns {
     type Entry = AtomRec;

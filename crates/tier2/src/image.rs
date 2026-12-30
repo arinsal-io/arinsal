@@ -4,11 +4,14 @@
 // erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit, beam_load_emit_op), OTP-29.1.1.
 
 use arinsal_beamasm::common::args::{ArgVal, Type};
-use arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES;
+use arinsal_beamasm::common::beam_asm_h::{
+    BEAM_ASM_FUNC_PROLOGUE_SIZE, FUNC_INFO_BYTES, NIFABLE_BODY_OFFSET,
+};
 use arinsal_beamasm::common::beam_code::BeamCodeHeader;
 use arinsal_beamasm::common::types::ArgType;
 use arinsal_beamops::beam_opcodes::{
-    op_aligned_label_Lt, op_i_func_label_L, op_int_code_end, op_label_L, op_nif_start,
+    op_aligned_label_Lt, op_i_breakpoint_trampoline, op_i_func_label_L, op_i_test_yield,
+    op_int_code_end, op_label_L, op_nif_start,
 };
 use arinsal_beamops::{BeamOpArg, LoaderState, ReadStep, TAG_F};
 use arinsal_beamops::{BeamReplaySource, ModuleLiteral};
@@ -647,6 +650,37 @@ impl ModuleImage {
             Some(op) if op.code.end == pc => &op.cached_after,
             _ => &[],
         }
+    }
+
+    /// The first function whose Erlang body begins inside the bytes `load_nif` writes
+    /// (`NIFABLE_BODY_OFFSET` from its entry), as text, in a module that may load NIFs.
+    ///
+    /// The code of a function is emitted in order, so when its yield test begins right behind
+    /// the breakpoint trampoline and ends at or behind that offset, every later instruction of
+    /// the function, with its labels and the return addresses of its calls, lies behind the
+    /// bytes too: no process that is scheduled out holds an address in them. With function
+    /// coverage the store of the counter belongs to the yield test and follows the offset.
+    pub fn body_under_call_nif(&self, coverage: bool) -> Option<String> {
+        (0..self.functions.len()).find_map(|index| {
+            let ops = self.function_ops(index);
+            let trampoline = ops
+                .iter()
+                .position(|op| op.specific == op_i_breakpoint_trampoline)?;
+            let entry = ops[trampoline].code.start as usize;
+            // A BIF has `call_bif_mfa` in place of the test, and nothing to resume at.
+            let test = ops[trampoline + 1..]
+                .iter()
+                .find(|op| !op.code.is_empty())
+                .filter(|op| op.specific == op_i_test_yield)?;
+            let (start, end) = (test.code.start as usize, test.code.end as usize);
+            let body = entry + NIFABLE_BODY_OFFSET;
+            let behind = if coverage { end >= body } else { end == body };
+            (start != entry + BEAM_ASM_FUNC_PROLOGUE_SIZE || !behind).then(|| {
+                format!(
+                    "function {index}: entry {entry}, yield test {start}..{end}, body expected at {body}"
+                )
+            })
+        })
     }
 
     /// The instructions of function `index`.

@@ -6,7 +6,7 @@
 
 mod raw;
 
-use arinsal_thr_progress::erl_init::{ExitMode, erts_exit, erts_is_crash_dumping};
+use arinsal_thr_progress::erl_init::{ExitMode, erts_exit, erts_someone_is_crash_dumping};
 use arinsal_thr_progress::{ErtsThrPrgrData, InitOnceStatic};
 pub use raw::{FallbackSet, PollWaitBuffer};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -851,7 +851,7 @@ fn cleanup_wakeup_pipe(fd: BorrowedFd<'_>, wakeup_state: &AtomicI32) {
 // Port of erts/emulator/sys/common/erl_poll.c (fatal_error), OTP-29.1.1.
 #[cold]
 fn fatal_error(message: std::fmt::Arguments<'_>) {
-    if !erts_is_crash_dumping() {
+    if !erts_someone_is_crash_dumping() {
         erts_exit(ExitMode::Abort, &message.to_string());
     }
 }

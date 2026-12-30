@@ -227,7 +227,9 @@ impl BeamModuleAssembler {
         if f1.never_one_of(type_id::CONS) || f2.never_one_of(type_id::CONS) {
             return self.asm.emit_is_boxed(unequal, TMP1, dist);
         }
-        if f1.never_one_of(type_id::ALWAYS_BOXED) || f2.never_one_of(type_id::ALWAYS_BOXED) {
+        // Beyond erts: it asks for ALWAYS_BOXED here, and takes two equal integers beyond the small
+        // ones for unequal when a type is a list or an integer.
+        if f1.never_one_of(type_id::MAYBE_BOXED) || f2.never_one_of(type_id::MAYBE_BOXED) {
             return self.asm.emit_is_cons(unequal, TMP1, dist);
         }
         self.asm

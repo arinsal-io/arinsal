@@ -4,6 +4,7 @@ use crate::code_ix::{erts_active_code_ix, erts_staging_code_ix};
 use crate::erl_code_staged::{StagedObject, StagedTable, StagedTableStatic};
 use crate::{Atom, Term, TermError};
 use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Definition of a record as built from its field names, before canonicalisation.
@@ -163,8 +164,10 @@ impl StagedObject for Record {
     }
 }
 
-/// `record_tables` and `record_rwmutex` selected by `erl_record.c`.
-static RECORD_TABLES: StagedTableStatic<Record> = StagedTableStatic::new();
+erts_cache_aligned! {
+    /// `record_tables` and `record_rwmutex` selected by `erl_record.c`.
+    static RECORD_TABLES: StagedTableStatic<Record> = StagedTableStatic::new();
+}
 
 /// `erts_record_init_table`: `record_staged_init`, built in place during `erl_init`.
 // Port of erts/emulator/beam/erl_record.c (erts_record_init_table), OTP-29.1.1.

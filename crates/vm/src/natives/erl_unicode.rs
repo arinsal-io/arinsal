@@ -440,7 +440,7 @@ fn utf8_need(ioterm: Term, latin1: bool) -> (i64, i64) {
                             cell = next;
                             obj = cell.head();
                         }
-                    } else if is_bignum(obj) {
+                    } else if obj.is_big() {
                         // An error that do_build_utf8 reports with the informative tuple.
                         return (need, cost);
                     } else {
@@ -490,12 +490,6 @@ fn is_small(obj: Term) -> bool {
 #[inline(always)]
 fn unsigned_val(obj: Term) -> u64 {
     obj.tagged_word() >> 4
-}
-
-/// `is_big`.
-fn is_bignum(term: Term) -> bool {
-    term.header()
-        .is_some_and(|header| matches!(header & 63, 0x10 | 0x14))
 }
 
 /// The state `do_build_utf8` threads through its recursion (`pos`, `characters`,

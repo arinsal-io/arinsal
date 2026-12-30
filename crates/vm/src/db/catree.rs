@@ -11,7 +11,9 @@ use crate::db::dbterm::{
     put_dbterm_tree, split_tree, tree_linkout,
 };
 use crate::db::match_spec::cmp_partly_bound;
-use crate::db::tree::{InsertResult, Node, db_foreach_offheap_tree_common, put_tree_term};
+use crate::db::tree::{
+    InsertResult, Node, db_copy_key_and_object_tree, db_foreach_offheap_tree_common, put_tree_term,
+};
 use crate::db::{
     DbUpdateHandle, DbUpdateU, LockedHeap, NITEMS_COUNTER_ID, SavedKey, SelectModify, TableGuard,
     TableReadGuard, TreeModifyEnd, key_of,
@@ -641,7 +643,7 @@ impl DbTableCATree {
     // Port of erts/emulator/beam/erl_db_catree.c (join_catree), OTP-29.1.1.
     fn join_catree(&self, common: &DbTableCommon, thiz: NodePtr, parent: NodePtr) {
         debug_assert!(is_base_node(thiz));
-        if parent.is_null() {
+        if parent.is_null() || crate::erl_crash_dump::erts_is_crash_dumping() {
             base_node_stat_set(thiz, 0);
             wunlock_base_node(thiz);
             return;
@@ -777,7 +779,8 @@ impl DbTableCATree {
 
     // Port of erts/emulator/beam/erl_db_catree.c (split_catree), OTP-29.1.1.
     fn split_catree(&self, common: &DbTableCommon, base: NodePtr, parent: NodePtr) {
-        if less_than_two_elements(base_root(base)) {
+        if less_than_two_elements(base_root(base)) || crate::erl_crash_dump::erts_is_crash_dumping()
+        {
             if common.status.get() & DB_CATREE_FORCE_SPLIT == 0 {
                 base_node_stat_set(base, 0);
             }
@@ -1184,13 +1187,18 @@ impl DbTableCATree {
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_next_catree_common and
     // db_prev_catree_common), OTP-29.1.1.
-    fn next_or_prev_common<R>(
+    fn next_or_prev_common(
         &self,
         common: &DbTableCommon,
         key: Term,
         reverse: bool,
-        visit: impl FnOnce(&StoredTerm) -> R,
-    ) -> Option<R> {
+        mut func: impl FnMut(&StoredTerm) -> Result<Term, EtsError>,
+    ) -> Result<Term, EtsError> {
+        const EOT: Term = Term::atom(arinsal_term::atoms::EOT);
+        // The first call of db_next_tree_common.
+        if key == EOT {
+            return Err(EtsError::BadArg);
+        }
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
         let mut iter = CATreeRootIterator::init(self, common, true);
@@ -1204,10 +1212,14 @@ impl DbTableCATree {
                 stack.find_next(root, key, common.keypos as usize)
             };
             if let Some(node) = found {
-                return Some(visit(&node.data));
+                // `*ret != am_EOT`: a key '$end_of_table' ends this base node, as in erts.
+                let ret = func(&node.data)?;
+                if ret != EOT {
+                    return Ok(ret);
+                }
             }
         }
-        None
+        Ok(EOT)
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_slot_catree) and
@@ -1329,15 +1341,20 @@ impl DbTableCATree {
         }
     }
 
+    /// The number of nodes and the height. `ets:info(T, stats)` walks without locks beside splits
+    /// and joins, and then counts nodes of more than one moment.
+    ///
+    /// The path of such a walk can be longer than any path in the tree, whose height is limited to
+    /// `ERL_DB_CATREE_MAX_ROUTE_NODE_LAYER_HEIGHT`: a join takes a parent on it out of the tree, and
+    /// the nodes below, one level higher now, split again. C writes behind its array in that case.
     // Port of erts/emulator/beam/erl_db_catree.c (db_calc_stats_catree), OTP-29.1.1.
     pub(in crate::db) fn calc_stats(&self) -> DbCATreeStats {
-        let mut stack = [NodePtr::NULL; ERL_DB_CATREE_MAX_ROUTE_NODE_LAYER_HEIGHT];
+        let mut path = Vec::with_capacity(ERL_DB_CATREE_MAX_ROUTE_NODE_LAYER_HEIGHT);
         let mut stats = DbCATreeStats {
             route_nodes: 0,
             base_nodes: 0,
             max_depth: 0,
         };
-        let mut depth = 0usize;
         let mut node = self.root.get();
         if node.is_null() {
             return stats;
@@ -1346,38 +1363,27 @@ impl DbTableCATree {
         loop {
             while !is_base_node(node) {
                 stats.route_nodes += 1;
-                debug_assert!(depth < stack.len());
-                stack[depth] = node;
-                depth += 1;
-                if stats.max_depth < depth {
-                    stats.max_depth = depth;
-                }
+                path.push(node);
+                stats.max_depth = stats.max_depth.max(path.len());
                 node = get_left(node);
             }
             stats.base_nodes += 1;
 
-            while depth > 0 {
-                let parent = stack[depth - 1];
+            // Up to the first parent whose left side was the last one. A child that was replaced
+            // meanwhile is neither side of its parent and counts as the right one, as in C.
+            while let Some(&parent) = path.last() {
                 if node == get_left(parent) {
                     node = get_right(parent);
                     break;
-                } else {
-                    debug_assert_eq!(node, get_right(parent));
-                    node = parent;
-                    depth -= 1;
                 }
+                node = parent;
+                path.pop();
             }
-            if depth == 0 {
+            if path.is_empty() {
                 break;
             }
         }
         stats
-    }
-
-    // Port of erts/emulator/beam/erl_db_catree.c (db_calc_stats_catree), OTP-29.1.1.
-    pub(in crate::db) fn stats(&self) -> (usize, usize) {
-        let s = self.calc_stats();
-        (s.base_nodes, s.max_depth)
     }
 
     #[cfg(test)]
@@ -1455,20 +1461,6 @@ impl DbTableCATree {
     }
 }
 
-// Port of erts/emulator/beam/erl_db_tree.c (db_copy_key_and_object_tree), OTP-29.1.1.
-fn db_copy_key_and_object_tree<H: arinsal_term::HeapWithOffHeap>(
-    keypos: usize,
-    object: &StoredTerm,
-    ret: &mut H,
-) -> Result<Term, EtsError> {
-    let key = arinsal_term::copy_term(object.key(keypos), ret);
-    let list = object.copy_cons(keypos, TREE_DBTERM_OFFSET, ret);
-    if list.is_non_value() {
-        return Err(EtsError::BadArg);
-    }
-    Ok(TermBuilder::new(ret).tuple2(key, list))
-}
-
 // The `db_catree` entries of `tb->common.meth`; the CA tree locks its route and base nodes
 // itself, so a shared table lock is enough for every record operation.
 
@@ -1501,11 +1493,11 @@ pub(super) fn db_next_catree(
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Option<Term>, EtsError> {
     let keypos = tb.keypos();
-    Ok(tb
-        .catree()
+    tb.catree()
         .next_or_prev_common(tb.common(), key, false, |obj| {
-            arinsal_term::copy_term(obj.key(keypos), ret)
-        }))
+            Ok(arinsal_term::copy_term(obj.key(keypos), ret))
+        })
+        .map(Some)
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_prev_catree), OTP-29.1.1.
@@ -1515,11 +1507,11 @@ pub(super) fn db_prev_catree(
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Option<Term>, EtsError> {
     let keypos = tb.keypos();
-    Ok(tb
-        .catree()
+    tb.catree()
         .next_or_prev_common(tb.common(), key, true, |obj| {
-            arinsal_term::copy_term(obj.key(keypos), ret)
-        }))
+            Ok(arinsal_term::copy_term(obj.key(keypos), ret))
+        })
+        .map(Some)
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_put_catree), OTP-29.1.1.
@@ -1697,14 +1689,10 @@ pub(super) fn db_next_lookup_catree(
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
     let keypos = tb.keypos();
-    match tb
-        .catree()
+    tb.catree()
         .next_or_prev_common(tb.common(), key, false, |obj| {
             db_copy_key_and_object_tree(keypos, obj, ret)
-        }) {
-        Some(res) => res,
-        None => Ok(Term::atom(arinsal_term::atoms::EOT)),
-    }
+        })
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_prev_lookup_catree), OTP-29.1.1.
@@ -1714,14 +1702,10 @@ pub(super) fn db_prev_lookup_catree(
     ret: &mut ProcessHeapHandle<'_>,
 ) -> Result<Term, EtsError> {
     let keypos = tb.keypos();
-    match tb
-        .catree()
+    tb.catree()
         .next_or_prev_common(tb.common(), key, true, |obj| {
             db_copy_key_and_object_tree(keypos, obj, ret)
-        }) {
-        Some(res) => res,
-        None => Ok(Term::atom(arinsal_term::atoms::EOT)),
-    }
+        })
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_put_dbterm_catree), OTP-29.1.1.
@@ -1831,7 +1815,7 @@ mod tests {
             let mut tree = CATree::new(&common);
             let key = Term::small(0).unwrap();
             tree.adjust_contention(&common, key, 30_000);
-            assert_eq!(tree.stats().0, 1);
+            assert_eq!(tree.calc_stats().base_nodes, 1);
             assert!(tree.validate(&common));
             let mut reds = isize::MAX;
             tree.free_table_continue(&common, &mut reds);
@@ -1852,13 +1836,13 @@ mod tests {
                 let row = arinsal_term::TermBuilder::new(&mut heap).tuple2(key, key);
                 assert!(tree.insert_term(&common, row, key, false, false));
             }
-            assert_eq!(tree.stats().0, 1);
+            assert_eq!(tree.calc_stats().base_nodes, 1);
             let key = Term::small(0).unwrap();
             tree.adjust_contention(&common, key, 30_000);
-            assert_eq!(tree.stats().0, 2);
+            assert_eq!(tree.calc_stats().base_nodes, 2);
             assert!(tree.validate(&common));
             tree.adjust_contention(&common, key, -1500);
-            assert_eq!(tree.stats().0, 1);
+            assert_eq!(tree.calc_stats().base_nodes, 1);
             assert!(tree.validate(&common));
             assert_eq!(tree.count(&common), 3000);
             let mut reds = isize::MAX;

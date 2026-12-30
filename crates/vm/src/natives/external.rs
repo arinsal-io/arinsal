@@ -595,7 +595,7 @@ pub(crate) extern "C" fn binary_to_term_trap_1(
     mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
         let ctx = holder.0.as_mut()?;
         b2t_init_reds(p, ctx);
-        let exit = b2t_run(p, ctx);
+        let exit = b2t_run_exported(p, ctx);
         Some(b2t_exit_exported(c_p, reg, i, p, holder, exit, false))
     })
     .flatten()
@@ -635,7 +635,7 @@ fn binary_to_term_int(
                 ctx.uncompress_init();
             }
             if ctx.reds > 0 {
-                b2t_run(p, ctx)
+                b2t_run_exported(p, ctx)
             } else {
                 B2tExit::Yield
             }
@@ -729,7 +729,11 @@ fn b2t_export_context(p: &mut crate::CP<'_>, ctx: B2tContext) -> Term {
 }
 
 /// The `do { switch (ctx->state) ... } while (ctx->reds > 0 || ctx->state >= B2TDone)` loop.
+///
+/// Inside the BIF for a call that ends without a trap, where erts has the loop of all calls;
+/// [`b2t_run_exported`] is the loop of a call that goes on from its magic binary.
 // Port of erts/emulator/beam/external.c (binary_to_term_int), OTP-29.1.1.
+#[inline(always)]
 fn b2t_run(p: &mut crate::CP<'_>, ctx: &mut B2tContext) -> B2tExit {
     loop {
         match ctx.state {
@@ -796,6 +800,12 @@ fn b2t_run(p: &mut crate::CP<'_>, ctx: &mut B2tContext) -> B2tExit {
             return B2tExit::Yield;
         }
     }
+}
+
+/// [`b2t_run`] on an exported context.
+#[inline(never)]
+fn b2t_run_exported(p: &mut crate::CP<'_>, ctx: &mut B2tContext) -> B2tExit {
+    b2t_run(p, ctx)
 }
 
 /// `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES`.

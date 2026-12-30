@@ -648,3 +648,182 @@ fn yielding_builder_matches_straight_line_builder() {
         }
     }
 }
+
+/// Hashes in every order that the builder tells apart.
+#[cfg(not(miri))]
+fn hash_shapes(n: usize) -> Vec<(String, Vec<u64>)> {
+    let mut seed = n as u64;
+    let mut next = || {
+        // splitmix64
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let random: Vec<u64> = (0..n).map(|_| next()).collect();
+    let mut up = random.clone();
+    up.sort_unstable();
+    let down: Vec<u64> = up.iter().rev().copied().collect();
+    let mut shapes = vec![
+        ("random".to_owned(), random.clone()),
+        ("all equal".into(), vec![random[0]; n]),
+        ("two hashes".into(), (0..n).map(|i| random[i % 2]).collect()),
+        // Buckets of 16, 17, 64 and 65 records with one hash.
+        (
+            "large buckets".into(),
+            (0..n)
+                .map(|i| match i % 200 {
+                    0..16 => random[0],
+                    16..33 => random[1],
+                    33..97 => random[2],
+                    97..162 => random[3],
+                    _ => random[i],
+                })
+                .collect(),
+        ),
+        // One record leaves the others at each bit: as many steps of dividing as there can be.
+        (
+            "a chain".into(),
+            (0..n)
+                .map(|i| (u64::MAX << (i % 64)) ^ (random[i] >> 63))
+                .collect(),
+        ),
+        // A few hashes in the whole list, or in one large bucket of it.
+        (
+            "five hashes and rare ones".into(),
+            (0..n)
+                .map(|i| random[if i % 50 == 49 { i } else { i % 5 }])
+                .collect(),
+        ),
+        (
+            "five hashes in a bucket".into(),
+            (0..n)
+                .map(|i| {
+                    if i % 2 == 1 {
+                        random[i]
+                    } else {
+                        i as u64 % 10 / 2
+                    }
+                })
+                .collect(),
+        ),
+        // Many hashes that look like a few, since their last bits are the same.
+        (
+            "the last bits are the same".into(),
+            random.iter().map(|hx| hx >> 7 << 7).collect(),
+        ),
+        ("in map order".into(), up.clone()),
+        ("in reverse map order".into(), down.clone()),
+    ];
+    for bits in [4, 5, 11, 16, 40, 60, 63] {
+        let keep = u64::MAX >> bits;
+        shapes.push((
+            format!("the first {bits} bits are the same"),
+            random.iter().map(|hx| hx & keep).collect(),
+        ));
+        shapes.push((
+            format!("all but one agree in the first {bits} bits"),
+            random
+                .iter()
+                .enumerate()
+                .map(|(i, hx)| if i == n / 3 { *hx } else { hx & keep })
+                .collect(),
+        ));
+    }
+    let places: Vec<usize> = if n <= 70 {
+        (0..n).collect()
+    } else if n < 5_000 {
+        vec![0, 1, 7, 8, 9, n / 2, n - 9, n - 8, n - 2, n - 1]
+    } else {
+        vec![n / 2, n - 1]
+    };
+    for at in places {
+        for (order, sorted) in [("up", &up), ("down", &down)] {
+            let mut moved = sorted.clone();
+            let one = moved.remove(at);
+            moved.insert((at + n / 2) % n, one);
+            shapes.push((format!("{order}, {at} moved"), moved));
+            let mut twice = sorted.clone();
+            twice[at] = twice[(at + 1) % n];
+            shapes.push((format!("{order}, {at} twice"), twice));
+        }
+    }
+    shapes
+}
+
+/// The builder puts records of every order into the tree that erts builds: the pairs have
+/// ascending hashes, the last of equal keys wins, and it does not matter where the call yields.
+#[test]
+#[cfg(not(miri))]
+fn records_of_every_order_build_the_tree_of_their_hashes() {
+    use arinsal_term::{HashmapBuild, ProcessHeap, ProcessHeapHandle, hashmap_leaves_hashed};
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let sizes = [
+        2, 3, 8, 15, 16, 17, 33, 34, 40, 63, 64, 65, 129, 700, 4_097, 65_536, 65_537,
+    ];
+    let small = |i: usize| Term::small(i as i64).unwrap();
+    for n in sizes {
+        for (shape, hashes) in hash_shapes(n) {
+            for duplicates in [false, true] {
+                // Equal keys have equal hashes; the value tells the position.
+                let entries: Vec<(u64, Term, Term)> = (0..n)
+                    .map(|i| {
+                        let of = if duplicates { i / 3 * 3 } else { i };
+                        (hashes[of], small(of), small(i))
+                    })
+                    .collect();
+                let mut last: std::collections::BTreeMap<(u64, i64), i64> = Default::default();
+                for (hx, key, value) in &entries {
+                    let at = (*hx, key.as_small().unwrap());
+                    last.insert(at, value.as_small().unwrap());
+                }
+                let oracle: Vec<(i64, i64)> = last.iter().map(|((_, k), v)| (*k, *v)).collect();
+                let name = format!("{n} records, {shape}, duplicates {duplicates}");
+
+                let mut heap = VecHeap::new();
+                let mut leaves = hashmap_leaves_hashed(&entries, &mut heap);
+                let map = arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap)
+                    .unwrap();
+                assert_oracle(map, &oracle, &name);
+                let shapes = node_shapes(map);
+
+                let mut leaves = hashmap_leaves_hashed(&entries, &mut heap);
+                let rejected =
+                    arinsal_term::hashmap_from_unsorted_array(&mut leaves, true, &mut heap);
+                assert_eq!(rejected.is_none(), oracle.len() < n, "{name}");
+
+                let budgets: &[i64] = if n < 1_000 {
+                    &[1, 2, 9, 1_000]
+                } else {
+                    &[4_001]
+                };
+                for &budget in budgets {
+                    let mut heap = ProcessHeap::new();
+                    let leaves = hashmap_leaves_hashed(&entries, &mut ProcessHeapHandle(&mut heap));
+                    let mut build = HashmapBuild::new(leaves, &mut heap);
+                    let map = loop {
+                        let mut reds = budget;
+                        if let Some(map) = build.step(&mut reds, &mut heap, &mut || 1) {
+                            break map;
+                        }
+                        assert!(reds <= 0, "{name}: yields with {reds} reductions left");
+                    };
+                    assert_oracle(map, &oracle, &name);
+                    assert!(shapes == node_shapes(map), "{name}, budget {budget}");
+                }
+            }
+        }
+    }
+}
+
+/// The pairs in the order of the hash, and of the key where the hashes are equal: erl_map.c sorts
+/// each run of equal hashes with `hxnodecmpkey` before it writes the collision node.
+#[cfg(not(miri))]
+fn assert_oracle(map: Term, oracle: &[(i64, i64)], name: &str) {
+    let pairs: Vec<(i64, i64)> = arinsal_term::hashmap_pairs(map)
+        .unwrap()
+        .map(|(key, value)| (key.as_small().unwrap(), value.as_small().unwrap()))
+        .collect();
+    assert!(pairs == oracle, "{name}: {} pairs", pairs.len());
+}

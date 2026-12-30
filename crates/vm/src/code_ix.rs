@@ -10,6 +10,7 @@
 //! runs with `ERTS_SAVE_CALLS_CODE_IX`, whose address of every export is the save_calls
 //! dispatch fragment.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 pub(crate) mod raw;
@@ -118,9 +119,14 @@ impl CodePermission {
 }
 
 // Port of erts/emulator/beam/code_ix.c (code_mod_permission, code_stage_permission), OTP-29.1.1.
-static CODE_MOD_PERMISSION: CodePermission = CodePermission::new(pxsflg::HANDOVER_CODE_MOD_PERM);
-static CODE_STAGE_PERMISSION: CodePermission =
-    CodePermission::new(pxsflg::HANDOVER_CODE_STAGE_PERM);
+erts_cache_aligned! {
+    static CODE_MOD_PERMISSION: CodePermission =
+        CodePermission::new(pxsflg::HANDOVER_CODE_MOD_PERM);
+}
+erts_cache_aligned! {
+    static CODE_STAGE_PERMISSION: CodePermission =
+        CodePermission::new(pxsflg::HANDOVER_CODE_STAGE_PERM);
+}
 
 /// Seize code modification permission or suspend the caller in its FIFO.
 // Port of erts/emulator/beam/code_ix.c:378 (erts_try_seize_code_mod_permission), OTP-29.1.1.
@@ -187,7 +193,6 @@ pub(crate) struct ErtsCodeBarrier {
 
 #[repr(C)]
 struct CodeBarrierArgs {
-    size: usize,
     later_function: Option<fn(*mut ())>,
     later_data: *mut (),
 }
@@ -198,7 +203,6 @@ impl ErtsCodeBarrier {
             pending_schedulers: AtomicI32::new(0),
             later_op: ErtsThrPrgrLaterOp::new(),
             args: std::cell::UnsafeCell::new(CodeBarrierArgs {
-                size: 0,
                 later_function: None,
                 later_data: std::ptr::null_mut(),
             }),
@@ -213,22 +217,47 @@ pub(crate) fn erts_schedule_code_barrier(
     later_function: fn(*mut ()),
     later_data: *mut (),
 ) {
-    erts_schedule_code_barrier_cleanup(barrier, later_function, later_data, 0);
+    raw::erts_schedule_code_barrier(barrier, later_function, later_data);
 }
 
-/// Port of erts/emulator/beam/code_ix.c:564 (`erts_schedule_code_barrier_cleanup`), OTP-29.1.1.
-pub(crate) fn erts_schedule_code_barrier_cleanup(
-    barrier: &ErtsCodeBarrier,
-    later_function: fn(*mut ()),
-    later_data: *mut (),
-    size: usize,
-) {
-    raw::erts_schedule_code_barrier_cleanup(barrier, later_function, later_data, size);
+pub(crate) use arinsal_thr_progress::erts_blocking_code_barrier;
+
+/// Shows that no thread runs the code of a module: every store into code that a scheduler may
+/// already have reached takes a reference to one. Only [`erts_change_running_code`] makes one, so
+/// it exists only while thread progress is blocked and the instruction barrier is still to come.
+pub(crate) struct CodeChange {
+    /// The stores belong to the thread that blocks thread progress.
+    _blocker: std::marker::PhantomData<*const ()>,
 }
 
-/// Port of erts/emulator/beam/code_ix.c:629 (`erts_blocking_code_barrier`), OTP-29.1.1.
-pub(crate) fn erts_blocking_code_barrier() {
-    raw::erts_blocking_code_barrier();
+/// Runs `change`, which stores into code that schedulers may be running, by the procedure of the
+/// processor manuals for cross-modifying code (Intel SDM volume 3A, "Handling Self- and
+/// Cross-Modifying Code"): every thread that runs module code waits until the stores are done and
+/// then executes a serializing instruction before it goes on.
+///
+/// Only the normal schedulers run module code, and all of them are managed threads: the block
+/// waits until each stands still, asleep or not, and [`erts_blocking_code_barrier`] makes each
+/// serialize before it returns to a process. A dirty scheduler runs native functions only; its
+/// process goes back to a normal scheduler before it runs module code again.
+///
+/// The caller holds the code modification permission and no lock that another scheduler can wait
+/// for: that scheduler would never stand still. Nor may `change` wait for a lock whose holder can
+/// wait for a process, as nobody runs one until it returns.
+/// The main lock of the calling process is released until the others stand still.
+///
+/// Beyond erts, which stores a breakpoint while the function runs
+/// (docs/runtime/code-changes.md).
+// Shaped as erts/emulator/beam/beam_bif_load.c:465-528 (finish_loading, staging_epilogue:
+// erts_thr_progress_block, the change, erts_blocking_code_barrier, erts_thr_progress_unblock),
+// OTP-29.1.1.
+pub(crate) fn erts_change_running_code<R>(change: impl FnOnce(&CodeChange) -> R) -> R {
+    crate::erl_process::erts_with_thr_progress_blocked(|| {
+        let result = change(&CodeChange {
+            _blocker: std::marker::PhantomData,
+        });
+        erts_blocking_code_barrier();
+        result
+    })
 }
 
 /// Stage the active code tables under code-loading permission.

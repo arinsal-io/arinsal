@@ -202,14 +202,13 @@ pub(crate) fn fun_env_at(funp: *const u64, index: usize) -> Term {
     unsafe { *funp.cast::<Term>().add(index + 2) }
 }
 
-/// The `ErtsCodeMFA` at `address`: inside the `ErtsCodeInfo` of loaded native code or of an
-/// `ErtsNifBeamStub`.
+/// The `ErtsCodeMFA` at `address`: inside the `ErtsCodeInfo` of loaded native code.
 // Port of erts/emulator/beam/code_ix.h (erts_code_to_codemfa), OTP-29.1.1.
 pub(crate) fn code_mfa(
     mfa: *const arinsal_term::ErtsCodeMfa,
 ) -> &'static arinsal_term::ErtsCodeMfa {
-    // SAFETY: callers pass the MFA of an `ErtsCodeInfo` that stays allocated while its code
-    // runs: module code until purge, an `ErtsNifBeamStub` until load_nif_3rd_finisher.
+    // SAFETY: callers pass the MFA of an `ErtsCodeInfo` of module code, which stays allocated
+    // until purge.
     unsafe { &*mfa }
 }
 

@@ -3,7 +3,7 @@
 /// `run/0` of the module `match_spec_stack` in `source`, on erl and on Arinsal, both started with
 /// `flags`.
 #[track_caller]
-fn compare(source: &str, flags: &[&str]) {
+fn results(source: &str, flags: &[&str]) -> [arinsal_etf::OwnedTerm; 2] {
     const MODULE: &str = "match_spec_stack";
     static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14,18 +14,19 @@ fn compare(source: &str, flags: &[&str]) {
     std::fs::write(dir.join(format!("{MODULE}.beam")), beam).expect("write beam");
     let cli = crate::common::arinsal_binary()
         .expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
-    let run = |program| crate::common::eval_once(program, flags, &dir, "match_spec_stack:run()");
-    let (erl, arinsal) = (run(std::path::Path::new("erl")), run(&cli));
-    assert!(erl.is_some(), "no result from erl");
-    similar_asserts::assert_eq!(erl: erl, arinsal: arinsal, "{flags:?}");
+    let results = [std::path::Path::new("erl"), &cli].map(|program| {
+        crate::common::eval_once(program, flags, &dir, "match_spec_stack:run()")
+            .unwrap_or_else(|| panic!("no result from {}", program.display()))
+    });
     std::fs::remove_dir_all(&dir).expect("remove the code directory");
+    results
 }
 
 /// `{current_stacktrace}` and `{current_stacktrace, N}` give at most as many frames as the
 /// `backtrace_depth` of the time when the specification was compiled.
 #[test]
 fn current_stacktrace_depth_is_backtrace_depth() {
-    compare(
+    let [erl, arinsal] = results(
         r#"
 -module(match_spec_stack).
 -export([run/0, f/1, g/1, h/1]).
@@ -54,28 +55,40 @@ events() -> receive {trace, _, call, {_, F, _}, Stack} -> [{F, Stack} | events()
 "#,
         &[],
     );
+    similar_asserts::assert_eq!(erl: erl, arinsal: arinsal);
 }
 
 /// `{current_stacktrace}` of a call whose caller has a trace frame on top of the stack, with and
-/// without frame pointers. The specification runs with the return address of that frame replaced,
-/// and erl then takes the function kept in the frame for a caller.
+/// without frame pointers, is that of a call without any trace frame. Everything else is as on
+/// erl.
+///
+/// In erl 29.1.1 the stack differs: the specification runs with the return address of the trace
+/// frame replaced, and the scan of the stack takes the function kept in the frame for a caller
+/// (beam_bp.c, fixup_cp_before_trace; beam_common.c, gather_stacktrace).
 #[test]
 fn current_stacktrace_under_a_trace_frame() {
     let source = r#"
 -module(match_spec_stack).
--export([run/0, f/1, g/1]).
+-export([run/0, f/1, g/1, h/1]).
 f(0) -> 0; f(N) -> 1 + g(N - 1).
-g(0) -> 0; g(N) -> f(N - 1).
-run() -> [run(Return, Counter) || Return <- [return_trace, exception_trace], Counter <- [true, false]].
-run(Return, Counter) ->
+g(0) -> 0; g(N) -> h(N - 1).
+h(0) -> 0; h(N) -> 2 + f(N - 1).
+%% The other events and results, the stacks, and the stacks without trace frames.
+run() ->
+    [begin
+         {Others, Stacks} = split(trace([{Return}], Counter, [call | To], Stack)),
+         {{Return, Counter, To, Stack}, Others, Stacks, element(2, split(trace([], [], [call], Stack)))}
+     end || Return <- [return_trace, exception_trace], Counter <- [[call_memory], [call_time], []],
+            To <- [[return_to], []], Stack <- [{current_stacktrace}, {current_stacktrace, 2}]].
+trace(Return, Counter, Flags, Stack) ->
     Me = self(),
-    Pid = spawn(fun() -> receive go -> f(7) end, Me ! done, receive stop -> ok end end),
+    Pid = spawn(fun() -> receive go -> f(11) end, Me ! done, receive stop -> ok end end),
     Session = trace:session_create(?MODULE, Me, []),
-    Spec = [{'_', [], [{Return}, {message, {{{caller}, {current_stacktrace}}}}]}],
-    trace:function(Session, {?MODULE, '_', '_'}, Counter, [call_memory]),
+    Spec = [{'_', [], Return ++ [{message, {{{caller}, Stack}}}]}],
+    Counter =:= [] orelse trace:function(Session, {?MODULE, '_', '_'}, true, Counter),
     trace:function(Session, {?MODULE, '_', '_'}, Spec, [local]),
     trace:function(Session, {?MODULE, '_', '_'}, Spec, [meta]),
-    trace:process(Session, Pid, true, [call, return_to]),
+    trace:process(Session, Pid, true, Flags),
     Pid ! go,
     receive done -> ok end,
     Ref = trace:delivered(Session, Pid),
@@ -90,7 +103,43 @@ events() ->
         {trace_ts, _, What, X, Y, _} -> [{ts, What, X, Y} | events()]
     after 0 -> []
     end.
+split(Events) ->
+    {[case E of
+          {call, F, {Caller, _}} -> {call, F, Caller};
+          {ts, call, F, {Caller, _}} -> {ts, call, F, Caller};
+          _ -> E
+      end || E <- Events],
+     [{F, Stack} || E <- Events, {F, {_, Stack}} <- case E of
+                                                       {call, F, R} -> [{F, R}];
+                                                       {ts, call, F, R} -> [{F, R}];
+                                                       _ -> []
+                                                   end]}.
 "#;
-    compare(source, &[]);
-    compare(source, &["+JPperf", "fp"]);
+    for flags in [&[][..], &["+JPperf", "fp"]] {
+        let [erl, arinsal] = results(source, flags).map(|runs| {
+            let arinsal_etf::OwnedTerm::List { elems, .. } = &runs else {
+                panic!("not a list of runs: {runs:?}");
+            };
+            elems.iter().map(fields).collect::<Vec<_>>()
+        });
+        similar_asserts::assert_eq!(erl.len(), 24);
+        similar_asserts::assert_eq!(arinsal.len(), erl.len());
+        for (erl, arinsal) in erl.iter().zip(&arinsal) {
+            let [run, erl_others, erl_stacks, plain] = erl;
+            let [_, others, stacks, arinsal_plain] = arinsal;
+            similar_asserts::assert_eq!(erl: erl_others, arinsal: others, "{flags:?} {run:?}");
+            similar_asserts::assert_eq!(erl: plain, arinsal: arinsal_plain, "{flags:?} {run:?}");
+            similar_asserts::assert_eq!(without_frames: plain, stacks: stacks, "{flags:?} {run:?}");
+            // As long as erl has the entries, the runs above have trace frames to pass over.
+            assert_ne!(plain, erl_stacks, "{flags:?} {run:?}");
+        }
+    }
+}
+
+/// The four elements of the tuple of a run.
+fn fields(run: &arinsal_etf::OwnedTerm) -> [arinsal_etf::OwnedTerm; 4] {
+    let arinsal_etf::OwnedTerm::Tuple(fields) = run else {
+        panic!("not the tuple of a run: {run:?}");
+    };
+    fields.clone().try_into().expect("four elements")
 }

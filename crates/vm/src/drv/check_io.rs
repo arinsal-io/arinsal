@@ -21,6 +21,7 @@ use arinsal_erts_process::erl_poll::{
 };
 use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
 use arinsal_term::Term;
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_thr_progress::{InitOnceStatic, erts_thr_progress_active};
 use rustix::io::Errno;
 use std::io;
@@ -292,7 +293,9 @@ fn fd_hash(fd: RawFd) -> i32 {
 }
 
 // The erts pollset globals, written by `erts_init_check_io` before scheduler threads start.
-static CHECK_IO: InitOnceStatic<CheckIoState> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static CHECK_IO: InitOnceStatic<CheckIoState> = InitOnceStatic::new();
+}
 // Port of erts/emulator/sys/common/erl_check_io.c:167 (sched_pollset), OTP-29.1.1.
 // `None` is the NULL of `+IOs false`.
 static SCHED_POLLSET: InitOnceStatic<Option<&'static ErtsPollSet>> =
@@ -706,9 +709,10 @@ fn poll_thread_main(thread_data: &'static PollThread) {
 }
 
 /// Wait for readiness on `psi` until `timeout_time` (internal monotonic nanoseconds,
-/// `ERTS_POLL_NO_TIMEOUT` or `ERTS_POLL_INF_TIMEOUT`) and process the ready descriptors.
+/// `ERTS_POLL_NO_TIMEOUT` or `ERTS_POLL_INF_TIMEOUT`) and process the ready descriptors. Beyond
+/// erts, tells whether there were any.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
-pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progress: bool) {
+pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progress: bool) -> bool {
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
     let states = &check_io().states;
     let from = match psi.kernel_pollset() {
@@ -731,14 +735,14 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
             let ready = match result {
                 Ok(ready) => ready,
                 Err(Errno::AGAIN) => continue,
-                Err(Errno::INTR | Errno::TIMEDOUT) => return,
+                Err(Errno::INTR | Errno::TIMEDOUT) => return false,
                 Err(error) => {
                     let errno = error.raw_os_error();
                     let reason = crate::drv::errno_id(errno);
                     crate::utils::erts_send_error_to_logger_nogl(&format!(
                         "erts_poll_wait() failed: {reason} ({errno})\n"
                     ));
-                    return;
+                    return false;
                 }
             };
             let count = ready.len();
@@ -751,9 +755,9 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
             if count == pollres.capacity() {
                 pollres.grow(states.len());
             }
-            return;
+            return true;
         }
-    });
+    })
 }
 
 fn check_event(states: &'static FdStateTable, fd: RawFd, revents_in: u32, from: PollSetKind) {

@@ -31,11 +31,11 @@ fn otp_include() -> PathBuf {
     root.join("usr/include")
 }
 
-fn work_dir(name: &str) -> arinsal_difftest::ScratchDir {
+pub(crate) fn work_dir(name: &str) -> arinsal_difftest::ScratchDir {
     arinsal_difftest::ScratchDir::new(&format!("arinsal-nifdyn-{name}"))
 }
 
-fn compile_so(dir: &Path, name: &str, source: &str) -> PathBuf {
+pub(crate) fn compile_so(dir: &Path, name: &str, source: &str) -> PathBuf {
     let source_path = dir.join(format!("{name}.c"));
     let object = dir.join(name);
     std::fs::write(&source_path, source).unwrap();

@@ -415,37 +415,30 @@ fn bs_ensure_at_least_dominates_reads_facts() {
         values: vec![
             ValueInfo {
                 kind: ValueKind::MatchCtx,
-                type_index: 0,
                 ty: TypeFact::BITSTRING,
             },
             ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             },
             ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             },
             ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             },
             ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             },
             ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             },
             ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             },
         ],

@@ -137,6 +137,10 @@ base_rustflags=${RUSTFLAGS:-}
 if [ -n "${!target_rustflags_var:-}" ]; then
     base_rustflags="${!target_rustflags_var}${base_rustflags:+ $base_rustflags}"
 fi
+# The runtime is a position-independent executable, not a shared library: nothing can take the place of its
+# functions. Without this rustc calls an exported function of another crate (`eq`, `erts_cmp_compound`)
+# through the global offset table. For the target only: proc macros are shared libraries.
+base_rustflags="${base_rustflags:+$base_rustflags }-C relocation-model=pie"
 
 cd "$repo"
 

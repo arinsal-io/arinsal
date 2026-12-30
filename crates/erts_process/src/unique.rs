@@ -4,6 +4,7 @@
 
 mod raw;
 
+use arinsal_thr_progress::erts_cache_aligned;
 use raw::{UniqueDataRead, init_unique_data, next_global_val1, unique_data_read};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,14 +108,9 @@ impl SchedRefUnique {
 
 // Port of erts/emulator/beam/erl_bif_unique.c:41-44, 68 (`global_reference`, `ref_init_value`),
 // OTP-29.1.1.
-#[repr(C, align(64))]
-struct GlobalReference {
-    count: AtomicU64,
+erts_cache_aligned! {
+    static GLOBAL_REFERENCE: AtomicU64 = AtomicU64::new(0);
 }
-
-static GLOBAL_REFERENCE: GlobalReference = GlobalReference {
-    count: AtomicU64::new(0),
-};
 static REF_INIT_VALUE: AtomicU64 = AtomicU64::new(0);
 
 // Port of erts/emulator/beam/erl_bif_unique.c (`init_reference`), OTP-29.1.1.
@@ -129,7 +125,7 @@ fn init_reference() {
     value = value.wrapping_add(u64::from(micros));
     let init = value & VALUE_MASK;
     REF_INIT_VALUE.store(init, Ordering::Relaxed);
-    GLOBAL_REFERENCE.count.store(init, Ordering::Relaxed);
+    GLOBAL_REFERENCE.store(init, Ordering::Relaxed);
 }
 
 fn ref_key(thr_id: u32, value: u64) -> u64 {
@@ -223,7 +219,6 @@ pub fn next_ref_id() -> u64 {
 #[inline(never)]
 fn global_ref_next_value() -> u64 {
     GLOBAL_REFERENCE
-        .count
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1)
 }
@@ -302,23 +297,16 @@ pub fn debug_make_unique_integer(val0: u64, val1: u64) -> i128 {
     combine_unique(val0, val1, false, unique_data_read())
 }
 
-#[repr(C, align(64))]
-struct RawUniqueMonotonicInteger {
-    value: AtomicU64,
-}
-
 // Port of erts/emulator/beam/erl_bif_unique.c:648-653 (`raw_unique_monotonic_integer`),
 // OTP-29.1.1.
-static RAW_UNIQUE_MONOTONIC_INTEGER: RawUniqueMonotonicInteger = RawUniqueMonotonicInteger {
-    value: AtomicU64::new(0),
-};
+erts_cache_aligned! {
+    static RAW_UNIQUE_MONOTONIC_INTEGER: AtomicU64 = AtomicU64::new(0);
+}
 
 /// Return the raw counter value shared by monotonic integers and port unlink ids.
 // Port of erts/emulator/beam/erl_bif_unique.c (erts_raw_get_unique_monotonic_integer), OTP-29.1.1.
 pub fn raw_get_unique_monotonic_integer() -> u64 {
-    RAW_UNIQUE_MONOTONIC_INTEGER
-        .value
-        .fetch_add(1, Ordering::SeqCst)
+    RAW_UNIQUE_MONOTONIC_INTEGER.fetch_add(1, Ordering::SeqCst)
 }
 
 /// Next strictly monotonic unique integer, as `erlang:unique_integer([monotonic])`.

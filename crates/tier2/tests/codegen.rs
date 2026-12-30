@@ -15,6 +15,7 @@ use arinsal_test_child::CommandExt as _;
 use arinsal_tier2::build::ModuleIndex;
 use arinsal_tier2::codegen::{CodegenStats, emit_ir_into_assembler, is_all_native_ir};
 use arinsal_tier2::facts::{FactStats, optimize_ir};
+use arinsal_tier2_rt::Speculation;
 use native::{Insn, Placeholders, code_offset, count_instructions, disassemble, placed_code};
 use similar_asserts::assert_eq;
 use smallvec::smallvec;
@@ -50,7 +51,7 @@ fn lower_hand_ir(ir: &FunctionIr, ext_labels: &HashMap<u32, usize>) -> (CodegenS
             FactStats::default(),
             &HashMap::new(),
             &[],
-            true,
+            Speculation::Ranges,
         )
         .map(|(stats, ..)| stats)
         .expect("emit_ir_into_assembler");
@@ -66,7 +67,6 @@ fn base_ir(arity: u16) -> FunctionIr {
         let v = ValueId(values.len() as u32);
         values.push(ValueInfo {
             kind: ValueKind::Tagged,
-            type_index: 0,
             ty: TypeFact::ANY,
         });
         params.push((r, v));
@@ -102,7 +102,6 @@ fn push_const(ir: &mut FunctionIr, c: Const) -> ValueId {
     let v = ValueId(ir.values.len() as u32);
     ir.values.push(ValueInfo {
         kind: ValueKind::Tagged,
-        type_index: 0,
         ty: TypeFact::from_const(c),
     });
     ir.consts.push((v, c));
@@ -172,6 +171,7 @@ fn hand_ir_all_test_ops_and_fact_omission() {
                         test,
                         args: smallvec![v0],
                         reexec: ReexecId(0),
+                        reason: ExitReason::FunctionClause,
                     },
                     baseline_pc: 0x48,
                 },
@@ -217,6 +217,7 @@ fn hand_ir_all_test_ops_and_fact_omission() {
                         test,
                         args: smallvec![v0, v1],
                         reexec: ReexecId(0),
+                        reason: ExitReason::FunctionClause,
                     },
                     baseline_pc: 0x48,
                 },
@@ -248,7 +249,6 @@ fn hand_ir_duplicate_guards_omitted_and_phi_reexec_non_clobbering() {
     let v_phi = ValueId(ir.values.len() as u32);
     ir.values.push(ValueInfo {
         kind: ValueKind::Tagged,
-        type_index: 0,
         ty: TypeFact::ANY,
     });
     let c_true = push_const(&mut ir, Const::Immed(TRUE_WORD));
@@ -280,6 +280,7 @@ fn hand_ir_duplicate_guards_omitted_and_phi_reexec_non_clobbering() {
                         test: TestOp::IsAtom,
                         args: smallvec![v0],
                         reexec: ReexecId(0),
+                        reason: ExitReason::FunctionClause,
                     },
                     baseline_pc: 0x48,
                 },
@@ -290,6 +291,7 @@ fn hand_ir_duplicate_guards_omitted_and_phi_reexec_non_clobbering() {
                         test: TestOp::IsAtom,
                         args: smallvec![v0],
                         reexec: ReexecId(0),
+                        reason: ExitReason::FunctionClause,
                     },
                     baseline_pc: 0x50,
                 },
@@ -338,6 +340,7 @@ fn hand_ir_duplicate_guards_omitted_and_phi_reexec_non_clobbering() {
                     test: TestOp::IsSmall,
                     args: smallvec![v_phi],
                     reexec: ReexecId(0),
+                    reason: ExitReason::FunctionClause,
                 },
                 baseline_pc: 0x60,
             }],
@@ -428,7 +431,6 @@ fn hand_ir_switches_tail_calls_and_uncovered_exit() {
     let v_hd = ValueId(ir2.values.len() as u32);
     ir2.values.push(ValueInfo {
         kind: ValueKind::Tagged,
-        type_index: 0,
         ty: TypeFact::ANY,
     });
     ir2.blocks = vec![
@@ -577,7 +579,7 @@ fn stdlib_all_native_corpus_lowers_cleanly() {
                     build_stats,
                     &HashMap::new(),
                     replayed.image.function_ops(fi),
-                    true,
+                    Speculation::Ranges,
                 )
                 .map(|(stats, ..)| stats)?;
                 ba.emit_dispatch_table();
@@ -774,7 +776,7 @@ guard_chain_exit(X, Y, Z) when is_tuple(X), is_integer(Y), Y >= 1, Y =< 9, is_at
                     build_stats,
                     &HashMap::new(),
                     replayed.image.function_ops(fi),
-                    true,
+                    Speculation::Ranges,
                 )
                 .map(|(stats, ..)| stats)
                 .expect("emit region with facts");
@@ -802,7 +804,7 @@ guard_chain_exit(X, Y, Z) when is_tuple(X), is_integer(Y), Y >= 1, Y =< 9, is_at
                     FactStats::default(),
                     &HashMap::new(),
                     replayed.image.function_ops(fi),
-                    true,
+                    Speculation::Ranges,
                 )
                 .map(|(stats, ..)| stats)
                 .expect("emit region without facts");
@@ -886,7 +888,7 @@ fn installed_verdict(
     let (ir, build_stats) = index
         .build_function_with_stats(&replayed.image, fi)
         .expect("build ir");
-    let ir = arinsal_tier2::codegen::with_cons_loop(ir, true);
+    let ir = arinsal_tier2::codegen::with_cons_loop(ir, Speculation::Ranges);
     arinsal_tier2::codegen::emit_compiled_ir(
         jit,
         &replayed,
@@ -895,7 +897,7 @@ fn installed_verdict(
         fi,
         &ir,
         build_stats,
-        true,
+        Speculation::Ranges,
         false,
     )
     .unwrap_or_else(|e| panic!("lower {name}/{arity}: {e}"))
@@ -914,13 +916,21 @@ fn lower_all(name: &str, beam: &[u8]) -> usize {
     let installed = synthetic_instance(&replayed);
     let mut lowered = 0;
     for f in 0..replayed.image.functions.len() {
-        for speculate in [true, false] {
+        for speculation in [Speculation::Ranges, Speculation::Types, Speculation::Off] {
             let Ok((ir, stats)) = index.build_function_with_stats(&replayed.image, f) else {
                 continue;
             };
-            let ir = with_cons_loop(ir, speculate);
+            let ir = with_cons_loop(ir, speculation);
             match emit_compiled_ir(
-                jit, &replayed, &installed, None, f, &ir, stats, speculate, false,
+                jit,
+                &replayed,
+                &installed,
+                None,
+                f,
+                &ir,
+                stats,
+                speculation,
+                false,
             ) {
                 Ok(_) => lowered += 1,
                 Err(
@@ -1029,7 +1039,7 @@ fn lower_named_both_ways(
             build_stats,
             &HashMap::new(),
             replayed.image.function_ops(fi),
-            true,
+            Speculation::Ranges,
         )
         .map(|(stats, ..)| stats)
         .unwrap_or_else(|e| panic!("lower {name}/{arity}: {e}"));
@@ -1136,7 +1146,6 @@ fn hand_ir_list_test_speculation_removes_later_type_test() {
         let v = ValueId(ir.values.len() as u32);
         ir.values.push(ValueInfo {
             kind: ValueKind::Tagged,
-            type_index: 0,
             ty: TypeFact::ANY,
         });
         v
@@ -1161,6 +1170,7 @@ fn hand_ir_list_test_speculation_removes_later_type_test() {
                     test: TestOp::IsNonemptyList,
                     args: smallvec![v0],
                     reexec: ReexecId(0),
+                    reason: ExitReason::FunctionClause,
                 },
             ),
             inst(Some(hd), IrOp::GetHd(v0)),
@@ -1171,6 +1181,7 @@ fn hand_ir_list_test_speculation_removes_later_type_test() {
                     test: TestOp::IsList,
                     args: smallvec![v0],
                     reexec: ReexecId(0),
+                    reason: ExitReason::FunctionClause,
                 },
             ),
             inst(
@@ -1320,7 +1331,8 @@ ext(N, Acc) -> ?MODULE:ext(N - 1, Acc + N).
     // (module, name, arity, typed phis, rotated, instructions one iteration executes).
     for (beam, name, arity, typed, rotated, body) in [
         (&lists, "sum", 2, 1, true, body(11, 10)),
-        (&user, "ints", 2, 2, true, body(10, 10)),
+        // `N` is tested to start at zero or above: `N - 1` needs no overflow test.
+        (&user, "ints", 2, 2, true, body(9, 9)),
         (&user, "rev", 2, 0, true, body(13, 11)),
         (&user, "len", 2, 1, true, body(7, 6)),
         (&user, "tl2", 2, 2, true, None),
@@ -1330,7 +1342,7 @@ ext(N, Acc) -> ?MODULE:ext(N - 1, Acc + N).
         // Typed `X` (a cons on the back edge) would leave no back edge: nothing typed.
         (&user, "vac", 2, 0, true, None),
         // `ints/2` through its export: the back edge first tests the export's address (4).
-        (&user, "ext", 2, 2, true, body(15, 16)),
+        (&user, "ext", 2, 2, true, body(14, 15)),
     ] {
         let (ir, stats, base, region) = lower_named_both_ways(beam, name, arity);
         assert!(ir.self_loop_head.is_some(), "{name}/{arity}: a self loop");
@@ -1482,7 +1494,7 @@ fn cons_loop_lowers_to_a_frameless_loop() {
             build_stats,
             &HashMap::new(),
             replayed.image.function_ops(fi),
-            true,
+            Speculation::Ranges,
         )
         .map(|(stats, ..)| stats)
         .expect("lower row_body/5");

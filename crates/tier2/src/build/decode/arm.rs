@@ -1,5 +1,6 @@
 //! AArch64 specific-instruction decoding (`erts/emulator/beam/jit/arm/ops.tab`).
 
+use super::bif_fn;
 use super::{
     BuildError, Decoded, DecodedOp, Src, decode_import_arity, decode_label, decode_reg,
     decode_slots, decode_src, op_name,
@@ -7,7 +8,7 @@ use super::{
 use crate::image::ImageOp;
 use arinsal_beamasm::common::args::ArgVal;
 use arinsal_beamops::beam_opcodes::*;
-use arinsal_beamops::{bif_id, bif_table};
+use arinsal_beamops::bif_id;
 use arinsal_opt_ir::{ArithOp, PureBifOp, UnaryArithOp, Y0};
 use smallvec::smallvec;
 use std::collections::HashMap;
@@ -296,10 +297,4 @@ fn decode_arith_jissd(aop: ArithOp, op: &ImageOp, i: usize) -> Result<DecodedOp,
         rhs: decode_src(op.args[3], op, i)?,
         dst: decode_reg(op.args[4], op, i)?,
     })
-}
-
-/// `bif_table[id].f`, the operand the x86 `i_bif1`/`i_bif2` carry for the same BIF
-/// (`stp->bif_imports[i]->f`, erts/emulator/beam/jit/asm_load.c `beam_load_emit_op` case 'b').
-fn bif_fn(id: u16) -> u64 {
-    bif_table[usize::from(id)].f as usize as u64
 }

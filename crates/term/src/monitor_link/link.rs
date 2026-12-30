@@ -356,6 +356,13 @@ impl<'a> LinkRef<'a> {
         node_flags(self.node) & node_flag::EXTENDED != 0
     }
 
+    /// `(UWord) lnk`, or `(UWord) erts_link_to_elink(lnk)` of an external link: the `id` of an
+    /// `erl_link` tuple.
+    // Port of erts/emulator/beam/erl_bif_info.c (make_one_lnk_element), OTP-29.1.1.
+    pub fn address(self) -> usize {
+        elink_of(self.node).map_or_else(|| self.node.addr().get(), |elink| elink.addr().get())
+    }
+
     /// The external pid of an external link (`erts_link_to_elink(lnk)->ld.proc.other.item`).
     pub fn external_pid(self) -> Option<Term> {
         elink_of(self.node).map(raw::elink_pid)

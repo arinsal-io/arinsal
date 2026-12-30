@@ -18,6 +18,7 @@ mod layer_bench;
 mod magic_ref;
 mod mmap;
 mod mseg;
+mod mseg_at_once;
 #[cfg(target_os = "linux")]
 mod os_faults;
 mod registry;

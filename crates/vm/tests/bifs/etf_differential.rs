@@ -177,34 +177,27 @@ fn options() -> Vec<O> {
     ]
 }
 
-fn local_fun_without_hashes(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut normalized = bytes.to_vec();
-    if bytes.get(0..2)? != [131, 121] || bytes.get(6) != Some(&112) {
-        return None;
-    }
-    normalized[2..6].fill(0);
+/// What erl makes of a local fun with the option `local`, without the `LOCAL_EXT` headers that its
+/// nested `enc_term` calls write in front of `old_index` and `old_uniq`.
+fn without_inner_headers(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    assert_eq!((&bytes[..2], bytes[6]), (&[131, 121][..], 112));
     let mut at = 6 + 1 + 4 + 1 + 16 + 4 + 4;
-    at = match bytes.get(at)? {
-        100 | 118 => {
-            let len = u16::from_be_bytes(bytes.get(at + 1..at + 3)?.try_into().ok()?) as usize;
-            at + 3 + len
-        }
-        115 | 119 => at + 2 + usize::from(*bytes.get(at + 1)?),
-        _ => return None,
-    };
+    // The module, SMALL_ATOM_UTF8_EXT.
+    assert_eq!(bytes[at], 119);
+    at += 2 + usize::from(bytes[at + 1]);
     for _ in 0..2 {
-        if bytes.get(at) != Some(&121) {
-            return None;
-        }
-        normalized[at + 1..at + 5].fill(0);
-        at += 5;
-        at = match bytes.get(at)? {
-            97 => at + 2,
-            98 => at + 5,
-            _ => return None,
+        assert_eq!(bytes[at], 121);
+        bytes.drain(at..at + 5);
+        at += match bytes[at] {
+            97 => 2,
+            98 => 5,
+            tag => panic!("not a small integer: {tag}"),
         };
     }
-    Some(normalized)
+    let size = u32::from_be_bytes(bytes[7..11].try_into().unwrap()) - 10;
+    bytes[7..11].copy_from_slice(&size.to_be_bytes());
+    bytes
 }
 
 fn args_to_terms(values: &[O], heap: &mut ProcessHeap) -> Vec<Term> {
@@ -468,7 +461,9 @@ fn vm_etf_encode_decode_iovec_and_size_match_otp() {
     let actual_fun = run_vm(&mut vm, "fun_encode", &[local_options]);
     let fun_matches = match (&actual_fun, &expected_fun) {
         (CallResult::Ok(O::Binary(actual)), CallResult::Ok(O::Binary(expected))) => {
-            local_fun_without_hashes(actual) == local_fun_without_hashes(expected)
+            // LOCAL_EXT carries a node-specific hash in bytes 2..6.
+            let expected = without_inner_headers(expected);
+            actual[..2] == expected[..2] && actual[6..] == expected[6..]
         }
         _ => actual_fun == expected_fun,
     };
@@ -477,8 +472,8 @@ fn vm_etf_encode_decode_iovec_and_size_match_otp() {
             "local fun encoding: Arinsal={actual_fun:?}; OTP={expected_fun:?}"
         ));
     }
-    // No [local] export-fun comparison: erts 29.1.1 itself aborts the node on
-    // term_to_binary(fun M:F/A, [local]) ("external.c, line 2309: buffer overflow: 5 word(s)").
+    // The other funs are in `term_to_binary_local`: erts 29.1.1 stops the node on
+    // term_to_binary(fun M:F/A, [local]).
     for term in terms() {
         for option in options() {
             compare_case(&reference, &mut vm, "encode", term.clone(), option.clone());

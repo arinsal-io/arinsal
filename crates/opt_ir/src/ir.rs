@@ -97,8 +97,6 @@ pub struct BsCreateSegment {
 pub struct ValueInfo {
     /// Representation kind (`Tagged` or `MatchCtx`).
     pub kind: ValueKind,
-    /// Optional type-table index carried on the defining BEAM operand (`0` = untyped).
-    pub type_index: u32,
     /// Proved type fact for this value at its definition site (defaults to [`TypeFact::ANY`]).
     pub ty: TypeFact,
 }
@@ -299,6 +297,11 @@ pub enum ExitReason {
     Raise,
     SystemLimit,
     LambdaError,
+    /// An operand has not the sign that the `Type` chunk gives it and that the baseline computes
+    /// the result from.
+    ClaimedSign,
+    /// An operand is not what the `Type` chunk says and the baseline answers a test by it.
+    WrongClaim,
 }
 
 /// One SSA instruction inside a [`Block`].
@@ -322,11 +325,13 @@ pub enum IrOp {
         cost: u32,
         reexec: ReexecId,
     },
-    /// Pure guard: exits to `reexec` if `test(args)` fails.
+    /// Pure guard: exits to `reexec` if `test(args)` fails. `reason` is `FunctionClause` for a
+    /// test of the baseline, `ClaimedSign` or `WrongClaim` for one that only the region has.
     Guard {
         test: TestOp,
         args: SmallVec<[ValueId; 2]>,
         reexec: ReexecId,
+        reason: ExitReason,
     },
     /// Heap space check (`test_heap`). Pure until GC; the heap pass hoists to re-execution points.
     /// `regs` is the baseline's `X0..live-1` at the test and `frame_size` its frame: the state a
@@ -1647,7 +1652,9 @@ fn fmt_op(
         IrOp::CheckYield { cost, reexec } => {
             write!(out, "check_yield {cost} -> R{}", reexec.0).expect("fmt");
         }
-        IrOp::Guard { test, args, reexec } => {
+        IrOp::Guard {
+            test, args, reexec, ..
+        } => {
             write!(
                 out,
                 "guard {} -> R{}",
@@ -2201,12 +2208,10 @@ mod tests {
             values: vec![
                 ValueInfo {
                     kind: ValueKind::Tagged,
-                    type_index: 0,
                     ty: TypeFact::ANY,
                 },
                 ValueInfo {
                     kind: ValueKind::Tagged,
-                    type_index: 0,
                     ty: TypeFact::ANY,
                 },
             ],
@@ -2248,6 +2253,7 @@ mod tests {
                             test: TestOp::IsInteger,
                             args: smallvec![v1],
                             reexec: r0,
+                            reason: ExitReason::FunctionClause,
                         },
                         baseline_pc: 48,
                     },
@@ -2285,12 +2291,10 @@ mod tests {
             values: vec![
                 ValueInfo {
                     kind: ValueKind::Tagged,
-                    type_index: 0,
                     ty: TypeFact::ANY,
                 },
                 ValueInfo {
                     kind: ValueKind::Tagged,
-                    type_index: 0,
                     ty: TypeFact::ANY,
                 },
             ],

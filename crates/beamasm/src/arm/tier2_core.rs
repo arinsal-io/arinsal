@@ -516,13 +516,9 @@ impl BeamModuleAssembler {
             // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_small: the tag
             // test of emit_is_integer), OTP-29.1.1.
             Tier2Test::IsSmall => {
-                let (src, _) = args[0];
+                let (src, fact) = args[0];
                 let r = self.tier2_read_reg(src, TMP1);
-                self.code.emit(|e| {
-                    e.and_imm(TMP1, r, TAG_IMMED1_MASK)?;
-                    e.cmp_imm(TMP1, TAG_IMMED1_SMALL as u16, false)
-                });
-                self.code.b_cond(Cond::Ne, fail);
+                self.tier2_small_test(&[(r, fact)], fail, stats);
             }
             // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_nil), OTP-29.1.1.
             Tier2Test::IsNil => {
@@ -929,6 +925,11 @@ impl BeamModuleAssembler {
                 } else {
                     self.code.emit(|e| e.tst_imm(TMP1, TAG_IMMED1_MASK));
                     self.code.b_cond(Cond::Ne, fail);
+                }
+                if (min, max) == TIER2_FROM_ZERO {
+                    // Of the smalls only the negative ones are left to find.
+                    self.code.tbnz(TMP1, 63, fail);
+                    return;
                 }
                 self.cmp_signed(TMP1, max.wrapping_sub(min) as i64);
                 self.code.b_cond(Cond::Hi, fail);

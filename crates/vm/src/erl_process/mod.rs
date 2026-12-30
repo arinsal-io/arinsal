@@ -133,11 +133,10 @@ pub use sig_queue::{
 };
 pub use thr_progress::{
     ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, UnmanagedDelay, UnmanagedRegistration,
-    erts_code_ix_finalize_wait, erts_thr_instruction_barrier, erts_thr_progress_active,
-    erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
-    erts_thr_progress_register_managed_thread, erts_thr_progress_register_unmanaged_thread,
-    erts_thr_progress_unmanaged_delay, erts_thr_progress_update,
-    outstanding_blocking_code_barriers,
+    erts_thr_instruction_barrier, erts_thr_progress_active, erts_thr_progress_finalize_wait,
+    erts_thr_progress_prepare_wait, erts_thr_progress_register_managed_thread,
+    erts_thr_progress_register_unmanaged_thread, erts_thr_progress_unmanaged_delay,
+    erts_thr_progress_update,
 };
 pub use timer::{BifTimerYieldState, TimerCallback};
 pub(crate) use timer::{PTMR_NONE, PTMR_TIMEDOUT};
@@ -217,8 +216,8 @@ pub use sys_task::{
 };
 mod suspend;
 use suspend::{
-    ERTS_NO_DIRTY_CPU_SCHEDULERS, ErtsSchedSuspend, SchedulerSuspend, have_dirty_work,
-    suspend_scheduler,
+    ERTS_NO_DIRTY_CPU_SCHEDULERS, ErtsSchedSuspend, SchedulerSuspend, SchedulerTypeCounts,
+    have_dirty_work, suspend_scheduler,
 };
 pub use suspend::{
     SchedulerSuspendResult, SuspendedProcess, erts_block_multi_scheduling,
@@ -250,6 +249,7 @@ pub(crate) use sched_init::{
     erts_sched_clamp_suggested_stack_sizes, erts_sched_set_suggested_stack_size,
     erts_sched_suggested_stack_sizes, erts_scheduler, erts_scheduler_if_started, thr_name,
 };
+mod poll_spin;
 mod sched_accounting;
 mod sched_duties;
 pub(crate) use sched_accounting::{
@@ -294,7 +294,8 @@ pub(crate) use cpu_bind::{
 mod thr_progress_ops;
 use thr_progress_ops::{current_main_holder, relock_current_main, unlock_current_main};
 pub(crate) use thr_progress_ops::{
-    erts_debug_later_op_foreach, erts_info_dump_blocked, erts_thr_progress_block_with_main_released,
+    erts_debug_later_op_foreach, erts_info_dump_blocked,
+    erts_thr_progress_block_with_main_released, erts_with_thr_progress_blocked,
 };
 pub use thr_progress_ops::{
     erts_reset_seq_trace, erts_thr_progress_block_for, erts_trace_existing,

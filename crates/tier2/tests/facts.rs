@@ -1,19 +1,17 @@
 //! Unit tests of `arinsal_tier2::facts` and `arinsal_opt_ir::facts`:
 //! lattice laws, every fact source, branch narrowing, joins, loop-phi fixpoint (with widening
 //! & narrowing), constant folding (arithmetic, bitwise, comparisons, `select_*`, type tests),
-//! Type-chunk seeding, and `json:string_ascii/7` unsupported-op confirmation.
+//! and `json:string_ascii/7` unsupported-op confirmation.
 
 mod common;
 
-use arinsal_beamasm::common::types::{ArgType, type_id};
 use arinsal_opt_ir::{
     ArithOp, Block, BlockId, ConsTail, Const, ExitReason, FALSE_WORD, FunctionIr, IntRange, IrInst,
     IrOp, NIL_WORD, Phi, PureBifOp, ReexecId, ReexecKind, ReexecPoint, SwitchDefault, SwitchKind,
     TRUE_WORD, Terminator, TestOp, TypeFact, UnaryArithOp, ValueId, ValueInfo, ValueKind,
-    type_bits,
 };
 use arinsal_term::{MAX_SMALL, MIN_SMALL, Term};
-use arinsal_tier2::facts::{optimize_ir, type_fact_from_arg_type};
+use arinsal_tier2::facts::{BlockFacts, TestOutcome, eval_test, narrow_test, optimize_ir};
 use similar_asserts::assert_eq;
 use smallvec::{SmallVec, smallvec};
 
@@ -47,7 +45,6 @@ impl HandIr {
             let v = ValueId(ir.values.len() as u32);
             ir.values.push(ValueInfo {
                 kind: ValueKind::Tagged,
-                type_index: 0,
                 ty: TypeFact::ANY,
             });
             ir.params.push((r, v));
@@ -63,7 +60,6 @@ impl HandIr {
         let v = ValueId(self.ir.values.len() as u32);
         self.ir.values.push(ValueInfo {
             kind: ValueKind::Tagged,
-            type_index: 0,
             ty,
         });
         v
@@ -275,6 +271,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsSmall,
             args: smallvec![sum],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -284,6 +281,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsInteger,
             args: smallvec![sum],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -293,6 +291,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsNumber,
             args: smallvec![sum],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -305,6 +304,7 @@ fn guard_elimination_all_fact_sources() {
             },
             args: smallvec![sum],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
 
@@ -330,6 +330,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsNonemptyList,
             args: smallvec![tl],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     let tl2 = h.val(TypeFact::ANY);
@@ -341,6 +342,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsList,
             args: smallvec![tl2],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
 
@@ -355,6 +357,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsTuple,
             args: smallvec![tup],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -364,6 +367,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::TestArity(2),
             args: smallvec![tup],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -373,6 +377,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsTupleOfArity(2),
             args: smallvec![tup],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -385,6 +390,7 @@ fn guard_elimination_all_fact_sources() {
             },
             args: smallvec![tup],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
 
@@ -406,6 +412,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsPid,
             args: smallvec![pid],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -415,6 +422,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsPort,
             args: smallvec![p2],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -424,6 +432,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsReference,
             args: smallvec![p3],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -433,6 +442,7 @@ fn guard_elimination_all_fact_sources() {
             test: TestOp::IsAtom,
             args: smallvec![ok],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
 
@@ -476,6 +486,7 @@ fn soundness_negative_improper_cons_and_non_binary_bitstring() {
             test: TestOp::IsList,
             args: smallvec![tl],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     // `IsBitstr` IS eliminated (unit-1 bitstring), but `IsBinary` MUST STAY (not multiple of 8).
@@ -486,6 +497,7 @@ fn soundness_negative_improper_cons_and_non_binary_bitstring() {
             test: TestOp::IsBitstr,
             args: smallvec![p_bits],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -495,6 +507,7 @@ fn soundness_negative_improper_cons_and_non_binary_bitstring() {
             test: TestOp::IsBinary,
             args: smallvec![p_bits],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b0, Terminator::Return(tl));
@@ -547,6 +560,7 @@ fn branch_narrowing_and_boolean_subtraction() {
             test: TestOp::IsNonemptyList,
             args: smallvec![p_list],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(
@@ -565,6 +579,7 @@ fn branch_narrowing_and_boolean_subtraction() {
             test: TestOp::IsEqExact,
             args: smallvec![p_bool, c_true],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_t1, Terminator::Return(p_bool));
@@ -577,6 +592,7 @@ fn branch_narrowing_and_boolean_subtraction() {
             test: TestOp::IsEqExact,
             args: smallvec![p_bool, c_false],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_t2, Terminator::Return(p_bool));
@@ -589,6 +605,7 @@ fn branch_narrowing_and_boolean_subtraction() {
             test: TestOp::IsNil,
             args: smallvec![p_list],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_else, Terminator::Return(p_list));
@@ -639,6 +656,7 @@ fn join_merges_facts_and_phi_types() {
             test: TestOp::IsInteger,
             args: smallvec![p_x],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_left, Terminator::Jump(b_join));
@@ -650,6 +668,7 @@ fn join_merges_facts_and_phi_types() {
             test: TestOp::IsFloat,
             args: smallvec![p_x],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_right, Terminator::Jump(b_join));
@@ -664,6 +683,7 @@ fn join_merges_facts_and_phi_types() {
             test: TestOp::IsNumber,
             args: smallvec![p_x],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -673,6 +693,7 @@ fn join_merges_facts_and_phi_types() {
             test: TestOp::IsSmall,
             args: smallvec![phi_v],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     // `IsInteger(p_x)` must NOT be dropped because right edge was Float!
@@ -683,6 +704,7 @@ fn join_merges_facts_and_phi_types() {
             test: TestOp::IsInteger,
             args: smallvec![p_x],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_join, Terminator::Return(phi_v));
@@ -739,6 +761,7 @@ fn loop_phi_bounded_countdown_and_growing_counter_widening() {
             test: TestOp::IsSmall,
             args: smallvec![phi_n],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -748,6 +771,7 @@ fn loop_phi_bounded_countdown_and_growing_counter_widening() {
             test: TestOp::IsInteger,
             args: smallvec![phi_acc],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -759,6 +783,7 @@ fn loop_phi_bounded_countdown_and_growing_counter_widening() {
             },
             args: smallvec![phi_acc],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -768,6 +793,7 @@ fn loop_phi_bounded_countdown_and_growing_counter_widening() {
             test: TestOp::IsSmall,
             args: smallvec![phi_acc],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(
@@ -880,6 +906,7 @@ fn loop_phi_bounded_countdown_and_growing_counter_widening() {
             test: TestOp::IsSmall,
             args: smallvec![phi_acc],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h2.term(b_exit, Terminator::Return(phi_acc));
@@ -932,6 +959,7 @@ fn loop_phi_proper_list_drops_is_nil_at_exit() {
             test: TestOp::IsNil,
             args: smallvec![phi_l],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b_exit, Terminator::Return(phi_l));
@@ -978,6 +1006,7 @@ fn loop_phi_soundness_unknown_backedge_widens_to_any() {
             test: TestOp::IsInteger,
             args: smallvec![phi_acc],
             reexec: r_loop,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(
@@ -1185,6 +1214,7 @@ fn constant_folding_arith_bitwise_cmp_select_and_type_tests() {
             test: TestOp::IsBoolean,
             args: smallvec![v_lt],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
 
@@ -1350,6 +1380,7 @@ fn eq_vs_eq_exact_number_soundness() {
             test: TestOp::IsNeExact,
             args: smallvec![p_int, p_flt],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.emit(
@@ -1359,6 +1390,7 @@ fn eq_vs_eq_exact_number_soundness() {
             test: TestOp::IsEq,
             args: smallvec![p_int, p_flt],
             reexec: r0,
+            reason: ExitReason::FunctionClause,
         },
     );
     h.term(b0, Terminator::Return(p_int));
@@ -1372,41 +1404,7 @@ fn eq_vs_eq_exact_number_soundness() {
 }
 
 #[test]
-fn type_chunk_conversion_and_json_string_ascii_check() {
-    // Verify `type_fact_from_arg_type` maps BEAM Type chunk entries accurately.
-    let small_entry = ArgType {
-        union_bits: type_id::INTEGER,
-        min: Some(0),
-        max: Some(255),
-        unit: 1,
-    };
-    assert_eq!(
-        type_fact_from_arg_type(&small_entry),
-        TypeFact::small(0, 255)
-    );
-    let bin_entry = ArgType {
-        union_bits: type_id::BITSTRING,
-        min: None,
-        max: None,
-        unit: 8,
-    };
-    assert_eq!(type_fact_from_arg_type(&bin_entry), TypeFact::BINARY);
-    let num_entry = ArgType {
-        union_bits: type_id::NUMBER,
-        min: None,
-        max: None,
-        unit: 1,
-    };
-    assert_eq!(type_fact_from_arg_type(&num_entry), TypeFact::NUMBER);
-    assert_eq!(
-        type_fact_from_arg_type(&ArgType {
-            union_bits: type_id::ATOM | type_id::TUPLE,
-            ..ArgType::ANY
-        })
-        .bits,
-        type_bits::ATOM | type_bits::TUPLE
-    );
-
+fn json_string_ascii_check() {
     // Confirm `json:string_ascii/7` status: it uses `bs_*` instructions not in the builder.
     arinsal_vm::nif_test_support::erl_init_test_runtime();
     {
@@ -1465,5 +1463,64 @@ fn type_chunk_conversion_and_json_string_ascii_check() {
             saw_56_small,
             "expected unchecked 56-bit small BsGetInteger in json:string_ascii/7"
         );
+    }
+}
+
+/// What a comparison of two integers proves about them, on both of its ways, and when it counts as
+/// decided: against every pair of members of all ranges with ends in -4..=4 or none.
+#[test]
+fn comparisons_of_ranges_keep_every_pair_of_values() {
+    let ends: Vec<Option<i64>> = [None].into_iter().chain((-4..=4).map(Some)).collect();
+    let ranges: Vec<IntRange> = ends
+        .iter()
+        .flat_map(|&min| ends.iter().filter_map(move |&max| IntRange::new(min, max)))
+        .collect();
+    let small = |v: i64| Term::make_small(v).tagged_word();
+    let (a, b) = (ValueId(0), ValueId(1));
+    type Holds = fn(i64, i64) -> bool;
+    let mut tests: Vec<(TestOp, Holds)> = vec![
+        (TestOp::IsLt, |x, y| x < y),
+        (TestOp::IsGe, |x, y| x >= y),
+        (TestOp::IsEq, |x, y| x == y),
+        (TestOp::IsNe, |x, y| x != y),
+        (TestOp::IsEqExact, |x, y| x == y),
+        (TestOp::IsNeExact, |x, y| x != y),
+    ];
+    tests.push((TestOp::IsIntGe { min: small(-2) }, |x, _| x >= -2));
+    let range = TestOp::IsIntInRange {
+        min: small(-2),
+        max: small(3),
+    };
+    tests.push((range, |x, _| (-2..=3).contains(&x)));
+    let facts = BlockFacts::default();
+    for (test, holds) in tests {
+        let unary = matches!(test, TestOp::IsIntGe { .. } | TestOp::IsIntInRange { .. });
+        let args = if unary { &[a][..] } else { &[a, b][..] };
+        for &l in &ranges {
+            for &r in &ranges {
+                let ty = |v: ValueId| TypeFact::integer_range(if v == a { l } else { r });
+                let outcome = eval_test(test, args, &facts, ty);
+                let (then_f, else_f) = narrow_test(test, args, &facts, ty);
+                for x in (-7..=7).filter(|&x| l.contains(x)) {
+                    for y in (-7..=7).filter(|&y| r.contains(y)) {
+                        let taken = holds(x, y);
+                        let refuted = if taken {
+                            TestOutcome::AlwaysFalse
+                        } else {
+                            TestOutcome::AlwaysTrue
+                        };
+                        assert_ne!(outcome, refuted, "{test:?} {l:?} {r:?}: {x}, {y}");
+                        let way = if taken { &then_f } else { &else_f };
+                        for (v, n) in [(a, x), (b, y)] {
+                            let fact = way.get(v, ty);
+                            assert!(
+                                TypeFact::small_exact(n).is_subtype_of(fact),
+                                "{test:?} {l:?} {r:?}: {x}, {y} is {taken}, but {v:?} is {fact:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

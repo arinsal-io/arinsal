@@ -1,0 +1,20 @@
+[package]
+name = "arinsal_orders"
+description = "Tests that walk through the orders of threads in the lock-free parts of the runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Nothing depends on this package and it has no code outside its tests. build.rs takes the shipped
+# sources with their atomics, thread-locals and futex calls replaced by those of src/model.rs.
+[lib]
+doctest = false
+
+[dev-dependencies]
+loom = "0.7.3"
+libc = "0.2.189"
+
+[lints]
+workspace = true

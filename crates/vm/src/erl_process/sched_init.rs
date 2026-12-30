@@ -168,12 +168,8 @@ impl Scheduler {
             slot.store(size, Ordering::Relaxed);
         }
         ERTS_NO_DIRTY_CPU_SCHEDULERS.store(dirty_cpu, Ordering::Relaxed);
-        DIRTY_COUNT[DirtyKind::Cpu.index()]
-            .active
-            .store(dirty_cpu as u32, Ordering::Relaxed);
-        DIRTY_COUNT[DirtyKind::Io.index()]
-            .active
-            .store(dirty_io as u32, Ordering::Relaxed);
+        DIRTY_COUNT[DirtyKind::Cpu.index()].store(dirty_cpu as u32, Ordering::Relaxed);
+        DIRTY_COUNT[DirtyKind::Io.index()].store(dirty_io as u32, Ordering::Relaxed);
         assert!((1..=dirty_cpu).contains(&dirty_cpu_online));
         let workers = config.workers;
         // Per-scheduler sleep info storage; its event is prepared by the scheduler thread in

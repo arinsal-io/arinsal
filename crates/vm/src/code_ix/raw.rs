@@ -3,13 +3,14 @@
 //! Port of code_ix.h (`erts_active_code_ix`), code_ix.c (`erts_commit_staging_code_ix`), and
 //! erl_process.c (`erts_schedule_thr_prgr_later_cleanup_op`), OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::mem::size_of;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef, Process};
+use crate::{ErtsMiscAuxWorkFunction, ProcRef, Process};
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
@@ -217,9 +218,11 @@ struct DumpLitAreas {
 // ranges are (see `RegionRanges`).
 unsafe impl Sync for CodeRanges {}
 
-/// Statically owned module ranges, selected by the active code index.
-// Port of erts/emulator/beam/beam_ranges.c:59-61 (r, mem_used, write_ptr), OTP-29.1.1.
-pub(crate) static RANGES: CodeRanges = CodeRanges::new();
+erts_cache_aligned! {
+    /// Statically owned module ranges, selected by the active code index.
+    // Port of erts/emulator/beam/beam_ranges.c:59-61 (r, mem_used, write_ptr), OTP-29.1.1.
+    pub(crate) static RANGES: CodeRanges = CodeRanges::new();
+}
 
 /// The mutable `Range*` array of one code index (`r[code_ix]`).
 // Port of erts/emulator/beam/beam_ranges.c (`struct ranges`), OTP-29.1.1.
@@ -657,12 +660,8 @@ pub(crate) fn magic_payload<T: arinsal_term::MagicPayload>(bin: &arinsal_term::M
 
 /// Port of erts/emulator/beam/code_ix.c:531 (`schedule_code_barrier_later_op`), OTP-29.1.1.
 fn schedule_code_barrier_later_op(barrier: &super::ErtsCodeBarrier) {
-    let (func, data, lop, size) = barrier_enqueue_args(barrier);
-    if size == 0 {
-        crate::erts_schedule_thr_prgr_later_op(func, data, lop);
-    } else {
-        crate::erts_schedule_thr_prgr_later_cleanup_op(func, data, lop, size);
-    }
+    let (func, data, lop) = barrier_enqueue_args(barrier);
+    crate::erts_schedule_thr_prgr_later_op(func, data, lop);
 }
 
 /// Port of erts/emulator/beam/code_ix.c:547 (`issue_instruction_barrier`), OTP-29.1.1.
@@ -688,18 +687,18 @@ pub(crate) fn schedule_code_mod_aux(tid: usize, func: super::ErtsMiscAuxWorkFunc
     }
 }
 
-/// Port of erts/emulator/beam/code_ix.c:564 (`erts_schedule_code_barrier_cleanup`), OTP-29.1.1.
-pub(super) fn erts_schedule_code_barrier_cleanup(
+/// Port of erts/emulator/beam/code_ix.c:558-590 (`erts_schedule_code_barrier`,
+/// `erts_schedule_code_barrier_cleanup`), OTP-29.1.1, without the size, as nothing that waits
+/// for a code barrier frees memory.
+pub(super) fn erts_schedule_code_barrier(
     barrier: &super::ErtsCodeBarrier,
     later_function: fn(*mut ()),
     later_data: *mut (),
-    size: usize,
 ) {
     // SAFETY: the caller owns this barrier until the later op runs. The request to each
     // scheduler publishes these arguments, and the final acknowledgement reads them.
     unsafe {
         *barrier.args.get() = super::CodeBarrierArgs {
-            size,
             later_function: Some(later_function),
             later_data,
         };
@@ -727,7 +726,7 @@ pub(super) fn erts_schedule_code_barrier_cleanup(
 
 fn barrier_enqueue_args(
     barrier: &super::ErtsCodeBarrier,
-) -> (fn(*mut ()), *mut (), *mut crate::ErtsThrPrgrLaterOp, usize) {
+) -> (fn(*mut ()), *mut (), *mut crate::ErtsThrPrgrLaterOp) {
     // SAFETY: the final acknowledgement owns these published arguments until it queues
     // the later op. Its owner cannot reuse the barrier before that callback.
     let args = unsafe { &*barrier.args.get() };
@@ -735,49 +734,7 @@ fn barrier_enqueue_args(
         args.later_function.expect("the barrier has a callback"),
         args.later_data,
         barrier.later_op.as_list_node(),
-        args.size,
     )
-}
-
-/// Writable storage for the caller-owned node linked by the thread-progress later-op list.
-// Port of erts/emulator/beam/code_ix.c:595 (global_code_barrier_lop), OTP-29.1.1.
-#[repr(transparent)]
-struct GlobalCodeBarrierLaterOp(UnsafeCell<ErtsThrPrgrLaterOp>);
-
-// SAFETY: The first outstanding barrier owns the node until thread progress unlinks it.
-// Only its callback may re-enqueue the node while more barriers remain outstanding.
-unsafe impl Sync for GlobalCodeBarrierLaterOp {}
-
-static GLOBAL_CODE_BARRIER_LOP: GlobalCodeBarrierLaterOp =
-    GlobalCodeBarrierLaterOp(UnsafeCell::new(ErtsThrPrgrLaterOp::new()));
-
-/// Port of erts/emulator/beam/code_ix.c:597 (`decrement_blocking_code_barriers`), OTP-29.1.1.
-fn decrement_blocking_code_barriers(_ignored: *mut ()) {
-    if crate::outstanding_blocking_code_barriers().fetch_sub(1, Ordering::Relaxed) - 1 > 0 {
-        crate::outstanding_blocking_code_barriers().store(1, Ordering::Relaxed);
-        crate::erts_schedule_thr_prgr_later_op(
-            decrement_blocking_code_barriers,
-            std::ptr::null_mut(),
-            GLOBAL_CODE_BARRIER_LOP.0.get(),
-        );
-    }
-}
-
-/// Port of erts/emulator/beam/code_ix.c:612 (`schedule_blocking_code_barriers`), OTP-29.1.1.
-fn schedule_blocking_code_barriers(_ignored: *mut ()) {
-    crate::erts_thr_instruction_barrier();
-    if crate::outstanding_blocking_code_barriers().fetch_add(1, Ordering::Relaxed) + 1 == 1 {
-        crate::erts_schedule_thr_prgr_later_op(
-            decrement_blocking_code_barriers,
-            std::ptr::null_mut(),
-            GLOBAL_CODE_BARRIER_LOP.0.get(),
-        );
-    }
-}
-
-/// Port of erts/emulator/beam/code_ix.c:629 (`erts_blocking_code_barrier`), OTP-29.1.1.
-pub(super) fn erts_blocking_code_barrier() {
-    schedule_blocking_code_barriers(std::ptr::null_mut());
 }
 
 // Port of erts/emulator/beam/beam_code.h (BeamCodeHeader, BeamCodeLineTab), OTP-29.1.1. Both

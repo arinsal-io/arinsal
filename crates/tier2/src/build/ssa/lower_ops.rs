@@ -4,18 +4,82 @@
 use super::{RegState, SsaCtx, StepCtx, collect_apply_args, collect_x_args};
 use crate::build::BuildError;
 use crate::build::cfg::local_fail_target;
-use crate::build::decode::DecodedOp;
+use crate::build::decode::{DecodedOp, Src};
 use crate::facts::{
     apply_op_operand_facts, try_fold_arith, try_fold_mul_add, try_fold_pure_bif,
     try_fold_unary_arith,
 };
+use crate::image::ModuleImage;
 use arinsal_opt_ir::{
-    ArithOp, BlockId, Const, IrOp, PureBifOp, ReexecKind, Terminator, TestOp, TypeFact, ValueId,
-    ValueKind,
+    ArithOp, BlockId, Const, ExitReason, IrOp, PureBifOp, ReexecKind, Terminator, TestOp, TypeFact,
+    ValueId, ValueKind,
 };
+use arinsal_term::Term;
 use smallvec::SmallVec;
 
+/// The quotient and the remainder of `i_div_rem` or `i_rem_div` in the order of its two operations.
+/// The first is the one that fails, and the one whose result is gone when both have the same
+/// destination.
+// Port of erts/emulator/beam/jit/x86/instr_arith.cpp:824-848 (emit_i_rem_div, emit_i_div_rem),
+// OTP-29.1.1.
+fn in_order<T>(first: ArithOp, quotient: T, remainder: T) -> [T; 2] {
+    match first {
+        ArithOp::Rem => [remainder, quotient],
+        _ => [quotient, remainder],
+    }
+}
+
+/// The least value the `Type` chunk claims for a register operand, which may be wrong
+/// ([`crate::facts`]).
+// Anchor: erts/emulator/beam/jit/beam_jit_common.hpp (getClampedRange), OTP-29.1.1.
+fn claimed_min(image: &ModuleImage, src: Src) -> Option<i64> {
+    match src {
+        Src::Reg(_, type_index) => image.type_entry(type_index).min,
+        Src::Const(_) => None,
+    }
+}
+
+/// Whether the baseline masks and shifts for `lhs div rhs` and `lhs rem rhs`, because `rhs` is a
+/// power of two and the `Type` chunk claims that `lhs` is not below zero: for one that is, the
+/// result is another than the quotient and the remainder.
+// Anchors: erts/emulator/beam/jit/x86/instr_arith.cpp (emit_div_rem) and
+// erts/emulator/beam/jit/arm/instr_arith.cpp (emit_div_rem_literal), OTP-29.1.1.
+fn divides_by_claimed_sign(image: &ModuleImage, lhs: Src, rhs: Src) -> bool {
+    let Src::Const(divisor) = rhs else {
+        return false;
+    };
+    claimed_min(image, lhs).is_some_and(|min| min >= 0)
+        && TypeFact::from_const(divisor)
+            .singleton_small()
+            .is_some_and(|d| d > 0 && (d as u64).is_power_of_two())
+}
+
+/// Whether the baseline leaves the sign of `addend` out of the high word of a product plus
+/// `addend`, because the `Type` chunk claims that it is above zero: only on arm64.
+// Anchor: erts/emulator/beam/jit/arm/instr_arith.cpp (emit_i_mul_add), OTP-29.1.1.
+fn adds_by_claimed_sign(image: &ModuleImage, addend: Src) -> bool {
+    cfg!(target_arch = "aarch64") && claimed_min(image, addend).is_some_and(|min| min > 0)
+}
+
 impl SsaCtx<'_> {
+    /// Lets the baseline compute where it relies on a claimed sign that `v` may not have. A region
+    /// that computed the right result there would hand a value to the baseline code behind its
+    /// next exit that this code never sees in erl: `(W rem 8) + 1` is claimed to be 1 to 8, so
+    /// `element/2` on a literal has no bounds check, and the region would have made it -5. Returns
+    /// whether `v` is always below zero.
+    fn leaves_below_zero(
+        &mut self,
+        state: &mut RegState,
+        cur_b: BlockId,
+        pc: u32,
+        v: ValueId,
+    ) -> bool {
+        let test = TestOp::IsIntGe {
+            min: Term::make_small(0).tagged_word(),
+        };
+        self.leaves_unless(state, cur_b, pc, test, v, ExitReason::ClaimedSign)
+    }
+
     pub(super) fn lower_compute_op(
         &mut self,
         state: &mut RegState,
@@ -32,8 +96,15 @@ impl SsaCtx<'_> {
                 rhs,
                 dst,
             } => {
-                let lv = self.b.read_src(state, *lhs, *cur_b)?;
-                let rv = self.b.read_src(state, *rhs, *cur_b)?;
+                let lv = self.b.read_src(state, *lhs)?;
+                let rv = self.b.read_src(state, *rhs)?;
+                if matches!(aop, ArithOp::IntDiv | ArithOp::Rem)
+                    && divides_by_claimed_sign(self.b.image, *lhs, *rhs)
+                    && self.leaves_below_zero(state, *cur_b, step.pc, lv)
+                {
+                    *terminated = true;
+                    return Ok(());
+                }
                 let folded = {
                     let values = &self.b.func.values;
                     try_fold_arith(*aop, lv, rv, &state.facts, |id| values[id.index()].ty)
@@ -53,7 +124,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::Arith {
                         op: *aop,
@@ -103,9 +174,15 @@ impl SsaCtx<'_> {
                 addend,
                 dst,
             } => {
-                let lv = self.b.read_src(state, *lhs, *cur_b)?;
-                let rv = self.b.read_src(state, *rhs, *cur_b)?;
-                let av = self.b.read_addend(state, *addend, [lv, rv], *cur_b)?;
+                let lv = self.b.read_src(state, *lhs)?;
+                let rv = self.b.read_src(state, *rhs)?;
+                let av = self.b.read_src(state, *addend)?;
+                if adds_by_claimed_sign(self.b.image, *addend)
+                    && self.leaves_below_zero(state, *cur_b, step.pc, av)
+                {
+                    *terminated = true;
+                    return Ok(());
+                }
                 let folded = {
                     let values = &self.b.func.values;
                     try_fold_mul_add(lv, rv, av, &state.facts, |id| values[id.index()].ty)
@@ -125,7 +202,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::MulAdd {
                         lhs: lv,
@@ -172,7 +249,7 @@ impl SsaCtx<'_> {
                 src,
                 dst,
             } => {
-                let sv = self.b.read_src(state, *src, *cur_b)?;
+                let sv = self.b.read_src(state, *src)?;
                 let folded = {
                     let values = &self.b.func.values;
                     try_fold_unary_arith(*uop, sv, &state.facts, |id| values[id.index()].ty)
@@ -192,7 +269,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::UnaryArith {
                         op: *uop,
@@ -241,8 +318,14 @@ impl SsaCtx<'_> {
                 quo,
                 rem,
             } => {
-                let lv = self.b.read_src(state, *lhs, *cur_b)?;
-                let rv = self.b.read_src(state, *rhs, *cur_b)?;
+                let lv = self.b.read_src(state, *lhs)?;
+                let rv = self.b.read_src(state, *rhs)?;
+                if divides_by_claimed_sign(self.b.image, *lhs, *rhs)
+                    && self.leaves_below_zero(state, *cur_b, step.pc, lv)
+                {
+                    *terminated = true;
+                    return Ok(());
+                }
                 let folded = {
                     let values = &self.b.func.values;
                     let q = try_fold_arith(ArithOp::IntDiv, lv, rv, &state.facts, |id| {
@@ -256,10 +339,11 @@ impl SsaCtx<'_> {
                 if let Some((qc, mc)) = folded {
                     let qv = self.b.const_val(qc);
                     let mv = self.b.const_val(mc);
+                    for (reg, v) in in_order(*first, (*quo, qv), (*rem, mv)) {
+                        state.set_reg(reg, v);
+                    }
                     self.b.stats.constants_folded += 2;
                     self.b.func.blocks[(*cur_b).index()].removed_checks += 1;
-                    state.set_reg(*quo, qv);
-                    state.set_reg(*rem, mv);
                     if local_fail_target(*fail, self.hdr.func_label).is_some() {
                         let ok_cfg = self.cfg.block_of(step.idx + 1);
                         self.b.stats.branches_folded += 1;
@@ -270,13 +354,13 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let qv = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
-                let mv = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
-                // The first of the two is the one that fails.
-                let [(op1, v1), (op2, v2)] = match first {
-                    ArithOp::Rem => [(ArithOp::Rem, mv), (ArithOp::IntDiv, qv)],
-                    _ => [(ArithOp::IntDiv, qv), (ArithOp::Rem, mv)],
-                };
+                let qv = self.b.fresh_val(ValueKind::Tagged, TypeFact::INTEGER);
+                let mv = self.b.fresh_val(ValueKind::Tagged, TypeFact::INTEGER);
+                let [(op1, v1, dst1), (op2, v2, dst2)] = in_order(
+                    *first,
+                    (ArithOp::IntDiv, qv, *quo),
+                    (ArithOp::Rem, mv, *rem),
+                );
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::Arith {
                         op: op1,
@@ -315,8 +399,8 @@ impl SsaCtx<'_> {
                     );
                     self.b.func.blocks[rem_b.index()].term =
                         Terminator::Jump(self.cfg_to_ir[ok_cfg].expect("ok"));
-                    state.set_reg(*quo, qv);
-                    state.set_reg(*rem, mv);
+                    state.set_reg(dst1, v1);
+                    state.set_reg(dst2, v2);
                     self.record_edge(ok_cfg, rem_b, state)?;
                     *terminated = true;
                 } else {
@@ -348,8 +432,8 @@ impl SsaCtx<'_> {
                         state,
                         true,
                     );
-                    state.set_reg(*quo, qv);
-                    state.set_reg(*rem, mv);
+                    state.set_reg(dst1, v1);
+                    state.set_reg(dst2, v2);
                 }
             }
             DecodedOp::PureBif {
@@ -360,8 +444,12 @@ impl SsaCtx<'_> {
             } => {
                 let av: SmallVec<[ValueId; 3]> = args
                     .iter()
-                    .map(|&s| self.b.read_src(state, s, *cur_b))
+                    .map(|&s| self.b.read_src(state, s))
                     .collect::<Result<_, _>>()?;
+                if self.leaves_before_bif(state, cur_b, step.pc, *bop, args, &av) {
+                    *terminated = true;
+                    return Ok(());
+                }
                 let folded = {
                     let values = &self.b.func.values;
                     try_fold_pure_bif(*bop, &av, &state.facts, |id| values[id.index()].ty)
@@ -381,7 +469,7 @@ impl SsaCtx<'_> {
                     }
                     return Ok(());
                 }
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 let infallible = matches!(
                     bop,
                     PureBifOp::Min
@@ -398,18 +486,29 @@ impl SsaCtx<'_> {
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::PureBif {
                         op: *bop,
-                        args: av,
+                        args: av.clone(),
                         reexec: None,
                     };
                     self.b
                         .emit_typed(*cur_b, Some(v), op.clone(), step.pc, state, false);
                     let ok_cfg = self.cfg.block_of(step.idx + 1);
                     let fail_cfg = self.resolve_cfg_block(fl);
+                    let mut fail_st = state.clone();
+                    let (fail_bb, from) = self.way_if_bif_fails(
+                        &mut fail_st,
+                        *cur_b,
+                        step.pc,
+                        *bop,
+                        (args, &av),
+                        self.cfg_to_ir[fail_cfg].expect("fail"),
+                    );
                     self.b.func.blocks[(*cur_b).index()].term = Terminator::GuardFailBranch {
                         ok_bb: self.cfg_to_ir[ok_cfg].expect("ok"),
-                        fail_bb: self.cfg_to_ir[fail_cfg].expect("fail"),
+                        fail_bb,
                     };
-                    self.record_edge(fail_cfg, *cur_b, state)?;
+                    if let Some(from) = from {
+                        self.record_edge(fail_cfg, from, &fail_st)?;
+                    }
                     {
                         let values = &self.b.func.values;
                         apply_op_operand_facts(&op, &mut state.facts, |id| values[id.index()].ty);
@@ -441,9 +540,10 @@ impl SsaCtx<'_> {
             } => {
                 let av: SmallVec<[ValueId; 3]> = args
                     .iter()
-                    .map(|&s| self.b.read_src(state, s, *cur_b))
+                    .map(|&s| self.b.read_src(state, s))
                     .collect::<Result<_, _>>()?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let fail_av = av.clone();
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 // A BIF that returns a value may have built it in a heap fragment: the region
                 // re-executes from after it (an `AfterImpure` point), never runs it twice. One
                 // that fails has built nothing, so its fail edge keeps the point before it.
@@ -463,11 +563,23 @@ impl SsaCtx<'_> {
                     let ok_cfg = self.cfg.block_of(step.idx + 1);
                     let fail_cfg = self.resolve_cfg_block(fl);
                     let ok_step = self.b.new_block(None, false);
+                    let fail_ir = self.cfg_to_ir[fail_cfg].expect("fail");
+                    let mut fail_st = state.clone();
+                    let (fail_bb, from) = self.way_if_guard_bif_fails(
+                        &mut fail_st,
+                        *cur_b,
+                        step.pc,
+                        *bif_fn,
+                        (args, &fail_av),
+                        fail_ir,
+                    );
                     self.b.func.blocks[(*cur_b).index()].term = Terminator::GuardFailBranch {
                         ok_bb: ok_step,
-                        fail_bb: self.cfg_to_ir[fail_cfg].expect("fail"),
+                        fail_bb,
                     };
-                    self.record_edge(fail_cfg, *cur_b, state)?;
+                    if let Some(from) = from {
+                        self.record_edge(fail_cfg, from, &fail_st)?;
+                    }
                     state.set_reg(*dst, v);
                     let r_ok = self.b.add_reexec(
                         ok_step,
@@ -511,7 +623,7 @@ impl SsaCtx<'_> {
             // --- Impure instructions (establish AfterImpure ReexecPoint right after) ---
             DecodedOp::CallLocal { target, arity } => {
                 let args = collect_x_args(state, *arity)?;
-                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -536,7 +648,7 @@ impl SsaCtx<'_> {
             }
             DecodedOp::CallExt { export, arity } => {
                 let args = collect_x_args(state, *arity)?;
-                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -576,7 +688,7 @@ impl SsaCtx<'_> {
                 )?;
                 state.reexec = r_at;
                 let args = collect_x_args(state, *arity)?;
-                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -606,9 +718,8 @@ impl SsaCtx<'_> {
                 ..
             } => {
                 let args = collect_x_args(state, *arity)?;
-                let (f_reg, f_ti) = fun_reg.unwrap_or((*arity, 0));
-                let fun_val = self.b.read_typed_reg(state, f_reg, f_ti, *cur_b)?;
-                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let fun_val = state.defined_reg(fun_reg.unwrap_or(*arity))?;
+                let ret = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -641,7 +752,7 @@ impl SsaCtx<'_> {
                     module,
                     function,
                 } = collect_apply_args(state, *arity, *fixed_arity, *has_module)?;
-                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit(
                     *cur_b,
                     Some(ret),
@@ -667,7 +778,7 @@ impl SsaCtx<'_> {
             DecodedOp::Send => {
                 let dest = state.defined_reg(0)?;
                 let msg = state.defined_reg(1)?;
-                let ret = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let ret = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b
                     .emit(*cur_b, Some(ret), IrOp::Send { dest, msg }, step.pc);
                 state.clear_x();
@@ -794,8 +905,7 @@ impl SsaCtx<'_> {
                 dealloc,
             } => {
                 let args = collect_x_args(state, *arity)?;
-                let (f_reg, f_ti) = fun_reg.unwrap_or((*arity, 0));
-                let fun_val = self.b.read_typed_reg(state, f_reg, f_ti, *cur_b)?;
+                let fun_val = state.defined_reg(fun_reg.unwrap_or(*arity))?;
                 if let Some(slots) = dealloc {
                     self.b
                         .emit(*cur_b, None, IrOp::Deallocate { slots: *slots }, step.pc);

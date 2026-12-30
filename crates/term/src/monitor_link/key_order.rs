@@ -52,11 +52,11 @@ impl KeyOrder for PidOrder {
     }
 }
 
-/// `ml_cmp_keys` of two boxed external pid keys, off the internal-key path.
+/// `ml_cmp_keys` of two boxed keys, external pids or ports, off the internal-key path.
 #[cold]
 #[inline(never)]
 fn external_keys_cmp(left: u64, right: u64) -> Ordering {
-    arinsal_term::raw::compare_external_pid_keys(
+    arinsal_term::raw::compare_external_link_keys(
         raw::external_link_key(left),
         raw::external_link_key(right),
     )

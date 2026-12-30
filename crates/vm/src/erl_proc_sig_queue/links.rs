@@ -140,8 +140,8 @@ impl crate::CP<'_> {
             _ => origin.other(),
         };
         let (cost, priority) = self.convert_to_down_message(next, sender, origin, reason, traced);
-        let origin = self.monitors_mut().remove_down_origin(&target);
-        crate::erl_proc_sig_queue::finish_origin_monitor_down(self, &origin);
+        let me = self.process().pid().into();
+        let origin = self.monitors_mut().end_down_origin(&target, me);
         if priority {
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         }
@@ -306,11 +306,11 @@ impl crate::CP<'_> {
                     .set_down_tag(data.message, tag);
             });
         }
+        let me = self.process().pid().into();
         let origin = self
             .monitors_mut()
-            .remove(reference)
+            .end_origin_by_ref(reference, me)
             .expect("the origin remains active under MAIN");
-        crate::erl_proc_sig_queue::finish_origin_monitor_down(self, &origin);
         if origin.view().dist_target().is_some() {
             crate::dist::release_origin(origin);
         }

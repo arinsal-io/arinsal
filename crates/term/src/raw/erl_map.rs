@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/erl_map.c (hxnode_t bulk construction arrays), OTP-29.1.1.
 
 use super::{Cons, WrongShape, boxed_header, boxed_word, boxed_words_at};
+use crate::hamt_sort::max_buckets;
 use crate::stack::WStack;
 use crate::{
     ARITY, Header, HeapAlloc, HxNode, MAP, MAP_HEADER_TAG_FLATMAP_HEAD,
@@ -8,61 +9,15 @@ use crate::{
     hashmap_from_unsorted_array_with_random, hashmap_key_hash,
 };
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::{marker::PhantomData, mem::MaybeUninit};
 
 // Port of erts/emulator/beam/erl_map.c (hashmap_from_chunked_array), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn hxnode(nodes: &[HxNode], index: usize) -> &HxNode {
-    // SAFETY: the chunked builder follows skip counts between initialized runs. It reads
-    // the next run only during iterations for nodes before the final run.
+    // SAFETY: the chunked builder reads the records in turn, and the next one only for nodes
+    // before the last.
     unsafe { nodes.get_unchecked(index) }
-}
-
-// Port of erts/emulator/beam/erl_map.c (hxnodecmp), OTP-29.1.1.
-pub(crate) fn node_cmp_hash(a: *const HxNode, b: *const HxNode) -> i32 {
-    // SAFETY: qsort passes initialized records from its live HxNode array.
-    let a_hx = unsafe { (*a).hx };
-    // SAFETY: both qsort inputs are live for the comparison.
-    let b_hx = unsafe { (*b).hx };
-    if a_hx < b_hx {
-        1
-    } else if a_hx == b_hx {
-        0
-    } else {
-        -1
-    }
-}
-
-// Port of erts/emulator/beam/erl_map.c (hxnodecmpkey), OTP-29.1.1.
-pub(crate) fn node_cmp_key(a: *const HxNode, b: *const HxNode) -> i32 {
-    // SAFETY: qsort passes initialized leaf records from its live HxNode array.
-    let a_val = unsafe { (*a).val };
-    // SAFETY: both qsort inputs are live for the comparison.
-    let b_val = unsafe { (*b).val };
-    let comparison = crate::cmp_exact(crate::hamt::leaf_key(a_val), crate::hamt::leaf_key(b_val));
-    match comparison.cmp(&0) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
-}
-
-// Port of erts/emulator/beam/utils.c (erts_qsort_swap), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn swap_nodes(left: *mut HxNode, right: *mut HxNode) {
-    if left == right {
-        return;
-    }
-    let left = left.cast::<u64>();
-    let right = right.cast::<u64>();
-    for word in 0..size_of::<HxNode>() / size_of::<u64>() {
-        let left = left.wrapping_add(word);
-        let right = right.wrapping_add(word);
-        let value = super::load_at(right);
-        super::store_at(right, super::load_at(left));
-        super::store_at(left, value);
-    }
 }
 
 /// A boxed HAMT node. Heads carry the map size, bitmap nodes pack their occupied slots,
@@ -352,28 +307,34 @@ pub unsafe fn hashmap_from_array<H: HeapAlloc + ?Sized>(
     random: &mut impl FnMut() -> u32,
 ) -> Option<Term> {
     let mut hxns = HxNodeArray::new(leaves.len(), ErtsAlcType::TMP);
-    for (i, leaf) in leaves.iter().enumerate() {
+    for leaf in leaves {
         hxns.push(HxNode {
             hx: hashmap_key_hash(leaf[0]),
             val: Term::from_ptr(leaf.as_ptr().cast::<u64>().cast_mut(), 1),
-            skip: 1,
-            i,
         });
     }
     hashmap_from_unsorted_array_with_random(&mut hxns, reject_dupkeys, heap, random)
 }
 
 /// Owns the `hxnode_t` array until map construction or its continuation finishes.
+///
+/// The block has room for the records twice and for the counters of [`crate::hamt_sort`]: the
+/// records are filled into the first half and placed in order into the second. With half the
+/// words of an erts record both halves take the 32 bytes that erts allocates for each entry.
 pub struct HxNodeArray {
     block: AllocBlock,
+    /// Records in each half.
+    size: usize,
     len: usize,
+    /// The records are in the second half.
+    placed: bool,
 }
 
 impl HxNodeArray {
     const WORDS_PER_NODE: usize = {
         assert!(align_of::<HxNode>() == align_of::<u64>());
-        assert!(size_of::<HxNode>() == 4 * size_of::<u64>());
-        4
+        assert!(size_of::<HxNode>() == 2 * size_of::<u64>());
+        2
     };
 
     /// `erts_alloc(type, n * sizeof(hxnode_t))`. Yielding callers pass `MAP_TRAP`,
@@ -381,23 +342,25 @@ impl HxNodeArray {
     // Port of erts/emulator/beam/erl_map.c:511,739 (hxnode_t allocation), OTP-29.1.1.
     pub fn new(size: usize, allocation_type: ErtsAlcType) -> Self {
         let words = size
-            .checked_mul(Self::WORDS_PER_NODE)
+            .checked_mul(2 * Self::WORDS_PER_NODE)
+            .and_then(|words| words.checked_add(max_buckets(size)))
             .expect("hxnode array size fits");
-        let block = AllocBlock::new(allocation_type, words);
-        Self { block, len: 0 }
+        Self {
+            block: AllocBlock::new(allocation_type, words),
+            size,
+            len: 0,
+            placed: false,
+        }
     }
 
     /// Initialize the next record in the leaf loop.
     #[inline(always)]
     pub fn push(&mut self, node: HxNode) {
-        assert!(self.len < self.block.len() / Self::WORDS_PER_NODE);
-        let slot = self
-            .block
-            .as_mut_ptr()
-            .cast::<HxNode>()
-            .wrapping_add(self.len);
-        // SAFETY: the next record fits in the exclusively owned, word-aligned block.
-        unsafe { slot.write(node) };
+        debug_assert!(!self.placed);
+        assert!(self.len < self.size);
+        let slot = self.len;
+        self.words().as_chunks_mut().0[slot] =
+            [MaybeUninit::new(node.hx), MaybeUninit::new(node.val.bits())];
         self.len += 1;
     }
 
@@ -406,6 +369,111 @@ impl HxNodeArray {
         debug_assert!(size <= self.len);
         self.len = size;
     }
+
+    /// All words of the block.
+    #[inline(always)]
+    fn words(&mut self) -> &mut [MaybeUninit<u64>] {
+        let words = self.block.as_mut_ptr().cast::<MaybeUninit<u64>>();
+        // SAFETY: the block is exclusively owned and its words need no value as MaybeUninit.
+        unsafe { std::slice::from_raw_parts_mut(words, self.block.len()) }
+    }
+
+    /// The words of the two halves, by records, and the counters.
+    #[inline(always)]
+    fn parts(&mut self) -> (&mut [NodeWords], &mut [NodeWords], &mut [MaybeUninit<u64>]) {
+        let size = self.size;
+        let (nodes, counts) = self.words().split_at_mut(2 * Self::WORDS_PER_NODE * size);
+        let (first, second) = nodes.as_chunks_mut().0.split_at_mut(size);
+        (first, second, counts)
+    }
+
+    /// Set the first `buckets` counters to zero.
+    pub(crate) fn clear_counts(&mut self, buckets: usize) {
+        self.parts().2[..buckets].fill(MaybeUninit::new(0));
+    }
+
+    /// Count the records `range` by the bucket of their hash, and join their hashes in `seen` by
+    /// "and" and by "or".
+    pub(crate) fn count(
+        &mut self,
+        range: Range<usize>,
+        shift: u32,
+        buckets: usize,
+        seen: &mut (u64, u64),
+    ) {
+        let placed = self.placed;
+        let (first, second, counts) = self.parts();
+        let nodes = if placed { second } else { first };
+        let counts = live(&mut counts[..buckets]);
+        let (mut and, mut or) = *seen;
+        for [hx, _] in live(nodes[range].as_flattened_mut()).as_chunks().0 {
+            and &= hx;
+            or |= hx;
+            counts[bucket(*hx, shift, buckets)] += 1;
+        }
+        *seen = (and, or);
+    }
+
+    /// Turn each count into the place of the first record of its bucket. The buckets lie one
+    /// after the other from `start`; `each` gets the range of every one.
+    pub(crate) fn counts_to_starts(
+        &mut self,
+        buckets: usize,
+        start: usize,
+        mut each: impl FnMut(Range<usize>),
+    ) {
+        let mut start = start as u64;
+        for count in live(&mut self.parts().2[..buckets]) {
+            let end = start + *count;
+            *count = start;
+            each(index(start)..index(end));
+            start = end;
+        }
+    }
+
+    /// Copy the records `range` of the first half into their buckets in the second.
+    pub(crate) fn place(&mut self, range: Range<usize>, shift: u32, buckets: usize) {
+        let (first, second, counts) = self.parts();
+        let counts = live(&mut counts[..buckets]);
+        for node in live(first[range].as_flattened_mut()).as_chunks::<2>().0 {
+            let place = &mut counts[bucket(node[0], shift, buckets)];
+            second[index(*place)] = node.map(MaybeUninit::new);
+            *place += 1;
+        }
+    }
+
+    /// All records are in the second half now.
+    pub(crate) fn use_placed(&mut self) {
+        self.placed = true;
+    }
+
+    /// Copy the records `range` of the second half back into the first, to place them again.
+    pub(crate) fn copy_back(&mut self, range: Range<usize>) {
+        let (first, second, _) = self.parts();
+        first[range.clone()].copy_from_slice(&second[range]);
+    }
+}
+
+/// The hash and the leaf of a record, as words of the block.
+type NodeWords = [MaybeUninit<u64>; HxNodeArray::WORDS_PER_NODE];
+
+/// Words of the block that have been written: records below `len` in a half that was filled,
+/// counters after `clear_counts`.
+#[inline(always)]
+fn live(words: &mut [MaybeUninit<u64>]) -> &mut [u64] {
+    // SAFETY: only this module calls it, for the words named above.
+    unsafe { words.assume_init_mut() }
+}
+
+#[inline(always)]
+fn index(place: u64) -> usize {
+    usize::try_from(place).expect("a place in the array")
+}
+
+/// The bucket of a hash whose bits from `shift` up are looked at, the highest hash first.
+#[inline(always)]
+fn bucket(hx: u64, shift: u32, buckets: usize) -> usize {
+    index(!hx >> shift) & (buckets - 1)
 }
 
 impl Deref for HxNodeArray {
@@ -413,17 +481,20 @@ impl Deref for HxNodeArray {
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: `len` covers only initialized records in the live block.
-        unsafe { std::slice::from_raw_parts(self.block.as_ptr().cast::<HxNode>(), self.len) }
+        let start = if self.placed { self.size } else { 0 };
+        let nodes = self.block.as_ptr().cast::<HxNode>().wrapping_add(start);
+        // SAFETY: `len` covers only initialized records in the half that is in use.
+        unsafe { std::slice::from_raw_parts(nodes, self.len) }
     }
 }
 
 impl DerefMut for HxNodeArray {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
+        let start = if self.placed { self.size } else { 0 };
+        let nodes = self.block.as_mut_ptr().cast::<HxNode>();
+        let nodes = nodes.wrapping_add(start);
         // SAFETY: `len` covers initialized records and the borrow is exclusive.
-        unsafe {
-            std::slice::from_raw_parts_mut(self.block.as_mut_ptr().cast::<HxNode>(), self.len)
-        }
+        unsafe { std::slice::from_raw_parts_mut(nodes, self.len) }
     }
 }

@@ -2,6 +2,7 @@
 // Port of erts/emulator/beam/atom.c (`IndexTable erts_atom_table`, `static erts_rwmtx_t
 // atom_table_lock`, init_atom_table), OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::Once;
@@ -16,10 +17,15 @@ struct GlobalAtomTable(UnsafeCell<MaybeUninit<AtomTable>>);
 // init_atom_table before anything reads atoms), and `AtomTable` itself is `Sync`.
 unsafe impl Sync for GlobalAtomTable {}
 
-static ERTS_ATOM_TABLE: GlobalAtomTable = GlobalAtomTable(UnsafeCell::new(MaybeUninit::uninit()));
+erts_cache_aligned! {
+    static ERTS_ATOM_TABLE: GlobalAtomTable =
+        GlobalAtomTable(UnsafeCell::new(MaybeUninit::uninit()));
+}
 static INIT: Once = Once::new();
 
-static ATOM_TABLE_LOCK: InitOnceStatic<RwMtxData<()>> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static ATOM_TABLE_LOCK: InitOnceStatic<RwMtxData<()>> = InitOnceStatic::new();
+}
 
 /// `init_atom_table`: `erts_rwmtx_init_opt(&atom_table_lock, ...)`, then the table, once; later
 /// calls (more VM boots or tests in one OS process) are no-ops.

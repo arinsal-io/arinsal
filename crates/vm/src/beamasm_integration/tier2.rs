@@ -48,7 +48,7 @@ fn compile_request(module: Atom, instance: &ModuleInstance, function: u32) -> Co
         coverage_mode: hdr::code_header_coverage_mode(code_hdr),
         functions: installed_offsets(instance),
         functions_to_compile: vec![function],
-        unspeculated: Vec::new(),
+        lowered: Vec::new(),
     }
 }
 
@@ -407,7 +407,7 @@ fn compile_regions(
             &replayed,
             function as usize,
             &index,
-            !request.unspeculated.contains(&function),
+            request.speculation(function),
         ) {
             Ok(candidate) => candidates.push(candidate),
             Err(err) => tier2.record_skip(err.skip_reason()),
@@ -460,7 +460,7 @@ fn compile_regions(
                     memory: compiled.region,
                     resume_points: compiled.resume_points,
                     trap: compiled.trap,
-                    speculative: compiled.speculative,
+                    speculation: compiled.speculation,
                 });
             }
             Err(err) => {
@@ -707,7 +707,7 @@ fn tier2_stage_region(
             resume_points: pending.resume_points,
             trap: pending.trap,
             window: arinsal_tier2_rt::TrapWindow::default(),
-            speculative: pending.speculative,
+            speculation: pending.speculation,
         },
     );
     None
@@ -737,13 +737,11 @@ fn tier2_schedule_publication(publication: Tier2Publication) {
 
 /// After the barrier: commits the region staging, which publishes the regions' PC ranges, then
 /// links each staged region with `erts_asm_bp_link_region`, i.e. the flag byte at `ci + 7`
-/// (data) and one aligned 8-byte store of the prologue word, whose short jump now reaches a
-/// `jmp region` where erts' reaches `call i_breakpoint_trampoline`. A core that fetched the old
-/// word runs the baseline body; one that fetched the new one enters the region, whose bytes the
-/// barrier and whose range the commit published. Then releases the permissions and wakes
-/// whoever waits.
+/// (data) and the prologue word, whose short jump now reaches a `jmp region` where erts' reaches
+/// `call i_breakpoint_trampoline`. All regions of the batch are linked in one stop of the
+/// schedulers. Then releases the permission and wakes the compiler thread.
 // Port of erts/emulator/beam/beam_bif_load.c (commit_code_ix), erl_bif_trace.c
-// (smp_bp_finisher) and erl_nif.c (patch_call_nif_early: erts_asm_bp_set_flag per function),
+// (smp_bp_finisher) and erl_nif.c (patch_call_nif_early: one store per function),
 // OTP-29.1.1.
 fn tier2_install_finisher(_: *mut ()) {
     let tier2 = erts_tier2();
@@ -756,17 +754,26 @@ fn tier2_install_finisher(_: *mut ()) {
         .expect("staged tier2 publication");
     publication.ranges.commit();
     let instance = publication.instance;
-    instance.erts_unseal_module();
-    for &ci in &publication.code_infos {
-        let (region_entry, _) = tier2
-            .region_table
-            .get(&tier2_function(&instance, ci))
-            .expect("staged region");
-        crate::beam_jit_metadata::tier2_register_metadata(ci, region_entry);
-        instance.erts_asm_bp_link_region(ci, region_entry);
-    }
-    instance.erts_seal_module();
-    let installed = publication.code_infos.len();
+    let links: Vec<_> = publication
+        .code_infos
+        .iter()
+        .map(|&ci| {
+            let (region_entry, _) = tier2
+                .region_table
+                .get(&tier2_function(&instance, ci))
+                .expect("staged region");
+            crate::beam_jit_metadata::tier2_register_metadata(ci, region_entry);
+            (ci, region_entry)
+        })
+        .collect();
+    crate::code_ix::erts_change_running_code(|change| {
+        instance.erts_unseal_module();
+        for &(ci, region_entry) in &links {
+            instance.erts_asm_bp_link_region(change, ci, region_entry);
+        }
+        instance.erts_seal_module();
+    });
+    let installed = links.len();
     tier2
         .installed
         .fetch_add(installed as u64, Ordering::Relaxed);
@@ -1098,13 +1105,12 @@ pub(crate) fn erts_tier2_purge(instance: &ModuleInstance) {
 /// Unlinks any tier-2 region installed for the function whose `ErtsCodeInfo` is at `code_info`
 /// when the caller already holds `CODE_MOD_PERMISSION` and has unsealed `instance`: the table
 /// entry goes, `erts_asm_bp_unlink_region` stores the erts prologue word back and clears the
-/// flag byte, and the region memory is freed after thread progress. A process that fetched the
-/// linked prologue before the store enters the region, which stays allocated until its
-/// scheduler makes thread progress, i.e. after it left it. The caller sets its own flag after
-/// this, so the trampoline dispatches on that flag alone, as in erts.
+/// flag byte, and the region memory is freed after thread progress. The caller sets its own flag
+/// after this, so the trampoline dispatches on that flag alone, as in erts.
 // Port of erts/emulator/beam/jit/beam_asm.h (erts_asm_bp_unset_flag) as erl_nif.c
 // (load_nif_2nd_finisher) uses it, OTP-29.1.1.
 pub(crate) fn erts_tier2_unlink_unsealed(
+    change: &crate::code_ix::CodeChange,
     instance: &ModuleInstance,
     code_info: usize,
     cause: arinsal_tier2_rt::UnlinkCause,
@@ -1119,7 +1125,7 @@ pub(crate) fn erts_tier2_unlink_unsealed(
     else {
         return false;
     };
-    instance.erts_asm_bp_unlink_region(code_info, entry.prologue);
+    instance.erts_asm_bp_unlink_region(change, code_info, entry.prologue);
     tier2.unlinks[cause as usize].fetch_add(1, Ordering::Relaxed);
     let mut memory = entry.memory;
     if entry.resume_points.is_empty() {
@@ -1140,7 +1146,7 @@ pub(crate) fn erts_tier2_unlink_unsealed(
                 entry.code_hdr + point.baseline_offset as usize,
             )
             .expect("region placed in its module's window");
-            super::raw::store_region_word(&mut memory, point.region_offset as usize, word);
+            super::raw::store_region_word(change, &mut memory, point.region_offset as usize, word);
         }
         memory.flush_icache();
         retire_region_memory(arinsal_tier2_rt::Retired::Resumable {
@@ -1151,16 +1157,9 @@ pub(crate) fn erts_tier2_unlink_unsealed(
     true
 }
 
-/// The function a storm unlinked, handed to the code barrier: recompiled once without speculation,
-/// or left baseline.
-struct Tier2Storm {
-    request: Option<CompileRequest>,
-}
-
 /// Scheduler misc-aux job of an exit storm: seizes `CODE_MOD_PERMISSION`, unlinks each queued
 /// region that is still the one installed (the unlink path of a breakpoint: flag cleared, entry
-/// removed, memory and counters retired after thread progress), and hands the permission to a code
-/// barrier whose finisher releases it and queues the recompiles.
+/// removed, memory and counters retired after thread progress), and queues the recompiles.
 // Anchors: HotSpot `share/runtime/deoptimization.cpp` (uncommon_trap_inner: make_not_entrant,
 // then reprofile and recompile without the failing speculation, or none past the limit);
 // erts/emulator/beam/erl_nif.c (load_nif_2nd_finisher: seize the permission from aux work,
@@ -1170,12 +1169,34 @@ fn tier2_storm_aux(_: *mut std::ffi::c_void) {
         return;
     }
     let tier2 = erts_tier2();
+    let storms = tier2.region_table.take_storms();
+    let recompiles = if storms.is_empty() {
+        Vec::new()
+    } else {
+        crate::code_ix::erts_change_running_code(|change| tier2_unlink_storms(change, storms))
+    };
+    crate::code_ix::release_code_mod_permission();
+    for request in recompiles {
+        tier2.compile_queue.enqueue(request);
+    }
+    if tier2.region_table.storms_done() {
+        crate::code_ix::raw::schedule_code_mod_aux(1, tier2_storm_aux, tier2_aux_arg());
+    }
+}
+
+/// Unlinks the regions of `storms`, given as `(code_info, region_entry)`, and returns the compiles
+/// that replace them: a function is recompiled with less speculation, or left baseline.
+fn tier2_unlink_storms(
+    change: &crate::code_ix::CodeChange,
+    storms: Vec<(usize, usize)>,
+) -> Vec<CompileRequest> {
+    let tier2 = erts_tier2();
     let code_ix = erts_active_code_ix();
     // `prepare_on_load` can move an instance into the old slot before it needs mod permission.
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2), OTP-29.1.1.
-    let old_code = erts_rlock_old_code(code_ix);
-    let mut storms = Vec::new();
-    for (ci, region_entry) in tier2.region_table.take_storms() {
+    let _old_code = erts_rlock_old_code(code_ix);
+    let mut recompiles = Vec::new();
+    for (ci, region_entry) in storms {
         // Removing the region cancels the queued work before purge can free its code info.
         let mfa = crate::natives::raw::code_info(ci).mfa;
         let Some((module, instance)) = mfa.module.as_atom().and_then(|module| {
@@ -1188,65 +1209,38 @@ fn tier2_storm_aux(_: *mut std::ffi::c_void) {
             continue;
         };
         let function = tier2_function(instance, ci);
-        let Some(speculative) = tier2
+        let Some(speculation) = tier2
             .region_table
-            .installed_speculative(&function, region_entry)
+            .installed_speculation(&function, region_entry)
         else {
             continue;
         };
         instance.erts_unseal_module();
-        erts_tier2_unlink_unsealed(instance, ci, arinsal_tier2_rt::UnlinkCause::ExitStorm);
+        erts_tier2_unlink_unsealed(
+            change,
+            instance,
+            ci,
+            arinsal_tier2_rt::UnlinkCause::ExitStorm,
+        );
         instance.erts_seal_module();
         // Its samples must not request a speculating compile again.
         let index = function.index as u32;
         function.requested();
-        let request = if speculative {
+        if let Some(level) = speculation.after_storm() {
             let mut request = compile_request(module, instance, index);
-            request.unspeculated.push(index);
-            Some(request)
+            request.lowered.push((index, level));
+            recompiles.push(request);
         } else {
             tier2.record_skip(SkipReason::ExitStorm);
-            None
-        };
-        storms.push(Tier2Storm { request });
-    }
-    drop(old_code);
-    if storms.is_empty() {
-        crate::code_ix::release_code_mod_permission();
-        if tier2.region_table.storms_done() {
-            crate::code_ix::raw::schedule_code_mod_aux(1, tier2_storm_aux, tier2_aux_arg());
         }
-        return;
     }
-    tier2
-        .storm
-        .pending
-        .lock()
-        .expect("tier2 storms")
-        .extend(storms);
-    crate::code_ix::erts_schedule_code_barrier(
-        &tier2.storm.barrier,
-        tier2_storm_finisher,
-        std::ptr::null_mut(),
-    );
-}
-
-/// After the barrier no scheduler runs a stale copy of the unlinked prologues: releases the
-/// permission and queues the recompiles.
-fn tier2_storm_finisher(_: *mut ()) {
-    let tier2 = erts_tier2();
-    let storms = std::mem::take(&mut *tier2.storm.pending.lock().expect("tier2 storms"));
-    crate::code_ix::release_code_mod_permission();
-    for request in storms.into_iter().filter_map(|s| s.request) {
-        tier2.compile_queue.enqueue(request);
-    }
-    if tier2.region_table.storms_done() {
-        crate::code_ix::raw::schedule_code_mod_aux(1, tier2_storm_aux, tier2_aux_arg());
-    }
+    recompiles
 }
 
 /// `erts_debug:get_internal_state({tier2_image, Module})`: replays the current instance of
-/// `module` and compares the replayed functions and code end with the installed ones.
+/// `module` and compares the replayed functions and code end with the installed ones. In a module
+/// that may load NIFs it also checks that no Erlang body begins inside the bytes `load_nif` writes
+/// (docs/runtime/code-changes.md).
 /// `Ok((functions, instructions, replay nanoseconds))`; `Err(None)` when the module has no
 /// current instance, `Err(Some(text))` on a difference.
 pub(crate) fn erts_tier2_check_image(module: Atom) -> Result<(usize, usize, u64), Option<String>> {
@@ -1259,15 +1253,17 @@ pub(crate) fn erts_tier2_check_image(module: Atom) -> Result<(usize, usize, u64)
     let code_hdr = instance.code_hdr();
     let offsets = installed_offsets(instance);
     let start = std::time::Instant::now();
-    let image = arinsal_tier2::image::ReplayedModule::new(
+    let coverage = CoverageMode::from_word(hdr::code_header_coverage_mode(code_hdr));
+    let replayed = arinsal_tier2::image::ReplayedModule::new(
         jit(),
         &source.replay,
         *hdr::code_header_chunks(code_hdr).md5,
         line_breakpoints(code_hdr),
-        CoverageMode::from_word(hdr::code_header_coverage_mode(code_hdr)),
+        coverage,
         None,
-    )
-    .image;
+    );
+    let may_load_nif = replayed.stp.may_load_nif();
+    let image = replayed.image;
     let nanos = start.elapsed().as_nanos() as u64;
     let replayed = image
         .functions
@@ -1280,6 +1276,14 @@ pub(crate) fn erts_tier2_check_image(module: Atom) -> Result<(usize, usize, u64)
             replayed.collect::<Vec<_>>(),
             offsets
         )));
+    }
+    // The replay reproduces the installed code, so its layout is the installed one.
+    let function_coverage = matches!(
+        coverage,
+        CoverageMode::Function | CoverageMode::FunctionCounters
+    );
+    if may_load_nif && let Some(fault) = image.body_under_call_nif(function_coverage) {
+        return Err(Some(fault));
     }
     Ok((image.functions.len(), image.ops.len(), nanos))
 }

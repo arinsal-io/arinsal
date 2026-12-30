@@ -176,7 +176,9 @@ impl BeamModuleAssembler {
         if f1.never_one_of(type_id::CONS) || f2.never_one_of(type_id::CONS) {
             return self.code.tbnz(TMP1, 0, unequal);
         }
-        if f1.never_one_of(type_id::ALWAYS_BOXED) || f2.never_one_of(type_id::ALWAYS_BOXED) {
+        // Beyond erts: it asks for ALWAYS_BOXED here, and takes two equal integers beyond the small
+        // ones for unequal when a type is a list or an integer.
+        if f1.never_one_of(type_id::MAYBE_BOXED) || f2.never_one_of(type_id::MAYBE_BOXED) {
             return self.code.tbnz(TMP1, 1, unequal);
         }
         // TMP1 is now TAG_PRIMARY_IMMED1 if either word or both are immediates, or if one is a

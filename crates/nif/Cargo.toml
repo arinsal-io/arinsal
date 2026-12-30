@@ -13,6 +13,7 @@ workspace = true
 arinsal_drv.workspace = true
 arinsal_erts_process = { path = "../erts_process" }
 arinsal_term.workspace = true
+arinsal_thr_progress.workspace = true
 arinsal_arith.workspace = true
 arinsal_external = { path = "../external" }
 arinsal_maps.workspace = true

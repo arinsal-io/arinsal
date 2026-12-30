@@ -435,7 +435,7 @@ impl TypeFact {
             && opt_u16_eq(a.fun_arity, b.fun_arity)
     }
 
-    /// Greatest lower bound (adding knowledge: type tests, Type chunk hints).
+    /// Greatest lower bound (adding knowledge: type tests).
     pub const fn meet(self, other: Self) -> Self {
         let mut bits = self.bits & other.bits;
         if bits == 0 {

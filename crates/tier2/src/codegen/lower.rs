@@ -13,10 +13,10 @@ use super::homes::{
     is_opaque_op, opaque_after_point, reg_to_home,
 };
 use super::lower_bs;
-use super::{CodegenError, CodegenStats};
+use super::{BaselineSmall, CodegenError, CodegenStats};
 use crate::facts::{
-    BlockFacts, FactStats, IdSet, TestOutcome, eval_op_result, eval_test, narrow_test,
-    switch_case_fact, try_fold_switch,
+    BlockFacts, FactStats, IdSet, TestOutcome, eval_op_result, eval_test, narrow_switch_default,
+    narrow_test, switch_case_fact, try_fold_switch,
 };
 use crate::image::ImageOp;
 use crate::install_rule::{PathEnd, PathRecords, PathVerdict};
@@ -29,16 +29,17 @@ use arinsal_beamasm::tier2_core::Label;
 use arinsal_beamasm::tier2_core::{
     TIER2_MUL_ADD_CLOBBER, Tier2ArithBadarith, Tier2Clobber, Tier2EmitStats, Tier2Fact, Tier2Home,
     Tier2IntOp, Tier2IntUnaryOp, Tier2Loc, Tier2Operand, Tier2Test, tier2_int_arith_clobber,
-    tier2_min_max_clobber, tier2_test_clobber,
+    tier2_known_small, tier2_min_max_clobber, tier2_shift_limit, tier2_test_clobber,
 };
 use arinsal_beamasm::tier2_exit::{
     Tier2CursorCommit, Tier2ElidedFrames, Tier2EntryTargets, Tier2ExitState, Tier2FrameCounts,
 };
 use arinsal_opt_ir::{
-    ArithOp, BlockId, Const, FunctionIr, IntRange, IrOp, PureBifOp, ReexecId, SwitchDefault,
-    SwitchKind, Terminator, TestOp, TypeFact, UnaryArithOp, ValueId, type_bits,
+    ArithOp, BlockId, Const, ExitReason, FunctionIr, IntRange, IrOp, MAX_TUPLE_ARITY, PureBifOp,
+    ReexecId, SwitchDefault, SwitchKind, Terminator, TestOp, TypeFact, UnaryArithOp, ValueId,
+    type_bits,
 };
-use arinsal_tier2_rt::{PcMapEntry, TrapCounters};
+use arinsal_tier2_rt::{PcMapEntry, Speculation, TrapCounters};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
@@ -308,6 +309,25 @@ fn small_range(tf: TypeFact) -> Option<IntRange> {
     tf.int_range.meet(IntRange::SMALL)
 }
 
+/// Result interval of a small-integer `op` whose operands lie in `l` and `r`, as the region runs
+/// it: a `bsl` leaves for a count it does not shift by ([`shift_count_range`]) before it shifts.
+fn region_range(op: ArithOp, lhs: TypeFact, l: IntRange, r: IntRange) -> IntRange {
+    match op {
+        ArithOp::Bsl => l.bsl(shift_count_range(lhs, r)),
+        _ => arith_range(op, l, r),
+    }
+}
+
+/// The counts in `r` by which the region shifts `lhs` to the left; `r` where it always leaves.
+fn shift_count_range(lhs: TypeFact, r: IntRange) -> IntRange {
+    let limit = tier2_known_small(to_tier2_fact(lhs)).map_or(63, tier2_shift_limit);
+    let counts = IntRange {
+        min: Some(0),
+        max: Some(limit),
+    };
+    r.meet(counts).unwrap_or(r)
+}
+
 /// Result interval of a small-integer `op` whose operands lie in `l` and `r`.
 fn arith_range(op: ArithOp, l: IntRange, r: IntRange) -> IntRange {
     match op {
@@ -448,12 +468,31 @@ pub(crate) fn term_edge_facts(
                 out.push((else_bb.index(), else_f));
             }
         },
-        Terminator::Switch { cases, default, .. } => {
-            for &(_, t) in cases.iter() {
-                out.push((t.index(), cur.clone()));
+        // An arm has the value of its case and the default none of the cases' values. Arms that
+        // reach one block are one edge of the map: it gets the join.
+        Terminator::Switch {
+            src,
+            kind,
+            cases,
+            default,
+        } => {
+            let mut push = |to: BlockId, arm: BlockFacts| match out
+                .iter_mut()
+                .find(|(t, _): &&mut (usize, BlockFacts)| *t == to.index())
+            {
+                Some((_, joined)) => *joined = joined.join(&arm, base_ty),
+                None => out.push((to.index(), arm)),
+            };
+            for &(c, t) in cases.iter() {
+                let case = switch_case_fact(*kind, c);
+                let mut arm = cur.clone();
+                if !cur.get(*src, base_ty).meet(case).is_none() {
+                    arm.narrow(*src, case, base_ty);
+                }
+                push(t, arm);
             }
             if let SwitchDefault::Block(t) = *default {
-                out.push((t.index(), cur.clone()));
+                push(t, narrow_switch_default(*src, *kind, cases, cur, base_ty));
             }
         }
         _ => {}
@@ -464,7 +503,8 @@ pub(crate) fn term_edge_facts(
 /// The facts on each covered edge out of block `b` as emission records them: its entry facts
 /// (`entry`, else the join over the recorded `edges` into it from the `done` blocks), narrowed by its static facts,
 /// through [`facts_after`] for each covered instruction and [`term_edge_facts`]. `None` when
-/// no path through `b` reaches a covered terminator (an exit ends it).
+/// no path through `b` reaches a covered terminator (an exit ends it). `visit` sees each
+/// instruction with the facts before it.
 pub(crate) fn block_out_facts(
     ir: &FunctionIr,
     plan: &HomePlan,
@@ -472,6 +512,7 @@ pub(crate) fn block_out_facts(
     edges: &HashMap<(usize, usize), (BlockFacts, IdSet)>,
     done: &[bool],
     entry: Option<&BlockFacts>,
+    visit: &mut impl FnMut(&arinsal_opt_ir::IrInst, &BlockFacts),
 ) -> Option<SmallVec<[(usize, BlockFacts); 2]>> {
     let base_ty = |id: ValueId| ir.values[id.index()].ty;
     let blk = &ir.blocks[b];
@@ -482,14 +523,15 @@ pub(crate) fn block_out_facts(
     for &(v, tf) in &blk.facts {
         cur.narrow(v, tf, base_ty);
     }
-    if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
-        return None;
-    }
     let mut spec = IdSet::default();
-    for inst in &blk.insts {
+    for inst in &blk.insts[..plan.block_stop[b].unwrap_or(blk.insts.len())] {
+        visit(inst, &cur);
         if !facts_after(inst, &mut cur, &mut spec, base_ty) {
             return None;
         }
+    }
+    if plan.block_stop[b].is_some() || !is_covered_terminator(blk) {
+        return None;
     }
     Some(term_edge_facts(blk, &cur, base_ty))
 }
@@ -526,8 +568,7 @@ pub type LoweredRegion = (
     TrapCounters,
 );
 
-/// Lowers `ir` into `ba` (without finalizing/relocating). `op_hints` are the operand types of
-/// the arithmetic instructions by baseline offset; `image_ops` are the function's replayed
+/// Lowers `ir` into `ba` (without finalizing/relocating). `image_ops` are the function's replayed
 /// instructions, which opaque instructions are emitted from ([`super::homes::is_opaque_op`]).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -538,9 +579,9 @@ pub fn emit_ir_into_assembler(
     code_hdr: usize,
     installed_labels: &HashMap<u32, usize>,
     build_stats: FactStats,
-    op_hints: &HashMap<u32, [TypeFact; 2]>,
+    baseline_small: &HashMap<u32, BaselineSmall>,
     image_ops: &[ImageOp],
-    speculate: bool,
+    speculation: Speculation,
 ) -> Result<LoweredRegion, CodegenError> {
     // The binary-matching ops keep their contexts' positions in cursors. A loop over a binary
     // starts its match on the entry edges, so its cursor is a loop value.
@@ -572,7 +613,7 @@ pub fn emit_ir_into_assembler(
     let direct_raises = elided.is_none();
     let nb = ir.blocks.len();
     let mut ra = RegAlloc::new(ir, &plan);
-    let lp = LoopPlan::build(ir, &plan, speculate);
+    let lp = LoopPlan::build(ir, &plan, speculation);
     // The self loop's back edges re-run its head when that leaves the loop body on the taken side
     // of the branch.
     let rotated_head = lp.as_ref().and_then(|lp| {
@@ -629,12 +670,14 @@ pub fn emit_ir_into_assembler(
         regalloc: RegAllocStats::default(),
         direct_raises_emitted: 0,
         loop_typed_phis: lp.as_ref().map_or(0, |lp| lp.typed.len()),
+        loop_speculation: lp.as_ref().map_or(Speculation::Off, |lp| lp.speculation),
         loop_rotated: rotated_head.is_some(),
         paths: PathVerdict::default(),
         bs_ops_emitted: 0,
         bs_cursor_commits: 0,
         bs_position_removed: 0,
         bs_position_added: 0,
+        range_checks_added: 0,
         bs_positions_dropped,
         bifs_emitted: 0,
         bif_args_stored: 0,
@@ -715,7 +758,6 @@ pub fn emit_ir_into_assembler(
             blk,
             limit,
             &cur_facts,
-            op_hints,
             &mut pred_spec,
             base_ty,
         );
@@ -739,7 +781,6 @@ pub fn emit_ir_into_assembler(
             exits.begin((b, i));
             ba.tier2_check_pending_stubs();
             record_pc_entry(&mut pc_entries, ba.tier2_offset(), inst.baseline_pc);
-            narrow_by_op_hints(inst, &mut cur_facts, op_hints, base_ty);
             // Every operation declares the value registers it writes (`ra.clobber`, through
             // `use_*`); the ones that declare none write only `TMP1`.
             ra.begin_inst(Tier2Clobber::NONE);
@@ -880,6 +921,17 @@ pub fn emit_ir_into_assembler(
                 } => {
                     let dst = inst.dst.expect("element/2 defines a value");
                     let facts = arg_facts(args, &cur_facts, base_ty);
+                    if let [Some(pos), ..] = baseline_small_at(baseline_small, inst) {
+                        let (own, tuple) = (to_tier2_fact(facts[0]), to_tier2_fact(facts[1]));
+                        let inside = |min: Option<i64>, max: Option<i64>| {
+                            tuple.exact_tuple_arity.is_some_and(|n| {
+                                min.is_some_and(|m| m >= 1)
+                                    && max.is_some_and(|m| m <= i64::from(n))
+                            })
+                        };
+                        stats.range_checks_added += usize::from(!own.always_small())
+                            + usize::from(inside(pos.min, pos.max) && !inside(own.min, own.max));
+                    }
                     let ops = use_operands(ba, &mut ra, args, i, TIER2_ELEMENT_CLOBBER);
                     let fail = bif_fail_label(
                         ba,
@@ -975,22 +1027,36 @@ pub fn emit_ir_into_assembler(
                     let exit = exits.label(ba, &ra, *reexec);
                     ba.emit_tier2_check_yield(*cost, exit);
                 }
-                IrOp::Guard { test, args, reexec } => {
+                IrOp::Guard {
+                    test,
+                    args,
+                    reexec,
+                    reason,
+                } => {
+                    // The baseline has no test of a claim. One for a small integer takes the place
+                    // of the tag test in the region's own comparison behind it.
+                    let claimed = *reason != ExitReason::FunctionClause;
                     count_type_test(*test, args, &cur_facts, &static_facts, base_ty, &mut stats);
                     match eval_test(*test, args, &cur_facts, base_ty) {
                         TestOutcome::AlwaysTrue => {
-                            stats.guards_omitted += 1;
+                            stats.guards_omitted += usize::from(!claimed);
                         }
                         TestOutcome::AlwaysFalse => {
-                            stats.guards_omitted += 1;
+                            stats.guards_omitted += usize::from(!claimed);
                             let exit = exits.label(ba, &ra, *reexec);
                             ba.tier2_jump(exit);
-                            // A guard fails only to `function_clause`.
-                            end = PathEnd::Raise;
+                            // A guard of the baseline fails only to `function_clause`.
+                            end = if claimed {
+                                PathEnd::Exit
+                            } else {
+                                PathEnd::Raise
+                            };
                             block_terminated = true;
                             break;
                         }
                         TestOutcome::Unknown => {
+                            stats.range_checks_added +=
+                                usize::from(*reason == ExitReason::ClaimedSign);
                             let ops = use_test_operands(
                                 ba,
                                 &mut ra,
@@ -1054,15 +1120,28 @@ pub fn emit_ir_into_assembler(
                         block_terminated = true;
                         break;
                     };
-                    let res = arith_range(*op, lr, rr);
+                    let res = region_range(*op, lf, lr, rr);
                     // `rem` shares erts' quotient overflow exit (see `emit_tier2_int_arith`).
                     let no_overflow = match op {
                         ArithOp::Rem => lr.int_div(rr).is_small(),
                         _ => res.is_small(),
                     };
-                    for v in [*lhs, *rhs] {
-                        count_speculated(v, &spec_small, &mut stats);
-                    }
+                    let baseline = baseline_small_at(baseline_small, inst);
+                    let baseline_result = match (op, baseline) {
+                        // `is_bsl_small` holds for no negative operand.
+                        (ArithOp::Bsl, [Some(l), Some(_), _]) if l.min.is_none_or(|m| m < 0) => {
+                            false
+                        }
+                        (_, [Some(l), Some(r), _]) => arith_range(*op, l, r).is_small(),
+                        _ => false,
+                    };
+                    count_operand_checks(
+                        &[(*lhs, lf), (*rhs, rf)],
+                        baseline,
+                        &spec_small,
+                        &mut stats,
+                    );
+                    stats.range_checks_added += usize::from(baseline_result && !no_overflow);
                     let iop = to_tier2_int_op(*op);
                     let clobber = tier2_int_arith_clobber(iop, ra.operand(*lhs), ra.operand(*rhs));
                     let ops = use_operands(ba, &mut ra, &[*lhs, *rhs], i, clobber);
@@ -1134,9 +1213,22 @@ pub fn emit_ir_into_assembler(
                     // addition), so both partial ranges must fit.
                     let prod = lr.bounds_mul(rr);
                     let res = prod.bounds_add(ar);
-                    for v in [*lhs, *rhs, *addend] {
-                        count_speculated(v, &spec_small, &mut stats);
-                    }
+                    let baseline = baseline_small_at(baseline_small, inst);
+                    let baseline_result = match baseline {
+                        [Some(l), Some(r), Some(a)] => {
+                            let prod = l.bounds_mul(r);
+                            prod.is_small() && prod.bounds_add(a).is_small()
+                        }
+                        _ => false,
+                    };
+                    let no_overflow = prod.is_small() && res.is_small();
+                    count_operand_checks(
+                        &[(*lhs, fs[0]), (*rhs, fs[1]), (*addend, fs[2])],
+                        baseline,
+                        &spec_small,
+                        &mut stats,
+                    );
+                    stats.range_checks_added += usize::from(baseline_result && !no_overflow);
                     let ops = use_operands(
                         ba,
                         &mut ra,
@@ -1152,7 +1244,7 @@ pub fn emit_ir_into_assembler(
                         (ops[0], to_tier2_fact(fs[0])),
                         (ops[1], to_tier2_fact(fs[1])),
                         (ops[2], to_tier2_fact(fs[2])),
-                        prod.is_small() && res.is_small(),
+                        no_overflow,
                         exit,
                         &mut emit_stats,
                     );
@@ -1202,7 +1294,12 @@ pub fn emit_ir_into_assembler(
                         UnaryArithOp::Neg => sr.bounds_neg(),
                         UnaryArithOp::Bnot => sr.bnot(),
                     };
-                    count_speculated(*src, &spec_small, &mut stats);
+                    let baseline = baseline_small_at(baseline_small, inst);
+                    // Only a negation can overflow.
+                    let baseline_result = baseline[0]
+                        .is_some_and(|s| *op == UnaryArithOp::Neg && s.bounds_neg().is_small());
+                    count_operand_checks(&[(*src, sf)], baseline, &spec_small, &mut stats);
+                    stats.range_checks_added += usize::from(baseline_result && !res.is_small());
                     let src_op = use_one(ba, &mut ra, *src, i, Tier2Clobber::SCRATCH);
                     let exit = exits.trap(ba, &ra, r);
                     let non_small_badarith = if *raises && direct_raises && inst.baseline_pc != 0 {
@@ -1407,7 +1504,6 @@ pub fn emit_ir_into_assembler(
                             &mut exits,
                             &block_labels,
                             &mut trampolines,
-                            op_hints,
                             &mut pred_spec,
                             &mut stats,
                             &mut emit_stats,
@@ -1611,9 +1707,13 @@ pub fn emit_ir_into_assembler(
                     let exp: ArgExport = ArgVal::export(*export).r#as();
                     ba.emit_tier2_tail_call_ext(exp, &ops, elided);
                 }
-                Terminator::ExitToBaseline { reexec, .. } => {
-                    // Every `ExitToBaseline` reason raises.
-                    end = PathEnd::Raise;
+                Terminator::ExitToBaseline { reexec, reason } => {
+                    // Every other reason raises, or is a wrong claim: no hot path.
+                    end = if *reason == ExitReason::ClaimedSign {
+                        PathEnd::Exit
+                    } else {
+                        PathEnd::Raise
+                    };
                     let exit = exits.label(ba, &ra, *reexec);
                     ba.tier2_jump(exit);
                 }
@@ -1781,9 +1881,13 @@ fn added_in_block(stats: &CodegenStats, before: usize) -> u32 {
 }
 
 /// The instructions the region adds over the baseline so far: match-position accesses, an
-/// argument vector a BIF call fills, and moves to and from an opaque op's baseline slots.
+/// argument vector a BIF call fills, moves to and from an opaque op's baseline slots, and checks
+/// that the baseline leaves out because of a range in the `Type` chunk (one for each).
 fn added_work(stats: &CodegenStats) -> usize {
-    stats.bs_position_added + stats.bif_args_stored + stats.opaque_state_moves
+    stats.bs_position_added
+        + stats.bif_args_stored
+        + stats.opaque_state_moves
+        + stats.range_checks_added
 }
 
 /// Instructions needed by the copies in `moves`, before any cycle-breaking moves. A store
@@ -1850,16 +1954,12 @@ fn mark_calls(
     blk: &arinsal_opt_ir::Block,
     limit: usize,
     facts: &BlockFacts,
-    op_hints: &HashMap<u32, [TypeFact; 2]>,
     pred_spec: &mut IdSet,
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
 ) {
     let mut pred_facts = facts.clone();
     *pred_spec = IdSet::default();
     for p in 0..=limit {
-        if p < limit {
-            narrow_by_op_hints(&blk.insts[p], &mut pred_facts, op_hints, base_ty);
-        }
         if predicted_call(plan, blk, p, limit, &pred_facts, base_ty) {
             ra.mark_call(p);
         }
@@ -1895,7 +1995,8 @@ fn emit_entry_types(
         let exit = exits.trap(ba, ra, lp.entry_reexec);
         ba.emit_tier2_test(test, &ops, exit, &ra.held_values(), emit_stats);
         facts = narrow_test(tp.test, &args, &facts, base_ty).0;
-        emitted += 1;
+        // A range is a tag test and a comparison.
+        emitted += 1 + u32::from(tp.is_ranged());
     }
     emitted
 }
@@ -1913,7 +2014,6 @@ fn emit_rotated_head(
     exits: &mut ExitStubs,
     block_labels: &[Label],
     trampolines: &mut Vec<EdgeTrampoline>,
-    op_hints: &HashMap<u32, [TypeFact; 2]>,
     pred_spec: &mut IdSet,
     stats: &mut CodegenStats,
     emit_stats: &mut Tier2EmitStats,
@@ -1930,7 +2030,7 @@ fn emit_rotated_head(
         facts.narrow(v, tf, base_ty);
     }
     let limit = blk.insts.len();
-    mark_calls(plan, ra, blk, limit, &facts, op_hints, pred_spec, base_ty);
+    mark_calls(plan, ra, blk, limit, &facts, pred_spec, base_ty);
     let mut pending = plan.entry_pending[h];
     for (i, inst) in blk.insts.iter().enumerate() {
         // The head's own exits: the positions they write back are the head's.
@@ -2316,44 +2416,6 @@ fn count_type_test(
     }
 }
 
-/// Narrows the operands of an arithmetic `inst` by the compiler's types at its baseline
-/// instruction (`arith_operand_type_hints`: the Type chunk entries BeamAsm's `instr_arith.cpp`
-/// reads as `exact_type`). They hold where the instruction stands in the baseline, after every
-/// operation before it succeeded: an operation that exits instead of raising may have been moved
-/// ahead of one (`self_loop::sink_loop_carried`) and gets none. Applied before both the call
-/// prediction and the emission, so the two see the same facts.
-pub(crate) fn narrow_by_op_hints(
-    inst: &arinsal_opt_ir::IrInst,
-    facts: &mut BlockFacts,
-    op_hints: &HashMap<u32, [TypeFact; 2]>,
-    base_ty: impl Fn(ValueId) -> TypeFact + Copy,
-) {
-    let Some(&[h0, h1]) = op_hints.get(&inst.baseline_pc) else {
-        return;
-    };
-    match &inst.op {
-        IrOp::Arith {
-            lhs,
-            rhs,
-            reexec,
-            raises,
-            ..
-        } if *raises || reexec.is_none() => {
-            facts.narrow(*lhs, h0, base_ty);
-            facts.narrow(*rhs, h1, base_ty);
-        }
-        IrOp::UnaryArith {
-            src,
-            reexec,
-            raises,
-            ..
-        } if *raises || reexec.is_none() => {
-            facts.narrow(*src, h0, base_ty);
-        }
-        _ => {}
-    }
-}
-
 /// The facts the rest of the block has after `inst` ran natively and passed (typed
 /// speculation): a passed test narrows its operands; a small-integer operation leaves each
 /// operand small within its own range and its result small within the result range. Returns
@@ -2381,7 +2443,12 @@ pub(crate) fn facts_after(
             ) else {
                 return false;
             };
-            let res = arith_range(*op, lr, rr);
+            let lf = facts.get(*lhs, base_ty);
+            let res = region_range(*op, lf, lr, rr);
+            let rr = match op {
+                ArithOp::Bsl => shift_count_range(lf, rr),
+                _ => rr,
+            };
             speculate_small(*lhs, lr, facts, spec_small, base_ty);
             speculate_small(*rhs, rr, facts, spec_small, base_ty);
             speculate_result(inst, res, facts, spec_small, base_ty);
@@ -2411,6 +2478,31 @@ pub(crate) fn facts_after(
             };
             speculate_small(*src, sr, facts, spec_small, base_ty);
             speculate_result(inst, res, facts, spec_small, base_ty);
+            true
+        }
+        // Past an `element/2` without a fail label the position is one of the tuple's: any other
+        // leaves the region. One with a fail label goes on with the operands it failed on.
+        IrOp::PureBif {
+            op: PureBifOp::Element,
+            args,
+            reexec: Some(_),
+        } => {
+            let tuple = facts.get(args[1], base_ty).tuple;
+            let positions = IntRange {
+                min: Some(1),
+                max: Some(if tuple.exact {
+                    i64::from(tuple.arity)
+                } else {
+                    MAX_TUPLE_ARITY
+                }),
+            };
+            // A position that is never one of them always leaves: nothing runs past it.
+            let position = small_range(facts.get(args[0], base_ty));
+            let Some(position) = position.and_then(|p| p.meet(positions)) else {
+                return true;
+            };
+            speculate_small(args[0], position, facts, spec_small, base_ty);
+            facts.narrow(args[1], TypeFact::TUPLE, base_ty);
             true
         }
         // `min`/`max` returns one of its operands: its result has their facts as the region
@@ -2454,10 +2546,37 @@ fn speculate_small(
     facts.narrow(v, TypeFact::integer_range(range), base_ty);
 }
 
-/// Counts an operand whose tag test is gone only because a dominating region check proved it small
-/// (the static facts alone would have kept the test).
-fn count_speculated(v: ValueId, spec_small: &IdSet, stats: &mut CodegenStats) {
-    if spec_small.contains(v) {
-        stats.tag_tests_removed_by_speculation += 1;
+/// The operands of `inst` that the baseline takes for small ([`baseline_small_operands`]).
+///
+/// [`baseline_small_operands`]: super::baseline_small_operands
+fn baseline_small_at(
+    baseline_small: &HashMap<u32, BaselineSmall>,
+    inst: &arinsal_opt_ir::IrInst,
+) -> BaselineSmall {
+    baseline_small
+        .get(&inst.baseline_pc)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Compares the tag tests of an operation's `operands`, each with its fact, with the baseline's.
+/// Removed is one that the baseline has and that is gone here because a dominating region check
+/// proved the operand small; added is one that a range of the `Type` chunk saves the baseline and
+/// that the region cannot do without.
+fn count_operand_checks(
+    operands: &[(ValueId, TypeFact)],
+    baseline: BaselineSmall,
+    spec_small: &IdSet,
+    stats: &mut CodegenStats,
+) {
+    for (&(v, fact), baseline) in operands.iter().zip(baseline) {
+        match baseline {
+            None if spec_small.contains(v) => stats.tag_tests_removed_by_speculation += 1,
+            Some(_) if !to_tier2_fact(fact).always_small() => stats.range_checks_added += 1,
+            _ => {}
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

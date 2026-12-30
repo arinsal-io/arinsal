@@ -49,16 +49,11 @@ fn bs_int_heap_need_of(size: BsSize) -> u32 {
 }
 
 impl SsaCtx<'_> {
-    fn lower_bs_size(
-        &mut self,
-        state: &mut RegState,
-        sz: DecodedBsSize,
-        cur_b: BlockId,
-    ) -> Result<BsSize, BuildError> {
+    fn lower_bs_size(&mut self, state: &RegState, sz: DecodedBsSize) -> Result<BsSize, BuildError> {
         Ok(match sz {
             DecodedBsSize::ConstBits(bits) => BsSize::ConstBits(bits),
             DecodedBsSize::Dynamic { size, unit } => BsSize::Dynamic {
-                size: self.b.read_src(state, size, cur_b)?,
+                size: self.b.read_src(state, size)?,
                 unit,
             },
         })
@@ -148,7 +143,7 @@ impl SsaCtx<'_> {
                 fail,
                 dst,
             } => {
-                let sv = self.b.read_typed_reg(state, src.0, src.1, *cur_b)?;
+                let sv = state.defined_reg(*src)?;
                 let src_unit = {
                     let values = &self.b.func.values;
                     let sf = state.facts.get(sv, |id| values[id.index()].ty);
@@ -160,7 +155,7 @@ impl SsaCtx<'_> {
                 };
                 let v = self
                     .b
-                    .fresh_val(ValueKind::MatchCtx, 0, TypeFact::bitstring(src_unit));
+                    .fresh_val(ValueKind::MatchCtx, TypeFact::bitstring(src_unit));
                 state.facts.set_bs_ctx(v, BsCtxInfo::start(src_unit));
                 // `bs_start_match3 {f,0}` never fails (`instr_bs.cpp`: compiler proves bitstring/ctx).
                 let can_fail = *fail != 0;
@@ -186,7 +181,7 @@ impl SsaCtx<'_> {
                 bits,
                 unit,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 if state.facts.bs_ctx(cv).can_satisfy(*bits, *unit) {
                     self.b.stats.guards_eliminated += 1;
                     self.fold_ok_branch(state, cur_b, terminated, step, *fail)?;
@@ -210,7 +205,7 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::BsEnsureExactly { fail, ctx, bits } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 if state.facts.bs_ctx(cv).can_satisfy_exact(*bits) {
                     self.b.stats.guards_eliminated += 1;
                     self.fold_ok_branch(state, cur_b, terminated, step, *fail)?;
@@ -241,15 +236,15 @@ impl SsaCtx<'_> {
                 dst,
                 in_bs_match,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
-                let ir_size = self.lower_bs_size(state, *size, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
+                let ir_size = self.lower_bs_size(state, *size)?;
                 let heap_need = bs_int_heap_need_of(ir_size);
                 let dominated = match ir_size {
                     BsSize::ConstBits(bits) => state.facts.bs_ctx(cv).can_satisfy(bits, 1),
                     BsSize::Dynamic { .. } => false,
                 };
                 let checked = !*in_bs_match && !dominated;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::INTEGER);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::INTEGER);
                 if !checked {
                     self.b.emit_typed(
                         *cur_b,
@@ -303,8 +298,8 @@ impl SsaCtx<'_> {
                 dst,
                 in_bs_match,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
-                let ir_size = self.lower_bs_size(state, *size, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
+                let ir_size = self.lower_bs_size(state, *size)?;
                 let heap_need = bs_bin_heap_need(ir_size);
                 let dominated = match ir_size {
                     BsSize::ConstBits(bits) => state.facts.bs_ctx(cv).can_satisfy(bits, 1),
@@ -313,7 +308,7 @@ impl SsaCtx<'_> {
                 let checked = !*in_bs_match && !dominated;
                 let v = self
                     .b
-                    .fresh_val(ValueKind::Tagged, 0, TypeFact::bitstring(*unit));
+                    .fresh_val(ValueKind::Tagged, TypeFact::bitstring(*unit));
                 if !checked {
                     self.b.emit_typed(
                         *cur_b,
@@ -368,10 +363,10 @@ impl SsaCtx<'_> {
                 unit,
                 dst,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 let v = self
                     .b
-                    .fresh_val(ValueKind::Tagged, 0, TypeFact::bitstring(*unit));
+                    .fresh_val(ValueKind::Tagged, TypeFact::bitstring(*unit));
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -391,11 +386,11 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::BsGetTail { ctx, live, dst } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 let unit = state.facts.bs_ctx(cv).remaining_unit;
                 let v = self
                     .b
-                    .fresh_val(ValueKind::Tagged, 0, TypeFact::bitstring(unit));
+                    .fresh_val(ValueKind::Tagged, TypeFact::bitstring(unit));
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -419,9 +414,9 @@ impl SsaCtx<'_> {
                 flags,
                 dst,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
-                let ir_size = self.lower_bs_size(state, *size, *cur_b)?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::FLOAT);
+                let cv = state.defined_reg(*ctx)?;
+                let ir_size = self.lower_bs_size(state, *size)?;
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::FLOAT);
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -447,8 +442,8 @@ impl SsaCtx<'_> {
                 size,
                 in_bs_match,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
-                let ir_size = self.lower_bs_size(state, *size, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
+                let ir_size = self.lower_bs_size(state, *size)?;
                 let dominated = match ir_size {
                     BsSize::ConstBits(bits) => state.facts.bs_ctx(cv).can_satisfy(bits, 1),
                     BsSize::Dynamic { .. } => false,
@@ -497,7 +492,7 @@ impl SsaCtx<'_> {
                 bits,
                 value,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -521,7 +516,7 @@ impl SsaCtx<'_> {
                 bits,
                 str_offset,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -540,8 +535,8 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::BsGetPosition { ctx, dst } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::SMALL_ANY);
+                let cv = state.defined_reg(*ctx)?;
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::SMALL_ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -556,8 +551,8 @@ impl SsaCtx<'_> {
                 state.set_reg(*dst, v);
             }
             DecodedOp::BsSetPosition { ctx, pos } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
-                let pv = self.b.read_typed_reg(state, pos.0, pos.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
+                let pv = state.defined_reg(*pos)?;
                 self.b.emit_typed(
                     *cur_b,
                     None,
@@ -572,10 +567,10 @@ impl SsaCtx<'_> {
                 );
             }
             DecodedOp::BsGetUtf8 { fail, ctx, dst } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 let v = self
                     .b
-                    .fresh_val(ValueKind::Tagged, 0, TypeFact::small(0, 0x10_FFFF));
+                    .fresh_val(ValueKind::Tagged, TypeFact::small(0, 0x10_FFFF));
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -592,7 +587,7 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::BsSkipUtf8 { fail, ctx } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -614,10 +609,10 @@ impl SsaCtx<'_> {
                 flags,
                 dst,
             } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 let v = self
                     .b
-                    .fresh_val(ValueKind::Tagged, 0, TypeFact::small(0, 0x10_FFFF));
+                    .fresh_val(ValueKind::Tagged, TypeFact::small(0, 0x10_FFFF));
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -635,7 +630,7 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::BsSkipUtf16 { fail, ctx, flags } => {
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let cv = state.defined_reg(*ctx)?;
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -653,8 +648,8 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::BsValidateUnicodeRetract { fail, val, ctx } => {
-                let vv = self.b.read_src(state, *val, *cur_b)?;
-                let cv = self.b.read_typed_reg(state, ctx.0, ctx.1, *cur_b)?;
+                let vv = self.b.read_src(state, *val)?;
+                let cv = state.defined_reg(*ctx)?;
                 self.emit_fallible_bs(
                     state,
                     cur_b,
@@ -696,18 +691,12 @@ impl SsaCtx<'_> {
                             kind_atom: seg.kind_atom,
                             unit: seg.unit,
                             flags: seg.flags,
-                            src: seg
-                                .src
-                                .map(|s| self.b.read_src(state, s, *cur_b))
-                                .transpose()?,
-                            size: seg
-                                .size
-                                .map(|sz| self.b.read_src(state, sz, *cur_b))
-                                .transpose()?,
+                            src: seg.src.map(|s| self.b.read_src(state, s)).transpose()?,
+                            size: seg.size.map(|sz| self.b.read_src(state, sz)).transpose()?,
                         })
                     })
                     .collect::<Result<_, BuildError>>()?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::BITSTRING);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::BITSTRING);
                 if let Some(fl) = local_fail_target(*fail, self.hdr.func_label) {
                     let op = IrOp::BsCreateBin {
                         alloc: *alloc,
@@ -790,8 +779,8 @@ impl SsaCtx<'_> {
                     self.cfg.live[step.idx],
                 )?;
                 state.reexec = r_at;
-                let sz = self.b.read_typed_reg(state, 0, 0, *cur_b)?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::BINARY);
+                let sz = state.defined_reg(0)?;
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::BINARY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),

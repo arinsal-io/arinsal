@@ -72,7 +72,7 @@ pub fn decoded_size(
     reds: &mut i64,
     validation: &mut Option<B2tValidation>,
 ) -> Result<Option<usize>, TermError> {
-    let words = decoded_size_int(bytes, sc, reds, false)?;
+    let words = decoded_size_int::<false>(bytes, sc, reds)?;
     if words.is_some() {
         *validation = Some(B2tValidation::new(bytes));
     }
@@ -94,16 +94,24 @@ pub fn erts_decode_ext_size(bytes: &[u8]) -> Option<(usize, ValidatedBytes<'_>)>
 
 /// Count the words needed to decode the first stored ETS field.
 // Port of erts/emulator/beam/external.c (erts_decode_ext_size_ets), OTP-29.1.1.
+#[inline(never)]
 pub fn erts_decode_ext_size_ets(bytes: &[u8]) -> Result<usize, TermError> {
-    let mut reds = i64::MAX;
-    decoded_size_int(bytes, &mut B2tSizeState::default(), &mut reds, true)?.ok_or(TermError::BadArg)
+    decoded_size_int::<true>(bytes, &mut B2tSizeState::default(), &mut 0)?.ok_or(TermError::BadArg)
 }
 
-fn decoded_size_int(
+/// `INTERNAL_TAGS` is `int internal_tags` of erts, chosen by the caller at compile time: the pass
+/// asks it for tags of external terms too, and the external format has the loop to itself. The one
+/// call with it, for a field of a table row, has no `ctx` in erts: it counts no reductions and
+/// leaves `sc` and `reds` alone. `erts_encode_ext_ets` writes no `LOCAL_EXT` either, so the loop
+/// keeps no state for its hash. The profile of a packaged build puts the loop of the external format
+/// into `binary_to_term/1`, where a call costs a small term more than the walk over its tags; the
+/// other callers, and a build without a profile, call it.
+// Port of erts/emulator/beam/external.c (decoded_size), OTP-29.1.1.
+#[inline]
+fn decoded_size_int<const INTERNAL_TAGS: bool>(
     bytes: &[u8],
     sc: &mut B2tSizeState,
     reds: &mut i64,
-    internal_tags: bool,
 ) -> Result<Option<usize>, TermError> {
     const SMALL_MAP_LIMIT: usize = 32;
     const ERL_ONHEAP_BIN_LIMIT: usize = 64;
@@ -118,7 +126,7 @@ fn decoded_size_int(
         mut lext_hash,
         mut lext_term_end,
         mut terms,
-    } = sc.walk.take().unwrap_or(B2tSizeWalk {
+    } = if INTERNAL_TAGS { None } else { sc.walk.take() }.unwrap_or(B2tSizeWalk {
         lext_state: None,
         ep: 0,
         atom_extra_skip: 0,
@@ -194,30 +202,35 @@ fn decoded_size_int(
         }};
     }
     let mut remaining_reds = *reds;
-    'walk: loop {
+    // The way out of the walk says whether it is at its end. erts asks `terms != 0` after it, which
+    // is not enough: the hash of a `LOCAL_EXT` that ends the input is checked at `terms == 0`, and
+    // when this check runs out of counts, erts takes the term with its hash unchecked.
+    let done = 'walk: loop {
         // `continue_check_lext`: reached at the end of LOCAL_EXT or when its hash resumes.
-        if terms == lext_term_end {
+        if !INTERNAL_TAGS && terms == lext_term_end {
             let (expected, start) = lext_hash.ok_or_else(error)?;
             let ep = ep!();
             if ep <= start {
                 return Err(error());
             }
             let walk = lext_state.get_or_insert_with(|| crate::BlockHashWalk::local(ep - start));
-            let (done, hashed) = walk.step(&bytes[start..ep], remaining_reds.max(0) as usize);
-            if !done {
-                remaining_reds = 0;
-            } else {
-                remaining_reds -= hashed as i64;
-                if walk.hash() != Some(expected) {
-                    return Err(error());
-                }
-                lext_state = None;
-                lext_hash = None;
-                lext_term_end = u32::MAX;
+            let (hashed_all, hashed) = walk.step(&bytes[start..ep], remaining_reds.max(0) as usize);
+            if !hashed_all {
+                break false;
             }
+            remaining_reds -= hashed as i64;
+            if walk.hash() != Some(expected) {
+                return Err(error());
+            }
+            lext_state = None;
+            lext_hash = None;
+            lext_term_end = u32::MAX;
             remaining_reds -= 1;
-            if remaining_reds <= 0 || terms == 0 {
-                break;
+            if terms == 0 {
+                break true;
+            }
+            if remaining_reds <= 0 {
+                break false;
             }
         }
         loop {
@@ -292,7 +305,9 @@ fn decoded_size_int(
                         (1usize, 5usize)
                     } else {
                         let n = rd16!() as usize;
-                        if n > 5 {
+                        // `dec_term` reads the first id word of any reference. erts counts `n`
+                        // of them here, so with `n` = 0 it reads four bytes that nothing checked.
+                        if n == 0 || n > 5 {
                             return Err(error());
                         }
                         (n, if tag == 114 { 1 + n * 4 } else { 4 + n * 4 })
@@ -303,7 +318,7 @@ fn decoded_size_int(
                 }
                 106 => {
                     if atom_extra_skip != 0 {
-                        if !internal_tags && lext_hash.is_none() {
+                        if !INTERNAL_TAGS && lext_hash.is_none() {
                             return Err(error());
                         }
                         skip!(atom_extra_skip);
@@ -373,18 +388,28 @@ fn decoded_size_int(
                     skip!(n + 5);
                     words!(binary_words(n));
                 }
-                crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF if internal_tags => {
+                crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF if INTERNAL_TAGS => {
                     if tag == crate::BITSTRING_INTERNAL_REF {
                         skip!(crate::SUB_BITS_BYTES);
                     }
                     skip!(crate::BIN_REF_BYTES);
                     words!((crate::SUB_BITS_BYTES + crate::BIN_REF_BYTES) / size_of::<u64>());
                 }
-                crate::MAGIC_REF_INTERNAL_REF if internal_tags => {
+                crate::MAGIC_REF_INTERNAL_REF if INTERNAL_TAGS => {
                     skip!(crate::MAGIC_REF_BYTES);
                     words!(crate::MAGIC_REF_BYTES / size_of::<u64>());
                 }
-                113 => addterms!(3usize),
+                crate::EMPTY_MAP_INTERNAL_REF if INTERNAL_TAGS => {
+                    skip!(4);
+                    words!(3);
+                }
+                113 => {
+                    addterms!(3usize);
+                    if INTERNAL_TAGS {
+                        // ERL_FUN_SIZE.
+                        words!(2);
+                    }
+                }
                 112 => {
                     // The Size field is ignored by dec_term; it has historical OTP bugs.
                     let (hdr, r) = rest
@@ -398,7 +423,7 @@ fn decoded_size_int(
                     addterms!(4 + free);
                     words!(2 + free);
                 }
-                121 => {
+                crate::ext_format::LOCAL_EXT if !INTERNAL_TAGS => {
                     let hash = rd32!();
                     if lext_hash.is_some() {
                         return Err(error());
@@ -425,16 +450,22 @@ fn decoded_size_int(
                 _ => return Err(error()),
             }
             terms -= 1;
-            if terms == lext_term_end {
-                continue 'walk;
+            if !INTERNAL_TAGS {
+                if terms == lext_term_end {
+                    continue 'walk;
+                }
+                remaining_reds -= 1;
             }
-            remaining_reds -= 1;
-            if remaining_reds <= 0 || terms == 0 {
-                break 'walk;
+            if terms == 0 {
+                break 'walk true;
+            }
+            // `ctx && --reds <= 0`
+            if !INTERNAL_TAGS && remaining_reds <= 0 {
+                break 'walk false;
             }
         }
-    }
-    if terms != 0 {
+    };
+    if !done {
         sc.walk = Some(B2tSizeWalk {
             lext_state,
             ep: ep!(),
@@ -447,6 +478,64 @@ fn decoded_size_int(
         *reds = 0;
         return Ok(None);
     }
-    *reds = remaining_reds;
+    if !INTERNAL_TAGS {
+        *reds = remaining_reds;
+    }
     Ok(Some(heap_size))
+}
+
+#[cfg(test)]
+mod local_hash_tests {
+    use super::{B2tSizeState, decoded_size};
+    use crate::local_term_hash;
+
+    /// The size pass over `bytes` with `reds` in each of its slices: whether it accepts them.
+    fn accepted(bytes: &[u8], reds: i64) -> bool {
+        let mut sc = B2tSizeState::default();
+        let mut validation = None;
+        loop {
+            let mut left = reds;
+            match decoded_size(bytes, &mut sc, &mut left, &mut validation) {
+                Ok(Some(_)) => return true,
+                Ok(None) => assert!(validation.is_none()),
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// `LOCAL_EXT` around a binary of `len` bytes, with `behind` after it in a tuple.
+    fn local_binary(len: usize, behind: bool) -> Vec<u8> {
+        let mut term = vec![109];
+        term.extend_from_slice(&(len as u32).to_be_bytes());
+        term.extend((0..len).map(|ix| ix as u8));
+        let mut bytes = if behind { vec![104, 2, 121] } else { vec![121] };
+        bytes.extend_from_slice(&local_term_hash(&term).to_be_bytes());
+        bytes.extend_from_slice(&term);
+        if behind {
+            bytes.extend_from_slice(&[97, 1]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_changed_byte_is_refused_wherever_the_slices_end() {
+        for behind in [false, true] {
+            for len in [1, 6, 7, 8, 40, 100] {
+                let bytes = local_binary(len, behind);
+                let hash = if behind { 3 } else { 1 };
+                let last = bytes.len() - 1 - if behind { 2 } else { 0 };
+                for reds in 1..=bytes.len() as i64 + 5 {
+                    assert!(accepted(&bytes, reds), "{len} bytes by {reds}");
+                    for at in [hash, hash + 3, last - len / 2, last] {
+                        let mut changed = bytes.clone();
+                        changed[at] ^= 1;
+                        assert!(
+                            !accepted(&changed, reds),
+                            "{len} bytes by {reds}, byte {at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

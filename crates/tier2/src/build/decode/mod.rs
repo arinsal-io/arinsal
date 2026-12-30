@@ -12,6 +12,7 @@ pub(crate) use bs::{
     BUILD_SUB_BITSTRING_HEAP_NEED, ERL_SUB_BITS_SIZE, bs_int_heap_need, extracted_bitstring_size,
 };
 mod calls_bifs;
+pub(crate) use calls_bifs::range_checked_args;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -29,7 +30,8 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Src {
-    /// Register operand plus optional BEAM `Type` chunk index (`0` = untyped).
+    /// Register operand and its index in the BEAM `Type` chunk (`0` = untyped), which only says
+    /// what the baseline relies on: it may be wrong ([`crate::facts`]).
     Reg(Reg, u32),
     Const(Const),
 }
@@ -224,14 +226,14 @@ pub(crate) enum DecodedOp {
     },
     CallFun {
         arity: u16,
-        fun_reg: Option<(Reg, u32)>,
+        fun_reg: Option<Reg>,
         tag: Option<Const>,
         /// Caller Y slot the installed map threading site reads.
         linear_slot: Option<Reg>,
     },
     TailCallFun {
         arity: u16,
-        fun_reg: Option<(Reg, u32)>,
+        fun_reg: Option<Reg>,
         tag: Option<Const>,
         dealloc: Option<u16>,
     },
@@ -252,25 +254,25 @@ pub(crate) enum DecodedOp {
     Yield,
     // Binary matching & opaque binary construction
     BsStartMatch {
-        src: (Reg, u32),
+        src: Reg,
         live: u16,
         fail: u32,
         dst: Reg,
     },
     BsEnsureAtLeast {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         bits: u64,
         unit: u16,
     },
     BsEnsureExactly {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         bits: u64,
     },
     BsGetInteger {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         live: u16,
         size: DecodedBsSize,
         flags: u8,
@@ -279,7 +281,7 @@ pub(crate) enum DecodedOp {
     },
     BsGetBinary {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         live: u16,
         size: DecodedBsSize,
         unit: u16,
@@ -288,19 +290,19 @@ pub(crate) enum DecodedOp {
     },
     BsGetBinaryAll {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         live: u16,
         unit: u16,
         dst: Reg,
     },
     BsGetTail {
-        ctx: (Reg, u32),
+        ctx: Reg,
         live: u16,
         dst: Reg,
     },
     BsGetFloat {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         live: u16,
         size: DecodedBsSize,
         flags: u8,
@@ -308,54 +310,54 @@ pub(crate) enum DecodedOp {
     },
     BsSkip {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         size: DecodedBsSize,
         in_bs_match: bool,
     },
     BsMatchEq {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         bits: u64,
         value: u64,
     },
     BsMatchString {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         bits: u64,
         str_offset: u64,
     },
     BsGetPosition {
-        ctx: (Reg, u32),
+        ctx: Reg,
         dst: Reg,
     },
     BsSetPosition {
-        ctx: (Reg, u32),
-        pos: (Reg, u32),
+        ctx: Reg,
+        pos: Reg,
     },
     BsGetUtf8 {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         dst: Reg,
     },
     BsSkipUtf8 {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
     },
     BsGetUtf16 {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         flags: u8,
         dst: Reg,
     },
     BsSkipUtf16 {
         fail: u32,
-        ctx: (Reg, u32),
+        ctx: Reg,
         flags: u8,
     },
     BsValidateUnicodeRetract {
         fail: u32,
         val: Src,
-        ctx: (Reg, u32),
+        ctx: Reg,
     },
     BsCreateBin {
         fail: u32,
@@ -376,15 +378,6 @@ pub(super) fn op_name(specific: u16) -> &'static str {
     arinsal_beamops::specific_op(specific)
         .map(|(n, _)| n)
         .unwrap_or("<unknown>")
-}
-
-pub(super) fn decode_typed_reg(
-    arg: ArgVal,
-    op: &ImageOp,
-    idx: usize,
-) -> Result<(Reg, u32), BuildError> {
-    let reg = decode_reg(arg, op, idx)?;
-    Ok((reg, arg.type_index()))
 }
 
 pub(super) fn decode_reg(arg: ArgVal, op: &ImageOp, idx: usize) -> Result<Reg, BuildError> {
@@ -563,4 +556,10 @@ pub(super) fn decode_body(
         i += 1;
     }
     Ok(out)
+}
+
+/// `bif_table[id].f`, the operand the x86 `i_bif1`/`i_bif2` carry for the same BIF
+/// (`stp->bif_imports[i]->f`, erts/emulator/beam/jit/asm_load.c `beam_load_emit_op` case 'b').
+pub(super) fn bif_fn(id: u16) -> u64 {
+    arinsal_beamops::bif_table[usize::from(id)].f as usize as u64
 }

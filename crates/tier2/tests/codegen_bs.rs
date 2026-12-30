@@ -12,6 +12,7 @@ use arinsal_term::{Term, global_atoms};
 use arinsal_test_child::CommandExt as _;
 use arinsal_tier2::build::ModuleIndex;
 use arinsal_tier2::codegen::{CodegenStats, emit_ir_into_assembler};
+use arinsal_tier2_rt::Speculation;
 use native::{Insn, Placeholders, code_offset, count_instructions, disassemble, placed_code};
 use similar_asserts::assert_eq;
 use std::collections::HashMap;
@@ -116,7 +117,7 @@ fn lower_named_both_ways(
             build_stats,
             &HashMap::new(),
             replayed.image.function_ops(fi),
-            true,
+            Speculation::Ranges,
         )
         .map(|(stats, ..)| stats)
         .unwrap_or_else(|e| panic!("lower {name}/{arity}: {e}"));

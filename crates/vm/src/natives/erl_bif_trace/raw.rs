@@ -2,13 +2,16 @@
 
 use super::{FinishBp, TraceInfoState};
 use crate::code_ix::ErtsCodeBarrier;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 
 // Port of erts/emulator/beam/erl_bif_trace.c (finish_bp, smp_bp_finisher), OTP-29.1.1.
-pub(super) static FINISH_BP: FinishBpState = FinishBpState {
-    pending: UnsafeCell::new(None),
-    barrier: ErtsCodeBarrier::new(),
-};
+erts_cache_aligned! {
+    pub(super) static FINISH_BP: FinishBpState = FinishBpState {
+        pending: UnsafeCell::new(None),
+        barrier: ErtsCodeBarrier::new(),
+    };
+}
 
 pub(super) struct FinishBpState {
     pending: UnsafeCell<Option<FinishBp>>,
@@ -28,10 +31,12 @@ impl FinishBpState {
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c (trace_info_state, trace_info_finisher), OTP-29.1.1.
-pub(super) static TRACE_INFO_STATE: TraceInfoBarrier = TraceInfoBarrier {
-    pending: UnsafeCell::new(None),
-    barrier: ErtsCodeBarrier::new(),
-};
+erts_cache_aligned! {
+    pub(super) static TRACE_INFO_STATE: TraceInfoBarrier = TraceInfoBarrier {
+        pending: UnsafeCell::new(None),
+        barrier: ErtsCodeBarrier::new(),
+    };
+}
 
 pub(super) struct TraceInfoBarrier {
     pending: UnsafeCell<Option<TraceInfoState>>,

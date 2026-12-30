@@ -155,7 +155,12 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     erts_print!(&mut to, "=erl_crash_dump:0.5\n{}", raw::ctime_now());
 
     // "We suspend all scheduler threads so that we can dump some data about the currently
-    // running processes and scheduler data."
+    // running processes and scheduler data. We have to be very very careful when doing this as
+    // the schedulers could be anywhere. It may happen that scheduler thread is suspended while
+    // holding malloc lock. Therefore code running in this thread must not use it, or it will
+    // deadlock. ctime and fdopen calls both use malloc internally and must be executed prior
+    // to." The global allocator of Rust is malloc, so until the resume below nothing may use a
+    // `Vec`, a `String` or `format!`, nor take a lock a scheduler takes.
     let self_tid = raw::erts_thr_self();
     crate::sys_signals::sys_init_suspend_handler();
     for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
@@ -184,16 +189,19 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
         Some(no) => {
             erts_println!(&mut to, "Calling Thread: scheduler:{no}");
         }
-        None => match raw::erts_thr_getname() {
-            Some(name) => {
-                erts_printf_buf(&mut to, b"Calling Thread: ");
-                erts_printf_buf(&mut to, &name);
-                erts_printf_buf(&mut to, b"\n");
+        None => {
+            let mut namebuf = [0; libc::PATH_MAX as usize];
+            match raw::erts_thr_getname(&mut namebuf) {
+                Some(name) => {
+                    erts_printf_buf(&mut to, b"Calling Thread: ");
+                    erts_printf_buf(&mut to, name.to_bytes());
+                    erts_printf_buf(&mut to, b"\n");
+                }
+                None => {
+                    erts_println!(&mut to, "Calling Thread: {:#x}", raw::erts_thr_self());
+                }
             }
-            None => {
-                erts_println!(&mut to, "Calling Thread: {:#x}", raw::erts_thr_self());
-            }
-        },
+        }
     }
 
     // ERTS_HAVE_TRY_CATCH (every unix but Darwin): "erts_print_scheduler_info is not
@@ -297,10 +305,7 @@ fn dump_atoms(to: &mut LayeredWriter) {
     for ix in (0..atoms.len()).rev() {
         // `if (erts_index_lookup(&erts_atom_table, i))` holds for every published index.
         let atom = arinsal_term::Atom(ix as u32);
-        erts_printf_buf(
-            to,
-            &crate::erl_printf::printf_t(arinsal_term::Term::atom(atom), -1),
-        );
+        crate::erl_printf::erts_print_term(to, arinsal_term::Term::atom(atom), -1);
         erts_printf_buf(to, b"\n");
     }
 }

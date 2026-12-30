@@ -1,0 +1,15 @@
+AArch64 event_reset-load_fence_only
+(* expect: Sometimes
+The reset with a load barrier in place of the full one. *)
+{
+0:X10=e; 0:X11=u;
+1:X10=e; 1:X11=u;
+int e=0; int u=1;
+}
+ P0                 | P1                  ;
+ STLR WZR,[X11]     | MOV W1,#2           ;
+ MOV W1,#1          | STR W1,[X10]        ;
+ SWPAL W1,W2,[X10]  | DMB ISHLD           ;
+                    | LDR W3,[X11]        ;
+exists
+(0:X2=0 /\ [e]=2 /\ 1:X3=1)

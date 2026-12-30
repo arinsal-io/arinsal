@@ -18,6 +18,8 @@
 %% run by hand: tools/map_token_fuzz/run.sh FROM COUNT [BATCH] (its header says how).
 -module(map_token_fuzz).
 -export([reference/3, check/1, show/1, one/2]).
+%% What tools/fuzz uses.
+-export([source/1, outcomes/2]).
 %% The support functions of the generated programs.
 -export([h/1, o/1, id/1, g/1, mk/2, li/1, ets/1, msg/1, hib/0, tr/1, reload/1, snd/2, swap/2, efold/3, small/1, value/2, fish/2, stale/0]).
 
@@ -99,6 +101,15 @@ one(Seed, Config) ->
 show(Seed) -> io:put_chars(source(Seed)), halt(0).
 
 name(Seed) -> "mtf_" ++ integer_to_list(Seed).
+
+%% The runs of a program (`source/1`, or a smaller one made from it) as `fuzz_worker` gives them.
+outcomes(Mod, Bin) ->
+    %% There a run that only erl ends in time is a difference, and load must not make one.
+    put(patient, true),
+    whereis(loader) =:= undefined andalso atoms(),
+    "mtf_" ++ Seed = atom_to_list(Mod),
+    [{Config, case R of {ok, Out, _} -> [{0, [txt(X) || X <- Out]}]; {limit, Why} -> {no_end, Why} end}
+     || {Config, R} <- runs(list_to_integer(Seed), Bin)].
 
 compile_src(Src) ->
     {ok, Toks, _} = erl_scan:string(Src),
@@ -189,7 +200,7 @@ run_one(Seed, {Heap, Full, Garbage, Traced}) ->
     receive
         {'DOWN', Ref, _, _, {result, R, W}} -> {ok, R, W};
         {'DOWN', Ref, _, _, Other} -> {limit, element(1, {Other})}
-    after ?TIMEOUT ->
+    after case get(patient) of true -> 60000; _ -> ?TIMEOUT end ->
             exit(Pid, kill),
             receive {'DOWN', Ref, _, _, _} -> {limit, timeout} end
     end.

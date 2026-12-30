@@ -8,6 +8,7 @@ use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MAX_FLAGS, H_MAX_SIZE
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::exc::EXC_BADARG;
 use arinsal_term::{ErtsCodePtr, Term, atoms, erts_is_atom_utf8_bytes};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::trap::{
@@ -20,10 +21,12 @@ use super::{erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_yield_ret};
 // Port of erts/emulator/beam/bif.c:77, OTP-29.1.1.
 static MSACC: AtomicI32 = AtomicI32::new(0);
 
-/// `static erts_atomic32_t sched_wall_time` in bif.c: the previous value
-/// `erts_internal:scheduler_wall_time/1` returns.
-// Port of erts/emulator/beam/bif.c:78, OTP-29.1.1.
-static SCHED_WALL_TIME: AtomicI32 = AtomicI32::new(0);
+erts_cache_aligned! {
+    /// `static erts_atomic32_t sched_wall_time` in bif.c: the previous value
+    /// `erts_internal:scheduler_wall_time/1` returns.
+    // Port of erts/emulator/beam/bif.c:78, OTP-29.1.1.
+    static SCHED_WALL_TIME: AtomicI32 = AtomicI32::new(0);
+}
 
 /// `erlang:system_flag/2`; the scheduler-data items reach `esdp` through
 /// `erts_proc_sched_data(c_p)`.

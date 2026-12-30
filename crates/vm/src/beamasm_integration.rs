@@ -130,7 +130,7 @@ impl crate::module::ModuleInstance {
     pub(crate) fn clear_on_load(&self) {
         let at = self.code_hdr()
             + std::mem::offset_of!(arinsal_beamasm::common::beam_code::BeamCodeHeader, on_load);
-        raw::erts_write_code(self, at, &0usize.to_ne_bytes());
+        raw::erts_write_code_data(self, at, 0usize.to_ne_bytes());
     }
 }
 

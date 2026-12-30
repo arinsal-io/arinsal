@@ -14,6 +14,7 @@ use arinsal_alloc::typed::{
     erts_realloc_fnf,
 };
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::pin::Pin;
@@ -270,7 +271,9 @@ static NEXT_TSD_KEY: AtomicI32 = AtomicI32::new(0);
 static MAX_USED_TSD_KEY: AtomicI32 = AtomicI32::new(-1);
 static USED_TSD_KEYS_LEN: AtomicI32 = AtomicI32::new(0);
 static USED_TSD_KEYS: AtomicPtr<AtomicPtr<c_char>> = AtomicPtr::new(ptr::null_mut());
-static TSD_MTX: ErtsMtx = ErtsMtx::new();
+erts_cache_aligned! {
+    static TSD_MTX: ErtsMtx = ErtsMtx::new();
+}
 
 fn tid_key() -> libc::pthread_key_t {
     *TID_KEY.get()
@@ -338,7 +341,7 @@ pub(super) fn tsd_key_create(name: *mut c_char, key: *mut ErlDrvTSDKey) -> c_int
         }
     };
 
-    let guard = Pin::static_ref(&TSD_MTX).lock();
+    let guard = Pin::static_ref(&*TSD_MTX).lock();
     let mut next = NEXT_TSD_KEY.load(Relaxed);
     *key = next;
     let res = if next < 0 {
@@ -387,7 +390,7 @@ pub(super) fn tsd_key_create(name: *mut c_char, key: *mut ErlDrvTSDKey) -> c_int
 
 // Port of erl_drv_thread.c (erl_drv_tsd_key_destroy).
 pub(super) fn tsd_key_destroy(key: ErlDrvTSDKey) -> Result<(), ()> {
-    let _guard = Pin::static_ref(&TSD_MTX).lock();
+    let _guard = Pin::static_ref(&*TSD_MTX).lock();
     if !tsd_key_used(key) {
         return Err(());
     }

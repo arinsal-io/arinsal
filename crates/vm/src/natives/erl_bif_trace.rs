@@ -25,6 +25,7 @@ use arinsal_term::raw::Cons;
 use arinsal_term::{
     Atom, ErtsCodeMfa, ErtsCodePtr, HeapAlloc, MagicBin, Term, TermBuilder, TermKind, atoms,
 };
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "erl_bif_trace/raw.rs"]
@@ -34,10 +35,12 @@ use raw::{FINISH_BP, TRACE_INFO_STATE};
 mod system_monitor;
 
 static TRACE_INFO_FINISH_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
-/// `ErtsTraceSession erts_trace_session_0`, also the head of the session list.
-// Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_0), OTP-29.1.1.
-static ERTS_TRACE_SESSION_0: crate::trace::ErtsTraceSession =
-    crate::trace::ErtsTraceSession::legacy();
+erts_cache_aligned! {
+    /// `ErtsTraceSession erts_trace_session_0`, also the head of the session list.
+    // Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_0), OTP-29.1.1.
+    static ERTS_TRACE_SESSION_0: crate::trace::ErtsTraceSession =
+        crate::trace::ErtsTraceSession::legacy();
+}
 pub(crate) static ERTS_NEW_PROCS_TRACE_CNT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ERTS_NEW_PORTS_TRACE_CNT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ERTS_TRACE_CLEANER_LISTS: crate::trace::raw::TraceCleanerLists =

@@ -18,13 +18,16 @@ use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_yield_return, erts_
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP};
 use arinsal_term::{ErtsCodePtr, Term, atoms};
+use arinsal_thr_progress::erts_cache_aligned;
 
 // Port of erts/emulator/beam/beam_bif_load.c (erts_code_purger, erts_literal_area_collector,
 // purger_lop_data, later_literal_area_switch), OTP-29.1.1.
 pub(crate) static ERTS_CODE_PURGER: crate::erl_process::ProcStatic =
     crate::erl_process::ProcStatic::new();
 
-static PURGER_LOP_DATA: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+erts_cache_aligned! {
+    static PURGER_LOP_DATA: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+}
 
 /// `purge_state.pending_purge_lambda`: `erts_code_purger:pending_purge_lambda/3`.
 // Port of erts/emulator/beam/beam_bif_load.c:56,86 (purge_state), OTP-29.1.1.
@@ -59,13 +62,15 @@ pub(super) struct PurgeInner {
     saved_old: Option<crate::module::ModuleInstance>,
 }
 
-/// `static ErtsPurgeState purge_state` of beam_bif_load.c: one per runtime system.
-static PURGE_STATE: PurgeState = PurgeState::new(PurgeInner {
-    module: None,
-    sprocs: Vec::new(),
-    funs: Vec::new(),
-    saved_old: None,
-});
+erts_cache_aligned! {
+    /// `static ErtsPurgeState purge_state` of beam_bif_load.c: one per runtime system.
+    static PURGE_STATE: PurgeState = PurgeState::new(PurgeInner {
+        module: None,
+        sprocs: Vec::new(),
+        funs: Vec::new(),
+        saved_old: None,
+    });
+}
 
 /// The runtime system's `purge_state` (beam_bif_load.c).
 // Port of erts/emulator/beam/beam_bif_load.c:66 (`purge_state`), OTP-29.1.1.

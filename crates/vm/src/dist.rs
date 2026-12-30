@@ -33,7 +33,7 @@ pub(crate) use connect::abort_pending_connection_locally;
 use connect::erts_auto_connect;
 pub(crate) use connect::{
     SetupConnDistCtrl, erts_abort_pending_connection_rwunlock, erts_dist_cache_size,
-    erts_is_this_node_alive, init_dist_dflags_record,
+    erts_is_this_node_alive, init_dist_dflags_record, is_node_name_atom,
 };
 pub(crate) use controller::{
     ERL_REFC_BITS_SIZE, dmonitor_node_trap, get_data, init_dist_trap_exports, put_data,
@@ -48,9 +48,9 @@ pub(crate) use elink::{
     send_link_exit_noconnection,
 };
 pub(crate) use emon::{
-    DemonitorRes, RemoteObject, demonitor_dist_proc, dist_demonitor_origin, handle_dist_demonitor,
+    DemonitorRes, demonitor_dist_proc, dist_demonitor_origin, handle_dist_demonitor,
     insert_spawn_child_monitor, proc_exit_handle_dist_monitor, proc_exit_handle_target,
-    release_origin, remote_object,
+    release_origin,
 };
 pub(crate) use info::{distribution_info, erts_dist_print_procs_suspended_on_de};
 use net_exits::{

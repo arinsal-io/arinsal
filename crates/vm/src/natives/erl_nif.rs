@@ -11,7 +11,7 @@ mod raw;
 pub(crate) use api::retain_exports;
 pub(crate) use raw::{ModuleNifPtr, erts_add_taint, for_each_taint};
 
-use crate::code_ix::erts_active_code_ix;
+use crate::code_ix::{erts_active_code_ix, erts_change_running_code};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 use std::time::Duration;
 
@@ -25,11 +25,10 @@ use arinsal_thr_progress::ethread::{
 use crate::Process;
 use crate::module::{Module, ModuleInstance};
 
-/// Initializes the NIF call table.
+/// Initializes the static NIFs. There is no NIF call table: see `publish_nif`.
 // Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init, static_nifs_init),
 // OTP-29.1.1.
 pub(crate) fn erl_nif_init() {
-    raw::nif_call_table_init();
     static_nifs_init();
 }
 
@@ -39,17 +38,8 @@ pub(crate) fn erl_nif_init() {
 #[repr(C)]
 pub(crate) struct ModuleNif {
     library: arinsal_nif::ErtsModuleNif,
-    /// `finish` under `load_mtx`: the stubs of a load whose finishers have not all run.
-    finish: raw::NifLoadFinish,
-    /// `lib->barrier` of erl_nif.c: the later-op node of each load-nif code barrier.
-    barrier: crate::code_ix::ErtsCodeBarrier,
-    /// `lib->mi_copy`: the instance the finishers patch, even if an on_load commits.
-    mi_copy: ModuleInstance,
 }
 const _: () = assert!(std::mem::offset_of!(ModuleNif, library) == 0);
-const _: () = assert!(!std::mem::needs_drop::<raw::NifLoadFinish>());
-const _: () = assert!(!std::mem::needs_drop::<crate::code_ix::ErtsCodeBarrier>());
-const _: () = assert!(!std::mem::needs_drop::<ModuleInstance>());
 
 impl ModuleNif {
     fn function(&self, index: usize) -> Option<&arinsal_nif::NifFunction> {
@@ -122,7 +112,6 @@ fn erts_post_nif(env: &mut arinsal_nif::ErlNifEnv) {
 // scheduled continuation of it is left.
 pub(crate) fn unload_nif(lib: ModuleNifPtr) {
     crate::trace::erts_tracer_nif_clear();
-    release_beam_stubs(&lib);
     lib.library.unload_resource_types();
     lib.library.clear_module();
     lib.deref_dynlib();
@@ -784,65 +773,91 @@ fn resolve_nif_function(
     Ok(ci)
 }
 
-// Port of erts/emulator/beam/erl_nif.c:4840-4942 (erts_load_nif, beamasm_emit_call_nif and
-// erts_nif_call_tab), OTP-29.1.1.
-fn prepare_stubs(
+/// The `call_nif` code for the function whose `ErtsCodeInfo` is at `code_info_ptr`.
+struct CallNif {
+    code_info_ptr: usize,
+    /// The copied `ErtsCodeInfo`, then the code.
+    info: [u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
+}
+
+/// The `call_nif` code of every function of `lib`, not stored yet.
+// Port of erts/emulator/beam/erl_nif.c:4840-4942 (erts_load_nif, beamasm_emit_call_nif),
+// OTP-29.1.1.
+fn prepare_call_nifs(
     lib: ModuleNifPtr,
-    finish: &mut raw::ErtsNifFinish,
+    instance: &ModuleInstance,
     caller: &str,
-    nstubs: usize,
-) -> Result<(), String> {
-    let mut tab = raw::nif_call_tab_rwlock();
+) -> Result<Vec<CallNif>, String> {
+    let nstubs = lib.library.functions().len();
+    let mut call_nifs: Vec<CallNif> = Vec::with_capacity(nstubs);
+    let mut seen = std::collections::HashSet::with_capacity(nstubs);
     for index in 0..nstubs {
         let function = lib.function(index).expect("NIF entry");
-        let ci = resolve_nif_function(&lib.mi_copy, caller, function)?;
-        let Some(info) = finish.put(&mut tab, ci) else {
+        let ci = resolve_nif_function(instance, caller, function)?;
+        if !seen.insert(ci) {
             return Err(format!(
                 "Duplicate NIF entry for {caller}:{}/{}",
                 function.name, function.arity
             ));
-        };
+        }
+        let mut info = [0; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES];
         let (normal_fptr, dirty_fptr) = call_nif_fptrs(function);
         crate::beam_jit_main::beamasm_emit_call_nif(
             crate::natives::raw::code_info(ci),
             (normal_fptr, lib.as_ptr().expose_provenance(), dirty_fptr),
-            info,
+            &mut info,
         );
+        call_nifs.push(CallNif {
+            code_info_ptr: ci,
+            info,
+        });
     }
-    Ok(())
+    Ok(call_nifs)
 }
 
-// Port of erts/emulator/beam/erl_nif.c:4993-5011 (erts_load_nif, patch_call_nif_early
-// and the code barrier to load_nif_1st_finisher), OTP-29.1.1.
-fn publish_nif(instance: &ModuleInstance, lib: ModuleNifPtr) {
+/// Makes the NIFs of `lib` callable, all at once: `call_nif` is copied over every function while
+/// no scheduler runs.
+///
+/// erts lets the schedulers run. Calls first go through copies of the code outside the module
+/// (`call_nif_early`), and three finishers behind code barriers write the module and free the
+/// copies. A call that began in a copy names its function by the copy's `ErtsCodeInfo`
+/// (`c_p->current`, `ErtsNativeFunc.mfa`), so a dirty NIF that outlives the copy raises with a
+/// freed name, and `check_process_code` does not see that it runs the module. Here every
+/// `ErtsCodeInfo` is the module's own.
+// Beyond erts (docs/runtime/code-changes.md). Port of erts/emulator/beam/erl_nif.c:4993-5011
+// (erts_load_nif, patch_call_nif_early) and 5124-5203 (load_nif_1st_finisher), OTP-29.1.1.
+fn publish_nif(instance: &ModuleInstance, lib: ModuleNifPtr, call_nifs: &[CallNif]) {
     raw::install_on_halt_callback(&lib);
     instance.bind_nif(lib);
     raw::prepare_opened_rt(&lib);
-    // The call table lock makes all NIFs and callbacks in the module accessible atomically.
-    let publication = raw::nif_call_tab_rwlock();
-    lib.library.commit_opened_rt();
-    raw::with_initial_finish(&lib, |finish| {
-        // patch_call_nif_early.
+    let retired = erts_change_running_code(|change| {
+        // "The call table lock will make sure all NIFs and callbacks in module are made accessible
+        // atomically": here that one step is this stop. No scheduler stands inside a callback, so
+        // every process finds the new callbacks of a taken-over type together with the new
+        // functions. A callback on a dirty scheduler or on a thread of a library goes on in the
+        // library it began in, which it keeps loaded, and nothing here waits for it: it may wait
+        // for a process that needs the code modification permission this load has.
+        let retired = lib.library.commit_opened_rt();
         instance.erts_unseal_module();
-        for stub in finish.as_ref().expect("prepared NIF stubs").stubs() {
-            // A tier-2 region leaves the prologue before call_nif_early takes it. The
-            // barrier drains running regions before load_nif_1st_finisher copies the body.
+        for call_nif in call_nifs {
+            // A tier-2 region leaves the function before its body is replaced.
             crate::beamasm_integration::tier2::erts_tier2_unlink_unsealed(
+                change,
                 instance,
-                stub.code_info_ptr,
+                call_nif.code_info_ptr,
                 arinsal_tier2_rt::UnlinkCause::Nif,
             );
-            instance.erts_asm_bp_set_flag(
-                stub.code_info_ptr,
-                arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_CALL_NIF_EARLY,
+            instance.copy_call_nif(
+                change,
+                call_nif.code_info_ptr,
+                &call_nif.info[FUNC_INFO_BYTES..],
+                arinsal_beamasm::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE,
             );
         }
         instance.erts_seal_module();
+        retired
     });
-    drop(publication);
-    lib.library.cleanup_opened_rt();
-    lib.library.ref_nifmod();
-    erts_schedule_code_barrier(lib, load_nif_1st_finisher, 0);
+    retired.release_later();
 }
 
 /// Finds `function/arity` in `hdr->functions`, as `load_nif` does before using `functions[ix]`.
@@ -876,134 +891,6 @@ fn call_nif_fptrs(function: &arinsal_nif::NifFunction) -> (usize, usize) {
         ),
     }
 }
-
-/// Runs `later_function` once every scheduler passed a code barrier: no process still executes
-/// code patched before it, and every scheduler sees the code written before it.
-// Port of erts/emulator/beam/code_ix.c:558-575 (erts_schedule_code_barrier, scheduled as a
-// thread progress later op), OTP-29.1.1.
-fn erts_schedule_code_barrier(lib: ModuleNifPtr, later_function: fn(*mut ()), size: usize) {
-    let later_data = lib.as_ptr().cast();
-    if size == 0 {
-        crate::code_ix::erts_schedule_code_barrier(&lib.barrier, later_function, later_data)
-    } else {
-        crate::code_ix::erts_schedule_code_barrier_cleanup(
-            &lib.barrier,
-            later_function,
-            later_data,
-            size,
-        )
-    }
-}
-
-/// `load_nif_1st_finisher` as the aux work that waits for the code modification permission.
-fn load_nif_1st_finisher_aux(data: *mut std::ffi::c_void) {
-    load_nif_1st_finisher(data.cast());
-}
-
-/// `load_nif_2nd_finisher` as the aux work that waits for the code modification permission.
-fn load_nif_2nd_finisher_aux(data: *mut std::ffi::c_void) {
-    load_nif_2nd_finisher(data.cast());
-}
-
-/// Copies the `call_nif` code of every stub over the body of its function, behind the
-/// breakpoint trampoline.
-// Port of erts/emulator/beam/erl_nif.c:5124-5203 (load_nif_1st_finisher), OTP-29.1.1.
-fn load_nif_1st_finisher(data: *mut ()) {
-    // Seized so that this is the only one unsealing modules.
-    if !crate::code_ix::try_seize_code_mod_permission_aux(
-        load_nif_1st_finisher_aux,
-        data.expose_provenance(),
-    ) {
-        return;
-    }
-    let lib = ModuleNifPtr::from_ptr(data.cast()).expect("pending NIF finisher");
-    let fin = raw::lock_load_finish(&lib);
-    if let Some(fin) = &*fin {
-        lib.mi_copy.erts_unseal_module();
-        for stub in fin.stubs() {
-            lib.mi_copy.copy_call_nif(
-                stub.code_info_ptr,
-                &stub.info[FUNC_INFO_BYTES..],
-                arinsal_beamasm::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE,
-            );
-        }
-        lib.mi_copy.erts_seal_module();
-    }
-    let unloaded = fin.is_none();
-    drop(fin);
-    crate::code_ix::release_code_mod_permission();
-    if unloaded {
-        lib.deref_nifmod();
-    } else {
-        // The `call_nif` code is visible before the breakpoints are disabled.
-        erts_schedule_code_barrier(lib, load_nif_2nd_finisher, 0);
-    }
-}
-
-/// Clears the `call_nif_early` breakpoint flag of every function.
-// Port of erts/emulator/beam/erl_nif.c:5205-5275 (load_nif_2nd_finisher), OTP-29.1.1.
-fn load_nif_2nd_finisher(data: *mut ()) {
-    // Seized to keep trace breakpoints from changing while the flag is cleared.
-    if !crate::code_ix::try_seize_code_mod_permission_aux(
-        load_nif_2nd_finisher_aux,
-        data.expose_provenance(),
-    ) {
-        return;
-    }
-    let lib = ModuleNifPtr::from_ptr(data.cast()).expect("pending NIF finisher");
-    let fin = raw::lock_load_finish(&lib);
-    if let Some(fin) = &*fin {
-        lib.mi_copy.erts_unseal_module();
-        for stub in fin.stubs() {
-            lib.mi_copy.erts_asm_bp_unset_flag(
-                stub.code_info_ptr,
-                arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_CALL_NIF_EARLY,
-            );
-        }
-        lib.mi_copy.erts_seal_module();
-    }
-    let nstubs = fin.as_ref().map_or(0, |fin| fin.stubs().len());
-    let unloaded = fin.is_none();
-    drop(fin);
-    crate::code_ix::release_code_mod_permission();
-    if unloaded {
-        lib.deref_nifmod();
-    } else {
-        // Port of erts/emulator/beam/erl_nif.c:5261-5269 (`erts_schedule_code_barrier_cleanup`
-        // of `sizeof_ErtsNifFinish`), OTP-29.1.1.
-        let bytes = raw::ErtsNifFinish::size(nstubs);
-        erts_schedule_code_barrier(lib, load_nif_3rd_finisher, bytes);
-    }
-}
-
-// Port of erts/emulator/beam/erl_nif.c:5277-5283 (load_nif_3rd_finisher), OTP-29.1.1.
-fn load_nif_3rd_finisher(data: *mut ()) {
-    let lib = ModuleNifPtr::from_ptr(data.cast()).expect("pending NIF finisher");
-    release_beam_stubs(&lib);
-    lib.deref_nifmod();
-}
-
-/// Erases the stubs of `lib` from the call table and frees them.
-// Port of erts/emulator/beam/erl_nif.c:5285-5312 (release_beam_stubs, erase_hashed_stubs),
-// OTP-29.1.1.
-fn release_beam_stubs(lib: &ModuleNif) {
-    let fin = raw::lock_load_finish(lib).take();
-    if let Some(fin) = fin {
-        fin.release();
-    }
-}
-
-/// The `call_nif` code of the stub of the function whose `ErtsCodeInfo` is `ci`, for a call
-/// that reached the function while its library is being loaded.
-// Port of erts/emulator/beam/erl_nif.c:5109-5122 (erts_call_nif_early), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_call_nif_early(
-    _c_p: *mut arinsal_beamasm::ProcessHeader,
-    ci: *const arinsal_beamasm::common::beam_asm_h::ErtsCodeInfo,
-) -> usize {
-    raw::nif_call_tab_rlock().call_nif_code(ci as usize)
-}
-const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCallNifEarlyFn = erts_call_nif_early;
 
 /// `ErtsStaticNif`: a NIF library linked into the executable.
 // Port of erts/emulator/beam/erl_nif.c:5311-5331 (static_nifs_init, is_static_nif_module) and
@@ -1112,34 +999,27 @@ fn load_image(
     image: arinsal_nif::NifImage,
     info: Term,
 ) -> Term {
-    let nstubs = image.functions().len();
     // The library resolves `enif_schedule_nif` from this binary's dynamic symbols.
     std::hint::black_box(enif_schedule_nif as *const () as usize);
     let lib = raw::create_lib(ModuleNif {
         library: image.create_lib(std::ptr::from_ref(module).cast()),
-        finish: raw::NifLoadFinish::new(),
-        barrier: crate::code_ix::ErtsCodeBarrier::new(),
-        mi_copy: instance.copy(),
     });
-    let prepared = raw::with_initial_finish(&lib, |finish| {
-        let finish = finish.insert(raw::ErtsNifFinish::alloc(nstubs));
-        prepare_stubs(lib, finish, caller, nstubs)
-    });
-    let loaded = prepared
+    let loaded = prepare_call_nifs(lib, instance, caller)
         .map_err(arinsal_nif::NifError::BadLibrary)
-        .and_then(|()| {
+        .and_then(|call_nifs| {
             let previous = previous.and_then(ModuleInstance::nif);
-            raw::load_callbacks(process, &lib, previous.as_deref(), info)
+            raw::load_callbacks(process, &lib, previous.as_deref(), info)?;
+            Ok(call_nifs)
         });
-    if let Err(error) = loaded {
-        lib.library.rollback_resource_types();
-        raw::with_initial_finish(&lib, Option::take)
-            .expect("allocated NIF finish record")
-            .release();
-        lib.abort_load();
-        return nif_open_error(process, path, error);
-    }
-    publish_nif(instance, lib);
+    let call_nifs = match loaded {
+        Ok(call_nifs) => call_nifs,
+        Err(error) => {
+            lib.library.rollback_resource_types();
+            lib.abort_load();
+            return nif_open_error(process, path, error);
+        }
+    };
+    publish_nif(instance, lib, &call_nifs);
     Term::atom(arinsal_term::atoms::OK)
 }
 

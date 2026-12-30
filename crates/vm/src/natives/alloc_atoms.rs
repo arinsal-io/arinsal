@@ -9,13 +9,16 @@
 //! Type and allocator description order is `erl_alloc.types` via
 //! `erts/emulator/utils/make_alloc_types` with `beamasm` and `unix`.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::pin::Pin;
 
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_term::global_atoms;
 
 // Port of erts/emulator/beam/erl_alloc_util.c:4687 (init_atoms_mtx), OTP-29.1.1.
-static INIT_ATOMS_MTX: ErtsMtx = ErtsMtx::new();
+erts_cache_aligned! {
+    static INIT_ATOMS_MTX: ErtsMtx = ErtsMtx::new();
+}
 
 fn intern(name: &str) {
     // Existing atoms keep their index; only a first insertion advances atom_count.
@@ -538,7 +541,7 @@ fn thread_specific(name: &str) -> bool {
 /// `erlang:system_info(alloc_util_allocators)` inserts descriptions from
 /// `ERTS_ALC_A_MAX` down to `MIN`, skipping `sys_alloc` and `test_alloc`.
 pub(super) fn note_alloc_util_allocator_names() {
-    let _order = Pin::static_ref(&INIT_ATOMS_MTX).lock();
+    let _order = Pin::static_ref(&*INIT_ATOMS_MTX).lock();
     intern_all(ALLOC_UTIL_DESCENDING);
 }
 
@@ -550,7 +553,7 @@ pub(super) fn note_alloc_util_allocator_names() {
 /// thread-specific instances only. The requesting scheduler then initializes
 /// instance 0 and allocators that are not thread specific (`literal_alloc`).
 pub(super) fn note_memory_internal(names: &[&str], only_sizes: bool) {
-    let _order = Pin::static_ref(&INIT_ATOMS_MTX).lock();
+    let _order = Pin::static_ref(&*INIT_ATOMS_MTX).lock();
     let mut reverse = names.to_vec();
     reverse.reverse();
     let mut started = false;
@@ -616,13 +619,13 @@ pub(super) fn note_memory_internal(names: &[&str], only_sizes: bool) {
 /// `erlang:system_info(allocated_areas)`, called by `erlang:memory/0,1` after
 /// the allocator replies have been received.
 pub(super) fn note_allocated_areas() {
-    let _order = Pin::static_ref(&INIT_ATOMS_MTX).lock();
+    let _order = Pin::static_ref(&*INIT_ATOMS_MTX).lock();
     intern_all(ALLOCATED_AREAS);
 }
 
 /// `erlang:system_info(allocator)` — `erts_allocator_options`.
 pub(super) fn note_allocator_catalog() {
-    let _order = Pin::static_ref(&INIT_ATOMS_MTX).lock();
+    let _order = Pin::static_ref(&*INIT_ATOMS_MTX).lock();
     intern("sys_alloc");
     intern("e");
     intern("m");

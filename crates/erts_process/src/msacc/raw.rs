@@ -4,6 +4,7 @@
 
 use super::{MsAccAction, MsAccSnapshot};
 use crate::{MSACC_STATE_COUNT, MsaccState};
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_thr_progress::ethread::rwmutex::ErtsRwMtxStatic;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use std::cell::{Cell, UnsafeCell};
@@ -55,7 +56,9 @@ struct MsAccListsCell(UnsafeCell<MsAccLists>);
 // SAFETY: all accesses to the lists are protected by MSACC_MUTEX.
 unsafe impl Sync for MsAccListsCell {}
 
-static MSACC_MUTEX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static MSACC_MUTEX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 static MSACC_LISTS: MsAccListsCell = MsAccListsCell(UnsafeCell::new(MsAccLists {
     managed: ErtsMsAccPtr(std::ptr::null_mut()),
     unmanaged: ErtsMsAccPtr(std::ptr::null_mut()),

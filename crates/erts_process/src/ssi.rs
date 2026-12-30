@@ -39,7 +39,7 @@ const ERTS_SSI_FLGS_SLEEP_TYPE: u32 = ERTS_SSI_FLG_TSE_SLEEPING | ERTS_SSI_FLG_P
 const ERTS_SSI_FLGS_SLEEP: u32 = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLGS_SLEEP_TYPE;
 
 /// `ERTS_SCHED_SPIN_UNTIL_YIELD`.
-const ERTS_SCHED_SPIN_UNTIL_YIELD: i32 = 100;
+pub const ERTS_SCHED_SPIN_UNTIL_YIELD: i32 = 100;
 
 /// The per-scheduler sleep state that also owns the ERTS aux-work word.
 // Port of erts/emulator/beam/erl_process.h:362 (ErtsSchedulerSleepInfo), OTP-29.1.1.

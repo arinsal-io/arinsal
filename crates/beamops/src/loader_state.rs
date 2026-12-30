@@ -87,6 +87,11 @@ impl LoaderState {
             })
     }
 
+    /// `stp->may_load_nif`: the module calls `load_nif/2`, so its functions may be replaced.
+    pub fn may_load_nif(&self) -> bool {
+        self.may_load_nif != 0
+    }
+
     /// `stp->beam`.
     pub fn beam(&self) -> &BeamFile {
         &self.beam

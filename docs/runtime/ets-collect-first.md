@@ -1,101 +1,196 @@
-# ETS lookups that collect first
+# ETS lookups that collect garbage before they copy
 
-`ets:lookup/2` copies the rows it finds to the heap of the calling process. When they do not fit, OTP 29.1.1
-copies them to a heap fragment, a block of its own beside the heap, because it cannot collect garbage while it
-holds the rows in the table. When the fragments have become large enough, the code after the function starts a
-collection, and that moves the rows from the fragment to the heap: a second copy. A process that reads rows in a
-loop fills its heap with them, so most of its collections begin this way.
+A process walks through a table of sessions and calls `ets:lookup/2` for each key. The rows are of some size, say a
+key and a list of a hundred numbers. Each lookup copies one row to the heap of the process, and that copy should be
+most of the work. On OTP 29.1.1 many of these rows are copied twice. The second copy brings the program nothing, and
+with rows of 2,000 words a lookup without it takes 24 % fewer cycles in Arinsal than one with it.
 
-A lookup changes nothing, so it can be made again. When OTP would collect after the function, Arinsal leaves the
-table, collects, and looks up once more. The rows are then copied once, to a heap that has room for them.
+This page explains where the second copy comes from, how a lookup can avoid it by doing its search twice, and when
+that is a good trade.
 
-## How it works
+## What was replaced
 
-1. The lookup finds the rows and knows how many words their copies take. If the heap has the room, they are
-   copied as before. This is one comparison, the same as in OTP.
-2. If not, the lookup asks whether the code after the function would collect these rows from a fragment. If it
-   would not, they go to a fragment as in OTP.
-3. If it would, nothing is copied. The lookup leaves the table: it holds no lock, and what it found is not
-   used any more. The process collects its garbage. The table and the key are copied to a place outside the heap
-   for that time. In OTP they are dead when the collection runs, so they must not keep anything alive here.
-4. The lookup is made again from the start. It returns what it finds then. If another process has changed
-   the row meanwhile, the result is that of a call made a moment later. It is `badarg` if the table was deleted
-   or made private, or if the call named it and it was renamed. If the row has grown and does not fit again, it
-   goes to a fragment; there is no third lookup.
+Both runtimes find the row in the same way and use the same generational copying collector. What differs is the order
+of two steps when the heap is full.
 
-OTP compares the words in the fragments with the free part of the heap. Its code for arm64 compares words with
-words. Its code for x86-64 compares the words with the free bytes (`emit_call_light_bif_shared` in
-`jit/x86/instr_bif.cpp`), so there the fragments grow to eight times the free part before a collection.
-Arinsal makes the same comparison as OTP on each of the two.
+| | OTP 29.1.1 | Arinsal |
+|---|---|---|
+| A row that does not fit on the heap | copied to a *heap fragment*, a block beside the heap; the next collection moves it to the heap | the process collects first, looks the row up again and copies it to the heap |
+| Copies of such a row of n words | 2, so 2n words | 1, so n words |
+| Searches in the table | 1 | 2 |
+| Extra memory | a fragment as large as the row | the table and the key, outside the heap, during the collection |
+| Rows it is used for | | from 32 words on, from 256 if the lookup takes the table lock |
+| Rows of 2,005 words in a `set`, cycles per lookup | 7,877 | 5,269 |
+| Cost | | 1 to 5 instructions more for a lookup that finds room |
 
-The collection does the same work as in OTP, except for the rows:
+## Where the second copy comes from
 
-- the new heap and the limits for binaries outside the heap are sized as if the rows and their binaries were there;
-- the process is charged as if the collection had moved the rows: one reduction for ten words, and one for a
-  hundred words if the heap was resized;
-- the rows count as old enough for the old heap at the next collection, like everything a collection has moved;
-- `max_heap_size` is checked with the rows, and with their binaries if the limit includes those.
+An ETS table lives outside all heaps, and a process gets a copy of a row, never a pointer to it. So `ets:lookup/2`
+needs free space on the heap for the copy. How much it needs, it learns only when it has found the row. At that moment
+it may hold the lock of the table, and it holds a pointer to a row that another process may want to delete.
 
-The process does not collect first when
+If the space is not there, the usual answer of a runtime with a copying collector would be to collect now. OTP does
+not do this inside the lookup, and for a good reason: a collection takes as long as the live data of the process
+demands, and for all this time writers would have to wait for the lock. Instead OTP asks for a heap fragment. This
+always works at once, the row is copied to it, and the lock is released.
 
-- the rows are small. Moving a few words costs less than another lookup. The limit is 32 words, and 256 words for
-  a lookup that takes the table lock, since other readers want that lock too. That is every lookup in an
-  `ordered_set` or a `compressed` table, and [some in other tables](ets-lock-free-reads.md#when-a-lookup-takes-the-lock);
-- its collections are disabled or wait for something else. If the collection has to wait for a dirty scheduler, the
-  rows go to a fragment and that scheduler moves them, as in OTP.
+The fragment is only a temporary place. When the fragments of a process hold more than the free part of its heap, the
+code that runs directly after `ets:lookup/2` starts a collection. It moves everything the process still uses to a heap
+of sufficient size, and the row, which the program has just asked for, is always among it.
 
-`ets:next_lookup/2` and its relatives, `ets:lookup_element/3,4` and `ets:take/2` copy as in OTP.
+```
+ OTP       table ──copy──▶ fragment ──collection──▶ heap      the row is copied twice
+ Arinsal   collection, then  table ──copy──▶ heap             the row is copied once
+```
 
-## What stays the same
+One might think that this is a rare case. But a process that reads rows in a loop fills its heap with nothing else.
+Whenever the heap runs full, it runs full in a lookup, so most of its collections begin exactly in this way.
 
-The result of every lookup, the errors, and the order of rows in a bag. Unless another process changes the rows
-between the two lookups, also
+## A lookup can be made again
 
-- the reductions of a process, and so the length of its turns;
-- the number of its collections and which of them are major, and all sizes in `garbage_collection_info` after them;
-- the read at which `max_heap_size` ends a process;
+The collection has to come before the copy, and it must not happen while the lookup is in the table. Both are possible
+because a lookup changes nothing. We can break it off at any point, forget what it has found, and begin again later.
+
+So when a lookup finds that a row does not fit, and that OTP would collect directly after it, it copies nothing. It
+leaves the table and keeps nothing but the size of the row and of its binaries. The process collects its garbage, and
+the new heap is made large enough for a row of this size. Then the lookup starts from the beginning, finds the row
+again, and copies it to the heap, where it stays.
+
+We pay with a second search, which has a small and nearly fixed price, and save a copy whose price grows with the row.
+For a row of a few words this is a bad trade. The lookup therefore collects first only from 32 words on. When it has
+to take the table lock, the limit is 256 words, because a second search takes the lock a second time and other
+processes want it too. This concerns every lookup in an `ordered_set` or a `compressed` table, and [some in other
+tables](ets-lock-free-reads.md#where-a-lock-is-still-taken).
+
+## The table can change in between
+
+The lookup now has a gap in its middle. While the process collects, another process may replace the row, delete it, or
+delete the whole table.
+
+```mermaid
+sequenceDiagram
+    participant P as Reader
+    participant T as Table
+    participant W as Writer
+    P->>T: look up alice: 211 words, no room
+    Note over P: leaves the table, collects garbage,<br/>makes room for 211 words
+    W->>T: replaces the row of alice
+    P->>T: look up alice again
+    T->>P: the new row, copied to the heap
+```
+
+This is harmless, since nothing from the first search is used any more except the size. The result is that of a call
+made a moment later, and no program can know in which moment its call reached the table. If the table was deleted or
+made private meanwhile, or if it was called by its name and has been renamed, the lookup ends with `badarg`, as a
+later call would.
+
+What if the new row is larger and does not fit again? Then a third attempt might fail in the same way, and a busy
+writer could keep the reader going forever. So the second search never gives up. A row that does not fit now goes to a
+fragment, as in OTP, and the process may then collect once more.
+
+## The collection must not look different
+
+A program can observe its garbage collections: through reductions, `process_info/2`, tracing, and above all through
+`max_heap_size`, which ends a process whose heap grows too large. All this should not depend on the order in which the
+runtime does its work. The collection therefore counts the row that is not there yet:
+
+- The new heap is sized as if it already held the row, and the limit for binaries outside the heap as if the row's
+  binaries were already referenced.
+- The process is charged the reductions for moving the row: one for every ten words, and one more for every hundred
+  words when the heap was resized.
+- `max_heap_size` is checked with the row, and with its binaries if the limit includes those.
+- After the copy the row counts as a survivor of one collection. The next collection moves it to the old heap, as it
+  would have done after OTP's second copy.
+
+## Where the row still goes to a fragment
+
+A lookup copies to a fragment, as in OTP, when the row is smaller than the limits above, or when OTP would not collect
+after it either. It also does so when the collections of the process are disabled or have to wait. One such case is a
+heap so large that a dirty scheduler must collect it: that scheduler then moves the row as well.
+
+Only `ets:lookup/2` looks twice. `ets:lookup_element/3,4`, `ets:take/2`, and `ets:next_lookup/2` and its relatives
+copy as in OTP.
+
+## What a program can notice
+
+The results, the errors and the order of the rows of a bag are the same. As long as no other process changes the row
+between the two searches, these are the same too:
+
+- the reductions, and so the length of the turns of a process;
+- the number of collections, which of them are major, and all sizes in `garbage_collection_info` after them;
+- the lookup at which `max_heap_size` ends a process;
 - the words that `call_memory` tracing counts.
 
-If the row does change in between, or the second lookup ends with `badarg`, the process has paid for the row that
-was there first. If the new row is larger and does not fit, it pays for a second collection too.
+If the row does change in between, or the second search ends with `badarg`, the process has paid for the row that was
+there first.
 
-What can be seen from outside:
+There is one difference that remains visible. The trace events of such a collection describe a heap without the row,
+because the row is not there yet. `mbuf_size` in `gc_minor_start` and `gc_major_start` is smaller by the row, and so
+are `heap_size` and `recent_size` in `gc_minor_end` and `gc_major_end`. All other fields are the same.
 
-- the trace events of such a collection tell about a heap without the row. `mbuf_size` in `gc_minor_start` and
-  `gc_major_start` is smaller by the row, as are `heap_size` and `recent_size` in `gc_minor_end` and
-  `gc_major_end`. All other fields are the same.
+## Measurements
 
-## What it brings
+AMD Ryzen 7 9700X (Zen 5). A process reads rows of about the given size in a loop. The numbers are user-space
+instructions and cycles for each read, with the loop around it: the median of the instructions and the least cycles of
+seven runs. "Without" is Arinsal with the lookup that always uses a fragment.
 
-Ryzen 7 9700X (Zen 5), user-space instructions / cycles per read, including the loop around it, from seven runs:
-the median of the instructions and the least cycles. A process reads rows of about the given size in a loop.
-"Before" is the build without this change.
+| Table | Words in a row | Instructions, OTP | Without | With | Cycles, OTP | Without | With |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `set` | 5 | 465 | 295 | 296 | 77 | 46 | 50 |
+| `set` | 25 | 894 | 814 | 813 | 150 | 131 | 133 |
+| `set` | 45 | 1,329 | 1,236 | 1,213 | 218 | 185 | 186 |
+| `set` | 211 | 4,667 | 4,600 | 4,282 | 852 | 729 | 661 |
+| `set` | 605 | 12,879 | 13,241 | 11,364 | 2,102 | 2,034 | 1,574 |
+| `set` | 2,005 | 49,589 | 44,845 | 37,023 | 7,877 | 6,922 | 5,269 |
+| `set` | 6,005 | 113,197 | 118,271 | 105,685 | 19,555 | 19,872 | 16,606 |
+| `bag`, 3 rows a key | 5 | 808 | 580 | 583 | 137 | 119 | 121 |
+| `bag`, 3 rows a key | 45 | 3,448 | 3,398 | 3,200 | 602 | 493 | 489 |
+| `bag`, 3 rows a key | 211 | 14,401 | 14,632 | 12,141 | 2,469 | 2,084 | 1,641 |
+| `ordered_set` | 5 | 430 | 286 | 291 | 93 | 49 | 48 |
+| `ordered_set` | 45 | 1,276 | 1,207 | 1,203 | 210 | 174 | 163 |
+| `ordered_set` | 211 | 4,581 | 4,508 | 4,429 | 757 | 643 | 627 |
+| `ordered_set` | 605 | 12,791 | 13,014 | 11,152 | 2,077 | 1,692 | 1,483 |
 
-| rows | words | OTP 29.1.1 | before | now | now / before |
-|---|---:|---:|---:|---:|---:|
-| `set` | 5 | 465 / 77 | 295 / 46 | 296 / 50 | 1.00 / 1.09 |
-| `set` | 25 | 894 / 150 | 814 / 131 | 813 / 133 | 1.00 / 1.02 |
-| `set` | 45 | 1329 / 218 | 1236 / 185 | 1213 / 186 | 0.98 / 1.01 |
-| `set` | 211 | 4667 / 852 | 4600 / 729 | 4282 / 661 | 0.93 / 0.91 |
-| `set` | 605 | 12879 / 2102 | 13241 / 2034 | 11364 / 1574 | 0.86 / 0.77 |
-| `set` | 2005 | 49589 / 7877 | 44845 / 6922 | 37023 / 5269 | 0.83 / 0.76 |
-| `set` | 6005 | 113197 / 19555 | 118271 / 19872 | 105685 / 16606 | 0.89 / 0.84 |
-| `bag`, 3 rows a key | 5 | 808 / 137 | 580 / 119 | 583 / 121 | 1.01 / 1.02 |
-| `bag`, 3 rows a key | 45 | 3448 / 602 | 3398 / 493 | 3200 / 489 | 0.94 / 0.99 |
-| `bag`, 3 rows a key | 211 | 14401 / 2469 | 14632 / 2084 | 12141 / 1641 | 0.83 / 0.79 |
-| `ordered_set` | 5 | 430 / 93 | 286 / 49 | 291 / 48 | 1.02 / 0.98 |
-| `ordered_set` | 45 | 1276 / 210 | 1207 / 174 | 1203 / 163 | 1.00 / 0.94 |
-| `ordered_set` | 211 | 4581 / 757 | 4508 / 643 | 4429 / 627 | 0.98 / 0.98 |
-| `ordered_set` | 605 | 12791 / 2077 | 13014 / 1692 | 11152 / 1483 | 0.86 / 0.88 |
+The gain begins between 45 and 211 words and is largest at some hundred to a few thousand words. For the small rows
+the cycles differ by up to four from run to run, so the table shows no gain and no loss there. A lookup that always
+finds room executes 267 instructions instead of 266 for a row of three fields in a `set`, and 261 instead of 256 in an
+`ordered_set`.
 
-The cycles of the small rows differ by up to four from run to run. A read that always finds room costs 267
-instructions instead of 266 for a row of three fields in a `set`, and 261 instead of 256 in an `ordered_set`.
+When several processes read, each of them saves its own second copy. Four processes read the same row of 1,000 list
+cells at the same time, in nanoseconds per read:
 
-Four processes that read the same row of 1,000 list cells at the same time need 1021 ns a read in a `set`
-instead of 1497, and 938 instead of 1307 in an `ordered_set` (OTP: 1507 in both). With 20 cells there is no
-difference beyond that between two runs.
+| Table | OTP | Without | With |
+|---|---:|---:|---:|
+| `set` | 1,507 | 1,497 | 1,021 |
+| `ordered_set` | 1,507 | 1,307 | 938 |
 
-The tests are in `crates/vm/tests/ets/ets_collect_first.rs`. They compare the reductions, the heap after every
-twenty steps of random programs, every collection event and the read at which a limit ends the process with OTP, and
-random reads on tiny heaps, also beside writers and with tables that are deleted, renamed, made private or inherited
-meanwhile.
+With rows of 20 cells there is no difference beyond that between two runs.
+
+## Summary
+
+- A lookup cannot collect garbage while it holds a row of the table, so OTP copies a row that does not fit to a heap
+  fragment. The collection that follows copies it again.
+- A lookup changes nothing and can be repeated. Arinsal leaves the table, collects, and looks up once more, so that
+  the row is copied once, to its final place.
+- This trades a copy for a search. It is done from 32 words on, or from 256 words if the search needs the table lock.
+- The collection counts the row in advance. Sizes, reductions and limits are therefore those of OTP, and only the
+  trace events of the collection show that the row was not there yet.
+
+## For those who change this code: conditions and tests
+
+The question "would OTP collect after this call?" has to be answered exactly as OTP answers it. OTP compares the words
+in the fragments with the free part of the heap. The generated code for arm64 compares words with words. The generated
+code for x86-64 compares the words with the free *bytes*, so there the fragments grow to eight times the free part
+before a collection. Arinsal makes the comparison of OTP on each of the two. The answer is also yes when the binaries
+of the row would take the process over its limit for binaries outside the heap.
+
+The table and the key are copied to a place outside the heap for the time of the collection. In OTP they are dead when
+the collection runs. They must not be roots here either, or the collection would keep something alive that OTP frees.
+
+A process does not collect first while its collections are disabled, delayed or forced, or while a dirty scheduler has
+one to do for it.
+
+The tests are in `crates/vm/tests/ets/ets_collect_first.rs`. They compare Arinsal with OTP: the reductions, the heap
+after every twenty steps of random programs, every collection event, and the read at which a limit ends the process.
+Random reads on tiny heaps also run beside writers, and with tables that are deleted, renamed, made private or
+inherited during the collection.

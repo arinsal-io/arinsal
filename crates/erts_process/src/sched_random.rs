@@ -1,9 +1,12 @@
 //! Port of erts/emulator/beam/erl_process.h (erts_sched_local_random) and erl_process.c
 //! (erts_sched_local_random_nosched_state), OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static NOSCHED_RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+erts_cache_aligned! {
+    static NOSCHED_RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+}
 
 /// Generate a random number from the calling scheduler's state and the supplied seed.
 // Port of erts/emulator/beam/erl_process.h (erts_sched_local_random), OTP-29.1.1: defined in

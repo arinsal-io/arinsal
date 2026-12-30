@@ -3,71 +3,77 @@
 
 use crate::raw::{deref, deref_mut};
 use crate::{
-    DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifMonitor, ErlNifResourceTypeInit, ErtsModuleNif,
-    NifMessageEnv, StopFn, put, terms,
+    DtorFn, ErlNifEnv, ErlNifMonitor, ErlNifResourceTypeInit, ErtsModuleNif, NifMessageEnv, put,
+    terms,
 };
-use arinsal_alloc::ethread::{
-    ErtsMtx, ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions,
-};
+use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_term::{MagicBin, Term, TermBuilder, ZeroCountMagicBin};
 use std::ffi::{c_char, c_int, c_void};
 use std::hint::black_box;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// `ErlNifResourceTypeInit` as the plain words of `type->fn` and `type->fn_real`: the callbacks
-/// are read directly, as erts does, and rewritten only by the load that owns code modification
-/// permission.
-// Port of erts/emulator/beam/erl_nif.c (struct enif_resource_type_t: fn, fn_real), OTP-29.1.1.
-#[derive(Default)]
-struct TypeCallbacks {
-    dtor: AtomicUsize,
-    stop: AtomicUsize,
-    down: AtomicUsize,
-    dyncall: AtomicUsize,
+/// A library's callbacks in use, see `ResourceType::in_effect`.
+struct InEffect {
+    owner: *mut ErtsModuleNif,
+    callbacks: ErlNifResourceTypeInit,
+    /// `owner` is referenced: the thread is not one that a stop of the schedulers waits for.
+    referenced: bool,
 }
-impl TypeCallbacks {
-    fn set(&self, init: &ErlNifResourceTypeInit) {
-        self.dtor
-            .store(init.dtor.map_or(0, |f| f as usize), Ordering::Relaxed);
-        self.stop
-            .store(init.stop.map_or(0, |f| f as usize), Ordering::Relaxed);
-        self.down
-            .store(init.down.map_or(0, |f| f as usize), Ordering::Relaxed);
-        self.dyncall
-            .store(init.dyncall.map_or(0, |f| f as usize), Ordering::Relaxed);
+impl InEffect {
+    /// `pre_nif_noproc(&msg_env, type->owner, NULL)`.
+    // Port of erts/emulator/beam/erl_nif.c (pre_nif_noproc), OTP-29.1.1.
+    fn env(&self) -> NifMessageEnv {
+        NifMessageEnv::with_module(self.owner, ptr::null())
     }
-    fn set_takeover_wrappers(&self) {
-        self.dtor.store(
-            resource_dtor_during_takeover as *const () as usize,
-            Ordering::Relaxed,
-        );
-        self.stop.store(
-            resource_stop_during_takeover as *const () as usize,
-            Ordering::Relaxed,
-        );
-        self.down.store(
-            resource_down_during_takeover as *const () as usize,
-            Ordering::Relaxed,
-        );
-        self.dyncall.store(
-            resource_dyncall_during_takeover as *const () as usize,
-            Ordering::Relaxed,
-        );
+}
+impl Drop for InEffect {
+    fn drop(&mut self) {
+        if self.referenced {
+            crate::raw::steal_resource_type(self.owner, true);
+        }
     }
-    fn dtor(&self) -> Option<DtorFn> {
-        crate::raw::callback_from_word(self.dtor.load(Ordering::Relaxed))
+}
+/// `type->owner` with its `type->fn_real`. It does not change once a type has it, and holds the
+/// references of the type to the library.
+pub(crate) struct TypeOwner {
+    /// `owner`: the `erl_module_nif` of the library; null before the type's first load ends.
+    owner: *mut ErtsModuleNif,
+    /// `fn_real`: the callbacks of that library.
+    callbacks: ErlNifResourceTypeInit,
+    /// For the release after a takeover.
+    pub(crate) lop: std::cell::UnsafeCell<arinsal_thr_progress::ErtsThrPrgrLaterOp>,
+}
+impl TypeOwner {
+    // Port of erts/emulator/beam/erl_nif.c:2835-2839 (prepare_opened_rt), OTP-29.1.1.
+    fn new(owner: &ErtsModuleNif, callbacks: ErlNifResourceTypeInit) -> Self {
+        if have_callbacks(&callbacks) {
+            owner.ref_dynlib();
+        }
+        owner.ref_nifmod();
+        Self {
+            owner: ptr::from_ref(owner).cast_mut(),
+            callbacks,
+            lop: Default::default(),
+        }
     }
-    fn stop(&self) -> Option<StopFn> {
-        crate::raw::callback_from_word(self.stop.load(Ordering::Relaxed))
+    /// A type that its load has not published yet.
+    fn none() -> Self {
+        Self {
+            owner: ptr::null_mut(),
+            callbacks: ErlNifResourceTypeInit::default(),
+            lop: Default::default(),
+        }
     }
-    fn down(&self) -> Option<DownFn> {
-        crate::raw::callback_from_word(self.down.load(Ordering::Relaxed))
-    }
-    fn dyncall(&self) -> Option<DyncallFn> {
-        crate::raw::callback_from_word(self.dyncall.load(Ordering::Relaxed))
+}
+impl Drop for TypeOwner {
+    // Port of erts/emulator/beam/erl_nif.c:2620 (steal_resource_type), OTP-29.1.1.
+    fn drop(&mut self) {
+        if !self.owner.is_null() {
+            crate::raw::steal_resource_type(self.owner, have_callbacks(&self.callbacks));
+        }
     }
 }
 /// Port of `struct enif_resource_type_t` (erts/emulator/beam/erl_nif.c), OTP-29.1.1. The
@@ -75,12 +81,12 @@ impl TypeCallbacks {
 /// resource hold one reference; the last one released frees the type. An `ErlNifResourceType*`
 /// is the address of this struct.
 pub(crate) struct ResourceType {
-    /// `fn`: what resources call; the takeover wrappers while an upgrade commits.
-    fn_: TypeCallbacks,
-    /// `fn_real`: the callbacks of the library that owns the type.
-    fn_real: TypeCallbacks,
-    /// `owner`: the `erl_module_nif` of the library; null once the type is stolen.
-    owner: AtomicPtr<ErtsModuleNif>,
+    /// `owner` and `fn`. erts changes the two apart: `owner` first, then `fn` to wrappers that take
+    /// a lock, `fn_real` under that lock, and `fn` again. In between they are not of one library,
+    /// so the load waits for the callbacks that begin then. Here one store changes both while the
+    /// schedulers stand still. There is no time in between, and so no wrappers, no lock and
+    /// nothing to wait for. A thread that does not stand still finds one library or the other.
+    real: AtomicPtr<TypeOwner>,
     /// `module`: the atom of the module that created the type.
     module: Term,
     /// `name`: the atom of the type's name.
@@ -89,10 +95,7 @@ pub(crate) struct ResourceType {
 impl Drop for ResourceType {
     // Port of erts/emulator/beam/erl_nif.c:3022-3029 (nif_resource_dtor), 5359-5363.
     fn drop(&mut self) {
-        let owner = *self.owner.get_mut();
-        if !owner.is_null() {
-            crate::raw::steal_resource_type(owner, self.fn_real.dtor().is_some());
-        }
+        crate::raw::free_type_owner(*self.real.get_mut());
     }
 }
 /// `erts_refc_inc(&type->refc, 2)` on the `ErlNifResourceType*` a NIF passes, as
@@ -106,6 +109,8 @@ pub(crate) struct OpenedType {
     op: c_int,
     ty: Arc<ResourceType>,
     callbacks: ErlNifResourceTypeInit,
+    /// What the type gets, from `prepare_opened_rt` to `commit_opened_rt`.
+    next: Option<Box<TypeOwner>>,
 }
 fn type_address(ty: &Arc<ResourceType>) -> *mut c_void {
     Arc::as_ptr(ty).cast_mut().cast()
@@ -115,136 +120,92 @@ fn have_callbacks(init: &ErlNifResourceTypeInit) -> bool {
 }
 extern "C" fn resource_dtor_nop(_: *mut ErlNifEnv, _: *mut c_void) {}
 impl ResourceType {
-    /// `type->owner` as `pre_nif_noproc` takes it.
-    // Port of erts/emulator/beam/erl_nif.c (pre_nif_noproc), OTP-29.1.1.
-    fn env(&self) -> NifMessageEnv {
-        NifMessageEnv::with_module(self.owner.load(Ordering::Relaxed), ptr::null())
+    /// Reads the owner in effect. A takeover releases the one before after thread progress, which a
+    /// thread that is not managed holds up for the time of `f`.
+    fn read<R>(&self, f: impl FnOnce(&TypeOwner) -> R) -> R {
+        let _delay = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
+        f(deref(self.real.load(Ordering::Acquire)))
     }
-}
-/// `erts_nif_call_tab_lock`: the callbacks of a type being taken over run under its read lock,
-/// and the load commits `fn_real` under its write lock.
-// Port of erts/emulator/beam/erl_nif.c (erts_nif_call_tab_lock, nif_call_table_init), OTP-29.1.1.
-pub fn erts_nif_call_tab_lock() -> std::pin::Pin<&'static ErtsRwMtx> {
-    ERTS_NIF_CALL_TAB_LOCK.get()
-}
-static ERTS_NIF_CALL_TAB_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-/// `erts_rwmtx_init_opt(&erts_nif_call_tab_lock, ..)` of `nif_call_table_init`; the table that
-/// the lock guards is initialised by the same function in the emulator crate.
-// Port of erts/emulator/beam/erl_nif.c (nif_call_table_init), OTP-29.1.1.
-pub fn erts_nif_call_tab_lock_init() {
-    ERTS_NIF_CALL_TAB_LOCK.init(EthrRwMutexOptions {
-        lived: EthrRwMutexLived::Long,
-        ..Default::default()
-    });
-}
-/// The type of the resource whose user data is `obj` (`DATA_TO_RESOURCE(obj)->type`).
-fn type_of_data(obj: *mut c_void) -> *const ResourceType {
-    crate::raw::with_resource(obj, |bin| {
-        Arc::as_ptr(
-            &bin.downcast_ref::<Resource>()
-                .expect("a resource binary")
-                .kind,
-        )
-    })
-    .expect("a resource binary")
-}
-// Port of erts/emulator/beam/erl_nif.c (resource_dtor_during_takeover), OTP-29.1.1.
-extern "C" fn resource_dtor_during_takeover(env: *mut ErlNifEnv, obj: *mut c_void) {
-    let rt = crate::raw::deref(type_of_data(obj));
-    let _tab = erts_nif_call_tab_lock().read();
-    if let Some(dtor) = rt.fn_real.dtor() {
-        crate::raw::call_dtor(dtor, env, obj);
+    /// What a callback of a resource uses: `type->owner` for its environment and `type->fn`, both
+    /// of one library. The caller holds the result until the callback returned.
+    ///
+    /// The load that takes the type over and the purge of the library wait for a callback on a
+    /// normal scheduler. They do not wait for one on a dirty scheduler or on a thread of a library:
+    /// erts closes the library while such a callback runs, here it has a reference.
+    // Port of erts/emulator/beam/erl_nif.c:3016-3021 (run_resource_dtor), 3037-3038
+    // (erts_resource_stop), 3105-3111 (erts_fire_nif_monitor) and 3296-3300
+    // (enif_dynamic_resource_call), OTP-29.1.1.
+    fn in_effect(&self) -> InEffect {
+        self.read(|real| {
+            let referenced =
+                have_callbacks(&real.callbacks) && !arinsal_thr_progress::is_managed_thread();
+            if referenced {
+                deref(real.owner).ref_dynlib();
+                deref(real.owner).ref_nifmod();
+            }
+            InEffect {
+                owner: real.owner,
+                callbacks: real.callbacks,
+                referenced,
+            }
+        })
     }
-}
-// Port of erts/emulator/beam/erl_nif.c (resource_stop_during_takeover), OTP-29.1.1.
-extern "C" fn resource_stop_during_takeover(
-    env: *mut ErlNifEnv,
-    obj: *mut c_void,
-    event: c_int,
-    is_direct_call: c_int,
-) {
-    let rt = crate::raw::deref(type_of_data(obj));
-    let _tab = erts_nif_call_tab_lock().read();
-    if let Some(stop) = rt.fn_real.stop() {
-        crate::raw::call_stop(stop, env, obj, event, is_direct_call);
-    }
-}
-// Port of erts/emulator/beam/erl_nif.c (resource_down_during_takeover), OTP-29.1.1.
-extern "C" fn resource_down_during_takeover(
-    env: *mut ErlNifEnv,
-    obj: *mut c_void,
-    pid: *mut c_void,
-    mon: *mut c_void,
-) {
-    let rt = crate::raw::deref(type_of_data(obj));
-    let _tab = erts_nif_call_tab_lock().read();
-    if let Some(down) = rt.fn_real.down() {
-        crate::raw::call_down(down, env, obj, pid, mon);
-    }
-}
-// Port of erts/emulator/beam/erl_nif.c (resource_dyncall_during_takeover), OTP-29.1.1.
-extern "C" fn resource_dyncall_during_takeover(
-    env: *mut ErlNifEnv,
-    obj: *mut c_void,
-    call_data: *mut c_void,
-) {
-    let rt = crate::raw::deref(type_of_data(obj));
-    let _tab = erts_nif_call_tab_lock().read();
-    if let Some(dyncall) = rt.fn_real.dyncall() {
-        crate::raw::call_dyncall(dyncall, env, obj, call_data);
-    }
-}
-/// Port of erts/emulator/beam/erl_nif.c:2620 (steal_resource_type): the type leaves its owner.
-fn steal_resource_type(ty: &ResourceType) {
-    let owner = ty.owner.load(Ordering::Relaxed);
-    crate::raw::steal_resource_type(owner, ty.fn_real.dtor().is_some());
 }
 /// Port of erts/emulator/beam/erl_nif.c:2879 (rollback_opened_resource_types).
 pub(crate) fn rollback_opened(opened: Vec<OpenedType>) {
     // A created type was never published: dropping the entry frees it.
     drop(opened);
 }
+/// A library may open one type more than once in a load. erts walks its list from the last to the
+/// first, so the first one decides: whether `opened[i]` is another opening after that.
+fn opened_again(opened: &[OpenedType], i: usize) -> bool {
+    opened[..i]
+        .iter()
+        .any(|first| Arc::ptr_eq(&first.ty, &opened[i].ty))
+}
 /// Port of erts/emulator/beam/erl_nif.c:2807 (prepare_opened_rt), OTP-29.1.1: link created
-/// types, steal taken-over ones and route their callbacks through the lock wrappers.
-pub(crate) fn prepare_opened_rt(opened: &[OpenedType], owner: &ErtsModuleNif) {
-    for entry in opened.iter().rev() {
-        let ty = &entry.ty;
-        if entry.op == 1 {
-            ty.fn_.set(&entry.callbacks);
-            ty.fn_real.set(&entry.callbacks);
+/// types and take the references of `owner`. No type changes yet.
+pub(crate) fn prepare_opened_rt(opened: &mut [OpenedType], owner: &ErtsModuleNif) {
+    for i in (0..opened.len()).rev() {
+        if opened_again(opened, i) {
+            continue;
+        }
+        let entry = &mut opened[i];
+        entry.next = Some(Box::new(TypeOwner::new(owner, entry.callbacks)));
+        if entry.op == ERL_NIF_RT_CREATE {
             // Port of erts/emulator/beam/erl_nif.c:2814-2820: CREATE inserts at the head of
             // `resource_type_list`. Two types may share a name (`zstd_nif.c` registers both
             // dict types as "ZstdCompressDict"); `find_resource_type` returns the newer one.
-            crate::raw::with_resource_type_list(|list| list.insert(0, Arc::clone(ty)));
-        } else {
-            steal_resource_type(ty);
-            // Prepare for atomic change of callbacks with lock-wrappers.
-            ty.fn_.set_takeover_wrappers();
+            crate::raw::with_resource_type_list(|list| list.insert(0, Arc::clone(&entry.ty)));
         }
-        ty.owner
-            .store(ptr::from_ref(owner).cast_mut(), Ordering::Relaxed);
-        if have_callbacks(&entry.callbacks) {
-            owner.ref_dynlib();
-        }
-        owner.ref_nifmod();
     }
 }
 /// Port of erts/emulator/beam/erl_nif.c:2848 (commit_opened_rt), OTP-29.1.1: the atomic change
-/// from old to new callbacks, under the write lock of `erts_nif_call_tab_lock`.
-pub(crate) fn commit_opened_rt(opened: &[OpenedType]) {
-    for entry in opened {
-        if entry.op == 2 {
-            entry.ty.fn_real.set(&entry.callbacks);
-        }
-    }
+/// from the old owner and its callbacks to the new. Returns the old owners.
+pub(crate) fn commit_opened_rt(opened: Vec<OpenedType>) -> RetiredOwners {
+    RetiredOwners(
+        opened
+            .into_iter()
+            .filter_map(|entry| {
+                let next = Box::into_raw(entry.next?);
+                Some(entry.ty.real.swap(next, Ordering::AcqRel))
+            })
+            .collect(),
+    )
 }
-/// Port of erts/emulator/beam/erl_nif.c:2865 (cleanup_opened_rt), OTP-29.1.1: let callbacks be
-/// called directly without locking.
-pub(crate) fn cleanup_opened_rt(opened: Vec<OpenedType>) {
-    for entry in opened {
-        if entry.op == 2 {
-            entry.ty.fn_.set(&entry.callbacks);
-        }
+/// Owners that types had until a load took them over; another thread may be reading them.
+#[must_use]
+pub struct RetiredOwners(Vec<*mut TypeOwner>);
+impl RetiredOwners {
+    /// `steal_resource_type` for each of them after thread progress. Runs on a normal scheduler.
+    pub fn release_later(self) {
+        self.0
+            .into_iter()
+            .for_each(crate::raw::free_type_owner_later);
+    }
+    /// The same at once, for a standalone library, which no other thread uses.
+    pub(crate) fn release(self) {
+        self.0.into_iter().for_each(crate::raw::free_type_owner);
     }
 }
 /// Port of erts/emulator/beam/erl_nif.c:5345-5366 (erts_unload_nif): the purged library's
@@ -252,7 +213,7 @@ pub(crate) fn cleanup_opened_rt(opened: Vec<OpenedType>) {
 pub(crate) fn unload_types(owner: &ErtsModuleNif) {
     // The instance still owns both references while unlinked types drop theirs.
     crate::raw::with_resource_type_list(|list| {
-        list.retain(|ty| !ptr::eq(ty.owner.load(Ordering::Relaxed), owner));
+        list.retain(|ty| !ty.read(|real| ptr::eq(real.owner, owner)));
     });
 }
 
@@ -306,14 +267,15 @@ pub(crate) fn run_resource_dtor(bin: ZeroCountMagicBin) {
         .downcast_ref::<Resource>()
         .expect("a resource binary");
     let kind = &resource.kind;
-    if let Some(dtor) = kind.fn_.dtor() {
-        let mut message = kind.env();
+    let in_effect = kind.in_effect();
+    if let Some(dtor) = in_effect.callbacks.dtor {
         crate::raw::call_resource_destructor(
             dtor,
-            message.env(),
+            in_effect.env().env(),
             resource_data(bin.header()).cast(),
         );
     }
+    drop(in_effect);
     crate::raw::free_resource_binary(bin);
 }
 
@@ -402,19 +364,17 @@ pub fn resource_stop_data(data: usize, event: i32, direct: bool) -> bool {
 fn erts_resource_stop(bin: &MagicBin, event: i32, direct: bool) -> bool {
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
     let kind = &resource.kind;
-    let Some(callback) = kind.fn_.stop() else {
+    let in_effect = kind.in_effect();
+    let Some(callback) = in_effect.callbacks.stop else {
         return false;
     };
-    let mut message = kind.env();
-    // SAFETY: the NIF callback sees a live environment and resource allocation.
-    unsafe {
-        callback(
-            message.env(),
-            resource_data(bin).cast(),
-            event,
-            i32::from(direct),
-        )
-    };
+    crate::raw::call_stop(
+        callback,
+        in_effect.env().env(),
+        resource_data(bin).cast(),
+        event,
+        c_int::from(direct),
+    );
     true
 }
 /// Port of erts/emulator/beam/erl_nif.c:2506 (find_resource_type), OTP-29.1.1: the first type
@@ -517,9 +477,7 @@ fn open_resource_type_op(
     let (op, ty) = match find_resource_type(module_am, name_am) {
         None if flags & ERL_NIF_RT_CREATE != 0 => {
             let ty = Arc::new(ResourceType {
-                fn_: TypeCallbacks::default(),
-                fn_real: TypeCallbacks::default(),
-                owner: AtomicPtr::new(ptr::null_mut()),
+                real: AtomicPtr::new(Box::into_raw(Box::new(TypeOwner::none()))),
                 module: module_am,
                 name: name_am,
             });
@@ -548,11 +506,12 @@ fn open_resource_type_op(
         callbacks.dtor = Some(resource_dtor_nop);
     }
     let address = type_address(&ty);
-    owner
-        .opened_rt_list
-        .lock()
-        .unwrap()
-        .push(OpenedType { op, ty, callbacks });
+    owner.opened_rt_list.lock().unwrap().push(OpenedType {
+        op,
+        ty,
+        callbacks,
+        next: None,
+    });
     (op, address)
 }
 /// `ERL_NIF_RT_CREATE` and `ERL_NIF_RT_TAKEOVER` (erl_nif.h).
@@ -564,7 +523,7 @@ const ERL_NIF_RT_TAKEOVER: c_int = 2;
 #[inline(never)]
 pub extern "C" fn enif_alloc_resource(kind: *mut c_void, size: usize) -> *mut c_void {
     let kind = type_ref(kind);
-    let has_down = kind.fn_.down().is_some();
+    let has_down = kind.read(|real| real.callbacks.down.is_some());
     let orig_size = resource_magic_orig_size(size, has_down);
     let trailing = orig_size - resource_magic_orig_size(0, false);
     let bin = MagicBin::with_trailing_and_refn(
@@ -661,7 +620,8 @@ pub extern "C" fn enif_dynamic_resource_call(
     if rt.module != rt_module_atom || rt.name != rt_name_atom {
         return 1;
     }
-    let Some(dyncall) = rt.fn_.dyncall() else {
+    let in_effect = rt.in_effect();
+    let Some(dyncall) = in_effect.callbacks.dyncall else {
         return 1;
     };
     crate::raw::call_dyncall(dyncall, e, resource_data(mbin).cast(), call_data);
@@ -683,18 +643,17 @@ pub(crate) fn retain_exports() {
 pub(crate) fn call_down(bin: &MagicBin, mut pid: Term, monitor: &mut ErlNifMonitor) {
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
     let kind = &resource.kind;
-    let callback = kind
-        .fn_
-        .down()
-        .expect("a monitored resource has a down callback");
-    let mut message = kind.env();
-    crate::raw::call_down(
-        callback,
-        message.env(),
-        resource_data(bin).cast(),
-        ptr::from_mut(&mut pid).cast(),
-        ptr::from_mut(monitor).cast(),
-    );
+    let in_effect = kind.in_effect();
+    // A library that took the type over may have no `down`.
+    if let Some(down) = in_effect.callbacks.down {
+        crate::raw::call_down(
+            down,
+            in_effect.env().env(),
+            resource_data(bin).cast(),
+            ptr::from_mut(&mut pid).cast(),
+            ptr::from_mut(monitor).cast(),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -261,5 +261,6 @@ impl AllctrState {
                 || crr.start() == self.main_carrier
         );
         self.link_free_in(crr, start, size);
+        self.schedule_free_pages(crr, size);
     }
 }

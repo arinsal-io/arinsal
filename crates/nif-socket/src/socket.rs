@@ -1,5 +1,6 @@
 //! Port of erts/emulator/nifs/common/prim_socket_nif.c and nifs/unix/unix_socket_syncio.c.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::io;
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
@@ -94,29 +95,31 @@ impl Drop for CntLock {
     }
 }
 
-/// `data`.
-pub(crate) static DATA: ESockData = ESockData {
-    dbg: AtomicBool::new(false),
-    use_reg: AtomicBool::new(true),
-    eei: AtomicBool::new(false),
-    reg_pid: AtomicU64::new(0),
-    iov_max: AtomicI32::new(0),
-    iow: AtomicBool::new(false),
-    protocols_mtx: AtomicPtr::new(std::ptr::null_mut()),
-    cnt_mtx: AtomicPtr::new(std::ptr::null_mut()),
-    num_sockets: AtomicU64::new(0),
-    num_type_streams: AtomicU64::new(0),
-    num_type_dgrams: AtomicU64::new(0),
-    num_type_seq_pkgs: AtomicU64::new(0),
-    num_domain_inet: AtomicU64::new(0),
-    num_domain_inet6: AtomicU64::new(0),
-    num_domain_local: AtomicU64::new(0),
-    num_proto_ip: AtomicU64::new(0),
-    num_proto_tcp: AtomicU64::new(0),
-    num_proto_udp: AtomicU64::new(0),
-    num_proto_sctp: AtomicU64::new(0),
-    sock_dbg: AtomicBool::new(false),
-};
+erts_cache_aligned! {
+    /// `data`.
+    pub(crate) static DATA: ESockData = ESockData {
+        dbg: AtomicBool::new(false),
+        use_reg: AtomicBool::new(true),
+        eei: AtomicBool::new(false),
+        reg_pid: AtomicU64::new(0),
+        iov_max: AtomicI32::new(0),
+        iow: AtomicBool::new(false),
+        protocols_mtx: AtomicPtr::new(std::ptr::null_mut()),
+        cnt_mtx: AtomicPtr::new(std::ptr::null_mut()),
+        num_sockets: AtomicU64::new(0),
+        num_type_streams: AtomicU64::new(0),
+        num_type_dgrams: AtomicU64::new(0),
+        num_type_seq_pkgs: AtomicU64::new(0),
+        num_domain_inet: AtomicU64::new(0),
+        num_domain_inet6: AtomicU64::new(0),
+        num_domain_local: AtomicU64::new(0),
+        num_proto_ip: AtomicU64::new(0),
+        num_proto_tcp: AtomicU64::new(0),
+        num_proto_udp: AtomicU64::new(0),
+        num_proto_sctp: AtomicU64::new(0),
+        sock_dbg: AtomicBool::new(false),
+    };
+}
 
 /// Socket state bits, `ESOCK_STATE_*`.
 #[allow(dead_code)]

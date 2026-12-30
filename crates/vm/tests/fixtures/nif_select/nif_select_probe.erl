@@ -1,5 +1,6 @@
 -module(nif_select_probe).
 -export([run/0, migration_boundary/0, fallback_stop/0, select_error/0, select_msg_env/0]).
+-export([make_pipe/0, select_fd/4, transfer/2, read_loop/3]). % for exchange_beside.erl
 -nifs([make_pipe/0, open_file/0, stop_direct/0, select_fd/4, select_x/5, close_end/2, transfer/2, pollsets/1]).
 -on_load(init/0).
 

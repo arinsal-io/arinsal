@@ -13,6 +13,7 @@ use crate::Term;
 use crate::raw::{OffHeapHeader, halloc_uninit};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::pin::Pin;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -35,14 +36,18 @@ mod raw;
 use raw as chunk;
 use raw::read;
 
-/// `global_literal_lock`: protects the newest chunk and its bump pointer from concurrent
-/// access from [`global_literal_allocate`] to [`GlobalLiteralBuild::register`].
-static GLOBAL_LITERAL_LOCK: ErtsMtx = ErtsMtx::new();
+erts_cache_aligned! {
+    /// `global_literal_lock`: protects the newest chunk and its bump pointer from concurrent
+    /// access from [`global_literal_allocate`] to [`GlobalLiteralBuild::register`].
+    static GLOBAL_LITERAL_LOCK: ErtsMtx = ErtsMtx::new();
+}
 
-/// `global_literal_chunk`: the newest chunk, 0 before `init_global_literals`; each chunk links
-/// to the next older one. Written under [`GLOBAL_LITERAL_LOCK`], read by the crash dump
-/// without it.
-static GLOBAL_LITERAL_CHUNK: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    /// `global_literal_chunk`: the newest chunk, 0 before `init_global_literals`; each chunk links
+    /// to the next older one. Written under [`GLOBAL_LITERAL_LOCK`], read by the crash dump
+    /// without it.
+    static GLOBAL_LITERAL_CHUNK: AtomicUsize = AtomicUsize::new(0);
+}
 
 /// `expand_shared_global_literal_area(heap_size)`: link a new chunk of `heap_size` words in
 /// front of the list.
@@ -75,7 +80,7 @@ pub struct GlobalLiteralBuild {
 /// [`GlobalLiteralBuild::register`] when done.
 // Port of erl_global_literals.c (erts_global_literal_allocate), OTP-29.1.1.
 pub fn global_literal_allocate(heap_size: usize) -> GlobalLiteralBuild {
-    let held = Pin::static_ref(&GLOBAL_LITERAL_LOCK).lock();
+    let held = Pin::static_ref(&*GLOBAL_LITERAL_LOCK).lock();
     let current = GLOBAL_LITERAL_CHUNK.load(Ordering::Relaxed);
     assert_ne!(current, 0, "init_global_literals ran");
     if (chunk::chunk_end(current) - chunk::end(current)) / size_of::<u64>() < heap_size {

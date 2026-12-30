@@ -7,7 +7,7 @@ const MODULE: &str = "internal_hash_differential";
 // Atoms are left out: their hash depends on their place in the atom table.
 const SOURCE: &str = r#"
 -module(internal_hash_differential).
--export([binaries/0, tuples/0, map_order/0, nested/0, equality/0]).
+-export([binaries/0, tuples/0, map_order/0, nested/0, equality/0, references/0]).
 
 hash(Term) ->
     erts_debug:set_internal_state(available_internal_state, true),
@@ -131,6 +131,50 @@ change(0.0) -> pick([0, 0.0, -0.0]);
 change(I) when is_integer(I) -> I + rand:uniform(2) - 1;
 change(X) -> X.
 
+%% A reference of another node with zero numbers at the end is identical to the one without them,
+%% so each has to be found by the other. `=:=`, the order and `phash2` come first, then what uses
+%% the internal hash.
+references() ->
+    [begin
+         [A, B] = [reference(Numbers) || Numbers <- [As, Bs]],
+         E = A =:= B,
+         {As, Bs, {E, A == B, A < B, erlang:phash2(A) =:= erlang:phash2(B), found(A, B)}, hashed(A, B, E)}
+     end || As <- numbers(), Bs <- numbers()].
+
+numbers() ->
+    [[N | T] || N <- [0, 7], T <- [[], [0], [0, 0], [0, 0, 0], [0, 0, 0, 0], [1], [1, 0, 0], [0, 1], [0, 1, 0, 0],
+                                   [0, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1], [1, 2, 3, 4]]].
+
+reference(Numbers) ->
+    binary_to_term(<<131, 90, (length(Numbers)):16, 119, 3, "a@h", 1:32, << <<N:32>> || N <- Numbers >>/binary>>).
+
+%% In a small map and in an ordered_set.
+found(A, B) ->
+    O = ets:new(o, [ordered_set]),
+    ets:insert(O, {A}),
+    {maps:is_key(B, #{A => x}), ets:member(O, B), lists:member(B, [A])}.
+
+%% `ok`, or what does not agree with `=:=`.
+hashed(A, B, E) ->
+    Filler = maps:from_list([{I, I} || I <- lists:seq(1, 40)]),
+    persistent_term:put({references, A}, x),
+    Uses = [{internal, hash(A) =:= hash(B)}, {nested, hash([{x, A}]) =:= hash([{x, B}])},
+            {is_key, maps:is_key(B, Filler#{A => x})}, {in_tuple, maps:is_key({B}, Filler#{{A} => x})},
+            {put, map_size(maps:put(B, y, Filler#{A => x})) =:= 41},
+            {from_list, map_size(maps:from_list([{A, x}, {B, y} | maps:to_list(Filler)])) =:= 41},
+            {merge, map_size(maps:merge(Filler#{A => x}, Filler#{B => y})) =:= 41},
+            {remove, maps:remove(B, Filler#{A => x}) =:= Filler}, {set, ets_count(set, A, B) =:= 1},
+            {bag, ets_count(bag, A, B) =:= 1}, {persistent_term, persistent_term:get({references, B}, none) =:= x}],
+    persistent_term:erase({references, A}),
+    case [Use || {Use, Same} <- Uses, Same =/= E] of [] -> ok; Wrong -> Wrong end.
+
+ets_count(Type, A, B) ->
+    T = ets:new(t, [Type]),
+    ets:insert(T, [{A}, {B}]),
+    N = ets:info(T, size),
+    ets:delete(T),
+    N.
+
 map_order() ->
     [maps:keys(maps:from_list([{Key(I), I} || I <- lists:seq(1, 200)]))
      || Key <- [fun(I) -> {I, I * 3} end, fun(I) -> {bytes(I rem 40), I} end,
@@ -151,4 +195,49 @@ fn internal_hash_and_equality_match_otp() {
             .unwrap_or_else(|error| panic!("{function}: {error}"));
         assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
     }
+}
+
+/// In erl 29.1.1 the internal hash of a reference counts the zero numbers at its end, which `=:=`
+/// does not (erl_term_hashing.c, make_internal_hash; utils.c, eq). Everything that does not use
+/// that hash is as on erl.
+#[test]
+fn references_with_zero_numbers_at_the_end_are_found() {
+    use arinsal_etf::OwnedTerm;
+
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(MODULE, "references", &[]) else {
+        panic!("references() fails on erl");
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled(MODULE, "references", &[], 1)
+        .unwrap()
+        .term;
+    // Each pair, what is as on erl, and what goes by the internal hash.
+    let split = |rows: &OwnedTerm| -> (Vec<Vec<OwnedTerm>>, Vec<OwnedTerm>) {
+        let OwnedTerm::List { elems, .. } = rows else {
+            panic!("not a list of pairs: {rows:?}");
+        };
+        let row = |row: &OwnedTerm| match row {
+            OwnedTerm::Tuple(row) => {
+                let (hashed, pair) = row.split_last().expect("a row of four");
+                (pair.to_vec(), hashed.clone())
+            }
+            row => panic!("not a pair: {row:?}"),
+        };
+        elems.iter().map(row).unzip()
+    };
+    let ((same_as_erl, on_erl), (pairs, hashed)) = (split(&expected), split(&actual));
+    assert_eq!(same_as_erl, pairs);
+    let ok = OwnedTerm::Atom("ok".into());
+    for (pair, hashed) in pairs.iter().zip(&hashed) {
+        assert_eq!(*hashed, ok, "{pair:?}");
+    }
+    assert!(
+        on_erl.iter().any(|hashed| *hashed != ok),
+        "erl has it right"
+    );
 }

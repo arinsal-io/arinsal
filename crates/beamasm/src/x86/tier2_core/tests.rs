@@ -813,3 +813,124 @@ fn is_lt_slow_path_keeps_the_erlang_stack_within_the_redzone() {
         assert_no_erlang_stack_push(&hex);
     }
 }
+
+/// A checked `bsl` by a small constant multiplies, so that the overflow flag tells; a known left
+/// operand leaves one comparison of the count with its largest shift.
+#[test]
+fn shift_left_checks_the_product_or_the_count() {
+    use arinsal_x64::enc::{R8, R9};
+    let r8 = Tier2Operand::Reg(R8);
+    let mut stats = Tier2EmitStats::default();
+    let mut code = |l, r, small| {
+        let code = t2_6_code(|ba, exit| {
+            let dst = Tier2Loc::Reg(R9);
+            ba.emit_tier2_int_arith(Tier2IntOp::Bsl, dst, l, r, small, true, exit, &mut stats);
+        });
+        t2_6_hex(&code)
+    };
+    let six = (Tier2Operand::Immed((6 << 4) | 0x0f), Tier2Fact::small(6));
+    // imul rax,r8,64; jo exit; lea rax,[rax-945]; mov r9,rax
+    assert_eq!(
+        code((r8, Tier2Fact::small(3)), six, false),
+        "49 6b c0 40 0f 80 0a 00 00 00 48 8d 80 4f fc ff ff 49 89 c1"
+    );
+    // lea rax,[r8-15]; shl rax,6; or rax,15; mov r9,rax
+    assert_eq!(
+        code((r8, Tier2Fact::small(3)), six, true),
+        "49 8d 40 f1 48 c1 e0 06 48 83 c8 0f 49 89 c1"
+    );
+    for c in 0..=63 {
+        let count = (
+            Tier2Operand::Immed((c << 4) | 0x0f),
+            Tier2Fact::small(c as i64),
+        );
+        let code = code((r8, Tier2Fact::ANY), count, false);
+        // imul rax,r8,imm32 or imm8
+        let product = code.contains("49 69 c0") || code.contains("49 6b c0");
+        assert_eq!(product, c <= 27, "bsl {c}");
+    }
+    let one = (Tier2Operand::Immed((1 << 4) | 0x0f), Tier2Fact::small(1));
+    let count = Tier2Fact {
+        union_bits: type_id::INTEGER,
+        min: Some(0),
+        max: Some(59),
+        exact_tuple_arity: None,
+    };
+    // mov rsi,r8; mov rcx,rsi; sar rcx,4; cmp rcx,58; ja exit; mov eax,16; shl rax,cl; or rax,15; mov r9,rax
+    assert_eq!(
+        code(one, (r8, count), false),
+        "4c 89 c6 48 89 f1 48 c1 f9 04 48 83 f9 3a 0f 87 0f 00 00 00 b8 10 00 00 00 48 d3 e0 48 83 c8 0f 49 89 c1"
+    );
+    let count = Tier2Fact {
+        max: Some(58),
+        ..count
+    };
+    // the same without the comparison
+    assert_eq!(
+        code(one, (r8, count), false),
+        "4c 89 c6 48 89 f1 48 c1 f9 04 b8 10 00 00 00 48 d3 e0 48 83 c8 0f 49 89 c1"
+    );
+}
+
+/// The product that stands for the shift is taken of the tagged word: it overflows exactly where
+/// the shifted integer is no small one, and otherwise has it above the tag bits it takes away.
+#[test]
+fn the_product_of_the_tagged_word_overflows_as_the_shift() {
+    let small = i128::from(arinsal_term::MIN_SMALL)..=i128::from(arinsal_term::MAX_SMALL);
+    use super::arith::PRODUCT_COUNT_MAX;
+    let carried = |c: i64| (15i64 << c) - 15;
+    assert!(fits_i32(carried(PRODUCT_COUNT_MAX)) && !fits_i32(carried(PRODUCT_COUNT_MAX + 1)));
+    for c in 0..=PRODUCT_COUNT_MAX {
+        let end = 1i64 << (59 - c);
+        for k in [-end - 1, -end, 1 - end, -1, 0, 1, end - 1, end, end + 1] {
+            if !small.contains(&i128::from(k)) {
+                continue;
+            }
+            let shifted = i128::from(k) << c;
+            let product = ((k << 4) | 15).checked_mul(1 << c);
+            assert_eq!(product.is_some(), small.contains(&shifted), "{k} bsl {c}");
+            if let Some(product) = product {
+                assert_eq!(product - ((15 << c) - 15), ((k << c) << 4) | 15);
+            }
+        }
+    }
+}
+
+/// The tests of a loop's preheader: a small, and a small that is not negative.
+#[test]
+fn small_and_from_zero_tests_read_the_register_in_place() {
+    use crate::common::tier2::TIER2_FROM_ZERO;
+    let r8 = Tier2Operand::Reg(arinsal_x64::enc::R8);
+    let number = Tier2Fact {
+        union_bits: type_id::INTEGER,
+        ..Tier2Fact::ANY
+    };
+    let mut stats = Tier2EmitStats::default();
+    let mut code = |test, fact| {
+        let code =
+            t2_6_code(|ba, fail| ba.emit_tier2_test(test, &[(r8, fact)], fail, &[], &mut stats));
+        t2_6_hex(&code)
+    };
+    let (min, max) = TIER2_FROM_ZERO;
+    let from_zero = Tier2Test::IsIntInRange { min, max };
+    // lea r10d,[r8+1]; test r10b,15; jne fail
+    assert_eq!(
+        code(Tier2Test::IsSmall, Tier2Fact::ANY),
+        "45 8d 50 01 41 f6 c2 0f 0f 85 00 00 00 00"
+    );
+    // test r8b,1; je fail
+    assert_eq!(
+        code(Tier2Test::IsSmall, number),
+        "41 f6 c0 01 0f 84 00 00 00 00"
+    );
+    // lea rax,[r8-15]; test al,15; jne fail; test rax,rax; js fail
+    assert_eq!(
+        code(from_zero, Tier2Fact::ANY),
+        "49 8d 40 f1 a8 0f 0f 85 09 00 00 00 48 85 c0 0f 88 00 00 00 00"
+    );
+    // lea rax,[r8-15]; test rax,rax; js fail
+    assert_eq!(
+        code(from_zero, Tier2Fact::small(1)),
+        "49 8d 40 f1 48 85 c0 0f 88 00 00 00 00"
+    );
+}

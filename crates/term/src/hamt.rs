@@ -1,5 +1,7 @@
 //! Read-only HAMT traversal and the shared term-level bulk constructor.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
+use crate::hamt_sort::HashSort;
+use crate::hamt_yield::{Qsort, SortKey};
 use crate::raw::{
     Cons, HashMapNode, Tuple, boxed_header, boxed_word, flatmap_view, hashmap_iterator_init,
     hashmap_iterator_next, produce_heap,
@@ -156,29 +158,29 @@ pub(crate) fn stack_bitmap(word: u64) -> u32 {
 
 /// Temporary hash/leaf record of the bulk HAMT constructors.
 ///
+/// Two of the four words of erts' `hxnode_t`. The leaves lie in the order of the input, so the
+/// address of a leaf tells its position; a run of equal hashes becomes one record, whose `val`
+/// is the collision node.
+///
 /// Port of erts/emulator/beam/erl_map.c:80 (hxnode_t), OTP-29.1.1.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HxNode {
     /// Swizzled hash (path slots from the most significant nibble).
     pub hx: u64,
-    /// Number of array entries this node stands for (collision runs).
-    pub skip: usize,
-    /// Input position; the highest position wins among duplicate keys.
-    pub i: usize,
     /// Leaf cons `[Key | Value]`, or a collision node after chunking.
     pub val: Term,
 }
 impl HxNode {
-    /// Record for the leaf `val` (a `[Key | Value]` cons) at input position `i`.
+    /// Whether the record stands for a run of equal hashes (erts: `skip > 1`).
     #[inline(always)]
-    pub fn new(key: Term, val: Term, i: usize) -> Self {
-        Self {
-            hx: swizzle_map_hash(internal_hash(key)),
-            skip: 1,
-            i,
-            val,
-        }
+    pub(crate) fn is_collision_node(&self) -> bool {
+        self.val.bits() & 3 == 2
+    }
+
+    /// Whether the leaf comes later in the input than that of `other` (erts compares `i`).
+    pub(crate) fn is_later(&self, other: &Self) -> bool {
+        self.val.bits() > other.val.bits()
     }
 }
 
@@ -236,8 +238,6 @@ pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
         slice[2 * i + 1].write(value.bits());
         hxns.push(HxNode {
             hx,
-            skip: 1,
-            i,
             val: Term::from_ptr(ptr.wrapping_add(2 * i), 1),
         });
     }
@@ -261,8 +261,6 @@ pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
         slice[2 * i + 1].write(value.bits());
         hxns.push(HxNode {
             hx,
-            skip: 1,
-            i,
             val: Term::from_ptr(ptr.wrapping_add(2 * i), 1),
         });
     }
@@ -274,12 +272,12 @@ pub(crate) fn leaf_key(leaf: Term) -> Term {
 }
 
 /// Build a HAMT from unsorted leaf records. Returns `None` when
-/// `reject_dupkeys` is set and two leaves have equal keys; otherwise the leaf
-/// with the highest input position wins.
+/// `reject_dupkeys` is set and two leaves have equal keys; otherwise the last
+/// one in the input wins.
 ///
 /// Port of erts/emulator/beam/erl_map.c:774-855 (hashmap_from_unsorted_array), OTP-29.1.1.
 pub fn hashmap_from_unsorted_array<H: HeapAlloc + ?Sized>(
-    hxns: &mut [HxNode],
+    hxns: &mut crate::raw::HxNodeArray,
     reject_dupkeys: bool,
     heap: &mut H,
 ) -> Option<Term> {
@@ -289,14 +287,47 @@ pub fn hashmap_from_unsorted_array<H: HeapAlloc + ?Sized>(
 
 /// [`hashmap_from_unsorted_array`] with the scheduler random source of the calling erts path.
 pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
-    hxns: &mut [HxNode],
+    hxns: &mut crate::raw::HxNodeArray,
     reject_dupkeys: bool,
     heap: &mut H,
     random: &mut impl FnMut() -> u32,
 ) -> Option<Term> {
+    assert!(!hxns.is_empty());
+    let equal = HashSort::new(hxns.len())
+        .step(hxns, &mut { i64::MAX }, random)
+        .expect("reductions without end");
+    if equal {
+        let unique = remove_duplicates(hxns, reject_dupkeys, random)?;
+        hxns.truncate(unique);
+    }
+    let size = hxns.len();
+    if size == 1 {
+        return Some(produce_words(heap, &one_item_head(hxns), 0));
+    }
+    if equal {
+        let elems = hashmap_from_sorted_unique_array(hxns, heap);
+        hxns.truncate(elems);
+    }
+    Some(hashmap_from_chunked_array(hxns, size, heap))
+}
+
+/// The head of a map with one item, either because the input was one or because every key
+/// repeats. The swizzled hash keeps the root slot in its top nibble.
+// Port of erts/emulator/beam/erl_map.c:840-849 (hashmap_from_unsorted_array), OTP-29.1.1.
+pub(crate) fn one_item_head(hxns: &[HxNode]) -> [u64; 3] {
+    let slot = hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
+    [head_bitmap_header(1 << slot).bits(), 1, hxns[0].val.bits()]
+}
+
+/// Leave one record for each key, in the order of the hash and, where it is the same, of the
+/// key. Returns how many there are, or `None` for a duplicate that must not be.
+// Port of erts/emulator/beam/erl_map.c:778-836 (hashmap_from_unsorted_array), OTP-29.1.1.
+fn remove_duplicates(
+    hxns: &mut [HxNode],
+    reject_dupkeys: bool,
+    random: &mut impl FnMut() -> u32,
+) -> Option<usize> {
     let n = hxns.len();
-    assert!(n > 0);
-    crate::hamt_yield::qsort_nodes(hxns, false, random);
     let mut ix = 0;
     let mut cx = 0;
     while ix < n - 1 {
@@ -305,7 +336,7 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
             while jx < n && hxns[ix].hx == hxns[jx].hx {
                 jx += 1;
             }
-            crate::hamt_yield::qsort_nodes(&mut hxns[ix..jx], true, random);
+            Qsort::new(SortKey::Key, jx - ix, random).step(&mut hxns[ix..jx], &mut { i64::MAX });
             while ix < jx {
                 let mut lx = ix;
                 loop {
@@ -317,77 +348,61 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
                     if reject_dupkeys {
                         return None;
                     }
-                    if hxns[ix].i > hxns[lx].i {
+                    if hxns[ix].is_later(&hxns[lx]) {
                         lx = ix;
                     }
                 }
-                hxns[cx].hx = hxns[lx].hx;
-                hxns[cx].val = hxns[lx].val;
+                hxns[cx] = hxns[lx];
                 cx += 1;
             }
             ix = jx;
             continue;
         }
-        if ix > cx {
-            hxns[cx].hx = hxns[ix].hx;
-            hxns[cx].val = hxns[ix].val;
-        }
+        hxns[cx] = hxns[ix];
         cx += 1;
         ix += 1;
     }
     if ix < n {
-        hxns[cx].hx = hxns[ix].hx;
-        hxns[cx].val = hxns[ix].val;
+        hxns[cx] = hxns[ix];
         cx += 1;
     }
-    if cx > 1 {
-        return Some(hashmap_from_sorted_unique_array(&mut hxns[..cx], heap));
-    }
-    // One item: the swizzled hash keeps the root slot in its top nibble.
-    let slot = hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
-    Some(produce_words(
-        heap,
-        &[head_bitmap_header(1 << slot).bits(), 1, hxns[0].val.bits()],
-        0,
-    ))
+    Some(cx)
 }
 
 // Port of erts/emulator/beam/erl_map.c:112 (HALLOC_EXTRA), OTP-29.1.1.
 const HALLOC_EXTRA: usize = 200;
 
+/// Put the leaves of each run of equal hashes in a collision node, for which one record is left.
+/// Returns how many records there are. erts keeps the array and skips the run.
 // Port of erts/emulator/beam/erl_map.c:857-911 (hashmap_from_sorted_unique_array), OTP-29.1.1.
 fn hashmap_from_sorted_unique_array<H: HeapAlloc + ?Sized>(
     hxns: &mut [HxNode],
     heap: &mut H,
-) -> Term {
+) -> usize {
     let n = hxns.len();
     let mut ix = 0;
-    let mut elems = 1;
-    while ix < n - 1 {
-        if hxns[ix].hx == hxns[ix + 1].hx {
-            let mut jx = ix + 2;
-            while jx < n && hxns[ix].hx == hxns[jx].hx {
-                jx += 1;
-            }
-            let n_colliders = jx - ix;
+    let mut elems = 0;
+    while ix < n {
+        let hx = hxns[ix].hx;
+        let mut jx = ix + 1;
+        while jx < n && hx == hxns[jx].hx {
+            jx += 1;
+        }
+        let mut val = hxns[ix].val;
+        let n_colliders = jx - ix;
+        if n_colliders > 1 {
             let (words, ptr) = produce_heap(heap, 1 + n_colliders, HALLOC_EXTRA);
             words[0].write((n_colliders as u64) << 6);
             for (word, node) in words[1..].iter_mut().zip(&hxns[ix..jx]) {
                 word.write(node.val.bits());
             }
-            hxns[ix].val = Term::from_ptr(ptr, 2);
-            hxns[ix].skip = n_colliders;
-            ix = jx;
-            if ix < n {
-                elems += 1;
-            }
-            continue;
+            val = Term::from_ptr(ptr, 2);
         }
-        hxns[ix].skip = 1;
+        hxns[elems] = HxNode { hx, val };
         elems += 1;
-        ix += 1;
+        ix = jx;
     }
-    hashmap_from_chunked_array(hxns, elems, n, heap)
+    elems
 }
 
 /// Wrap `res` in single-child bitmap nodes from level `HAMT_MAX_LEVEL - 1` down to `stop + 1`.
@@ -434,10 +449,10 @@ fn stack_node<H: HeapAlloc + ?Sized>(
 // Port of erts/emulator/beam/erl_map.c:919-1158 (hashmap_from_chunked_array), OTP-29.1.1.
 fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     hxns: &[HxNode],
-    n: usize,
     size: usize,
     heap: &mut H,
 ) -> Term {
+    let n = hxns.len();
     let mut stack: SmallVec<[u64; 16]> = SmallVec::new();
     if n == 1 {
         // Every key shares all HAMT_MAX_LEVEL hash slots.
@@ -457,8 +472,8 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
 
     let mut ix = 0;
     let mut d = 0;
-    let mut vp = hxns[ix].hx;
-    let mut v = hxns[ix + hxns[ix].skip].hx;
+    let mut vp = hxns[0].hx;
+    let mut v = hxns[1].hx;
     debug_assert!(vp > v);
     let mut slot = maskval(vp, d);
     while slot == maskval(v, d) {
@@ -467,7 +482,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
         slot = maskval(vp, d);
     }
     let mut res = hxns[ix].val;
-    if hxns[ix].skip > 1 {
+    if hxns[ix].is_collision_node() {
         res = collision_chain(res, vp, d, heap);
     }
     stack.push(res.bits());
@@ -475,12 +490,12 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
 
     for _ in 0..n - 2 {
         let mut hdr = stack_bitmap(stack.pop().expect("HAMT build stack"));
-        ix += hxns[ix].skip;
-        let vn = hxns[ix + hxns[ix].skip].hx;
+        ix += 1;
+        let vn = hxns[ix + 1].hx;
         let dn = cdepth(v, vn);
         debug_assert!(v > vn);
         res = hxns[ix].val;
-        if hxns[ix].skip > 1 {
+        if hxns[ix].is_collision_node() {
             res = collision_chain(res, v, d.max(dn), heap);
         }
         if d < dn {
@@ -511,9 +526,9 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     }
 
     let mut dn = cdepth(vp, v);
-    ix += hxns[ix].skip;
+    ix += 1;
     res = hxns[ix].val;
-    if hxns[ix].skip > 1 {
+    if hxns[ix].is_collision_node() {
         res = collision_chain(res, v, dn, heap);
     }
     let mut hdr = stack_bitmap(stack.pop().expect("HAMT build stack"));

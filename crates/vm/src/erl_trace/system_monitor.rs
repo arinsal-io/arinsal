@@ -4,9 +4,9 @@
 use super::{with_system_trace_read, with_system_trace_write};
 use crate::raw::erl_process_ffi::{
     erts_system_monitor_long_msgq_off, erts_system_monitor_long_msgq_on,
-    erts_system_monitor_long_schedule,
 };
 use crate::trace::{ErtsTraceSession, walk_sessions};
+use arinsal_erts_process::erts_system_monitor_long_schedule;
 use arinsal_term::{Term, erts_system_monitor_long_gc};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 

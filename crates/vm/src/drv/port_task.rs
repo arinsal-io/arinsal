@@ -6,6 +6,7 @@
 //! the port; the port is put on its run queue and a normal scheduler runs its tasks with
 //! the port lock held (the scheduler executes port entries between processes).
 
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -106,8 +107,10 @@ pub enum SigOp {
 /// `ErtsProc2PortSigCallback`: runs the operation or its abort; returns reductions.
 pub(crate) type SigCallback = fn(Option<Port>, u32, SigOp, &ProcSigData) -> i32;
 
-/// I/O tasks scheduled and not yet executed or aborted (`erts_port_task_outstanding_io_tasks`).
-static OUTSTANDING_IO_TASKS: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    /// I/O tasks scheduled and not yet executed or aborted (`erts_port_task_outstanding_io_tasks`).
+    static OUTSTANDING_IO_TASKS: AtomicUsize = AtomicUsize::new(0);
+}
 
 /// `erts_port_task_outstanding_io_tasks` itself: the scheduler loop reads it inline in
 /// prepare_for_sys_schedule (erts_port_task_have_outstanding_io_tasks).
@@ -1439,10 +1442,9 @@ fn execute(port: Port, scheduler_id: usize) -> PortExecution {
             }
         };
         // Port of erl_port_task.c:1750: read timestamp only when long_schedule monitor is active.
-        let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
-            .load(Ordering::Relaxed)
-            != 0)
-            .then(std::time::Instant::now);
+        let started =
+            (arinsal_erts_process::erts_system_monitor_long_schedule.load(Ordering::Relaxed) != 0)
+                .then(std::time::Instant::now);
         let (reds, op) = match work {
             Work::Input(event) => {
                 port.execute_input(&event);

@@ -3,13 +3,14 @@
 use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use std::fs;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arinsal_etf::{OwnedTerm, decode};
+use rustix::io::Errno;
 
 static STDIO: Mutex<()> = Mutex::new(());
 
@@ -180,22 +181,12 @@ fn redirect(fd: RawFd, onto: RawFd) -> SavedFd {
 }
 
 fn pipe() -> (OwnedFd, OwnedFd) {
-    let mut fds = [-1; 2];
-    // SAFETY: pipe writes two new descriptors into fds on success.
-    similar_asserts::assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    // SAFETY: both values are fresh descriptors from the successful pipe call.
-    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    rustix::pipe::pipe().unwrap()
 }
 
-fn set_nonblock(fd: RawFd) {
-    // SAFETY: fd is a pipe end still owned by the caller.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    assert!(flags >= 0);
-    similar_asserts::assert_eq!(
-        // SAFETY: the same descriptor stays open and the flag word is from F_GETFL.
-        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-    );
+fn set_nonblock(fd: &OwnedFd) {
+    let flags = rustix::fs::fcntl_getfl(fd).unwrap();
+    rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
 }
 
 fn temp_path() -> std::path::PathBuf {
@@ -255,31 +246,24 @@ fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
 /// Drains the pipe while the writer runs. `tty_write_nif` returns only after the
 /// last byte is written, so an empty pipe after `writer_returned` is the end of
 /// the output; no deadline, which would also have to cover the node boot.
-fn read_while_writing(fd: RawFd, writer_returned: &AtomicBool) -> Vec<u8> {
+fn read_while_writing(fd: &OwnedFd, writer_returned: &AtomicBool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         // Loaded before the read: an empty pipe seen afterwards is final.
         let returned = writer_returned.load(Ordering::Acquire);
-        // SAFETY: buf is writable and fd is the pipe read end kept open by the caller.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            out.extend_from_slice(&buf[..n as usize]);
-        } else if n == 0 {
-            return out;
-        } else {
-            let err = std::io::Error::last_os_error();
-            match err.kind() {
-                std::io::ErrorKind::WouldBlock if returned => return out,
-                std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
-                std::io::ErrorKind::Interrupted => {}
-                _ => panic!("{err}"),
-            }
+        match rustix::io::read(fd, &mut buf) {
+            Ok(0) => return out,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(Errno::AGAIN) if returned => return out,
+            Err(Errno::AGAIN) => std::thread::sleep(Duration::from_millis(1)),
+            Err(Errno::INTR) => {}
+            Err(err) => panic!("{err}"),
         }
     }
 }
 
-fn read_available(fd: RawFd, exact: usize) -> Vec<u8> {
+fn read_available(fd: &OwnedFd, exact: usize) -> Vec<u8> {
     let start = Instant::now();
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -287,23 +271,12 @@ fn read_available(fd: RawFd, exact: usize) -> Vec<u8> {
         if start.elapsed() > Duration::from_secs(8) {
             panic!("read {} of {exact} bytes", out.len());
         }
-        let want = exact - out.len();
-        // SAFETY: buf is writable and fd is the pipe read end kept open by the caller.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len().min(want)) };
-        if n > 0 {
-            out.extend_from_slice(&buf[..n as usize]);
-        } else if n == 0 {
-            break;
-        } else {
-            let err = std::io::Error::last_os_error();
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-            ) {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            panic!("{err}");
+        let want = buf.len().min(exact - out.len());
+        match rustix::io::read(fd, &mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(Errno::AGAIN | Errno::INTR) => std::thread::sleep(Duration::from_millis(1)),
+            Err(err) => panic!("{err}"),
         }
     }
     out
@@ -426,12 +399,12 @@ fn write_iodata_to_a_pipe_matches_erl_bytes() {
         "ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), #{write := WriterRef} = prim_tty:handles(S), {ok, _} = prim_tty:write(S, [<<\"a\">>, 10, <<\"b\\n\">>], self()), receive {WriterRef, ok} -> ok after 10000 -> timeout end, halt().",
     );
     let (read, write) = pipe();
-    set_nonblock(read.as_raw_fd());
+    set_nonblock(&read);
     let actual = {
         let _saved = redirect(1, write.as_raw_fd());
         scheduled("write_ok")
     };
-    let got = read_available(read.as_raw_fd(), expected_bytes.len());
+    let got = read_available(&read, expected_bytes.len());
     similar_asserts::assert_eq!(actual, atom("ok"));
     similar_asserts::assert_eq!(got, expected_bytes);
 }
@@ -440,16 +413,15 @@ fn write_iodata_to_a_pipe_matches_erl_bytes() {
 fn write_finishes_after_partial_nonblocking_pipe() {
     let _lock = stdio();
     let (read, write) = pipe();
-    set_nonblock(read.as_raw_fd());
-    set_nonblock(write.as_raw_fd());
+    set_nonblock(&read);
+    set_nonblock(&write);
     let expected = erl_stdout(
         &[],
         "ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), #{write := WriterRef} = prim_tty:handles(S), {ok, _} = prim_tty:write(S, [binary:copy(<<16#5a>>, 131072)], self()), receive {WriterRef, ok} -> ok after 10000 -> timeout end, halt().",
     );
-    let read_fd = read.as_raw_fd();
     let returned = Arc::new(AtomicBool::new(false));
     let writer_returned = Arc::clone(&returned);
-    let reader = std::thread::spawn(move || read_while_writing(read_fd, &writer_returned));
+    let reader = std::thread::spawn(move || read_while_writing(&read, &writer_returned));
     let actual = {
         let _saved = redirect(1, write.as_raw_fd());
         scheduled("write_big")
@@ -468,11 +440,7 @@ fn select_and_read_from_a_pipe_deliver_message_and_data() {
         "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => cooked, output => raw}), #{read := ReaderRef} = prim_tty:handles(S), ok = prim_tty:read(S), receive {ReaderRef, {data, Bin}} -> {ok, Bin} after 3000 -> timeout end end",
     );
     let (read, write) = pipe();
-    similar_asserts::assert_eq!(
-        // SAFETY: the write end is open and the five bytes remain borrowed for the call.
-        unsafe { libc::write(write.as_raw_fd(), b"hello".as_ptr().cast(), 5) },
-        5
-    );
+    similar_asserts::assert_eq!(rustix::io::write(&write, b"hello"), Ok(5));
     let actual = {
         let _saved = redirect(0, read.as_raw_fd());
         scheduled("select_read")

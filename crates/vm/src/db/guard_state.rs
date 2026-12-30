@@ -81,7 +81,7 @@ impl TableWriteGuard<'_> {
     // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
     pub(crate) fn db_unfix_table_hash(&mut self) -> isize {
         let common = self.common();
-        let counters = HashWriter::new(common);
+        let counters = HashWriter::unfixing(common);
         let fixed = &common.fix_count;
         self.hash_mut()
             .unfix(counters, || fixed.load(AtomicOrdering::Acquire) != 0)
@@ -116,7 +116,7 @@ impl TableReadGuard<'_> {
     pub(crate) fn db_unfix_table_hash(&self) -> isize {
         hash::HashTableWrite::FineLocked(
             self.hash(),
-            HashWriter::new(self.common()),
+            HashWriter::unfixing(self.common()),
             self.hash_resize_state(),
         )
         .unfix(|| self.is_fixed())

@@ -80,6 +80,37 @@ dr([], _, S) -> S.
     );
 }
 
+/// `_ = X rem Y` before `X div Y`: erlc gives both results of the pair one register, for only the
+/// quotient is used, and the loader keeps their order in `i_rem_div`. The region wrote the
+/// remainder last, and the loop went on with it as the quotient.
+#[test]
+fn tier2_unused_rem_before_div_leaves_the_quotient() {
+    assert_region_matches_erl(
+        "tier2_unused_rem",
+        r"
+-module(tier2_unused_rem).
+-export([two/2, seven/2, any/3, unused_div/2]).
+two([X | T], A) when is_integer(X) -> _ = X rem 2, two(T, [X div 2 | A]);
+two([], A) -> A.
+seven([X | T], A) when is_integer(X) -> _ = X rem 7, seven(T, [X div 7 | A]);
+seven([], A) -> A.
+any([X | T], D, A) when is_integer(X) -> _ = X rem D, any(T, D, [X div D | A]);
+any([], _, A) -> A.
+unused_div([X | T], A) when is_integer(X) -> _ = X div 7, unused_div(T, [X rem 7 | A]);
+unused_div([], A) -> A.
+",
+        "begin L = [-17, -16, -15, -3, -1, 0, 1, 2, 15, 16, 17, 1 bsl 59, 1 bsl 70], \
+         [tier2_proof_call:each(tier2_unused_rem, F, [[L, []]]) || F <- [two, seven, unused_div]] ++ \
+         tier2_proof_call:each(tier2_unused_rem, any, [[L, D, []] || D <- [1, -1, 3, 1000, 0, a]]) end",
+        &[
+            "tier2_unused_rem:two/2",
+            "tier2_unused_rem:seven/2",
+            "tier2_unused_rem:any/3",
+            "tier2_unused_rem:unused_div/2",
+        ],
+    );
+}
+
 /// `P bxor H` is the next `P`, so the loop computes it last, after `Q + H`. erlc annotates the
 /// operands of the `+` as integers because the `bxor` did not raise: the region tested them for a
 /// number by the one bit in which `[]` equals a small integer, and computed with it. Without

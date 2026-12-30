@@ -11,18 +11,28 @@ use super::{
     erts_sched_poll_enabled, erts_sched_set_wakeup_other_threshold,
     erts_sched_set_wakeup_other_type, erts_sched_wall_time_change, erts_time2reds, erts_tse_fetch,
     erts_tse_prepare_timed, erts_tse_return, erts_tse_wait, handle_aux_work, have_dirty_work,
-    immigrate, need_dirty_sig_handling, port_ref, proc_ref, psflg, run_queue,
+    immigrate, need_dirty_sig_handling, poll_spin, port_ref, proc_ref, psflg, run_queue,
     runq_check_wakeup_other, sched_active, sched_data_key, sched_stat, sched_waiting, ssi,
     suspend_scheduler, thr_progress, timer, try_steal_task, twheel,
 };
+use arinsal_thr_progress::{ErtsCacheAligned, erts_cache_aligned};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
-/// `doing_sys_schedule`: one scheduler at a time owns the scheduler pollset.
-static DOING_SYS_SCHEDULE: AtomicBool = AtomicBool::new(false);
-/// `function_calls`: reductions since the last system-level check.
-static FUNCTION_CALLS: AtomicU32 = AtomicU32::new(0);
+/// `function_calls` and `doing_sys_schedule`, neighbours in erl_process.c.
+struct SysSchedule {
+    /// `function_calls`: reductions since the last system-level check.
+    function_calls: AtomicU32,
+    /// `doing_sys_schedule`: one scheduler at a time owns the scheduler pollset.
+    doing_sys_schedule: AtomicBool,
+}
+erts_cache_aligned! {
+    static SYS_SCHEDULE: SysSchedule = SysSchedule {
+        function_calls: AtomicU32::new(0),
+        doing_sys_schedule: AtomicBool::new(false),
+    };
+}
 
 // Port of erts/emulator/beam/erl_process.c:71-84 (ERTS_SCHED_SYS_SLEEP_SPINCOUNT_*,
 // ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_*, ERTS_SCHED_TSE_SLEEP_SPINCOUNT_FACT), OTP-29.1.1.
@@ -139,7 +149,8 @@ fn prepare_for_sys_schedule() -> bool {
     let have_outstanding_io_tasks =
         || erts_port_task_outstanding_io_tasks().load(Ordering::Acquire) != 0;
     while !have_outstanding_io_tasks()
-        && DOING_SYS_SCHEDULE
+        && SYS_SCHEDULE
+            .doing_sys_schedule
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
@@ -152,24 +163,18 @@ fn prepare_for_sys_schedule() -> bool {
 }
 
 fn clear_sys_scheduling() {
-    FUNCTION_CALLS.store(0, Ordering::Release);
-    DOING_SYS_SCHEDULE.store(false, Ordering::SeqCst);
+    SYS_SCHEDULE.function_calls.store(0, Ordering::Release);
+    SYS_SCHEDULE
+        .doing_sys_schedule
+        .store(false, Ordering::SeqCst);
 }
 
 // Port of erts/emulator/beam/erl_process.c:352-390 (dirty_count, dirty_active), OTP-29.1.1.
-#[repr(align(64))]
-pub(super) struct DirtySchedulerCount {
-    pub(super) active: AtomicU32,
-}
-
-pub(super) static DIRTY_COUNT: [DirtySchedulerCount; 2] = [const {
-    DirtySchedulerCount {
-        active: AtomicU32::new(0),
-    }
-}; 2];
+pub(super) static DIRTY_COUNT: [ErtsCacheAligned<AtomicU32>; 2] =
+    [const { ErtsCacheAligned::new(AtomicU32::new(0)) }; 2];
 
 pub(super) fn dirty_active(kind: DirtyKind, add: i32) {
-    let active = &DIRTY_COUNT[kind.index()].active;
+    let active = &DIRTY_COUNT[kind.index()];
     // The dirty run queue lock serializes changes to its active count.
     active.store(
         active.load(Ordering::Relaxed).wrapping_add_signed(add),
@@ -480,7 +485,8 @@ fn charge_function_calls(esdp: &ErtsSchedulerData) -> u32 {
     if !erts_sched_poll_enabled() {
         return 0;
     }
-    FUNCTION_CALLS
+    SYS_SCHEDULE
+        .function_calls
         .fetch_add(reds, Ordering::AcqRel)
         .wrapping_add(reds)
 }
@@ -889,8 +895,11 @@ fn erts_schedule(
             None => rq.lock(),
         }
         calls = 0;
-        // Beyond erts (docs/runtime/scheduler-duties.md), which sees to them at every pass.
-        let duties = esdp.duties.are_due(esdp.reductions.load(Ordering::Relaxed));
+        // Beyond erts (docs/runtime/scheduler-duties.md), which sees to them at every pass. So
+        // does this scheduler while a thread asks all of them to stand still: the request is
+        // answered at the first switch, not after the reductions of a round.
+        let duties = esdp.duties.are_due(esdp.reductions.load(Ordering::Relaxed))
+            || thr_progress::erts_thr_progress_block_requested();
         let mut unfinished = false;
         if duties {
             fcalls = charge_function_calls(esdp);
@@ -1131,6 +1140,7 @@ pub fn erts_schedule_c_abi(
         let (next, _held) = erts_schedule(esdp, previous, calls as u32);
         // `esdp->current_process` keeps the process. BeamAsm carries its address to the
         // next erts_schedule call with MAIN still held.
+        thr_progress::erts_debug_check_code_barrier(&esdp.thr_progress_data);
         next.task_ptr()
     };
     match scheduler_data {
@@ -1259,17 +1269,25 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
                     thr_prgr_active = false;
                     erts_sched_wall_time_change(esdp, false);
                 }
-                flgs = ssi::sched_spin_wait(ssi, 0);
-                if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
+                // Beyond erts, which always blocks at once: poll_spin.rs.
+                let polled;
+                (flgs, polled) = if spincount != 0 && esdp.poll_wakes.spin_first() {
+                    poll_spin::sched_spin_wait_polling(esdp, spincount, current_time)
+                } else {
+                    (ssi::sched_spin_wait(ssi, 0), false)
+                };
+                if !polled && flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
                     flgs = ssi::sched_set_sleeptype(ssi, ssi::ERTS_SSI_FLG_POLL_SLEEPING);
                     if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
-                        erts_check_io(
+                        let had_io = erts_check_io(
                             ssi.poll_thread().expect("scheduler poll thread"),
                             // The i64 from check_next_timeout_time, round-tripped.
                             timeout_time as i64,
                             false,
                         );
+                        let polled_from = current_time;
                         current_time = scheduler_time(esdp, true);
+                        poll_spin::poll_ended(esdp, had_io, polled_from, current_time);
                     }
                 }
                 *fcalls = 0;

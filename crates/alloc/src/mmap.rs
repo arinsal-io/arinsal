@@ -8,6 +8,7 @@ use crate::raw::mmap::{
     os_munmap, os_reserve_physical, os_unreserve_physical, sys_memcpy,
 };
 use crate::raw::{ERTS_MMAP_SUPERALIGNED_SIZE, page_size};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// `ERTS_MMAPFLG_OS_ONLY`.
@@ -257,10 +258,14 @@ fn reserve_noop(_ptr: usize, _size: usize) -> bool {
 // Port of erl_mmap.c (unreserve_noop), OTP-29.1.1.
 fn unreserve_noop(_ptr: usize, _size: usize) {}
 
-/// `erts_dflt_mmapper`.
-pub static ERTS_DFLT_MMAPPER: ErtsMemMapper = ErtsMemMapper::new();
-/// `erts_literal_mmapper`.
-pub static ERTS_LITERAL_MMAPPER: ErtsMemMapper = ErtsMemMapper::new();
+erts_cache_aligned! {
+    /// `erts_dflt_mmapper`.
+    pub static ERTS_DFLT_MMAPPER: ErtsMemMapper = ErtsMemMapper::new();
+}
+erts_cache_aligned! {
+    /// `erts_literal_mmapper`.
+    pub static ERTS_LITERAL_MMAPPER: ErtsMemMapper = ErtsMemMapper::new();
+}
 // `erts_literals_start`, `erts_literals_size`.
 static ERTS_LITERALS_START: AtomicUsize = AtomicUsize::new(0);
 static ERTS_LITERALS_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -767,14 +772,23 @@ pub fn erts_mremap(
         } {
             drop(l);
             // Segment currently in wrong area (due to a previous memory shortage), move it to
-            // the right area. (remap_move() will succeed)
-            return remap_move(
+            // the right area.
+            let new_ptr = remap_move(
                 mm,
                 ERTS_MMAPFLG_SUPERCARRIER_ONLY | flags,
                 ptr,
                 old_size,
                 sizep,
             );
+            if new_ptr != 0 {
+                return new_ptr;
+            }
+            // erl_mmap.c returns NULL here ("remap_move() will succeed"), but `mm->mtx` was
+            // released after the lookup and another thread can have taken the free segment, or
+            // `reserve_physical` refused its pages. `remap_move` then left the segment and
+            // `*sizep` as they were, and the segment is resized like one that has no room in the
+            // right area (docs/runtime/segment-cache.md).
+            l = mm.lock();
         }
 
         match supercarrier_mremap(mm, &mut l, in_sa, ptr, old_size, asize) {
@@ -980,7 +994,7 @@ pub(crate) fn erts_mmap_init(mm: &'static ErtsMemMapper, init: &ErtsMMapInit) {
         l.desc.new_area_hint = end;
     }
 
-    if std::ptr::eq(mm, &ERTS_LITERAL_MMAPPER) {
+    if std::ptr::eq(mm, &raw const *ERTS_LITERAL_MMAPPER) {
         ERTS_LITERALS_START.store(fixed.sa_bot, Relaxed);
         ERTS_LITERALS_SIZE.store(fixed.sua_top - fixed.sa_bot, Relaxed);
     }

@@ -32,7 +32,7 @@ pub use install::{
     InstallBatch, InstalledRegion, InstanceTables, ModuleSnapshot, PendingInstall, Retired,
     ScanDone, ScanStep, SnapshotRequest, TablesRequest, Tier2Regions, UnlinkCause,
 };
-pub use trap::{TRAP_RATIO, TRAP_WINDOW, TrapCounters, TrapVerdict, TrapWindow};
+pub use trap::{Speculation, TRAP_RATIO, TRAP_WINDOW, TrapCounters, TrapVerdict, TrapWindow};
 
 /// Why a region was unlinked, in counter order.
 pub const UNLINK_CAUSES: [&str; 4] = [
@@ -57,8 +57,8 @@ pub const SKIP_REASONS: [&str; 9] = [
     // The install rule: the region removes no work on a hot path, or costs more than baseline on
     // one.
     "removes_no_work",
-    // The region recompiled without speculation after an exit storm stormed again: the function
-    // stays baseline.
+    // A region that assumes nothing, the last recompile after exit storms, stormed again: the
+    // function stays baseline.
     "exit_storm",
     // The region lies beyond the reach of the branch words that link it: the prologue word
     // to the region, or a resume point's patch back to the baseline.

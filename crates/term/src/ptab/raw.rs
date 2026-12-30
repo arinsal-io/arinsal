@@ -11,6 +11,7 @@ use crate::Term;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_permanent_cache_aligned_zeroed, erts_discard_pages,
 };
+use arinsal_thr_progress::ErtsCacheAligned;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -118,11 +119,11 @@ impl ErtsPTab {
         }
 
         let ptab = Self {
-            list: ErtsPTabList {
+            list: ErtsCacheAligned::new(ErtsPTabList {
                 data: PtabListData::new(),
-            },
-            vola: ErtsPTabVola { tile },
-            r: ErtsPTabR { o },
+            }),
+            vola: ErtsCacheAligned::new(ErtsPTabVola { tile }),
+            r: ErtsCacheAligned::new(ErtsPTabR { o }),
             unused: ErtsPTabUnused::new(max, legacy),
         };
         if max == PTAB_MAX_SIZE {
@@ -447,10 +448,12 @@ impl ErtsPTabStatic {
     /// `internal_pid_data` read its geometry.
     #[inline(always)]
     pub fn r_o(&self) -> &ErtsPTabReadOnlyData {
+        // `ErtsCacheAligned` begins with its value.
+        let r_o = std::mem::offset_of!(ErtsPTab, r) + std::mem::offset_of!(ErtsPTabR, o);
         let field = self
             .tab
             .get()
-            .wrapping_byte_add(std::mem::offset_of!(ErtsPTab, r.o))
+            .wrapping_byte_add(r_o)
             .cast::<ErtsPTabReadOnlyData>();
         // SAFETY: `ErtsPTabReadOnlyData` is integers and raw pointers, valid in the zeroed
         // storage and in a whole `ErtsPTab`; it is written only by `init`, before any other

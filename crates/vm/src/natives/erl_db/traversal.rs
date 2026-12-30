@@ -4,7 +4,6 @@
 use super::{DbLockKind, db_bif_fail, db_bif_get_table, db_get_table, db_switch_cret, db_unlock};
 use crate::bif_table::bif_args;
 use crate::db::DB_READ;
-use crate::natives::ets;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{ErtsCodePtr, Term, atoms};
@@ -87,10 +86,6 @@ pub(crate) extern "C" fn ets_next_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    if ets::end_of_table(key) {
-        db_unlock(tb);
-        return crate::natives::bif::bif_badarg(c_p);
-    }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_next)(&tb, key, &mut heap);
     db_unlock(tb);
@@ -112,10 +107,6 @@ pub(crate) extern "C" fn ets_prev_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    if ets::end_of_table(key) {
-        db_unlock(tb);
-        return crate::natives::bif::bif_badarg(c_p);
-    }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_prev)(&tb, key, &mut heap);
     db_unlock(tb);
@@ -171,10 +162,6 @@ pub(crate) extern "C" fn ets_next_lookup_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    if ets::end_of_table(key) {
-        db_unlock(tb);
-        return crate::natives::bif::bif_badarg(c_p);
-    }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_next_lookup)(&tb, key, &mut heap);
     db_unlock(tb);
@@ -192,10 +179,6 @@ pub(crate) extern "C" fn ets_prev_lookup_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, key] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    if ets::end_of_table(key) {
-        db_unlock(tb);
-        return crate::natives::bif::bif_badarg(c_p);
-    }
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let cret = (tb.common().meth.db_prev_lookup)(&tb, key, &mut heap);
     db_unlock(tb);

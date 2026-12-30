@@ -1029,9 +1029,11 @@ impl BeamModuleAssembler {
             });
             if self.never_one_of(lhs, type_id::CONS) || self.never_one_of(rhs, type_id::CONS) {
                 self.emit_is_boxed(unequal, SUPER_TMP);
-            } else if self.never_one_of(lhs, type_id::ALWAYS_BOXED)
-                || self.never_one_of(rhs, type_id::ALWAYS_BOXED)
+            } else if self.never_one_of(lhs, type_id::MAYBE_BOXED)
+                || self.never_one_of(rhs, type_id::MAYBE_BOXED)
             {
+                // erts asks for AlwaysBoxed here and takes two equal integers, pids or ports beyond the
+                // immediate ones for unequal when a type is "a list or an integer".
                 self.preserve_cache(&[], |this| this.code.tbnz(SUPER_TMP, 1, unequal));
             } else {
                 self.code.emit(|e| {
@@ -1650,17 +1652,15 @@ impl BeamModuleAssembler {
         self.mov_arg_to_reg(ARG2, key);
         if !self.exact_type(map, type_id::MAP) {
             let not_map = raise.unwrap_or_else(|| self.resolve_beam_label(fail));
-            if !self.always_one_of(map, type_id::ALWAYS_BOXED) {
-                self.emit_is_boxed(not_map, ARG1);
-            }
-            if self.masked_types(map, type_id::MAYBE_BOXED) != type_id::MAP {
-                self.code.emit(|e| {
-                    e.ldur(TMP1, ARG1, -2)?;
-                    e.and_imm(TMP1, TMP1, 0x3f)?;
-                    e.cmp_imm(TMP1, 0x2c, false)
-                });
-                self.code.b_cond(Cond::Ne, not_map);
-            }
+            // The BIF that erts calls here reads no claim, and a claim can be wrong: both tests
+            // stand whatever the other types are.
+            self.emit_is_boxed(not_map, ARG1);
+            self.code.emit(|e| {
+                e.ldur(TMP1, ARG1, -2)?;
+                e.and_imm(TMP1, TMP1, 0x3f)?;
+                e.cmp_imm(TMP1, 0x2c, false)
+            });
+            self.code.b_cond(Cond::Ne, not_map);
         }
         let present = if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE) {
             self.fragment_call(self.ga(GlobalLabels::IGetMapElementShared));

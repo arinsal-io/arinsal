@@ -29,7 +29,7 @@
 %%    (erl_process.c, wake_dirty_scheduler).
 -module(sig_fuzz).
 -compile([nowarn_deprecated_catch, {no_auto_import, [round/1]}]).
--export([main/1, round/1, actor/4, hibernated/1, sink/0, dirty_hog/0]).
+-export([main/1, setup/1, round/1, actor/4, hibernated/1, sink/0, dirty_hog/0]).
 
 -define(MAXU, 96).
 -define(CELLS, 4).
@@ -61,13 +61,17 @@ main([From0, Count0 | Rest]) ->
                 [S | _] -> erlang:monotonic_time(second) + list_to_integer(S);
                 [] -> infinity
             end,
-    persistent_term:put(sf_avoid, lists:member("erl", Rest)),
-    erts_debug:set_internal_state(available_internal_state, true),
-    ets:new(sf_cov, [public, named_table, {write_concurrency, true}]),
+    setup(lists:member("erl", Rest)),
     {Done, Bad} = rounds(From, From + Count, Until, 0, 0),
     Cov = lists:sort(ets:tab2list(sf_cov)),
     io:format("coverage ~w~nrounds=~w violations=~w~n", [Cov, Done, Bad]),
     halt(case Bad of 0 -> 0; _ -> 1 end).
+
+%% Before the first round of a node; `Avoid` leaves out what `erl` does wrong.
+setup(Avoid) ->
+    persistent_term:put(sf_avoid, Avoid),
+    erts_debug:set_internal_state(available_internal_state, true),
+    ets:new(sf_cov, [public, named_table, {write_concurrency, true}]).
 
 rounds(Seed, End, _, Done, Bad) when Seed >= End -> {Done, Bad};
 rounds(Seed, End, Until, Done, Bad) ->

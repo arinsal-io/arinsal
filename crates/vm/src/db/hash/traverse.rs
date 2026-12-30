@@ -3,7 +3,7 @@
 
 use super::delete::free_term_list;
 use super::fixed_deletions::add_fixed_deletion;
-use super::{HashIter, HashModifyAction, HashStorage, HashTableWrite, RawHashIter, WriteSlots};
+use super::{HashModifyAction, HashStorage, HashTableWrite, WriteSlots};
 use crate::db::DbTableCommon;
 use crate::db::dbterm::TmpDbTerm;
 use crate::db::dbterm::raw_lockless::LazySection;
@@ -205,41 +205,6 @@ impl HashTableWrite<'_> {
 }
 
 impl HashStorage {
-    /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
-    pub(super) fn is_valid_slot(&self, slot: usize) -> bool {
-        slot <= self.nactive()
-    }
-
-    /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
-    pub(super) fn slot_for_key(&self, key: Term) -> usize {
-        self.slot_index(Self::make_hash(key))
-    }
-
-    /// Objects of one slot in traversal order, optionally with fixed-table pseudo-deleted ones.
-    ///
-    /// Port of erts/emulator/beam/erl_db_hash.c (db_next_hash), OTP-29.1.1: a
-    /// traversal step only walks the key's own bucket and the following buckets, never the
-    /// whole table.
-    pub(super) fn try_with_slot_ordered<E>(
-        &self,
-        slot: usize,
-        with_deleted: bool,
-        mut visit: impl FnMut(&StoredTerm, bool) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.with_bucket(slot, |bucket| {
-            for node in (RawHashIter {
-                next: bucket.head.as_deref(),
-            }) {
-                let deleted = node.prefix.pseudo_deleted();
-                if with_deleted || !deleted {
-                    visit(node, deleted)?;
-                }
-            }
-            Ok(())
-        })
-        .unwrap_or(Ok(()))
-    }
-
     /// Visit consecutive buckets assigned to one lock, keeping its read guard until the
     /// traversal leaves that stripe or stops at a bucket boundary.
     // Port of erts/emulator/beam/erl_db_hash.c:1835 (match_traverse), :1973
@@ -343,9 +308,28 @@ impl HashStorage {
         Ok((end, got))
     }
 
+    /// The bucket after `slot` of a walk over the table, `None` after the last one: all buckets of
+    /// one lock, then those of the next, so that each lock is taken once.
+    ///
+    /// `nlocks` stays the same as long as the caller holds the table lock or a fixation.
     // Port of erts/emulator/beam/erl_db_hash.c:539 (next_slot), OTP-29.1.1.
     #[inline]
-    fn next_slot<'a>(&'a self, slot: usize, lock: &mut HashReadLock<'a>) -> Option<usize> {
+    pub(super) fn next_slot<'a>(
+        &'a self,
+        slot: usize,
+        lock: &mut HashReadLock<'a>,
+    ) -> Option<usize> {
+        self.next_slot_rlock(slot, lock, |slot| self.locks.read(slot))
+    }
+
+    /// [`Self::next_slot`] with the `RLOCK_HASH` of the caller.
+    #[inline(always)]
+    pub(super) fn next_slot_rlock<'a>(
+        &'a self,
+        slot: usize,
+        lock: &mut HashReadLock<'a>,
+        rlock_hash: impl FnOnce(usize) -> HashReadLock<'a>,
+    ) -> Option<usize> {
         let nlocks = self.locks.count();
         let slot = slot + nlocks;
         if slot < self.nactive() {
@@ -356,27 +340,7 @@ impl HashStorage {
         if slot == 0 {
             return None;
         }
-        *lock = self.locks.read(slot);
+        *lock = rlock_hash(slot);
         Some(slot)
-    }
-
-    /// First live object of the first non-empty slot at or after `slot`, in traversal order.
-    pub(super) fn with_first_from_slot<R>(
-        &self,
-        slot: usize,
-        mut visit: impl FnMut(&StoredTerm) -> R,
-    ) -> Option<R> {
-        for slot in slot..self.nactive() {
-            if let Some(Some(result)) = self.with_bucket(slot, |bucket| {
-                HashIter {
-                    next: bucket.head.as_deref(),
-                }
-                .next()
-                .map(|node| visit(node))
-            }) {
-                return Some(result);
-            }
-        }
-        None
     }
 }

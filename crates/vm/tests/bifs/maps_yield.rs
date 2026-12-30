@@ -99,15 +99,11 @@ fn yielding_map_bifs_match_otp_29() {
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
     }
 
-    // erts_qsort seeds its pivot from scheduler-local random state, the compare
-    // function pointer and the input array address (`utils.c:3681-3688`, called by
-    // `erl_map.c:777`), so constructor yields vary between otherwise equal OTP runs of
-    // this workload (from_list 12 in 77% of runs, 13 in 23%, 14 rarely). One draw is
-    // therefore not bounded by the range of other draws, in erl either: sample both
-    // sides and require each median inside the other side's range. The sample count keeps
-    // that from failing erl against erl: resampling 4000 erl samples (each column 77% / 23%),
-    // 15 draws a side failed 0.16% of runs and 31 none of 400000. Projection-only and
-    // merge counts do not use that randomized construction path and must be equal.
+    // erts_qsort seeds its pivot from scheduler-local random state, the compare function
+    // pointer and the input array address (`utils.c:3681-3688`, called by `erl_map.c:777`), so
+    // the constructors of OTP yield 12 to 14 times in this workload. Arinsal places the records
+    // by their hash (docs/runtime/map-building.md): it still yields, but never more often.
+    // Projections and merges must yield as often as in OTP.
     const SAMPLES: usize = 31;
     let reference_counts: Vec<_> = (0..SAMPLES)
         .map(|_| trap_counts(reference.call("maps_yield_diff", "trap_count", &[])))
@@ -129,10 +125,9 @@ fn yielding_map_bifs_match_otp_29() {
     for index in [0, 1, 2, 4] {
         let expected = sorted(&reference_counts, index);
         let actual = sorted(&actual_counts, index);
-        let within = |column: &[i64], value| (column[0]..=column[SAMPLES - 1]).contains(&value);
         assert!(
-            within(&expected, actual[SAMPLES / 2]) && within(&actual, expected[SAMPLES / 2]),
-            "qsort-affected trap count at {index}: OTP {expected:?}, Arinsal {actual:?}"
+            actual[0] >= 1 && actual[SAMPLES - 1] <= expected[0],
+            "trap count of a constructor at {index}: OTP {expected:?}, Arinsal {actual:?}"
         );
     }
     for index in [3, 5, 6] {

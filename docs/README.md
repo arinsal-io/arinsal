@@ -27,10 +27,12 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [In-place map updates](runtime/maps-in-place-update.md): the map is reused when it is proved that nobody holds the old version; everybody else keeps seeing the old values
 - [ETS lookups that do not wait for each other](runtime/ets-lock-free-reads.md): a version in each row shows that a lookup got a whole row; writers lock as in OTP
 - [ETS lookups that collect first](runtime/ets-collect-first.md): a row that does not fit on the heap is copied once, after the collection it would cause
-- [Short ETS rows](runtime/ets-flat-copy.md): a row whose values fit in words is copied as one block
+- [Short ETS rows](runtime/ets-flat-copy.md): a row whose values each fit in a word is copied as one block, and an `ordered_set` is searched without asking at each node for the type of the key
 - [The hash and the comparison of a table key](runtime/table-key-hash.md): the hash values of OTP, computed in registers
 - [Finding a key in a map](runtime/map-lookup.md): the maps of OTP, searched so that the processor has less to guess
 - [Term comparison](runtime/term-comparison.md): `=:=` and the term order decided without a stack frame where no work stack is needed; the linear search of a small map by a loop for each shape of key
+- [Building a large map](runtime/map-building.md): a counting sort by the top bits of the hash in place of a quicksort, and no sort at all for pairs that come from another map
+- [Walking a large map](runtime/map-walks.md): the same batches of pairs, made by a loop that follows a pointer and writes each link once
 - [Merging large maps word by word](runtime/map-merge.md): the merge of OTP, with loads that do not wait for the stores before them
 - [The empty map literal](runtime/empty-map-literal.md): one empty map per node, shared by everybody
 
@@ -41,6 +43,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Receiving and switching on one state word](runtime/process-locks.md): one atomic word tells whether there is a new signal, so none is missed
 - [Waking a process next to its waker](runtime/wake-affinity.md): processes that wake each other in turn gather on one core, the rest spread as in OTP
 - [Schedulers that sleep beside waiting work](runtime/sleeping-schedulers.md): a scheduler that goes to sleep can always be found and woken, also with `+sub true`
+- [The scheduler that polls for I/O](runtime/polling-scheduler.md): two schedulers that exchange messages do not go to sleep between two of them
 - [Timers of `receive ... after`](runtime/receive-timers.md): a process uses its timer again; no timeout is early
 - [Leaving a `receive` with an empty queue](runtime/receive-returns.md): calls and returns in balance for the processor
 - [Calling a NIF](runtime/nif-call.md): the environment stays in place, and only what a NIF used is cleaned up
@@ -66,6 +69,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 ### Generated code
 
 - [Tier-2 JIT](runtime/tier2-jit.md): hot loops compiled a second time with known types; the first code stays for everything unusual, and tracing works as in OTP
+- [Changing code while it runs](runtime/code-changes.md): the schedulers stand still while a breakpoint, a NIF or an optimised loop is put into a function, as the processor manuals require
 - [Slot pair moves in the x86 JIT](runtime/jit-slot-pair-moves.md): values that were just written are moved word by word
 - [Appending to a binary in the JIT](runtime/binary-append.md): the steps of the runtime function in generated code
 - [Calls to a module and function known at run time](runtime/dynamic-apply.md): each scheduler remembers the entry of a function; new code and traces take effect at once
@@ -75,12 +79,14 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Periodic duties of a scheduler](runtime/scheduler-duties.md): timers, balancing and housekeeping are looked at by work done
 - [Giving memory back in batches](runtime/batched-aux-work.md): once per time slice, and at once when a scheduler is idle
 - [Thread progress on demand](runtime/thread-progress.md): the proof that memory can be freed is made when somebody asks for it
+- [Every order of a few threads](runtime/thread-orders.md): the parts without locks are run in all orders of two or three threads, with mistakes planted to show that they would be found
 - [Mutexes](runtime/mutexes.md): one futex word, a short spin before sleeping
 - [Thread-specific pointers](runtime/thread-local-words.md): one load instead of a library call
+- [Globals on cache lines of their own](runtime/shared-globals.md): the speed of messages between schedulers no longer depends on the order in which the linker places the data
 - [Freed blocks kept for the next allocation](runtime/block-cache.md): up to 16 KB of small blocks by exact size, free in all statistics
 - [Large blocks reuse the same memory](runtime/segment-cache.md): free segments that lie side by side become one, so a large heap finds its pages again
 - [Memory a node does not use](runtime/resident-memory.md): tables at full size whose pages take memory when they are used
-- [Rare branches out of the way](runtime/cold-paths.md): the same code, laid out for the instruction cache; the loop of the match interpreter and match specifications that fail in OTP; how the packaged build uses a profile
+- [Rare branches out of the way](runtime/cold-paths.md): the same code, laid out for the instruction cache; the loops of the match interpreter and of the term decoder, and match specifications that fail in OTP; how the packaged build uses a profile
 
 ## Contributing
 

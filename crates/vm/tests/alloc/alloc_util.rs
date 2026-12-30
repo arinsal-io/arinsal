@@ -166,6 +166,42 @@ fn sbc_mseg_realloc_preserves_payload_and_accounts_resize() {
     allocator.validate();
     allocator.free(resized);
 }
+/// A segment that cannot be resized is not a failed `realloc`: the block moves to a carrier from
+/// `malloc`, and the segment is freed.
+// Port of erts/emulator/beam/erl_alloc_util.c (resize_carrier: "since mseg_realloc() failed"),
+// OTP-29.1.1.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_sbc_whose_segment_cannot_be_resized_moves_to_malloc() {
+    arinsal_alloc::typed::configure(1, 0);
+    let options = AllocUtilOptions {
+        sbct: 512,
+        mmsbc: 1,
+        ..Default::default()
+    };
+    let mut allocator = AllocUtil::new(Strategy::BestFit, options);
+    let block = allocator.alloc(600).unwrap();
+    allocator.write(block, 0, &[0x5a, 0xa5]).unwrap();
+    let sbcs = |allocator: &AllocUtil| {
+        let sbcs = allocator.info(false).sbcs;
+        (sbcs.mseg_alloc_carriers, sbcs.sys_alloc_carriers)
+    };
+    assert_eq!(sbcs(&allocator), (1, 0));
+    // The system refuses to resize the mapping, and then to map a new one for it.
+    crate::os_faults::refuse_next([1, 1, 0]);
+    let resized = allocator.realloc(block, 5_000_000);
+    assert_eq!(crate::os_faults::refusals_left(), [0; 3]);
+    let resized = resized.unwrap();
+    assert_eq!(sbcs(&allocator), (0, 1));
+    let calls = allocator.info(false).calls;
+    assert_eq!((calls.mseg_realloc, calls.sys_alloc), (1, 1));
+    let mut bytes = [0; 2];
+    allocator.read(resized, 0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x5a, 0xa5]);
+    allocator.validate();
+    allocator.free(resized);
+    assert_eq!(sbcs(&allocator), (0, 0));
+}
 #[test]
 fn rmbcmt_controls_mbc_shrink_moves() {
     arinsal_alloc::typed::configure(1, 0);
@@ -721,12 +757,16 @@ fn otp_header_layout_matches_arm64_abi() {
     // RBTreeList_t/AOFF_RBTree_t 7 words, plus the footer; MBC_HEADER_SIZE with the aoff
     // carrier tree node and block root. `cpool.blocks` and `cpool.blocks_size` hold
     // `ERTS_ALC_A_COUNT` (12, `sys_alloc` included) words each.
+    //
+    // Beyond OTP, behind its 440 bytes: the state and the two links of an aoff carrier in the list
+    // of those that the next look for free pages visits (docs/runtime/resident-memory.md).
+    const LOOK_LIST: usize = 3 * WORD;
     for (strategy, min_block, mbc_header) in [
         (Strategy::GoodFit, 40, 368),
         (Strategy::Afit, 40, 368),
         (Strategy::AddressOrderBestFit, 56, 368),
         (Strategy::BestFit, 64, 368),
-        (Strategy::AoffCbf, 64, 440),
+        (Strategy::AoffCbf, 64, 440 + LOOK_LIST),
     ] {
         let mut a = AllocUtil::new(strategy, options);
         let allctr = a.owner_address();

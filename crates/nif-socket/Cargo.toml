@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+arinsal_thr_progress.workspace = true
 arinsal_drv.workspace = true
 arinsal_nif_file.workspace = true
 arinsal_nif = { path = "../nif" }

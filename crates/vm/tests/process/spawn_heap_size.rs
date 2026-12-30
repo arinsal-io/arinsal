@@ -45,3 +45,53 @@ fn spawned_process_heap_is_sized_like_erts() {
         .expect("scheduled run");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// `min_bin_vheap_size` is taken alone, as it is beside any other heap option. erl 29.1.1 ignores
+/// it then, and beside `link`, `monitor` or `message_queue_data`: the mask of the options that
+/// `erl_create_process` looks at lacks it (erl_process.h, SPO_USE_ARGS). So the expected values are
+/// those of erl with `{priority, normal}` in the list, which is the default.
+#[test]
+fn min_bin_vheap_size_is_taken_without_another_heap_option() {
+    const SOURCE: &str = r#"-module(spawn_bin_vheap).
+-export([alone/0, beside/0]).
+
+alone() -> run([]).
+beside() -> run([{priority, normal}]).
+
+run(More) ->
+    [{Opts, probe(How, Opts ++ More)}
+     || Size <- [0, 100, 46422, 46423, 100000, 4000000], How <- [spawn_opt, request],
+        Opts <- [[{min_bin_vheap_size, Size}], [{min_bin_vheap_size, Size}, link],
+                 [{message_queue_data, off_heap}, {min_bin_vheap_size, Size}]]].
+
+probe(How, Opts) ->
+    F = fun() -> receive stop -> ok end end,
+    Pid = case How of
+              spawn_opt -> spawn_opt(F, Opts);
+              request ->
+                  Id = spawn_request(F, Opts),
+                  receive {spawn_reply, Id, ok, P} -> P end
+          end,
+    %% Every other option keeps its default.
+    Info = process_info(Pid, [garbage_collection, priority, message_queue_data]),
+    Pid ! stop,
+    Info.
+"#;
+    let reference = RefErl::start().expect("erl");
+    let beam = reference
+        .compile_named("spawn_bin_vheap", SOURCE, &[])
+        .expect("compile spawn_bin_vheap");
+    reference
+        .load("spawn_bin_vheap", &beam)
+        .expect("load into erl");
+    let expected = reference.call("spawn_bin_vheap", "beside", &[]);
+    assert_ne!(reference.call("spawn_bin_vheap", "alone", &[]), expected);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
+    for function in ["beside", "alone"] {
+        let actual = vm
+            .eval_scheduled("spawn_bin_vheap", function, &[], 2)
+            .expect("scheduled run");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+    }
+}

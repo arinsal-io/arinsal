@@ -4,13 +4,26 @@
 use super::Src;
 use super::{
     BuildError, Decoded, DecodedOp, decode_const, decode_import_arity, decode_label, decode_reg,
-    decode_slots, decode_src, decode_typed_reg, decode_word,
+    decode_slots, decode_src, decode_word,
 };
 use crate::image::ImageOp;
+use arinsal_beamasm::common::args::ArgVal;
 use arinsal_beamops::beam_opcodes::*;
 use arinsal_opt_ir::{ExitReason, PureBifOp, Y0};
 use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
+
+/// The operands, in the order of the IR operation's, of the instructions beside
+/// [`arith_operand_args`](super::arith_operand_args)' whose checks the baseline leaves out by the
+/// range of an operand: `i_mul_add` and the position of `element/2`.
+pub(crate) fn range_checked_args(op: &ImageOp) -> Option<[Option<ArgVal>; 3]> {
+    let a = &op.args;
+    match op.specific {
+        op_i_mul_add_jssssd => Some([a.get(1).copied(), a.get(2).copied(), a.get(4).copied()]),
+        op_bif_element_jssd => Some([a.get(1).copied(), None, None]),
+        _ => None,
+    }
+}
 
 pub(super) fn decode_ext_op(
     op: &ImageOp,
@@ -318,7 +331,7 @@ pub(super) fn decode_ext_op(
         | op_i_call_fun2_entry_FtStt => {
             let tag = decode_const(a[0], op, i)?;
             let arity = decode_slots(a[1], op, i)?;
-            let fun_reg = decode_typed_reg(a[2], op, i)?;
+            let fun_reg = decode_reg(a[2], op, i)?;
             let linear_slot = a
                 .get(3)
                 .map(|&slot| decode_slots(slot, op, i).map(|y| Y0 + y))
@@ -336,7 +349,7 @@ pub(super) fn decode_ext_op(
         op_i_call_fun2_last_atSt | op_i_call_fun2_last_FtSt => {
             let tag = decode_const(a[0], op, i)?;
             let arity = decode_slots(a[1], op, i)?;
-            let fun_reg = decode_typed_reg(a[2], op, i)?;
+            let fun_reg = decode_reg(a[2], op, i)?;
             let dealloc = decode_slots(a[3], op, i)?;
             push(
                 out,

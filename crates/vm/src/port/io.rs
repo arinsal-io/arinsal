@@ -10,6 +10,7 @@ use crate::drv::{ErlDrvMonitor, mem, termspec};
 use arinsal_erts_process::MsaccState;
 use arinsal_erts_process::msacc::{erts_msacc_push_state, erts_msacc_set_state};
 use arinsal_term::raw::{ERTS_REF_THING_SIZE, erts_make_ref_in_buffer};
+use arinsal_thr_progress::erts_cache_aligned;
 pub(crate) use drv_term::{
     driver_deliver_inet_data, driver_deliver_inet_message, driver_deliver_inet_term,
 };
@@ -459,13 +460,17 @@ pub(crate) use open::*;
 pub(crate) mod driver_api;
 mod io_bytes_raw;
 
-/// `bytes_in`: driver input bytes counted on threads without scheduler data; the requesting
-/// scheduler's reply adds it.
-// Port of erts/emulator/beam/io.c:92 (static erts_atomic64_t bytes_in), OTP-29.1.1.
-static BYTES_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// `bytes_out`: driver output bytes counted on threads without scheduler data.
-// Port of erts/emulator/beam/io.c:93 (static erts_atomic64_t bytes_out), OTP-29.1.1.
-static BYTES_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+erts_cache_aligned! {
+    /// `bytes_in`: driver input bytes counted on threads without scheduler data; the requesting
+    /// scheduler's reply adds it.
+    // Port of erts/emulator/beam/io.c:92 (static erts_atomic64_t bytes_in), OTP-29.1.1.
+    static BYTES_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+}
+erts_cache_aligned! {
+    /// `bytes_out`: driver output bytes counted on threads without scheduler data.
+    // Port of erts/emulator/beam/io.c:93 (static erts_atomic64_t bytes_out), OTP-29.1.1.
+    static BYTES_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+}
 
 /// `if (esdp) esdp->io.in += size; else erts_atomic64_add_nob(&bytes_in, size);` with
 /// `esdp = erts_get_scheduler_data()`.

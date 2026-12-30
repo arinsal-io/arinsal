@@ -89,7 +89,7 @@ pub enum SchedulerSuspendResult {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SchedulerTypeCounts {
+pub(super) struct SchedulerTypeCounts {
     normal: usize,
     dirty_cpu: usize,
     dirty_io: usize,
@@ -124,9 +124,9 @@ pub(super) struct ErtsSchedSuspend {
 pub(super) static ERTS_NO_DIRTY_CPU_SCHEDULERS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) struct SchedulerSuspend {
-    online: SchedulerTypeCounts,
-    current_online: SchedulerTypeCounts,
-    active: SchedulerTypeCounts,
+    pub(super) online: SchedulerTypeCounts,
+    pub(super) current_online: SchedulerTypeCounts,
+    pub(super) active: SchedulerTypeCounts,
     chngq: ErtsProcList,
     changer: Term,
     normal_block: MultiSchedulingBlock,
@@ -530,20 +530,16 @@ pub fn erts_resume_process_locked(
 /// Total, reached online and active counts in normal, dirty CPU and dirty I/O order.
 // Port of erts/emulator/beam/erl_process.c:8130 (erts_schedulers_state), OTP-29.1.1.
 pub(crate) fn erts_schedulers_state() -> [[usize; 3]; 3] {
-    let state = schdlr_sspnd().mtx.lock();
-    let dirty_io = state.online.dirty_io;
+    let [online, current_online, active] = schdlr_sspnd().mtx.nscheds();
+    let dirty_io = online.dirty_io;
     [
-        [
-            erts_no_schedulers(),
-            state.current_online.normal,
-            state.active.normal,
-        ],
+        [erts_no_schedulers(), current_online.normal, active.normal],
         [
             ERTS_NO_DIRTY_CPU_SCHEDULERS.load(Ordering::Relaxed),
-            state.current_online.dirty_cpu,
-            state.active.dirty_cpu,
+            current_online.dirty_cpu,
+            active.dirty_cpu,
         ],
-        [dirty_io, dirty_io, state.active.dirty_io],
+        [dirty_io, dirty_io, active.dirty_io],
     ]
 }
 
@@ -1192,5 +1188,43 @@ impl Scheduler {
     // Port of erts/emulator/beam/erl_process.c:9402 (erts_resume), OTP-29.1.1.
     pub fn erts_resume_process_locked(&self, process: &ProcRef, status: &mut StatusLock<'_>) {
         process.erts_resume_locked(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// The crash dump prints the numbers of schedulers while it holds the schedulers suspended by
+    /// a signal, and one of them may own `schdlr_sspnd.mtx`. Any other thread still waits for the
+    /// owner, a dump or not.
+    #[test]
+    fn the_thread_that_dumps_reads_the_scheduler_counts_without_the_mutex() {
+        arinsal_thr_progress::ethread::ethr_ts_event_key_create();
+        let limit = std::time::Duration::from_secs(60);
+        let owned = schdlr_sspnd().mtx.lock();
+        let (counts, dumped) = mpsc::channel();
+        let ask = |dumps: bool, counts: mpsc::Sender<_>| {
+            std::thread::spawn(move || {
+                if dumps {
+                    arinsal_thr_progress::erl_init::erts_set_writing_erl_crash_dump();
+                }
+                counts.send((dumps, erts_schedulers_state())).unwrap();
+            })
+        };
+        let dumping = ask(true, counts.clone());
+        let expected = [[0; 3]; 3];
+        assert_eq!(dumped.recv_timeout(limit), Ok((true, expected)));
+        let running = ask(false, counts);
+        assert_eq!(
+            dumped.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a thread that does not dump passed the mutex"
+        );
+        drop(owned);
+        assert_eq!(dumped.recv_timeout(limit), Ok((false, expected)));
+        dumping.join().unwrap();
+        running.join().unwrap();
     }
 }

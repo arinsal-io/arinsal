@@ -9,6 +9,7 @@ use super::{
 use crate::ethr::{ethr_set_stacklimit__, stack_bounds, thread_stack_size};
 use crate::typed::ErtsAlcType;
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ffi::{CStr, c_int, c_void};
 use std::pin::Pin;
 use std::ptr;
@@ -287,7 +288,9 @@ struct XhndlList {
 }
 
 static XHNDL_LIST: AtomicPtr<XhndlList> = AtomicPtr::new(ptr::null_mut());
-static XHNDL_RWMTX: InitOnceStatic<EthrRwMutex> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static XHNDL_RWMTX: InitOnceStatic<EthrRwMutex> = InitOnceStatic::new();
+}
 
 /// `ethr_rwmutex_init(&xhndl_rwmtx)` of `ethr_late_init_common__`.
 // Port of erts/lib_src/common/ethr_aux.c (ethr_late_init_common__), OTP-29.1.1.

@@ -130,7 +130,7 @@ impl DeepDump {
                     dump_float(to, raw::word(htop + W));
                 } else if w & (TAG_HEADER_MASK - BIG_SIGN_BIT) == TAG_HEADER_POS_BIG {
                     erts_printf_buf(to, b"B");
-                    erts_printf_buf(to, &crate::erl_printf::printf_t(raw::term(term), -1));
+                    crate::erl_printf::erts_print_term(to, raw::term(term), -1);
                     erts_printf_buf(to, b"\n");
                 } else if w & BITSTRING_TAG_MASK == TAG_HEADER_HEAP_BITS {
                     let bits = erts_get_bitstring_ref(term);

@@ -24,10 +24,6 @@ pub enum BeamJitNifLoadRet {
     Yield = 2,
 }
 
-/// `Uint erts_system_monitor_long_schedule` (erl_process.h), read by the generated
-/// `schedule_next` through its address.
-pub type ErtsSystemMonitorLongSchedule = core::sync::atomic::AtomicU64;
-
 /// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)`.
 pub type AddStacktraceFn = extern "C" fn(*mut crate::ProcessHeader, Term, Term) -> Term;
 /// `const Export *apply(Process *p, Eterm *reg, ErtsCodePtr I, Uint flags)`.
@@ -262,11 +258,6 @@ pub type ErtsBxorFn = extern "C" fn(
     arinsal_term::Term,
     arinsal_term::Term,
 ) -> arinsal_term::Term;
-/// `ErtsCodePtr erts_call_nif_early(Process *c_p, const ErtsCodeInfo *ci)`.
-pub type ErtsCallNifEarlyFn = extern "C" fn(
-    *mut crate::ProcessHeader,
-    *const crate::common::beam_asm_h::ErtsCodeInfo,
-) -> usize;
 /// `void erts_call_trace_return(Process *, const ErtsCodeInfo *, Eterm, Eterm)`.
 pub type ErtsCallTraceReturnFn =
     extern "C" fn(*mut crate::ProcessHeader, *const core::ffi::c_void, Term, Term);

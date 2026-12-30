@@ -145,3 +145,27 @@ fn link_and_monitor_introspection_matches_erts() {
         "link and monitor introspection"
     );
 }
+
+/// Monitors made by name show the name, and the kinds come in the order of one walk.
+#[test]
+fn monitors_by_name_are_shown_as_in_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping monitors by name");
+        return;
+    };
+    let source = include_str!("monitors_info_names.erl");
+    let beam = reference
+        .compile_named("monitors_info_names", source, &[])
+        .expect("compile monitors_info_names");
+    reference
+        .load("monitors_info_names", &beam)
+        .expect("load monitors_info_names");
+    let expected = reference.call("monitors_info_names", "run", &[]);
+    let actual = crate::common::peer_eval(&[], &[&beam], "monitors_info_names:run()");
+    let CallResult::Ok(OwnedTerm::Tuple(parts)) = &expected else {
+        panic!("erl: {expected:?}");
+    };
+    let text = format!("{:?}", parts[0]);
+    assert!(text.contains("nonode@nohost"), "no name in {text}");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "monitors by name");
+}

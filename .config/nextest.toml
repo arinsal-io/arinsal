@@ -21,6 +21,7 @@ pty = { max-threads = 1 }
 dist = { max-threads = 1 }
 inet = { max-threads = 1 }
 binary-memory = { max-threads = 1 }
+containers = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(misc) & (test(tty::) | test(iex_shell::))"
@@ -37,3 +38,9 @@ test-group = "inet"
 [[profile.default.overrides]]
 filter = "binary(gc) & test(bin_accounting::)"
 test-group = "binary-memory"
+
+# Each test runs two containers side by side. Where the number of containers is limited, two tests
+# could each hold one and wait for the other.
+[[profile.default.overrides]]
+filter = "binary(cpu_mask) & test(moves::)"
+test-group = "containers"

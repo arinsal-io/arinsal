@@ -1,13 +1,16 @@
 //! Static staged export storage. Port of erts/emulator/beam/erl_code_staged.h, OTP-29.1.1.
 
 use arinsal_term::erl_code_staged::{StagedTable, StagedTableStatic};
+use arinsal_thr_progress::erts_cache_aligned;
 
 use super::Export;
 use arinsal_term::ExportEntry;
 
 // Port of erts/emulator/beam/erl_code_staged.h (export_tables[ERTS_NUM_CODE_IX], export_rwmutex),
 // OTP-29.1.1.
-static EXPORT_TABLES: StagedTableStatic<Export> = StagedTableStatic::new();
+erts_cache_aligned! {
+    static EXPORT_TABLES: StagedTableStatic<Export> = StagedTableStatic::new();
+}
 
 // Port of erts/emulator/beam/erl_code_staged.h (export_staged_init), OTP-29.1.1.
 pub(super) fn init() {

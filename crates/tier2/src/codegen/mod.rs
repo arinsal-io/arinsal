@@ -26,7 +26,7 @@ pub use lower::{LoweredRegion, emit_ir_into_assembler};
 
 use crate::build::{BuildError, ModuleIndex};
 use crate::emit::InstalledModule;
-use crate::facts::{FactStats, type_fact_from_arg_type};
+use crate::facts::FactStats;
 use crate::image::ReplayedModule;
 use arinsal_beamasm::common::args::ArgLabel;
 use arinsal_beamasm::common::tier2::{Tier2CodegenError, Tier2Installed};
@@ -34,10 +34,10 @@ use arinsal_beamasm::tier2_exit::Tier2EntryTargets;
 use arinsal_beamops::beam_opcodes::{
     op_i_breakpoint_trampoline, op_i_func_info_IaaI, op_i_test_yield,
 };
-use arinsal_opt_ir::{BlockId, FunctionIr, TypeFact, ValueId, VerifyError};
+use arinsal_opt_ir::{BlockId, FunctionIr, IntRange, ValueId, VerifyError};
 use arinsal_term::{ErtsFrameLayout, erts_frame_layout};
 use arinsal_tier2_rt::{
-    PcMapEntry, RegionArea, RegionMemory, RegionResumePoint, SkipReason, TrapCounters,
+    PcMapEntry, RegionArea, RegionMemory, RegionResumePoint, SkipReason, Speculation, TrapCounters,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -94,6 +94,8 @@ pub struct CodegenStats {
     pub regalloc: crate::regalloc::RegAllocStats,
     /// Loop phis whose type the self loop's entry test proves.
     pub loop_typed_phis: usize,
+    /// What the entry test assumes of them.
+    pub loop_speculation: Speculation,
     /// Whether the self loop's back edges re-run its head (loop rotation).
     pub loop_rotated: bool,
     /// The install rule's reading of the region's hot paths.
@@ -110,6 +112,10 @@ pub struct CodegenStats {
     pub bs_position_removed: usize,
     /// Match-position accesses the region adds: cursor loads and inline commits.
     pub bs_position_added: usize,
+    /// Checks the region has and the baseline leaves out because of an integer range in the
+    /// `Type` chunk ([`baseline_small_operands`]): tag tests, overflow and index checks (install
+    /// rule).
+    pub range_checks_added: usize,
     /// `bs_get_position`/`bs_set_position` instructions the region dropped: a position read
     /// computed only where it is read, and a set back to it at an unmoved cursor ([`bs_position`]).
     pub bs_positions_dropped: usize,
@@ -153,8 +159,8 @@ pub struct CompiledIrRegion {
     pub pc_entries: Box<[PcMapEntry]>,
     /// The return loops' resume points.
     pub resume_points: Box<[RegionResumePoint]>,
-    /// The region uses guarded loop types or elides cons-recursion frames.
-    pub speculative: bool,
+    /// What the region assumes and tests at its entry, or elides.
+    pub speculation: Speculation,
     /// Lowering and fact-omission statistics.
     pub stats: CodegenStats,
     /// The counters the region's entry and trap exits bump.
@@ -350,7 +356,7 @@ pub struct RegionCandidate {
     pub func_index: usize,
     ir: FunctionIr,
     build_stats: FactStats,
-    speculate: bool,
+    speculation: Speculation,
 }
 
 // The phases of a compilation are `inline(never)`. Each has one caller, so the inliner would join
@@ -359,18 +365,18 @@ pub struct RegionCandidate {
 
 /// Builds the IR of `func_index` with the module's prebuilt [`ModuleIndex`] and takes the part of
 /// the install rule that needs no code: a function whose region could not remove work is
-/// rejected here, from the replay alone. `speculate` is false for the recompile after an exit
+/// rejected here, from the replay alone. `speculation` is lower for a recompile after an exit
 /// storm.
 #[inline(never)]
 pub fn region_candidate(
     replayed: &ReplayedModule,
     func_index: usize,
     index: &ModuleIndex,
-    speculate: bool,
+    speculation: Speculation,
 ) -> Result<RegionCandidate, CodegenError> {
     let (ir, build_stats) = index.build_function_with_stats(&replayed.image, func_index)?;
     ir.verify().map_err(CodegenError::BrokenIr)?;
-    let ir = with_cons_loop(ir, speculate);
+    let ir = with_cons_loop(ir, speculation);
     if ir.cons_loop.is_some() {
         ir.verify().map_err(CodegenError::BrokenIr)?;
     }
@@ -381,7 +387,7 @@ pub fn region_candidate(
         func_index,
         ir,
         build_stats,
-        speculate,
+        speculation,
     })
 }
 
@@ -401,7 +407,7 @@ pub fn emit_candidate(
         candidate.func_index,
         &candidate.ir,
         candidate.build_stats,
-        candidate.speculate,
+        candidate.speculation,
         true,
     )
 }
@@ -409,11 +415,11 @@ pub fn emit_candidate(
 /// Body recursion that builds a list becomes a loop where a cell takes the two words of the
 /// frame it stands for: the `RA` layout's return address and `y0` (`FP_RA` frames have three
 /// words, and their test would no longer decide as the cells'). The elided frames are a
-/// speculation that the loop ends inside the region: the recompile after an exit storm keeps the
-/// frames.
+/// speculation that the loop ends inside the region: the last recompile after exit storms keeps
+/// the frames.
 #[inline(never)]
-pub fn with_cons_loop(mut ir: FunctionIr, speculate: bool) -> FunctionIr {
-    if speculate
+pub fn with_cons_loop(mut ir: FunctionIr, speculation: Speculation) -> FunctionIr {
+    if speculation >= Speculation::Types
         && erts_frame_layout() == ErtsFrameLayout::Ra
         && let Ok(found) = crate::cons_loop::ConsLoop::detect(&ir)
     {
@@ -423,7 +429,7 @@ pub fn with_cons_loop(mut ir: FunctionIr, speculate: bool) -> FunctionIr {
 }
 
 /// Emits the IR into sealed executable memory; with `require_gain`, only a region the install
-/// rule admits. A recompile after an exit storm leaves loop phis untyped.
+/// rule admits. A recompile after an exit storm assumes less of the loop phis.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn emit_compiled_ir(
@@ -434,12 +440,12 @@ pub fn emit_compiled_ir(
     func_index: usize,
     ir: &FunctionIr,
     build_stats: FactStats,
-    speculate: bool,
+    speculation: Speculation,
     require_gain: bool,
 ) -> Result<CompiledIrRegion, CodegenError> {
     let targets = entry_targets_for(replayed, installed, func_index)?;
     let func_ops = replayed.image.function_ops(func_index);
-    let op_hints = arith_operand_type_hints(&replayed.image, func_index);
+    let baseline_small = baseline_small_operands(&replayed.image, func_index);
 
     arinsal_beamjit::with_function_assembler(jit, &replayed.stp, |ba| {
         let (mut stats, mut pc_entries, resume_labels, trap) = lower::emit_ir_into_assembler(
@@ -449,9 +455,9 @@ pub fn emit_compiled_ir(
             installed.code_hdr,
             &installed.labels,
             build_stats,
-            &op_hints,
+            &baseline_small,
             func_ops,
-            speculate,
+            speculation,
         )?;
         // Lowering is the first point that knows the actual register moves, folded
         // edges and omitted checks. Reject before producing an executable region.
@@ -504,40 +510,57 @@ pub fn emit_compiled_ir(
             baseline_entry: targets.baseline_entry,
             pc_entries: pc_entries.into_boxed_slice(),
             resume_points,
-            speculative: stats.loop_typed_phis > 0 || ir.cons_loop.is_some(),
+            speculation: stats.loop_speculation.max(if ir.cons_loop.is_some() {
+                Speculation::Types
+            } else {
+                Speculation::Off
+            }),
             stats,
             trap,
         })
     })
 }
 
-/// Collects per-instruction BEAM Type-chunk operand hints (`{tr, reg, type}`) on
-/// arithmetic ops keyed by `op.code.start`, matching baseline `instr_arith.cpp`'s
-/// `exact_type` operand checks (e.g. `always_one_of(NUMBER)` single-bit tag tests).
-#[allow(non_upper_case_globals)]
-pub(crate) fn arith_operand_type_hints(
+/// The ranges of the operands of an instruction that the baseline takes for small integers
+/// (`always_small`), in the order of the IR operation's.
+pub(crate) type BaselineSmall = [Option<IntRange>; 3];
+
+/// Which checks the baseline does not have because of the integer ranges in the `Type` chunk: the
+/// operands of arithmetic and of the position of `element/2`, keyed by `op.code.start`. The ranges
+/// may be wrong ([`crate::facts`]), so the region decides nothing by them. They are for
+/// the install rule, which compares the region's checks with the baseline's.
+// Anchor: erts/emulator/beam/jit/beam_jit_common.hpp (always_small, getClampedRange), OTP-29.1.1.
+pub(crate) fn baseline_small_operands(
     image: &crate::image::ModuleImage,
     func_index: usize,
-) -> HashMap<u32, [TypeFact; 2]> {
-    let mut hints = HashMap::new();
-    let fact_of = |arg: arinsal_beamasm::common::args::ArgVal| -> TypeFact {
-        let ti = arg.type_index();
-        if ti == 0 {
-            TypeFact::ANY
-        } else {
-            type_fact_from_arg_type(&image.type_entry(ti))
+) -> HashMap<u32, BaselineSmall> {
+    let small = |arg: &arinsal_beamasm::common::args::ArgVal| -> Option<IntRange> {
+        if let Some(value) = arg.small_signed() {
+            return Some(IntRange::exact(value));
         }
+        let entry = arg
+            .is_register()
+            .then(|| image.type_entry(arg.type_index()))?;
+        if entry.union_bits != arinsal_beamasm::common::types::type_id::INTEGER {
+            return None;
+        }
+        IntRange::new(Some(entry.min?), Some(entry.max?)).filter(|r| r.is_small())
     };
-    for op in image.function_ops(func_index) {
-        let Some((lhs, rhs)) = crate::build::arith_operand_args(op) else {
-            continue;
-        };
-        let pair = [fact_of(lhs), rhs.map_or(TypeFact::ANY, fact_of)];
-        if !pair[0].is_any() || !pair[1].is_any() {
-            hints.insert(op.code.start, pair);
-        }
-    }
-    hints
+    image
+        .function_ops(func_index)
+        .iter()
+        .filter_map(|op| {
+            let operands = match crate::build::arith_operand_args(op) {
+                Some((lhs, rhs)) => [Some(lhs), rhs, None],
+                None => crate::build::range_checked_args(op)?,
+            };
+            let small = operands.map(|arg| arg.as_ref().and_then(small));
+            small
+                .iter()
+                .any(Option::is_some)
+                .then_some((op.code.start, small))
+        })
+        .collect()
 }
 
 /// Rounds a baseline instruction start offset up to a 4-byte CP boundary inside its emitted

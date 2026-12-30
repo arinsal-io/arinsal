@@ -17,7 +17,7 @@ fn info_dist_entry(
     visible: bool,
     connected: bool,
 ) -> libc::c_int {
-    use crate::erl_printf::{erts_printf_buf, erts_println, printf_t};
+    use crate::erl_printf::{erts_print_term, erts_printf_buf, erts_println};
     let header = if visible && connected {
         "=visible_node:"
     } else if connected {
@@ -27,38 +27,38 @@ fn info_dist_entry(
     };
     // dist_entry_channel_no(dep): atom_val(dep->sysname).
     erts_println!(to, "{header}{}", dep.sysname.0);
-    let sysname = printf_t(Term::atom(dep.sysname), -1);
+    let sysname = Term::atom(dep.sysname);
     let cid = dep.cid();
     if connected && cid == Term::NIL {
         erts_printf_buf(
             to,
             b"Error: Not connected node still registered as connected:",
         );
-        erts_printf_buf(to, &sysname);
+        erts_print_term(to, sysname, -1);
         erts_printf_buf(to, b"\n");
         return 0;
     }
     if !connected && cid != Term::NIL {
         erts_printf_buf(to, b"Error: Connected node not registered as connected:");
-        erts_printf_buf(to, &sysname);
+        erts_print_term(to, sysname, -1);
         erts_printf_buf(to, b"\n");
         return 0;
     }
     erts_printf_buf(to, b"Name: ");
-    erts_printf_buf(to, &sysname);
+    erts_print_term(to, sysname, -1);
     erts_printf_buf(to, b"\n");
     // erts reads `dep->mld` with no lock.
     let mld = dep.rw_unlocked().mld.as_deref();
     if !connected && cid == Term::NIL {
         if mld.is_some() {
             erts_printf_buf(to, b"Error: Got links/monitors to not connected node:");
-            erts_printf_buf(to, &sysname);
+            erts_print_term(to, sysname, -1);
             erts_printf_buf(to, b"\n");
         }
         return 0;
     }
     erts_printf_buf(to, b"Controller: ");
-    erts_printf_buf(to, &printf_t(cid, -1));
+    erts_print_term(to, cid, -1);
     erts_printf_buf(to, b"\n");
     erts_print_node_info(to, dep.sysname);
     if let Some(mld) = mld {
@@ -72,30 +72,30 @@ fn info_dist_entry(
 /// connection holds.
 // Port of erts/emulator/beam/dist.c (print_monitor_info, doit_print_monitor_info), OTP-29.1.1.
 fn print_monitor_info(to: &mut impl std::io::Write, mld: &MonLnkDist) {
-    use crate::erl_printf::{erts_printf_buf, printf_t};
+    use crate::erl_printf::{erts_print_term, erts_printf_buf};
     use crate::proc_create::{MonitorInfo, OriginMonitor};
     mld.monitors_foreach::<MonitorInfo, OriginMonitor, ()>(|mon| {
         if !mon.is_target() {
             erts_printf_buf(to, b"Remotely monitored by: ");
-            erts_printf_buf(to, &printf_t(mon.other(), -1));
+            erts_print_term(to, mon.other(), -1);
             erts_printf_buf(to, b" ");
-            erts_printf_buf(to, &printf_t(mon.watcher(), -1));
+            erts_print_term(to, mon.watcher(), -1);
             erts_printf_buf(to, b"\n");
         } else {
             erts_printf_buf(to, b"Remote monitoring: ");
-            erts_printf_buf(to, &printf_t(mon.other(), -1));
+            erts_print_term(to, mon.other(), -1);
             erts_printf_buf(to, b" ");
             match mon.port_name() {
                 Some(name) => {
                     erts_printf_buf(to, b"{");
-                    erts_printf_buf(to, &printf_t(Term::atom(name), -1));
+                    erts_print_term(to, Term::atom(name), -1);
                     erts_printf_buf(to, b", ");
                     let nodename = arinsal_term::Atom(mon.dist().nodename());
-                    erts_printf_buf(to, &printf_t(Term::atom(nodename), -1));
+                    erts_print_term(to, Term::atom(nodename), -1);
                     erts_printf_buf(to, b"}\n");
                 }
                 None => {
-                    erts_printf_buf(to, &printf_t(mon.target(), -1));
+                    erts_print_term(to, mon.target(), -1);
                     erts_printf_buf(to, b"\n");
                 }
             }
@@ -107,12 +107,12 @@ fn print_monitor_info(to: &mut impl std::io::Write, mld: &MonLnkDist) {
 /// holds.
 // Port of erts/emulator/beam/dist.c (print_link_info, doit_print_link_info), OTP-29.1.1.
 fn print_link_info(to: &mut impl std::io::Write, mld: &MonLnkDist) {
-    use crate::erl_printf::{erts_printf_buf, printf_t};
+    use crate::erl_printf::{erts_print_term, erts_printf_buf};
     mld.links_foreach(|lnk| {
         erts_printf_buf(to, b"Remote link: ");
-        erts_printf_buf(to, &printf_t(lnk.other_half_item(), -1));
+        erts_print_term(to, lnk.other_half_item(), -1);
         erts_printf_buf(to, b" ");
-        erts_printf_buf(to, &printf_t(lnk.other(), -1));
+        erts_print_term(to, lnk.other(), -1);
         erts_printf_buf(to, b"\n");
     });
 }
@@ -141,12 +141,12 @@ fn erts_print_node_info(to: &mut impl std::io::Write, sysname: arinsal_term::Ato
 /// not-connected entries walked on the dist table lists.
 // Port of erts/emulator/beam/dist.c (distribution_info), OTP-29.1.1.
 pub(crate) fn distribution_info(to: &mut impl std::io::Write) -> libc::c_int {
-    use crate::erl_printf::{erts_printf_buf, printf_t};
+    use crate::erl_printf::{erts_print_term, erts_printf_buf};
     use node_tables::DeList;
     let this_dep = node_tables::erts_this_dist_entry();
     let (this, _) = arinsal_term::this_node();
     erts_printf_buf(to, b"=node:");
-    erts_printf_buf(to, &printf_t(Term::atom(this), -1));
+    erts_print_term(to, Term::atom(this), -1);
     erts_printf_buf(to, b"\n");
     if this == arinsal_term::atoms::NONAME {
         erts_printf_buf(to, b"=no_distribution\n");

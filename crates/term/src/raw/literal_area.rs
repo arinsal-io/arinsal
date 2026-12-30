@@ -3,11 +3,14 @@
 //! Port of erts/emulator/beam/erl_gc.c (the copy-literal area global) and erl_bif_persistent.c
 //! (`delete_tuple`), OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
-static COPY_LITERAL_AREA: std::sync::atomic::AtomicPtr<crate::ErtsLiteralArea> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+erts_cache_aligned! {
+    static COPY_LITERAL_AREA: std::sync::atomic::AtomicPtr<crate::ErtsLiteralArea> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+}
 
 /// Take ownership of a published literal allocation when it leaves its table.
 ///

@@ -293,8 +293,7 @@ fn install_bifs() {
 }
 
 /// Emits the `ErtsCodeInfo`, breakpoint trampoline and `call_nif normal_fptr lib dirty_fptr`
-/// of a NIF stub for the function of `info` into `buff` (`ErtsNifBeamStub.info` followed by
-/// `.code`).
+/// for the function of `info` into `buff`, laid out as `ErtsNifBeamStub.info` and `.code`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:542-574 (beamasm_emit_call_nif),
 // OTP-29.1.1.
 pub(crate) fn beamasm_emit_call_nif(

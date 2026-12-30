@@ -701,7 +701,6 @@ pub(crate) fn insert_cursors(ir: &FunctionIr) -> Result<(FunctionIr, CursorExits
         let id = ValueId(u32::try_from(values.len()).expect("value count"));
         values.push(ValueInfo {
             kind: ValueKind::Tagged,
-            type_index: 0,
             ty: TypeFact::ANY,
         });
         id

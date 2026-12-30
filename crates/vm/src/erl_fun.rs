@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_fun.c, OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::typed::ErtsAlcType;
@@ -12,9 +13,13 @@ pub(crate) use raw::erts_get_fun_mfa;
 
 pub(crate) struct Fun;
 
-static TOTAL_ENTRIES_BYTES: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    static TOTAL_ENTRIES_BYTES: AtomicUsize = AtomicUsize::new(0);
+}
 // Port of erts/emulator/beam/erl_fun.c (fun_tables, fun_rwmutex), OTP-29.1.1.
-static FUN_TABLES: StagedTableStatic<Fun> = StagedTableStatic::new();
+erts_cache_aligned! {
+    static FUN_TABLES: StagedTableStatic<Fun> = StagedTableStatic::new();
+}
 
 impl StagedObject for Fun {
     type Object = FunEntry;

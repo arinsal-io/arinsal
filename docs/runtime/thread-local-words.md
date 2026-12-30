@@ -1,23 +1,58 @@
 # Thread-specific pointers
 
-The runtime finds the data of the current thread through a few pointers: its scheduler, its thread progress state, its allocators, its microstate accounting record, and the event it sleeps on. OTP 29.1.1 keeps them under POSIX keys and reads them with `pthread_getspecific`, a call into the C library each time.
+"Who am I?" is a question that a thread of the runtime asks surprisingly often. When it frees a block of memory, it
+has to know which allocator is its own. When it sends a signal, it has to know which scheduler it is. One database
+transaction through a connection pooler asks about 255 times.
 
-One transaction through a connection pooler reads them about 255 times: when memory of another scheduler is freed, when a signal is sent, when a lock is taken, when a scheduler looks for work.
+The answer is a pointer that never changes. This page is about the cost of reading it.
 
-Arinsal keeps these five pointers in thread-local variables of the executable. On Linux a read is one load relative to the thread register, on x86-64 and arm64 alike. On macOS a thread-local variable is found through a function of the system, so little changes there.
+## What was replaced
 
-The pointers are set in the same places as before and are null in a thread that never set them. The event has a destructor that returns it to a pool when its thread ends. It stays under its key for that, and the thread-local variable is a second copy for reading. Pointers that are read rarely, and the keys that drivers create with `erl_drv_tsd_key_create`, are still POSIX keys.
+| | OTP 29.1.1 | Arinsal |
+|---|---|---|
+| Where the pointers are | under POSIX keys (*thread-specific data*) | in *thread-local variables* of the executable |
+| Reading one | `pthread_getspecific`, a call into the C library | on Linux one load, relative to the register that points to the thread |
+| `gen_server:call/2`, one scheduler | 10,921 instructions | 8,705, and 9,139 before this change |
+| Cost | | the event of a thread is stored twice; on macOS little is gained |
 
-Nothing changes for Erlang code, drivers or NIFs.
+## Keys and variables
 
-## Measured effect
+Five pointers are read all the time: the scheduler of the thread, its thread progress state, its allocators, its
+record for microstate accounting, and the event that it sleeps on.
 
-Ryzen 7 9700X (Zen 5), interleaved runs. "Before" and "After" differ only in this change.
+OTP keeps them under keys that it creates at the start. This is the portable way, which every POSIX system offers,
+and it needs nothing from the compiler. A key is only known when the program runs, though. So each read is a call
+to a function which checks the key, finds the place for it, and checks that the key has not been deleted and
+created again in between.
 
-| Workload | OTP 29.1.1 | Before | After |
+The runtime knows its pointers when it is compiled. They can be thread-local variables of the executable. On Linux
+the memory for these is at a fixed distance from the address in a register that is different for each thread. The
+distance is a constant that the linker writes into the instruction. What is left is a load from memory that is
+always in the cache, on x86-64 and arm64 alike.
+
+macOS finds a thread-local variable through a function of the system, so little changes there.
+
+## What stays under a key
+
+A key can do one thing that a plain variable cannot: call a function when the thread ends. The event that a thread
+sleeps on needs this, because it goes back to a pool then. So the event is still stored under its key, and the
+variable is a second copy for reading. Both are set in the same place.
+
+Pointers that are read rarely are still under keys, and so is whatever drivers and NIFs store with
+`erl_drv_tsd_key_create` and `enif_tsd_key_create`. For Erlang code, drivers and NIFs nothing changes. A thread
+that never set one of the pointers reads null, as before.
+
+## Measurements
+
+AMD Ryzen 7 9700X (x86-64), interleaved runs, before and after this change alone.
+
+| Load | OTP 29.1.1 | Before | After |
 |---|---:|---:|---:|
 | `gen_server:call/2`, one scheduler, instructions | 10,921 | 9,139 | 8,705 |
 | the same, user cycles | 4,164 | 3,346 | 3,158 |
-| TCP proxy, 4 schedulers, CPU per transaction | 13.43 µs | 10.63 µs | 10.42 µs |
+| TCP proxy, 4 schedulers, CPU time per transaction | 13.43 µs | 10.63 µs | 10.42 µs |
 
-Tests: `tse_pool_fetch_use_return_and_thread_exit` in `crates/thr_progress/src/ethread.rs` checks a new thread, the end of a thread, and the reuse of its event. Every other test of the runtime reads the rest.
+## For those who change this code: the test
+
+`tse_pool_fetch_use_return_and_thread_exit` in `crates/thr_progress/src/ethread.rs` checks a new thread, the end of
+a thread, and the reuse of its event. The other pointers are read by every test of the runtime.

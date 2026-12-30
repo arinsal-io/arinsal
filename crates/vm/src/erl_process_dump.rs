@@ -357,10 +357,10 @@ impl DeepDump {
         if crate::trace::is_sensitive(process) {
             return;
         }
-        let pid = crate::erl_printf::printf_t(arinsal_term::Term::from(process.pid()), -1);
+        let pid = arinsal_term::Term::from(process.pid());
         let section = |to: &mut dyn std::io::Write, tag: &[u8]| {
             erts_printf_buf(to, tag);
-            erts_printf_buf(to, &pid);
+            crate::erl_printf::erts_print_term(to, pid, -1);
             erts_printf_buf(to, b"\n");
         };
         p.with_main_held(|c_p| {
@@ -499,10 +499,10 @@ fn dump_element(to: &mut impl std::io::Write, x: u64) {
             erts_printf_buf(to, name.as_bytes());
         } else if t.as_small().is_some() {
             erts_printf_buf(to, b"I");
-            erts_printf_buf(to, &crate::erl_printf::printf_t(t, -1));
+            crate::erl_printf::erts_print_term(to, t, -1);
         } else if t.is_pid() {
             erts_printf_buf(to, b"P");
-            erts_printf_buf(to, &crate::erl_printf::printf_t(t, -1));
+            crate::erl_printf::erts_print_term(to, t, -1);
         } else if t.is_port() {
             dump_port(to, x);
         } else if t == arinsal_term::Term::NIL {

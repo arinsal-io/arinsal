@@ -75,7 +75,7 @@ impl DeepDump {
                         raw::set_word(ptr, OUR_NIL);
                     } else if hdr & (TAG_HEADER_MASK - BIG_SIGN_BIT) == TAG_HEADER_POS_BIG {
                         erts_printf_buf(to, b"B");
-                        erts_printf_buf(to, &crate::erl_printf::printf_t(raw::term(x), -1));
+                        crate::erl_printf::erts_print_term(to, raw::term(x), -1);
                         erts_printf_buf(to, b"\n");
                         raw::set_word(ptr, OUR_NIL);
                     } else if hdr & BITSTRING_TAG_MASK == TAG_HEADER_HEAP_BITS {
@@ -95,7 +95,7 @@ impl DeepDump {
                         raw::set_word(ptr, OUR_NIL);
                     } else if hdr & TAG_HEADER_MASK == TAG_HEADER_EXTERNAL_PID {
                         erts_printf_buf(to, b"P");
-                        erts_printf_buf(to, &crate::erl_printf::printf_t(raw::term(x), -1));
+                        crate::erl_printf::erts_print_term(to, raw::term(x), -1);
                         erts_printf_buf(to, b"\n");
                         raw::set_word(ptr, OUR_NIL);
                     } else if hdr & TAG_HEADER_MASK == TAG_HEADER_EXTERNAL_PORT {

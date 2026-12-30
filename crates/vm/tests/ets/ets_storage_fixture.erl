@@ -8,6 +8,7 @@
          lock_options_single_online/0,
          ordered_walks/0, deterministic_info_keys/0, counter_records/3, compressed_updates/1,
          compressed_nested_binaries/1,
+         compressed_atoms_and_floats/1,
          select_order/2,
          match_context/0, start_host_table/0, stop_host_table/0]).
 
@@ -65,6 +66,27 @@ compressed_nested_binaries(Type) ->
     {Inserted - Empty, Updated - Empty, Replaced - Empty, memory(T) - Empty,
      Nested =:= FromLookup, Nested =:= FromElement,
      nested_binary_sizes(FromLookup), nested_binary_sizes(FromElement)}.
+
+%% A row holds an atom by its index, in two bytes below 65536 and in three above. The 70000 new
+%% atoms put the last ones above it on every node.
+compressed_atoms_and_floats(Type) ->
+    New = [list_to_atom("compressed_atom_" ++ integer_to_list(I)) || I <- lists:seq(1, 70000)],
+    High = lists:nthtail(69990, New),
+    [A, B, C | _] = High,
+    T = ets:new(t, [Type, compressed]),
+    Empty = memory(T),
+    Rows = [{1, [ok, true, false], {ok, -0.0, #{ok => 1.5}}},
+            {2, High, #{A => {B, 1.0e308}, ok => [C | A]}},
+            {3, [2.5 | High], {A, ok, B, 5.0e-324, true, C}},
+            {A, #{B => A}, [B]}],
+    true = ets:insert(T, Rows),
+    Memory = memory(T) - Empty,
+    Read = [{ets:lookup(T, K), ets:lookup_element(T, K, 2), ets:lookup_element(T, K, 3)}
+            || {K, _, _} <- Rows],
+    Selected = [ets:select(T, [{{K, '$1', '$2'}, [], [['$2' | '$1']]}]) || {K, _, _} <- Rows],
+    true = ets:delete(T, 2),
+    {Memory, Read =:= [{[R], element(2, R), element(3, R)} || R <- Rows],
+     Read, Selected, lists:sort(ets:tab2list(T)), memory(T) - Empty}.
 
 nested_binary_sizes({nested, [Binary, Slice], #{bits := Unaligned}}) ->
     [binary:referenced_byte_size(B) || B <- [Binary, Slice, Unaligned]].

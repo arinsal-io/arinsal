@@ -60,7 +60,8 @@ row(I, {_, StableX, X}, Pool, {S, O, G} = Tabs) ->
 %% In erl 29.1.1 two references of another node that differ only in zero words at the end are
 %% identical and have different hashes, so what a container that hashes its keys answers for
 %% them changes from one start of the node to the next. They are compared and ordered here, and
-%% are keys only of containers that do not hash.
+%% are keys only of containers that do not hash. Arinsal finds the one by the other
+%% (internal_hash_differential.rs).
 zero_ended(T) when is_reference(T), node(T) =/= node() -> lists:last(element(3, parts(T))) =:= 0;
 zero_ended(_) -> false.
 

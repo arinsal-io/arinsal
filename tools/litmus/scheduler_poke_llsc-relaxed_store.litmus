@@ -1,0 +1,18 @@
+AArch64 scheduler_poke_llsc-relaxed_store
+(* expect: Sometimes
+Two relaxed stores around a read-modify-write that acquires and releases, as the compiler makes it
+without the atomic instructions of ARMv8.1: both may move into the pair, where nothing orders
+them. *)
+{
+0:X10=d; 0:X11=f; 0:X12=a;
+1:X10=d; 1:X12=a;
+int d=0; int f=0; int a=0;
+}
+ P0                 | P1             ;
+ MOV W1,#1          | LDAR W1,[X12]  ;
+ STR W1,[X10]       | LDR W2,[X10]   ;
+ LDAXR W2,[X11]     |                ;
+ STLXR W5,W1,[X11]  |                ;
+ STR W1,[X12]       |                ;
+exists
+(0:X5=0 /\ 1:X1=1 /\ 1:X2=0)

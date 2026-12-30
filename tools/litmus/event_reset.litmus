@@ -1,0 +1,19 @@
+AArch64 event_reset
+(* expect: Never
+A thread that waits for a process lock resets its event and looks once more, while the lock is
+handed to it (wait_for_locks and transfer_locks, crates/term/src/erl_process_lock.rs;
+FutexEvent, crates/thr_progress/src/raw.rs).
+x10 = event (0 = off, 1 = set, 2 = reset), x11 = uaflgs (1 = go on waiting).
+Forbidden: the reset wipes out the set and the look still finds 1: nobody wakes the waiter. *)
+{
+0:X10=e; 0:X11=u;
+1:X10=e; 1:X11=u;
+int e=0; int u=1;
+}
+ P0                 | P1                  ;
+ STLR WZR,[X11]     | MOV W1,#2           ;
+ MOV W1,#1          | STR W1,[X10]        ;
+ SWPAL W1,W2,[X10]  | DMB ISH             ;
+                    | LDR W3,[X11]        ;
+exists
+(0:X2=0 /\ [e]=2 /\ 1:X3=1)

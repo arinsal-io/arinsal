@@ -6,6 +6,7 @@ use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::{Atom, Term};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use std::mem::{offset_of, size_of};
 use std::pin::Pin;
@@ -62,8 +63,10 @@ static META_NAME_TAB: AtomicPtr<Bucket> = AtomicPtr::new(ptr::null_mut());
 static META_NAME_TAB_MASK: AtomicUsize = AtomicUsize::new(0);
 
 // Port of erts/emulator/beam/erl_db.c:378 (meta_name_tab_locks), OTP-29.1.1.
-static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
-    [const { BucketLock(ErtsMtx::new()) }; META_NAME_TAB_LOCK_COUNT];
+erts_cache_aligned! {
+    static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
+        [const { BucketLock(ErtsMtx::new()) }; META_NAME_TAB_LOCK_COUNT];
+}
 
 /// `init_db(db_spin_count)`: the ETS rwlock spin count, then `meta_name_tab` sized from
 /// `db_max_tabs`. The emulator calls this once from `erl_init` before the schedulers start.

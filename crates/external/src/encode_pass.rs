@@ -27,7 +27,7 @@ use crate::enc_walk::{
 use crate::encode_error::EncodeError;
 use crate::ext_format::{
     DFLAG_DETERMINISTIC, DFLAG_ETS_COMPRESSED, DFLAG_LOCAL_EXT, DFLAG_NEW_FLOATS,
-    ERL_ONHEAP_BITS_LIMIT, LOCAL_EXT, TERM_TO_BINARY_MEMCPY_FACTOR,
+    EMPTY_MAP_INTERNAL_REF, ERL_ONHEAP_BITS_LIMIT, LOCAL_EXT, TERM_TO_BINARY_MEMCPY_FACTOR,
 };
 use crate::local_hash::{BlockHashWalk, IovBlockHashWalk};
 use crate::map_sort::MapSort;
@@ -283,10 +283,13 @@ pub(super) fn enc_term_int(
                     match checked.kind() {
                         arinsal_maps::CheckedMapKind::Flatmap(_) => {
                             let len = checked.size();
-                            ep = ep.put_int8(116);
-                            ep = ep.put_int32(
-                                u32::try_from(len).map_err(|_| EncodeError::SystemLimit)?,
-                            );
+                            debug_assert!(u32::try_from(len).is_ok());
+                            let tag = if len == 0 && dflags & DFLAG_ETS_COMPRESSED != 0 {
+                                EMPTY_MAP_INTERNAL_REF
+                            } else {
+                                116
+                            };
+                            ep = ep.put_int8(tag).put_int32(len as u32);
                             if len > 0 && dflags & DFLAG_DETERMINISTIC != 0 {
                                 let pairs = arinsal_maps::term_to_binary_pairs(term)
                                     .map_err(|_| EncodeError::BadArg)?;
@@ -342,7 +345,7 @@ pub(super) fn enc_term_int(
                         ep = ep.put_int8(113);
                         ep = enc_atom(table, entry.module(), ep, dflags);
                         ep = enc_atom(table, entry.function(), ep, dflags);
-                        ep = enc_term_small(i64::from(entry.arity()), ep, dflags);
+                        ep = enc_term_small(i64::from(entry.arity()), ep);
                     }
                     FunRef::Local { entry, free_vars } => {
                         ep = ep.put_int8(112);
@@ -353,8 +356,8 @@ pub(super) fn enc_term_int(
                         ep = ep.put_int32(entry.index);
                         ep = ep.put_int32(free_vars.len() as u32);
                         ep = enc_atom(table, entry.module, ep, dflags);
-                        ep = enc_term_small(i64::from(entry.old_index), ep, dflags);
-                        ep = enc_term_small(i64::from(entry.old_uniq), ep, dflags);
+                        ep = enc_term_small(i64::from(entry.old_index), ep);
+                        ep = enc_term_small(i64::from(entry.old_uniq), ep);
                         ep = enc_pid(
                             table,
                             arinsal_term::ptab::erts_init_process_id(),
@@ -518,7 +521,7 @@ pub(super) fn enc_term_int(
         let (hash, chunk_len) = match &mut context.ec.lext_state {
             LextState::IovBlock(state) => {
                 let sink = context.iov.as_ref().ok_or(EncodeError::BadArg)?;
-                state.step(&sink.meta, sink.ctx.vlen(), chunk_len)
+                state.step(|ix| sink.meta.iov_bytes(ix), sink.ctx.vlen(), chunk_len)
             }
             LextState::Block(state) => {
                 let (done, chunk_len) = state.step(start.bytes(ep.offset_from(start)), chunk_len);

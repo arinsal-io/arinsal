@@ -58,11 +58,13 @@ run(6) ->
     erlang:system_flag(trace_control_word, 0),
     Seq = erlang:system_flag(sequential_tracer, false),
     Max = erlang:system_info(schedulers),
+    %% With all schedulers online: a node that may use fewer CPUs starts with fewer, and there
+    %% cannot be more dirty CPU schedulers online than schedulers.
     So = erlang:system_flag(schedulers_online, Max),
-    erlang:system_flag(schedulers_online, So),
     DirtyMax = erlang:system_info(dirty_cpu_schedulers),
     Dirty = erlang:system_flag(dirty_cpu_schedulers_online, DirtyMax),
     erlang:system_flag(dirty_cpu_schedulers_online, Dirty),
+    erlang:system_flag(schedulers_online, So),
     OldLim = erlang:system_flag(outstanding_system_requests_limit, 32),
     LimBack = erlang:system_flag(outstanding_system_requests_limit, OldLim),
     Stat = erlang:system_flag(scheduling_statistics, enable),

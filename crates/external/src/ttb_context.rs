@@ -130,8 +130,6 @@ pub struct TtbSizeContext {
     pub(super) wstack: SavedWordStack,
     /// I/O vector elements; `-1` without an I/O vector.
     pub(super) vlen: isize,
-    /// The `LOCAL_EXT` headers of the nested `enc_term` calls of funs, which erts does not size.
-    pub(super) local_headers: usize,
 }
 
 impl TtbSizeContext {
@@ -148,7 +146,6 @@ impl TtbSizeContext {
             obj: None,
             wstack: SavedWordStack::new(),
             vlen: -1,
-            local_headers: 0,
         }
     }
 }

@@ -27,8 +27,7 @@ use crate::common::args::{
 };
 use crate::common::beam_asm_h::{
     BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, ERTS_ASM_BP_FLAG_BP,
-    ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY, ERTS_ASM_BP_FLAG_CALL_NIF_EARLY, ERTS_ASM_BP_FLAG_NONE,
-    ErtsCodeInfo,
+    ERTS_ASM_BP_FLAG_NONE, ErtsCodeInfo,
 };
 use crate::common::register_cache::{CacheMem, RegisterCache};
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon, StdUnorderedMap};
@@ -87,7 +86,8 @@ impl super::beam_asm_global::BeamGlobalAssembler {
 
 impl super::beam_asm_global::BeamGlobalAssembler {
     /// Dispatches an enabled function prologue on the breakpoint flag of its `ErtsCodeInfo`,
-    /// found from the return address of the prologue's call.
+    /// found from the return address of the prologue's call. There is no `call_nif_early`:
+    /// `load_nif` replaces the function itself.
     // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:166-209
     // (emit_i_breakpoint_trampoline_shared), OTP-29.1.1.
     pub(crate) fn emit_i_breakpoint_trampoline_shared(&mut self) {
@@ -98,24 +98,13 @@ impl super::beam_asm_global::BeamGlobalAssembler {
         let flag_offset =
             (core::mem::size_of::<ErtsCodeInfo>() as i32) + BEAM_ASM_FUNC_PROLOGUE_SIZE as i32 - 7;
         let generic_bp_local = self.label(GlobalLabels::GenericBpLocal);
-        let call_nif_early = self.label(GlobalLabels::CallNifEarly);
         let a = &mut self.asm;
-        let (bp_and_nif, bp_only, nif_only) = (a.new_label(), a.new_label(), a.new_label());
+        let bp_only = a.new_label();
         a.emit(|e| e.mov_rm(RET, qword_ptr(arinsal_x64::enc::RSP, 0)));
         a.emit(|e| e.movzx_rm(RETD, byte_ptr(RET, -flag_offset)));
-        a.emit(|e| e.cmp_ri(RETD, i64::from(ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY)));
-        a.short_jcc(CondCode::E, bp_and_nif);
-        a.emit(|e| e.cmp_ri(RETD, i64::from(ERTS_ASM_BP_FLAG_CALL_NIF_EARLY)));
-        a.short_jcc(CondCode::E, nif_only);
         a.emit(|e| e.cmp_ri(RETD, i64::from(ERTS_ASM_BP_FLAG_BP)));
         a.short_jcc(CondCode::E, bp_only);
         a.emit(|e| e.ret());
-
-        a.bind(bp_and_nif);
-        a.aligned_call_label(generic_bp_local);
-        // Falls through: call_nif_early returns on its own, unlike generic_bp_local.
-        a.bind(nif_only);
-        a.jmp(call_nif_early);
 
         a.bind(bp_only);
         a.aligned_call_label(generic_bp_local);
@@ -349,6 +338,8 @@ pub struct BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp (`BeamModuleAssembler::mod`),
     // OTP-29.1.1.
     pub module: Option<Atom>,
+    /// `LoaderState::may_load_nif`: `load_nif` can replace the module's functions.
+    pub may_load_nif: bool,
 }
 
 impl BeamModuleAssemblerCommon for BeamModuleAssembler {
@@ -552,6 +543,7 @@ impl BeamModuleAssembler {
             on_load: None,
             code_end: None,
             module: None,
+            may_load_nif: false,
         }
     }
 

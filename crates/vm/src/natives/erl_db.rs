@@ -260,7 +260,7 @@ fn db_lock_table<'a>(
         return None;
     }
     if !guard.permits_access(what) {
-        return handle_lacking_permission(p, tb, guard, freason_p);
+        return handle_lacking_permission(p, tb, guard, what, freason_p);
     }
     Some(guard)
 }
@@ -273,9 +273,10 @@ fn handle_lacking_permission<'a>(
     p: &mut crate::CP<'_>,
     tb: &'a DbTable,
     guard: ets::TableGuard<'a>,
+    what: u32,
     freason_p: &mut u64,
 ) -> Option<ets::TableGuard<'a>> {
-    match ets::handle_lacking_permission(&guard, p.process()) {
+    match ets::handle_lacking_permission(&guard, p.process(), what) {
         Ok(()) => Some(guard),
         Err(error) => {
             if error == EtsError::Busy {

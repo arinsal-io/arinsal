@@ -3,7 +3,7 @@
 //! erl_bif_info.c (`process_display`), OTP-29.1.1.
 
 use super::proc_is_exiting;
-use crate::erl_printf::{erts_print, erts_printf_buf, erts_println};
+use crate::erl_printf::{erts_print, erts_print_term, erts_printf_buf, erts_println};
 use crate::{Pid, Process};
 use arinsal_term::{Term, TermKind};
 
@@ -11,12 +11,10 @@ use arinsal_term::{Term, TermKind};
 // erts_internal_fun_description_from_pc), OTP-29.1.1.
 pub(crate) fn print_function_from_pc(text: &mut impl std::io::Write, pc: usize) {
     if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(pc) {
-        let mut buf = Vec::new();
-        arinsal_arith::printf_term::erts_printf_t(&mut buf, mfa.module, -1);
-        buf.push(b':');
-        arinsal_arith::printf_term::erts_printf_t(&mut buf, mfa.function, -1);
+        erts_print_term(text, mfa.module, -1);
+        erts_printf_buf(text, b":");
+        erts_print_term(text, mfa.function, -1);
         let offset = pc as isize - std::ptr::from_ref(mfa) as isize;
-        erts_printf_buf(text, &buf);
         erts_print!(text, "/{} + {offset}", mfa.arity);
     } else {
         let description = match arinsal_term::ErtsCodePtr::from_addr(pc) {
@@ -66,10 +64,9 @@ pub(crate) fn erts_program_counter_info(to: &mut impl std::io::Write, process: &
         erts_println!(to, "arity = {}", process.heap.abi.arity);
         if !crate::erl_crash_dump::erts_is_crash_dumping() {
             for &arg in process.arg_reg() {
-                let mut text = b"   ".to_vec();
-                arinsal_arith::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
-                text.push(b'\n');
-                erts_printf_buf(to, &text);
+                erts_printf_buf(to, b"   ");
+                erts_print_term(to, arg, i32::MAX);
+                erts_printf_buf(to, b"\n");
             }
         }
     }
@@ -98,9 +95,8 @@ fn stack_element_dump(to: &mut impl std::io::Write, slot: usize, word: Term, yre
         print_function_from_pc(to, pc);
         erts_print!(to, ")\n");
     } else {
-        let mut text = crate::erl_printf::printf_t(word, -1);
-        text.push(b'\n');
-        erts_printf_buf(to, &text);
+        erts_print_term(to, word, -1);
+        erts_printf_buf(to, b"\n");
     }
     yreg + 1
 }

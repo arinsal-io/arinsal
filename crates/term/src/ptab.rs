@@ -21,6 +21,7 @@ pub use raw::{
 pub use unused::ErtsPTabUnused;
 
 use crate::Term;
+use arinsal_thr_progress::{ErtsCacheAligned, erts_cache_aligned};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -362,22 +363,19 @@ pub struct PtabListDeleted {
     pub deleted_interval: u64,
 }
 
-/// `ptab->list`: `union { ErtsPTabListData data; char algn[...]; }`, one cache line apart.
-#[repr(C, align(64))]
+/// `ptab->list`: `union { ErtsPTabListData data; char algn[...]; }`, on lines of its own.
 pub struct ErtsPTabList {
     /// `list.data`.
     pub data: PtabListData,
 }
 
 /// `ptab->vola`: `union { ErtsPTabVolatileData tile; char algn[...]; }`.
-#[repr(C, align(64))]
 pub struct ErtsPTabVola {
     /// `vola.tile`.
     pub tile: ErtsPTabVolatileData,
 }
 
 /// `ptab->r`: `union { ErtsPTabReadOnlyData o; char algn[...]; }`.
-#[repr(C, align(64))]
 pub struct ErtsPTabR {
     /// `r.o`.
     pub o: ErtsPTabReadOnlyData,
@@ -391,11 +389,11 @@ pub struct ErtsPTabR {
 #[repr(C)]
 pub struct ErtsPTab {
     /// `ptab->list`.
-    pub list: ErtsPTabList,
+    pub list: ErtsCacheAligned<ErtsPTabList>,
     /// `ptab->vola`.
-    pub vola: ErtsPTabVola,
+    pub vola: ErtsCacheAligned<ErtsPTabVola>,
     /// `ptab->r`.
-    pub r: ErtsPTabR,
+    pub r: ErtsCacheAligned<ErtsPTabR>,
     /// What is known of the parts not in use.
     pub unused: ErtsPTabUnused,
 }
@@ -695,12 +693,16 @@ impl ErtsPTab {
     }
 }
 
-/// `ErtsPTab erts_proc`: the process table, filled by `erts_init_process`.
-// Port of erts/emulator/beam/erl_process.c (ErtsPTab erts_proc) and
-// erl_node_container_utils.h (`extern ErtsPTab erts_proc`), OTP-29.1.1.
-pub static ERTS_PROC: ErtsPTabStatic = ErtsPTabStatic::new();
+erts_cache_aligned! {
+    /// `ErtsPTab erts_proc`: the process table, filled by `erts_init_process`.
+    // Port of erts/emulator/beam/erl_process.c (ErtsPTab erts_proc) and
+    // erl_node_container_utils.h (`extern ErtsPTab erts_proc`), OTP-29.1.1.
+    pub static ERTS_PROC: ErtsPTabStatic = ErtsPTabStatic::new();
+}
 
-/// `ErtsPTab erts_port`: the port table, filled by `erts_init_io`.
-// Port of erts/emulator/beam/io.c (ErtsPTab erts_port) and erl_node_container_utils.h
-// (`extern ErtsPTab erts_port`), OTP-29.1.1.
-pub static ERTS_PORT: ErtsPTabStatic = ErtsPTabStatic::new();
+erts_cache_aligned! {
+    /// `ErtsPTab erts_port`: the port table, filled by `erts_init_io`.
+    // Port of erts/emulator/beam/io.c (ErtsPTab erts_port) and erl_node_container_utils.h
+    // (`extern ErtsPTab erts_port`), OTP-29.1.1.
+    pub static ERTS_PORT: ErtsPTabStatic = ErtsPTabStatic::new();
+}

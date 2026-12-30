@@ -144,12 +144,25 @@ pub(super) fn trace_frame_words_at(process: &Process, index: usize) -> Option<us
         .map(|kind| cp_size + kind.data_words())
 }
 
+/// The words of a trace frame on top of the stack that [`fixup_cp_before_trace`] replaces.
+pub(super) struct CpSave {
+    cp: [Term; 2],
+    /// The code pointer in the first data word: the `&mfa` of a return or exception trace frame,
+    /// the previous function of a call time/memory frame.
+    data: Option<Term>,
+}
+
 /// If the return address on top of the stack is one of a trace frame, make it the place where
 /// the function really returns to: `{caller}`, `{caller_line}` and `{current_stacktrace}` of a
 /// match specification read it. Returns the words to put back and whether the run of trace
 /// frames on top holds the return_to frame of the session.
+///
+/// Unlike erts, the code pointer in the data of that frame is replaced too. `gather_stacktrace`
+/// takes each code pointer for a return address, and nothing marks this one as data any more, so
+/// `{current_stacktrace}` of erl has an entry for the function kept in the frame, and behind it
+/// one more for the place where the function returns to.
 // Port of erts/emulator/beam/beam_bp.c (fixup_cp_before_trace), OTP-29.1.1.
-pub(super) fn fixup_cp_before_trace(p: &mut crate::CP<'_>, session: u64) -> ([Term; 2], bool) {
+pub(super) fn fixup_cp_before_trace(p: &mut crate::CP<'_>, session: u64) -> (CpSave, bool) {
     let cp_size = arinsal_term::erts_cp_size();
     let cp_at = |heap: &arinsal_term::ProcessHeap, index: usize| {
         let word = |offset| {
@@ -162,7 +175,7 @@ pub(super) fn fixup_cp_before_trace(p: &mut crate::CP<'_>, session: u64) -> ([Te
         };
         [word(0), word(1)]
     };
-    let cp_save = cp_at(p.heap(), 0);
+    let cp = cp_at(p.heap(), 0);
     let weak_id = session_weak_id_term(session);
     let mut return_to_trace = false;
     let mut index = 0;
@@ -170,16 +183,32 @@ pub(super) fn fixup_cp_before_trace(p: &mut crate::CP<'_>, session: u64) -> ([Te
         return_to_trace |= matches!(frame, TraceFrame::ReturnTo { session } if session == weak_id);
         index += words;
     }
+    let mut data = None;
     if index != 0 {
-        let cp = cp_at(p.heap(), index);
-        restore_cp_after_trace(p, cp);
+        // Every trace frame has a data word.
+        data = p
+            .heap()
+            .stack_get(cp_size)
+            .filter(|word| arinsal_term::is_cp(word.tagged_word()));
+        if data.is_some() {
+            p.heap_mut().stack_set(cp_size, Term::NIL);
+        }
+        set_cp(p, cp_at(p.heap(), index));
     }
-    (cp_save, return_to_trace)
+    (CpSave { cp, data }, return_to_trace)
+}
+
+/// Puts back what [`fixup_cp_before_trace`] replaced.
+// Port of erts/emulator/beam/beam_bp.c (restore_cp_after_trace), OTP-29.1.1.
+pub(super) fn restore_cp_after_trace(p: &mut crate::CP<'_>, save: CpSave) {
+    set_cp(p, save.cp);
+    if let Some(data) = save.data {
+        p.heap_mut().stack_set(arinsal_term::erts_cp_size(), data);
+    }
 }
 
 /// Writes the return address (and frame pointer) on top of the stack.
-// Port of erts/emulator/beam/beam_bp.c (restore_cp_after_trace), OTP-29.1.1.
-pub(super) fn restore_cp_after_trace(p: &mut crate::CP<'_>, cp: [Term; 2]) {
+fn set_cp(p: &mut crate::CP<'_>, cp: [Term; 2]) {
     let cp_size = arinsal_term::erts_cp_size();
     for (index, word) in cp.into_iter().take(cp_size).enumerate() {
         p.heap_mut().stack_set(index, word);

@@ -133,7 +133,7 @@ pub(crate) fn erts_print_scheduler_info(
     if esdp.sched_type == SchedulerType::Normal {
         erts_printf_buf(to, b"Current Port: ");
         if let Some(id) = super::raw::current_port_id(esdp) {
-            erts_printf_buf(to, &crate::erl_printf::printf_t(id, -1));
+            crate::erl_printf::erts_print_term(to, id, -1);
         }
         erts_printf_buf(to, b"\n");
 
@@ -232,10 +232,7 @@ fn print_current_process_info(
         return Ok(());
     };
     let flg = p.proc_state().read_nob();
-    erts_printf_buf(
-        to,
-        &crate::erl_printf::printf_t(arinsal_term::Term::from(p.pid()), -1),
-    );
+    crate::erl_printf::erts_print_term(to, arinsal_term::Term::from(p.pid()), -1);
     erts_printf_buf(to, b"\n");
 
     erts_printf_buf(to, b"Current Process State: ");

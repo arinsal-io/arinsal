@@ -116,23 +116,15 @@ fn fill_hxnodes(
     mut leaves: ConsCursor,
     hxns: &mut HxNodeArray,
 ) {
-    for (index, (key, value)) in pairs.enumerate() {
+    for (key, value) in pairs {
         let hx = arinsal_term::hashmap_key_hash(key);
         let val = leaves.cell(key, value);
-        hxns.push(arinsal_term::HxNode {
-            hx,
-            skip: 1,
-            i: index,
-            val,
-        });
+        hxns.push(arinsal_term::HxNode { hx, val });
     }
 }
 
 // Port of erts/emulator/beam/erl_map.c (hashmap_from_unsorted_array), OTP-29.1.1.
-fn hashmap_from_hxnodes<H: HeapAlloc + ?Sized>(
-    hxns: &mut [arinsal_term::HxNode],
-    heap: &mut H,
-) -> Term {
+fn hashmap_from_hxnodes<H: HeapAlloc + ?Sized>(hxns: &mut HxNodeArray, heap: &mut H) -> Term {
     let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
     arinsal_term::hashmap_from_unsorted_array_with_random(hxns, false, heap, &mut random)
         .expect("duplicates accepted")
@@ -662,13 +654,7 @@ impl HashmapFromPairs {
     pub fn push(&mut self, key: Term, value: Term) {
         let hx = arinsal_term::hashmap_key_hash(key);
         let val = self.leaves.cell(key, value);
-        let index = self.entries.len();
-        self.entries.push(arinsal_term::HxNode {
-            hx,
-            skip: 1,
-            i: index,
-            val,
-        });
+        self.entries.push(arinsal_term::HxNode { hx, val });
     }
 
     /// Finish leaf setup and begin the structural HAMT build.

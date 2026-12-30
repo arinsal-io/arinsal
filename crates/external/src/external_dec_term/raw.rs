@@ -128,6 +128,14 @@ pub(super) fn active_export_exists(mfa: (Atom, Atom, u32)) -> bool {
 
 /// Decode the first field from a trusted compressed ETS row into its heap factory.
 ///
+/// Every pointer of the result, except those to the empty tuple, stays inside the factory's block,
+/// and the block takes the words that `size_object` counts: `matchPushExpr` copies an expanded row
+/// word by word. So an empty map, an external fun and the definition of a native record are
+/// written to the block, where `binary_to_term/1` returns the literal the node shares.
+///
+/// erts returns the literal for the last two here as well, and its `ets:tab2list/1` of a compressed
+/// table with `fun lists:map/2` in a row crashes the node.
+///
 /// # Safety
 /// `bytes` must begin with a complete term written by `erts_encode_ext_ets`. The row and
 /// all its off-heap references must remain live throughout this call.

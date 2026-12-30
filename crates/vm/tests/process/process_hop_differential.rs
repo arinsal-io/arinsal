@@ -1,8 +1,9 @@
 //! What a process hop does with less work than OTP 29.1.1, compared with it: messages copied to
 //! the receiver's heap in one pass and those that have to be sized first
 //! (docs/runtime/one-pass-message-copy.md), memory given back while processes wait to run
-//! (docs/runtime/batched-aux-work.md), and the order and share of the processes of one run
-//! queue.
+//! (docs/runtime/batched-aux-work.md), the order and share of the processes of one run queue,
+//! and how soon a scheduler sees what another thread asks of it
+//! (docs/runtime/scheduler-duties.md).
 
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 
@@ -260,6 +261,28 @@ spread_out(C) ->
     end.
 burn(0) -> ok;
 burn(N) -> burn(N - 1).
+
+%% A request that all schedulers stand still is seen by a scheduler at its next switch, however
+%% few reductions its processes execute. Each run here stays in a BIF for 100 ms and counts one;
+%% a stop asked for in the middle of a run waits for the end of it, and of the next one when
+%% that began before the request.
+stops_soon() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    C = counters:new(1, [atomics]),
+    P = spawn_opt(fun() -> long_runs(C) end, [{scheduler, 2}]),
+    Runs = on(1, fun() -> [runs_in_a_stop(C, 70 * I) || I <- lists:seq(1, 8)] end),
+    exit(P, kill),
+    [R =< 2 || R <- Runs].
+runs_in_a_stop(C, Ms) ->
+    receive after Ms -> ok end,
+    Before = counters:get(C, 1),
+    true = erts_debug:set_internal_state(block, 1),
+    counters:get(C, 1) - Before.
+long_runs(C) ->
+    true = erts_debug:set_internal_state(sleep, 100),
+    counters:add(C, 1, 1),
+    erlang:yield(),
+    long_runs(C).
 "#;
 
 fn compare(function: &str, schedulers: usize) {
@@ -310,4 +333,5 @@ cases! {
     priorities: 1;
     fairness: 1;
     spread: 4;
+    stops_soon: 2;
 }

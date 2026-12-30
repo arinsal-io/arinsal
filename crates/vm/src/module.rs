@@ -2,6 +2,7 @@
 
 mod raw;
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use arinsal_term::{Atom, IndexSlot, global_atoms};
@@ -13,8 +14,12 @@ use raw::ModuleTables;
 
 // Port of erts/emulator/beam/module.c (module_tables, the_old_code_rwlocks,
 // tot_module_bytes, entries_at_start_staging), OTP-29.1.1.
-static MODULE_TABLES: InitOnceStatic<ModuleTables> = InitOnceStatic::new();
-static ENTRIES_AT_START_STAGING: AtomicUsize = AtomicUsize::new(0);
+erts_cache_aligned! {
+    static MODULE_TABLES: InitOnceStatic<ModuleTables> = InitOnceStatic::new();
+}
+erts_cache_aligned! {
+    static ENTRIES_AT_START_STAGING: AtomicUsize = AtomicUsize::new(0);
+}
 
 /// Initializes the module tables and old-code locks before preloading code.
 // Port of erts/emulator/beam/module.c (init_module_table), OTP-29.1.1.
@@ -254,7 +259,8 @@ impl ModuleInstance {
         (self.code_hdr() != 0).then_some(self)
     }
 
-    /// A copy of the instance's fields (`*inst_p`), as `erl_nif.c` keeps `lib->mi_copy`.
+    /// A copy of the instance's fields (`*inst_p`), as `erl_nif.c` keeps `lib->mi_copy`, for a job that
+    /// writes the code after an on_load may have moved the instance.
     pub(crate) fn copy(&self) -> Self {
         let copy = Self::empty();
         copy.copy_from(self);

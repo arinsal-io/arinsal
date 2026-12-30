@@ -37,12 +37,12 @@ impl SsaCtx<'_> {
                 )?;
             }
             DecodedOp::Move { src, dst } => {
-                let v = self.b.read_src(state, *src, *cur_b)?;
+                let v = self.b.read_src(state, *src)?;
                 state.set_reg(*dst, v);
             }
             DecodedOp::MoveTwo { s1, d1, s2, d2 } => {
-                let v1 = self.b.read_src(state, *s1, *cur_b)?;
-                let v2 = self.b.read_src(state, *s2, *cur_b)?;
+                let v1 = self.b.read_src(state, *s1)?;
+                let v2 = self.b.read_src(state, *s2)?;
                 state.set_reg(*d1, v1);
                 state.set_reg(*d2, v2);
             }
@@ -59,8 +59,12 @@ impl SsaCtx<'_> {
             DecodedOp::Test { fail, test, args } => {
                 let vals: SmallVec<[ValueId; 2]> = args
                     .iter()
-                    .map(|&s| self.b.read_src(state, s, *cur_b))
+                    .map(|&s| self.b.read_src(state, s))
                     .collect::<Result<_, _>>()?;
+                if self.leaves_before_test(state, cur_b, step.pc, *test, args, &vals) {
+                    *terminated = true;
+                    return Ok(true);
+                }
                 let outcome = {
                     let values = &self.b.func.values;
                     eval_test(*test, &vals, &state.facts, |id| values[id.index()].ty)
@@ -80,29 +84,49 @@ impl SsaCtx<'_> {
                         TestOutcome::AlwaysFalse => {
                             self.b.stats.branches_folded += 1;
                             self.b.func.blocks[(*cur_b).index()].removed_checks += 1;
-                            self.b.func.blocks[(*cur_b).index()].term = Terminator::Jump(fail_ir);
-                            self.record_edge(fail_cfg, *cur_b, state)?;
+                            let (way, from) = self.way_if_false(
+                                state,
+                                *cur_b,
+                                step.pc,
+                                *test,
+                                (args[0], vals[0]),
+                                fail_ir,
+                            );
+                            self.b.func.blocks[(*cur_b).index()].term = Terminator::Jump(way);
+                            if let Some(from) = from {
+                                self.record_edge(fail_cfg, from, state)?;
+                            }
                         }
                         TestOutcome::Unknown => {
                             let (then_f, else_f) = {
                                 let values = &self.b.func.values;
                                 narrow_test(*test, &vals, &state.facts, |id| values[id.index()].ty)
                             };
+                            let mut fail_st = state.clone();
+                            fail_st.facts = else_f;
+                            let (else_bb, from) = self.way_if_false(
+                                &mut fail_st,
+                                *cur_b,
+                                step.pc,
+                                *test,
+                                (args[0], vals[0]),
+                                fail_ir,
+                            );
                             self.b.func.blocks[(*cur_b).index()].term = Terminator::Branch {
                                 test: *test,
                                 args: vals,
                                 then_bb: ok_ir,
-                                else_bb: fail_ir,
+                                else_bb,
                             };
-                            if ok_cfg == fail_cfg {
+                            if ok_cfg == fail_cfg && from == Some(*cur_b) {
                                 self.record_edge(ok_cfg, *cur_b, state)?;
                             } else {
                                 let mut ok_st = state.clone();
                                 ok_st.facts = then_f;
-                                let mut fail_st = state.clone();
-                                fail_st.facts = else_f;
                                 self.record_edge(ok_cfg, *cur_b, &ok_st)?;
-                                self.record_edge(fail_cfg, *cur_b, &fail_st)?;
+                                if let Some(from) = from {
+                                    self.record_edge(fail_cfg, from, &fail_st)?;
+                                }
                             }
                         }
                     }
@@ -136,6 +160,7 @@ impl SsaCtx<'_> {
                                     test: *test,
                                     args: vals,
                                     reexec: state.reexec,
+                                    reason: ExitReason::FunctionClause,
                                 },
                                 step.pc,
                             );
@@ -164,7 +189,7 @@ impl SsaCtx<'_> {
                 fail,
                 cases,
             } => {
-                let src_v = self.b.read_src(state, *src, *cur_b)?;
+                let src_v = self.b.read_src(state, *src)?;
                 let folded = {
                     let values = &self.b.func.values;
                     try_fold_switch(src_v, *kind, cases, &state.facts, |id| {
@@ -199,14 +224,34 @@ impl SsaCtx<'_> {
                             Some(fl) => {
                                 let tc = self.resolve_cfg_block(*fl);
                                 let ti = self.cfg_to_ir[tc].expect("switch folded default");
-                                self.b.func.blocks[(*cur_b).index()].term = Terminator::Jump(ti);
-                                self.record_edge(tc, *cur_b, state)?;
+                                let (way, from) = self.way_to_default(
+                                    state,
+                                    *cur_b,
+                                    step.pc,
+                                    (*kind, cases),
+                                    (*src, src_v),
+                                    ti,
+                                );
+                                self.b.func.blocks[(*cur_b).index()].term = Terminator::Jump(way);
+                                if let Some(from) = from {
+                                    self.record_edge(tc, from, state)?;
+                                }
                             }
                             None => {
                                 let tc = self.cfg.block_of(step.idx + 1);
                                 let ti = self.cfg_to_ir[tc].expect("switch folded fallthrough");
-                                self.b.func.blocks[(*cur_b).index()].term = Terminator::Jump(ti);
-                                self.record_edge(tc, *cur_b, state)?;
+                                let (way, from) = self.way_to_default(
+                                    state,
+                                    *cur_b,
+                                    step.pc,
+                                    (*kind, cases),
+                                    (*src, src_v),
+                                    ti,
+                                );
+                                self.b.func.blocks[(*cur_b).index()].term = Terminator::Jump(way);
+                                if let Some(from) = from {
+                                    self.record_edge(tc, from, state)?;
+                                }
                             }
                         },
                     }
@@ -248,27 +293,37 @@ impl SsaCtx<'_> {
                 }
                 let default = match fail {
                     Some(fl) if *fl == self.hdr.func_label => SwitchDefault::Exit(state.reexec),
-                    Some(fl) => {
-                        let tc = self.resolve_cfg_block(*fl);
+                    _ => {
+                        // Without a label the default is the next instruction.
+                        let tc = match fail {
+                            Some(fl) => self.resolve_cfg_block(*fl),
+                            None => self.cfg.block_of(step.idx + 1),
+                        };
                         let ti = self.cfg_to_ir[tc].expect("switch default");
-                        let values = &self.b.func.values;
-                        let def_f =
+                        let mut def_st = state.clone();
+                        def_st.facts = {
+                            let values = &self.b.func.values;
                             narrow_switch_default(src_v, *kind, cases, &state.facts, |id| {
                                 values[id.index()].ty
-                            });
-                        push_target(&mut per_target, tc, def_f, values);
-                        SwitchDefault::Block(ti)
-                    }
-                    None => {
-                        let tc = self.cfg.block_of(step.idx + 1);
-                        let ti = self.cfg_to_ir[tc].expect("switch fallthrough");
-                        let values = &self.b.func.values;
-                        let def_f =
-                            narrow_switch_default(src_v, *kind, cases, &state.facts, |id| {
-                                values[id.index()].ty
-                            });
-                        push_target(&mut per_target, tc, def_f, values);
-                        SwitchDefault::Block(ti)
+                            })
+                        };
+                        let (way, from) = self.way_to_default(
+                            &mut def_st,
+                            *cur_b,
+                            step.pc,
+                            (*kind, cases),
+                            (*src, src_v),
+                            ti,
+                        );
+                        match from {
+                            Some(from) if from == *cur_b => {
+                                let values = &self.b.func.values;
+                                push_target(&mut per_target, tc, def_st.facts, values);
+                            }
+                            Some(from) => self.record_edge(tc, from, &def_st)?,
+                            None => {}
+                        }
+                        SwitchDefault::Block(way)
                     }
                 };
                 for (tc, arm_f) in per_target {
@@ -384,15 +439,15 @@ impl SsaCtx<'_> {
                 }
             }
             DecodedOp::GetList { src, hd, tl } => {
-                let src_v = self.b.read_src(state, *src, *cur_b)?;
+                let src_v = self.b.read_src(state, *src)?;
                 let hd_v = hd.map(|_| {
-                    let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                    let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                     self.b
                         .emit_typed(*cur_b, Some(v), IrOp::GetHd(src_v), step.pc, state, true);
                     v
                 });
                 let tl_v = tl.map(|_| {
-                    let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                    let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                     self.b
                         .emit_typed(*cur_b, Some(v), IrOp::GetTl(src_v), step.pc, state, true);
                     v
@@ -405,9 +460,9 @@ impl SsaCtx<'_> {
                 }
             }
             DecodedOp::PutCons { head, tail } => {
-                let h = self.b.read_src(state, *head, *cur_b)?;
-                let t = self.b.read_src(state, *tail, *cur_b)?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let h = self.b.read_src(state, *head)?;
+                let t = self.b.read_src(state, *tail)?;
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -420,11 +475,11 @@ impl SsaCtx<'_> {
                 state.pending_cons = Some(v);
             }
             DecodedOp::AppendCons { head } => {
-                let h = self.b.read_src(state, *head, *cur_b)?;
+                let h = self.b.read_src(state, *head)?;
                 let t = state
                     .pending_cons
                     .expect("`put_list2` decodes to `PutCons` first");
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -444,9 +499,9 @@ impl SsaCtx<'_> {
             }
             #[cfg(target_arch = "aarch64")]
             DecodedOp::PutList { head, tail, dst } => {
-                let h = self.b.read_src(state, *head, *cur_b)?;
-                let t = self.b.read_src(state, *tail, *cur_b)?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let h = self.b.read_src(state, *head)?;
+                let t = self.b.read_src(state, *tail)?;
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -459,8 +514,8 @@ impl SsaCtx<'_> {
                 state.set_reg(*dst, v);
             }
             DecodedOp::GetTupleElement { tuple, index, dst } => {
-                let tv = self.b.read_src(state, *tuple, *cur_b)?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let tv = self.b.read_src(state, *tuple)?;
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v),
@@ -480,8 +535,8 @@ impl SsaCtx<'_> {
                 dst1,
                 dst2,
             } => {
-                let tv = self.b.read_src(state, *tuple, *cur_b)?;
-                let v1 = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let tv = self.b.read_src(state, *tuple)?;
+                let v1 = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v1),
@@ -493,7 +548,7 @@ impl SsaCtx<'_> {
                     state,
                     true,
                 );
-                let v2 = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v2 = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(v2),
@@ -514,9 +569,9 @@ impl SsaCtx<'_> {
                 dst,
                 other_dst,
             } => {
-                let tv = self.b.read_src(state, *tuple, *cur_b)?;
+                let tv = self.b.read_src(state, *tuple)?;
                 let old_other = state.get_reg(*other_dst);
-                let elem = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let elem = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 self.b.emit_typed(
                     *cur_b,
                     Some(elem),
@@ -536,9 +591,9 @@ impl SsaCtx<'_> {
             DecodedOp::MakeTuple { dst, elems } => {
                 let vals = elems
                     .iter()
-                    .map(|&s| self.b.read_src(state, s, *cur_b))
+                    .map(|&s| self.b.read_src(state, s))
                     .collect::<Result<_, _>>()?;
-                let v = self.b.fresh_val(ValueKind::Tagged, 0, TypeFact::ANY);
+                let v = self.b.fresh_val(ValueKind::Tagged, TypeFact::ANY);
                 let words = 1 + u32::try_from(elems.len()).expect("tuple arity");
                 self.b
                     .emit_typed(*cur_b, Some(v), IrOp::MakeTuple(vals), step.pc, state, true);

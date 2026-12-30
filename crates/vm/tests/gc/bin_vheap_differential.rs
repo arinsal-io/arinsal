@@ -363,9 +363,14 @@ fn bin_vheap_spawn_option_sets_child_minimum() {
     assert_equal("spawn_minimum");
 }
 
+/// Not as in erl 29.1.1, which ignores the option without another heap option beside it
+/// (`SPO_USE_ARGS` lacks it) and answers with the default of 46422. The size is the one that
+/// `spawn_minimum` has in both, where `min_heap_size` stands beside it.
 #[test]
-fn bin_vheap_spawn_option_without_heap_options_matches_otp() {
-    assert_equal("spawn_minimum_only");
+fn bin_vheap_spawn_option_without_heap_options_sets_child_minimum() {
+    let (on_erl, actual) = calls("spawn_minimum_only");
+    assert_ne!(on_erl, actual, "erl takes the option");
+    assert_eq!(actual, calls("spawn_minimum").0);
 }
 
 #[test]

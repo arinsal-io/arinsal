@@ -120,8 +120,10 @@ impl BeamModuleAssembler {
         if self.never_one_of(src1, type_id::CONS) || self.never_one_of(src2, type_id::CONS) {
             return self.emit_is_boxed(unequal, RET, distance);
         }
-        if self.never_one_of(src1, type_id::ALWAYS_BOXED)
-            || self.never_one_of(src2, type_id::ALWAYS_BOXED)
+        // erts asks for AlwaysBoxed here and takes two equal integers, pids or ports beyond the
+        // immediate ones for unequal when a type is "a list or an integer".
+        if self.never_one_of(src1, type_id::MAYBE_BOXED)
+            || self.never_one_of(src2, type_id::MAYBE_BOXED)
         {
             return self.emit_is_cons(unequal, RET, distance);
         }

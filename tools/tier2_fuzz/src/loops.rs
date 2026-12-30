@@ -170,13 +170,83 @@ impl Gen {
         }
     }
 
+    /// A bitwise operation on a remainder that is mostly or always below zero: the compiler knows
+    /// a range of both operands, and writes one for the result into the type chunk (a wrong one
+    /// for `bor` with a single bit above the other operand). The value is compared with a result
+    /// it can have, or is an operand of the expressions around it.
+    fn bits_below_zero(&mut self, s: &Scope) -> Expr {
+        let modulus: i64 = *self.rng.pick(&[2, 3, 8, 17, 100]);
+        let less = modulus - 1 + self.rng.range(20) as i64;
+        let mask = match self.rng.range(4) {
+            0 => *self.rng.pick(&[-1, -8, -16, 1, 7, 15, 255, 1023]),
+            _ => 1i64 << self.rng.range(8),
+        };
+        let op = *self
+            .rng
+            .pick(&[BinOp::Bor, BinOp::Bor, BinOp::Band, BinOp::Bxor]);
+        let mut dividend = self.pick_num(s);
+        if self.rng.chance(1, 2) {
+            dividend = Expr::Unary(UnOp::Minus, Box::new(dividend));
+        }
+        let low = bin(
+            BinOp::Sub,
+            bin(BinOp::Rem, dividend, int(modulus)),
+            int(less),
+        );
+        let bits = if self.rng.chance(1, 4) {
+            bin(op, int(mask), low)
+        } else {
+            bin(op, low, int(mask))
+        };
+        if self.rng.chance(1, 3) {
+            return bits;
+        }
+        let result = |rest: i64| match op {
+            BinOp::Bor => (rest - less) | mask,
+            BinOp::Band => (rest - less) & mask,
+            _ => (rest - less) ^ mask,
+        };
+        // The highest result is where a bound that is too low shows.
+        let near = if self.rng.chance(1, 2) {
+            (1 - modulus..modulus).map(result).max().unwrap_or(0)
+        } else {
+            result(self.rng.range(modulus as usize) as i64)
+        };
+        // The branch hands on two different numbers.
+        let test = *self
+            .rng
+            .pick(&[BinOp::Lt, BinOp::Ge, BinOp::ExactEq, BinOp::ExactNeq]);
+        let v = self.var("B");
+        let guard = guard1(GuardExpr::Binary(
+            test,
+            Box::new(gvar(&v)),
+            Box::new(GuardExpr::Lit(Lit::Int(near.to_string()))),
+        ));
+        Expr::Case(
+            Box::new(bits),
+            vec![
+                CaseClause {
+                    pattern: Pattern::Var(v),
+                    guard: Some(guard),
+                    body: vec![int(1)],
+                },
+                CaseClause {
+                    pattern: Pattern::Wild,
+                    guard: None,
+                    body: vec![self.pick_num(s)],
+                },
+            ],
+        )
+    }
+
     /// An expression of kind [`Kind::Num`]: bounded growth per evaluation.
     fn num(&mut self, s: &Scope, depth: usize) -> Expr {
         if depth == 0 {
             return self.pick_num(s);
         }
-        match self.rng.range(44) {
+        match self.rng.range(48) {
             0..=4 => self.pick_num(s),
+            44..=47 => self.bits_below_zero(s),
             // A step that leaves the small range from an argument at its border.
             30..=33 => {
                 let op = *self.rng.pick(&[BinOp::Add, BinOp::Sub]);

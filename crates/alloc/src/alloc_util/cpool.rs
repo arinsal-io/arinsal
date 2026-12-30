@@ -23,6 +23,7 @@ use super::{
 };
 use crate::ddq::{DdStatus, set_node_info};
 use crate::raw::{CarrierRef, CpoolRef, WordView};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `offsetof(Carrier_t, cpool)`: a pool node is the `cpool` field of its carrier.
@@ -117,16 +118,18 @@ pub(crate) const ERTS_ALC_TEST_CPOOL_IX: usize = 0;
 /// `ERTS_ALC_COMMON_CPOOL_IX` (erl_alloc_util.h): `ERTS_ALC_A_SYSTEM`, the pool of `+M<X>cp @`.
 pub(crate) const ERTS_ALC_COMMON_CPOOL_IX: usize = crate::raw::ERTS_ALC_A_SYSTEM;
 
-/// `firstfit_carrier_pools[ERTS_ALC_NO_CPOOLS]` of erl_alloc_util.c: the pools, indexed by
-/// `init->cp`. Their sentinels link to themselves from [`erts_alcu_init_cpools`] on.
-// Port of erts/emulator/beam/erl_alloc_util.c (firstfit_carrier_pools), OTP-29.1.1.
-pub(crate) static FIRSTFIT_CARRIER_POOLS: [CarrierPool; ERTS_ALC_NO_CPOOLS] =
-    [const { CarrierPool::uninit() }; ERTS_ALC_NO_CPOOLS];
+erts_cache_aligned! {
+    /// `firstfit_carrier_pools[ERTS_ALC_NO_CPOOLS]` of erl_alloc_util.c: the pools, indexed by
+    /// `init->cp`. Their sentinels link to themselves from [`erts_alcu_init_cpools`] on.
+    // Port of erts/emulator/beam/erl_alloc_util.c (firstfit_carrier_pools), OTP-29.1.1.
+    pub(crate) static FIRSTFIT_CARRIER_POOLS: [CarrierPool; ERTS_ALC_NO_CPOOLS] =
+        [const { CarrierPool::uninit() }; ERTS_ALC_NO_CPOOLS];
+}
 
 /// The sentinel loop of every pool, as the first part of `erts_alcu_init` writes it.
 // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_init), OTP-29.1.1.
 pub(super) fn erts_alcu_init_cpools() {
-    for pool in &FIRSTFIT_CARRIER_POOLS {
+    for pool in FIRSTFIT_CARRIER_POOLS.iter() {
         let me = pool.sentinel_ref().addr();
         pool.sentinel.next.store(me, Ordering::Relaxed);
         pool.sentinel.prev.store(me, Ordering::Relaxed);

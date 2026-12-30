@@ -580,6 +580,7 @@ pub unsafe fn erts_thr_progress_register_managed_thread(
             }
         }
     }
+    super::erts_code_ix_finalize_wait(managed);
     callbacks.finalize_wait();
     managed
 }

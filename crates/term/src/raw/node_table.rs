@@ -14,6 +14,7 @@ use arinsal_alloc::ethread::{
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -273,8 +274,12 @@ struct NodeTable(UnsafeCell<Hash<NodeTableFunctions>>);
 // ERTS_NODE_TABLE_RWMTX or by the crash-dumping thread with the writers suspended.
 unsafe impl Sync for NodeTable {}
 
-static ERTS_NODE_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-static ERTS_NODE_TABLE: InitOnceStatic<NodeTable> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static ERTS_NODE_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
+erts_cache_aligned! {
+    static ERTS_NODE_TABLE: InitOnceStatic<NodeTable> = InitOnceStatic::new();
+}
 
 /// `erts_rwmtx_init_opt(&erts_node_table_rwmtx, ...)`.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.

@@ -2,9 +2,10 @@
 // Anchors: erts/emulator/beam/erl_init.c (erl_init), erl_bif_trace.c (finish_bp),
 // and erl_bif_info.c (erts_debug_wait_completed), OTP-29.1.1.
 
-use super::{Tier2Publication, Tier2Storm};
+use super::Tier2Publication;
 use crate::code_ix::ErtsCodeBarrier;
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use arinsal_tier2_rt::{
     CompileQueue, RegionArea, SKIP_REASONS, SkipReason, Tier2Regions, UNLINK_CAUSES,
 };
@@ -27,17 +28,16 @@ pub(crate) struct ErtsTier2 {
     pub(crate) regions: RegionArea,
     pub(super) region_table: Tier2Regions,
     pub(super) idle_waiters: Mutex<Vec<crate::ProcRef>>,
-    pub(super) publication: CodeChange<Option<Tier2Publication>>,
-    pub(super) storm: CodeChange<Vec<Tier2Storm>>,
+    pub(super) publication: PendingPublication,
 }
 
-/// Pending state kept from seizing the code modification permission through its barrier.
-pub(super) struct CodeChange<T> {
-    pub(super) pending: Mutex<T>,
+/// The regions kept from seizing the code modification permission through their code barrier.
+pub(super) struct PendingPublication {
+    pub(super) pending: Mutex<Option<Tier2Publication>>,
     pub(super) barrier: ErtsCodeBarrier,
 }
 
-impl<T: Default> Default for CodeChange<T> {
+impl Default for PendingPublication {
     fn default() -> Self {
         Self {
             pending: Mutex::default(),
@@ -46,7 +46,9 @@ impl<T: Default> Default for CodeChange<T> {
     }
 }
 
-static ERTS_TIER2: InitOnceStatic<ErtsTier2> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static ERTS_TIER2: InitOnceStatic<ErtsTier2> = InitOnceStatic::new();
+}
 
 /// Initializes tier-2 before any scheduler runs.
 pub(crate) fn erts_tier2_init() {

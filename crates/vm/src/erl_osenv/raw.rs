@@ -3,6 +3,7 @@
 //! Port of `erts_osenv_t` and the `env_rbt_*` tree instance in
 //! erts/emulator/sys/common/erl_osenv.c and erts/emulator/beam/erl_rbtree.h, OTP-29.1.1.
 
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
@@ -24,8 +25,12 @@ struct SysenvGlobalEnv(UnsafeCell<ErlOsEnv>);
 // SAFETY: every access to the global environment holds SYSENV_RWMTX.
 unsafe impl Sync for SysenvGlobalEnv {}
 
-static SYSENV_GLOBAL_ENV: SysenvGlobalEnv = SysenvGlobalEnv(UnsafeCell::new(ErlOsEnv::new()));
-static SYSENV_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static SYSENV_GLOBAL_ENV: SysenvGlobalEnv = SysenvGlobalEnv(UnsafeCell::new(ErlOsEnv::new()));
+}
+erts_cache_aligned! {
+    static SYSENV_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 
 /// Initializes `sysenv_rwmtx`.
 // Port of erts/emulator/sys/unix/sys_env.c (erts_sys_env_init), OTP-29.1.1.

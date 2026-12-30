@@ -5,7 +5,7 @@
 
 use super::{
     BuildError, Decoded, DecodedBsCreateSegment, DecodedBsSize, DecodedOp, Src, decode_label,
-    decode_reg, decode_src, decode_typed_reg, decode_word, op_name,
+    decode_reg, decode_src, decode_word, op_name,
 };
 use crate::image::{ImageOp, ModuleImage};
 use arinsal_beamasm::common::args::{ArgVal, Type};
@@ -123,7 +123,7 @@ fn decode_src_opt(arg: ArgVal, op: &ImageOp, idx: usize) -> Result<Option<Src>, 
 
 struct BsMatchHeader {
     fail: u32,
-    ctx: (arinsal_opt_ir::Reg, u32),
+    ctx: arinsal_opt_ir::Reg,
     need: u32,
     live: u16,
 }
@@ -378,7 +378,7 @@ pub(super) fn decode_bs_op(
     match op.specific {
         // `i_bs_start_match3 Src Live Fail Dst`
         op_i_bs_start_match3_Stjd => {
-            let src = decode_typed_reg(a[0], op, i)?;
+            let src = decode_reg(a[0], op, i)?;
             let live = decode_word(a[1], op, i)? as u16;
             let fail = decode_label(a[2], op, i)?;
             let dst = decode_reg(a[3], op, i)?;
@@ -396,7 +396,7 @@ pub(super) fn decode_bs_op(
         op_i_bs_match_fS => {
             let hdr = BsMatchHeader {
                 fail: decode_label(a[0], op, i)?,
-                ctx: decode_typed_reg(a[1], op, i)?,
+                ctx: decode_reg(a[1], op, i)?,
                 need: 0,
                 live: 0,
             };
@@ -406,7 +406,7 @@ pub(super) fn decode_bs_op(
         op_i_bs_match_test_heap_fSIt => {
             let hdr = BsMatchHeader {
                 fail: decode_label(a[0], op, i)?,
-                ctx: decode_typed_reg(a[1], op, i)?,
+                ctx: decode_reg(a[1], op, i)?,
                 need: decode_word(a[2], op, i)? as u32,
                 live: decode_word(a[3], op, i)? as u16,
             };
@@ -414,7 +414,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_match_string Ctx Fail Bits Ptr`
         op_i_bs_match_string_SfWM => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let bits = decode_word(a[2], op, i)?;
             let str_offset = decode_byte_ptr(a[3], op, i)?;
@@ -431,7 +431,7 @@ pub(super) fn decode_bs_op(
         // `bs_get_integer2 Fail Ctx Live Sz Unit Flags Dst`
         op_bs_get_integer2_fStsttd => {
             let fail = decode_label(a[0], op, i)?;
-            let ctx = decode_typed_reg(a[1], op, i)?;
+            let ctx = decode_reg(a[1], op, i)?;
             let live = decode_word(a[2], op, i)? as u16;
             let unit = decode_word(a[4], op, i)? as u16;
             let size = decode_bs_size(a[3], unit, op, i)?;
@@ -453,13 +453,13 @@ pub(super) fn decode_bs_op(
         // `bs_test_tail2 Fail Ctx Offset`
         op_bs_test_tail2_fSW => {
             let fail = decode_label(a[0], op, i)?;
-            let ctx = decode_typed_reg(a[1], op, i)?;
+            let ctx = decode_reg(a[1], op, i)?;
             let bits = decode_word(a[2], op, i)?;
             push(out, DecodedOp::BsEnsureExactly { fail, ctx, bits });
         }
         // `bs_get_tail Ctx Dst Live`
         op_bs_get_tail_Sdt => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let dst = decode_reg(a[1], op, i)?;
             let live = decode_word(a[2], op, i)? as u16;
             // Port of erts/emulator/beam/jit/x86/instr_bs.cpp (emit_bs_get_tail): the heap
@@ -475,7 +475,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_get_binary2 Ctx Fail Live Sz Unit Dst`
         op_i_bs_get_binary2_Sftstd => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let live = decode_word(a[2], op, i)? as u16;
             let unit = decode_word(a[4], op, i)? as u16;
@@ -505,7 +505,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_get_binary_all2 Ctx Fail Live Unit Dst`
         op_i_bs_get_binary_all2_Sfttd => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let live = decode_word(a[2], op, i)? as u16;
             let unit = decode_word(a[3], op, i)? as u16;
@@ -523,7 +523,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_get_bin_and_tail Ctx Fail Live Sz Unit Dst1 Dst2`
         op_i_bs_get_bin_and_tail_SftStdd => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let live = decode_word(a[2], op, i)? as u16;
             let unit = decode_word(a[4], op, i)? as u16;
@@ -553,7 +553,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_get_float2 Ctx Fail Live Sz Flags Dst`
         op_i_bs_get_float2_Sftstd => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let live = decode_word(a[2], op, i)? as u16;
             let raw_flags = decode_word(a[4], op, i)?;
@@ -575,7 +575,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_skip_bits2 Ctx Sz Fail Unit`
         op_i_bs_skip_bits2_Ssft => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[2], op, i)?;
             let unit = decode_word(a[3], op, i)? as u16;
             let size = decode_bs_size(a[1], unit, op, i)?;
@@ -591,32 +591,32 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_get_position Ctx Dst`
         op_i_bs_get_position_SS => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let dst = decode_reg(a[1], op, i)?;
             push(out, DecodedOp::BsGetPosition { ctx, dst });
         }
         // `bs_set_position Ctx Pos`
         op_bs_set_position_SS => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
-            let pos = decode_typed_reg(a[1], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
+            let pos = decode_reg(a[1], op, i)?;
             push(out, DecodedOp::BsSetPosition { ctx, pos });
         }
         // `i_bs_get_utf8 Ctx Fail Dst`
         op_i_bs_get_utf8_Sfd => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let dst = decode_reg(a[2], op, i)?;
             push(out, DecodedOp::BsGetUtf8 { fail, ctx, dst });
         }
         // `i_bs_skip_utf8 Ctx Fail`
         op_i_bs_skip_utf8_Sf => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             push(out, DecodedOp::BsSkipUtf8 { fail, ctx });
         }
         // `i_bs_get_utf16 Ctx Fail Flags Dst`
         op_i_bs_get_utf16_Sftd => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let flags = decode_word(a[2], op, i)? as u8;
             let dst = decode_reg(a[3], op, i)?;
@@ -632,7 +632,7 @@ pub(super) fn decode_bs_op(
         }
         // `i_bs_skip_utf16 Ctx Fail Flags`
         op_i_bs_skip_utf16_Sft => {
-            let ctx = decode_typed_reg(a[0], op, i)?;
+            let ctx = decode_reg(a[0], op, i)?;
             let fail = decode_label(a[1], op, i)?;
             let flags = decode_word(a[2], op, i)? as u8;
             push(out, DecodedOp::BsSkipUtf16 { fail, ctx, flags });
@@ -641,7 +641,7 @@ pub(super) fn decode_bs_op(
         op_i_bs_validate_unicode_retract_jsS => {
             let fail = decode_label(a[0], op, i)?;
             let val = decode_src(a[1], op, i)?;
-            let ctx = decode_typed_reg(a[2], op, i)?;
+            let ctx = decode_reg(a[2], op, i)?;
             push(out, DecodedOp::BsValidateUnicodeRetract { fail, val, ctx });
         }
         // `i_bs_create_bin Fail Alloc Live Dst Segments...`

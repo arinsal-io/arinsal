@@ -1,6 +1,7 @@
 // Port of erts/emulator/beam/erl_cpu_topology.c, OTP-29.1.1.
 
 use super::{ErtsSchedulerData, Scheduler, balance, erts_get_scheduler_data, raw, run_queue, runq};
+use arinsal_alloc::cpuinfo::Unbind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `erts_is_scheduler_bound(esdp)`: `esdp->cpu_id >= 0`.
@@ -19,13 +20,11 @@ pub(crate) fn erts_sched_bind_atthrcreate_prepare() -> bool {
 /// Unbind the new thread from the CPU of the bound scheduler that created it.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_bind_atthrcreate_child),
 // OTP-29.1.1.
-pub(crate) fn erts_sched_bind_atthrcreate_child(unbind: bool) -> i32 {
+pub(crate) fn erts_sched_bind_atthrcreate_child(unbind: bool) {
     if unbind {
         crate::natives::erl_cpu_topology::read_topology()
             .cpuinfo
-            .erts_unbind_from_cpu()
-    } else {
-        0
+            .unbind_bound_thr();
     }
 }
 
@@ -68,7 +67,7 @@ pub fn erts_sched_bind_atfork_child(binding: &AtForkBinding) {
     if binding.unbind
         && let Some(cpuinfo) = &binding.cpuinfo_lock
     {
-        cpuinfo.cpuinfo.erts_unbind_from_cpu();
+        cpuinfo.cpuinfo.unbind_bound_thr();
     }
     #[cfg(not(target_os = "linux"))]
     let _ = binding;
@@ -185,8 +184,18 @@ fn apply_cpu_binding(
     prep_suspend: bool,
 ) {
     let relation = &mut data.scheduler2cpu_map[esdp.no() - 1];
+    // Beyond erts: this always succeeds, so that no scheduler keeps the id of a CPU it is not
+    // bound to.
+    let mut unbind_bound = || {
+        let res = data.cpuinfo.unbind_bound_thr();
+        data.recheck_binding |= res == Unbind::Released;
+        match res {
+            Unbind::Done | Unbind::Released => 0,
+            Unbind::Failed(res) => res,
+        }
+    };
     if prep_suspend {
-        if relation.bound_id >= 0 && data.cpuinfo.erts_unbind_from_cpu() == 0 {
+        if relation.bound_id >= 0 && unbind_bound() == 0 {
             esdp.cpu_id.set(-1);
             relation.bound_id = -1;
         }
@@ -211,7 +220,11 @@ fn apply_cpu_binding(
     }
     if unbind {
         // Get rid of old binding.
-        let res = data.cpuinfo.erts_unbind_from_cpu();
+        let res = if relation.bound_id >= 0 {
+            unbind_bound()
+        } else {
+            data.cpuinfo.erts_unbind_from_cpu()
+        };
         if res == 0 {
             esdp.cpu_id.set(-1);
             relation.bound_id = -1;

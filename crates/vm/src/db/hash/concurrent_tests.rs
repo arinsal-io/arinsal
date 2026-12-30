@@ -114,3 +114,40 @@ fn unfix_restores_and_restarts_a_fixdel_tail() {
     similar_asserts::assert_eq!(short_lived_bytes(), short_lived_before);
     assert!(storage.fixdel.head_mut().is_none());
 }
+
+/// `ets:info(T, stats)` beside a process that inserts can load `nslots` before a segment is added
+/// and `nactive` after it. Only in a table that is being emptied is the smaller `nslots` true.
+#[test]
+fn a_growing_table_is_not_taken_for_one_that_is_being_emptied() {
+    use crate::db::{NewTable, Protection, TableGuard, TableOptions, TableType, WriteConcurrency};
+    use arinsal_term::{Term, TermBuilder, VecHeap};
+    crate::nif_test_support::run_on_normal_scheduler(|| {
+        let options = TableOptions {
+            name: arinsal_term::atoms::TRUE,
+            named_table: false,
+            table_type: TableType::Set,
+            keypos: 1,
+            protection: Protection::Public,
+            owner: Term::NIL,
+            read_concurrency: false,
+            write_concurrency: WriteConcurrency::Disabled,
+            decentralized_counters: false,
+            compressed: false,
+        };
+        let table = std::mem::ManuallyDrop::new(NewTable::new(options, [0, 1, 2]));
+        let table = table.0.table();
+        let mut heap = VecHeap::new();
+        let row = TermBuilder::new(&mut heap).tuple(&[Term::small(1).unwrap()]);
+        let mut guard = TableGuard::Write(table.write());
+        (table.common().meth.db_put)(&mut guard, row, false, &mut 0).unwrap();
+        drop(guard);
+        let nslots = table.read().hash().nslots.swap(255, Ordering::Relaxed);
+        for busy in [false, true] {
+            table.write().set_busy(busy);
+            let stats = super::db_calc_stats_hash(&table.read());
+            assert_eq!(stats.max_chain_len, usize::from(!busy));
+        }
+        table.write().set_busy(false);
+        table.read().hash().nslots.store(nslots, Ordering::Relaxed);
+    });
+}

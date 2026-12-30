@@ -1,39 +1,116 @@
 # The input event of an idle port
 
-A port handles its events and signals in the order they were scheduled, and an event can be cancelled until it is handled. OTP 29.1.1 makes each event a port task for this. When the poller finds a socket readable, it allocates the task, links it from the descriptor's select state, puts it in the port's task queue, and puts the port in a run queue. The scheduler that runs the port moves the queue to a private list, executes the task, and gives its memory back after a thread progress period, because another thread may still be trying to cancel it.
+When a packet arrives for a socket that waits, one single thing has to happen: the driver of the socket has to read it.
+There is nothing to decide and nothing to put in order. Nevertheless the runtime makes a task for it, puts the task
+into a queue, puts the port into another queue, and gives the memory of the task back later, when it is certain that no
+other thread looks at it any more. This takes about 11 atomic instructions for each packet.
 
-A port that serves a socket usually has nothing else to do at that moment, and then there is nothing to put in order. Arinsal keeps the event in the port itself: one word that names the descriptor's select state. It can be cancelled in the same way, and no memory has to be allocated or given back.
+Arinsal needs 5, because it keeps the event in the port itself when the port has nothing else to do.
 
-## What stays the same
+## What was replaced
 
-- **Order.** An event is kept in the port only when no task is ahead of it, and everything scheduled later is executed later.
-- **Trace events.** `running_ports` reports `in` and `out` with the same values. With `runnable_ports` profiled, the ordinary path sends its messages.
-- **Reductions**, `port_info/2`, `statistics/1` run queue lengths, and the limit on the number of events a scheduler takes from the poll set.
-- **Close and cancel.** No message arrives from a port after `gen_tcp:close/1` returned, and data of a cancelled event stays in the socket.
+| | OTP 29.1.1 | Arinsal |
+|---|---|---|
+| Representation of an input event | an allocated task in the queue of the port | one word in the port, if the port has no other work; otherwise a task as in OTP |
+| Synchronisation | the lock of the port's queue, and the state of the task | *compare-and-swap* on the word |
+| Cancelling an event | the task is marked as aborted | the word is taken out |
+| Memory | one task per event, freed after thread progress | none |
+| Atomic instructions per event | | 5, and about 11 with a task |
+| Echo over loopback, `{active, true}` | 18,773 instructions per message | 11,471; 12,356 with a task |
+| Cost | | one word in each port; two forms of the same event |
 
-A crash dump shows a port with such an event as having tasks.
+## Why an event is a task
 
-## When it applies
+A port handles its events and signals in the order in which they were scheduled. Data can arrive while three processes
+have just asked the port to send something and a fourth wants to close it. OTP therefore turns everything into tasks,
+and each port has a queue of them. When the poller finds a socket readable, it allocates a task, puts it at the end of
+the queue, and puts the port into a run queue. The scheduler that runs the port takes the whole queue and executes
+one task after the other.
 
-The word is used when the port is not in a run queue, not executing, not exiting, has no tasks of any kind, and `erlang:system_profile/2` does not watch `runnable_ports`. In every other case the event becomes an allocated task at the end of the port's queue, as in OTP. A port that is busy with commands from several processes takes that path most of the time.
+An event can also be cancelled. If a process sets the socket to `{active, false}` after the poller has seen the data
+and before the port has run, the data must stay in the socket. So the descriptor of the socket keeps a reference to
+the task. This has a consequence for the memory: while one scheduler executes the task, another thread may
+just be following this reference in order to cancel it. The task can only be freed when no thread can
+still have it. OTP waits for this with [thread progress](thread-progress.md).
 
-## How it works
+All this is needed for a port with several things to do. A port that serves a socket mostly has just one.
 
-- The poller stores the event with a compare-and-swap, then marks the port as having input and as being in the run queue with a second one. If the port got other work in between, the event is taken back and queued as a task.
-- The scheduler that executes the port clears the mark in the same step in which it marks the port as executing, and takes the event out of the word. The input comes before tasks that were queued after it.
-- `driver_select/4` cancels an event by taking the word. Whoever takes the word owns the event, so it is executed or cancelled, never both. The scheduler finds an empty word and goes on.
-- A port that closes with an event in the word reports it as stale, as OTP does with the tasks left in its queue.
+## One word instead of a queue
 
-Output and timer events are always ordinary tasks.
+With a single event there is no order to keep. What remains is to say *that* there is an event, and for which
+descriptor. One word in the port can do this. It is empty, or it points to the state that the runtime keeps for the
+descriptor.
 
-## Measured effect
+The word also answers the question who may handle the event. Whoever takes it out owns the event:
 
-Ryzen 7 9700X (Zen 5), interleaved runs. "Before" and "After" differ only in this change. An event needs 5 locked instructions instead of about 11.
+- The poller puts the event into the empty word with a compare-and-swap. A second compare-and-swap on the flags of
+  the port says that the port has input and stands in a run queue.
+- The scheduler that runs the port exchanges the word for an empty one. If it finds the event, it lets the driver
+  read.
+- A thread that cancels the event takes it out of the word in the same way. The scheduler then finds nothing and
+  goes on.
 
-| Workload | OTP 29.1.1 | Before | After |
+The word can be taken only once, so an event is executed or cancelled, never both. No memory was allocated,
+so none has to wait for thread progress.
+
+## When something else comes in between
+
+The word is used only if the port is completely idle: it is in no run queue, no scheduler executes it, it has no tasks of
+any kind, it is not closing, and `erlang:system_profile/2` does not watch `runnable_ports`. In all other cases the event becomes
+a task at the end of the queue, as in OTP. So everything that was there before the event is also handled before it.
+
+But the port could get a task between the two steps of the poller. Then the second compare-and-swap fails, because the
+flags have changed. The poller takes the event back out of the word and queues it as a task. If the word is already
+empty, somebody else has taken the event over, and there is nothing left to do.
+
+What comes after the event is executed after it. The scheduler clears the mark "has input" in the same step in which it
+marks the port as executing. If the mark was set, the port had no task when the event came, so the event goes first.
+
+## What it costs
+
+A port that is kept busy by several processes takes the way of OTP most of the time. In a test with 3,000 packets to such
+a port, about three quarters of the events became tasks. Output and timer events are always tasks. The gain is
+therefore largest for a program in which each socket belongs to one process.
+
+## What a program can notice
+
+Nothing but the time. Order, reductions, `erlang:port_info/2`, the run queue lengths of `erlang:statistics/1`, and the
+number of events that a scheduler takes from the poll set are those of OTP. The trace flag `running_ports` reports `in`
+and `out` with the same values. No message arrives from a port after `gen_tcp:close/1` has returned. A crash dump
+shows a port with such an event as having tasks.
+
+## Measurements
+
+AMD Ryzen 7 9700X (x86-64), interleaved runs, instructions and cycles in user mode. "Before" and "Now" differ only in
+this change.
+
+| Workload | OTP 29.1.1 | Before | Now |
 |---|---:|---:|---:|
 | echo over loopback, `{active, true}`, one scheduler, instructions per message | 18,773 | 12,356 | 11,471 |
-| the same, user cycles | 8,508 | 5,880 | 5,430 |
+| the same, cycles | 8,508 | 5,880 | 5,430 |
 | TCP proxy, 4 schedulers, CPU per transaction | 13.43 µs | 10.75 µs | 10.61 µs |
 
-Tests: `crates/vm/tests/inet/inet_port_exec.rs` against OTP 29.1.1. `port_input_keeps_order_behind_other_tasks` sends 3,000 packets to a port that other processes keep busy, where about three quarters of the events are queued as tasks and the rest stay in the port. Others cancel an event or close the port while one is under way, and compare the trace and profile messages. `crates/vm/tests/ports/port_input_slot.rs` drives a small driver that cancels, reselects and closes while events arrive, and checks that no byte is lost and no event comes after its cancellation.
+## Summary
+
+- An event is a task because a port may have several things to do in a certain order, and because an event can be
+  cancelled.
+- A port with nothing else to do needs no order. One word holds the event, and whoever takes it out owns it.
+- As soon as there is anything else, the event is a task as in OTP.
+
+## For those who change this code: two words, and tests
+
+The descriptor learns where its event is before the event goes into the word, because from then on another thread may take the
+event and clear this reference. Taking back a cancelled event compares the word with the descriptor's own, so it never
+removes the event of another one.
+
+The event goes into the word before the flags are changed, and a port that ends sets its "exit" flag before it
+looks into the word. Both change the same flag word, so one of them sees the other: either the poller takes the event
+back, or the cleanup of the port finds it and reports it as stale, as OTP does with the tasks left in its queue. A
+cancelled event leaves the port in its run queue. The port then runs without work, as it does in OTP with an aborted
+task.
+
+`crates/vm/tests/inet/inet_port_exec.rs` compares with OTP 29.1.1. `port_input_keeps_order_behind_other_tasks` there is
+the test with 3,000 packets; others cancel an event or close the port while one is under way, and compare the trace and
+profile messages. `crates/vm/tests/ports/port_input_slot.rs` drives a small driver that cancels, selects again and
+closes while events arrive, also with several poll threads, and checks that no byte is lost and that no event comes after its
+cancellation.

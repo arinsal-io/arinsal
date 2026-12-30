@@ -32,8 +32,8 @@ pub(crate) struct ErlSpawnOpts {
     pub link_priority: bool,
     /// `SPO_MONITOR` with `monitor_tag` and `monitor_oflags`.
     pub monitor: Option<SpawnMonitor>,
-    /// `flags & SPO_USE_ARGS`: one of min_heap_size, priority, fullsweep_after,
-    /// max_heap_size or scheduler was given, so the fields below are used.
+    /// `flags & SPO_USE_ARGS`: one of min_heap_size, min_bin_vheap_size, priority,
+    /// fullsweep_after, max_heap_size or scheduler was given, so the fields below are used.
     pub use_args: bool,
     pub min_heap_size: usize,
     pub min_vheap_size: usize,
@@ -222,6 +222,9 @@ fn parse_tuple_option(
             Err(()) => return false,
         }
     } else if arg == atom(atoms::MIN_BIN_VHEAP_SIZE) && val.as_small().is_some() {
+        // Unlike erts, whose SPO_USE_ARGS lacks SPO_MIN_VHEAP_SIZE: erl takes the size only
+        // beside one of the other options of that mask, and ignores it otherwise.
+        sop.use_args = true;
         let size = val.as_small().unwrap_or(-1);
         if size < 0 {
             return false;

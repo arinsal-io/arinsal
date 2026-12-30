@@ -63,7 +63,8 @@ pub(crate) const fn is_small_arith_op(op: ArithOp) -> bool {
     !matches!(op, ArithOp::Div)
 }
 
-/// Returns whether an [`IrOp`] is lowered natively.
+/// Returns whether an [`IrOp`] is lowered natively. Where the baseline reads a claim of the `Type`
+/// chunk for one, `build/ssa/claims.rs` must know it.
 pub(crate) fn is_covered_op(op: &IrOp) -> bool {
     match op {
         IrOp::Arith { op, .. } => is_small_arith_op(*op),

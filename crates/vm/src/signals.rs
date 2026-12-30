@@ -157,18 +157,15 @@ pub(crate) fn monitor_port(
     };
     // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
     let local_node = || global_atoms().get(crate::node_tables::this_node().0);
-    let (port_id, name) = if target.is_port() {
-        (Some(target), None)
+    // The holder of a name may be a process: no port, and the origin half keeps its pid.
+    let whereis =
+        |p: &crate::CP<'_>, name| crate::register::whereis_name_to_term(p.process(), name);
+    let (id, name) = if target.is_port() {
+        (target, None)
     } else if let Some(name) = target.as_atom() {
-        (
-            crate::register::whereis_port(Some(p.process()), name),
-            Some(name),
-        )
+        (whereis(p, name), Some(name))
     } else if let Some(name) = named_on_this_node(target, local_node()) {
-        (
-            crate::register::whereis_port(Some(p.process()), name),
-            Some(name),
-        )
+        (whereis(p, name), Some(name))
     } else if target.classify() == TermKind::Port {
         // `is_external_port`: a port of another node is badarg; a port of another incarnation
         // of this node never matches a live port (ERTS_MON_TYPE_DIST_PORT).
@@ -186,7 +183,7 @@ pub(crate) fn monitor_port(
         );
         p.monitors_mut().insert(origin);
         send_port_noproc_down(target, target_half);
-        port_monitor_done(p, add_oflags);
+        monitor_done(p, add_oflags);
         return reference_term;
     } else {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
@@ -198,13 +195,13 @@ pub(crate) fn monitor_port(
         reference_term,
         add_oflags,
         me.into(),
-        port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        id,
         name.map_or(Term::NIL, Term::atom),
         tag,
     );
     p.monitors_mut().insert(origin);
     let mut target_half = Some(target_half);
-    let registered = port_id.and_then(|id| {
+    let registered =
         crate::port::port_tab_lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             crate::port::io::drv_sig::monitor(
                 p,
@@ -212,22 +209,21 @@ pub(crate) fn monitor_port(
                 handle,
                 target_half.take().expect("unregistered monitor"),
             )
-        })
-    });
+        });
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
     // tree and the DOWN goes to this process as a signal.
     if let Some(target_half) = registered.and_then(Result::err).or(target_half) {
         std::hint::cold_path();
-        let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-        send_port_noproc_down(from, target_half);
+        send_port_noproc_down(id, target_half);
     }
-    port_monitor_done(p, add_oflags);
+    monitor_done(p, add_oflags);
     reference_term
 }
 
 /// The `done:` label of `monitor`: a priority monitor is a priority item until its DOWN.
 // Port of erts/emulator/beam/bif.c:976-978 (monitor: done), OTP-29.1.1.
-fn port_monitor_done(p: &mut crate::CP<'_>, add_oflags: u32) {
+#[inline]
+pub(crate) fn monitor_done(p: &mut crate::CP<'_>, add_oflags: u32) {
     if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
         std::hint::cold_path();
         p.prio_item_added(crate::receive::PrioItemType::Monitor);
@@ -834,81 +830,47 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
     reds
 }
 
-/// The object of a local process monitor's `DOWN`: `{Name, node()}` for a name, else the pid.
-/// The `noproc` DOWN of a monitor whose target does not exist. It is a monitor-down signal
-/// to the monitoring process itself, so it queues behind the signals sent before it and
-/// enters the message queue after a receive marker reserved before the monitor call.
-// Port of erts/emulator/beam/bif.c:790-823 (monitor: erts_proc_sig_send_monitor_down with
-// am_noproc), OTP-29.1.1.
 /// The `tag` argument of `erts_monitor_create` for `DOWN` monitors: `THE_NON_VALUE` (`None`)
 /// when no custom tag was specified or when it is `'DOWN'`.
 pub(crate) fn monitor_tag(tag: Option<Term>) -> Option<Term> {
     tag.filter(|t| *t != Term::atom(arinsal_term::atoms::DOWN))
 }
 
-#[allow(clippy::too_many_arguments)] // Keep monitor creation fields aligned with the erts call path.
-pub(crate) fn send_noproc_down(
+/// `monitor(process, Pid)` of a pid of another incarnation of this node, which never matches a
+/// live process: the origin half goes into the tree and the `noproc` DOWN reaches this process as
+/// a signal through its in-queue, behind a receive marker reserved before the call.
+// Port of erts/emulator/beam/bif.c:816-823 (monitor/3, an external pid of this node:
+// ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
+// OTP-29.1.1.
+pub(crate) fn monitor_old_incarnation(
     p: &mut crate::CP<'_>,
-    me: Pid,
-    reference: Term,
-    name: Term,
-    target_pid: Option<Pid>,
     target: Term,
     add_oflags: u32,
     tag: Option<Term>,
-) {
-    let tag = monitor_tag(tag);
-    let priority = add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0;
-    // A named target is reported by name; the signal sender is then irrelevant.
-    let from = target_pid
-        .map(Term::from)
-        .or_else(|| (name != Term::NIL).then(|| Term::atom(arinsal_term::atoms::UNDEFINED)));
-    if let Some(from) = from {
-        let (origin, target_half) = crate::proc_create::ProcessMonitor::create_with_oflags(
-            crate::monitor_link::node_type::MONITOR_PROC,
-            reference,
-            add_oflags,
-            me.into(),
-            from,
-            name,
-            tag,
-        );
-        p.monitors_mut().insert(origin);
-        // bif.c monitor `done:`: a priority monitor is a priority item until its DOWN.
-        if priority {
-            p.prio_item_added(crate::receive::PrioItemType::Monitor);
-        }
-        crate::process::erts_proc_sig_send_monitor_down(
-            None,
-            from,
-            target_half,
-            Term::atom(arinsal_term::atoms::NOPROC),
-        );
-        return;
-    }
-    // Port of erts/emulator/beam/bif.c:816-823 (monitor/3, an external pid of this node:
-    // ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
-    // OTP-29.1.1: the origin half goes into the tree and the DOWN reaches this process as a
-    // signal through its in-queue, behind a receive marker reserved before the call.
+) -> Term {
+    let reference = if add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0 {
+        crate::natives::erl_bif_unique::erts_make_pid_ref(p)
+    } else {
+        crate::natives::erl_bif_unique::erts_make_ref(p)
+    };
     let (origin, target_half) = crate::proc_create::ProcessMonitor::create_with_oflags(
         crate::monitor_link::node_type::MONITOR_DIST_PROC,
         reference,
         add_oflags,
-        me.into(),
+        p.process().pid().into(),
         target,
         Term::NIL,
-        tag,
+        monitor_tag(tag),
     );
     p.monitors_mut().insert(origin);
-    if priority {
-        p.prio_item_added(crate::receive::PrioItemType::Monitor);
-    }
     crate::process::erts_proc_sig_send_monitor_down(
         None,
         target,
         target_half,
         Term::atom(arinsal_term::atoms::NOPROC),
     );
+    monitor_done(p, add_oflags);
+    reference
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:4049 (erts_internal_is_process_alive_2), OTP-29.1.1.

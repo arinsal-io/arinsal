@@ -9,6 +9,7 @@ use arinsal_test_child::CommandExt as _;
 use arinsal_tier2::build::ModuleIndex;
 use arinsal_tier2::codegen::{emit_candidate, region_candidate};
 use arinsal_tier2::emit::InstalledModule;
+use arinsal_tier2_rt::Speculation;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -124,7 +125,7 @@ fn cost(module: &str, functions: &str) -> usize {
     // Writing 5 resets the peak to what the process holds now.
     std::fs::write("/proc/self/clear_refs", "5").expect("reset the peak");
     let before = peak_mb();
-    let candidate = region_candidate(&replayed, 0, &index, true).expect("a region");
+    let candidate = region_candidate(&replayed, 0, &index, Speculation::Ranges).expect("a region");
     let region = emit_candidate(jit, &replayed, &installed, None, candidate).expect("its code");
     assert!(region.code_size > 100_000, "{module}: {}", region.code_size);
     peak_mb() - before

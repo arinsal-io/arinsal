@@ -88,6 +88,20 @@ fn compressed_nested_binaries_and_memory_match_otp_29() {
     }
 }
 
+#[test]
+fn compressed_atoms_and_floats_match_otp_29() {
+    let erl = fixture(STORAGE, 8);
+    for kind in TYPES {
+        compare(
+            &erl,
+            STORAGE,
+            "compressed_atoms_and_floats",
+            &[atom(kind)],
+            8,
+        );
+    }
+}
+
 fn key(seed: u64) -> OwnedTerm {
     let n = ((seed >> 16) % 40) as i64;
     if seed & 8 == 0 {

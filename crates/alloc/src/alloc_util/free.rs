@@ -137,7 +137,9 @@ impl AllctrState {
             return;
         }
         self.link_free_in(crr, start, size);
-        self.schedule_free_pages(size);
+        if !pooled {
+            self.schedule_free_pages(crr, size);
+        }
         if let Some(region) = discard_region {
             region.finish();
         }

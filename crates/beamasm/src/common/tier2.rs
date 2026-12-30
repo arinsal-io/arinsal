@@ -80,6 +80,29 @@ impl Tier2Loc {
     }
 }
 
+/// The bounds of [`Tier2Test::IsIntInRange`] for the small integers from zero.
+pub const TIER2_FROM_ZERO: (u64, u64) = (0xF, i64::MAX as u64);
+
+/// The small integer that `fact` leaves as the only value, if it does.
+#[inline]
+pub fn tier2_known_small(fact: Tier2Fact) -> Option<i64> {
+    fact.min
+        .filter(|_| fact.always_small() && fact.min == fact.max)
+}
+
+/// The largest count in `0..=63` by which `bsl` shifts the small `k` without losing value bits.
+///
+/// The leading zeros of a negative operand are those of its complement, as in `emit_i_bsl`.
+// Port of erts/emulator/beam/jit/x86/instr_arith.cpp (emit_i_bsl: `shiftLimit` of an immediate
+// left operand), OTP-29.1.1.
+pub fn tier2_shift_limit(k: i64) -> i64 {
+    let word = k << 4;
+    match if word < 0 { !word } else { word } {
+        0 => 63,
+        magnitude => i64::from(magnitude.leading_zeros()) - 1,
+    }
+}
+
 /// Summary of type facts passed to `tier2_core` emitters to omit redundant sub-checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tier2Fact {
@@ -407,4 +430,36 @@ pub struct Tier2ModuleLayout {
     /// `(site, val_offs)` of the first string-table load, the site's offset from the code
     /// header, when the module uses its string table: read by `tier2_string_table`.
     pub string_site: Option<(usize, usize)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TIER2_FROM_ZERO, Tier2Fact, tier2_known_small, tier2_shift_limit};
+    use crate::common::types::type_id;
+
+    #[test]
+    fn shift_limit_is_the_last_count_that_shifts_back() {
+        let ends = [1i64, 2, 3, 7, 8, 255, 1 << 40, (1 << 59) - 1];
+        for k in ends.into_iter().flat_map(|k| [k, -k, -k - 1]).chain([0]) {
+            let holds = |c: i64| ((k << 4) << c) >> c == k << 4;
+            let limit = tier2_shift_limit(k);
+            assert!((0..=limit).all(holds), "{k} bsl 0..={limit}");
+            assert!(limit == 63 || !holds(limit + 1), "{k} bsl {}", limit + 1);
+        }
+    }
+
+    #[test]
+    fn the_smalls_from_zero_end_at_the_largest_one() {
+        let word = |v| arinsal_term::Term::make_small(v).tagged_word();
+        assert_eq!(TIER2_FROM_ZERO, (word(0), word(arinsal_term::MAX_SMALL)));
+    }
+
+    #[test]
+    fn a_value_is_known_only_where_it_is_always_small() {
+        assert_eq!(tier2_known_small(Tier2Fact::small(-7)), Some(-7));
+        let mut number = Tier2Fact::small(1);
+        number.union_bits |= type_id::FLOAT;
+        assert_eq!(tier2_known_small(number), None);
+        assert_eq!(tier2_known_small(Tier2Fact::small(1 << 60)), None);
+    }
 }

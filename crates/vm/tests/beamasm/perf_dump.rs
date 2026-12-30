@@ -241,6 +241,11 @@ fn map_and_dump_name_the_code_as_erl_does() {
     ] {
         assert!(erl.contains_key(name) && ours.contains_key(name), "{name}");
     }
+    // `load_nif` replaces a function in one step (docs/runtime/code-changes.md).
+    let erl: BTreeMap<String, Piece> = erl
+        .into_iter()
+        .filter(|(name, _)| name != "global::call_nif_early")
+        .collect();
     // Fragments erts emits for arm64 and never enters; their code is inline where it is used.
     #[cfg(target_arch = "aarch64")]
     let erl: BTreeMap<String, Piece> = erl

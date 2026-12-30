@@ -4,11 +4,13 @@
 //! beam_debug.c, and erl_debugger.c, OTP-29.1.1.
 
 use crate::Pid;
+use crate::code_ix::{CodeChange, erts_change_running_code};
 use crate::db::match_spec::MatchProgram;
 use crate::trace::ErtsTraceSession;
 use crate::trace::raw::SessionPointer;
 use arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_BP;
 use arinsal_term::{Atom, ErtsCodeMfa, Term};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 
@@ -380,7 +382,9 @@ pub(crate) struct GenericBpData {
 // Beyond erts (docs/runtime/inet-send.md): the index is bit 0, the bits above it count the
 // `GenericBp`s that hang off a function or an export, so that one load answers
 // `any_breakpoint`. Written with code modification permission.
-static ERTS_ACTIVE_BP_INDEX: AtomicU32 = AtomicU32::new(0);
+erts_cache_aligned! {
+    static ERTS_ACTIVE_BP_INDEX: AtomicU32 = AtomicU32::new(0);
+}
 const ONE_BREAKPOINT: u32 = 2;
 
 /// Breakpoint data readers use this slot until the next code barrier.
@@ -439,13 +443,17 @@ fn erts_clear_module_break(modp: &'static crate::module::Module) -> usize {
         clear_all_sessions_function_break(ci);
     }
     erts_commit_staged_bp();
-    mi.erts_unseal_module();
-    for &ci in &functions {
-        uninstall_breakpoint(mi, ci);
-        raw::consolidate(ci, Some(mi), true);
-        debug_assert!(raw::head(ci).is_none());
-    }
-    mi.erts_seal_module();
+    erts_change_running_code(|change| {
+        mi.erts_unseal_module();
+        for &ci in &functions {
+            if breakpoint_unused(mi, ci) {
+                mi.erts_asm_bp_unset_flag(change, ci, ERTS_ASM_BP_FLAG_BP);
+            }
+            raw::consolidate(ci, Some(mi), true);
+            debug_assert!(raw::head(ci).is_none());
+        }
+        mi.erts_seal_module();
+    });
     erts_free_breakpoints();
     functions.len()
 }
@@ -462,13 +470,11 @@ fn erts_clear_all_export_break(modp: &'static crate::module::Module, ci: usize) 
     debug_assert!(raw::head(ci).is_none());
 }
 
-/// `uninstall_breakpoint(ci_rw, ci_exec)`: the code of a function no session breaks on any
-/// more stops calling the breakpoint.
+/// The condition of `uninstall_breakpoint(ci_rw, ci_exec)`: the function calls the breakpoint and
+/// no session breaks on it any more.
 // Port of erts/emulator/beam/beam_bp.c:725-733 (uninstall_breakpoint), OTP-29.1.1.
-fn uninstall_breakpoint(mi: &crate::module::ModuleInstance, ci: usize) {
-    if mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP != 0 && sum_all_session_flags(ci) == 0 {
-        mi.erts_asm_bp_unset_flag(ci, ERTS_ASM_BP_FLAG_BP);
-    }
+fn breakpoint_unused(mi: &crate::module::ModuleInstance, ci: usize) -> bool {
+    mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP != 0 && sum_all_session_flags(ci) == 0
 }
 
 /// Port of erts/emulator/beam/beam_bp.c:2300-2308 (clear_all_sessions_function_break),
@@ -702,32 +708,59 @@ fn erts_export_is_bif_traced(export: &arinsal_term::ExportEntry) -> bool {
         .is_some()
 }
 
+/// Changes the code of those of `functions` whose breakpoint instruction `needs_change`, with
+/// their modules unsealed one after another. When there are none, no scheduler is stopped.
+fn change_breakpoints(
+    functions: &[BpFunction],
+    needs_change: impl Fn(&crate::module::ModuleInstance, usize) -> bool,
+    change_one: impl Fn(&CodeChange, &'static crate::module::ModuleInstance, usize),
+) {
+    let mut changed = functions
+        .iter()
+        .map(|function| (function.local_instance(), function.code_info))
+        .filter(|&(mi, ci)| needs_change(mi, ci))
+        .peekable();
+    if changed.peek().is_none() {
+        return;
+    }
+    erts_change_running_code(|change| {
+        let mut prev_mi = PrevMi::default();
+        for (mi, ci) in changed {
+            prev_mi.unseal(mi);
+            change_one(change, mi, ci);
+        }
+        prev_mi.seal();
+    });
+}
+
 /// Install the breakpoint instruction and link the staged session for each local function.
 // Port of erts/emulator/beam/beam_bp.c (erts_install_breakpoints), OTP-29.1.1.
 pub(crate) fn erts_install_breakpoints(functions: &[BpFunction]) {
-    let mut prev_mi = PrevMi::default();
-    for function in functions {
-        let mi = function.local_instance();
-        prev_mi.unseal(mi);
-        let ci = function.code_info;
-        if raw::head(ci).is_none() {
-            continue;
-        }
-        if mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP == 0 {
+    change_breakpoints(
+        functions,
+        |mi, ci| raw::head(ci).is_some() && mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP == 0,
+        |change, mi, ci| {
             // A tier-2 region leaves the prologue first (the erts word and no flag), so the
-            // trampoline dispatches on the breakpoint flag alone. The install barrier precedes
-            // the switch to staged breakpoint data.
+            // trampoline dispatches on the breakpoint flag alone.
             crate::beamasm_integration::tier2::erts_tier2_unlink_unsealed(
+                change,
                 mi,
                 ci,
                 arinsal_tier2_rt::UnlinkCause::Breakpoint,
             );
             // The breakpoint is disabled in the active data and enabled in the staging data:
             // it becomes enabled when the breakpoint index is switched.
-            mi.erts_asm_bp_set_flag(ci, ERTS_ASM_BP_FLAG_BP);
+            mi.erts_asm_bp_set_flag(change, ci, ERTS_ASM_BP_FLAG_BP);
             mi.add_num_breakpoints(1);
+        },
+    );
+    let mut prev_mi = PrevMi::default();
+    for function in functions {
+        if raw::head(function.code_info).is_some() {
+            let mi = function.local_instance();
+            prev_mi.unseal(mi);
+            raw::install_additional_session(function.code_info, Some(mi));
         }
-        raw::install_additional_session(ci, Some(mi));
     }
     prev_mi.seal();
 }
@@ -735,13 +768,9 @@ pub(crate) fn erts_install_breakpoints(functions: &[BpFunction]) {
 /// Remove the breakpoint instruction wherever every active session has disabled it.
 // Port of erts/emulator/beam/beam_bp.c (erts_uninstall_breakpoints), OTP-29.1.1.
 pub(crate) fn erts_uninstall_breakpoints(functions: &[BpFunction]) {
-    let mut prev_mi = PrevMi::default();
-    for function in functions {
-        let mi = function.local_instance();
-        prev_mi.unseal(mi);
-        uninstall_breakpoint(mi, function.code_info);
-    }
-    prev_mi.seal();
+    change_breakpoints(functions, breakpoint_unused, |change, mi, ci| {
+        mi.erts_asm_bp_unset_flag(change, ci, ERTS_ASM_BP_FLAG_BP);
+    });
 }
 
 /// Activate each export trampoline and link its staged breakpoint session.

@@ -105,7 +105,6 @@ impl HashStorage {
                 node = current.prefix.next.as_deref_mut();
             }
             slot += 1;
-            *loops -= 1;
             if slot >= self.nactive() {
                 state.slot = self.nactive() - 1;
                 state.all = true;
@@ -114,6 +113,7 @@ impl HashStorage {
                 self.reset_nitems(counters);
                 return true;
             }
+            *loops -= 1;
             if *loops <= 0 {
                 state.slot = slot;
                 state.all = true;

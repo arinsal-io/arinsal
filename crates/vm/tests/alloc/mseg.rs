@@ -217,6 +217,54 @@ fn the_rest_of_a_cached_segment() {
     });
 }
 
+/// The system calls of a request, counted with their bytes: none if a free segment of its kind is
+/// large enough, one if none is, and nothing is unmapped for it while the instance holds no more
+/// than twice what it used at its peak.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_makes_one_system_call_at_most() {
+    on_instance_1(|| {
+        let unit = erts_mseg_unit_size();
+        let calls = |f: &mut dyn FnMut()| {
+            let before = crate::os_faults::calls_here();
+            f();
+            let after = crate::os_faults::calls_here();
+            [0, 1, 2].map(|call| {
+                (
+                    after[call].0 - before[call].0,
+                    after[call].1 - before[call].1,
+                )
+            })
+        };
+        let none = [(0, 0); 3];
+        for flags in [ERTS_MSEG_FLG_2POW, ERTS_MSEG_FLG_NONE] {
+            let (whole, size) = alloc(64 * unit, flags, &SS);
+            assert_eq!(
+                calls(&mut || erts_mseg_dealloc_opt(whole, size, flags, &SS)),
+                none
+            );
+            let mut part = (0, 0);
+            assert_eq!(calls(&mut || part = alloc(32 * unit, flags, &SS)), none);
+            assert_eq!(part.0, whole);
+            assert_eq!(
+                calls(&mut || erts_mseg_dealloc_opt(part.0, part.1, flags, &SS)),
+                none
+            );
+            let mut new = (0, 0);
+            let mapped = calls(&mut || new = alloc(65 * unit, flags, &SS));
+            // An aligned segment is cut out of a larger mapping if the system does not happen to
+            // place it at such an address (`os_mmap_aligned` in erl_mmap.c).
+            if flags == ERTS_MSEG_FLG_NONE {
+                assert_eq!(mapped, [(1, 65 * unit), (0, 0), (0, 0)]);
+            }
+            assert!(self::mapped(whole as *mut u8), "still cached");
+            assert_eq!(cached(), 1);
+            erts_mseg_dealloc_opt(new.0, new.1, flags, &SS_NO_CACHE);
+            erts_mseg_clear_cache();
+        }
+    });
+}
+
 /// A segment grows into the free pages behind it, where it lies. If they are too few it moves.
 #[test]
 fn a_segment_grows_into_the_free_one_behind_it() {
@@ -844,6 +892,270 @@ fn segments_of_two_areas_stay_two() {
             }
         }
         assert_eq!(mapper_use(), base);
+    });
+}
+
+/// A full super carrier with room for one unit in its lower area and for two units in its upper
+/// area, each a free segment of its area. A request of two units fits only the upper room; one of
+/// a unit takes the upper room first.
+struct Rooms {
+    mm: &'static arinsal_alloc::mmap::ErtsMemMapper,
+    /// What fills the rest of the super carrier.
+    fill: Segments,
+    lower: usize,
+    upper: usize,
+    /// The state of the mapper before the super carrier was filled.
+    base: MapperState,
+}
+
+/// Bytes mapped by the system, the sizes of the super carrier (total, both areas, used, used in
+/// both areas) and the free segments of both areas.
+type MapperState = (usize, [usize; 6], [usize; 2]);
+
+fn mapper_state(mm: &'static arinsal_alloc::mmap::ErtsMemMapper) -> MapperState {
+    let mut info = arinsal_alloc::mmap::ErtsMmapInfoStruct::default();
+    arinsal_alloc::mmap::erts_mmap_info(mm, &mut info);
+    (info.os_used, info.sizes, [info.segs[4], info.segs[5]])
+}
+
+impl Rooms {
+    const UNIT: usize = ERTS_MMAP_SUPERALIGNED_SIZE;
+
+    fn new() -> Self {
+        use arinsal_alloc::mmap::*;
+        let mm = &ERTS_DFLT_MMAPPER;
+        let unit = Self::UNIT;
+        let base = mapper_state(mm);
+        let (mut fill, lower) = fill_super_carrier(mm);
+        // Two units side by side that are not at the bottom of the upper area, so that they
+        // become a free segment of it and not room between the areas.
+        let mut units: Vec<usize> = fill
+            .iter()
+            .filter(|&&(seg, size)| size == unit && !erts_mmap_same_area(mm, lower, seg))
+            .map(|&(seg, _)| seg)
+            .collect();
+        units.sort_unstable();
+        let upper = units[1..]
+            .windows(2)
+            .rfind(|pair| pair[1] == pair[0] + unit)
+            .expect("two segments side by side in the upper area")[0];
+        erts_munmap(mm, ERTS_MMAPFLG_SUPERALIGNED, lower, unit);
+        erts_munmap(mm, 0, upper, unit);
+        erts_munmap(mm, 0, upper + unit, unit);
+        fill.retain(|&(seg, _)| ![lower, upper, upper + unit].contains(&seg));
+        Self {
+            mm,
+            fill,
+            lower,
+            upper,
+            base,
+        }
+    }
+
+    /// A segment of `size` bytes of whole pages from the super carrier, or 0.
+    fn map(&self, size: usize) -> usize {
+        let mut mapped = size;
+        let seg = arinsal_alloc::mmap::erts_mmap(
+            self.mm,
+            arinsal_alloc::mmap::ERTS_MMAPFLG_SUPERCARRIER_ONLY,
+            &mut mapped,
+        );
+        assert!(seg == 0 || mapped == size);
+        seg
+    }
+
+    fn unmap(&self, seg: usize, size: usize) {
+        arinsal_alloc::mmap::erts_munmap(self.mm, 0, seg, size);
+    }
+
+    /// The upper room as one segment, or 0 while a part of it is in use.
+    fn take_upper(&self) -> usize {
+        let seg = self.map(2 * Self::UNIT);
+        assert!(seg == 0 || seg == self.upper);
+        seg
+    }
+
+    /// The unit of the lower area as a segment of whole pages, which is in the wrong area there.
+    /// Only the caller maps single units: it gets what is free of the upper room first.
+    fn take_lower(&self) -> usize {
+        let mut above = Vec::new();
+        let seg = loop {
+            let seg = self.map(Self::UNIT);
+            assert!(
+                seg != 0 && above.len() <= 2,
+                "the room of the lower area is lost"
+            );
+            if seg == self.lower {
+                break seg;
+            }
+            above.push(seg);
+        };
+        for seg in above {
+            self.unmap(seg, Self::UNIT);
+        }
+        seg
+    }
+
+    /// Resizes the segment at `lower` from a unit to `size` bytes, checks the result and its
+    /// first bytes, and returns where it is now.
+    fn resize_lower(&self, size: usize) -> Result<usize, (usize, usize)> {
+        bytes_in_use(self.lower, 4096).fill(7);
+        let mut new_size = size;
+        let at =
+            arinsal_alloc::mmap::erts_mremap(self.mm, 0, self.lower, Self::UNIT, &mut new_size);
+        if at == 0 || new_size != size || bytes_in_use(at, 4096) != [7; 4096] {
+            return Err((at, new_size));
+        }
+        Ok(at)
+    }
+
+    /// Unmaps what filled the super carrier: the mapper is as it was before.
+    fn end(self) {
+        for &(seg, size) in &self.fill {
+            self.unmap(seg, size);
+        }
+        assert_eq!(mapper_state(self.mm), self.base);
+    }
+}
+
+/// A segment of whole pages lies in the lower area of a full super carrier, the wrong one, and is
+/// resized. With room in the upper area it moves there, without it is resized where it lies. Then
+/// another thread takes that room while the segment is resized: `erts_mremap` sees the room,
+/// unlocks, and finds it taken when it maps there. The segment is then resized where it lies;
+/// OTP 29.1.1 fails the request (`erts_mremap` in `erl_mmap.c`: "remap_move() will succeed").
+#[test]
+fn a_segment_in_the_wrong_area_is_resized_while_its_room_is_taken() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    /// So many times the other thread got the room during a call of `erts_mremap`. It got it
+    /// before the call looked for room or between the look and the move; of 30, none between
+    /// would be a rare run.
+    const TAKEN: usize = 30;
+    with_flags(&["-MMscs", "4", "-MMscrfsd", "1024", "-MMsco", "false"]);
+    on_instance_1(|| {
+        let rooms = Rooms::new();
+        let unit = Rooms::UNIT;
+        // Half a unit where that is whole pages.
+        let kept = (unit / 2).next_multiple_of(page_size());
+
+        // Alone: no room in the upper area, then room.
+        assert_eq!(rooms.take_upper(), rooms.upper);
+        assert_eq!(rooms.take_lower(), rooms.lower);
+        assert_eq!(rooms.resize_lower(kept), Ok(rooms.lower));
+        rooms.unmap(rooms.lower, kept);
+        rooms.unmap(rooms.upper, 2 * unit);
+        assert_eq!(rooms.take_lower(), rooms.lower);
+        assert_eq!(rooms.resize_lower(kept), Ok(rooms.upper));
+        rooms.unmap(rooms.upper, kept);
+
+        // The number of the call of `erts_mremap` that is running (odd), or of the last (even).
+        let call = AtomicUsize::new(0);
+        let taken = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let (mut stayed, mut moved, mut failed) = (0, 0, None);
+        /// Stops the other thread also when this one fails: the scope waits for it.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            // Takes the room once in each call, and holds it until the call has returned.
+            let taker = scope.spawn(|| {
+                let mut last = 0;
+                while !stop.load(SeqCst) {
+                    let now = call.load(SeqCst);
+                    if now.is_multiple_of(2) || now == last {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    last = now;
+                    let seg = rooms.take_upper();
+                    if seg != 0 && call.load(SeqCst) == now {
+                        taken.fetch_add(1, SeqCst);
+                    }
+                    while call.load(SeqCst) == now && !stop.load(SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    if seg != 0 {
+                        rooms.unmap(seg, 2 * unit);
+                    }
+                }
+            });
+            while taken.load(SeqCst) < TAKEN && !taker.is_finished() {
+                rooms.take_lower();
+                call.fetch_add(1, SeqCst);
+                let resized = rooms.resize_lower(kept);
+                call.fetch_add(1, SeqCst);
+                match resized {
+                    Ok(at) if at == rooms.lower => stayed += 1,
+                    Ok(at) if at == rooms.upper => moved += 1,
+                    Ok(at) | Err((at, _)) => {
+                        failed = Some((at, resized.is_ok()));
+                        break;
+                    }
+                }
+                rooms.unmap(resized.unwrap(), kept);
+            }
+        });
+        let taken = taken.into_inner();
+        assert_eq!(
+            failed, None,
+            "after {stayed} in place, {moved} moved and {taken} calls with the room taken"
+        );
+        // The room was taken in a call: the segment stayed.
+        assert!(stayed >= taken && taken >= TAKEN);
+        rooms.end();
+    });
+}
+
+/// The move of a segment to its own area fails for the other reason: with `+MMscrpm false` the
+/// system refuses the pages of the room there. The segment shrinks and grows where it lies, and
+/// when it cannot grow there it is moved like a segment that has no room in its own area.
+/// OTP 29.1.1 fails all three requests.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_segment_in_the_wrong_area_is_resized_when_the_system_refuses_its_room() {
+    use crate::os_faults::{refusals_left, refuse_next};
+    let flags = ["-MMscs", "4", "-MMscrfsd", "1024", "-MMsco", "false"];
+    with_flags(&[&flags[..], &["-MMscrpm", "false"]].concat());
+    on_instance_1(|| {
+        let rooms = Rooms::new();
+        let unit = Rooms::UNIT;
+        let kept = (unit / 2).next_multiple_of(page_size());
+        // Used in the super carrier, in its lower and in its upper area.
+        let used = || {
+            let (_, sizes, _) = mapper_state(rooms.mm);
+            [sizes[3], sizes[4], sizes[5]]
+        };
+        assert_eq!(rooms.take_lower(), rooms.lower);
+        // The last request needs more than the unit that is free where the segment lies.
+        for (old_size, new_size, to) in [
+            (unit, kept, rooms.lower),
+            (kept, unit, rooms.lower),
+            (unit, 2 * unit, rooms.upper),
+        ] {
+            let [all, lower, upper] = used();
+            bytes_in_use(rooms.lower, old_size).fill(7);
+            let mut size = new_size;
+            refuse_next([1, 0, 0]);
+            let at =
+                arinsal_alloc::mmap::erts_mremap(rooms.mm, 0, rooms.lower, old_size, &mut size);
+            assert_eq!(refusals_left(), [0; 3], "the move was not tried");
+            assert_eq!((at, size), (to, new_size));
+            let bytes = bytes_in_use(at, old_size.min(new_size));
+            assert!(bytes.iter().all(|&byte| byte == 7));
+            // It is counted where it lies now.
+            let now = if to == rooms.lower {
+                [lower - old_size + new_size, upper]
+            } else {
+                [lower - old_size, upper + new_size]
+            };
+            assert_eq!(used(), [all - old_size + new_size, now[0], now[1]]);
+        }
+        rooms.unmap(rooms.upper, 2 * unit);
+        rooms.end();
     });
 }
 

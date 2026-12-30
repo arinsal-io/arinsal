@@ -16,6 +16,14 @@
 //!   with one test each in the preheader, exiting to the region entry (the baseline function
 //!   entry, before anything ran) when a value has another type. Inside the loop the tag tests
 //!   on those phis go.
+//! - **Ranged loop phis.** What only the callers know of a small integer is its range: the offset
+//!   that is added to an index, a counter that starts at or above zero. The loop's own uses say
+//!   which range would save it a check in every iteration, and `wanted_ranges` asks for exactly
+//!   that: `[1 - a, n - b]` for a `P` where `P + D` with `D` in `[a, b]` is an index into a tuple
+//!   of `n` elements, and zero or more for a counter that is counted down. The entry test then
+//!   compares the range where it tested the tag. The back edges have to prove it as they prove a
+//!   type; a range that one of them does not prove is given up for the type alone. Whether the
+//!   compiler claims such a range in the `Type` chunk plays no part.
 //! - **Rotation.** A back edge re-runs the loop head's reduction test and branch in place
 //!   instead of jumping to the head, so a list loop ends each iteration with `dec FCALLS; jle;
 //!   test; je body` and no `jmp`. The branch jumps to the loop body on the taken side: on its
@@ -193,8 +201,11 @@ mod plan {
     use crate::codegen::lower::{block_out_facts, emission_order};
     use crate::facts::{BlockFacts, IdSet};
     use arinsal_opt_ir::{
-        BlockId, FunctionIr, IrOp, ReexecId, Terminator, TestOp, TypeFact, ValueId, type_bits,
+        ArithOp, BlockId, FunctionIr, IntRange, IrInst, IrOp, PureBifOp, ReexecId, Terminator,
+        TestOp, TypeFact, ValueId, type_bits,
     };
+    use arinsal_term::{MAX_SMALL, Term};
+    use arinsal_tier2_rt::Speculation;
     use std::collections::{HashMap, HashSet};
 
     /// A loop phi typed by [`LoopPlan::build`]: the preheader proves `fact` of `input` with
@@ -205,6 +216,31 @@ mod plan {
         pub input: ValueId,
         pub fact: TypeFact,
         pub test: TestOp,
+    }
+
+    impl TypedPhi {
+        /// Whether the phi carries less than all small integers.
+        pub(crate) fn is_ranged(&self) -> bool {
+            matches!(self.test, TestOp::IsIntInRange { .. })
+        }
+
+        /// Assumes that the phi, a small integer, is in `range`.
+        fn assume(&mut self, range: IntRange) {
+            let (Some(min), Some(max)) = (range.min, range.max) else {
+                return;
+            };
+            self.fact = TypeFact::small(min, max);
+            self.test = TestOp::IsIntInRange {
+                min: Term::make_small(min).tagged_word(),
+                max: Term::make_small(max).tagged_word(),
+            };
+        }
+
+        /// Gives the range up for the type.
+        fn assume_small(&mut self) {
+            self.fact = TypeFact::SMALL_ANY;
+            self.test = TestOp::IsSmall;
+        }
     }
 
     /// Which successor of the loop head's branch continues the loop (it reaches a back edge
@@ -224,6 +260,8 @@ mod plan {
         /// exits.
         pub entry_reexec: ReexecId,
         pub typed: Vec<TypedPhi>,
+        /// The lowest level at which all of `typed` is assumed.
+        pub speculation: Speculation,
         /// `None` when the head is not rotated (it defines values, its branch reaches a back
         /// edge on both sides or on neither, or it ends otherwise).
         pub rotation: Option<Rotation>,
@@ -248,9 +286,13 @@ mod plan {
 
     impl LoopPlan {
         /// Plans the self loop of `ir`, if its head is reachable and some back edge into it is
-        /// covered. Without `speculate` no phi is typed: the recompile of a region whose exits
-        /// stormed.
-        pub(crate) fn build(ir: &FunctionIr, plan: &HomePlan, speculate: bool) -> Option<Self> {
+        /// covered. `speculation` says whether phis are typed, and whether they carry ranges:
+        /// the recompile of a region whose exits stormed assumes less.
+        pub(crate) fn build(
+            ir: &FunctionIr,
+            plan: &HomePlan,
+            speculation: Speculation,
+        ) -> Option<Self> {
             let h = ir.self_loop_head?.index();
             let pre = plan.entry;
             if !plan.reachable[h]
@@ -281,14 +323,24 @@ mod plan {
                     .find(|&&(p, _)| p.index() == from)
                     .map(|&(_, v)| v)
             };
-            let consumed = consumed_values(ir, plan);
+            let (tested, positions) = consumed_values(ir, plan);
             let base_ty = |v: ValueId| ir.values[v.index()].ty;
 
             // Candidates: what the back edges give each consumed phi with nothing assumed.
-            let (back, _) = back_edge_facts(ir, plan, &order, h, &BlockFacts::default());
+            let (back, _) =
+                back_edge_facts(ir, plan, &order, h, &BlockFacts::default(), &mut |_, _| {});
             let mut typed: Vec<TypedPhi> = Vec::new();
             for (pi, phi) in head.phis.iter().enumerate() {
-                if !speculate || !consumed.contains(&phi.dst) {
+                // What only an `element/2` reads goes with the ranges, so that a storm of it does
+                // not cost the loop the types of its arithmetic.
+                let level = if tested.contains(&phi.dst) {
+                    Speculation::Types
+                } else if positions.contains(&phi.dst) {
+                    Speculation::Ranges
+                } else {
+                    continue;
+                };
+                if level > speculation {
                     continue;
                 }
                 let Some(input) = input_on(pi, pre) else {
@@ -326,22 +378,37 @@ mod plan {
                 });
             }
 
-            // Fixpoint: drop every assumption a back edge does not prove under the others.
-            let taken = loop {
+            let carried = |phi: ValueId| {
+                let pi = head.phis.iter().position(|p| p.dst == phi);
+                let pi = pi.expect("typed phi");
+                latches.iter().map(move |&l| (l, input_on(pi, l)))
+            };
+            let invariant = |phi: ValueId| carried(phi).all(|(_, v)| v == Some(phi));
+
+            // Fixpoint: drop every assumption a back edge does not prove under the others. The
+            // last round, which keeps them all, has read off the ranges to ask for.
+            let (reached, mut taken, wanted) = loop {
                 let assumed = head_facts(&typed, base_ty);
-                let (back, taken) = back_edge_facts(ir, plan, &order, h, &assumed);
+                let mut wanted = WantedRanges::new(
+                    typed
+                        .iter()
+                        .filter(|tp| {
+                            speculation >= Speculation::Ranges && tp.fact == TypeFact::SMALL_ANY
+                        })
+                        .map(|tp| (tp.phi, invariant(tp.phi))),
+                );
+                let (back, taken) =
+                    back_edge_facts(ir, plan, &order, h, &assumed, &mut |inst, facts| {
+                        wanted.visit(inst, facts, base_ty);
+                    });
                 let before = typed.len();
                 typed.retain(|tp| {
-                    let pi = head
-                        .phis
-                        .iter()
-                        .position(|p| p.dst == tp.phi)
-                        .expect("typed phi");
-                    latches.iter().all(|&l| match back.get(&l) {
+                    carried(tp.phi).all(|(l, v)| match back.get(&l) {
                         // The back edge is not taken under the assumptions.
                         None => true,
-                        Some(facts) => input_on(pi, l)
-                            .is_some_and(|v| facts.get(v, base_ty).is_subtype_of(tp.fact)),
+                        Some(facts) => {
+                            v.is_some_and(|v| facts.get(v, base_ty).is_subtype_of(tp.fact))
+                        }
                     })
                 });
                 if typed.len() == before {
@@ -351,12 +418,56 @@ mod plan {
                         typed.clear();
                         continue;
                     }
-                    break taken;
+                    break (back.len(), taken, wanted);
                 }
             };
 
+            if speculation >= Speculation::Ranges {
+                for tp in &mut typed {
+                    if let Some(range) = wanted.of(tp.phi)
+                        && !base_ty(tp.input)
+                            .meet(TypeFact::integer_range(range))
+                            .is_none()
+                    {
+                        tp.assume(range);
+                    }
+                }
+                while typed.iter().any(TypedPhi::is_ranged) {
+                    let assumed = head_facts(&typed, base_ty);
+                    let (back, ranged_taken) =
+                        back_edge_facts(ir, plan, &order, h, &assumed, &mut |_, _| {});
+                    let mut given_up = false;
+                    for tp in typed.iter_mut().filter(|tp| tp.is_ranged()) {
+                        // A range under which an iteration ends otherwise is no saved check but
+                        // another loop.
+                        let proved = back.len() == reached
+                            && carried(tp.phi).all(|(l, v)| {
+                                back.get(&l).is_none_or(|facts| {
+                                    v.is_some_and(|v| facts.get(v, base_ty).is_subtype_of(tp.fact))
+                                })
+                            });
+                        if !proved {
+                            tp.assume_small();
+                            given_up = true;
+                        }
+                    }
+                    if !given_up {
+                        taken = ranged_taken;
+                        break;
+                    }
+                }
+            }
+
             let rotation = rotation(ir, plan, h, &taken);
+            let assumed = typed.iter().map(|tp| {
+                if tp.is_ranged() || !tested.contains(&tp.phi) {
+                    Speculation::Ranges
+                } else {
+                    Speculation::Types
+                }
+            });
             Some(Self {
+                speculation: assumed.max().unwrap_or(Speculation::Off),
                 head: h,
                 preheader: pre,
                 entry_reexec,
@@ -408,27 +519,179 @@ mod plan {
         f
     }
 
-    /// Values a test or an arithmetic operation of a covered block reads: the ones a type
-    /// carried across the back edge can save a check on.
-    fn consumed_values(ir: &FunctionIr, plan: &HomePlan) -> HashSet<ValueId> {
-        let mut out = HashSet::new();
+    /// A value of an iteration that is `P + d` or `d - P` for a loop constant `P`, with the range
+    /// of `d`.
+    #[derive(Clone, Copy)]
+    struct Offset {
+        phi: ValueId,
+        negated: bool,
+        by: IntRange,
+    }
+
+    /// The ranges of loop phis that would save the loop a check, read off its uses of them.
+    struct WantedRanges {
+        /// The small phis, whether each is the same in all iterations, and the range wanted.
+        phis: Vec<(ValueId, bool, Option<IntRange>)>,
+        /// The sums and differences of a loop constant and values of a known range.
+        offsets: HashMap<ValueId, Offset>,
+    }
+
+    impl WantedRanges {
+        fn new(phis: impl Iterator<Item = (ValueId, bool)>) -> Self {
+            let phis: Vec<_> = phis.map(|(phi, constant)| (phi, constant, None)).collect();
+            let itself = |phi| Offset {
+                phi,
+                negated: false,
+                by: IntRange::exact(0),
+            };
+            let constants = phis.iter().filter(|p| p.1);
+            Self {
+                offsets: constants.map(|p| (p.0, itself(p.0))).collect(),
+                phis,
+            }
+        }
+
+        fn of(&self, phi: ValueId) -> Option<IntRange> {
+            self.phis.iter().find(|p| p.0 == phi)?.2
+        }
+
+        fn is_counter(&self, v: ValueId) -> bool {
+            self.phis.iter().any(|p| p.0 == v && !p.1)
+        }
+
+        /// Adds `range`, unless nothing would be left of what is wanted already.
+        fn want(&mut self, phi: ValueId, range: IntRange) {
+            let entry = self.phis.iter_mut().find(|p| p.0 == phi);
+            let (_, _, own) = entry.expect("a small phi");
+            if let Some(range) = range.meet(own.unwrap_or(IntRange::SMALL)) {
+                *own = Some(range);
+            }
+        }
+
+        /// An operation of the loop with the facts before it.
+        fn visit(
+            &mut self,
+            inst: &IrInst,
+            facts: &BlockFacts,
+            base_ty: impl Fn(ValueId) -> TypeFact + Copy,
+        ) {
+            if self.phis.is_empty() {
+                return;
+            }
+            let range = |v: ValueId| facts.get(v, base_ty).int_range;
+            match &inst.op {
+                IrOp::Arith {
+                    op: op @ (ArithOp::Add | ArithOp::Sub),
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let add = *op == ArithOp::Add;
+                    let (l, r) = (range(*lhs), range(*rhs));
+                    // A counter that is counted down and starts at zero or above stays there where
+                    // the loop ends before zero is passed: the difference cannot overflow.
+                    let step = if add { r.bounds_neg() } else { r };
+                    if self.is_counter(*lhs)
+                        && step.singleton().is_some_and(|c| c > 0)
+                        && !l.bounds_sub(step).is_small()
+                    {
+                        let from_zero = IntRange {
+                            min: Some(0),
+                            max: Some(MAX_SMALL),
+                        };
+                        self.want(*lhs, from_zero);
+                    }
+                    let (left, right) = (self.offsets.get(lhs), self.offsets.get(rhs));
+                    let offset = match (left, right) {
+                        (Some(&o), _) => Offset {
+                            by: if add {
+                                o.by.bounds_add(r)
+                            } else {
+                                o.by.bounds_sub(r)
+                            },
+                            ..o
+                        },
+                        (None, Some(&o)) if add => Offset {
+                            by: l.bounds_add(o.by),
+                            ..o
+                        },
+                        (None, Some(&o)) => Offset {
+                            phi: o.phi,
+                            negated: !o.negated,
+                            by: l.bounds_sub(o.by),
+                        },
+                        (None, None) => return,
+                    };
+                    if let Some(dst) = inst.dst {
+                        self.offsets.insert(dst, offset);
+                    }
+                }
+                IrOp::PureBif {
+                    op: PureBifOp::Element,
+                    args,
+                    ..
+                } => {
+                    let tuple = facts.get(args[1], base_ty);
+                    let own = range(args[0]);
+                    let n = i64::from(tuple.tuple.arity);
+                    if tuple.bits != type_bits::TUPLE
+                        || !tuple.tuple.exact
+                        || own.min.is_some_and(|m| m >= 1) && own.max.is_some_and(|m| m <= n)
+                    {
+                        return;
+                    }
+                    // The phis for which the index is in `1..=n` whatever `d` is.
+                    if let Some(&Offset { phi, negated, by }) = self.offsets.get(&args[0])
+                        && let (Some(a), Some(b)) = (by.min, by.max)
+                    {
+                        let ends = if negated {
+                            (b.checked_sub(n), a.checked_sub(1))
+                        } else {
+                            (1i64.checked_sub(a), n.checked_sub(b))
+                        };
+                        if let (Some(min), Some(max)) = ends
+                            && min <= max
+                        {
+                            self.want(
+                                phi,
+                                IntRange {
+                                    min: Some(min),
+                                    max: Some(max),
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The values a test or an arithmetic operation of a covered block reads, and those an
+    /// `element/2` reads: the ones a type carried across the back edge can save a check on.
+    fn consumed_values(ir: &FunctionIr, plan: &HomePlan) -> (HashSet<ValueId>, HashSet<ValueId>) {
+        let mut tested = HashSet::new();
+        let mut positions = HashSet::new();
         for (b, blk) in ir.blocks.iter().enumerate() {
             if !plan.reachable[b] {
                 continue;
             }
             let limit = plan.block_stop[b].unwrap_or(blk.insts.len());
             for inst in &blk.insts[..limit] {
-                if matches!(
-                    inst.op,
+                let readers = match inst.op {
                     IrOp::Guard { .. }
-                        | IrOp::Arith { .. }
-                        | IrOp::MulAdd { .. }
-                        | IrOp::UnaryArith { .. }
-                ) {
-                    inst.op.for_each_use(|v| {
-                        out.insert(v);
-                    });
-                }
+                    | IrOp::Arith { .. }
+                    | IrOp::MulAdd { .. }
+                    | IrOp::UnaryArith { .. } => &mut tested,
+                    IrOp::PureBif {
+                        op: PureBifOp::Element,
+                        ..
+                    } => &mut positions,
+                    _ => continue,
+                };
+                inst.op.for_each_use(|v| {
+                    readers.insert(v);
+                });
             }
             if plan.block_stop[b].is_none()
                 && matches!(
@@ -437,29 +700,31 @@ mod plan {
                 )
             {
                 blk.term.for_each_use(|v| {
-                    out.insert(v);
+                    tested.insert(v);
                 });
             }
         }
-        out
+        (tested, positions)
     }
 
     /// The facts on each covered back edge into `head` when the head starts with `assumed`,
     /// propagated over the covered blocks in emission order with the emission's own transfer,
     /// and every edge the emitted code can take. A back edge missing from the map is not
-    /// taken.
+    /// taken. `visit` sees each instruction with the facts before it.
     fn back_edge_facts(
         ir: &FunctionIr,
         plan: &HomePlan,
         order: &[usize],
         head: usize,
         assumed: &BlockFacts,
+        visit: &mut impl FnMut(&IrInst, &BlockFacts),
     ) -> (HashMap<usize, BlockFacts>, HashSet<(usize, usize)>) {
         let mut edges: HashMap<(usize, usize), (BlockFacts, IdSet)> = HashMap::new();
         let mut back = HashMap::new();
         let mut done = vec![false; ir.blocks.len()];
         for &b in order {
-            let out = block_out_facts(ir, plan, b, &edges, &done, (b == head).then_some(assumed));
+            let entry = (b == head).then_some(assumed);
+            let out = block_out_facts(ir, plan, b, &edges, &done, entry, visit);
             done[b] = true;
             let Some(out) = out else {
                 continue;

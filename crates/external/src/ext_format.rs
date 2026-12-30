@@ -28,6 +28,10 @@ pub(super) const ATOM_INTERNAL_REF3: u8 = b'K';
 pub(super) const BINARY_INTERNAL_REF: u8 = b'J';
 pub(super) const BITSTRING_INTERNAL_REF: u8 = b'L';
 pub(super) const MAGIC_REF_INTERNAL_REF: u8 = b'N';
+/// `#{}` in the row of a compressed table, which is copied as one block and so holds the map itself
+/// (docs/runtime/empty-map-literal.md); erts writes `MAP_EXT` there. As long as `MAP_EXT` with the
+/// size 0, so the table takes the memory it takes in erts.
+pub(super) const EMPTY_MAP_INTERNAL_REF: u8 = b'O';
 pub(super) const BIN_REF_BYTES: usize = 3 * size_of::<u64>();
 pub(super) const SUB_BITS_BYTES: usize = 5 * size_of::<u64>();
 pub(super) const MAGIC_REF_BYTES: usize = 3 * size_of::<u64>();

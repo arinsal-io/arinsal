@@ -5,6 +5,7 @@ use arinsal_alloc::ethread::{
     ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexType,
 };
 use arinsal_term::{Term, raw::ERTS_REF_THING_SIZE};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
@@ -13,7 +14,9 @@ use std::ptr;
 const REF_THING_BYTES: usize = ERTS_REF_THING_SIZE * size_of::<Term>();
 const _: () = assert!(REF_THING_BYTES <= size_of::<ErlDrvMonitor>());
 
-static ERTS_DRIVER_LIST_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static ERTS_DRIVER_LIST_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 
 /// Initialize the driver-list lock during I/O startup.
 // Port of erts/emulator/beam/io.c (erts_init_io), OTP-29.1.1.

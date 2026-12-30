@@ -2,6 +2,7 @@
 //! order, counters, reductions, collections and heap sizes. What a traced call puts on the heap
 //! and the stack of the process is part of its behaviour: it decides when the process collects.
 
+use arinsal_etf::OwnedTerm;
 use std::fmt::Write as _;
 
 struct Random(u64);
@@ -111,6 +112,33 @@ fn program(name: &str, seed: u64) -> String {
     source
 }
 
+/// Takes the stacks, the last element of what each mode says, out of `{Module, N, Modes}`: those
+/// of `stacktrace` and those of `stacktrace_alone`.
+fn take_stacks(run: &mut OwnedTerm) -> [OwnedTerm; 2] {
+    let OwnedTerm::Tuple(run) = run else {
+        panic!("not a run: {run:?}");
+    };
+    let OwnedTerm::List { elems: modes, .. } = &mut run[2] else {
+        panic!("no modes: {run:?}");
+    };
+    let mut stacks = [OwnedTerm::Nil, OwnedTerm::Nil];
+    for mode in modes {
+        let OwnedTerm::Tuple(mode) = mode else {
+            panic!("not a mode: {mode:?}");
+        };
+        let [OwnedTerm::Atom(name), OwnedTerm::Tuple(result)] = &mut mode[..] else {
+            panic!("no result: {mode:?}");
+        };
+        let taken = result.pop().expect("stacks");
+        match name.as_str() {
+            "stacktrace" => stacks[0] = taken,
+            "stacktrace_alone" => stacks[1] = taken,
+            _ => assert_eq!(taken, OwnedTerm::Nil, "{name}"),
+        }
+    }
+    stacks
+}
+
 /// Runs `programs` on erl and on Arinsal, both started with `flags`. These have `+S 1`: an event
 /// for a tracer whose lock is taken waits with the traced process, which pays a reduction for it
 /// when its time slice ends, so with more schedulers reductions differ from run to run, in erl too.
@@ -145,17 +173,29 @@ fn compare_programs(programs: std::ops::RangeInclusive<u64>, flags: &[&str]) {
     let run = |program: &std::path::Path| {
         let results = crate::common::eval_once(program, flags, &dir, &expr);
         match &results {
-            Some(arinsal_etf::OwnedTerm::List { elems, .. }) => elems.clone(),
+            Some(OwnedTerm::List { elems, .. }) => elems.clone(),
             _ => panic!("{} {flags:?} {expr}: {results:?}", program.display()),
         }
     };
-    let (erl, arinsal) = (run(std::path::Path::new("erl")), run(&arinsal));
+    let (mut erl, mut arinsal) = (run(std::path::Path::new("erl")), run(&arinsal));
     assert_eq!(erl.len(), 4 * names.len());
     assert_eq!(erl.len(), arinsal.len());
-    for (index, (erl, arinsal)) in erl.iter().zip(&arinsal).enumerate() {
+    let mut runs_with_extra_entries = 0;
+    for (index, (erl, arinsal)) in erl.iter_mut().zip(&mut arinsal).enumerate() {
         let (_, source) = &sources[1 + index / 4];
+        let [erl_traced, erl_alone] = take_stacks(erl);
+        // A trace frame keeps the traced function in the form of a return address, of which erl
+        // 29.1.1 makes an entry (`gather_stacktrace`), and behind it the caller stands again. On
+        // Arinsal a stack is the same with trace frames on it and without them.
+        similar_asserts::assert_eq!(
+            erl: [&erl_alone; 2],
+            arinsal: take_stacks(arinsal).each_ref(),
+            "{flags:?}\n{source}"
+        );
+        runs_with_extra_entries += usize::from(erl_traced != erl_alone);
         similar_asserts::assert_eq!(erl: erl, arinsal: arinsal, "{flags:?}\n{source}");
     }
+    assert_ne!(runs_with_extra_entries, 0, "erl has it right");
     std::fs::remove_dir_all(&dir).expect("remove the code directory");
 }
 

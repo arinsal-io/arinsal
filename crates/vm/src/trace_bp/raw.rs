@@ -16,6 +16,7 @@ use crate::trace::raw::SessionPointer;
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{ErtsCodeInfo, Term};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -116,7 +117,9 @@ impl GenericBpData {
 }
 
 // Port of erts/emulator/beam/beam_bp.c (breakpoint_free_list), OTP-29.1.1.
-static BREAKPOINT_FREE_LIST: AtomicPtr<GenericBp> = AtomicPtr::new(std::ptr::null_mut());
+erts_cache_aligned! {
+    static BREAKPOINT_FREE_LIST: AtomicPtr<GenericBp> = AtomicPtr::new(std::ptr::null_mut());
+}
 
 /// Port of erts/emulator/beam/beam_bp.h:85-94 (GenericBp), OTP-29.1.1: one per trace session
 /// and function. A session's breakpoints are cleared and freed before the session is
@@ -350,15 +353,17 @@ pub(super) fn acquire_bp_sched_ix() -> BpSchedIx<'static> {
     }
 }
 
-/// `erts_dirty_bp_ix_mtx`: serializes the dirty schedulers' shared call time/memory hash.
-// Port of erts/emulator/beam/beam_bp.c:68 (erts_dirty_bp_ix_mtx), OTP-29.1.1.
-static ERTS_DIRTY_BP_IX_MTX: ErtsMtx = ErtsMtx::new();
+erts_cache_aligned! {
+    /// `erts_dirty_bp_ix_mtx`: serializes the dirty schedulers' shared call time/memory hash.
+    // Port of erts/emulator/beam/beam_bp.c:68 (erts_dirty_bp_ix_mtx), OTP-29.1.1.
+    static ERTS_DIRTY_BP_IX_MTX: ErtsMtx = ErtsMtx::new();
+}
 
 /// `erts_mtx_lock(&erts_dirty_bp_ix_mtx)` and the dirty hash slot.
 pub(super) fn acquire_dirty_bp_ix() -> BpSchedIx<'static> {
     BpSchedIx {
         normal: None,
-        _dirty: Some(Pin::static_ref(&ERTS_DIRTY_BP_IX_MTX).lock()),
+        _dirty: Some(Pin::static_ref(&*ERTS_DIRTY_BP_IX_MTX).lock()),
         _not_send: PhantomData,
     }
 }

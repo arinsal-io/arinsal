@@ -874,12 +874,6 @@ unsafe extern "C" {
         value: Term,
         exception: Term,
     ) -> Term;
-    /// `ErtsCodePtr erts_call_nif_early(Process *c_p, const ErtsCodeInfo *ci)`, called by
-    /// `call_nif_early`.
-    pub safe fn erts_call_nif_early(
-        c_p: *mut crate::ProcessHeader,
-        ci: *const crate::common::beam_asm_h::ErtsCodeInfo,
-    ) -> usize;
     /// `BeamInstr erts_generic_breakpoint(Process *c_p, ErtsCodeInfo *ci, Eterm *reg)`,
     /// called by `generic_bp_local` and the export trampoline.
     pub safe fn erts_generic_breakpoint(
@@ -912,7 +906,6 @@ const _: crate::common::beam_jit_common_hpp::CallErrorHandlerFn = call_error_han
 const _: crate::common::beam_jit_common_hpp::BeamJitPostNifFn = beam_jit_post_nif;
 const _: crate::common::beam_jit_common_hpp::BeamJitCallBifFn = beam_jit_call_bif;
 const _: crate::common::beam_jit_common_hpp::AddStacktraceFn = add_stacktrace;
-const _: crate::common::beam_jit_common_hpp::ErtsCallNifEarlyFn = erts_call_nif_early;
 const _: crate::common::beam_jit_common_hpp::ErtsGenericBreakpointFn = erts_generic_breakpoint;
 const _: crate::common::beam_jit_common_hpp::ErtsPrintableReturnAddressFn =
     erts_printable_return_address;
@@ -946,12 +939,7 @@ unsafe extern "C" {
     pub safe fn copy_in_registers(c_p: *mut crate::ProcessHeader, registers: *mut u64);
     /// `void copy_out_registers(Process *, Eterm *)`.
     pub safe fn copy_out_registers(c_p: *mut crate::ProcessHeader, registers: *mut u64);
-    /// `Uint erts_system_monitor_long_schedule`.
-    pub safe static erts_system_monitor_long_schedule:
-        crate::common::beam_jit_common_hpp::ErtsSystemMonitorLongSchedule;
 }
-const _: fn() -> *const crate::common::beam_jit_common_hpp::ErtsSystemMonitorLongSchedule =
-    || &raw const erts_system_monitor_long_schedule;
 #[cfg(target_arch = "aarch64")]
 const _: crate::common::beam_jit_common_hpp::ErtsScheduleFn = erts_schedule;
 #[cfg(target_arch = "aarch64")]

@@ -8,13 +8,16 @@ use crate::code_ix::release_code_load_permission;
 use crate::natives::bif::erts_bif_prep_yield_return;
 use crate::{Process, psflg};
 use arinsal_term::{Atom, Term};
+use arinsal_thr_progress::erts_cache_aligned;
 use std::sync::atomic::AtomicPtr;
 
 // Port of erts/emulator/beam/beam_bif_load.c (committer_state), OTP-29.1.1.
-static COMMITTER_STATE: CommitterState = CommitterState {
-    stager: AtomicPtr::new(std::ptr::null_mut()),
-    barrier: crate::code_ix::ErtsCodeBarrier::new(),
-};
+erts_cache_aligned! {
+    static COMMITTER_STATE: CommitterState = CommitterState {
+        stager: AtomicPtr::new(std::ptr::null_mut()),
+        barrier: crate::code_ix::ErtsCodeBarrier::new(),
+    };
+}
 
 pub(super) struct CommitterState {
     pub(super) stager: AtomicPtr<Process>,

@@ -10,6 +10,7 @@ use arinsal_term::DistEntryHead;
 use arinsal_term::raw::node_table::{DeOwned, Exclusive};
 use arinsal_term::{MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin};
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
@@ -278,8 +279,12 @@ struct DistTable(UnsafeCell<DistTables>);
 // SAFETY: every access to the table holds ERTS_DIST_TABLE_RWMTX.
 unsafe impl Sync for DistTable {}
 
-static ERTS_DIST_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-static ERTS_DIST_TABLE: InitOnceStatic<DistTable> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static ERTS_DIST_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
+erts_cache_aligned! {
+    static ERTS_DIST_TABLE: InitOnceStatic<DistTable> = InitOnceStatic::new();
+}
 
 /// Initializes `erts_dist_table` and its frequent-read lock.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
@@ -445,8 +450,12 @@ struct NodesMonitors(UnsafeCell<crate::proc_create::TargetMonitorList>);
 // SAFETY: every access to the list holds NODES_MONITORS_MTX.
 unsafe impl Sync for NodesMonitors {}
 
-static NODES_MONITORS_MTX: ErtsMtx = ErtsMtx::new();
-static NODES_MONITORS: InitOnceStatic<NodesMonitors> = InitOnceStatic::new();
+erts_cache_aligned! {
+    static NODES_MONITORS_MTX: ErtsMtx = ErtsMtx::new();
+}
+erts_cache_aligned! {
+    static NODES_MONITORS: InitOnceStatic<NodesMonitors> = InitOnceStatic::new();
+}
 
 /// Initializes the empty `nodes_monitors` list.
 // Port of erts/emulator/beam/dist.c (init_nodes_monitors), OTP-29.1.1.
@@ -462,7 +471,7 @@ pub(super) struct NodesMonitorsLocked {
 
 pub(super) fn lock_nodes_monitors() -> NodesMonitorsLocked {
     NodesMonitorsLocked {
-        _held: Pin::static_ref(&NODES_MONITORS_MTX).lock(),
+        _held: Pin::static_ref(&*NODES_MONITORS_MTX).lock(),
     }
 }
 

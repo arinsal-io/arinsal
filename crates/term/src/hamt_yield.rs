@@ -10,10 +10,11 @@
 
 use crate::hamt::{
     HAMT_MAX_LEVEL, HEAD_ARRAY_HEADER, HxNode, cdepth, head_bitmap_header, leaf_key, maskval,
-    node_bitmap_header, stack_bitmap,
+    node_bitmap_header, one_item_head, stack_bitmap,
 };
+use crate::hamt_sort::HashSort;
 use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
-use crate::raw::{Cons, HashMapNode, boxed_word, hxnode, node_cmp_hash, node_cmp_key, swap_nodes};
+use crate::raw::{Cons, HashMapNode, boxed_word, hxnode};
 use crate::{HeapBlockBuilder, HeapFactory, ProcessHeap, Term, TermKind};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
@@ -52,13 +53,33 @@ const HALLOC_EXTRA: usize = 200;
 
 /// Which `erts_qsort` comparison a sort uses.
 #[derive(Clone, Copy)]
-enum SortKey {
+pub(crate) enum SortKey {
     /// `hxnodecmp`: descending swizzled hash.
     Hash,
     /// `hxnodecmpkey`: `CMP_TERM` order of the leaf keys.
     Key,
 }
-type NodeCompare = fn(*const HxNode, *const HxNode) -> i32;
+
+impl SortKey {
+    /// Address of the comparison, from which erts takes a part of the pivot's seed.
+    fn compare_address(self) -> usize {
+        let compare: fn(&HxNode, &HxNode) -> i32 = match self {
+            Self::Hash => node_cmp_hash,
+            Self::Key => node_cmp_key,
+        };
+        compare as *const () as usize
+    }
+}
+
+// Port of erts/emulator/beam/erl_map.c (hxnodecmp), OTP-29.1.1.
+fn node_cmp_hash(a: &HxNode, b: &HxNode) -> i32 {
+    b.hx.cmp(&a.hx) as i32
+}
+
+// Port of erts/emulator/beam/erl_map.c (hxnodecmpkey), OTP-29.1.1.
+fn node_cmp_key(a: &HxNode, b: &HxNode) -> i32 {
+    crate::cmp_exact(leaf_key(a.val), leaf_key(b.val)).cmp(&0) as i32
+}
 
 /// One pending `erts_qsort_helper(base, n, seed)` call.
 #[derive(Clone, Copy)]
@@ -98,50 +119,60 @@ struct Partition {
 ///
 /// Recursion is an explicit stack of pending helper calls, run depth first in the order of the
 /// two recursive calls.
-struct Qsort {
-    compare: NodeCompare,
+pub(crate) struct Qsort {
+    key: SortKey,
     stack: SmallVec<[Frame; 8]>,
     part: Option<Partition>,
 }
 
 impl Qsort {
-    fn new(kind: SortKey, n: usize, random: &mut impl FnMut() -> u32) -> Self {
+    pub(crate) fn new(key: SortKey, n: usize, random: &mut impl FnMut() -> u32) -> Self {
         // utils.c:3687: the improved seed is only worth its cost for big arrays.
         let seed = if n > 128 { random() } else { 1 };
         Self {
-            compare: match kind {
-                SortKey::Hash => node_cmp_hash,
-                SortKey::Key => node_cmp_key,
-            },
+            key,
             stack: smallvec![Frame { base: 0, n, seed }],
             part: None,
         }
     }
 
     /// Run until sorted (`true`) or out of reductions (`false`).
-    fn step(&mut self, nodes: &mut [HxNode], reds: &mut i64) -> bool {
+    pub(crate) fn step(&mut self, nodes: &mut [HxNode], reds: &mut i64) -> bool {
+        // One copy of the loops for each comparison, which is a few instructions long.
+        match self.key {
+            SortKey::Hash => self.run(node_cmp_hash, nodes, reds),
+            SortKey::Key => self.run(node_cmp_key, nodes, reds),
+        }
+    }
+
+    fn run(
+        &mut self,
+        compare: impl Fn(&HxNode, &HxNode) -> i32 + Copy,
+        nodes: &mut [HxNode],
+        reds: &mut i64,
+    ) -> bool {
         loop {
-            if let Some(mut part) = self.part {
-                self.part = None;
-                if let Some((start, end)) =
-                    Self::partition_step(self.compare, &mut part, nodes, reds)
-                {
-                    let first = Frame {
-                        base: part.frame.base,
-                        n: start - part.frame.base,
-                        seed: part.frame.seed.wrapping_add(1),
-                    };
-                    let second = Frame {
-                        base: end,
-                        n: part.frame.base + part.frame.n - end,
-                        seed: part.frame.seed.wrapping_add(1),
-                    };
-                    // The first recursive call runs first.
-                    self.stack.push(second);
-                    self.stack.push(first);
-                } else {
-                    self.part = Some(part);
-                    return false;
+            if let Some(part) = self.part.take() {
+                match partition_step(compare, part, nodes, reds) {
+                    Ok((start, end)) => {
+                        let first = Frame {
+                            base: part.frame.base,
+                            n: start - part.frame.base,
+                            seed: part.frame.seed.wrapping_add(1),
+                        };
+                        let second = Frame {
+                            base: end,
+                            n: part.frame.base + part.frame.n - end,
+                            seed: part.frame.seed.wrapping_add(1),
+                        };
+                        // The first recursive call runs first.
+                        self.stack.push(second);
+                        self.stack.push(first);
+                    }
+                    Err(part) => {
+                        self.part = Some(part);
+                        return false;
+                    }
                 }
                 continue;
             }
@@ -149,7 +180,7 @@ impl Qsort {
                 return true;
             };
             if frame.n <= 16 {
-                insertion_sort(self.compare, &mut nodes[frame.base..frame.base + frame.n]);
+                insertion_sort(compare, &mut nodes[frame.base..frame.base + frame.n]);
                 // YCF_CONSUME_REDS(nr_of_items * erts_fit_in_bits_int64(nr_of_items) * 2)
                 let bits = (u64::BITS - (frame.n as u64).leading_zeros()) as i64;
                 *reds -= frame.n as i64 * bits * 2;
@@ -164,16 +195,15 @@ impl Qsort {
 
     // Port of erts/emulator/beam/utils.c:3495-3530 (erts_qsort_partion_array), OTP-29.1.1.
     fn partition_start(&self, nodes: &mut [HxNode], frame: Frame) -> Partition {
-        let compare = self.compare as *const () as usize;
-        let base = nodes.as_mut_ptr().wrapping_add(frame.base);
+        let base = nodes[frame.base..].as_ptr();
         let pivot_index = (random_hash_64_to_32(
             u64::from(frame.seed)
-                .wrapping_add(compare as u64)
+                .wrapping_add(self.key.compare_address() as u64)
                 .wrapping_add(base.addr() as u64)
                 .wrapping_sub(frame.n as u64),
         ) as usize)
             % frame.n;
-        swap_nodes(base, base.wrapping_add(pivot_index));
+        nodes.swap(frame.base, frame.base + pivot_index);
         Partition {
             frame,
             second_part_start: frame.base + frame.n,
@@ -184,216 +214,108 @@ impl Qsort {
             ph: PartPhase::FastTest,
         }
     }
+}
 
-    // Port of erts/emulator/beam/utils.c:3495-3587 (erts_qsort_partion_array), OTP-29.1.1.
-    #[inline(never)]
-    fn partition_step(
-        compare: NodeCompare,
-        p: &mut Partition,
-        nodes: &mut [HxNode],
-        reds: &mut i64,
-    ) -> Option<(usize, usize)> {
-        let array = nodes.as_mut_ptr();
-        let base = array.wrapping_add(p.frame.base);
-        let mut curr = array.wrapping_add(p.curr);
-        let mut second_part_start = array.wrapping_add(p.second_part_start);
-        let mut pivot_part_start = array.wrapping_add(p.pivot_part_start);
-        let mut pivot_part_end = array.wrapping_add(p.pivot_part_end);
-        let mut last_part_start = array.wrapping_add(p.last_part_start);
-        let array_index = |ptr: *mut HxNode| (ptr.addr() - array.addr()) / size_of::<HxNode>();
-        let mut remaining_reds = *reds;
-        let mut phase = p.ph;
-
-        if matches!(phase, PartPhase::FastTest | PartPhase::FastCompare) {
-            loop {
-                if curr == second_part_start {
-                    // Port of the successful fast path in utils.c:3521-3527.
-                    let start = second_part_start.wrapping_sub(1);
-                    swap_nodes(base, start);
-                    *reds = remaining_reds;
-                    return Some((array_index(start), array_index(second_part_start)));
-                }
-                if matches!(phase, PartPhase::FastTest) {
-                    remaining_reds -= 1;
-                    if remaining_reds <= 0 {
-                        *reds = remaining_reds;
-                        p.curr = array_index(curr);
-                        p.second_part_start = array_index(second_part_start);
-                        // YCF resumes after the consume check, before this comparison.
-                        p.ph = PartPhase::FastCompare;
-                        return None;
-                    }
-                }
-                phase = PartPhase::FastTest;
-
-                // Port of the fast loop in utils.c:3511-3520.
-                let c = compare(curr, base);
-                if c < 0 {
-                    curr = curr.wrapping_add(1);
-                } else if c == 0 {
-                    pivot_part_start = curr.wrapping_sub(1);
-                    pivot_part_end = curr.wrapping_add(1);
-                    last_part_start = second_part_start;
-                    swap_nodes(base, pivot_part_start);
-                    break;
-                } else {
-                    second_part_start = second_part_start.wrapping_sub(1);
-                    swap_nodes(curr, second_part_start);
-                }
-            }
-        }
-
+/// Divide the records of a frame. Returns the range of those equal to the pivot, or where to go
+/// on after a yield. A function for itself that takes the state by value, so that all of it stays
+/// in registers.
+// Port of erts/emulator/beam/utils.c:3495-3587 (erts_qsort_partion_array), OTP-29.1.1.
+#[inline(never)]
+fn partition_step(
+    compare: impl Fn(&HxNode, &HxNode) -> i32,
+    mut p: Partition,
+    nodes: &mut [HxNode],
+    reds: &mut i64,
+) -> Result<(usize, usize), Partition> {
+    let base = p.frame.base;
+    let mut left = *reds;
+    if matches!(p.ph, PartPhase::FastTest | PartPhase::FastCompare) {
         loop {
-            if pivot_part_end == last_part_start {
-                *reds = remaining_reds;
-                return Some((array_index(pivot_part_start), array_index(pivot_part_end)));
+            if p.curr == p.second_part_start {
+                // Port of the successful fast path in utils.c:3521-3527.
+                let start = p.second_part_start - 1;
+                nodes.swap(base, start);
+                *reds = left;
+                return Ok((start, p.second_part_start));
             }
-            if !matches!(phase, PartPhase::SlowCompare) {
-                remaining_reds -= 1;
-                if remaining_reds <= 0 {
-                    *reds = remaining_reds;
-                    p.curr = array_index(curr);
-                    p.second_part_start = array_index(second_part_start);
-                    p.pivot_part_start = array_index(pivot_part_start);
-                    p.pivot_part_end = array_index(pivot_part_end);
-                    p.last_part_start = array_index(last_part_start);
+            if matches!(p.ph, PartPhase::FastTest) {
+                left -= 1;
+                if left <= 0 {
                     // YCF resumes after the consume check, before this comparison.
-                    p.ph = PartPhase::SlowCompare;
-                    return None;
+                    p.ph = PartPhase::FastCompare;
+                    *reds = left;
+                    return Err(p);
                 }
             }
-            phase = PartPhase::SlowTest;
+            p.ph = PartPhase::FastTest;
 
-            // Port of the duplicate-pivot loop in utils.c:3555-3572.
-            let c = compare(pivot_part_end, pivot_part_end.wrapping_sub(1));
-            if c == 0 {
-                pivot_part_end = pivot_part_end.wrapping_add(1);
-            } else if c < 0 {
-                swap_nodes(pivot_part_start, pivot_part_end);
-                pivot_part_start = pivot_part_start.wrapping_add(1);
-                pivot_part_end = pivot_part_end.wrapping_add(1);
+            // Port of the fast loop in utils.c:3511-3520.
+            let c = compare(&nodes[p.curr], &nodes[base]);
+            if c < 0 {
+                p.curr += 1;
+            } else if c == 0 {
+                p.pivot_part_start = p.curr - 1;
+                p.pivot_part_end = p.curr + 1;
+                p.last_part_start = p.second_part_start;
+                nodes.swap(base, p.pivot_part_start);
+                p.ph = PartPhase::SlowTest;
+                break;
             } else {
-                last_part_start = last_part_start.wrapping_sub(1);
-                swap_nodes(pivot_part_end, last_part_start);
+                p.second_part_start -= 1;
+                nodes.swap(p.curr, p.second_part_start);
             }
         }
     }
-}
 
-/// Sort HAMT records with `erts_qsort` outside a yielding BIF body.
-///
-/// Port of erts/emulator/beam/utils.c:3685-3689 (erts_qsort), OTP-29.1.1.
-pub(crate) fn qsort_nodes(nodes: &mut [HxNode], key_order: bool, random: &mut impl FnMut() -> u32) {
-    if nodes.len() < 2 {
-        return;
-    }
-    let compare = if key_order {
-        node_cmp_key
-    } else {
-        node_cmp_hash
-    };
-    let seed = if nodes.len() > 128 { random() } else { 1 };
-    qsort_helper(nodes, compare, seed);
-}
-
-// Port of erts/emulator/beam/utils.c:3495-3655
-// (erts_qsort_partion_array, erts_qsort_helper), OTP-29.1.1.
-fn qsort_helper(nodes: &mut [HxNode], compare: NodeCompare, extra_seed: u32) {
-    if nodes.len() <= 16 {
-        insertion_sort(compare, nodes);
-        return;
-    }
-    let (pivot_start, pivot_end) = partition_array(nodes, compare, extra_seed);
-    qsort_helper(
-        &mut nodes[..pivot_start],
-        compare,
-        extra_seed.wrapping_add(1),
-    );
-    qsort_helper(&mut nodes[pivot_end..], compare, extra_seed.wrapping_add(1));
-}
-
-// Port of erts/emulator/beam/utils.c:3499-3587 (erts_qsort_partion_array), OTP-29.1.1.
-fn partition_array(nodes: &mut [HxNode], compare: NodeCompare, extra_seed: u32) -> (usize, usize) {
-    let base = nodes.as_mut_ptr();
-    let n = nodes.len();
-    let array_index = |ptr: *mut HxNode| (ptr.addr() - base.addr()) / size_of::<HxNode>();
-    let compare_address = compare as *const () as usize as u64;
-    let pivot_index = random_hash_64_to_32(
-        u64::from(extra_seed)
-            .wrapping_add(compare_address)
-            .wrapping_add(base.addr() as u64)
-            .wrapping_sub(n as u64),
-    ) as usize
-        % n;
-    swap_nodes(base, base.wrapping_add(pivot_index));
-
-    let mut second_part_start = base.wrapping_add(n);
-    let mut curr = base.wrapping_add(1);
-    while curr != second_part_start {
-        match compare(curr, base) {
-            value if value < 0 => curr = curr.wrapping_add(1),
-            0 => {
-                let mut pivot_part_start = curr.wrapping_sub(1);
-                let mut pivot_part_end = curr.wrapping_add(1);
-                let mut last_part_start = second_part_start;
-                swap_nodes(base, pivot_part_start);
-                while pivot_part_end != last_part_start {
-                    match compare(pivot_part_end, pivot_part_end.wrapping_sub(1)) {
-                        0 => pivot_part_end = pivot_part_end.wrapping_add(1),
-                        value if value < 0 => {
-                            swap_nodes(pivot_part_start, pivot_part_end);
-                            pivot_part_start = pivot_part_start.wrapping_add(1);
-                            pivot_part_end = pivot_part_end.wrapping_add(1);
-                        }
-                        _ => {
-                            last_part_start = last_part_start.wrapping_sub(1);
-                            swap_nodes(pivot_part_end, last_part_start);
-                        }
-                    }
-                }
-                return (array_index(pivot_part_start), array_index(pivot_part_end));
-            }
-            _ => {
-                second_part_start = second_part_start.wrapping_sub(1);
-                swap_nodes(curr, second_part_start);
+    loop {
+        if p.pivot_part_end == p.last_part_start {
+            *reds = left;
+            return Ok((p.pivot_part_start, p.pivot_part_end));
+        }
+        if matches!(p.ph, PartPhase::SlowTest) {
+            left -= 1;
+            if left <= 0 {
+                // YCF resumes after the consume check, before this comparison.
+                p.ph = PartPhase::SlowCompare;
+                *reds = left;
+                return Err(p);
             }
         }
+        p.ph = PartPhase::SlowTest;
+
+        // Port of the duplicate-pivot loop in utils.c:3555-3572.
+        let c = compare(&nodes[p.pivot_part_end], &nodes[p.pivot_part_end - 1]);
+        if c == 0 {
+            p.pivot_part_end += 1;
+        } else if c < 0 {
+            nodes.swap(p.pivot_part_start, p.pivot_part_end);
+            p.pivot_part_start += 1;
+            p.pivot_part_end += 1;
+        } else {
+            p.last_part_start -= 1;
+            nodes.swap(p.pivot_part_end, p.last_part_start);
+        }
     }
-    let pivot_part_start = second_part_start.wrapping_sub(1);
-    swap_nodes(base, pivot_part_start);
-    (
-        array_index(pivot_part_start),
-        array_index(second_part_start),
-    )
 }
 
 // Port of erts/emulator/beam/utils.c:3590-3618 (erts_qsort_insertion_sort), OTP-29.1.1.
-fn insertion_sort(compare: NodeCompare, nodes: &mut [HxNode]) {
-    if nodes.len() < 2 {
-        return;
-    }
-    let mut unsorted_start = nodes.as_mut_ptr();
-    let end = unsorted_start.wrapping_add(nodes.len() - 1);
-    while unsorted_start < end {
+fn insertion_sort(compare: impl Fn(&HxNode, &HxNode) -> i32, nodes: &mut [HxNode]) {
+    for unsorted_start in 0..nodes.len() {
         let mut smallest_so_far = unsorted_start;
-        let mut curr = smallest_so_far.wrapping_add(1);
-        while curr <= end {
-            if compare(curr, smallest_so_far) < 0 {
+        for curr in unsorted_start + 1..nodes.len() {
+            if compare(&nodes[curr], &nodes[smallest_so_far]) < 0 {
                 smallest_so_far = curr;
             }
-            curr = curr.wrapping_add(1);
         }
         if smallest_so_far != unsorted_start {
-            swap_nodes(unsorted_start, smallest_so_far);
+            nodes.swap(unsorted_start, smallest_so_far);
         }
-        unsorted_start = unsorted_start.wrapping_add(1);
     }
 }
 
 /// Phases of `hashmap_from_unsorted_array` (loop tests and bodies).
 #[derive(Clone, Copy)]
 enum UnsortedPhase {
-    Sort1,
     OuterTest,
     OuterBody,
     JxTest,
@@ -406,8 +328,8 @@ enum UnsortedPhase {
     RegionEnd,
 }
 
-/// `hashmap_from_unsorted_array` with `reject_dupkeys == 0`, the only form the yielding
-/// constructors use.
+/// `hashmap_from_unsorted_array` after its first sort and with `reject_dupkeys == 0`, the only
+/// form the yielding constructors use. Runs only if [`HashSort`] found equal hashes.
 ///
 /// Port of erts/emulator/beam/erl_map.c:774-855 (hashmap_from_unsorted_array), OTP-29.1.1.
 struct Unsorted {
@@ -421,37 +343,32 @@ struct Unsorted {
     debt: i64,
 }
 
-enum UnsortedOut {
-    Yield,
-    /// Number of unique records left in the array prefix.
-    Unique(usize),
-}
-
 impl Unsorted {
+    fn new() -> Self {
+        Self {
+            ph: UnsortedPhase::OuterTest,
+            sort: None,
+            ix: 0,
+            jx: 0,
+            lx: 0,
+            cx: 0,
+            debt: 0,
+        }
+    }
+
+    /// Returns how many records are left, one for each key.
     fn step(
         &mut self,
         hxns: &mut [HxNode],
         reds: &mut i64,
         random: &mut impl FnMut() -> u32,
-    ) -> UnsortedOut {
+    ) -> Option<usize> {
         let n = hxns.len();
         if pay_debt(reds, &mut self.debt) {
-            return UnsortedOut::Yield;
+            return None;
         }
         loop {
             match self.ph {
-                UnsortedPhase::Sort1 => {
-                    let sort = self
-                        .sort
-                        .get_or_insert_with(|| Qsort::new(SortKey::Hash, n, random));
-                    if !sort.step(hxns, reds) {
-                        return UnsortedOut::Yield;
-                    }
-                    self.sort = None;
-                    self.ix = 0;
-                    self.cx = 0;
-                    self.ph = UnsortedPhase::OuterTest;
-                }
                 UnsortedPhase::OuterTest => {
                     // Port the local `ix`/`cx` state in erl_map.c's outer
                     // compaction loop; persist it only at a YCF reduction yield.
@@ -462,7 +379,7 @@ impl Unsorted {
                             self.ix = ix;
                             self.cx = cx;
                             self.ph = UnsortedPhase::OuterBody;
-                            return UnsortedOut::Yield;
+                            return None;
                         }
                         if hxns[ix].hx == hxns[ix + 1].hx {
                             self.ix = ix;
@@ -472,19 +389,17 @@ impl Unsorted {
                             break;
                         }
                         if ix > cx {
-                            hxns[cx].hx = hxns[ix].hx;
-                            hxns[cx].val = hxns[ix].val;
+                            hxns[cx] = hxns[ix];
                         }
                         cx += 1;
                         ix += 1;
                     }
                     if matches!(self.ph, UnsortedPhase::OuterTest) {
                         if ix < n {
-                            hxns[cx].hx = hxns[ix].hx;
-                            hxns[cx].val = hxns[ix].val;
+                            hxns[cx] = hxns[ix];
                             cx += 1;
                         }
-                        return UnsortedOut::Unique(cx);
+                        return Some(cx);
                     }
                 }
                 UnsortedPhase::OuterBody => {
@@ -495,8 +410,7 @@ impl Unsorted {
                         self.ph = UnsortedPhase::JxTest;
                     } else {
                         if ix > self.cx {
-                            hxns[self.cx].hx = hxns[ix].hx;
-                            hxns[self.cx].val = hxns[ix].val;
+                            hxns[self.cx] = hxns[ix];
                         }
                         self.cx += 1;
                         self.ix += 1;
@@ -504,14 +418,15 @@ impl Unsorted {
                     }
                 }
                 UnsortedPhase::JxTest => {
-                    if self.jx < n && hxns[self.ix].hx == hxns[self.jx].hx {
-                        self.ph = UnsortedPhase::JxBody;
+                    let hx = hxns[self.ix].hx;
+                    while self.jx < n && hxns[self.jx].hx == hx {
                         if consume(reds, &mut self.debt, LOOP_DEPTH_2) {
-                            return UnsortedOut::Yield;
+                            self.ph = UnsortedPhase::JxBody;
+                            return None;
                         }
-                    } else {
-                        self.ph = UnsortedPhase::Sort2;
+                        self.jx += 1;
                     }
+                    self.ph = UnsortedPhase::Sort2;
                 }
                 UnsortedPhase::JxBody => {
                     self.jx += 1;
@@ -524,7 +439,7 @@ impl Unsorted {
                         .sort
                         .get_or_insert_with(|| Qsort::new(SortKey::Key, jx - ix, random));
                     if !sort.step(&mut hxns[ix..jx], reds) {
-                        return UnsortedOut::Yield;
+                        return None;
                     }
                     self.sort = None;
                     self.ph = UnsortedPhase::RegionTest;
@@ -533,7 +448,7 @@ impl Unsorted {
                     if self.ix < self.jx {
                         self.ph = UnsortedPhase::RegionBody;
                         if consume(reds, &mut self.debt, LOOP_DEPTH_2) {
-                            return UnsortedOut::Yield;
+                            return None;
                         }
                     } else {
                         self.ix = self.jx;
@@ -545,27 +460,36 @@ impl Unsorted {
                     self.ph = UnsortedPhase::DupTest;
                 }
                 UnsortedPhase::DupTest => {
-                    self.ix += 1;
-                    if self.ix < self.jx
-                        && crate::exact_eq(leaf_key(hxns[self.ix].val), leaf_key(hxns[self.lx].val))
-                    {
-                        self.ph = UnsortedPhase::DupBody;
-                        if consume(reds, &mut self.debt, LOOP_DEPTH_3) {
-                            return UnsortedOut::Yield;
+                    let (mut ix, mut lx) = (self.ix, self.lx);
+                    loop {
+                        ix += 1;
+                        if ix == self.jx
+                            || !crate::exact_eq(leaf_key(hxns[ix].val), leaf_key(hxns[lx].val))
+                        {
+                            self.ph = UnsortedPhase::RegionEnd;
+                            break;
                         }
-                    } else {
-                        self.ph = UnsortedPhase::RegionEnd;
+                        if consume(reds, &mut self.debt, LOOP_DEPTH_3) {
+                            self.ph = UnsortedPhase::DupBody;
+                            break;
+                        }
+                        if hxns[ix].is_later(&hxns[lx]) {
+                            lx = ix;
+                        }
+                    }
+                    (self.ix, self.lx) = (ix, lx);
+                    if matches!(self.ph, UnsortedPhase::DupBody) {
+                        return None;
                     }
                 }
                 UnsortedPhase::DupBody => {
-                    if hxns[self.ix].i > hxns[self.lx].i {
+                    if hxns[self.ix].is_later(&hxns[self.lx]) {
                         self.lx = self.ix;
                     }
                     self.ph = UnsortedPhase::DupTest;
                 }
                 UnsortedPhase::RegionEnd => {
-                    hxns[self.cx].hx = hxns[self.lx].hx;
-                    hxns[self.cx].val = hxns[self.lx].val;
+                    hxns[self.cx] = hxns[self.lx];
                     self.cx += 1;
                     self.ph = UnsortedPhase::RegionTest;
                 }
@@ -585,7 +509,8 @@ enum SortedPhase {
     ForEnd,
 }
 
-/// `hashmap_from_sorted_unique_array`: collision nodes and skip counts.
+/// `hashmap_from_sorted_unique_array`: collision nodes, each with one record. erts leaves the
+/// records of the run in the array and keeps their number to skip them.
 ///
 /// Port of erts/emulator/beam/erl_map.c:857-911, OTP-29.1.1.
 struct SortedUnique {
@@ -605,7 +530,7 @@ impl SortedUnique {
             ph: SortedPhase::OutTest,
             ix: 0,
             jx: 0,
-            elems: 1,
+            elems: 0,
             i: 0,
             n_colliders: 0,
             pending: None,
@@ -613,7 +538,7 @@ impl SortedUnique {
         }
     }
 
-    /// Returns the element count for the chunked stage once the array is annotated.
+    /// Returns the record count for the chunked stage once every run is one record.
     fn step(
         &mut self,
         hxns: &mut [HxNode],
@@ -635,6 +560,10 @@ impl SortedUnique {
                             return None;
                         }
                     } else {
+                        if self.ix < n {
+                            hxns[self.elems] = hxns[self.ix];
+                            self.elems += 1;
+                        }
                         return Some(self.elems);
                     }
                 }
@@ -644,7 +573,7 @@ impl SortedUnique {
                         self.jx = ix + 2;
                         self.ph = SortedPhase::JTest;
                     } else {
-                        hxns[ix].skip = 1;
+                        hxns[self.elems] = hxns[ix];
                         self.elems += 1;
                         self.ix += 1;
                         self.ph = SortedPhase::OutTest;
@@ -689,16 +618,13 @@ impl SortedUnique {
                     self.ph = SortedPhase::ForTest;
                 }
                 SortedPhase::ForEnd => {
-                    hxns[self.ix].val = self
-                        .pending
-                        .take()
-                        .expect("collision node allocation")
-                        .finish();
-                    hxns[self.ix].skip = self.n_colliders;
+                    let node = self.pending.take().expect("collision node allocation");
+                    hxns[self.elems] = HxNode {
+                        hx: hxns[self.ix].hx,
+                        val: node.finish(),
+                    };
+                    self.elems += 1;
                     self.ix = self.jx;
-                    if self.ix < n {
-                        self.elems += 1;
-                    }
                     self.ph = SortedPhase::OutTest;
                 }
             }
@@ -751,7 +677,7 @@ enum ChunkPhase {
 /// its child-copy loop yields.
 struct Chunked {
     ph: ChunkPhase,
-    /// Records in the annotated array.
+    /// Records, one for each hash.
     n: usize,
     /// Number of leaves, stored in the root.
     size: usize,
@@ -861,15 +787,14 @@ impl Chunked {
             paid = false;
 
             let hdr = stack_bitmap(stack.pop());
-            ix += hxnode(hxns, ix).skip;
+            ix += 1;
             let node = hxnode(hxns, ix);
-            let skip = node.skip;
-            let vn = hxnode(hxns, ix + skip).hx;
+            let vn = hxnode(hxns, ix + 1).hx;
             let dn = cdepth(v, vn);
             debug_assert!(v > vn);
             let mut hdr = hdr;
             let mut res = node.val;
-            if skip > 1 {
+            if node.is_collision_node() {
                 let wat = d.max(dn);
                 let mut dc = HAMT_MAX_LEVEL - 1;
                 while dc > wat {
@@ -1037,7 +962,7 @@ impl Chunked {
                         self.d = 0;
                         let first = hxnode(hxns, 0);
                         self.vp = first.hx;
-                        self.v = hxnode(hxns, first.skip).hx;
+                        self.v = hxnode(hxns, 1).hx;
                         debug_assert!(self.vp > self.v);
                         self.slot = maskval(self.vp, self.d);
                         phase = C::L1Test;
@@ -1081,7 +1006,7 @@ impl Chunked {
                 C::AfterL1 => {
                     let node = hxnode(hxns, self.ix);
                     self.res = node.val;
-                    if node.skip > 1 {
+                    if node.is_collision_node() {
                         self.dc = max_level - 1;
                         phase = C::L2Test;
                     } else {
@@ -1224,10 +1149,10 @@ impl Chunked {
                 }
                 C::AfterElems => {
                     self.dn = cdepth(self.vp, self.v);
-                    self.ix += hxnode(hxns, self.ix).skip;
+                    self.ix += 1;
                     let node = hxnode(hxns, self.ix);
                     self.res = node.val;
-                    if node.skip > 1 {
+                    if node.is_collision_node() {
                         self.dc = max_level - 1;
                         phase = C::L8Test;
                     } else {
@@ -1333,6 +1258,7 @@ impl Chunked {
 }
 
 enum Stage {
+    Sort(HashSort),
     Unsorted(Unsorted),
     SortedUnique(SortedUnique),
     Chunked(Chunked),
@@ -1365,18 +1291,11 @@ impl HashmapBuild {
     // Port of erl_map.c:534-536 (`erts_factory_proc_init`), OTP-29.1.1.
     pub fn new(hxns: crate::raw::HxNodeArray, heap: &mut ProcessHeap) -> Self {
         assert!(!hxns.is_empty());
+        let sort = HashSort::new(hxns.len());
         Self {
             hxns,
             factory: HeapFactory::proc_init(heap),
-            stage: Stage::Unsorted(Unsorted {
-                ph: UnsortedPhase::Sort1,
-                sort: None,
-                ix: 0,
-                jx: 0,
-                lx: 0,
-                cx: 0,
-                debt: 0,
-            }),
+            stage: Stage::Sort(sort),
         }
     }
 
@@ -1390,31 +1309,26 @@ impl HashmapBuild {
     ) -> Option<Term> {
         let root = loop {
             match &mut self.stage {
-                Stage::Unsorted(unsorted) => match unsorted.step(&mut self.hxns, reds, random) {
-                    UnsortedOut::Yield => return None,
-                    UnsortedOut::Unique(cx) if cx > 1 => {
-                        self.hxns.truncate(cx);
-                        self.stage = Stage::SortedUnique(SortedUnique::new());
+                Stage::Sort(sort) => match sort.step(&mut self.hxns, reds, random)? {
+                    true => self.stage = Stage::Unsorted(Unsorted::new()),
+                    false if self.hxns.len() > 1 => {
+                        let n = self.hxns.len();
+                        self.stage = Stage::Chunked(Chunked::new(n, n));
                     }
-                    UnsortedOut::Unique(_) => {
-                        // One item, either because n was 1 or because every key repeats. The
-                        // swizzled hash keeps the root slot in its top nibble.
-                        let slot = self.hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
-                        break produce_node(
-                            &mut self.factory,
-                            heap,
-                            0,
-                            &[
-                                head_bitmap_header(1 << slot).bits(),
-                                1,
-                                self.hxns[0].val.bits(),
-                            ],
-                        );
-                    }
+                    false => break self.one_item(heap),
                 },
+                Stage::Unsorted(unsorted) => {
+                    let unique = unsorted.step(&mut self.hxns, reds, random)?;
+                    self.hxns.truncate(unique);
+                    if unique == 1 {
+                        break self.one_item(heap);
+                    }
+                    self.stage = Stage::SortedUnique(SortedUnique::new());
+                }
                 Stage::SortedUnique(sorted) => {
                     let elems = sorted.step(&mut self.hxns, reds, heap, &mut self.factory)?;
                     let size = self.hxns.len();
+                    self.hxns.truncate(elems);
                     self.stage = Stage::Chunked(Chunked::new(elems, size));
                 }
                 Stage::Chunked(chunked) => {
@@ -1424,6 +1338,10 @@ impl HashmapBuild {
         };
         self.factory.erts_factory_close();
         Some(root)
+    }
+
+    fn one_item(&mut self, heap: &mut ProcessHeap) -> Term {
+        produce_node(&mut self.factory, heap, 0, &one_item_head(&self.hxns))
     }
 }
 

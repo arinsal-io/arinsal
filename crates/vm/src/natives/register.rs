@@ -4,7 +4,7 @@ use super::bif::{bif_badarg, bif_badarg_with_cause};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{ErtsCodePtr, Term, atoms};
 
-use crate::register::{self, RegId};
+use crate::register;
 
 /// `register/2`: the registry operation supplies the extended error cause on failure.
 // Port of erts/emulator/beam/bif.c (register_2), OTP-29.1.1.
@@ -50,11 +50,7 @@ pub(crate) extern "C" fn whereis_1(
         return bif_badarg(c_p);
     };
     let caller = crate::CP::bif_p(c_p);
-    match register::erts_whereis_name_to_id(Some(caller.process()), name) {
-        Some(RegId::Proc(pid)) => Term::from(pid),
-        Some(RegId::Port(id)) => id,
-        None => Term::atom(atoms::UNDEFINED),
-    }
+    register::whereis_name_to_term(caller.process(), name)
 }
 
 /// `registered/0` builds its result from the table while holding the registry read lock.

@@ -6,6 +6,7 @@ use arinsal_alloc::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashValue}
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc, erts_alloc_permanent_cache_aligned, erts_free,
 };
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char};
 use std::ptr::{self, NonNull};
@@ -25,7 +26,9 @@ static ERRNO_TABLE: ErrnoTable = ErrnoTable(UnsafeCell::new(None));
 unsafe impl Send for ErrnoMap {}
 // SAFETY: as Send.
 unsafe impl Sync for ErrnoMap {}
-static ERRNO_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+erts_cache_aligned! {
+    static ERRNO_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+}
 static LATE_INIT_DONE: AtomicBool = AtomicBool::new(false);
 // Port of erts/emulator/beam/erl_errno_str.c:1188 (erts_errno_late_init), OTP-29.1.1.
 pub(super) fn erts_errno_late_init() {

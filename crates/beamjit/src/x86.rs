@@ -367,7 +367,11 @@ pub fn beam_load_prepare_emit(
 ) -> Result<(), LoadCodeError> {
     let ba = beamasm_new_assembler(jit, stp, logger_file);
     crate::raw::set_ba(stp, ba);
-    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
+    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)?;
+    let may_load_nif = stp.may_load_nif();
+    let ba = crate::raw::beamasm_ba_mut(stp).expect("stp->ba set above");
+    ba.may_load_nif = may_load_nif;
+    Ok(())
 }
 
 /// `stp->load_hdr` of a prepared `stp`.

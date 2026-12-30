@@ -108,6 +108,11 @@ pub(crate) struct CarrierLayout {
     aoff_tree_node: AoffNodeLayout,
     root: usize,
     blk_order: u32,
+    // Beyond erts: the place in the list of carriers that a look for free pages is to visit
+    // (free_pages.rs).
+    look: usize,
+    look_next: usize,
+    look_prev: usize,
 }
 
 impl CarrierLayout {
@@ -148,6 +153,9 @@ impl CarrierLayout {
             aoff_tree_node: ZERO_NODE,
             root: 0,
             blk_order: 0,
+            look: 0,
+            look_next: 0,
+            look_prev: 0,
         }
     }
 }
@@ -166,6 +174,9 @@ const AOFF_ROOT_WORD: usize = (std::mem::offset_of!(CarrierLayout, root)) / WORD
 pub(super) const AOFF_BLK_ORDER_WORD: usize =
     (std::mem::offset_of!(CarrierLayout, blk_order)) / WORD;
 pub(super) const AOFF_ROOT_BYTE: usize = AOFF_ROOT_WORD * WORD;
+pub(super) const LOOK_BYTE: usize = std::mem::offset_of!(CarrierLayout, look);
+pub(super) const LOOK_NEXT_BYTE: usize = std::mem::offset_of!(CarrierLayout, look_next);
+pub(super) const LOOK_PREV_BYTE: usize = std::mem::offset_of!(CarrierLayout, look_prev);
 const CPOOL_TOTAL_BLOCKS_SIZE_BYTE: usize =
     std::mem::offset_of!(CarrierLayout, cpool.total_blocks_size);
 const CPOOL_ABANDON_LIMIT_BYTE: usize = std::mem::offset_of!(CarrierLayout, cpool.abandon_limit);

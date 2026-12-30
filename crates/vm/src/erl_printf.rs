@@ -112,7 +112,8 @@ mod macros {
 }
 pub(crate) use macros::{erts_print, erts_println};
 
-/// `erts_dsprintf(dsbufp, "%.*T", precision, term)`: the term printed into a buffer.
+/// `erts_dsprintf(dsbufp, "%.*T", precision, term)`: the term printed into a buffer. A print to
+/// a destination is [`erts_print_term`].
 // Port of erts/emulator/beam/erl_printf_term.c (erts_printf_term) through erl_printf.c
 // (erts_dsprintf), OTP-29.1.1.
 pub(crate) fn printf_t(term: Term, precision: i32) -> Vec<u8> {
@@ -121,16 +122,15 @@ pub(crate) fn printf_t(term: Term, precision: i32) -> Vec<u8> {
     out
 }
 
-/// The `%.*T` conversion of `erts_printf_format`: the term rendered by `erts_printf_term`
-/// and passed to the callback.
+/// `erts_print(to, to_arg, "%.*T", precision, term)`: `erts_printf_term` passes each piece of
+/// the term to the callback as it makes it, so nothing is allocated.
 // Port of erts/lib_src/common/erl_printf_format.c (erts_printf_format, `%T` through
 // erts_printf_eterm_func), OTP-29.1.1.
-pub(crate) fn erts_print_term(
-    to: &mut (impl Write + ?Sized),
-    term: Term,
-    precision: i32,
-) -> libc::c_int {
-    erts_printf_buf(to, &printf_t(term, precision))
+pub(crate) fn erts_print_term(to: &mut (impl Write + ?Sized), term: Term, precision: i32) {
+    // The callers in erts ignore the count or error of a term too.
+    drop(arinsal_arith::printf_term::erts_cbprintf_t(
+        to, term, precision,
+    ));
 }
 
 /// `erts_printf("%.*T\n", INT_MAX, term)`: `write_f_add_cr` ends the line with CR LF.

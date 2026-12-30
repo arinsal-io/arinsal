@@ -266,7 +266,8 @@ pub(super) fn port_badsig(port: Option<Port>, state: u32, op: SigOp, data: &Proc
 /// Port of erts/emulator/beam/io.c (erts_port_link), OTP-29.1.1.
 /// Returns `false` when the port is gone (`ERTS_PORT_OP_BADARG`).
 pub(crate) fn link(p: &mut crate::CP<'_>, port: Port, pid: Pid) -> bool {
-    let link = crate::proc_create::port_peer_link(pid);
+    // bif.c (link_opt): `rlnk = erts_link_internal_create(ERTS_LNK_TYPE_PROC, c_p->common.id)`.
+    let link = crate::proc_create::process_link(pid, false);
     if let Some(_guard) = port.try_lock_lists(p) {
         port_link_signal(port, pid, link);
         crate::natives::bif::bump_reds(p, REDS_LINK);

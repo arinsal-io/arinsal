@@ -27,7 +27,9 @@ script(Seed, Steps) ->
     put(n, 0),
     put(prio, erlang:alias([priority])),
     put(helper, spawn_link(fun helper/0)),
-    [step(rand:uniform(14)) || _ <- lists:seq(1, Steps)] ++ [left()].
+    %% In one expression, `[step(..) || ..] ++ [left()]`, the compiler has left() run first.
+    Done = [step(rand:uniform(14)) || _ <- lists:seq(1, Steps)],
+    Done ++ [left()].
 
 n() -> put(n, get(n) + 1).
 key() -> pick([1, 1.0, a, {x, rand:uniform(3)}, {b_var, rand:uniform(3)}, <<"abc">>, [1, 2], #{k => 1}, "abc", 1 bsl 70]).
@@ -35,7 +37,10 @@ pick(L) -> lists:nth(rand:uniform(length(L)), L).
 copy(X) -> binary_to_term(term_to_binary(X)).
 
 step(1) -> [self() ! {msg, key(), n()} || _ <- lists:seq(1, rand:uniform(30))], sent;
-step(2) -> [erlang:send(get(prio), {msg, key(), {prio, n()}}, [priority]) || _ <- lists:seq(1, rand:uniform(4))], prio;
+%% They are taken in at once: until then a receive finds what stood in the queue before them, or
+%% them, if the process was scheduled out in between.
+step(2) -> [erlang:send(get(prio), {msg, key(), {prio, n()}}, [priority]) || _ <- lists:seq(1, rand:uniform(4))],
+           receive never -> never after 0 -> prio end;
 step(3) -> K = key(), take(K);
 step(4) -> K = copy(key()), [take(K), take(K)];
 step(5) -> receive {msg, _, N} when is_integer(N), N rem 7 =:= 3 -> {seven, N} after 0 -> none end;

@@ -275,11 +275,12 @@ impl Worker {
         match self.random.below(8) {
             0..=2 => a.handle_owner_work(self.own, &mut DdStatus::default()),
             3 if self.own != 0 => {
-                // A step of any size that gets on; the look goes on in a later round.
+                // A step of any size that gets on, mostly a small one, since few carriers have
+                // something new; the look goes on in a later round.
                 if !self.looking {
                     a.begin_free_pages_look_at(self.own);
                 }
-                let mut left = self.random.pick(&[250, FREE_PAGES_STEP]);
+                let mut left = self.random.pick(&[250, 250, 250, FREE_PAGES_STEP]);
                 let state = a.give_back_free_pages_at(self.own, &mut left);
                 self.looking = state == FreePagesLook::Unfinished;
                 self.seen.looks_for_cold_pages += usize::from(state == FreePagesLook::Again);

@@ -9,6 +9,10 @@ pub use super::raw::*;
 /// read by `emit_leave_runtime<eCodeIndex>`.
 pub use arinsal_term::code_ix::the_active_code_index;
 
+/// `Uint erts_system_monitor_long_schedule` (erl_process.h): read by the generated
+/// `schedule_next` through its address.
+pub use arinsal_erts_process::erts_system_monitor_long_schedule;
+
 /// Code address of an erts runtime symbol for BeamAsm `runtime_call`.
 ///
 /// The emitter embeds this address for generated code to call with the runtime ABI.

@@ -59,8 +59,6 @@ pub enum GlobalLabels {
     CallBifShared,
     /// `call_light_bif_shared`.
     CallLightBifShared,
-    /// `call_nif_early`.
-    CallNifEarly,
     /// `call_nif_shared`.
     CallNifShared,
     /// `call_nif_yield_helper`.
@@ -157,6 +155,9 @@ pub enum GlobalLabels {
     ILoopRecShared,
     /// `i_test_yield_shared`.
     ITestYieldShared,
+    /// Beyond erts: `i_test_yield_nifable_shared`, `i_test_yield_shared` of a function whose body
+    /// starts at `NIFABLE_BODY_OFFSET`.
+    ITestYieldNifableShared,
     /// `int_div_rem_body_shared`.
     IntDivRemBodyShared,
     /// `int_div_rem_guard_shared`.
@@ -291,7 +292,6 @@ pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
     GlobalLabels::BsInitBitsShared,
     GlobalLabels::CallBifShared,
     GlobalLabels::CallLightBifShared,
-    GlobalLabels::CallNifEarly,
     GlobalLabels::CallNifShared,
     GlobalLabels::CallNifYieldHelper,
     GlobalLabels::CatchEndShared,
@@ -340,6 +340,7 @@ pub const GLOBAL_LABELS: [GlobalLabels; 116] = [
     GlobalLabels::ILineBreakpointTrampolineShared,
     GlobalLabels::ILoopRecShared,
     GlobalLabels::ITestYieldShared,
+    GlobalLabels::ITestYieldNifableShared,
     GlobalLabels::IntDivRemBodyShared,
     GlobalLabels::IntDivRemGuardShared,
     GlobalLabels::IsEqExactListShared,
@@ -412,7 +413,6 @@ pub const LABEL_NAMES: [&str; 116] = [
     "bs_init_bits_shared",
     "call_bif_shared",
     "call_light_bif_shared",
-    "call_nif_early",
     "call_nif_shared",
     "call_nif_yield_helper",
     "catch_end_shared",
@@ -461,6 +461,7 @@ pub const LABEL_NAMES: [&str; 116] = [
     "i_line_breakpoint_trampoline_shared",
     "i_loop_rec_shared",
     "i_test_yield_shared",
+    "i_test_yield_nifable_shared",
     "int_div_rem_body_shared",
     "int_div_rem_guard_shared",
     "is_eq_exact_list_shared",
@@ -619,7 +620,6 @@ impl BeamGlobalAssembler {
             G::BifNifEpilogue => Self::emit_bif_nif_epilogue,
             G::CallBifShared => Self::emit_call_bif_shared,
             G::CallLightBifShared => Self::emit_call_light_bif_shared,
-            G::CallNifEarly => Self::emit_call_nif_early,
             G::CallNifShared => Self::emit_call_nif_shared,
             G::CallNifYieldHelper => Self::emit_call_nif_yield_helper,
             G::DispatchBif => Self::emit_dispatch_bif,
@@ -649,6 +649,7 @@ impl BeamGlobalAssembler {
             G::HandleMapSizeError => Self::emit_handle_map_size_error,
             G::HandleNodeError => Self::emit_handle_node_error,
             G::ITestYieldShared => Self::emit_i_test_yield_shared,
+            G::ITestYieldNifableShared => Self::emit_i_test_yield_nifable_shared,
             G::BifExportTrap => Self::emit_bif_export_trap,
             G::DispatchReturn => Self::emit_dispatch_return,
             G::DispatchSaveCallsFun => Self::emit_dispatch_save_calls_fun,
@@ -983,8 +984,17 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3204-3215
     // (emit_i_test_yield_shared), OTP-29.1.1.
     pub fn emit_i_test_yield_shared(&mut self) {
-        let mfa_offset =
-            -(test_yield_return_offset() as i32) - core::mem::size_of::<ErtsCodeMfa>() as i32;
+        self.emit_yield_at_entry(test_yield_return_offset() as usize);
+    }
+
+    /// ARG3 = return address, `current_label + NIFABLE_BODY_OFFSET`.
+    fn emit_i_test_yield_nifable_shared(&mut self) {
+        self.emit_yield_at_entry(crate::common::beam_asm_h::NIFABLE_BODY_OFFSET);
+    }
+
+    /// Switches out a process that resumes `return_offset` bytes after a function's entry, at ARG3.
+    fn emit_yield_at_entry(&mut self, return_offset: usize) {
+        let mfa_offset = -((return_offset + core::mem::size_of::<ErtsCodeMfa>()) as i32);
         let arity_offset = core::mem::offset_of!(ErtsCodeMfa, arity) as i32;
         let a = &mut self.asm;
         a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, mfa_offset)));
@@ -1160,6 +1170,26 @@ mod tests {
         line
     }
 
+    /// `i_breakpoint_trampoline_shared` of erts without the two flags of `call_nif_early`
+    /// (docs/runtime/code-changes.md). The call has another offset and so
+    /// another padding.
+    fn without_call_nif_early(lines: &mut Vec<&str>) {
+        let position = |lines: &[&str], line: &str| {
+            lines
+                .iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("no `{line}`"))
+        };
+        let both = position(lines, "cmp eax, 3");
+        let breakpoint = position(lines, "cmp eax, 2");
+        lines.drain(both..breakpoint);
+        let first_target = position(lines, "ret") + 1;
+        let nif = position(lines, "jmp global::call_nif_early");
+        lines.drain(first_target..=nif);
+        assert!(lines[first_target + 1].starts_with(".db "));
+        lines[first_target + 1] = ".db 0x90";
+    }
+
     /// `i_loop_rec_shared` of erts with the one intended difference
     /// (docs/runtime/receive-returns.md): erts keeps the address of the wait and jumps there when
     /// the queue is empty, here the fragment returns with ZF set.
@@ -1187,9 +1217,13 @@ mod tests {
             eprintln!("skipping: `erl +JDdump true` unavailable");
             return;
         };
+        // Beyond erts (docs/runtime/code-changes.md): `load_nif` replaces a function in one step,
+        // so nothing calls `call_nif_early`; and the end of a time slice at the entry of a
+        // function it can replace has a fragment of its own.
         let dumped: Vec<&str> = dump
             .lines()
             .filter_map(|l| l.strip_prefix("global::")?.strip_suffix(':'))
+            .filter(|name| *name != "call_nif_early")
             .collect();
         // Beyond erts: the owned map update fragments, a linear fun's token tests and its
         // linear fragments (`map_ownership`) have no erts counterpart in the table; the owned
@@ -1201,6 +1235,7 @@ mod tests {
                 !beyond_erts_linear(name)
                     && !name.ends_with("_owned_shared")
                     && *name != GlobalLabels::BsPrivateAppendShared.name()
+                    && *name != GlobalLabels::ITestYieldNifableShared.name()
             })
             .collect();
         // The internal labels are bound inside process_main, right after its label.
@@ -1307,6 +1342,11 @@ mod tests {
                 continue;
             }
             assert_eq!(range.start % 8, 0);
+            if label == GlobalLabels::ITestYieldNifableShared {
+                // Beyond erts (docs/runtime/code-changes.md); the `nif_replaced_body` tests of
+                // arinsal_vm resume processes through it.
+                continue;
+            }
             if label == GlobalLabels::BsPrivateAppendShared {
                 // Beyond erts (docs/runtime/binary-append.md); the `bs_private_append_grow`
                 // tests of arinsal_vm compare its results with those of erl.
@@ -1348,6 +1388,9 @@ mod tests {
             let mut lines = fragment_lines(&dump, dumped_as);
             if label == GlobalLabels::ILoopRecShared {
                 return_from_empty_queue(&mut lines);
+            }
+            if label == GlobalLabels::IBreakpointTrampolineShared {
+                without_call_nif_early(&mut lines);
             }
             let lines: Vec<String> = lines
                 .into_iter()

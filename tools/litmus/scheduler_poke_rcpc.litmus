@@ -1,0 +1,16 @@
+AArch64 scheduler_poke_rcpc
+(* expect: Never
+scheduler_poke with the acquire load that Apple's processors get, which may overtake a release:
+SWPAL is a full barrier for what follows it. *)
+{
+0:X10=f; 0:X11=a;
+1:X10=f; 1:X11=a;
+int f=0; int a=0;
+}
+ P0                 | P1                  ;
+ MOV W1,#1          | MOV W1,#1           ;
+ LDSET W1,W2,[X11]  | SWPAL W1,W2,[X10]   ;
+ DMB ISH            | LDAPR W3,[X11]      ;
+ LDR W3,[X10]       |                     ;
+exists
+(0:X3=0 /\ 1:X3=0)

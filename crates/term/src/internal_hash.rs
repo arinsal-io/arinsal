@@ -162,12 +162,22 @@ impl State {
     }
 
     /// The external reference branch of `make_internal_hash`.
+    ///
+    /// Unlike erts, zero numbers at the end do not count. `=:=` ignores them, but erl hashes them
+    /// too, so that a table or a large map does not find the one reference by the other.
     #[inline(always)]
     fn external_ref(&mut self, term: Term) {
-        let (node, ids, len) = raw::external_ref_from_header(term);
-        self.kind_with(Kind::ExternalRef, len as u64);
-        for pair in ids[..len].chunks(2) {
-            self.beta(u64::from(pair[0]) | (u64::from(pair.get(1).copied().unwrap_or(0)) << 32));
+        let (node, mut numbers) = raw::external_ref_numbers(&term);
+        while let [shorter @ .., 0] = numbers {
+            numbers = shorter;
+        }
+        self.kind_with(Kind::ExternalRef, numbers.len() as u64);
+        let (pairs, last) = numbers.as_chunks::<2>();
+        for &[low, high] in pairs {
+            self.beta(u64::from(low) | u64::from(high) << 32);
+        }
+        if let [number] = last {
+            self.beta(u64::from(*number));
         }
         self.alpha(node as u64);
     }

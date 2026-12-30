@@ -10,6 +10,7 @@ use crate::typed::{
     BinaryBlock, ErtsAllocatorFunctions, binary_alc_type, erts_realloc_enomem, erts_realloc_fnf,
 };
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::erts_cache_aligned;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -502,9 +503,11 @@ struct GlobalAllocatorState(UnsafeCell<std::mem::MaybeUninit<Allctr>>);
 // subsequent accesses with scheduler ownership or its mutex.
 unsafe impl Sync for GlobalAllocatorState {}
 
-static GLOBAL_ALLOCATOR_STATES: [GlobalAllocatorState; ERTS_ALC_A_MAX + 1] =
-    [const { GlobalAllocatorState(UnsafeCell::new(std::mem::MaybeUninit::uninit())) };
-        ERTS_ALC_A_MAX + 1];
+erts_cache_aligned! {
+    static GLOBAL_ALLOCATOR_STATES: [GlobalAllocatorState; ERTS_ALC_A_MAX + 1] =
+        [const { GlobalAllocatorState(UnsafeCell::new(std::mem::MaybeUninit::uninit())) };
+            ERTS_ALC_A_MAX + 1];
+}
 
 pub(crate) fn global_allocator_state(alloc_no: usize) -> usize {
     GLOBAL_ALLOCATOR_STATES[alloc_no]
@@ -1664,10 +1667,15 @@ fn sys_alloc_opt(opt: SysAllocOpt, value: i32) -> bool {
     }
 }
 
+/// `sysconf(name)`: -1 for a limit the host does not know.
+pub(crate) fn sysconf(name: libc::c_int) -> libc::c_long {
+    // SAFETY: sysconf is a pure query and requires no pointer arguments.
+    unsafe { libc::sysconf(name) }
+}
+
 /// A system page size in bytes on the current host.
 pub fn page_size() -> usize {
-    // SAFETY: sysconf is a pure query and requires no pointer arguments.
-    let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let value = sysconf(libc::_SC_PAGESIZE);
     if value <= 0 { 4096 } else { value as usize }
 }
 

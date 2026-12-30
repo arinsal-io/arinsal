@@ -3,7 +3,7 @@
 
 use super::{BlockFacts, TestOutcome, eval_test};
 use arinsal_opt_ir::{
-    ArithOp, AtomInfo, BSF_SIGNED, BlockId, BsSize, ConsTail, Const, FALSE_WORD, IntRange, IrOp,
+    ArithOp, AtomInfo, BSF_SIGNED, BsSize, ConsTail, Const, FALSE_WORD, IntRange, IrOp,
     MAX_TUPLE_ARITY, PureBifOp, SwitchKind, TRUE_WORD, TestOp, TypeFact, UnaryArithOp, ValueId,
     is_small_int, type_bits,
 };
@@ -455,6 +455,8 @@ pub fn try_fold_arith(
         ArithOp::Band => i128::from(a & b),
         ArithOp::Bor => i128::from(a | b),
         ArithOp::Bxor => i128::from(a ^ b),
+        // The baseline shifts by the low bits of a count that is claimed not to be below zero.
+        ArithOp::Bsl if b < 0 => return None,
         ArithOp::Bsl => fold_shift_left(a, b)?,
         ArithOp::Bsr => fold_shift_right(a, b)?,
     };
@@ -671,25 +673,16 @@ pub fn narrow_switch_default<T>(
     facts: &BlockFacts,
     base_ty: impl Fn(ValueId) -> TypeFact + Copy,
 ) -> BlockFacts {
-    let mut out = facts.clone();
+    let mut rest = facts.get(src, base_ty);
     for &(c, _) in cases {
         let cf = switch_case_fact(kind, c);
         if cf.singleton_immed().is_some()
             || (kind == SwitchKind::TupleArity && cf.bits == type_bits::TUPLE && cf.tuple.exact)
         {
-            let cur = out.get(src, base_ty);
-            let sub = cur.subtract(cf);
-            out.narrow(src, sub, base_ty);
+            rest = rest.subtract(cf);
         }
     }
+    let mut out = facts.clone();
+    out.narrow(src, rest, base_ty);
     out
-}
-
-/// A Type-chunk operand hint attached to `(block, inst_idx)` for `value` during SSA building.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct OperandHint {
-    pub block: BlockId,
-    pub inst_idx: usize,
-    pub value: ValueId,
-    pub fact: TypeFact,
 }

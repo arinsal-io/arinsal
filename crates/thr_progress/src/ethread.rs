@@ -14,6 +14,7 @@
 // erts_tse_use, erts_tse_return, erts_tse_prepare_timed, erts_tse_set, erts_tse_reset,
 // erts_tse_wait, erts_tse_swait, erts_tse_twait, erts_tse_is_tmp), OTP-29.1.1.
 
+use crate::erts_cache_aligned;
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
@@ -165,12 +166,18 @@ pub fn tse_take(head: &AtomicPtr<EthrTsEvent>) -> Option<&'static EthrTsEvent> {
 
 // Port of erts/lib_src/common/ethr_aux.c (ts_ev_alloc_lock, free_ts_ev, used_events),
 // OTP-29.1.1.
-static TS_EV_ALLOC_LOCK: EthrMutex = EthrMutex::new();
-static FREE_TS_EV: AtomicPtr<EthrTsEvent> = AtomicPtr::new(std::ptr::null_mut());
-static USED_EVENTS: AtomicI64 = AtomicI64::new(0);
+erts_cache_aligned! {
+    static TS_EV_ALLOC_LOCK: EthrMutex = EthrMutex::new();
+}
+erts_cache_aligned! {
+    static FREE_TS_EV: AtomicPtr<EthrTsEvent> = AtomicPtr::new(std::ptr::null_mut());
+}
+erts_cache_aligned! {
+    static USED_EVENTS: AtomicI64 = AtomicI64::new(0);
+}
 
 fn ts_ev_alloc_lock() -> EthrMutexGuard<'static> {
-    Pin::static_ref(&TS_EV_ALLOC_LOCK).lock()
+    Pin::static_ref(&*TS_EV_ALLOC_LOCK).lock()
 }
 
 /// `ethr_memory_allocator` (ethread.h): the functions ethread takes its memory from.

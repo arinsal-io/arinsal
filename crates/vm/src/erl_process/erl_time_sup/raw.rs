@@ -15,6 +15,7 @@ use arinsal_erts_process::raw::sys_time::{
     self, erts_os_monotonic_time, erts_os_system_time, erts_os_times,
 };
 use arinsal_erts_process::twheel::TWheelTimer;
+use arinsal_thr_progress::{ErtsCacheAligned, erts_cache_aligned};
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
@@ -74,7 +75,6 @@ struct TimeSupDriftAdj {
 }
 
 /// `struct time_sup_read_only__` from `erl_time_sup.c:86-116`.
-#[repr(C, align(64))]
 struct TimeSupReadOnly {
     get_time: fn(Option<&ErtsSchedulerData>) -> ErtsMonotonicTime,
     correction: bool,
@@ -153,7 +153,6 @@ struct TimeSupParmon {
 }
 
 /// `struct time_sup_infrequently_changed__` from `erl_time_sup.c:161-175`.
-#[repr(C, align(64))]
 struct TimeSupInfrequentlyChanged {
     parmon: TimeSupParmon,
     minit: UnsafeCell<ErtsMonotonicTime>,
@@ -165,16 +164,14 @@ struct TimeSupInfrequentlyChanged {
 }
 
 /// `struct time_sup_frequently_changed__` from `erl_time_sup.c:177-183`.
-#[repr(C, align(64))]
 struct TimeSupFrequentlyChanged {
     last_not_corrected_time: UnsafeCell<ErtsMonotonicTime>,
 }
 
-#[repr(C, align(64))]
 struct TimeSup {
-    r_o: UnsafeCell<TimeSupReadOnly>,
-    inf_c: TimeSupInfrequentlyChanged,
-    f_c: TimeSupFrequentlyChanged,
+    r_o: ErtsCacheAligned<UnsafeCell<TimeSupReadOnly>>,
+    inf_c: ErtsCacheAligned<TimeSupInfrequentlyChanged>,
+    f_c: ErtsCacheAligned<TimeSupFrequentlyChanged>,
 }
 
 // SAFETY:
@@ -187,9 +184,6 @@ struct TimeSup {
 //   `ERTS_GET_TIME_MTX`.
 // - `inf_c.offset` and `inf_c.preliminary_offset` are atomics.
 unsafe impl Sync for TimeSup {}
-
-#[repr(C, align(64))]
-struct CacheAlignedAtomicI64(AtomicI64);
 
 const ZERO_PAIR: DriftPair = DriftPair { sys: 0, mon: 0 };
 const ZERO_INTERVAL: DriftInterval = DriftInterval {
@@ -217,67 +211,75 @@ static ERTS_TIME_SUP: ErtsTimeSupData = ErtsTimeSupData {
     }),
 };
 
-static TIME_SUP: TimeSup = TimeSup {
-    r_o: UnsafeCell::new(TimeSupReadOnly {
-        get_time: get_time_uninitialized,
-        correction: true,
-        warp_mode: ErtsTimeWarpMode::MultiTimeWarp,
-        moffset: 0,
-        os_corrected_monotonic_time: false,
-        os_monotonic_time_disable: false,
-        os_monotonic_time_func: "clock_gettime",
-        os_monotonic_time_clock_id: None,
-        os_monotonic_time_locked: false,
-        os_monotonic_time_resolution: 1_000_000_000,
-        os_monotonic_time_used_resolution: 1_000_000_000,
-        os_monotonic_time_extended: 0,
-        os_system_time_func: "clock_gettime",
-        os_system_time_clock_id: None,
-        os_system_time_locked: false,
-        os_system_time_resolution: 1_000_000_000,
-        os_system_time_extended: 0,
-        adj: TimeSupAdj {
-            large_diff: 500_000,
-            small_diff: 50_000,
-        },
-        drift_adj: TimeSupDriftAdj {
-            error: 0,
-            resolution: 1_000_000_000,
-            intervals: 0,
-            use_avg: false,
-        },
-    }),
-    inf_c: TimeSupInfrequentlyChanged {
-        parmon: TimeSupParmon {
-            insts: RwLock::new(ErtsMonotonicCorrectionInstances {
-                prev: ZERO_INSTANCE,
-                curr: ZERO_INSTANCE,
-            }),
-            timer: TWheelTimer::new(),
-            drift: UnsafeCell::new(ErtsMonotonicDriftData {
-                intervals: [ZERO_INTERVAL; ERTS_MAX_DRIFT_INTERVALS],
-                acc: ZERO_PAIR,
-                ix: 0,
-                dirty_counter: -1,
-            }),
-            last_check: UnsafeCell::new(0),
-            short_check_interval: UnsafeCell::new(ERTS_INIT_SHORT_INTERVAL_COUNTER),
-        },
-        minit: UnsafeCell::new(0),
-        sinit: UnsafeCell::new(0),
-        not_corrected_moffset: UnsafeCell::new(0),
-        offset: AtomicI64::new(0),
-        shadow_offset: UnsafeCell::new(0),
-        preliminary_offset: AtomicI32::new(0),
-    },
-    f_c: TimeSupFrequentlyChanged {
-        last_not_corrected_time: UnsafeCell::new(0),
-    },
-};
+erts_cache_aligned! {
+    static TIME_SUP: TimeSup = TimeSup {
+        r_o: ErtsCacheAligned::new(UnsafeCell::new(TimeSupReadOnly {
+            get_time: get_time_uninitialized,
+            correction: true,
+            warp_mode: ErtsTimeWarpMode::MultiTimeWarp,
+            moffset: 0,
+            os_corrected_monotonic_time: false,
+            os_monotonic_time_disable: false,
+            os_monotonic_time_func: "clock_gettime",
+            os_monotonic_time_clock_id: None,
+            os_monotonic_time_locked: false,
+            os_monotonic_time_resolution: 1_000_000_000,
+            os_monotonic_time_used_resolution: 1_000_000_000,
+            os_monotonic_time_extended: 0,
+            os_system_time_func: "clock_gettime",
+            os_system_time_clock_id: None,
+            os_system_time_locked: false,
+            os_system_time_resolution: 1_000_000_000,
+            os_system_time_extended: 0,
+            adj: TimeSupAdj {
+                large_diff: 500_000,
+                small_diff: 50_000,
+            },
+            drift_adj: TimeSupDriftAdj {
+                error: 0,
+                resolution: 1_000_000_000,
+                intervals: 0,
+                use_avg: false,
+            },
+        })),
+        inf_c: ErtsCacheAligned::new(TimeSupInfrequentlyChanged {
+            parmon: TimeSupParmon {
+                insts: RwLock::new(ErtsMonotonicCorrectionInstances {
+                    prev: ZERO_INSTANCE,
+                    curr: ZERO_INSTANCE,
+                }),
+                timer: TWheelTimer::new(),
+                drift: UnsafeCell::new(ErtsMonotonicDriftData {
+                    intervals: [ZERO_INTERVAL; ERTS_MAX_DRIFT_INTERVALS],
+                    acc: ZERO_PAIR,
+                    ix: 0,
+                    dirty_counter: -1,
+                }),
+                last_check: UnsafeCell::new(0),
+                short_check_interval: UnsafeCell::new(ERTS_INIT_SHORT_INTERVAL_COUNTER),
+            },
+            minit: UnsafeCell::new(0),
+            sinit: UnsafeCell::new(0),
+            not_corrected_moffset: UnsafeCell::new(0),
+            offset: AtomicI64::new(0),
+            shadow_offset: UnsafeCell::new(0),
+            preliminary_offset: AtomicI32::new(0),
+        }),
+        f_c: ErtsCacheAligned::new(TimeSupFrequentlyChanged {
+            last_not_corrected_time: UnsafeCell::new(0),
+        }),
+    };
+}
 
-static ERTS_GET_TIME_MTX: Mutex<()> = Mutex::new(());
-static WALL_CLOCK_PREV: CacheAlignedAtomicI64 = CacheAlignedAtomicI64(AtomicI64::new(0));
-static NOW_PREV: CacheAlignedAtomicI64 = CacheAlignedAtomicI64(AtomicI64::new(0));
+erts_cache_aligned! {
+    static ERTS_GET_TIME_MTX: Mutex<()> = Mutex::new(());
+}
+erts_cache_aligned! {
+    static WALL_CLOCK_PREV: AtomicI64 = AtomicI64::new(0);
+}
+erts_cache_aligned! {
+    static NOW_PREV: AtomicI64 = AtomicI64::new(0);
+}
 
 /// Acquire `erts_get_time_mtx` (also protects `time_offset_monitors` in `erl_time_sup.c`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_get_time_mtx`), OTP-29.1.1.
@@ -961,8 +963,8 @@ pub(crate) fn erts_init_time_sup(
             *TIME_SUP.f_c.last_not_corrected_time.get() = 0;
         }
 
-        WALL_CLOCK_PREV.0.store(0, Ordering::Relaxed);
-        NOW_PREV.0.store(
+        WALL_CLOCK_PREV.store(0, Ordering::Relaxed);
+        NOW_PREV.store(
             TIME_SUP.inf_c.offset.load(Ordering::Relaxed) / 1_000,
             Ordering::Relaxed,
         );
@@ -1148,7 +1150,7 @@ pub(crate) fn erts_wall_clock_elapsed_both(esdp: Option<&ErtsSchedulerData>) -> 
         update_last_mtime(esdp, now as u64);
     }
     let elapsed = (now / 1_000_000) - (ERTS_MONOTONIC_BEGIN / 1_000_000);
-    let prev = WALL_CLOCK_PREV.0.swap(elapsed, Ordering::SeqCst);
+    let prev = WALL_CLOCK_PREV.swap(elapsed, Ordering::SeqCst);
     (elapsed, elapsed - prev)
 }
 
@@ -1160,15 +1162,12 @@ pub(crate) fn get_now_micros(esdp: Option<&ErtsSchedulerData>) -> i64 {
         update_last_mtime(esdp, mtime as u64);
     }
     let mut now = (mtime + time_offset) / 1_000;
-    let mut prev = NOW_PREV.0.load(Ordering::Relaxed);
+    let mut prev = NOW_PREV.load(Ordering::Relaxed);
     loop {
         if now <= prev {
             now = prev + 1;
         }
-        match NOW_PREV
-            .0
-            .compare_exchange_weak(prev, now, Ordering::SeqCst, Ordering::Relaxed)
-        {
+        match NOW_PREV.compare_exchange_weak(prev, now, Ordering::SeqCst, Ordering::Relaxed) {
             Ok(_) => return now,
             Err(observed) => prev = observed,
         }

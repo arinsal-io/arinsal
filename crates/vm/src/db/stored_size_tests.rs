@@ -177,3 +177,44 @@ fn dbterm_layout_matches_erts_word_sizes() {
     similar_asserts::assert_eq!(after_tree - after_hash, 72);
     similar_asserts::assert_eq!(after_drop, before);
 }
+
+/// `matchPushExpr` copies an expanded row word by word, `size_object` words of it: the decoder
+/// must fill exactly that many, with every pointer inside them but those to the empty tuple.
+#[test]
+fn an_expanded_row_fills_its_block() {
+    crate::nif_test_support::run_on_normal_scheduler(|| {
+        use arinsal_term::{ExportEntry, VecHeap};
+        let module = global_atoms().intern("erlang").unwrap();
+        let function = global_atoms().intern("length").unwrap();
+        let mut source = VecHeap::new();
+        let mut b = TermBuilder::new(&mut source);
+        let empty = arinsal_maps::erts_empty_map();
+        let export = b.export_fun(std::sync::Arc::new(ExportEntry::new(module, function, 1)));
+        let one = Term::small(1).unwrap();
+        let elements = [
+            empty,
+            b.tuple2(empty, empty),
+            b.cons(empty, empty),
+            b.flatmap_from_pairs(&[(one, empty)]).unwrap(),
+            b.flatmap_from_pairs(&[(empty, one)]).unwrap(),
+            b.tuple(&[]),
+            export,
+            b.tuple2(export, empty),
+            b.cons(export, export),
+        ];
+        for element in elements {
+            let object = TermBuilder::new(&mut source).tuple(&[one, element, element]);
+            let stored = StoredTerm::copy_for_table::<()>(None, object, true, 1);
+            let row = dbterm::TmpDbTerm::new(&stored, 1, 0).unwrap();
+            let row = row.dbterm();
+            let words = arinsal_term::size_object(row.term());
+            similar_asserts::assert_eq!(words, stored.term_size_words());
+            assert!(
+                arinsal_term::shallow_copyable(row.term(), row.words()),
+                "{:?}: a pointer out of the expanded row",
+                arinsal_term::to_owned(element)
+            );
+            assert!(exact_eq(row.term(), object));
+        }
+    });
+}
