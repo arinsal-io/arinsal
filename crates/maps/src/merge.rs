@@ -3,20 +3,28 @@
 //! reduction-bounded yielding, and hash-sorted bulk HAMT construction.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
-use super::{LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, boxed, cmp_flatmap_keys};
+#[cfg(not(target_arch = "aarch64"))]
+use super::MAP;
+use super::{LIMIT, MAP_HEADER_FLATMAP, MapError, MapResult, boxed, cmp_flatmap_keys};
+#[cfg(target_arch = "aarch64")]
+use crate::aarch64::hashmap_merge_walk;
 use crate::raw::{
-    ConsCursor, HamtCursor, HashmapMergeFrame, flatmap_keys_tuple, flatmap_on_heap, map_size,
-    merge_collision_node, produce, produce_with_flatmaps, top_frame,
+    ConsCursor, HashmapMergeFrame, flatmap_keys_tuple, flatmap_on_heap, map_size, produce,
+    produce_with_flatmaps,
 };
+#[cfg(not(target_arch = "aarch64"))]
+use crate::raw::{HamtCursor, merge_collision_node, top_frame};
 use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::raw::HxNodeArray;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
-use arinsal_term::raw::{HashMapNode, HxNodeArray, hashmap_subtree_size};
+#[cfg(not(target_arch = "aarch64"))]
+use arinsal_term::raw::{HashMapNode, hashmap_subtree_size};
 use arinsal_term::{HeapAlloc, Term, exact_eq};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
 // Port of erts/emulator/beam/erl_map.h:220 (HAMT_MAX_LEVEL), OTP-29.1.1.
-const HAMT_MAX_LEVEL: usize = 16;
+pub(crate) const HAMT_MAX_LEVEL: usize = 16;
 pub(crate) const HEAD_ARRAY: u64 = 2;
 pub(crate) const HEAD_BITMAP: u64 = 3;
 pub(crate) const NODE_BITMAP: u64 = 1;
@@ -244,11 +252,11 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
 /// (erts clears the GC state while trapped).
 #[repr(C)]
 pub struct HashmapMergeContext {
-    size: usize,
-    lvl: u32,
+    pub(crate) size: usize,
+    pub(crate) lvl: u32,
     /// Magic reference for the saved context, initialized on the first trap.
     pub trap_bin: Term,
-    pstack: SavedPStack<HashmapMergeFrame>,
+    pub(crate) pstack: SavedPStack<HashmapMergeFrame>,
 }
 
 impl Default for HashmapMergeContext {
@@ -263,7 +271,7 @@ impl Default for HashmapMergeContext {
 }
 
 /// `PSTACK_DECLARE(s, 4)` for the two-HAMT merge.
-type HashmapMergePStack<'a> = PStack<'a, HashmapMergeFrame, 4>;
+pub(crate) type HashmapMergePStack<'a> = PStack<'a, HashmapMergeFrame, 4>;
 
 impl std::fmt::Debug for HashmapMergeContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -280,6 +288,7 @@ impl std::fmt::Debug for HashmapMergeContext {
 pub const MAP_MERGE_LOOP_FACTOR: isize = 8;
 
 // Port of erts/emulator/beam/erl_map.c:1640-1699 (hashmap_merge, boxed input), OTP-29.1.1.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn open_merge_node(
     src: &mut HamtCursor,
@@ -316,6 +325,7 @@ fn open_merge_node(
 }
 
 // Port of erts/emulator/beam/erl_map.c:1608-1702 (hashmap_merge, recurse), OTP-29.1.1.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn merge_recurse(
     sp: &mut HashmapMergeFrame,
@@ -392,6 +402,7 @@ pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
 
 /// Walk both HAMTs until done or out of reductions, leaving the live PSTACK in `stack`.
 // Port of erts/emulator/beam/erl_map.c:1558-1804 (hashmap_merge), OTP-29.1.1.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
     [map_a, map_b]: [Term; 2],

@@ -2,10 +2,13 @@
 //!
 //! Port of erts/emulator/beam/erl_map.c (`hashmap_merge`, `merge_collision_node`), OTP-29.1.1.
 
+#[cfg(target_arch = "aarch64")]
+use super::HashmapMergeFrame;
 use super::{boxed, read_word};
 use arinsal_term::raw::pstack::PStack;
 use arinsal_term::raw::term_from_bits;
 use arinsal_term::{Header, HeapAlloc, Term};
+#[cfg(not(target_arch = "aarch64"))]
 use std::mem::MaybeUninit;
 
 /// Cursor over HAMT child words, matching the advancing `Eterm*` cursors in
@@ -13,7 +16,7 @@ use std::mem::MaybeUninit;
 // Port of erts/emulator/beam/erl_map.c:1615-1804 (hashmap_merge), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub(crate) struct HamtCursor {
-    at: *const Term,
+    pub(super) at: *const Term,
 }
 
 // SAFETY: once a stack can be saved, its cursors point only into process-owned, non-moving HAMT
@@ -30,6 +33,13 @@ impl HamtCursor {
         Self {
             at: std::ptr::from_ref(word),
         }
+    }
+
+    /// The cursor, in a load that the compiler does not join with that of a neighbour.
+    #[inline(always)]
+    pub(super) fn load(&self) -> Self {
+        // SAFETY: the reference is to an initialized cursor.
+        unsafe { std::ptr::from_ref(self).read_volatile() }
     }
 
     /// Read the boxed header and put the cursor on the first child word.
@@ -129,6 +139,7 @@ pub(crate) fn merge_collision_node<H: HeapAlloc + ?Sized>(
 
 /// One level of the parallel HAMT walk, initialized in the order of the merge labels.
 // Port of erts/emulator/beam/erl_map.c:1467-1476 (HashmapMergePStackType), OTP-29.1.1.
+#[cfg(not(target_arch = "aarch64"))]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct HashmapMergeFrame {
@@ -155,13 +166,13 @@ pub(crate) fn top_frame<'s, const N: usize>(
     unsafe { stack.top_unchecked() }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 impl HashmapMergeFrame {
     /// Both cursors, one word at a time. `next` stores one of the two; joined into one vector
     /// load they would have to wait for that store to leave the store buffer (`alloc_node`).
     #[inline(always)]
     pub(crate) fn sources(&self) -> [HamtCursor; 2] {
-        // SAFETY: both fields are initialized for as long as the frame exists.
-        [&self.src_a, &self.src_b].map(|src| unsafe { std::ptr::from_ref(src).read_volatile() })
+        [&self.src_a, &self.src_b].map(HamtCursor::load)
     }
 
     /// Advance both cursors over the child pair a recursive merge has finished.

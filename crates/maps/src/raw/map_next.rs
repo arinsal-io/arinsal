@@ -2,11 +2,18 @@
 //!
 //! Port of erts/emulator/beam/erl_map.c (`erts_internal_map_next_3`), OTP-29.1.1.
 
+#[cfg(target_arch = "aarch64")]
+use super::aarch64::map_next_hamt_list;
 use super::map_get::get_ptr;
 use super::map_get::read_get_ptr;
-use super::{HAMT_SUBTAG_HEAD_ARRAY, HAMT_SUBTAG_HEAD_BITMAP, HAMT_SUBTAG_NODE_BITMAP, read_word};
+use super::{
+    HAMT_SUBTAG_HEAD_ARRAY, HAMT_SUBTAG_HEAD_BITMAP, HAMT_SUBTAG_NODE_BITMAP, read_word,
+    write_words,
+};
 use crate::{FLATMAP_HEADER_WORDS, MAP, NONE, POS_BIG_SUBTAG};
-use arinsal_term::raw::{DEF_WSTACK_SIZE, WStackDefault, WordStack, term_from_bits};
+use arinsal_term::raw::term_from_bits;
+#[cfg(not(target_arch = "aarch64"))]
+use arinsal_term::raw::{DEF_WSTACK_SIZE, WStackDefault, WordStack};
 use arinsal_term::{Header, HeapAlloc, MAX_SMALL, Term, atoms};
 use std::mem::MaybeUninit;
 
@@ -14,10 +21,10 @@ use std::mem::MaybeUninit;
 pub(super) const MAP_SMALL_MAP_LIMIT: i32 = 32;
 
 /// Port of erts/emulator/beam/erl_map.c:3631 (PATH_ELEM_SIZE), OTP-29.1.1.
-const PATH_ELEM_SIZE: u32 = 4;
+pub(super) const PATH_ELEM_SIZE: u32 = 4;
 
 /// Port of erts/emulator/beam/erl_map.c:3634 (PATH_ELEMS_PER_DIGIT), OTP-29.1.1.
-const PATH_ELEMS_PER_DIGIT: usize = 16;
+pub(super) const PATH_ELEMS_PER_DIGIT: usize = 16;
 
 /// Port of erts/emulator/beam/erl_map.c:3660 (ORDERED_ITER_FACTOR), OTP-29.1.1.
 const ORDERED_ITER_FACTOR: i32 = 32;
@@ -64,7 +71,7 @@ unsafe fn hashmap_node_size(hdr: Header, nodep: &mut *const u64) -> usize {
 // Port of erts/emulator/beam/erl_map.c:3910-3914 and :3987-3991, OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn regrow_collision_block<H: HeapAlloc + ?Sized>(
+pub(super) fn regrow_collision_block<H: HeapAlloc + ?Sized>(
     heap: &mut H,
     hp_end: *mut u64,
     hp: *mut u64,
@@ -83,16 +90,12 @@ fn regrow_collision_block<H: HeapAlloc + ?Sized>(
 /// looks like that, and `term_to_binary/1` of such an iterator crashes erl 29.1.1.
 // Port of erts/emulator/beam/big.c (erts_make_integer), OTP-29.1.1.
 #[inline(always)]
-fn path_integer<H: HeapAlloc + ?Sized>(heap: &mut H, path: u64) -> u64 {
+pub(super) fn path_integer<H: HeapAlloc + ?Sized>(heap: &mut H, path: u64) -> u64 {
     if path <= MAX_SMALL as u64 {
         return path << 4 | 0xf;
     }
     let big = heap.alloc_halloc(2);
-    // SAFETY: HAlloc reserved the header and the digit of a one-digit bignum.
-    unsafe {
-        big.cast::<[u64; 2]>()
-            .write([1 << 6 | POS_BIG_SUBTAG, path])
-    };
+    write_words(big, [1 << 6 | POS_BIG_SUBTAG, path]);
     big as u64 + 2
 }
 
@@ -240,6 +243,7 @@ unsafe fn map_next_flat<H: HeapAlloc + ?Sized>(
 
 /// Hashmap step for `erts_internal:map_next/3` that adds `{K, V}` to a list.
 // Port of erts/emulator/beam/erl_map.c:3739-4134 (erts_internal_map_next_3), OTP-29.1.1.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn map_next_hamt_list<H: HeapAlloc + ?Sized>(
     heap: &mut H,
@@ -436,7 +440,7 @@ unsafe fn map_next_hamt_list<H: HeapAlloc + ?Sized>(
 
 /// The children of a live node: the first, how many, and whether their hashes are all equal.
 #[inline(always)]
-fn hashmap_node_children(node: u64) -> (*const u64, usize, bool) {
+pub(super) fn hashmap_node_children(node: u64) -> (*const u64, usize, bool) {
     let mut ptr = (node - 2) as *const u64;
     let hdr = Header::from_bits(read_word(ptr, 0));
     ptr = ptr.wrapping_add(1);
@@ -446,11 +450,11 @@ fn hashmap_node_children(node: u64) -> (*const u64, usize, bool) {
 }
 
 /// An entered node: its next child, the end of its children, its first child.
-type Level = (*const u64, *const u64, *const u64);
+pub(super) type Level = (*const u64, *const u64, *const u64);
 
 /// Level `depth` of the levels entered so far.
 #[inline(always)]
-fn entered(levels: &[MaybeUninit<Level>; HAMT_MAX_LEVEL], depth: usize) -> Level {
+pub(super) fn entered(levels: &[MaybeUninit<Level>; HAMT_MAX_LEVEL], depth: usize) -> Level {
     // SAFETY: the walk writes a level when it enters a child of it, and asks only for these.
     unsafe { levels[depth].assume_init() }
 }
@@ -458,7 +462,7 @@ fn entered(levels: &[MaybeUninit<Level>; HAMT_MAX_LEVEL], depth: usize) -> Level
 /// Levels that can have nodes below them: one for each digit of a hash. A node of equal hashes
 /// below the last one has leaves only.
 // Port of erts/emulator/beam/erl_map.h (HAMT_MAX_LEVEL), OTP-29.1.1.
-const HAMT_MAX_LEVEL: usize = 16;
+pub(super) const HAMT_MAX_LEVEL: usize = 16;
 
 /// Hashmap step for `erts_internal:map_next/3` that makes `{K, V, Next}`.
 ///
@@ -555,8 +559,7 @@ unsafe fn map_next_hamt_iter<H: HeapAlloc + ?Sized>(
                 let leaf = (child - 1) as *const u64;
                 let link = hp as u64 + 4 * 8 + 2;
                 let tuple = [3 << 6, read_word(leaf, 0), read_word(leaf, 1), link];
-                // SAFETY: the block has room for a tuple before hp_end.
-                unsafe { hp.cast::<[u64; 4]>().write(tuple) };
+                write_words(hp, tuple);
                 hp = hp.wrapping_add(4);
                 continue;
             }
@@ -610,11 +613,7 @@ unsafe fn map_next_hamt_iter<H: HeapAlloc + ?Sized>(
         });
         let path_term = path_integer(heap, next_path);
         let cell = heap.alloc_halloc(2);
-        // SAFETY: HAlloc reserved a two-word continuation cell.
-        unsafe {
-            cell.cast::<[u64; 2]>()
-                .write([path_term, map.tagged_word()])
-        };
+        write_words(cell, [path_term, map.tagged_word()]);
         cell as u64 + 1
     };
     // SAFETY: patch_ptr is the link of the last tuple.

@@ -107,6 +107,48 @@ fn iterator_batches_on_full_heaps_match_otp() {
     walk_fixture_matches_otp("full_heaps");
 }
 
+/// The raw batches of `maps:to_list/1` at every length: pairs, paths and reductions.
+#[test]
+fn list_batches_of_every_length_match_otp() {
+    walk_fixture_matches_otp("list_batches");
+}
+
+/// Batches of `maps:to_list/1` on heaps with room for a part of them.
+#[test]
+fn list_batches_on_full_heaps_match_otp() {
+    walk_fixture_matches_otp("lists_on_full_heaps");
+}
+
+/// Batches of `maps:to_list/1` from any path, among them those that lead nowhere.
+#[test]
+fn list_batches_from_any_path_match_otp() {
+    walk_fixture_matches_otp("list_paths");
+}
+
+/// Merges of large maps: pairs, shared nodes and reductions.
+#[test]
+fn merges_of_large_maps_match_otp() {
+    walk_fixture_matches_otp("merges");
+}
+
+/// Merges that run out of reductions at every step where they can.
+#[test]
+fn merges_in_slices_match_otp() {
+    walk_fixture_matches_otp("slices");
+}
+
+/// Every key taken out of every small map.
+#[test]
+fn removals_from_small_maps_match_otp() {
+    walk_fixture_matches_otp("removals");
+}
+
+/// Every key of every small map found by generated code.
+#[test]
+fn lookups_in_small_maps_match_otp() {
+    walk_fixture_matches_otp("small_lookups");
+}
+
 /// The path to the next batch is a well-formed integer at every depth of the tree.
 #[test]
 fn iterators_of_deep_maps_survive_an_external_term() {

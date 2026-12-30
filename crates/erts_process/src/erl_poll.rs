@@ -134,7 +134,7 @@ pub struct ErtsPollInfo {
 pub type ErtsPollResFd = epoll::Event;
 /// `ErtsPollResFd`: the native result record shared by kernel and fallback pollsets.
 #[cfg(target_os = "macos")]
-pub type ErtsPollResFd = kqueue::Event;
+pub type ErtsPollResFd = libc::kevent64_s;
 
 /// The poll thread record addressed by `ssi->psi`.
 // Port of erts/emulator/sys/common/erl_check_io.c (ErtsPollThread), OTP-29.1.1.
@@ -673,11 +673,7 @@ fn erts_poll_res(fd: RawFd, events: u32) -> ErtsPollResFd {
 // Port of erts/emulator/sys/common/erl_poll.h (ERTS_POLL_RES_SET_FD/EVTS), OTP-29.1.1.
 #[cfg(target_os = "macos")]
 fn erts_poll_res(fd: RawFd, events: u32) -> ErtsPollResFd {
-    kqueue::Event::new(
-        kqueue::EventFilter::Read(fd),
-        kqueue::EventFlags::empty(),
-        events as usize as *mut libc::c_void,
-    )
+    raw::kqueue_event(fd, libc::EVFILT_READ, 0, events)
 }
 
 /// Extract the descriptor from a native result.
@@ -693,8 +689,8 @@ pub fn erts_poll_res_get_fd(result: &ErtsPollResFd) -> RawFd {
 #[cfg(target_os = "macos")]
 #[inline]
 pub fn erts_poll_res_get_fd(result: &ErtsPollResFd) -> RawFd {
-    match result.filter() {
-        kqueue::EventFilter::Read(fd) | kqueue::EventFilter::Write(fd) => fd,
+    match result.filter {
+        libc::EVFILT_READ | libc::EVFILT_WRITE => result.ident as RawFd,
         _ => ERTS_SYS_FD_INVALID,
     }
 }
@@ -711,7 +707,7 @@ pub fn erts_poll_res_get_evts(result: &ErtsPollResFd) -> u32 {
     }
     #[cfg(target_os = "macos")]
     {
-        result.udata() as usize as u32
+        result.udata as u32
     }
 }
 
@@ -772,7 +768,7 @@ impl PollControl {
         }
         #[cfg(target_os = "macos")]
         {
-            Ok(raw::kqueue_wait(&self.kqueue, results, timeout.as_ref())?.len())
+            raw::kqueue_call(&self.kqueue, &[], results, timeout.as_ref())
         }
     }
 
@@ -929,6 +925,70 @@ mod wakeup_tests {
             ),
             ERTS_POLL_EV_NVAL
         );
+    }
+
+    /// macOS lets the caller of `kevent` sleep for a timeout of zero if nothing is ready, and a scheduler
+    /// looks at its pollset every few thousand reductions. The measure is the shortest wait on the same
+    /// pollset in the same moment, so neither the machine nor its load counts: a look that sleeps takes
+    /// as long.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_look_at_a_pollset_without_events_does_not_sleep() {
+        erts_poll_init();
+        arinsal_alloc::typed::configure(1, 0);
+        let pollset = erts_poll_create_pollset(-1);
+        let mut wait = [const { MaybeUninit::uninit() }; 4];
+        let time = |call: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            call();
+            start.elapsed()
+        };
+        let shortest = Timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000,
+        };
+        let times: Vec<_> = (0..201)
+            .map(|_| {
+                let look = time(&mut || {
+                    let looked = erts_poll_wait(pollset, &mut wait, None, ERTS_POLL_NO_TIMEOUT);
+                    similar_asserts::assert_eq!(looked, Err(Errno::TIMEDOUT));
+                });
+                let sleep = time(&mut || {
+                    let waited =
+                        raw::kqueue_call(&pollset.control.kqueue, &[], &mut wait, Some(&shortest));
+                    similar_asserts::assert_eq!(waited, Ok(0));
+                });
+                (look, sleep)
+            })
+            .collect();
+        let awake = times.iter().filter(|(look, sleep)| *look * 2 < *sleep);
+        assert!(awake.count() > times.len() / 2, "{times:?}");
+
+        // The same look finds what is ready, once for each time that it is asked for.
+        let (read, write) = create_wakeup_pipe();
+        let fd = read.as_raw_fd();
+        let control =
+            |op, events| erts_poll_control(pollset, fd, op, events, &mut false) & ERTS_POLL_EV_NVAL;
+        similar_asserts::assert_eq!(control(ErtsPollOp::Add, ERTS_POLL_EV_IN), 0);
+        let mut look = || {
+            erts_poll_wait(pollset, &mut wait, None, ERTS_POLL_NO_TIMEOUT).map(|count| {
+                // SAFETY: the call has written `count` results.
+                let results = unsafe { wait[..count].assume_init_ref() };
+                results
+                    .iter()
+                    .map(|r| (erts_poll_res_get_fd(r), erts_poll_res_get_evts(r)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        similar_asserts::assert_eq!(look(), Err(Errno::TIMEDOUT));
+        write_fd(&write, b"x").unwrap();
+        similar_asserts::assert_eq!(look(), Ok(vec![(fd, ERTS_POLL_EV_IN)]));
+        similar_asserts::assert_eq!(control(ErtsPollOp::Mod, 0), 0);
+        similar_asserts::assert_eq!(look(), Err(Errno::TIMEDOUT));
+        similar_asserts::assert_eq!(control(ErtsPollOp::Mod, ERTS_POLL_EV_IN), 0);
+        similar_asserts::assert_eq!(look(), Ok(vec![(fd, ERTS_POLL_EV_IN)]));
+        similar_asserts::assert_eq!(control(ErtsPollOp::Del, 0), 0);
+        similar_asserts::assert_eq!(look(), Err(Errno::TIMEDOUT));
     }
 }
 

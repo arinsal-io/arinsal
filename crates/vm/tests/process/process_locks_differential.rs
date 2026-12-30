@@ -3,7 +3,7 @@
 //! schedulers send, the same with a timeout that fires meanwhile, and the schedule-in and
 //! schedule-out of processes that are traced, profiled, suspended or watched.
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 
 const MODULE: &str = "process_locks_test";
 
@@ -190,7 +190,13 @@ fn compare(function: &str, schedulers: usize) {
         RefErl::start_with_erl_args(&["+S", &format!("{schedulers}:{schedulers}")]).expect("OTP");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
-    let expected = reference.call(MODULE, function, &[]);
+    // The fixture has limits of its own, 60 s for a lost message. The default limit of a call is
+    // shorter than 600 timers in each of 60 processes take on a slow machine.
+    let limit = CallOptions {
+        timeout_ms: Some(120_000),
+        ..Default::default()
+    };
+    let expected = reference.call_opts(MODULE, function, &[], &limit).result;
     assert!(
         matches!(expected, CallResult::Ok(_)),
         "{function}: {expected:?}"

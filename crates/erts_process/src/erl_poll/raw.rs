@@ -8,12 +8,8 @@ use arinsal_thr_progress::raw::{erts_alloc, erts_free};
 use rustix::event::FdSetElement;
 #[cfg(target_os = "macos")]
 use rustix::event::Timespec;
-#[cfg(target_os = "macos")]
-use rustix::event::kqueue;
 use rustix::fd::AsFd;
 use rustix::io::Errno;
-#[cfg(target_os = "macos")]
-use rustix::io::Errno as KqueueErrno;
 use std::cell::UnsafeCell;
 use std::io;
 use std::mem::MaybeUninit;
@@ -293,7 +289,7 @@ pub(super) fn kqueue_update(
     oneshot: bool,
 ) -> io::Result<()> {
     use super::{ERTS_POLL_EV_IN, ERTS_POLL_EV_OUT};
-    use kqueue::{Event, EventFilter, EventFlags};
+    use libc::{EV_ADD, EV_DELETE, EV_DISABLE, EV_DISPATCH, EV_ENABLE};
 
     if op == super::ErtsPollOp::Add
         && matches!(
@@ -309,57 +305,24 @@ pub(super) fn kqueue_update(
         ));
     }
 
-    let dispatch = if oneshot {
-        EventFlags::from_bits_retain(libc::EV_DISPATCH)
-    } else {
-        EventFlags::empty()
-    };
-    let (read_flags, write_flags) = match op {
-        super::ErtsPollOp::Add => (
-            EventFlags::ADD
-                | dispatch
-                | if events & ERTS_POLL_EV_IN == 0 {
-                    EventFlags::DISABLE
-                } else {
-                    EventFlags::empty()
-                },
-            EventFlags::ADD
-                | dispatch
-                | if events & ERTS_POLL_EV_OUT == 0 {
-                    EventFlags::DISABLE
-                } else {
-                    EventFlags::empty()
-                },
-        ),
-        super::ErtsPollOp::Mod => (
-            dispatch
-                | if events & ERTS_POLL_EV_IN != 0 {
-                    EventFlags::ENABLE
-                } else {
-                    EventFlags::DISABLE
-                },
-            dispatch
-                | if events & ERTS_POLL_EV_OUT != 0 {
-                    EventFlags::ENABLE
-                } else {
-                    EventFlags::DISABLE
-                },
-        ),
-        super::ErtsPollOp::Del => (EventFlags::DELETE, EventFlags::DELETE),
-    };
-    let user_data = if op == super::ErtsPollOp::Del {
-        ptr::null_mut()
-    } else {
-        ERTS_POLL_EV_IN as usize as *mut libc::c_void
-    };
-    let write_user_data = if op == super::ErtsPollOp::Del {
-        ptr::null_mut()
-    } else {
-        ERTS_POLL_EV_OUT as usize as *mut libc::c_void
+    let dispatch = if oneshot { EV_DISPATCH } else { 0 };
+    let filter = |filter: i16, mask: u32| {
+        let wanted = events & mask != 0;
+        let (flags, mask) = match op {
+            super::ErtsPollOp::Add => (
+                EV_ADD | dispatch | if wanted { 0 } else { EV_DISABLE },
+                mask,
+            ),
+            super::ErtsPollOp::Mod => {
+                (dispatch | if wanted { EV_ENABLE } else { EV_DISABLE }, mask)
+            }
+            super::ErtsPollOp::Del => (EV_DELETE, 0),
+        };
+        kqueue_event(fd, filter, flags, mask)
     };
     let changes = [
-        Event::new(EventFilter::Read(fd), read_flags, user_data),
-        Event::new(EventFilter::Write(fd), write_flags, write_user_data),
+        filter(libc::EVFILT_READ, ERTS_POLL_EV_IN),
+        filter(libc::EVFILT_WRITE, ERTS_POLL_EV_OUT),
     ];
 
     match kqueue_apply(queue, &changes, &mut []) {
@@ -372,40 +335,79 @@ pub(super) fn kqueue_update(
     }
 }
 
-/// Wait for kqueue results into the reusable ERTS poll buffer.
-// Port of erts/emulator/sys/common/erl_poll.c (`check_fd_events`), OTP-29.1.1.
+/// A change or a result of a kqueue: a filter of `fd` whose results carry the ERTS event mask `mask`.
 #[cfg(target_os = "macos")]
-pub(super) fn kqueue_wait<'a>(
-    queue: &rustix::fd::OwnedFd,
-    events: &'a mut [MaybeUninit<kqueue::Event>],
-    timeout: Option<&Timespec>,
-) -> Result<&'a mut [kqueue::Event], Errno> {
-    // SAFETY: kqueue removes filters when the registered descriptor closes; no Rust
-    // reference is stored in the queue (`udata` is an integer event mask).
-    unsafe { kqueue::kevent_timespec(queue.as_fd(), &[], events, timeout) }
-        .map(|(results, _)| results)
+pub(super) fn kqueue_event(fd: RawFd, filter: i16, flags: u16, mask: u32) -> libc::kevent64_s {
+    libc::kevent64_s {
+        ident: fd as u64,
+        filter,
+        flags,
+        fflags: 0,
+        data: 0,
+        udata: mask.into(),
+        ext: [0; 2],
+    }
 }
 
+/// Applies `changes` and waits for results into the reusable ERTS poll buffer; returns their number.
+///
+/// Beyond erts, which calls `kevent`: if nothing is ready, macOS lets the caller of `kevent` sleep even
+/// for a timeout of zero, which takes about 12 us. A scheduler looks at its pollset every few thousand
+/// reductions, so most of the time of a process that only computes went there. `kevent64` can be told
+/// not to wait, and then takes 0.1 us. A kqueue accepts only one of the two calls, so all use this one.
 // Port of the kevent syscall steps in erts/emulator/sys/common/erl_poll.c
 // (`concurrent_update_pollset`, `check_fd_events`), OTP-29.1.1.
 #[cfg(target_os = "macos")]
+pub(super) fn kqueue_call(
+    queue: &rustix::fd::OwnedFd,
+    changes: &[libc::kevent64_s],
+    results: &mut [MaybeUninit<libc::kevent64_s>],
+    timeout: Option<&Timespec>,
+) -> Result<usize, Errno> {
+    let timeout = timeout.map(|t| libc::timespec {
+        tv_sec: t.tv_sec,
+        tv_nsec: t.tv_nsec,
+    });
+    let (flags, timeout) = match &timeout {
+        Some(t) if t.tv_sec == 0 && t.tv_nsec == 0 => (libc::KEVENT_FLAG_IMMEDIATE, ptr::null()),
+        Some(t) => (0, ptr::from_ref(t)),
+        None => (0, ptr::null()),
+    };
+    // SAFETY: the kernel reads `changes` and `timeout` and writes at most `results.len()` records
+    // during the call. It keeps no pointer: `udata` is an event mask, and a filter goes away when
+    // its descriptor is closed.
+    let count = unsafe {
+        libc::kevent64(
+            queue.as_raw_fd(),
+            changes.as_ptr(),
+            changes.len() as i32,
+            results.as_mut_ptr().cast(),
+            results.len() as i32,
+            flags,
+            timeout,
+        )
+    };
+    usize::try_from(count).map_err(|_| {
+        let error = io::Error::last_os_error();
+        Errno::from_io_error(&error).expect("an error of the operating system")
+    })
+}
+
+/// Applies `changes` without a wait for events.
+#[cfg(target_os = "macos")]
 fn kqueue_apply(
     queue: &rustix::fd::OwnedFd,
-    changes: &[kqueue::Event],
-    results: &mut [MaybeUninit<kqueue::Event>],
+    changes: &[libc::kevent64_s],
+    results: &mut [MaybeUninit<libc::kevent64_s>],
 ) -> io::Result<()> {
-    let timeout = Timespec {
+    let now = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     loop {
-        // SAFETY: changes contain descriptor IDs managed by check_io, and the result buffer has
-        // writable slots. kqueue copies both lists during this nonblocking call.
-        match unsafe {
-            kqueue::kevent_timespec(queue.as_fd(), changes, &mut *results, Some(&timeout))
-        } {
+        match kqueue_call(queue, changes, results, Some(&now)) {
             Ok(_) => return Ok(()),
-            Err(KqueueErrno::INTR) => continue,
+            Err(Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -415,20 +417,9 @@ fn kqueue_apply(
 // Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset` error cleanup), OTP-29.1.1.
 #[cfg(target_os = "macos")]
 fn kqueue_remove_after_error(queue: &rustix::fd::OwnedFd, fd: RawFd) {
-    use kqueue::{Event, EventFilter, EventFlags};
-
-    let changes = [
-        Event::new(
-            EventFilter::Write(fd),
-            EventFlags::DELETE | EventFlags::RECEIPT,
-            ptr::null_mut(),
-        ),
-        Event::new(
-            EventFilter::Read(fd),
-            EventFlags::DELETE | EventFlags::RECEIPT,
-            ptr::null_mut(),
-        ),
-    ];
+    let flags = libc::EV_DELETE | libc::EV_RECEIPT;
+    let changes =
+        [libc::EVFILT_WRITE, libc::EVFILT_READ].map(|filter| kqueue_event(fd, filter, flags, 0));
     let mut receipts = [const { MaybeUninit::uninit() }; 2];
     drop(kqueue_apply(queue, &changes, &mut receipts));
 }

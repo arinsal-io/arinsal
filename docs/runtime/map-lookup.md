@@ -122,9 +122,9 @@ own. As a prediction is made for the address of a branch, the processor now lear
 the last time. There is also one check for the end of the map for four keys instead of four. The search for keys of
 one word is separate from that for other keys. It calls no function and so saves no registers.
 
-The order of the comparisons is that of OTP. Lookups that generated code makes in place keep OTP's loop. A key that
-does not fit in a word is searched in another way, by its first words, see [Term
-comparison](term-comparison.md#a-loop-for-each-shape-of-key).
+The order of the comparisons is that of OTP. Lookups that generated code makes in place keep OTP's loop, except on
+arm64, where it takes [two keys a turn](arm-loops.md). A key that does not fit in a word is searched in another way,
+by its first words, see [Term comparison](term-comparison.md#a-loop-for-each-shape-of-key).
 
 A map with eight keys, cycles and instructions per call:
 

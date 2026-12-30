@@ -234,10 +234,8 @@ by `;` run that many cases at a time),
 - **FAIL**: the case raised an error or returned a different result on one of
   the runtimes; the reason is listed under the section's table.
 
-The header line of `results.md` names the machine, OS, OTP and Elixir
-versions, the flags, the CPUs, the date and what other work did on them. The table
-belongs to the commit it is stored in: it measures Arinsal built from that
-commit.
+The header line of `results.md` names the machine, OS, the versions of OTP, Arinsal
+and Elixir, the flags, the CPUs, the date and what other work did on them.
 
 ## Cases
 

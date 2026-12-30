@@ -1,6 +1,7 @@
 -module(map_walk_differential).
 -export([sizes/0, prefixes/0, collisions/0, levels/0, updates/0, roots/0, projections/0, places/0, membership/0,
-         batches/0, paths/0, full_heaps/0]).
+         batches/0, paths/0, full_heaps/0, list_batches/0, lists_on_full_heaps/0, list_paths/0, merges/0,
+         slices/0, removals/0, small_lookups/0]).
 -export([in_body/2, in_guard/2]).
 
 %% Large maps of every shape the walk down the tree treats in its own way, compared with erl by
@@ -218,6 +219,209 @@ batches(Path, M, Reds, Pairs, Batches) ->
 
 batch({K, V, Next}, Acc) -> batch(Next, [{K, V} | Acc]);
 batch(Next, Acc) -> {lists:reverse(Acc), Next}.
+
+%% The same for the walk that makes the list of maps:to_list/1.
+list_batches() ->
+    on_large_heap(fun() ->
+        [begin
+             M = maps:from_list([{K, V} || {V, K} <- lists:enumerate(Keys)]),
+             L = maps:to_list(M),
+             [begin
+                  {Pairs, Batches} = list_batches(0, M, 4 * Length, [], []),
+                  true = L =:= Pairs,
+                  {Length, map_size(M), lists:reverse(Batches)}
+              end || Length <- lists:seq(1, 129) ++ [200, 300, 500, 990]]
+         end || Keys <- deep_and_same()]
+    end).
+
+list_batches(Path, M, Reds, Acc, Batches) ->
+    erlang:yield(),
+    {reductions, R0} = process_info(self(), reductions),
+    erlang:bump_reductions(3990 - Reds),
+    Batch = erts_internal:map_next(Path, M, Acc),
+    {reductions, R1} = process_info(self(), reductions),
+    case Batch of
+        [NextPath, M | Pairs] when is_integer(NextPath) ->
+            Seen = {length(Pairs) - length(Acc), integer_to_binary(NextPath), R1 - R0},
+            list_batches(NextPath, M, Reds, Pairs, [Seen | Batches]);
+        Pairs ->
+            {Pairs, [{length(Pairs) - length(Acc), none, R1 - R0} | Batches]}
+    end.
+
+lists_on_full_heaps() ->
+    [begin
+         M0 = maps:from_list([{K, V} || {V, K} <- lists:enumerate(Keys)]),
+         persistent_term:put(map_walk_differential, M0),
+         L = maps:to_list(M0),
+         [begin
+              {Pid, Ref} = spawn_monitor(fun() ->
+                  M = persistent_term:get(map_walk_differential),
+                  Filled = lists:seq(1, Fill),
+                  exit({walked, full_heap_list(0, M, 4 * Length, []) =:= erlang:phash2(L), length(Filled)})
+              end),
+              receive {'DOWN', Ref, process, Pid, Reason} -> {walked, true, Fill} = Reason end
+          end || Length <- lists:seq(1, 60, 3), Fill <- lists:seq(0, 114, 2)],
+         persistent_term:erase(map_walk_differential),
+         length(L)
+     end || Keys <- deep_and_same()].
+full_heap_list(Path, M, Reds, Acc) ->
+    erlang:yield(),
+    erlang:bump_reductions(3990 - Reds),
+    case erts_internal:map_next(Path, M, Acc) of
+        [NextPath, M | Pairs] when is_integer(NextPath) -> full_heap_list(NextPath, M, Reds, Pairs);
+        Pairs -> erlang:phash2(Pairs)
+    end.
+
+%% Paths that a walk never gives, among them some that lead nowhere.
+list_paths() ->
+    on_large_heap(fun() -> [begin
+         M = maps:from_list([{K, V} || {V, K} <- lists:enumerate(Keys)]),
+         [try
+              erlang:yield(),
+              erlang:bump_reductions(3990 - 4 * 50),
+              erts_internal:map_next(Path, M, [last])
+          of
+              [Next, M | Pairs] when is_integer(Next) -> {integer_to_binary(Next), erlang:phash2(Pairs)};
+              Pairs -> erlang:phash2(Pairs)
+          catch
+              C:R -> {C, R}
+          end || Path <- lists:seq(0, 600) ++ [1 bsl I || I <- lists:seq(10, 63)] ++ [a, 1.0, [], {}]]
+     end || Keys <- deep_and_same()] end).
+
+%% On a heap that is never collected, since a collection costs reductions.
+on_large_heap(F) ->
+    S = self(),
+    Pid = spawn_opt(fun() -> S ! {self(), F()} end, [link, {min_heap_size, 10000000}]),
+    receive {Pid, Result} -> Result end.
+
+%% Merges of trees that share nothing, everything, or some of their nodes and keys: the pairs, the
+%% nodes that the new tree has of its own, the input it is if it equals one, and the reductions.
+merges() ->
+    on_large_heap(fun() ->
+        [{Name, merged(A, B), merged(B, A)} || {Name, A, B} <- merge_pairs()]
+    end).
+
+merged(A, B) ->
+    erlang:yield(),
+    {reductions, R0} = process_info(self(), reductions),
+    M = maps:merge(A, B),
+    {reductions, R1} = process_info(self(), reductions),
+    {R1 - R0, merge_result(A, B, M)}.
+
+merge_result(A, B, M) ->
+    Expected = lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, A, maps:to_list(B)),
+    true = M =:= Expected,
+    true = maps:to_list(M) =:= maps:to_list(Expected),
+    {map_size(M), erlang:phash2(maps:to_list(M)), erts_debug:map_info(M), erts_debug:flat_size(M),
+     erts_debug:size({A, B, M}), erts_debug:size({A, M}), erts_debug:size({B, M}),
+     erts_debug:same(M, A), erts_debug:same(M, B)}.
+
+%% Merges that stop at every eighth step of the walk, where the reductions of a slice end.
+slices() ->
+    on_large_heap(fun() ->
+        [[begin
+              erlang:yield(),
+              {reductions, R0} = process_info(self(), reductions),
+              erlang:bump_reductions(3990 - Reds),
+              M = maps:merge(A, B),
+              {reductions, R1} = process_info(self(), reductions),
+              {Name, Reds, R1 - R0, merge_result(A, B, M)}
+          end || Reds <- lists:seq(1, 40)]
+         || {Name, A, B} <- merge_pairs(), map_size(A) + map_size(B) < 900]
+    end).
+
+merge_pairs() ->
+    Map = fun(Keys, Tag) -> maps:from_list([{K, {Tag, K}} || K <- Keys]) end,
+    Sized = lists:append(
+        [begin
+             A = Map(lists:seq(1, N), a),
+             Few = [K * 7 rem N + 1 || K <- lists:seq(1, max(1, N div 20))],
+             [{{N, same}, A, A},
+              {{N, equal}, A, Map(lists:seq(1, N), a)},
+              {{N, distinct}, A, Map(lists:seq(N + 1, 2 * N), b)},
+              {{N, half}, A, Map(lists:seq(N div 2, N + N div 2), b)},
+              {{N, half_equal}, A, Map(lists:seq(N div 2, N + N div 2), a)},
+              {{N, one_more}, A, A#{0 => zero}},
+              {{N, one_new}, A, A#{N => new}},
+              {{N, few_new}, A, maps:merge(A, #{K => new || K <- Few})},
+              {{N, few_more}, A, maps:merge(A, #{-K => new || K <- Few})},
+              {{N, both_new}, A#{0 => zero}, A#{N => new}},
+              {{N, large_and_least}, A, Map(lists:seq(N - 16, N + 16), b)},
+              {{N, large_and_part}, A, Map(lists:seq(1, 33), a)}]
+         end || N <- [33, 40, 64, 100, 257, 1000, 3000]]),
+    %% Nodes for keys with one hash that have all, some, or none of their keys in common.
+    Hash = hash(3 bsl 4 bor 15),
+    Same = [3, {colliding(Hash, [{alpha, 6}, {beta, 1}], 1)} | [colliding(Hash, [], S) || S <- lists:seq(1, 6)]],
+    Collisions =
+        [{{collisions, I, J, N}, Map(lists:sublist(Same, I) ++ lists:seq(1000, 1040), a),
+          Map(lists:nthtail(J, Same) ++ lists:seq(1000 + N, 1040 + N), b)}
+         || I <- [0, 1, 2, 5, 8], J <- [0, 1, 4, 6, 7], N <- [0, 20, 50]],
+    Deep = [{{deep, D, P}, Map(with_prefix(4 * D, 1, 9, 1, []) ++ lists:seq(1000, 1033), a),
+             Map(with_prefix(4 * D, P, 12, 1, []) ++ lists:seq(1020, 1060), b)}
+            || D <- [1, 2, 7, 14, 15], P <- [1, 2]],
+    _ = rand:seed(exsss, {1, 2, 3}),
+    Random = [begin
+                  Range = 40 + rand:uniform(400),
+                  Pick = fun(Tag) -> Map([rand:uniform(Range) || _ <- lists:seq(1, 40 + rand:uniform(300))], Tag) end,
+                  A = maps:merge(maps:from_keys(lists:seq(-33, -1), one), Pick(a)),
+                  B = case rand:uniform(3) of
+                          1 -> maps:merge(maps:from_keys(lists:seq(-33, -1), one), Pick(b));
+                          2 -> maps:without([rand:uniform(Range) || _ <- lists:seq(1, 20)], A);
+                          3 -> maps:merge(A, #{rand:uniform(Range) => new || _ <- lists:seq(1, 10)})
+                      end,
+                  {{random, I}, A, B}
+              end || I <- lists:seq(1, 60)],
+    %% Nodes that are equal and not the same: a key came and went, and the leaves stayed.
+    Equal = [begin
+                 N = 40 + rand:uniform(400),
+                 Pick = fun(Tag) -> #{rand:uniform(2 * N) => {Tag, K} || K <- lists:seq(1, rand:uniform(6))} end,
+                 M = Map(lists:seq(1, N), a),
+                 Copy = lists:foldl(fun(K, Acc) -> maps:remove(-K, Acc#{-K => new}) end, M, lists:seq(1, rand:uniform(40))),
+                 {{equal_nodes, I}, maps:merge(M, Pick(a)), maps:merge(Copy, Pick(b))}
+             end || I <- lists:seq(1, 60)],
+    Sized ++ Collisions ++ Deep ++ Random ++ Equal.
+
+%% Every key of every small map taken out, first, last and between, and keys that are not there.
+removals() ->
+    Kinds = [fun(I) -> I end, fun(I) -> {I, I} end, fun(I) -> I * 0.5 end,
+             fun(I) -> (1 bsl 70) + I end, fun(I) when I rem 2 =:= 0 -> I; (I) -> [I] end],
+    [begin
+         M = maps:from_list([{Key(I), {v, I}} || I <- lists:seq(1, N)]),
+         [begin
+              Less = maps:remove(K, M),
+              Taken = maps:take(K, M),
+              case Taken of
+                  error -> true = erts_debug:same(Less, M);
+                  {_, Rest} -> true = Rest =:= Less, true = map_size(Less) =:= N - 1
+              end,
+              true = maps:from_list([Pair || {K1, _} = Pair <- maps:to_list(M), K1 =/= K]) =:= Less,
+              %% Arinsal has one empty map, which is a literal.
+              {K, Less, Taken, map_size(Less) > 0 andalso erts_debug:flat_size(Less)}
+          end || K <- [Key(I) || I <- lists:seq(0, N + 1)] ++ [[], 1.0, <<"1">>]]
+     end || Key <- Kinds, N <- lists:seq(0, 34)].
+
+%% Every key of every small map looked up by generated code, with the key in a variable and in the
+%% code itself, and keys that are not there.
+small_lookups() ->
+    Kinds = [fun(I) -> I end, fun(I) -> list_to_atom("k" ++ integer_to_list(I)) end,
+             fun(I) when I rem 2 =:= 0 -> I; (I) -> {I} end],
+    [begin
+         M = maps:from_list([{Key(I), {v, I}} || I <- lists:seq(1, N)]),
+         {N, [{found(K, M), found_in_guard(K, M), found_two(K, Key(1), M)}
+              || K <- [Key(I) || I <- lists:seq(0, N + 1)] ++ [absent, []]],
+          found_literals(M)}
+     end || Key <- Kinds, N <- lists:seq(0, 34)].
+
+found(K, M) -> case M of #{K := V} -> {ok, V}; #{} -> none end.
+found_in_guard(K, M) when element(1, map_get(K, M)) =:= v -> yes;
+found_in_guard(_, _) -> no.
+found_two(K1, K2, M) -> case M of #{K1 := V1, K2 := V2} -> {V1, V2}; #{} -> none end.
+found_literals(M) ->
+    [case M of #{k1 := V} -> V; #{} -> none end, case M of #{k2 := V} -> V; #{} -> none end,
+     case M of #{k3 := V} -> V; #{} -> none end, case M of #{k16 := V} -> V; #{} -> none end,
+     case M of #{k17 := V} -> V; #{} -> none end, case M of #{k31 := V} -> V; #{} -> none end,
+     case M of #{k32 := V} -> V; #{} -> none end, case M of #{k33 := V} -> V; #{} -> none end,
+     case M of #{1 := V} -> V; #{} -> none end, case M of #{32 := V} -> V; #{} -> none end].
 
 rotate(X0, N) ->
     X = X0 band 16#FFFFFFFFFFFFFFFF,

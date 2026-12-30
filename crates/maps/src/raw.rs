@@ -5,6 +5,10 @@ use arinsal_term::raw::{MapRef, halloc_uninit, term_from_bits};
 use arinsal_term::{HeapAlloc, Term};
 use std::mem::MaybeUninit;
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use aarch64::{HashmapMergeFrame, Scan};
 mod hashmap_insert;
 pub(crate) use hashmap_insert::hashmap_insert;
 mod jit_map_elements;
@@ -17,7 +21,9 @@ pub use flatmap_put::{update, update_with_freshness};
 mod map_get;
 pub(crate) use map_get::{flatmap_get_ptr, get_ptr, hashmap_get_ptr, read_get_ptr};
 mod hashmap_merge;
-pub(crate) use hashmap_merge::{HamtCursor, HashmapMergeFrame, merge_collision_node, top_frame};
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) use hashmap_merge::HashmapMergeFrame;
+pub(crate) use hashmap_merge::{HamtCursor, merge_collision_node, top_frame};
 mod flatmap_from_list;
 pub(crate) use flatmap_from_list::flatmap_from_validated_pairs;
 pub use flatmap_from_list::{ConsCursor, flatmap_from_validated_list};
@@ -143,6 +149,12 @@ fn hashmap_index(hx: u64) -> u32 {
 fn read_word(words: *const u64, index: usize) -> u64 {
     // SAFETY: callers select an initialized word of a live node, list, or loader triplet.
     unsafe { words.wrapping_add(index).read() }
+}
+
+#[inline(always)]
+fn write_words<const N: usize>(hp: *mut u64, words: [u64; N]) {
+    // SAFETY: callers name words of a block that they have reserved and not yet handed out.
+    unsafe { hp.cast::<[u64; N]>().write(words) };
 }
 
 /// Port of erts/emulator/beam/erl_map.h:213-216 (HAMT_SUBTAG_*), OTP-29.1.1.

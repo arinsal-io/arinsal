@@ -100,8 +100,7 @@ fact comes from the code itself:
 
 - from a test that was passed, on the paths behind it: behind `N > 0`, a small integer `N` is at least 1;
 - from an operation that did not raise, for the terms it needs;
-- from a constant, or from the result of an operation: `X rem 10` is between -9 and 9, and an element of the
-  constant tuple `{10, 20, 30}` is between 10 and 30, whatever the index is.
+- from a constant, or from the result of an operation: `X rem 10` is between -9 and 9.
 
 Many compilers for dynamic languages observe the running program instead, and speculate that it goes on in the same
 way. Facts of the kind above are always true and need no check of their own. In Erlang there are many of them,

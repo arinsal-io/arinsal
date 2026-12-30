@@ -22,6 +22,8 @@ use arinsal_term::{
 pub use arinsal_term::flat_key_cmp as cmp_flatmap_keys;
 /// Return the node's empty flatmap literal without allocating heap words.
 pub use arinsal_term::global_empty_map as erts_empty_map;
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 mod merge;
 #[allow(unsafe_code)]
 mod raw;
@@ -36,6 +38,8 @@ pub use raw::{
 };
 use std::ptr::NonNull;
 
+#[cfg(target_arch = "aarch64")]
+use aarch64::flatmap_take;
 use raw::{boxed, hashmap_delete, hashmap_insert};
 
 const MAP: u64 = 0x2c;
@@ -385,6 +389,7 @@ fn maps_take<H: HeapAlloc + ?Sized>(
 /// The flatmap branch of `erts_maps_take`: one pass that assumes the key exists, copying the
 /// other keys and values as it searches, and releases the output when it does not.
 // Port of erts/emulator/beam/erl_map.c:1947-2033 (erts_maps_take), OTP-29.1.1.
+#[cfg(not(target_arch = "aarch64"))]
 fn flatmap_take<H: HeapAlloc + ?Sized>(
     map: Term,
     key: Term,

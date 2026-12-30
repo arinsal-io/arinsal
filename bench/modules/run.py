@@ -634,6 +634,7 @@ def machine_header(args, noise, date):
     else:
         parts.append(f"{platform.system()} {platform.release()} {platform.machine()}")
     parts.append(f"OTP {args.otp_version}")
+    parts.append(f"Arinsal {args.arinsal_version}")
     parts.append(f"Elixir {args.elixir_version}")
     parts.append(f"schedulers {FLAGS[1]} ({' '.join(FLAGS)})")
     if LINUX and args.cpus:
@@ -657,6 +658,15 @@ def otp_version(erl):
                         '"OTP_VERSION"])), io:format("~s", [string:trim(V)]), halt().'],
                        stdout=subprocess.PIPE, text=True, env=vm_env(), stdin=subprocess.DEVNULL)
     return p.stdout.strip()
+
+
+def arinsal_version(erl):
+    """The version of the measured package, from the first line of its shell: [arinsal <version>]."""
+    p = subprocess.run([erl, "-noshell", "-eval",
+                        'io:put_chars(erlang:system_info(system_version)), halt().'],
+                       stdout=subprocess.PIPE, text=True, env=vm_env(), stdin=subprocess.DEVNULL)
+    m = re.search(r"\[arinsal ([^\]]+)\]", p.stdout)
+    return m.group(1) if m else "of an unknown version"
 
 
 def elixir_version(ebin):
@@ -840,6 +850,7 @@ def main():
         sys.exit(1 if smoke_report(cases, runs, errors) else 0)
 
     args.otp_version = otp_version(args.erts)
+    args.arinsal_version = arinsal_version(args.arinsal)
     args.elixir_version = elixir_version(args.elixir_ebin)
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     ks = read_iterations()

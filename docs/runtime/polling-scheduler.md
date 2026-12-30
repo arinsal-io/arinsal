@@ -98,6 +98,11 @@ sequenceDiagram
     Note over A: no sleep, no wake-up
 ```
 
+On macOS such a look needs care. If no socket is ready, `kevent`, the call that OTP uses, lets its caller sleep even for
+a timeout of zero, which takes about 12 µs on an Apple M4. A scheduler that only computes looks at its poll set every
+few thousand reductions, so it would spend much of its time there. Arinsal [asks in another
+way](macos-event-queue.md), and has the answer after 0.1 µs.
+
 A look that finds I/O is the last one of that wait. The sockets of this poll set stay ready until their ports have
 read them, and OTP does not look at the set again before that either.
 

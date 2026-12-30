@@ -540,30 +540,57 @@ fn emit_hashmap_get_element(code: &mut CodeBuffer) {
     });
 }
 
-// Port of erts/emulator/beam/jit/arm/instr_map.cpp:196-221 (emit_flatmap_get_element),
-// OTP-29.1.1. ARG1 = untagged flat map, ARG2 = key, ARG5 = size.
-// The result is in ARG1 and ZF is set on success.
+// Replaces erts/emulator/beam/jit/arm/instr_map.cpp:196-221 (emit_flatmap_get_element),
+// OTP-29.1.1, with two keys a turn (docs/runtime/arm-loops.md). ARG1 = untagged flat map,
+// ARG2 = key, ARG5 = size. The result is in ARG1 and ZF is set on success.
 fn emit_flatmap_get_element(code: &mut CodeBuffer) {
+    let (values, key, left, at) = (ARG1, ARG2, ARG5, TMP1);
+    let (lower, upper) = (TMP4, TMP3);
+    let turn = code.new_label();
+    let last = code.new_label();
     let fail = code.new_label();
-    let loop_label = code.new_label();
-    // Bump size by one to slide past the keys tuple header; the flags keep ZF clear when
-    // entering the loop.
+    let found_lower = code.new_label();
+    let found_upper = code.new_label();
+    // `left` counts the keys below the pair of a turn, whose first is at `at`. The word before
+    // the keys is the header of their tuple, that before the values the pointer to the tuple.
     code.emit(|e| {
-        e.adds_imm(ARG5, ARG5, 1, false)?;
-        e.ldr_pre(TMP1, ARG1, 16)?;
-        e.and_imm(TMP1, TMP1, !7)
+        e.ldr_pre(at, values, 16)?;
+        e.and_imm(at, at, !7)?;
+        e.add_reg(at, at, left, Shift::Lsl, 3)?;
+        e.sub_imm(at, at, 8, false)?;
+        e.subs_imm(left, left, 2, false)
     });
-    code.bind(loop_label);
-    code.emit(|e| e.sub_imm(ARG5, ARG5, 1, false));
-    code.cbz(ARG5, fail);
+    code.b_cond(Cond::Cc, last);
+    code.bind(turn);
     code.emit(|e| {
-        e.ldr_regoff(TMP4, TMP1, ARG5, 3)?;
-        e.cmp_reg(ARG2, TMP4, Shift::Lsl, 0)
+        e.ldp_post(lower, upper, at, -16)?;
+        e.cmp_reg(upper, key, Shift::Lsl, 0)
     });
-    code.b_cond(Cond::Ne, loop_label);
-    code.emit(|e| e.ldr_regoff(ARG1, ARG1, ARG5, 3));
+    code.b_cond(Cond::Eq, found_upper);
+    code.emit(|e| e.cmp_reg(lower, key, Shift::Lsl, 0));
+    code.b_cond(Cond::Eq, found_lower);
+    code.emit(|e| e.subs_imm(left, left, 2, false));
+    code.b_cond(Cond::Cs, turn);
+
+    // -1 if the number of keys is odd, and -2, which leaves ZF clear, if it is even.
+    code.bind(last);
+    code.tbz(left, 0, fail);
+    code.emit(|e| {
+        e.ldr_uoff(lower, at, 8)?;
+        e.ldr_uoff(values, values, 8)?;
+        e.cmp_reg(lower, key, Shift::Lsl, 0)
+    });
     code.bind(fail);
     code.emit(|e| e.ret(Gpr::x(30)));
+
+    for (found, offset) in [(found_upper, 16), (found_lower, 8)] {
+        code.bind(found);
+        code.emit(|e| {
+            e.add_reg(values, values, left, Shift::Lsl, 3)?;
+            e.ldr_uoff(values, values, offset)?;
+            e.ret(Gpr::x(30))
+        });
+    }
 }
 
 impl BeamModuleAssembler {

@@ -23,7 +23,7 @@ about the work that it did twice.
 
 `maps:fold/3`, `maps:foreach/2`, `maps:map/2`, `maps:filter/2`, comprehensions over a map and `maps:next/1` all walk in
 this way. `maps:to_list/1`, `maps:keys/1` and `maps:values/1` build a list and have loops of their own, which are those
-of OTP.
+of OTP. On arm64 they follow a pointer as well, see [Loops that have a version for arm64](arm-loops.md).
 
 ## Batches
 

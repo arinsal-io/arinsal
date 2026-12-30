@@ -59,6 +59,9 @@ Wide loads are normally the better choice, when the data has been in memory for 
 that it was written a moment ago. The JIT meets the same effect with X and Y registers, which it keeps in memory and
 has often just written, see [Slot pair moves](jit-slot-pair-moves.md).
 
+On arm64 the merge does not collect the children in a frame at all. Its processors have other weak points, see [Loops
+that have a version for arm64](arm-loops.md).
+
 ## What a program can notice
 
 Only the time. The resulting tree, the sharing of unchanged subtrees, the reductions, and the points at which a long
@@ -86,7 +89,7 @@ The gain is 7 % of the cycles of a merge. The walk itself is unchanged.
 
 ## For those who change this code: keep the loads apart
 
-The merge is in `crates/maps/src/merge.rs` and `crates/maps/src/raw/hashmap_merge.rs`. The reads of the positions and
-of the children are marked as volatile. This is not for the sake of other threads, but because a compiler may join
-ordinary neighbouring reads into a wide one at any time. If they become ordinary reads again, no test fails, and only
-the cycles show it.
+The merge is in `crates/maps/src/merge.rs` and `crates/maps/src/raw/hashmap_merge.rs`, the one for arm64 in the two
+files named `aarch64.rs`. The reads of the positions and of the children are marked as volatile. This is not for the
+sake of other threads, but because a compiler may join ordinary neighbouring reads into a wide one at any time. If
+they become ordinary reads again, no test fails, and only the cycles show it.

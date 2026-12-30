@@ -102,6 +102,12 @@ jobs:
         with:
           key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo clippy --keep-going --workspace --all-targets -- -D warnings -A clippy::multiple_unsafe_ops_per_block
+      # The event queue of macOS: no other job runs this code. A process has room for one of these tests.
+      - run: |
+          test=erl_poll::wakeup_tests::a_look_at_a_pollset_without_events_does_not_sleep
+          for _ in 1 2 3 4 5; do
+            cargo test -p arinsal_erts_process --lib -- --exact "$test" | tee /dev/stderr | grep -qF '1 passed'
+          done
 
   crates:
     name: Non-VM crate tests

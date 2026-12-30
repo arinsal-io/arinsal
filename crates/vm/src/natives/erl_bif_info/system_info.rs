@@ -42,6 +42,10 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
     let is_str = |text: &str| erts_is_atom_utf8_bytes(text.as_bytes(), arg1);
     if let Some(arity) = tuple_arity(arg1) {
         info_1_tuple(p, arg1, arity)
+    } else if cfg!(target_arch = "aarch64") && arg1 == am(atoms::WORDSIZE) {
+        // Before the comparisons with the text of an atom, which show on aarch64:
+        // `binary_to_integer/1` asks for this whenever the integer is large.
+        Term::make_small(std::mem::size_of::<Term>() as i64)
     } else if arg1 == am(atoms::SCHEDULER_ID) {
         // `erts_proc_sched_data(BIF_P)->no`.
         let scheduler_id = crate::erts_proc_sched_data(p, |_, esdp| esdp.no())

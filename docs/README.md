@@ -11,6 +11,7 @@ Reference documentation for Arinsal, for users and contributors.
 - [What Arinsal replaces](scope.md)
 - [Versioning](versions.md)
 - [Compatibility status](status.md)
+- [29.1.1-4](releases/29.1.1-4.md)
 - [29.1.1-3](releases/29.1.1-3.md)
 - [29.1.1-2](releases/29.1.1-2.md)
 
@@ -34,6 +35,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Building a large map](runtime/map-building.md): a counting sort by the top bits of the hash in place of a quicksort, and no sort at all for pairs that come from another map
 - [Walking a large map](runtime/map-walks.md): the same batches of pairs, made by a loop that follows a pointer and writes each link once
 - [Merging large maps word by word](runtime/map-merge.md): the merge of OTP, with loads that do not wait for the stores before them
+- [Loops that have a version for arm64](runtime/arm-loops.md): lists of large maps, merges and removals on arm64, where the common loops gain little or lose
 - [The empty map literal](runtime/empty-map-literal.md): one empty map per node, shared by everybody
 
 ### Processes and messages
@@ -44,6 +46,7 @@ Where Arinsal reaches the result of OTP with less work. Each page tells what OTP
 - [Waking a process next to its waker](runtime/wake-affinity.md): processes that wake each other in turn gather on one core, the rest spread as in OTP
 - [Schedulers that sleep beside waiting work](runtime/sleeping-schedulers.md): a scheduler that goes to sleep can always be found and woken, also with `+sub true`
 - [The scheduler that polls for I/O](runtime/polling-scheduler.md): two schedulers that exchange messages do not go to sleep between two of them
+- [A look at an empty event queue on macOS](runtime/macos-event-queue.md): a question to the kernel that no longer puts the scheduler to sleep
 - [Timers of `receive ... after`](runtime/receive-timers.md): a process uses its timer again; no timeout is early
 - [Leaving a `receive` with an empty queue](runtime/receive-returns.md): calls and returns in balance for the processor
 - [Calling a NIF](runtime/nif-call.md): the environment stays in place, and only what a NIF used is cleaned up

@@ -31,7 +31,7 @@ With [asdf](https://asdf-vm.com):
 
 ```sh
 asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
-asdf install arinsal 29.1.1-3
+asdf install arinsal 29.1.1-4
 ```
 
 [mise](https://mise.jdx.dev) takes [the same plugin](docs/install.md#mise). The version is that of Erlang/OTP, followed by
@@ -47,7 +47,7 @@ Change one line in `.tool-versions`:
 
 ```diff
 -erlang 29.1.1
-+arinsal 29.1.1-3
++arinsal 29.1.1-4
  elixir 1.20.4-otp-29
 ```
 
@@ -61,7 +61,7 @@ mix test
 first line of `erl` shows which runtime you are on:
 
 ```text
-Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-3] [64-bit] ...
+Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-4] [64-bit] ...
 ```
 
 To go back, restore the old line. Both runtimes read the same `.beam` files, so nothing has to be compiled again.
@@ -73,22 +73,25 @@ never changes in Erlang, so each step copies it to change one number. Arinsal
 [writes into the old map](docs/runtime/maps-in-place-update.md) when it can prove that nobody else holds it, and copies
 when it cannot.
 
-Single library functions, from the largest gain to none:
+Single library functions, from the largest gain to the largest loss:
 
 | | Input | ERTS | Arinsal | |
 |---|---|--:|--:|--:|
-| `lists:foldl/3` | 1,000 elements, map of 8 counters | 53.5 µs | 7.0 µs | −87 % |
-| `binary:match/2` | 1 KB | 166 ns | 56 ns | −67 % |
-| `ets:select/2` | 100 rows | 2.71 µs | 1.26 µs | −54 % |
-| `Enum.map/2` | 100 elements | 737 ns | 453 ns | −39 % |
-| `ets:lookup/2` | 1,000 rows | 20.7 ns | 14.9 ns | −28 % |
-| `json:decode/1` | 1 KB | 5.78 µs | 4.39 µs | −24 % |
-| `lists:foldl/3` | 1,000 elements, map of 4 statistics | 11.0 µs | 10.4 µs | −6 % |
-| `lists:foldl/3` | 100 integers | 192 ns | 194 ns | no difference |
+| `lists:foldl/3` | 1,000 elements, map of 8 counters | 49.0 µs | 6.6 µs | −87 % |
+| `maps:from_list/1` | 1,000 pairs | 63.1 µs | 8.0 µs | −87 % |
+| `binary:match/2` | 1 KB | 158 ns | 56 ns | −64 % |
+| `ets:select/2` | 100 rows | 2.56 µs | 1.31 µs | −49 % |
+| `Enum.map/2` | 100 elements | 688 ns | 429 ns | −38 % |
+| `ets:lookup/2` | 1,000 rows | 19.6 ns | 14.1 ns | −28 % |
+| `json:decode/1` | 1 KB | 5.52 µs | 4.08 µs | −26 % |
+| `lists:foldl/3` | 100 integers | 178 ns | 182 ns | +2 % |
+| `Enum.reduce/3` | 1,000 elements, map of 4 statistics | 10.2 µs | 10.5 µs | +3 % |
 
-Of [128 such cases](docs/benchmarks/results.md), 122 are faster, and in the other 6 the measurement shows no difference.
-The geometric mean of the time is 33 % lower. These are small loops on one scheduler, without messages, sockets or
-timers. They say little about your service, so measure that yourself.
+Of [128 such cases](docs/benchmarks/results.md), 125 are faster. The other 3 are folds and take 1 to 3 % longer in this
+table, which measures the first process of a node; over 12 processes the same folds are 2 and 7 % faster than in ERTS.
+The geometric mean of the time is 34 % lower. These are small loops on one scheduler, without messages, sockets or
+timers. They say little about your service, so measure that yourself. On an Apple M4 Pro the mean over the same cases is
+44.5 % lower on macOS and 32.0 % lower on Linux.
 
 Some things cost more than in ERTS. Under load a node can [hold more memory](docs/runtime/segment-cache.md): with heaps
 of mixed sizes on 16 schedulers the peak was 323 MB instead of 254 MB. It goes back to the system two to three seconds
@@ -96,7 +99,7 @@ after the load. When there are more runnable threads than cores, a waiting proce
 [overtaken](docs/runtime/wake-affinity.md) for longer. Each [page about an optimisation](docs/README.md#optimisations)
 names its price.
 
-<sub>Arinsal 29.1.1-3 and Erlang/OTP 29.1.1, 27 December 2026, AMD Ryzen 7 9700X, Ubuntu 26.04.1. Median of 10 starts of
+<sub>Arinsal 29.1.1-4 and Erlang/OTP 29.1.1, 30 December 2026, AMD Ryzen 7 9700X, Ubuntu 26.04.1. Median of 10 starts of
 the runtime. [How it is measured, and how to repeat it](docs/benchmarks/README.md).</sub>
 
 ## Compatibility
@@ -110,9 +113,9 @@ Results, messages and errors should be those of ERTS 29.1.1. If yours differ, th
 runtime itself, such as reductions and the memory of a process, can be different. And where we found that ERTS crashes
 or returns a wrong result, Arinsal usually does not repeat it.
 
-On 25 December 2026 we compiled 67 open-source projects, among them Phoenix, Ecto and Oban, and ran their tests on both
-runtimes: about 56,000 tests on x86-64 Linux, with a development build. No test failed every time on one runtime and
-never on the other. [The table](tools/eco/README.md#result) has each project.
+On 30 December 2026 we compiled 69 open-source projects, among them Phoenix, Ecto and Oban, and ran their tests on both
+runtimes: about 56,000 tests on x86-64 Linux, with the package of this release. No test failed every time on Arinsal
+and never on ERTS. [The table](tools/eco/README.md#result) has each project.
 
 ## Status
 
