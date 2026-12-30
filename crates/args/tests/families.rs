@@ -169,6 +169,12 @@ fn flag_families_match_erl_boot_arguments() {
             &with_port,
         ),
         ("-detached", &["-detached"], &env),
+        ("-configfd 0", &["-configfd", "0"], &env),
+        (
+            "-configfd of other descriptors",
+            &["-noshell", "-configfd", "3", "-configfd", "4.config"],
+            &env,
+        ),
         ("-version", &["-version"], &env),
         ("-compile", &["-compile", "a", "b", "+A", "1"], &env),
         (
