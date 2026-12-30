@@ -267,7 +267,7 @@ const _: crate::common::beam_jit_common_hpp::BeamJitInt128ToBigFn = beam_jit_int
 // with the original runtime names and argument order.
 unsafe extern "C" {
     /// `ErlSubBits *erts_bs_start_match_3(Process *, Eterm)`.
-    pub safe fn erts_bs_start_match_3(
+    pub fn erts_bs_start_match_3(
         c_p: *mut crate::ProcessHeader,
         value: arinsal_term::Term,
     ) -> *mut u64;

@@ -571,7 +571,7 @@ unsafe extern "C" {
         live: u32,
     ) -> arinsal_term::Term;
     /// `ErlSubBits *erts_bs_start_match_3(Process *p, Eterm Bin)` (erl_bits.h).
-    pub safe fn erts_bs_start_match_3(
+    pub fn erts_bs_start_match_3(
         c_p: *mut crate::ProcessHeader,
         bin: arinsal_term::Term,
     ) -> *mut u64;
